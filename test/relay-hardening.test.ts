@@ -13,7 +13,7 @@ import {
   signTenantDaemonToken,
   verifyTenantDaemonToken,
 } from '../relay/src/oidc.ts'
-import { createByteCapTransformStream, proxyCodeloadSnapshot } from '../relay/src/webhook.ts'
+import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitSecondParentPublic } from '../relay/src/webhook.ts'
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
@@ -387,6 +387,44 @@ async function signJwt(
 afterEach(() => {
   vi.restoreAllMocks()
   restoreCloudflareGlobals()
+})
+
+describe('public pull request merge proof', () => {
+  const mergeCommitSha = '1'.repeat(40)
+  const expectedHeadSha = '2'.repeat(40)
+  const baseSha = '3'.repeat(40)
+  const request = { repo: 'sample/delivery', mergeCommitSha, expectedHeadSha }
+  const commit = { sha: mergeCommitSha, parents: [{ sha: baseSha }, { sha: expectedHeadSha }] }
+  const gitCommitUrl = `https://api.github.com/repos/sample/delivery/git/commits/${mergeCommitSha}`
+
+  it.each([404, 502])('checks the exact Git commit if the repository commit API returns %i', async (status) => {
+    const result = await verifyMergeCommitSecondParentPublic({
+      ...request,
+      fetchFn: async url => String(url) === gitCommitUrl ? Response.json(commit) : new Response(null, { status }),
+    })
+    expect(result).toEqual({ _tag: 'Verified', matches: true })
+  })
+
+  it.each([
+    { ...commit, sha: baseSha },
+    { ...commit, parents: [{ sha: expectedHeadSha }, { sha: baseSha }] },
+  ])('rejects mismatched commit evidence on the fallback read (case %$)', async (evidence) => {
+    const result = await verifyMergeCommitSecondParentPublic({
+      ...request,
+      fetchFn: async (url) => {
+        if (String(url) !== gitCommitUrl)
+          throw new Error('connection reset')
+        return Response.json(evidence)
+      },
+    })
+    expect(result).toEqual({ _tag: 'Verified', matches: false })
+  })
+
+  it('stops at a conflicting commit even when the second parent matches', async () => {
+    const fetchFn = vi.fn(async () => Response.json({ ...commit, sha: baseSha }))
+    expect(await verifyMergeCommitSecondParentPublic({ ...request, fetchFn })).toEqual({ _tag: 'Verified', matches: false })
+    expect(fetchFn).toHaveBeenCalledOnce()
+  })
 })
 
 describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App', () => {
@@ -5257,6 +5295,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const forgedHeadSha = '3'.repeat(40)
     const publicMergeSha = '8'.repeat(40)
     const privateMergeSha = '9'.repeat(40)
+    let publicFailure: 'timeout' | 'oversize' | 'rate-limit' | 'not-found' | undefined
+    let privateStatus = 404
 
     const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
       const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
@@ -5272,6 +5312,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
     }
 
+    let fallbackAvailable = false
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
       if (url.toString() === jwksUrl) {
@@ -5280,14 +5321,29 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           headers: { 'content-type': 'application/json' },
         })
       }
+      if (fallbackAvailable && url.pathname.endsWith(`/git/commits/${publicMergeSha}`))
+        return Response.json({ sha: publicMergeSha, parents: [{ sha: baseSha }, { sha: realPrHeadSha }] })
       if (url.pathname.endsWith(`/commits/${publicMergeSha}`)) {
+        if (publicFailure === 'not-found')
+          return new Response(null, { status: 404 })
+        if (publicFailure === 'timeout')
+          throw new DOMException('GitHub timed out', 'TimeoutError')
+        if (publicFailure === 'oversize') {
+          return Response.json({
+            sha: publicMergeSha,
+            parents: [{ sha: baseSha }, { sha: realPrHeadSha }],
+            diff: 'a'.repeat(8 * 1024 * 1024),
+          })
+        }
+        if (publicFailure === 'rate-limit')
+          return new Response(null, { status: 403, headers: { 'retry-after': '90' } })
         return new Response(JSON.stringify({
           sha: publicMergeSha,
           parents: [{ sha: baseSha }, { sha: realPrHeadSha }],
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.pathname.endsWith(`/commits/${privateMergeSha}`))
-        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+        return new Response(null, { status: privateStatus })
       return new Response('not found', { status: 404 })
     })
 
@@ -5331,7 +5387,46 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(matchedRes.status).toBe(201)
 
-    // Private repo (404 without App token) or Cloudflare egress IP rate-limit (403) on a standalone
+    for (const failure of ['timeout', 'oversize', 'rate-limit'] as const) {
+      publicFailure = failure
+      const retry = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: `job-r8-${failure}`,
+          repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: forgedHeadSha },
+        })),
+      })
+      expect(retry.status, failure).toBe(502)
+      expect(retry.headers.get('retry-after')).toBe(failure === 'rate-limit' ? '90' : '5')
+      if (failure === 'rate-limit')
+        continue
+      fallbackAvailable = true
+      const recovered = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: `job-r8-recovered-${failure}`,
+          repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: realPrHeadSha },
+        })),
+      })
+      expect(recovered.status).toBe(201)
+      fallbackAvailable = false
+    }
+
+    publicFailure = 'not-found'
+    fallbackAvailable = true
+    const mismatch = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r8-secondary-mismatch',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: forgedHeadSha },
+      })),
+    })
+    expect(mismatch.status).toBe(403)
+
+    // Private repo (404 or 403 without App access) on a standalone
     // single-tenant allowlisted relay: signed OIDC `refs/pull/<N>/merge` + 40-char `sha` is accepted (201),
     // while explicit parent mismatch (tested above) and multi-tenant / App-configured relays still fail closed (403).
     const privateJwt = await signOidc({
@@ -5344,15 +5439,17 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       sha: privateMergeSha,
       run_id: '811',
     })
-    const privateDiffRes = await h.fetch('/v1/jobs', {
-      method: 'POST',
-      headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
-      body: JSON.stringify(makeJobSpec({
-        id: 'job-r8-private-standalone-allow',
-        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: realPrHeadSha },
-      })),
-    })
-    expect(privateDiffRes.status).toBe(201)
+    for (privateStatus of [403, 404]) {
+      const privateDiffRes = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: `job-r8-private-standalone-allow-${privateStatus}`,
+          repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: realPrHeadSha },
+        })),
+      })
+      expect(privateDiffRes.status).toBe(201)
+    }
 
     // Wrong PR number in OIDC ref still fails closed (403) even when commit lookup is 404.
     const privateWrongRefRes = await h.fetch('/v1/jobs', {
@@ -6105,6 +6202,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     )
     const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
     const kid = 'kid-r10-oidc'
+    let rateLimited = false
 
     const baseSha = '1'.repeat(40)
     const prHeadSha = '2'.repeat(40)
@@ -6133,6 +6231,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         })
       }
       if (url.pathname.endsWith(`/repos/pub-org/app/commits/${mergeSha}`)) {
+        if (rateLimited)
+          return new Response(null, { status: 403, headers: { 'retry-after': '120' } })
         return new Response(JSON.stringify({
           sha: mergeSha,
           parents: [{ sha: baseSha }, { sha: prHeadSha }],
@@ -6188,6 +6288,18 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       })),
     })
     expect(pubBad.status).toBe(403)
+
+    rateLimited = true
+    const retryLater = await mt.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${pubJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r10-mt-limited',
+        repo: { owner: 'pub-org', name: 'app', prNumber: 151, headSha: prHeadSha },
+      })),
+    })
+    expect(retryLater.status).toBe(502)
+    expect(retryLater.headers.get('retry-after')).toBe('120')
 
     // 2b. Standalone single-tenant pull_request_target without App auth:
     // explicit head mismatch (PR #152 with wrong headSha) fails closed (403), while valid PR #152 succeeds (201),

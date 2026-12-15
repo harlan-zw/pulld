@@ -116,9 +116,226 @@ function makeRelayFetch() {
 
 describe('pulld action v1', () => {
   it.each([
+    'empty',
+    'unstructured',
+    'different PR',
+    'failed',
+    'diagnostic',
+    'mixed empty',
+    'mixed failed',
+    'mixed comment',
+    'mixed narrowed',
+    'mixed replies',
+    'mixed labels',
+    'mixed merge',
+    'mixed patch',
+    'mixed update',
+  ] as const)('fails an incomplete PR review (%s) and keeps the previous SHA', async (scenario) => {
+    const mixed = scenario.startsWith('mixed')
+    const extra = new Map<string, SafeOutputProposal['type']>([
+      ['mixed replies', 'reply_review_comment'],
+      ['mixed labels', 'set_labels'],
+      ['mixed merge', 'enable_auto_merge'],
+      ['mixed patch', 'propose_patch'],
+      ['mixed update', 'update_pr'],
+    ]).get(scenario)
+    let conclusion: string | undefined
+    const relay = makeRelayFetch()
+    const headSha = 'a'.repeat(40)
+    const previousSha = 'b'.repeat(40)
+    let body = `<!-- pulld:overview:pr-42 -->\n<!-- pulld:reviewed-sha:${previousSha} -->\n🟢 **Ready**`
+    const comment = () => ({ id: 73, body, user: { login: 'github-actions[bot]', type: 'Bot' } })
+    const result = await runAction({
+      repository: 'owner/repo',
+      headSha,
+      trigger: 'pr_review',
+      prNumber: 42,
+      prompt: 'Review PR #42.',
+      eventName: 'pull_request',
+      trustTier: extra && extra !== 'reply_review_comment' ? 'trusted' : 'untrusted',
+      allowedOutputs: mixed ? ['post_review', 'comment', ...(extra ? [extra] : [])] : ['post_review'],
+      ...(mixed
+        ? {
+            appAuth: {
+              appId: 42,
+              token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+              identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+              invalidate: () => {},
+            },
+          }
+        : {}),
+      relayUrl: 'https://relay.pulld.dev',
+      relayToken: 'relay-token',
+      githubToken: 'gh-token',
+      skipSnapshot: true,
+      dedicatedSecurityPass: false,
+      privateDetails: ['private-fixture-dir'],
+      onLog: () => {},
+      fetch: async (input, init) => {
+        const url = new URL(String(input))
+        if (scenario === 'mixed narrowed' && url.pathname === '/v1/jobs') {
+          await relay.fetchFn(input, init)
+          return Response.json({ id: relay.getJobId(), allowedOutputs: ['comment'] }, { status: 201 })
+        }
+        if (url.hostname === 'relay.pulld.dev')
+          return relay.fetchFn(input, init)
+        if (url.pathname.endsWith('/check-runs') && init?.method === 'POST')
+          return Response.json({ id: 912 }, { status: 201 })
+        if (url.pathname.endsWith('/check-runs/912') && init?.method === 'PATCH') {
+          conclusion = JSON.parse(String(init.body)).conclusion ?? conclusion
+          return Response.json({ id: 912 })
+        }
+        if (url.pathname.endsWith('/pulls/42/files'))
+          return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
+        if (url.pathname.endsWith('/issues/42/comments'))
+          return Response.json([comment()])
+        if (url.pathname.endsWith('/issues/comments/73')) {
+          if (init?.method === 'PATCH')
+            body = JSON.parse(String(init.body)).body
+          return Response.json(comment())
+        }
+        return Response.json([])
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = relay.getJobId()
+          if (scenario === 'mixed comment') {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'comment', target: 'pr', number: 42, body: 'Missing verdict' },
+              },
+            })
+          }
+          if (scenario === 'diagnostic') {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'report_harness_issue', category: 'sandbox', summary: 'Missing tool in private-fixture-dir' },
+              },
+            })
+          }
+          if (scenario === 'unstructured' || scenario === 'different PR') {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: {
+                  type: 'post_review',
+                  event: 'COMMENT',
+                  body: 'Looks good',
+                  comments: [],
+                  ...(scenario === 'different PR' ? { prNumber: 43, findings: [] } : { prNumber: 42 }),
+                },
+              },
+            })
+          }
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: scenario.endsWith('failed') ? 'failed' : 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(result, result._tag === 'Err' ? result.error.message : undefined).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true, published: [] } })
+    if (mixed)
+      expect(conclusion).toBe('failure')
+    expect(body).toContain('Review incomplete')
+    if (scenario === 'diagnostic') {
+      expect(result).toMatchObject({ value: { proposals: [{ type: 'report_harness_issue', summary: expect.stringContaining('Missing tool') }] } })
+      expect(JSON.stringify(result)).not.toContain('private-fixture-dir')
+    }
+    expect(body).toContain('Re-run the workflow')
+    expect(body).toContain(`pulld:reviewed-sha:${previousSha}`)
+    expect(body).not.toContain(`pulld:reviewed-sha:${headSha}`)
+  })
+
+  it.each([
+    ['same repository', 'Owner/Repo', false],
+    ['external repository', 'other/repo', true],
+    ['unknown repository', null, false],
+  ] as const)('uses head identity on untrusted reviews from %s', async (_scenario, fullName, isFork) => {
+    const relay = makeRelayFetch()
+    const headSha = 'a'.repeat(40)
+    const head = { sha: headSha, repo: fullName ? { full_name: fullName } : null }
+    const pr = { number: 42, state: 'open', head, base: { ref: 'main', sha: 'b'.repeat(40) } }
+    let overview = ''
+    const result = await runAction({
+      repository: 'owner/repo',
+      headSha,
+      eventName: 'pull_request',
+      eventPayload: { action: 'opened', pull_request: pr, repository: { full_name: 'owner/repo' } },
+      trustTier: 'untrusted',
+      allowedOutputs: ['post_review'],
+      relayUrl: 'https://relay.pulld.dev',
+      relayToken: 'relay-token',
+      githubToken: 'gh-token',
+      skipSnapshot: true,
+      postWorkingComment: false,
+      dedicatedSecurityPass: false,
+      onLog: () => {},
+      fetch: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.hostname === 'relay.pulld.dev')
+          return relay.fetchFn(input, init)
+        if (url.pathname.endsWith('/pulls/42/files'))
+          return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
+        if (url.pathname.endsWith('/pulls/42'))
+          return Response.json(pr)
+        if (url.pathname.endsWith('/issues/42/comments') && init?.method === 'POST') {
+          overview = JSON.parse(String(init.body)).body
+          return Response.json({ id: 42 }, { status: 201 })
+        }
+        return Response.json([])
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = relay.getJobId()
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: 75 },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'succeeded' } })
+    expect(overview).toContain('**Review**')
+    expect(/fork/i.test(overview)).toBe(isFork)
+  })
+
+  it.each([
     ['clean', 'passed', 'ready'],
     ['delicate', 'passed', 'needs-review'],
     ['rejected', 'passed', 'blocked'],
+    ['changes requested', 'passed', 'blocked'],
+    ['later clean round', 'passed', 'blocked'],
+    ['reuse blocked', 'passed', 'blocked'],
+    ['reuse blocked', 'without App', 'blocked'],
     ['clean', 'failed', 'blocked'],
     ['clean', 'missing', 'working'],
     ['clean', 'settling', 'ready'],
@@ -161,7 +378,10 @@ describe('pulld action v1', () => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
-    const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
+    const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
+    const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round'
+    const withApp = veto && ci !== 'without App'
+    let checkConclusion: string | undefined
     let mergeSha = 'c'.repeat(40)
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
     const base = { ref: 'main', sha: 'b'.repeat(40) }
@@ -175,7 +395,7 @@ describe('pulld action v1', () => {
       base.sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
     }
     let overview = reused
-      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [] })
+      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [], changesRequested: veto })
       : ''
     let liveHead = sha
     const supersede = () => {
@@ -192,6 +412,10 @@ describe('pulld action v1', () => {
       const path = url.pathname.replace('/repos/owner/repo', '')
       const method = init?.method ?? 'GET'
       const body = JSON.parse(String(init?.body ?? '{}'))
+      if (withApp && (path === '/check-runs' || path === '/check-runs/123') && method !== 'GET') {
+        checkConclusion = body.conclusion ?? checkConclusion
+        return Response.json({ id: 123 }, { status: method === 'POST' ? 201 : 200 })
+      }
       if (url.hostname === 'relay.pulld.dev')
         return relay.fetchFn(input, init)
       if (path === '/pulls/47') {
@@ -310,6 +534,16 @@ describe('pulld action v1', () => {
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
+        ...(withApp
+          ? {
+              appAuth: {
+                appId: 88,
+                token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+                identity: async () => ok({ id: 88, slug: 'pulld-bot' }),
+                invalidate: () => {},
+              },
+            }
+          : {}),
         runUrl,
         ...(reused ? { eventName: 'pull_request' } : {}),
         ...(workspaceDir ? { workspaceDir, eventPayload: { action: 'reopened', pull_request: { base, head: { sha }, labels: ['pulld:auto-merge'] } } } : {}),
@@ -340,7 +574,7 @@ describe('pulld action v1', () => {
                   proposal: {
                     type: 'post_review',
                     prNumber: 47,
-                    event: 'COMMENT',
+                    event: veto ? 'REQUEST_CHANGES' : 'COMMENT',
                     body: '',
                     comments: [],
                     findings: [],
@@ -349,7 +583,20 @@ describe('pulld action v1', () => {
                 },
               })
             }
-            sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+            if (scenario === 'later clean round') {
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: {
+                  seq: 2,
+                  ts: 2,
+                  jobId,
+                  type: 'job.proposal',
+                  round: 2,
+                  proposal: { type: 'post_review', prNumber: 47, event: 'COMMENT', body: '', comments: [], findings: [] },
+                },
+              })
+            }
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
           })
           return sock
         },
@@ -359,7 +606,11 @@ describe('pulld action v1', () => {
         await vi.advanceTimersByTimeAsync(60_000)
       }
       expect((await action)._tag).toBe(scenario === 'publish failed' ? 'Err' : 'Ok')
-      if (scenario === 'already reviewed' || scenario === 'missing files')
+      if (veto)
+        expect(await action).toMatchObject({ value: { shouldFail: true } })
+      if (withApp)
+        expect(checkConclusion).toBe('failure')
+      if (scenario === 'already reviewed' || scenario === 'missing files' || scenario === 'reuse blocked')
         expect(relay.getJobId()).toBe('')
       else if (scenario === 'fork')
         expect(writes).toEqual(['remove pulld:ready'])
@@ -1645,7 +1896,7 @@ describe('pulld action v1', () => {
     expect(registeredPrompt).toBe('Review this pull request diff for bugs.')
     expect(postedOverviewBody).toContain('🟠 **Blocked** · 1 issue to fix before merge')
     expect(postedOverviewBody).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
-    expect(postedOverviewBody).toContain('<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · `@pulld repair` · a person merges</sub>')
+    expect(postedOverviewBody).toContain('<sub>Automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · `@pulld repair` · a person merges</sub>')
     expect(postedReviewBody).toMatchObject({ commit_id: headSha, event: 'COMMENT', body: '' })
   })
 
@@ -1944,6 +2195,7 @@ describe('pulld action v1', () => {
             body: [
               '<!-- pulld:overview:pr-77 -->',
               `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+              `<!-- pulld:reviewed-base-sha:${mainBaseSha77} -->`,
               '🟠 **Blocked** · 1 issue to fix before merge',
               '',
               '<sub>pulld automated review</sub>',
@@ -3994,7 +4246,7 @@ describe('pulld action v1', () => {
     // Empty incremental diff (headSha === lastReviewedSha) must not add incremental review prompt note
     expect(registeredPrompt).not.toContain('Incremental review:')
 
-    // 2. Succeeded job with 0 proposals updates working comment to Skipped (not stuck on Reviewing)
+    // 2. An empty review keeps the last reviewed commit.
     patchedComments.length = 0
     const zeroProposalRes = await runAction({
       relayUrl: 'https://relay.pulld.dev',
@@ -4019,8 +4271,8 @@ describe('pulld action v1', () => {
         return sock
       },
     })
-    expect(zeroProposalRes._tag).toBe('Ok')
-    expect(patchedComments[1]).toContain('⚪ **Skipped**')
+    expect(zeroProposalRes).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
+    expect(patchedComments[1]).toContain('🔴 **Review incomplete**')
 
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))
@@ -5975,6 +6227,115 @@ describe('pulld action v1', () => {
     expect(submittedJobs[1]?.allowedOutputs).toEqual(['propose_patch', 'comment'])
   })
 
+  describe('relay registration retry', () => {
+    const options = {
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'sample/delivery',
+      headSha: 'a'.repeat(40),
+      prompt: 'Review changes.',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+    }
+    function unavailable(seconds = '5', code = 'github_unavailable', status = 502) {
+      return Response.json({ ok: false, error: { code, message: 'Try later.' } }, {
+        status,
+        headers: seconds ? { 'retry-after': seconds } : {},
+      })
+    }
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('waits the requested delay and submits the identical job once more', async () => {
+      vi.useFakeTimers()
+      const attempts: string[] = []
+      const result = runAction({
+        ...options,
+        fetch: async (_url, init) => {
+          attempts.push(String(init?.body))
+          return attempts.length === 1 ? unavailable() : Response.json({}, { status: 503 })
+        },
+      })
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(attempts).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(attempts).toEqual([attempts[0], attempts[0]])
+      expect(await result).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
+    })
+
+    it('keeps listening to a submitted registration after the retry window closes', async () => {
+      const result = await runAction({
+        ...options,
+        timeoutSec: 0.01,
+        fetch: async (_url, init) => {
+          await new Promise(resolve => setTimeout(resolve, 50))
+          init?.signal?.throwIfAborted()
+          return Response.json({}, { status: 503 })
+        },
+      })
+      expect(result).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
+    })
+
+    it('fails after one retry if GitHub stays unavailable', async () => {
+      vi.useFakeTimers()
+      const register = vi.fn(async () => unavailable())
+      let conclusion: string | undefined
+      const result = runAction({
+        ...options,
+        trigger: 'pr_review',
+        prNumber: 42,
+        appAuth: {
+          appId: 42,
+          token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+          identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+          invalidate: () => {},
+        },
+        fetch: async (input, init) => {
+          const path = new URL(String(input)).pathname
+          if (path === '/v1/jobs')
+            return register()
+          if (path.endsWith('/check-runs') && init?.method === 'POST')
+            return Response.json({ id: 42 }, { status: 201 })
+          if (path.endsWith('/check-runs/42') && init?.method === 'PATCH')
+            conclusion = JSON.parse(String(init.body)).conclusion ?? conclusion
+          return Response.json([])
+        },
+      })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(register).toHaveBeenCalledTimes(2)
+      expect(await result).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient', message: expect.stringContaining('[github_unavailable]') } })
+      expect(conclusion).toBe('failure')
+    })
+
+    it.each([
+      { seconds: '5', code: 'different_error' },
+      { seconds: '5', status: 403 },
+      { seconds: '' },
+      { seconds: '5.5' },
+      { seconds: '31' },
+      { seconds: '5', timeoutSec: 3 },
+    ])('does not retry unrelated or out-of-budget responses %j', async ({ seconds, code, status, timeoutSec }) => {
+      vi.useFakeTimers()
+      const fetch = vi.fn(async () => unavailable(seconds, code, status))
+      const result = runAction({ ...options, fetch, timeoutSec: timeoutSec ?? 900 })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect((await result)._tag).toBe('Err')
+    })
+
+    it('stops during the retry delay when cancelled', async () => {
+      vi.useFakeTimers()
+      const controller = new AbortController()
+      const fetch = vi.fn(async () => unavailable())
+      const result = runAction({ ...options, fetch, signal: controller.signal })
+      await vi.advanceTimersByTimeAsync(500)
+      controller.abort()
+      expect(await result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/cancelled/i) } })
+      expect(fetch).toHaveBeenCalledOnce()
+    })
+  })
+
   it('surfaces scrubbed relay HTTP error details on job registration and snapshot upload, falling back cleanly on non-JSON', async () => {
     const wsDir = await mkdtemp(join(tmpdir(), 'pulld-relay-err-'))
     tempDirs.push(wsDir)
@@ -6086,7 +6447,7 @@ describe('pulld action v1', () => {
     }
   })
 
-  it('short-circuits automatic pr_review on dist/action.mjs and ignorePaths-only commits with zero daemon wake', async () => {
+  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base', 'Blocked before dismissal'])('checks the base before reusing %s on ignored files', async (verdict) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
     tempDirs.push(repoDir)
 
@@ -6103,6 +6464,9 @@ describe('pulld action v1', () => {
     await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
 
     await execFileAsync('git', ['checkout', '-b', 'feat/rebuild-only'], { cwd: repoDir })
+    const oldBase = verdict === 'Blocked on old base'
+    const dismissed = verdict === 'Blocked before dismissal'
+    const reviewedBase = oldBase ? 'c'.repeat(40) : (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
     await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
     await execFileAsync('git', ['commit', '-am', 'feat: bump version'], { cwd: repoDir })
     const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
@@ -6148,8 +6512,16 @@ describe('pulld action v1', () => {
         return new Response(JSON.stringify([{
           id: 9101,
           user: { login: 'github-actions[bot]' },
-          body: `<!-- pulld:overview:pr-91 -->\n<!-- pulld:reviewed-sha:${reviewedSha} -->\n🟢 **Ready**\n\n<sub>pulld automated review</sub>`,
-        }]), { status: 200 })
+          body: [
+            '<!-- pulld:overview:pr-91 -->',
+            `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+            `<!-- pulld:reviewed-base-sha:${reviewedBase} -->`,
+            verdict === 'Review incomplete'
+              ? '🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · changes requested</sub>'
+              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : verdict}** · V65`,
+            '<sub>pulld automated review</sub>',
+          ].join('\n'),
+        }, ...(dismissed ? [{ id: 9102, user: { login: 'github-actions[bot]' }, body: formatDismissedMarker('f'.repeat(64)) }] : [])]), { status: 200 })
       }
       if (method === 'GET' && url.includes('/pulls/91/comments'))
         return new Response(JSON.stringify([]), { status: 200 })
@@ -6179,11 +6551,12 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
 
-    expect(res._tag).toBe('Ok')
-    if (res._tag === 'Ok') {
-      expect(res.value.status).toBe('neutral')
-      expect(res.value.neutralReason).toBe('no_op')
+    if (oldBase || dismissed) {
+      expect(relayCalled).toBe(true)
+      expect(checkRunBodies).not.toContainEqual(expect.objectContaining({ conclusion: 'failure' }))
+      return
     }
+    expect(res).toMatchObject({ _tag: 'Ok', value: { shouldFail: verdict !== 'Ready' } })
     expect(relayCalled).toBe(false)
     expect(overviewPatched).toBe(false)
     expect(checkRunBodies).toHaveLength(1)
@@ -6191,14 +6564,14 @@ describe('pulld action v1', () => {
       name: 'pulld / review',
       head_sha: headSha,
       status: 'completed',
-      conclusion: 'neutral',
+      conclusion: verdict === 'Ready' ? 'neutral' : 'failure',
       output: {
-        title: 'No reviewable changes since last review',
+        title: verdict === 'Ready' ? 'No reviewable changes since last review' : 'Changes needed',
       },
     })
   })
 
-  it('sets neutral Skipped Check Run when pr_review emits 0 post_review outputs, reflects riskFlag title, and appends usage telemetry', async () => {
+  it('fails incomplete reviews, reflects the risk flag and includes usage in checks', async () => {
     const mockAppAuth = {
       appId: 92,
       token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
@@ -6206,7 +6579,7 @@ describe('pulld action v1', () => {
       invalidate: vi.fn(),
     }
 
-    // Case 1: pr_review succeeded with 0 post_review outputs -> neutral Skipped + usage telemetry
+    // An empty review still reports usage.
     const skippedCheckPatches: Array<Record<string, unknown>> = []
     const fetchSkipped = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -6269,16 +6642,16 @@ describe('pulld action v1', () => {
     expect(skippedCheckPatches).toHaveLength(1)
     expect(skippedCheckPatches[0]).toMatchObject({
       status: 'completed',
-      conclusion: 'neutral',
+      conclusion: 'failure',
       output: {
-        title: 'Skipped',
+        title: 'Review incomplete',
       },
     })
     const skippedSummary = String((skippedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
     expect(skippedSummary).toContain('claude (claude-opus-5-5)')
     expect(skippedSummary).toContain('1200 in / 300 out ($0.0425)')
 
-    // Case 1b: pr_review with raw pulld-proposals comment proposal or malformed log -> suppresses PR comment and emits neutral Skipped diagnostic
+    // A malformed review keeps the diagnostic and suppresses the raw proposal.
     const malformedCheckPatches: Array<Record<string, unknown>> = []
     const malformedCommentPosts: string[] = []
     const fetchMalformed = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -6360,9 +6733,9 @@ describe('pulld action v1', () => {
     expect(malformedCheckPatches).toHaveLength(1)
     expect(malformedCheckPatches[0]).toMatchObject({
       status: 'completed',
-      conclusion: 'neutral',
+      conclusion: 'failure',
       output: {
-        title: 'Skipped',
+        title: 'Review incomplete',
       },
     })
     const malformedSummary = String((malformedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
@@ -8872,7 +9245,7 @@ export default async function () {
       expect(liveCommentBody).toContain('🟢 **Ready**')
     }
     else {
-      expect(commentEdits).toEqual([expect.stringContaining('review produced no output')])
+      expect(commentEdits).toEqual([expect.stringContaining('Review incomplete')])
     }
     if (hasApp)
       expect(checkProgress).toEqual(expect.arrayContaining([expect.stringContaining('Claimed by claude')]))

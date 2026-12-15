@@ -180,7 +180,7 @@ describe('renderCanonicalReviewComment', () => {
     expect(lines[2]).toBe('<!-- pulld:reviewed-base:main -->')
     expect(lines[3]).toBe('🟢 **Ready**')
     expect(rendered).toContain(`No issues found in [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}).`)
-    expect(rendered).toContain('<sub>pulld automated review · `claude` · a person merges</sub>')
+    expect(rendered).toContain('<sub>Automated review · `claude` · a person merges</sub>')
     expect(rendered).not.toContain('<details>')
     expect(rendered).not.toMatch(/\bV\d+\b/)
     assertNoForbiddenDashes(rendered)
@@ -197,7 +197,7 @@ describe('renderCanonicalReviewComment', () => {
       policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
     })
     expect(withRunUrl).toContain(
-      '<sub>pulld automated review · `claude` · `claude-opus-5-5` · [run logs](https://github.com/harlan-zw/pulld/actions/runs/987654) · [AI policy](https://harlanzw.com/blog/ai-in-open-source) · a person merges</sub>',
+      '<sub>Automated review · `claude` · `claude-opus-5-5` · [run logs](https://github.com/harlan-zw/pulld/actions/runs/987654) · [AI policy](https://harlanzw.com/blog/ai-in-open-source) · a person merges</sub>',
     )
     assertNoForbiddenDashes(withRunUrl)
   })
@@ -585,7 +585,7 @@ describe('renderCanonicalReviewComment', () => {
     })
 
     expect(rendered.length).toBeLessThan(GITHUB_BODY_LIMIT)
-    expect(rendered).toContain('<sub>pulld automated review · `claude` · a person merges</sub>')
+    expect(rendered).toContain('<sub>Automated review · `claude` · a person merges</sub>')
     assertNoForbiddenDashes(rendered)
   })
 })
@@ -647,7 +647,7 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
     expect(legacy).toContain(formatOverviewMarker(12))
     expect(legacy).toContain(`🟠 **Changes needed** · [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA})`)
     expect(legacy).toContain('Please fix the null dereference in parser.')
-    expect(legacy).toContain('<sub>pulld automated review · `claude` · a person merges</sub>')
+    expect(legacy).toContain('<sub>Automated review · `claude` · a person merges</sub>')
     assertNoForbiddenDashes(legacy)
   })
 
@@ -1082,7 +1082,7 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     const followUpIdx = rendered.indexOf('<details><summary><b>1 follow-up</b>')
     const lowPriorityIdx = rendered.indexOf('<sub>1 low-priority note not shown.</sub>')
     const breakdownIdx = rendered.indexOf('<details><summary>Score breakdown</summary>')
-    const footerIdx = rendered.indexOf('<sub>pulld automated review')
+    const footerIdx = rendered.indexOf('<sub>Automated review')
 
     expect(followUpIdx).toBeGreaterThan(-1)
     expect(lowPriorityIdx).toBeGreaterThan(followUpIdx)

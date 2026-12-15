@@ -8,7 +8,8 @@ import { join } from 'node:path'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
+import { finishAssistantTurn } from './review.ts'
 
 export interface AgyDriverOptions {
   binary?: string
@@ -413,8 +414,11 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
         const parsedUsage = parseAgyUsage(resultPayload)
         if (parsedUsage)
           usage = parsedUsage
-        if (typeof resultPayload.response === 'string')
+        if (typeof resultPayload.response === 'string') {
+          if (responseText)
+            textParts.push(responseText)
           responseText = resultPayload.response
+        }
         if (resultPayload.is_error === true || typeof resultPayload.status !== 'string' || resultPayload.status.trim().toUpperCase() !== 'SUCCESS') {
           isError = true
           if (typeof resultPayload.response === 'string' && resultPayload.response.trim().length > 0)
@@ -576,15 +580,12 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       })
     }
 
-    const finalText = (responseText && responseText.trim().length > 0 ? responseText : textParts.join('')).trim()
-    const proposals = await extractDriverTurnProposals(ctx, finalText)
-
-    return ok({
+    const streamedText = textParts.join('').trim()
+    return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
-      proposals,
-      finalText,
+      finalText: responseText?.trim() || streamedText,
       ...(usage !== undefined ? { usage } : {}),
-    })
+    }, [streamedText])
   }
 
   return {

@@ -57,6 +57,16 @@ class MockActionSocket implements ActionWebSocket {
   }
 }
 
+it('requires a known mismatch before calling a restricted review a fork', () => {
+  const repository = { full_name: 'owner/repo', id: 100 }
+  const unknown = extractEventMetadata({ repository, pull_request: { number: 1, head: { repo: null } } })
+  expect(unknown.isFork).toBeUndefined()
+  expect(unknown.requiresUntrustedTier).toBe(true)
+  const different = extractEventMetadata({ repository, pull_request: { number: 1, head: { repo: { id: 101 } } } })
+  expect(different.isFork).toBe(true)
+  expect(different.requiresUntrustedTier).toBe(true)
+})
+
 describe('check_run.rerequested routing', () => {
   it('routes rerequested pulld check runs and ignores non-pulld or non-rerequested events', () => {
     expect(ZERO_TOUCH_EVENTS.has('check_run')).toBe(true)
@@ -961,6 +971,32 @@ describe('report_harness_issue handling in runAction', () => {
       expect(res.value.shouldFail).toBe(true)
       expect(res.value.message).toContain('cannot run untrusted jobs for backend "codex"')
     }
+  })
+
+  it.each([[], [{ summary: 'Nit', proof: 'Extra space', severity: 'low' as const, confidence: 60 }]].map(findings => ({ findings })))('honors a request for changes without blocking findings (case %$)', ({ findings }) => {
+    const review: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+      type: 'post_review',
+      prNumber: 7,
+      event: 'REQUEST_CHANGES',
+      body: '',
+      comments: [],
+      findings,
+      value: 94,
+    }
+    const input = {
+      floor: evaluateMergeRiskFloor([
+        { path: 'docs/guide.md', status: 'modified', additions: 1, deletions: 0, previousFilename: null },
+      ], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk),
+      trustTier: 'trusted' as const,
+      dismissedFingerprints: new Set<string>(),
+      repoConfig: { ...defaultRepoPulldConfig(), autoMerge: true },
+      ciStatus: 'passed' as const,
+    }
+    expect(evaluatePostReviewGovernance({ ...input, postReview: { ...review, event: 'COMMENT' } }).autoMergeAllowed).toBe(true)
+    const decision = evaluatePostReviewGovernance({ ...input, postReview: review })
+    expect(decision.autoMergeAllowed).toBe(false)
+    expect(decision.assessment?.verdict).toBe('Blocked')
+    expect(hasBlockingReviewOutcome([review])).toBe(true)
   })
 
   it('decouples continuous high value (>= 90) from Delicate/auto-merge denial, enforces low-value and zero-value gates, and consolidates multi-pass value cleanly', async () => {

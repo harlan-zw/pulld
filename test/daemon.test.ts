@@ -86,7 +86,7 @@ function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
     trustTier: 'trusted',
     prompt: 'Fix the failing unit test.',
     backend: 'claude',
-    allowedOutputs: ['comment', 'post_review', 'propose_patch'],
+    allowedOutputs: ['comment', 'propose_patch'],
     limits: {
       timeoutSec: 30,
       maxVerifyRounds: 2,
@@ -735,6 +735,225 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each([
+    { first: '{"proposals":[]}', recover: true },
+    { first: '```pulld-proposals\n{"proposals":[]}\n```', recover: true },
+    { first: '~~~pulld-proposals\n{ "proposals" : [ ] }\n~~~', recover: true },
+    { first: '  ', recover: false },
+    { first: '', recover: false },
+    { first: '{"proposals": []}', recover: false, rateLimit: true },
+    { first: 'A maintainer must choose the refund policy.', recover: false, interrupted: true },
+    { first: '', recover: false, usedTool: true },
+  ])('requires one complete review for the assigned PR before publishing ($first)', async ({ first, recover, rateLimit, interrupted, usedTool }) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const attempts: DriverRunContext[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        attempts.push(ctx)
+        const usage = { inputTokens: 3, outputTokens: 2, costUsd: null }
+        if (rateLimit && attempts.length === 2)
+          return err({ _tag: 'Capacity', message: 'Rate limited on retry.', usage })
+        const finalText = attempts.length === 1 || !recover
+          ? first
+          : '{"proposals":[{"type":"post_review","event":"REQUEST_CHANGES","prNumber":7,"findings":[]}]}'
+        ctx.onEvent({ type: 'agent.log', stream: 'text', summary: finalText.replace(/[\r\n]+/g, ' ') })
+        if (usedTool)
+          ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: 'Ran build script.' })
+        if (interrupted)
+          return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', usage })
+        return ok({ finalText, proposals: [], usage })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-review',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'codex'] },
+      drivers: [driver, { ...driver, id: 'codex', probe: async () => ({ kind: 'codex', id: 'codex', ready: true }) }],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
+      })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(attempts).toHaveLength(interrupted || usedTool ? 1 : 2)
+      const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+      const proposals = events.filter(e => e.type === 'job.proposal')
+      expect(proposals.map(e => e.proposal)).toMatchObject(recover
+        ? [{ type: 'post_review', prNumber: 7, event: 'REQUEST_CHANGES', findings: [] }]
+        : [])
+      expect(events.find(e => e.type === 'job.completed')).toMatchObject({
+        status: recover ? 'succeeded' : 'failed',
+        usage: interrupted || usedTool ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
+      })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it.each(['budget', 'incomplete', 'recovered', 'with comments', 'disabled comments', 'raw comments', 'prior comment', 'recovered with comments', 'prose', 'backticks', 'stream only', 'stream before empty'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const mixed = scenario === 'with comments' || scenario === 'recovered with comments'
+    const recover = scenario === 'recovered with comments' || scenario === 'recovered' || scenario === 'prose' || scenario === 'backticks'
+    const feedback = scenario === 'with comments' || scenario === 'disabled comments' || scenario === 'raw comments' || scenario === 'prior comment'
+    const streamed = scenario === 'stream only' || scenario === 'stream before empty'
+    const retry = scenario !== 'budget' && !feedback && !streamed
+    let attempts = 0
+    const priorWrites: boolean[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (context) => {
+        attempts++
+        const marker = join(context.sandbox.workspaceDir, 'discarded-turn.txt')
+        priorWrites.push(existsSync(marker))
+        if (attempts === 1) {
+          await writeFile(marker, 'first response')
+          const comment = { type: 'comment', target: 'pr', number: 7, body: 'Approval requires a product decision.' } as const
+          if (streamed)
+            context.onEvent({ type: 'agent.log', stream: 'text', summary: comment.body })
+          if (scenario === 'stream before empty')
+            context.onEvent({ type: 'agent.log', stream: 'text', summary: '{"proposals":[]}' })
+          const raw = scenario === 'raw comments' || scenario === 'prior comment'
+          const finalText = raw ? JSON.stringify({ proposals: [comment] }) : scenario === 'stream before empty' ? '{"proposals":[]}' : ''
+          return ok({
+            finalText: scenario === 'prior comment' ? `${finalText}\n{"proposals":[]}` : finalText,
+            proposals: [
+              { type: 'report_harness_issue', category: 'sandbox', summary: 'Missing tool in private-fixture-dir' },
+              ...(!raw && feedback ? [comment] : []),
+            ],
+          })
+        }
+        if (!recover && !feedback)
+          return ok({ finalText: '', proposals: [] })
+        if (scenario === 'prose' || scenario === 'backticks') {
+          const body = scenario === 'backticks' ? 'The sample uses ``` for Markdown.' : ''
+          const review = { type: 'post_review', prNumber: 7, event: 'COMMENT', body, findings: [] }
+          const preamble = scenario === 'prose' ? 'The schema uses {"count": 5} and "type": "post_review".' : ''
+          const finalText = [preamble, '```pulld-proposals', JSON.stringify({ proposals: [review] }), '```'].join('\n')
+          return ok({ finalText, proposals: [] })
+        }
+        return ok({
+          finalText: '',
+          proposals: [
+            { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] },
+            { type: 'comment', target: 'pr', number: 7, body: 'Verified note' },
+          ],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-diagnostics',
+      profile: { ...DEFAULT_DAEMON_PROFILE, privateDetails: ['private-fixture-dir'] },
+      drivers: [driver],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          allowedOutputs: mixed ? ['comment', 'post_review'] : ['post_review'],
+          limits: { timeoutSec: 30, ...(scenario === 'budget' ? { maxTurns: 4 } : {}) },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+      const proposals = events.flatMap(e => e.type === 'job.proposal' ? [e.proposal] : [])
+      expect(attempts).toBe(retry ? 2 : 1)
+      if (streamed)
+        expect(events.filter(e => e.type === 'agent.log' && e.summary === 'Approval requires a product decision.')).toHaveLength(1)
+      expect(priorWrites).toEqual(retry ? [false, false] : [false])
+      expect(proposals.map(p => p.type)).toEqual(['report_harness_issue', ...(recover ? ['post_review'] : []), ...(recover && mixed ? ['comment'] : [])])
+      expect(JSON.stringify(proposals)).not.toContain('private-fixture-dir')
+      expect(JSON.stringify(proposals)).not.toContain('Approval requires a product decision.')
+      expect(events.find(e => e.type === 'job.completed')?.status).toBe(recover ? 'succeeded' : 'failed')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it.each(['conflicting', 'missing', 'valid', 'typed', 'verification', 'empty optional fields'] as const)('checks the whole review before allowing writes (%s)', async (scenario) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const review = { type: 'post_review', event: 'COMMENT', prNumber: 7, findings: [], body: '', comments: [] } as const
+    const merge = { type: 'enable_auto_merge', prNumber: 7 } as const
+    const clean = ['```pulld-proposals', JSON.stringify({ proposals: [review, merge] }), '```'].join('\n')
+    const run = vi.fn<AgentDriver['run']>(async () => {
+      if (scenario === 'empty optional fields') {
+        const classification = {
+          risk: { level: 'low', reason: 'Local change.' },
+          architecture: { status: 'preserved', reason: 'No API changes.', invariantsChecked: [] },
+          decisions: { needsHuman: false, question: '', hasUnverifiedAssumptions: null },
+          breakGlass: null,
+        }
+        return ok({ finalText: JSON.stringify({ proposals: [{ ...review, classification }, merge] }), proposals: [] })
+      }
+      if (scenario === 'verification') {
+        return ok({
+          sessionId: 'fix-patch',
+          finalText: '',
+          proposals: [
+            { ...review, comments: [], findings: [] },
+            { type: 'propose_patch', title: 'Fix test', body: 'Fix', diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new' },
+          ],
+        })
+      }
+      if (scenario === 'missing')
+        return ok({ finalText: '{"proposals":[]}', proposals: [] })
+      if (scenario === 'conflicting')
+        return ok({ finalText: `${clean.replace('COMMENT', 'REQUEST_CHANGES')}\n${clean}`, proposals: [] })
+      if (scenario === 'typed')
+        return ok({ finalText: '', proposals: [{ ...review, comments: [], findings: [] }, merge] })
+      return ok({ finalText: clean, proposals: [] })
+    })
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-write-review',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run,
+        resume: async () => ok({ finalText: `${clean.replace('COMMENT', 'REQUEST_CHANGES')}\n${clean}`, proposals: [] }),
+      }],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const job = makeJob({ allowedOutputs: ['post_review', 'enable_auto_merge', 'propose_patch'] })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job })
+      if (scenario === 'verification') {
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.proposal'))
+        ws.receiveFromRelay({ _tag: 'JobVerifyFeedback', jobId: job.id, round: 1, passed: false, outputTail: 'Failed test.' })
+      }
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+      const valid = scenario === 'valid' || scenario === 'typed' || scenario === 'empty optional fields'
+      expect(run).toHaveBeenCalledOnce()
+      const expected = scenario === 'verification' ? ['post_review', 'propose_patch'] : valid ? ['post_review', 'enable_auto_merge'] : []
+      expect(events.flatMap(e => e.type === 'job.proposal' ? [e.proposal.type] : [])).toEqual(expected)
+      expect(events.find(e => e.type === 'job.completed')?.status).toBe(valid ? 'succeeded' : 'failed')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('suppresses fallback PR comment when finalText contains malformed or empty pulld-proposals JSON', async () => {
     const sockets: MockWebSocket[] = []
     let turnIndex = 0
@@ -779,6 +998,7 @@ describe('startPulldDaemon', () => {
           _tag: 'JobAssign',
           job: makeJob({
             id: jobId,
+            trigger: 'issue_comment',
             allowedOutputs: ['comment', 'post_review'],
             limits: { timeoutSec: 30, maxVerifyRounds: 0 },
           }),

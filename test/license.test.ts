@@ -16,7 +16,9 @@ import {
   DEFAULT_ATTRIBUTION_FOOTER,
   formatAttributionFooter,
   renderCanonicalReviewComment,
+  renderInlineFindingComment,
   renderLegacyReviewComment,
+  renderWorkingStatusComment,
 } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 
@@ -184,6 +186,27 @@ describe('offline Ed25519 license verification', () => {
 })
 
 describe('review summary attribution footer', () => {
+  it('signs each free summary once, without advertising in inline findings', () => {
+    const reviews = [
+      renderWorkingStatusComment({ prNumber: 12, headSha: 'b'.repeat(40) }),
+      renderWorkingStatusComment({ prNumber: 12, statusText: 'Waiting' }),
+      renderCanonicalReviewComment({ prNumber: 12, findings: [] }),
+      renderLegacyReviewComment({ prNumber: 12, event: 'COMMENT', body: 'Ready.' }),
+    ]
+    for (const body of reviews) {
+      expect(body.match(/href="https:\/\/pulld\.dev"/g)).toHaveLength(1)
+      expect(body.split('\n').at(-1)).toMatch(/mark-color\.svg.*<strong>pulldemon<\/strong>.*Automated review/)
+    }
+    const inline = renderInlineFindingComment({ summary: 'Check units', proof: 'Expected cents.', severity: 'high', confidence: 90 })
+    expect(inline).not.toContain('pulld.dev')
+  })
+
+  it('keeps licensed summaries free of promotion while a review is running', () => {
+    const body = renderWorkingStatusComment({ prNumber: 12, headSha: 'a'.repeat(40), hideBranding: true })
+    expect(body).not.toContain('pulld.dev')
+    expect(body).toContain('Automated review')
+  })
+
   it('renders default attribution footer unless suppressed or replaced by a white-label license', () => {
     expect(formatAttributionFooter()).toBe(DEFAULT_ATTRIBUTION_FOOTER)
     expect(formatAttributionFooter({ hideBranding: true })).toBe('')
@@ -198,7 +221,7 @@ describe('review summary attribution footer', () => {
       backend: 'claude',
     })
     expect(defaultRendered).toContain(DEFAULT_ATTRIBUTION_FOOTER)
-    expect(defaultRendered.endsWith(DEFAULT_ATTRIBUTION_FOOTER)).toBe(true)
+    expect(defaultRendered).not.toContain('Reviewed locally via')
 
     const suppressedRendered = renderCanonicalReviewComment({
       prNumber: 12,

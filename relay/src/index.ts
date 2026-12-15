@@ -23,8 +23,9 @@ import type {
 } from '../../src/protocol.ts'
 import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
+import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
-import type { WebhookJobRecord } from './webhook.ts'
+import type { MergeParentProof, WebhookJobRecord } from './webhook.ts'
 import { DurableObject } from 'cloudflare:workers'
 import {
   applyMergedPrOutcome,
@@ -93,7 +94,7 @@ export type {
 } from '../../src/protocol.ts'
 export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 
-export interface Env {
+export interface Env extends LicenseWebhookEnvLike {
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
   SNAPSHOTS?: R2Bucket
   PULLD_DAEMON_TOKEN?: string
@@ -129,10 +130,6 @@ export interface Env {
   PULLD_EXEC_WORKFLOW_FILE?: string
   PULLD_LICENSE_KEY?: string
   PULLD_LICENSE_PUBLIC_KEY?: string
-  PULLD_LICENSE_SIGNING_KEY?: string
-  PULLD_LICENSE_WEBHOOK_SECRET?: string
-  PULLD_LICENSE_DELIVERY_URL?: string
-  PULLD_LICENSE_DELIVERY_TOKEN?: string
 }
 
 type DaemonSocketAttachment
@@ -2700,7 +2697,7 @@ export class BridgeRelay extends DurableObject<Env> {
       const verifyPullRequestMergeCommitSecondParent = async (
         prNumber: number,
         mergeCommitSha: string,
-      ): Promise<'Verified' | 'Mismatch' | 'Unaccessible'> => {
+      ): Promise<MergeParentProof> => {
         if (appAuth) {
           const mergeCheck = await verifyLivePullRequestHead({
             repo: repoFull,
@@ -2712,19 +2709,16 @@ export class BridgeRelay extends DurableObject<Env> {
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
           if (mergeCheck._tag === 'Err')
-            return 'Unaccessible'
-          return mergeCheck.value.matches ? 'Verified' : 'Mismatch'
+            return { _tag: 'Unaccessible' }
+          return { _tag: 'Verified', matches: mergeCheck.value.matches }
         }
 
-        const publicParent = await verifyMergeCommitSecondParentPublic({
+        return verifyMergeCommitSecondParentPublic({
           repo: repoFull,
           mergeCommitSha,
           expectedHeadSha: spec.repo.headSha,
           ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
         })
-        if (publicParent._tag === 'Unaccessible')
-          return 'Unaccessible'
-        return publicParent.matches ? 'Verified' : 'Mismatch'
       }
 
       const verifySubmittedPrHead = async (
@@ -2796,10 +2790,15 @@ export class BridgeRelay extends DurableObject<Env> {
           spec.repo.prNumber,
           auth.value.identity.sha,
         )
-        if (
-          mergeParentCheck === 'Mismatch'
-          || (mergeParentCheck === 'Unaccessible' && !allowUnaccessibleStandaloneOidc)
-        ) {
+        if (mergeParentCheck._tag === 'Retry') {
+          return errorResponse(
+            502,
+            'github_unavailable',
+            `GitHub could not verify the merge commit. Retry in ${mergeParentCheck.retryAfterSec} seconds.`,
+            { 'retry-after': String(mergeParentCheck.retryAfterSec) },
+          )
+        }
+        if (mergeParentCheck._tag === 'Verified' ? !mergeParentCheck.matches : !allowUnaccessibleStandaloneOidc) {
           return errorResponse(
             403,
             'authorization_error',
@@ -4983,11 +4982,11 @@ export class BridgeRelay extends DurableObject<Env> {
       request,
       env: this.env,
       dedup: {
-        isDelivered: (dedupKey) => {
+        deliveredTier: (dedupKey) => {
           const rows = this.ctx.storage.sql
-            .exec<{ dedup_key: string }>('SELECT dedup_key FROM license_deliveries WHERE dedup_key = ? LIMIT 1', dedupKey)
+            .exec<Pick<LicenseDeliveryRecord, 'tier'>>('SELECT tier FROM license_deliveries WHERE dedup_key = ? LIMIT 1', dedupKey)
             .toArray()
-          return rows.length > 0
+          return rows[0]?.tier
         },
         markDelivered: (record) => {
           this.ctx.storage.sql.exec(

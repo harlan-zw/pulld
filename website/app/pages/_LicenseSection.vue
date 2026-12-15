@@ -17,8 +17,12 @@
             <span class="font-mono text-lg font-bold text-mint">$0</span>
           </div>
           <div class="rounded-xl bg-terminal p-4 font-mono text-sm text-chalk/80">
-            <p>pulld automated review · <code>http</code> · a person merges</p>
-            <p>Reviewed locally via <a class="text-mint underline underline-offset-4" href="#first-review">pulldemon</a></p>
+            <p>
+              <a class="inline-flex items-center gap-1.5 align-middle font-sans font-extrabold text-mint hover:underline" href="#first-review">
+                <PulldemonMark variant="color" :size="18" /> pulldemon
+              </a>
+              · Automated review · <code>http</code> · a person merges
+            </p>
           </div>
           <a
             href="https://github.com/harlan-zw/pulld/blob/main/LICENSE.md"
@@ -33,7 +37,7 @@
             <span class="font-mono text-sm font-bold text-hazard">Coming soon</span>
           </div>
           <div class="rounded-xl bg-terminal p-4 font-mono text-sm text-chalk/80">
-            <p>pulld automated review · <code>http</code> · a person merges</p>
+            <p>Automated review · <code>http</code> · a person merges</p>
           </div>
           <p class="text-base text-chalk/75">
             Pulld verifies keys offline. Store <code class="font-mono text-sm">PULLD_LICENSE_KEY</code> on the publishing machine or in GitHub Actions secrets.

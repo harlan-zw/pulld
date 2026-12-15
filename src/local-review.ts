@@ -1,5 +1,6 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
-import type { AgentDriver } from './drivers/types.ts'
+import type { ReviewTurn } from './drivers/review.ts'
+import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -15,6 +16,7 @@ import type {
 } from './protocol.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
+import type { PreparedSandbox } from './sandbox.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
@@ -25,7 +27,8 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment } from './action/router.ts'
-import { buildDriverSystemPrompt, extractProposalsFromText } from './drivers/index.ts'
+import { buildDriverSystemPrompt } from './drivers/index.ts'
+import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense } from './license.ts'
@@ -1162,43 +1165,6 @@ async function packMinimalStrippedArchive(input: {
   }
 }
 
-function extractStructuredPostReview(
-  proposals: readonly SafeOutputProposal[],
-  finalText: string,
-  expectedPrNumber: number,
-  isLocalBranchReview: boolean,
-): Extract<SafeOutputProposal, { type: 'post_review' }> | undefined {
-  const isMatchingPostReview = (
-    proposal: SafeOutputProposal,
-  ): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> =>
-    proposal.type === 'post_review'
-    && proposal.findings !== undefined
-    && (proposal.prNumber === expectedPrNumber || (isLocalBranchReview && proposal.prNumber === 0))
-
-  const directPostReviews = proposals.filter(
-    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
-  )
-  if (directPostReviews.length > 0) {
-    if (directPostReviews.length !== 1 || !isMatchingPostReview(directPostReviews[0]!))
-      return undefined
-    const single = directPostReviews[0]!
-    return single.prNumber === expectedPrNumber ? single : { ...single, prNumber: expectedPrNumber }
-  }
-
-  // If a driver emitted `prNumber: 0` for a local branch review, normalize inside fenced JSON before strict parsing.
-  const candidateText = isLocalBranchReview
-    ? finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${expectedPrNumber}`)
-    : finalText
-  const extracted = extractProposalsFromText(candidateText, ['post_review'])
-  const extractedPostReviews = extracted.filter(
-    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
-  )
-  if (extractedPostReviews.length !== 1 || !isMatchingPostReview(extractedPostReviews[0]!))
-    return undefined
-  const matched = extractedPostReviews[0]!
-  return matched.prNumber === expectedPrNumber ? matched : { ...matched, prNumber: expectedPrNumber }
-}
-
 function buildLocalReviewPrompt(input: {
   targetLabel: string
   prNumber: number
@@ -1364,7 +1330,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     ...(options?.customFooter ? { customFooter: options.customFooter } : {}),
   })
   if (attribution) {
-    const plainAttribution = attribution.replace(/<[^>]+>/g, '').trim()
+    const plainAttribution = options?.customFooter
+      ? attribution.replace(/<[^>]+>/g, '').trim()
+      : 'Reviewed locally via pulldemon · https://pulld.dev'
     if (plainAttribution)
       lines.push('', plainAttribution)
   }
@@ -1957,36 +1925,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     snapshotArchive = minimal.value
   }
 
-  const sandboxRes = await prepareJobSandbox({
-    job: jobSpec,
-    profile: {
-      ...profile,
-      mcps: {},
-      repoMcps: {},
-    },
-    snapshotArchive,
-    sandboxBackend: sandbox.value,
-    requireSandbox: options.unsafeNoSandbox !== true,
-  })
-  if (sandboxRes._tag === 'Err')
-    return sandboxRes
-
-  // Ensure zero credential files (such as *.pem, *.key, id_rsa, .env*, .npmrc) survive snapshot extraction.
-  await stripSensitiveCredentialFilesFromDir(sandboxRes.value.workspaceDir)
-
-  // Require verified OS filesystem isolation for untrusted local reviews unless explicitly bypassed.
-  if (!sandboxRes.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
-    await sandboxRes.value.cleanup().catch(() => {
-      // Best-effort temp sandbox cleanup.
-    })
-    return err({
-      _tag: 'Configuration',
-      message: 'The sandbox did not provide a local review command wrapper.',
-    })
-  }
-
-  // Keep provider login credentials completely outside the sandbox filesystem (matching src/daemon.ts and FORBIDDEN_HOST_SUFFIXES).
-  const effectiveSandboxPaths = sandboxRes.value.paths
+  const sandboxes: PreparedSandbox[] = []
 
   const abortController = new AbortController()
   const effectiveSignal = options.signal
@@ -2001,115 +1940,113 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
     }))
 
-  let turnResult: Result<import('./drivers/types.ts').DriverTurnResult, TaskFailure>
-  let rawPostReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
-  let securityPassResult: Result<import('./drivers/types.ts').DriverTurnResult, TaskFailure> | undefined
+  const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
+    const freshContext = async (): Promise<Result<DriverRunContext>> => {
+      const prepared = await prepareJobSandbox({
+        job,
+        profile: { ...profile, mcps: {}, repoMcps: {} },
+        snapshotArchive,
+        sandboxBackend: sandbox.value,
+        requireSandbox: options.unsafeNoSandbox !== true,
+      })
+      if (prepared._tag === 'Err')
+        return prepared
+      sandboxes.push(prepared.value)
+      await stripSensitiveCredentialFilesFromDir(prepared.value.workspaceDir)
+      if (!prepared.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
+        return err({
+          _tag: 'Configuration',
+          message: 'The sandbox did not provide a local review command wrapper.',
+        })
+      }
+      return ok({
+        job,
+        trustTier: 'untrusted',
+        round,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        systemPrompt: buildDriverSystemPrompt(job),
+        userPrompt: job.prompt,
+        sandbox: prepared.value.paths,
+        signal: effectiveSignal,
+        onEvent: (event) => {
+          if (event.type === 'agent.log')
+            options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+        },
+      })
+    }
+    const initial = await freshContext()
+    if (initial._tag === 'Err')
+      return initial
+    return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+  }
+
+  let rawPostReview: ReviewTurn['review']
+  let usage: Usage | undefined
+  let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
 
   try {
-    turnResult = await selectedDriver.run({
-      job: jobSpec,
-      trustTier: 'untrusted',
-      round: 1,
-      ...(effectiveModel ? { model: effectiveModel } : {}),
-      systemPrompt: buildDriverSystemPrompt(jobSpec),
-      userPrompt: reviewPrompt,
-      sandbox: effectiveSandboxPaths,
-      signal: effectiveSignal,
-      onEvent: (event) => {
-        if (event.type === 'agent.log')
-          options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
-      },
-    })
+    const turnResult = await runPass(jobSpec, 1)
+    if (turnResult._tag === 'Err') {
+      if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
+        return err({
+          _tag: 'Authorization',
+          message: `${turnResult.error.message} Sandboxed local reviews keep host CLI credential files outside the sandbox.`,
+        })
+      }
+      return turnResult
+    }
+    rawPostReview = turnResult.value.review
+    usage = turnResult.value.usage
+    const primaryBlocked = rawPostReview.event === 'REQUEST_CHANGES'
+      || (rawPostReview.findings ?? []).some(isBlockingFinding)
+    const primaryHardReject = rawPostReview.worth === 0
+      || rawPostReview.value === 0
+      || rawPostReview.visionFit === 'Misaligned'
+      || rawPostReview.scopeFit === 'WrongPremise'
 
-    if (turnResult._tag === 'Ok') {
-      rawPostReview = extractStructuredPostReview(
-        turnResult.value.proposals,
-        turnResult.value.finalText,
-        driverPrNumber,
-        isLocalBranchReview,
-      )
-
-      if (rawPostReview) {
-        const primaryBlocked = rawPostReview.event === 'REQUEST_CHANGES'
-          || (rawPostReview.findings ?? []).some(isBlockingFinding)
-        const primaryHardReject = rawPostReview.worth === 0
-          || rawPostReview.value === 0
-          || rawPostReview.visionFit === 'Misaligned'
-          || rawPostReview.scopeFit === 'WrongPremise'
-
-        if (!primaryBlocked && !primaryHardReject) {
-          securityPassDecision = shouldRunDedicatedSecurityPass({
-            reviewers: repoConfig.policy.reviewers,
-            files,
-            floor,
-            isAutoMergeCandidate: false,
-            ...(isFork ? { isExternalFork: true } : {}),
-            ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
-          })
-          if (securityPassDecision._tag === 'Run') {
-            if (options.dedicatedSecurityPass === false) {
-              securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
-            }
-            else {
-              const secPrompt = [
-                securityPassDecision.prompt,
-                '',
-                `Emit exactly one structured \`post_review\` proposal inside a \`pulld-proposals\` JSON fence with "prNumber": ${driverPrNumber}, "event": "COMMENT" | "APPROVE" | "REQUEST_CHANGES", and "findings": [...] (empty array if no concrete security vulnerability exists).`,
-                '',
-                'Diff:',
-                '```diff',
-                safeDiffText.slice(0, MAX_DIFF_CHARS),
-                '```',
-              ].join('\n')
-              const secJob: JobSpec = {
-                ...jobSpec,
-                id: `${jobSpec.id}-sec`,
-                prompt: secPrompt,
-              }
-              securityPassResult = await selectedDriver.run({
-                job: secJob,
-                trustTier: 'untrusted',
-                round: 2,
-                ...(effectiveModel ? { model: effectiveModel } : {}),
-                systemPrompt: buildDriverSystemPrompt(secJob),
-                userPrompt: secPrompt,
-                sandbox: effectiveSandboxPaths,
-                signal: effectiveSignal,
-                onEvent: (event) => {
-                  if (event.type === 'agent.log')
-                    options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
-                },
-              })
-            }
+    if (!primaryBlocked && !primaryHardReject) {
+      securityPassDecision = shouldRunDedicatedSecurityPass({
+        reviewers: repoConfig.policy.reviewers,
+        files,
+        floor,
+        isAutoMergeCandidate: false,
+        ...(isFork ? { isExternalFork: true } : {}),
+        ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
+      })
+      if (securityPassDecision._tag === 'Run') {
+        if (options.dedicatedSecurityPass === false) {
+          securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
+        }
+        else {
+          const secPrompt = [
+            securityPassDecision.prompt,
+            '',
+            `Emit exactly one structured \`post_review\` proposal inside a \`pulld-proposals\` JSON fence with "prNumber": ${driverPrNumber}, "event": "COMMENT" | "APPROVE" | "REQUEST_CHANGES", and "findings": [...] (empty array if no concrete security vulnerability exists).`,
+            '',
+            'Diff:',
+            '```diff',
+            safeDiffText.slice(0, MAX_DIFF_CHARS),
+            '```',
+          ].join('\n')
+          const secJob: JobSpec = {
+            ...jobSpec,
+            id: `${jobSpec.id}-sec`,
+            prompt: secPrompt,
           }
+          securityPassResult = await runPass(secJob, 2)
+          usage = mergeUsage(usage, securityPassResult._tag === 'Ok' ? securityPassResult.value.usage : securityPassResult.error.usage)
         }
       }
     }
   }
   finally {
-    await sandboxRes.value.cleanup().catch(() => {
-      // Best-effort temp sandbox cleanup.
-    })
-  }
-
-  if (turnResult._tag === 'Err') {
-    if (turnResult.error._tag === 'Authorization' && sandboxRes.value.paths.wrapCommand) {
-      return err({
-        _tag: 'Authorization',
-        message: `${turnResult.error.message} Sandboxed local reviews keep host CLI credential files outside the sandbox.`,
+    for (const prepared of sandboxes) {
+      await prepared.cleanup().catch((error: unknown) => {
+        options.onLog?.(`[pulld] Review sandbox cleanup failed: ${error instanceof Error ? error.message : String(error)}`)
       })
     }
-    return turnResult
-  }
-
-  // Fail closed whenever the driver fails to produce a structured post_review verdict targeting the expected PR.
-  if (!rawPostReview) {
-    return err({
-      _tag: 'Permanent',
-      message: `The agent provider did not return a structured review for PR #${driverPrNumber}. Refusing to report Ready.`,
-    })
   }
 
   const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
@@ -2121,22 +2058,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       securityPassIncompleteReason = `Dedicated security pass failed (${securityPassDecision.reasons.join(', ')}).`
     }
     else {
-      const rawSecReview = extractStructuredPostReview(
-        securityPassResult.value.proposals,
-        securityPassResult.value.finalText,
-        driverPrNumber,
-        isLocalBranchReview,
-      )
-      if (!rawSecReview) {
-        securityPassIncompleteReason = `Dedicated security pass produced no valid structured findings targeting PR #${driverPrNumber} (${securityPassDecision.reasons.join(', ')}).`
-      }
-      else {
-        const scrubbedSec = scrubProposal(rawSecReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
-        const secFindings = sanitizeFindings(scrubbedSec.findings ?? [])
-        findings = mergeFindingsPreferringStricter(findings, secFindings).findings
-        if (scrubbedSec.event === 'REQUEST_CHANGES')
-          effectiveEvent = 'REQUEST_CHANGES'
-      }
+      const scrubbedSec = scrubProposal(securityPassResult.value.review, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
+      const secFindings = sanitizeFindings(scrubbedSec.findings ?? [])
+      findings = mergeFindingsPreferringStricter(findings, secFindings).findings
+      if (scrubbedSec.event === 'REQUEST_CHANGES')
+        effectiveEvent = 'REQUEST_CHANGES'
     }
   }
 
@@ -2318,6 +2244,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   const assessment = assessPullRequest({
+    changesRequested,
     worth: scrubbedProposal.worth ?? 3,
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
     ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
@@ -2513,7 +2440,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     followUpCount,
     floor: effectiveFloor,
     assessment,
-    ...(turnResult.value.usage ? { usage: turnResult.value.usage } : {}),
+    ...(usage ? { usage } : {}),
     renderedMarkdown,
     ...(postedUrl ? { postedUrl } : {}),
     ...(warning ? { licenseWarning: warning } : {}),

@@ -1,4 +1,5 @@
 import type { ModelTier } from '../model-tier.ts'
+import type { TrustTier } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { MergeRiskPolicy } from './merge-risk.ts'
 import { readFile } from 'node:fs/promises'
@@ -66,6 +67,7 @@ export interface EffectiveModelTierInput {
   hasProtectedPaths: boolean
   hasSensitivePaths?: boolean
   isExternalFork?: boolean
+  trustTier?: TrustTier
   isTrivial?: boolean
   stage?: 1 | 2
 }
@@ -545,6 +547,7 @@ export function selectEffectiveModelTier(
     input.hasProtectedPaths
     || input.hasSensitivePaths
     || input.isExternalFork
+    || input.trustTier === 'untrusted'
     || input.ease <= 2
     || input.worth >= 5
   ) {

@@ -21,6 +21,7 @@ import {
   sanitizeConfidence,
   sanitizeValue,
   selectEffectiveModelTier,
+  shouldRunDedicatedSecurityPass,
   sortReviewFindings,
   valueBand,
   valueToWorth,
@@ -154,6 +155,23 @@ describe('pulld/presets policy resolution and model tier selection', () => {
     expect(parsePresetSelectionConfig({ ignorePaths: 'not-an-array' })._tag).toBe('Err')
     expect(parsePresetSelectionConfig({ sensitivePaths: [42] })._tag).toBe('Err')
     expect(resolveReviewPolicy({ preset: 'balanced', ignorePaths: ['**/dist/**'] })._tag).toBe('Ok')
+  })
+
+  it('keeps untrusted reviews on the elevated tier and security pass even without a fork', () => {
+    const files = [prFile('src/math.ts')]
+    const { rapid } = BUILTIN_REVIEW_POLICIES
+    const trustTier = 'untrusted' as const
+    expect(selectEffectiveModelTier(rapid, { ease: 5, worth: 2, hasProtectedPaths: false, trustTier })).toBe('flagship')
+    const decision = shouldRunDedicatedSecurityPass({
+      reviewers: ['security'],
+      files,
+      floor: evaluateMergeRiskFloor(files, rapid.mergeRisk),
+      isAutoMergeCandidate: false,
+      trustTier,
+    })
+    expect(decision._tag).toBe('Run')
+    if (decision._tag === 'Run')
+      expect(decision.reasons.join(' ')).not.toMatch(/fork/i)
   })
 
   it('selects effective model tier with risk elevation, trivial downgrade, and stage1 behavior', () => {

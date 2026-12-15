@@ -6,6 +6,7 @@ import {
   parseActionCheckboxes,
 } from '../src/interactive-controls.ts'
 import {
+  DEFAULT_ATTRIBUTION_FOOTER,
   extractReviewedSha,
   extractStatusHeadline,
   formatOverviewMarker,
@@ -139,7 +140,7 @@ describe('renderWorkingStatusComment', () => {
       '',
       '<sub>Previous: Blocked · 1 issue to fix before merge</sub>',
       '',
-      '<sub>pulld automated review</sub>',
+      `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
     ].join('\n'))
 
     expect(extractReviewedSha(rendered)).toBeUndefined()
@@ -162,7 +163,7 @@ describe('renderWorkingStatusComment', () => {
       formatReviewedShaMarker(prevSha),
       `⚪ **Reviewing** [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}) · [view run](https://github.com/harlan-zw/pulld/actions/runs/123456)`,
       '',
-      '<sub>pulld automated review</sub>',
+      `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
     ].join('\n'))
 
     expect(extractReviewedSha(rendered)).toBe(prevSha)
@@ -179,7 +180,7 @@ describe('renderWorkingStatusComment', () => {
       formatOverviewMarker(12),
       '⚪ **Reviewing** `186f9b7`',
       '',
-      '<sub>pulld automated review</sub>',
+      `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
     ].join('\n'))
     expect(extractReviewedSha(minimal)).toBeUndefined()
     assertNoForbiddenDashes(minimal)
@@ -203,7 +204,7 @@ describe('renderWorkingStatusComment', () => {
       runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456',
       policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
     })
-    expect(withPolicy).toContain('<sub>pulld automated review · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>')
+    expect(withPolicy).toContain('<sub>Automated review · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>')
     assertNoForbiddenDashes(withPolicy)
   })
 })

@@ -46,6 +46,7 @@ import {
   hasBlockingReviewOutcome,
   hasPulldStateMarker,
   inferTriggerFromEvent,
+  isBlockingReviewHeadline,
   isBotGitHubActor,
   isTrustedCheckboxEditor,
   isTrustedCommentAuthor,
@@ -144,6 +145,7 @@ import {
   MAX_VERIFY_OUTPUT_CHARS,
   normalizeStateKey,
   parseRelayToClientFrame,
+  requiresReviewVerdict,
   VALID_BACKENDS,
   VALID_MODEL_TIERS,
   VALID_SAFE_OUTPUTS,
@@ -706,10 +708,10 @@ async function writeSummaryIfConfigured(
 const MAX_RELAY_ERROR_DETAIL_CHARS = 300
 const MAX_RELAY_ERROR_BODY_BYTES = 64 * 1024
 
-async function readRelayErrorDetail(
+async function readRelayError(
   response: Response,
   privateDetails?: readonly string[],
-): Promise<string | null> {
+): Promise<{ code: string, detail: string | null } | null> {
   const rawText = await response.text().catch(() => {
     // Unreadable error response body falls back to HTTP status only.
     return ''
@@ -739,7 +741,7 @@ async function readRelayErrorDetail(
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleanMessage)
-    return null
+    return { code: rawCode, detail: null }
   const cleanCode = rawCode
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001F\u007F]+/g, ' ')
@@ -750,9 +752,76 @@ async function readRelayErrorDetail(
     combined,
     privateDetails && privateDetails.length > 0 ? { privateDetails } : {},
   )
-  if (scrubbed.length <= MAX_RELAY_ERROR_DETAIL_CHARS)
-    return scrubbed
-  return `${scrubbed.slice(0, MAX_RELAY_ERROR_DETAIL_CHARS - 1).trimEnd()}…`
+  const detail = scrubbed.length <= MAX_RELAY_ERROR_DETAIL_CHARS
+    ? scrubbed
+    : `${scrubbed.slice(0, MAX_RELAY_ERROR_DETAIL_CHARS - 1).trimEnd()}…`
+  return { code: rawCode, detail }
+}
+
+function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted)
+      return resolve()
+    const timer = setTimeout(done, ms)
+    function done() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
+async function registerRelayJob(options: {
+  send: (signal: AbortSignal) => Promise<Response>
+  timeoutSec: number
+  signal: AbortSignal | undefined
+  privateDetails: readonly string[]
+  log: (message: string) => void
+}): Promise<Result<Response, TaskFailure & { conclusion: 'failure' | 'neutral' }>> {
+  const budgetMs = Math.max(1, Math.floor(Math.min(options.timeoutSec, 30) * 1000))
+  const deadline = Date.now() + budgetMs
+  // Limit retry scheduling only. The relay may already have accepted an in-flight POST.
+  const signal = options.signal ?? new AbortController().signal
+  for (let attempt = 0; ; attempt++) {
+    let response: Response
+    try {
+      signal.throwIfAborted()
+      response = await options.send(signal)
+    }
+    catch {
+      if (options.signal?.aborted)
+        return err({ _tag: 'Permanent', conclusion: 'neutral', message: 'Relay job registration was cancelled.' })
+      return err({
+        _tag: 'Transient',
+        conclusion: attempt > 0 ? 'failure' : 'neutral',
+        message: 'Failed to register job with relay.',
+      })
+    }
+    if (response.ok || response.status === 503)
+      return ok(response)
+
+    const failure = await readRelayError(response, options.privateDetails)
+    const githubUnavailable = response.status === 502 && failure?.code === 'github_unavailable'
+    const retryAfter = response.headers.get('retry-after')
+    if (attempt === 0 && githubUnavailable && retryAfter && /^[1-9]\d*$/.test(retryAfter)) {
+      const delayMs = Number(retryAfter) * 1000
+      if (Date.now() + delayMs < deadline) {
+        options.log(`[pulld] system: GitHub could not verify the merge commit. Retrying registration in ${retryAfter}s.`)
+        await waitForRegistrationRetry(delayMs, signal)
+        if (Date.now() < deadline)
+          continue
+      }
+    }
+    const status = response.status
+    return err({
+      _tag: status >= 500 ? 'Transient' : status === 401 || status === 403 ? 'Authorization' : 'Permanent',
+      conclusion: githubUnavailable || attempt > 0 ? 'failure' : 'neutral',
+      message: failure?.detail
+        ? `Relay job registration failed with HTTP ${status}: ${failure.detail}`
+        : `Relay job registration failed with HTTP ${status}.`,
+    })
+  }
 }
 
 export async function runAction(options: RunActionOptions): Promise<Result<ActionRunResult, TaskFailure>> {
@@ -1653,7 +1722,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  let trustTier: TrustTier = checkRunHeadIsFork ? 'untrusted' : (options.trustTier ?? 'trusted')
+  const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
+  let trustTier: TrustTier = isExternalFork ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
     payloadPr?.labels ?? resolvedCheckRunPr?.labels ?? (isPayloadPrComment ? payloadIssue?.labels : undefined),
   )
@@ -2367,7 +2437,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           || autoMergeOptIn
         ),
         isCveFastTrack: cveFastTrack._tag === 'Eligible',
-        isExternalFork: trustTier === 'untrusted',
+        isExternalFork,
+        trustTier,
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
 
@@ -2420,7 +2491,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           worth: 3,
           hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
           hasSensitivePaths: mergeRiskFloor.hasSensitivePaths,
-          isExternalFork: trustTier === 'untrusted',
+          isExternalFork,
+          trustTier,
           isTrivial: mergeRiskFloor.isProseOnly || mergeRiskFloor.prodFiles === 0,
         })
       }
@@ -2642,6 +2714,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
+  const trustedRepoLicenseKey = repoPolicyTrusted ? repoConfig.licenseKey : undefined
+  const envLicensePublicKeyPem = process.env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined
+  const resolvedLicense = resolvePulldLicense({
+    ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
+    ...(trustedRepoLicenseKey ? { repoConfigKey: trustedRepoLicenseKey } : {}),
+    ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
+    ...(envLicensePublicKeyPem ? { envPublicKeyPem: envLicensePublicKeyPem } : {}),
+  })
+  if (options.licenseKey)
+    addActionPrivateDetail(options.licenseKey)
+  if (trustedRepoLicenseKey)
+    addActionPrivateDetail(trustedRepoLicenseKey)
+  const warning = licenseWarning(resolvedLicense)
+  if (warning && !options.isSecurityPass)
+    log(`[pulld] ${warning}`)
+  const branding = resolvedLicense.valid
+    ? { hideBranding: true, ...(resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}) }
+    : {}
+
   // Load prior review state and publish the initial review status.
   let lastReviewedSha: string | undefined
   let lastReviewedBaseRef: string | undefined
@@ -2681,28 +2772,36 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (trigger === 'repair')
     await reviewLabels?.set('pulld:working')
 
-  const postNoReviewableChangesCheckRun = async (sinceSha: string): Promise<void> => {
+  const reusePreviousReview = async (sinceSha: string, reason: string): Promise<Result<ActionRunResult>> => {
     if (sinceSha !== options.headSha)
       await reviewLabels?.set(null)
-    if (!derivedAppAuth || options.dryRun)
-      return
-    const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
-      method: 'POST',
-      body: {
-        name: 'pulld / review',
-        head_sha: options.headSha,
-        status: 'completed',
-        conclusion: 'neutral',
-        completed_at: new Date().toISOString(),
-        ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
-        output: {
-          title: 'No reviewable changes since last review',
-          summary: `Only ignored or build artifact files changed since \`${sinceSha.slice(0, 7)}\`. Skipped waking daemon (0 LLM spend).`,
+    const blocked = isBlockingReviewHeadline(previousHeadline)
+    const message = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
+    if (derivedAppAuth && !options.dryRun) {
+      const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
+        method: 'POST',
+        body: {
+          name: 'pulld / review',
+          head_sha: options.headSha,
+          status: 'completed',
+          conclusion: blocked ? 'failure' : 'neutral',
+          completed_at: new Date().toISOString(),
+          ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
+          output: {
+            title: blocked ? 'Changes needed' : 'No reviewable changes since last review',
+            summary: message,
+          },
         },
-      },
-    })
-    if (createdCheck._tag === 'Err')
-      log(`[pulld] system: Warning: failed to post no-op Check Run "pulld / review": ${createdCheck.error.message}`)
+      })
+      if (createdCheck._tag === 'Err')
+        log(`[pulld] system: Warning: failed to post Check Run "pulld / review": ${createdCheck.error.message}`)
+    }
+    if (!blocked)
+      return returnNeutralNoOp(message)
+    const result: ActionRunResult = { jobId, status: 'failed', message, verifyRounds: [], proposals: [], published: [], shouldFail: true }
+    log(`[pulld] system: ${message}`)
+    await writeSummaryIfConfigured(options.summaryPath, result)
+    return ok(result)
   }
 
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
@@ -2779,14 +2878,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     )
     // An old overview cannot prove that today's required passes ran.
     const sameHead = lastReviewedSha?.toLowerCase() === options.headSha.toLowerCase()
-    const reviewBaseChanged = sameHead && verifiedReviewInputs && existingOverview
-      && extractReviewedBaseSha(existingOverview.body) !== verifiedPolicyBaseSha
+    // Even an artifact-only push needs a new review when the base moved.
+    const currentBaseSha = verifiedPrBaseSha ?? verifiedPolicyBaseSha
+    const reviewBaseChanged = currentBaseSha && existingOverview
+      && extractReviewedBaseSha(existingOverview.body) !== currentBaseSha
     const isDedicatedSecurityPass = Boolean(
       options.isSecurityPass
       || options.metadata?.securityPass === true
       || options.metadata?.passType === 'security',
     )
     const needsFreshEvidence = reviewBaseChanged
+      || (dismissedFingerprints.size > 0 && isBlockingReviewHeadline(previousHeadline))
       || isDedicatedSecurityPass
       || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
       || repoConfig.classifierMode === 'enforce'
@@ -2796,8 +2898,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           await reviewLabels?.settle(existingOverview.id)
         else
           await reviewLabels?.set(null)
-        await postNoReviewableChangesCheckRun(lastReviewedSha)
-        return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
+        return reusePreviousReview(lastReviewedSha, `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
       }
       if (options.workspaceDir) {
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
@@ -2810,8 +2911,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           && !mergeRiskFloor?.hasProtectedPaths
           && !mergeRiskFloor?.hasSensitivePaths
         ) {
-          await postNoReviewableChangesCheckRun(lastReviewedSha)
-          return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
+          return reusePreviousReview(lastReviewedSha, `Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
         if (incrementalResult._tag === 'Diff') {
           const candidateIncrementalDiff = incrementalResult.diff
@@ -2827,8 +2927,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
           })
           if (intentDecision._tag === 'ShortCircuitReview' && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
-            await postNoReviewableChangesCheckRun(lastReviewedSha)
-            return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
+            return reusePreviousReview(lastReviewedSha, `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
           if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
@@ -2872,6 +2971,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (effectivePostWorkingComment && !options.dryRun) {
       workingRunMarker = `<!-- pulld:working-run:${options.headSha.trim().slice(0, 12)}:${randomUUID().slice(0, 8)} -->`
       const workingReview = renderWorkingStatusComment({
+        ...branding,
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2950,6 +3050,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (typeof currentBody !== 'string' || !currentBody.includes(workingRunMarker))
       return
     const statusBody = renderWorkingStatusComment({
+      ...branding,
       prNumber: effectivePrNumber,
       statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2999,22 +3100,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         },
       })
     : undefined
-
-  const trustedRepoLicenseKey = repoPolicyTrusted ? repoConfig.licenseKey : undefined
-  const envLicensePublicKeyPem = process.env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined
-  const resolvedLicense = resolvePulldLicense({
-    ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
-    ...(trustedRepoLicenseKey ? { repoConfigKey: trustedRepoLicenseKey } : {}),
-    ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
-    ...(envLicensePublicKeyPem ? { envPublicKeyPem: envLicensePublicKeyPem } : {}),
-  })
-  if (options.licenseKey)
-    addActionPrivateDetail(options.licenseKey)
-  if (trustedRepoLicenseKey)
-    addActionPrivateDetail(trustedRepoLicenseKey)
-  const warning = licenseWarning(resolvedLicense)
-  if (warning && !options.isSecurityPass)
-    log(`[pulld] ${warning}`)
 
   const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
     await progressProjector?.stop()
@@ -3239,7 +3324,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return uploadRes
     }
     if (!uploadRes.value.ok) {
-      const detail = await readRelayErrorDetail(uploadRes.value, actionPrivateDetails)
+      const detail = (await readRelayError(uploadRes.value, actionPrivateDetails))?.detail
       const failure: TaskFailure = {
         _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
         message: detail
@@ -3422,21 +3507,23 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
   }
 
-  const registerRes = await Promise.resolve().then(() => fetchFn(`${relayBase}/v1/jobs`, {
-    method: 'POST',
-    headers: {
-      ...relayHeaders,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify(jobSpec),
-    ...(options.signal ? { signal: options.signal } : {}),
-  })).then(ok, () => err<TaskFailure>({
-    _tag: 'Transient',
-    message: 'Failed to register job with relay.',
-  }))
+  const registrationBody = JSON.stringify(jobSpec)
+  const registerRes = await registerRelayJob({
+    send: signal => fetchFn(`${relayBase}/v1/jobs`, {
+      method: 'POST',
+      headers: { ...relayHeaders, 'content-type': 'application/json' },
+      body: registrationBody,
+      signal,
+    }),
+    signal: options.signal,
+    timeoutSec: jobSpec.limits.timeoutSec,
+    privateDetails: actionPrivateDetails,
+    log,
+  })
   if (registerRes._tag === 'Err') {
-    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', registerRes.error.message)
-    return registerRes
+    const { conclusion, ...failure } = registerRes.error
+    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message, conclusion)
+    return err(failure)
   }
 
   const finishWaiting = async (id: string, reason: 'daemon_offline' | 'daemon_busy', rounds: VerifyRoundSummary[], waitSec?: number) => {
@@ -3467,18 +3554,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (registerRes.value.status === 503)
     return finishWaiting(jobId, 'daemon_offline', [])
-
-  if (!registerRes.value.ok) {
-    const detail = await readRelayErrorDetail(registerRes.value, actionPrivateDetails)
-    const failure: TaskFailure = {
-      _tag: registerRes.value.status >= 500 ? 'Transient' : registerRes.value.status === 401 || registerRes.value.status === 403 ? 'Authorization' : 'Permanent',
-      message: detail
-        ? `Relay job registration failed with HTTP ${registerRes.value.status}: ${detail}`
-        : `Relay job registration failed with HTTP ${registerRes.value.status}.`,
-    }
-    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message)
-    return err(failure)
-  }
 
   const registerJson = await registerRes.value.json().catch(() => null)
   const relayJob = isPlainObject(registerJson) && isPlainObject(registerJson.job) ? registerJson.job : registerJson
@@ -3558,7 +3633,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let activeSocket: ActionWebSocket | null = null
 
   let currentProposalRound = 0
-  const nonPatchProposals: SafeOutputProposal[] = []
+  let nonPatchProposals: SafeOutputProposal[] = []
   let roundPatchProposals: PatchProposal[] = []
   let verifiedPatchProposals: PatchProposal[] = []
   const verifiedBaseCommits = new Map<string, string>()
@@ -4222,7 +4297,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (event.round > currentProposalRound) {
           await flushPendingVerify()
           currentProposalRound = event.round
-          nonPatchProposals.length = 0
+          // Verification can replace a patch, but it cannot withdraw an earlier review.
+          nonPatchProposals = trigger === 'pr_review' ? nonPatchProposals.filter(p => p.type === 'post_review') : []
           roundPatchProposals = []
           verifiedPatchProposals = []
           verifiedBaseCommits.clear()
@@ -4572,9 +4648,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const assembledProposals: SafeOutputProposal[] = [...nonPatchProposals]
   if (patchVerified && verifiedPatchProposals.length > 0)
     assembledProposals.push(...verifiedPatchProposals)
-  const finalProposals = deduplicateFinalProposals(assembledProposals)
+  let finalProposals = deduplicateFinalProposals(assembledProposals)
 
-  const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
+  let finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
+  // The relay may narrow permissions. It cannot remove the requested review requirement.
+  const requiresReview = requiresReviewVerdict(trigger, jobSpec.allowedOutputs)
+
+  // Older daemons can emit multiple passes. Require evidence from each before consolidation.
+  if (requiresReview && finalStatus === 'succeeded' && !options.dryRun && !options.isSecurityPass) {
+    const reviews = finalProposals.filter(proposal => proposal.type === 'post_review')
+    if (!reviews.length || reviews.some(review => review.prNumber !== effectivePrNumber || !Array.isArray(review.findings))) {
+      finalStatus = 'failed'
+      terminalMessage = malformedProposalsSummary ?? 'Review incomplete. The daemon did not return a structured review for this pull request.'
+    }
+    else if (repoConfig.classifierMode === 'enforce' && reviews.some(review => review.classification === undefined)) {
+      finalStatus = 'failed'
+      terminalMessage = 'Review incomplete. Classifier enforce mode requires a structured classification for each review.'
+    }
+  }
 
   if (finalStatus === 'cancelled') {
     const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
@@ -4659,6 +4750,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(cleanDetails ? { details: cleanDetails } : {}),
     }
   })
+
+  if (requiresReview && finalStatus === 'failed')
+    finalProposals = reportedHarnessIssues
 
   const securityPassRequired = trigger === 'pr_review'
     && pendingSecurityPass !== undefined
@@ -4942,7 +5036,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
           ...(postReviewActiveFindings !== undefined ? { findings: postReviewActiveFindings } : {}),
           hasExplicitFindings: postReviewActiveFindings !== undefined,
-          ...(postReviewActiveFindings === undefined && postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
+          ...(postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
           mergeRiskPolicy: repoConfig.policy.mergeRisk,
         })
       : undefined
@@ -4952,6 +5046,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       floor: mergeRiskFloor,
       ...(allPrChangedPaths ? { allChangedPaths: allPrChangedPaths } : {}),
       trustTier,
+      isExternalFork,
       dismissedFingerprints,
       repoConfig,
       ciStatus: effectiveCiStatus,
@@ -4994,9 +5089,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const checkRunHeadRepo = githubObject(githubObject(resolvedCheckRunPr?.head)?.repo)
     const checkRunHeadFullName = typeof checkRunHeadRepo?.full_name === 'string' ? checkRunHeadRepo.full_name.trim() : ''
     const knownHeadFullName = payloadHeadFullName || checkRunHeadFullName
-    let isForkPr = checkRunHeadIsFork
-      || (payloadPrHead !== null && payloadPrHead.repo === null)
-      || (knownHeadFullName.length > 0 && knownHeadFullName.toLowerCase() !== options.repository.toLowerCase())
+    let isForkPr = isExternalFork || (payloadPrHead !== null && payloadPrHead.repo === null)
 
     // Require positive same-repository evidence before dispatching automatic repair.
     if (!isForkPr && knownHeadFullName.length === 0 && trigger === 'pr_review' && effectiveAutoRepair && trustTier === 'trusted') {
@@ -5175,8 +5268,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.githubToken ? { token: options.githubToken } : {}),
         ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
         ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
-        ...(resolvedLicense.valid ? { hideBranding: true } : {}),
-        ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+        ...branding,
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
@@ -5508,6 +5600,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           malformedProposalsSummary ?? 'Review produced no post_review output.',
         )
       }
+      else if (postReviewGovernance?.changesRequested) {
+        await completeCheckRun('failure', 'Changes needed', 'The reviewer requested changes before merge.')
+      }
       else if (blocked) {
         const blockedSummary = autoRepairSummary
           ? (autoRepairSummary.pushedToPrBranch
@@ -5540,9 +5635,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
   else {
     await cleanupPreFlightFailure(
-      '⚪ **Error** · review job did not complete',
+      requiresReview && finalStatus === 'failed'
+        ? '🔴 **Review incomplete** · Check the job log. Re-run the workflow.'
+        : '⚪ **Error** · review job did not complete',
       'Review incomplete',
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
+      requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',
     )
   }
 
@@ -5560,6 +5658,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(securityDiffIncompleteReason === undefined ? { diffComplete: true } : {}),
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
     shouldFail: finalStatus === 'failed'
+      || postReviewGovernance?.changesRequested === true
       || securityPassIncompleteReason !== undefined
       || enforceIncompleteReason !== undefined
       || autoMergeUnsafeStateReason !== undefined
@@ -5568,7 +5667,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
-    if (trigger === 'pr_review' && overview?.id && !result.shouldFail && verifiedReviewInputs)
+    if (trigger === 'pr_review' && overview?.id && verifiedReviewInputs && (!result.shouldFail || postReviewGovernance?.changesRequested))
       await reviewLabels.settle(overview.id, checkRunId)
     else
       await reviewLabels.set(null)
@@ -6031,7 +6130,7 @@ export async function runActionFromEnv(
     return err({ _tag: 'Configuration', message: 'GITHUB_REPOSITORY is required.' })
 
   const eventPayload = overrides.eventPayload ?? await readEventPayload(env.GITHUB_EVENT_PATH)
-  const eventMeta = extractEventMetadata(eventPayload)
+  const eventMeta = extractEventMetadata(eventPayload, repository)
   const eventName = overrides.eventName ?? (env.GITHUB_EVENT_NAME?.trim() || undefined)
   const headSha = overrides.headSha ?? (env.INPUT_HEAD_SHA?.trim() || env.PULLD_HEAD_SHA?.trim() || eventMeta.headSha || env.GITHUB_SHA?.trim() || '')
   if (!headSha.trim())
@@ -6071,11 +6170,11 @@ export async function runActionFromEnv(
   if (rawAgent !== undefined && !VALID_BACKENDS.has(rawAgent as AgentBackend))
     return err({ _tag: 'Configuration', message: `Unsupported agent backend: "${rawAgent}".` })
 
-  const rawTrustTier = overrides.trustTier ?? (env.INPUT_TRUST_TIER?.trim() || (eventMeta.isFork ? 'untrusted' : 'trusted'))
+  const rawTrustTier = overrides.trustTier ?? (env.INPUT_TRUST_TIER?.trim() || 'trusted')
   if (!VALID_TRUST_TIERS.has(rawTrustTier as TrustTier))
     return err({ _tag: 'Configuration', message: `trust-tier must be trusted or untrusted, got "${rawTrustTier}".` })
   // Fork PRs are always clamped to untrusted regardless of workflow input.
-  const trustTier: TrustTier = eventMeta.isFork ? 'untrusted' : (rawTrustTier as TrustTier)
+  const trustTier: TrustTier = eventMeta.requiresUntrustedTier ? 'untrusted' : (rawTrustTier as TrustTier)
 
   let explicitAllowedOutputs: SafeOutputType[] | undefined
   if (overrides.allowedOutputs) {

@@ -597,6 +597,10 @@ export function clampAllowedOutputsForTrustTier(
   return unique.filter(output => UNTRUSTED_ALLOWED_OUTPUTS.includes(output))
 }
 
+export function requiresReviewVerdict(trigger: JobTrigger, outputs: readonly SafeOutputType[]): boolean {
+  return trigger === 'pr_review' && outputs.includes('post_review')
+}
+
 export function clampAllowedToolsForTrustTier(
   tools: readonly string[] | undefined,
   trustTier: TrustTier,

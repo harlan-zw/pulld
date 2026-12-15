@@ -2,7 +2,7 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
-import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
+import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
@@ -84,6 +84,7 @@ export function buildDriverSystemPrompt(
   const toolDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, allowedTools, job.trustTier)
   const effectiveMaxToolCalls = options?.maxToolCalls ?? job.limits.maxToolCalls
   const classifierActive = isClassifierModeActive(job, options)
+  const reviewPr = job.trigger === 'pr_review' && allowed.includes('post_review') ? job.repo.prNumber : undefined
   const repoFullName = `${job.repo.owner}/${job.repo.name}`
 
   const contextLines = [
@@ -140,9 +141,31 @@ export function buildDriverSystemPrompt(
     `Allowed output types for this job: ${schemaTypes.join(', ')}.`,
     'Do not emit any output type outside this allowlist.',
     'At the end of your response, emit a fenced `pulld-proposals` JSON block containing `{"proposals":[...]}`:',
+    ...(reviewPr ? ['Return one post_review. For a clean diff, use an empty findings array as shown below.'] : []),
+    ...(reviewPr && classifierActive ? ['Assess the actual change. Replace every example classification and reason with your own assessment.'] : []),
     '',
     '```pulld-proposals',
-    '{"proposals": []}',
+    reviewPr
+      ? JSON.stringify({
+          proposals: [{
+            type: 'post_review',
+            prNumber: reviewPr,
+            event: 'COMMENT',
+            body: '',
+            findings: [],
+            comments: [],
+            ...(classifierActive
+              ? {
+                  classification: {
+                    risk: { level: 'low', reason: 'Only a test name changed.' },
+                    architecture: { status: 'preserved', reason: 'The test uses the same public API.' },
+                    decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+                  },
+                }
+              : {}),
+          }],
+        })
+      : '{"proposals": []}',
     '```',
     '',
     'Valid schemas for allowed output types:',
@@ -224,9 +247,33 @@ export function containsRawProposalsPayload(text: string): boolean {
   return false
 }
 
+// JSON.parse keeps the last value for repeated keys. Scan valid JSON before
+// trusting its verdict, including escaped spellings and nested findings.
+function hasDuplicateKeys(raw: string): boolean {
+  const scopes: Set<string>[] = []
+  for (const match of raw.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(?:\s*:)?/g)) {
+    const token = match[0]
+    if (token === '{') {
+      scopes.push(new Set())
+    }
+    else if (token === '}') {
+      scopes.pop()
+    }
+    else if (token.endsWith(':')) {
+      const keys = scopes.at(-1)!
+      const key = JSON.parse(match[1]!) as string
+      if (keys.has(key))
+        return true
+      keys.add(key)
+    }
+  }
+  return false
+}
+
 function parseJsonSafely(raw: string): unknown {
   try {
-    return JSON.parse(raw) as unknown
+    const value: unknown = JSON.parse(raw)
+    return hasDuplicateKeys(raw) ? null : value
   }
   catch {
     return null
@@ -378,30 +425,166 @@ function extractBalancedJsonObjects(text: string): string[] {
   return candidates
 }
 
-function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean } | null {
+function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean, extraFields: boolean } | null {
   const trimmed = rawJson.trim()
   if (!trimmed)
     return null
 
   const strict = parseJsonSafely(trimmed)
   if (isPlainObject(strict) && Array.isArray(strict.proposals))
-    return { proposals: strict.proposals, recovered: false }
+    return { proposals: strict.proposals, recovered: false, extraFields: Object.keys(strict).length > 1 }
 
   const withoutTrailingCommas = stripTrailingJsonCommas(trimmed)
   if (withoutTrailingCommas !== trimmed) {
     const parsedNoTrailing = parseJsonSafely(withoutTrailingCommas)
     if (isPlainObject(parsedNoTrailing) && Array.isArray(parsedNoTrailing.proposals))
-      return { proposals: parsedNoTrailing.proposals, recovered: true }
+      return { proposals: parsedNoTrailing.proposals, recovered: true, extraFields: Object.keys(parsedNoTrailing).length > 1 }
   }
 
   const balanced = dropStrayClosingDelimiters(withoutTrailingCommas)
   if (balanced !== null) {
     const parsedBalanced = parseJsonSafely(balanced)
     if (isPlainObject(parsedBalanced) && Array.isArray(parsedBalanced.proposals))
-      return { proposals: parsedBalanced.proposals, recovered: true }
+      return { proposals: parsedBalanced.proposals, recovered: true, extraFields: Object.keys(parsedBalanced).length > 1 }
   }
 
   return null
+}
+
+function splitProposalFences(text: string): { fencedBlocks: string[], outside: string } {
+  const fencedPattern = /^[ \t]*(`{3,}|~{3,})[ \t]*pulld-proposals[ \t]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim
+  const fencedBlocks: string[] = []
+  const outside = text.replace(fencedPattern, (_match, _fence, body: string) => {
+    fencedBlocks.push(body)
+    return '\n'
+  })
+  return { fencedBlocks, outside }
+}
+
+// Keep the same verdict vocabulary for decoded objects and incomplete messages.
+const reviewKeys = new Set([
+  'proposals',
+  'findings',
+  'event',
+  'classification',
+  'severity',
+  'confidence',
+  'proof',
+  'worth',
+  'value',
+  'valueSignals',
+  'visionFit',
+  'scopeFit',
+  'risk',
+  'architecture',
+  'decisions',
+  'needsHuman',
+  'hasUnverifiedAssumptions',
+  'breakGlass',
+])
+const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
+const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
+
+// A bare JSON example in prose is fine unless it contains a misplaced verdict.
+function containsReviewData(value: unknown): boolean {
+  const pending = [value]
+  while (pending.length > 0) {
+    const item = pending.pop()
+    if (isPlainObject(item)) {
+      if (item.type === 'post_review' || Object.keys(item).some(key => reviewKeys.has(key))) {
+        return true
+      }
+      for (const child of Object.values(item))
+        pending.push(child)
+    }
+    else if (Array.isArray(item)) {
+      for (const child of item)
+        pending.push(child)
+    }
+  }
+  return false
+}
+
+// The protocol normalizes optional fields. A review cannot silently drop data
+// from a comment, finding or classification when accepting a verdict.
+function droppedReviewFields(raw: unknown, parsed: unknown): boolean {
+  if (Array.isArray(raw))
+    return !Array.isArray(parsed) || raw.some((value, index) => droppedReviewFields(value, parsed[index]))
+  if (!isPlainObject(raw))
+    return false
+  if (!isPlainObject(parsed))
+    return true
+  return Object.entries(raw).some(([key, value]) => {
+    if (Object.hasOwn(parsed, key))
+      return droppedReviewFields(value, parsed[key])
+    // The protocol omits empty optional values after validation.
+    return value !== null && !(typeof value === 'string' && !value.trim()) && !(Array.isArray(value) && !value.length)
+  })
+}
+
+// Review callers must see rejected proposals too. The normal publication parser
+// intentionally keeps only valid proposals from the last usable envelope.
+export function reviewCandidates(text: string, progress = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
+  // Progress can quote ordinary code. Only parse it when it resembles a verdict.
+  if (progress && !reviewSignal.test(text) && !reviewField.test(text) && !text.includes('\\u'))
+    return []
+  const reviews: Extract<SafeOutputProposal, { type: 'post_review' }>[] = []
+  const { fencedBlocks, outside } = splitProposalFences(text)
+  // Only prose may contain embedded JSON. A declared output block must parse
+  // as one complete envelope, never as a selection of its nested objects.
+  if (fencedBlocks.length > 1 || FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
+    return null
+  let sawEnvelope = false
+  for (const [index, block] of [...fencedBlocks, outside].entries()) {
+    const whole = parseProposalsJsonWithRecovery(block)
+    if (index < fencedBlocks.length && !whole)
+      return null
+    let cursor = 0
+    const unparsed: string[] = []
+    for (const candidate of whole ? [block] : extractBalancedJsonObjects(block)) {
+      const envelope = whole ?? parseProposalsJsonWithRecovery(candidate)
+      const start = block.indexOf(candidate, cursor)
+      unparsed.push(block.slice(cursor, start))
+      cursor = start + candidate.length
+      if (!envelope) {
+        // Keep plain JSON examples separate from the surrounding prose.
+        const object = parseJsonSafely(candidate)
+        if (!isPlainObject(object) || containsReviewData(object))
+          return null
+        continue
+      }
+      // Never infer a clean verdict from only the entries the output parser kept.
+      if (sawEnvelope || envelope.extraFields)
+        return null
+      sawEnvelope = true
+      for (const proposal of envelope.proposals) {
+        if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
+          return null
+        if (proposal.type !== 'post_review') {
+          // Some other proposals have their own worth or value fields. Permit
+          // only fields their schema consumes. Patch diffs may come from disk.
+          const other = parseSafeOutputProposal(proposal)
+          if (other._tag === 'Ok' ? droppedReviewFields(proposal, other.value) : containsReviewData(proposal))
+            return null
+          continue
+        }
+        const parsed = parseSafeOutputProposal(proposal)
+        if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
+          return null
+        if (droppedReviewFields(proposal, parsed.value))
+          return null
+        reviews.push(parsed.value)
+      }
+    }
+    // Every object must have parsed above. Stray delimiters and verdict
+    // fragments are ambiguous even when their field names are malformed.
+    unparsed.push(block.slice(cursor))
+    for (const part of unparsed) {
+      if (/[{}]|\bREQUEST_CHANGES\b/i.test(part) || reviewField.test(part))
+        return null
+    }
+  }
+  return reviews
 }
 
 export function parseProposalsFromText(
@@ -417,14 +600,7 @@ export function parseProposalsFromText(
   let extracted: { proposals: unknown[], recovered: boolean } | null = null
 
   // 1. Prefer the last valid fenced ```pulld-proposals (or ~~~pulld-proposals) block.
-  const fencedPattern = /(`{3,}|~{3,})[ \t]*pulld-proposals[^\n]*\n([\s\S]*?)\1/gi
-  const fencedBlocks: string[] = []
-  let match = fencedPattern.exec(text)
-  while (match !== null) {
-    if (match[2] !== undefined)
-      fencedBlocks.push(match[2])
-    match = fencedPattern.exec(text)
-  }
+  const { fencedBlocks } = splitProposalFences(text)
 
   for (let i = fencedBlocks.length - 1; i >= 0; i--) {
     const block = fencedBlocks[i]

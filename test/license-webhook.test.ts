@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
+import { handleLicenseWebhook } from '../relay/src/license-webhook.ts'
 import { generatePulldLicenseKeyPair, verifyPulldLicense } from '../src/license.ts'
 
 vi.mock('cloudflare:workers', () => {
@@ -49,6 +50,25 @@ function signStripeHeaders(options: {
   }
 }
 
+const checkout = {
+  id: 'cs_live_abc',
+  mode: 'payment',
+  payment_status: 'paid',
+  amount_total: 4900,
+  customer_details: { email: 'founder@startup.io' },
+  metadata: { tier: 'team', product_id: 'prod_pro' },
+}
+const stripeConfig = {
+  PULLD_LICENSE_STRIPE_RESTRICTED_KEY: 'rk_test_mock',
+  PULLD_LICENSE_PRO_PRODUCT_ID: 'prod_pro',
+}
+function stripeItems(...products: string[]) {
+  return Response.json({
+    has_more: false,
+    data: products.map(product => ({ amount_total: 4900, price: { product } })),
+  })
+}
+
 function createFakeSql(db: DatabaseSync) {
   return {
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
@@ -71,8 +91,106 @@ function createFakeSql(db: DatabaseSync) {
 }
 
 describe('license-minting webhook (POST /webhooks/license)', () => {
+  const env = {
+    PULLD_LICENSE_WEBHOOK_SECRET: 'test-secret',
+    PULLD_LICENSE_SIGNING_KEY: generatePulldLicenseKeyPair().privateKeyPem,
+    PULLD_LICENSE_DELIVERY_URL: 'https://delivery.example/pulld-licenses',
+  }
+
+  function signedOrder(provider: 'polar' | 'stripe', order: Record<string, unknown>) {
+    const body = JSON.stringify(provider === 'polar'
+      ? { type: 'order.paid', data: order }
+      : { type: 'checkout.session.completed', data: { object: order } })
+    const signing = { body, secret: env.PULLD_LICENSE_WEBHOOK_SECRET, timestampSec: Math.floor(Date.now() / 1000) }
+    const headers = provider === 'polar' ? signPolarHeaders({ ...signing, webhookId: 'msg_1' }) : signStripeHeaders(signing)
+    return new Request('https://relay.example/webhooks/license', { method: 'POST', headers, body })
+  }
+
+  const polarOrder = { id: 'ord_123', product_id: 'polar_pro', paid: true, total_amount: 4900, subscription_id: null }
+
+  it.each([
+    { product_id: 'other', product: { name: 'Pulld Pro', id: 'polar_pro' }, metadata: { tier: 'team' } },
+    { product_id: undefined },
+    { subscription_id: 'sub_other' },
+    { total_amount: 0 },
+    { paid: false },
+  ])('ignores ineligible Polar orders %j', async (order) => {
+    const delivery = vi.fn(async () => new Response())
+    const res = await handleLicenseWebhook({
+      request: signedOrder('polar', { ...polarOrder, ...order }),
+      env: { ...env, PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro' },
+      fetch: delivery,
+    })
+    expect(await res.json()).toMatchObject({ ignored: true })
+    expect(delivery).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {},
+    { PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro', PULLD_LICENSE_TEAM_PRODUCT_ID: 'polar_pro' },
+    { PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro', PULLD_LICENSE_TEAM_PRODUCT_ID: ' ' },
+    { PULLD_LICENSE_PRO_PRODUCT_ID: 'x'.repeat(257), PULLD_LICENSE_TEAM_PRODUCT_ID: 'polar_team' },
+    { PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro', PULLD_LICENSE_TEAM_PRODUCT_ID: 'bad\nvalue' },
+  ])('returns a retryable error for missing or ambiguous product configuration %j', async (config) => {
+    const delivery = vi.fn(async () => new Response())
+    const res = await handleLicenseWebhook({ request: signedOrder('polar', polarOrder), env: { ...env, ...config }, fetch: delivery })
+    expect(res.status).toBe(503)
+    expect(delivery).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { products: ['prod_other'], mode: 'payment' },
+    { products: ['prod_other', 'prod_pro'], mode: 'payment' },
+    { products: ['prod_pro'], mode: 'subscription' },
+  ])('ignores ineligible Stripe checkouts %j even with matching metadata', async ({ products, mode }) => {
+    const delivery = vi.fn(async () => new Response())
+    const res = await handleLicenseWebhook({
+      request: signedOrder('stripe', { ...checkout, mode }),
+      env: { ...env, ...stripeConfig },
+      fetch: async url => String(url).startsWith('https://api.stripe.com/') ? stripeItems(...products) : delivery(),
+    })
+    expect(await res.json()).toMatchObject({ ignored: true })
+    expect(delivery).not.toHaveBeenCalled()
+  })
+
+  it('requires a restricted key before looking up Stripe products', async () => {
+    const lookup = vi.fn(async () => new Response('unavailable', { status: 503 }))
+    const missing = await handleLicenseWebhook({
+      request: signedOrder('stripe', checkout),
+      env: { ...env, PULLD_LICENSE_PRO_PRODUCT_ID: 'prod_pro' },
+      fetch: lookup,
+    })
+    expect(missing.status).toBe(503)
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    Response.redirect('https://unexpected.example/checkout', 307),
+    new Response('unavailable', { status: 503 }),
+    new Response('invalid JSON'),
+    Response.json({ data: [{ amount_total: 4900, price: {} }], has_more: false }),
+  ])('defers Stripe delivery if the product lookup fails (case %$)', async (response) => {
+    const lookup = vi.fn(async () => response)
+    const failed = await handleLicenseWebhook({ request: signedOrder('stripe', checkout), env: { ...env, ...stripeConfig }, fetch: lookup })
+    expect(failed.status).toBe(502)
+    expect(lookup).toHaveBeenCalledExactlyOnceWith('https://api.stripe.com/v1/checkout/sessions/cs_live_abc/line_items?limit=2', expect.objectContaining({
+      headers: { authorization: 'Bearer rk_test_mock' },
+      redirect: 'manual',
+    }))
+  })
+
+  it('stops at a delivery redirect without forwarding the license', async () => {
+    const delivery = vi.fn(async () => Response.redirect('https://unexpected.example/delivery', 307))
+    const result = await handleLicenseWebhook({
+      request: signedOrder('polar', polarOrder),
+      env: { ...env, PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro' },
+      fetch: delivery,
+    })
+    expect(result.status).toBe(502)
+    expect(delivery).toHaveBeenCalledExactlyOnceWith(env.PULLD_LICENSE_DELIVERY_URL, expect.objectContaining({ redirect: 'manual' }))
+  })
+
   it('returns 404 when PULLD_LICENSE_SIGNING_KEY or PULLD_LICENSE_WEBHOOK_SECRET is missing', async () => {
-    const { handleLicenseWebhook } = await import('../relay/src/license-webhook.ts')
     const keys = generatePulldLicenseKeyPair()
 
     const noSigningKey = await handleLicenseWebhook({
@@ -89,7 +207,6 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
   })
 
   it('verifies Polar order.paid (whsec_ and plain secret), mints Ed25519 token, POSTs to delivery URL, and never leaks licenseKey', async () => {
-    const { handleLicenseWebhook } = await import('../relay/src/license-webhook.ts')
     const keys = generatePulldLicenseKeyPair()
     const nowSec = 1_750_000_000
     const polarSecret = `whsec_${Buffer.from('polar-secret-bytes-32-chars-long!').toString('base64')}`
@@ -98,10 +215,10 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     const payload = JSON.stringify({
       type: 'order.paid',
       data: {
+        ...polarOrder,
         id: 'ord_polar_123',
         customer: { email: 'buyer@acme.dev' },
-        product: { name: 'Pulld Team License' },
-        metadata: { tier: 'team' },
+        metadata: { tier: 'pro' },
       },
     })
 
@@ -116,6 +233,7 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
         PULLD_LICENSE_WEBHOOK_SECRET: polarSecret,
         PULLD_LICENSE_DELIVERY_URL: 'https://delivery.example/pulld-licenses',
         PULLD_LICENSE_DELIVERY_TOKEN: 'deliv_bearer_secret',
+        PULLD_LICENSE_TEAM_PRODUCT_ID: polarOrder.product_id,
       },
       nowSec: () => nowSec,
       fetch: async (input, init) => {
@@ -181,19 +299,13 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
   })
 
   it('verifies Stripe checkout.session.completed (paid only), enforces 5-minute replay window, and fails closed on missing/failing delivery', async () => {
-    const { handleLicenseWebhook } = await import('../relay/src/license-webhook.ts')
     const keys = generatePulldLicenseKeyPair()
     const nowSec = 1_750_000_000
     const stripeSecret = 'whsec_stripe_test_secret_1234567890'
     const paidPayload = JSON.stringify({
       type: 'checkout.session.completed',
       data: {
-        object: {
-          id: 'cs_live_abc',
-          payment_status: 'paid',
-          customer_details: { email: 'founder@startup.io' },
-          metadata: { tier: 'pro' },
-        },
+        object: checkout,
       },
     })
 
@@ -242,8 +354,10 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       env: {
         PULLD_LICENSE_SIGNING_KEY: keys.privateKeyPem,
         PULLD_LICENSE_WEBHOOK_SECRET: stripeSecret,
+        ...stripeConfig,
       },
       nowSec: () => nowSec,
+      fetch: async () => stripeItems('prod_pro'),
     })
     expect(noDeliveryRes.status).toBe(503)
     const noDeliveryText = await noDeliveryRes.text()
@@ -258,12 +372,15 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
         body: paidPayload,
       }),
       env: {
+        ...stripeConfig,
         PULLD_LICENSE_SIGNING_KEY: keys.privateKeyPem,
         PULLD_LICENSE_WEBHOOK_SECRET: stripeSecret,
         PULLD_LICENSE_DELIVERY_URL: 'https://delivery.example/pulld-licenses',
       },
       nowSec: () => nowSec,
-      fetch: async (_url, init) => new Response(`echoed:${String(init?.body ?? '')}`, { status: 500 }),
+      fetch: async (url, init) => String(url).startsWith('https://api.stripe.com/')
+        ? stripeItems('prod_pro')
+        : new Response(`echoed:${String(init?.body ?? '')}`, { status: 500 }),
     })
     expect(failedDeliveryRes.status).toBe(502)
     const failedText = await failedDeliveryRes.text()
@@ -303,12 +420,16 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
         body: paidPayload,
       }),
       env: {
+        ...stripeConfig,
         PULLD_LICENSE_SIGNING_KEY: keys.privateKeyPem,
         PULLD_LICENSE_WEBHOOK_SECRET: stripeSecret,
         PULLD_LICENSE_DELIVERY_URL: 'https://delivery.example/pulld-licenses',
       },
       nowSec: () => nowSec,
-      fetch: async (_url, init) => {
+      fetch: async (url, init) => {
+        if (String(url).startsWith('https://api.stripe.com/'))
+          return stripeItems('prod_pro')
+        expect(new Headers(init?.headers).has('authorization')).toBe(false)
         deliveredBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
         return new Response(JSON.stringify({ ok: true }), { status: 200 })
       },
@@ -353,8 +474,13 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     }
 
     let deliveryAttempts = 0
+    let lookups = 0
     const originalFetch = globalThis.fetch
-    globalThis.fetch = vi.fn(async () => {
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (String(url).startsWith('https://api.stripe.com/')) {
+        lookups += 1
+        return stripeItems('prod_pro')
+      }
       deliveryAttempts += 1
       if (deliveryAttempts === 1)
         return new Response('temporary outage', { status: 503 })
@@ -364,6 +490,7 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     try {
       const relay = new BridgeRelay(ctx as never, {
         BRIDGE_RELAY: {} as never,
+        ...stripeConfig,
         PULLD_LICENSE_SIGNING_KEY: keys.privateKeyPem,
         PULLD_LICENSE_WEBHOOK_SECRET: stripeSecret,
         PULLD_LICENSE_DELIVERY_URL: 'https://delivery.example/pulld-licenses',
@@ -373,6 +500,7 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
         type: 'checkout.session.completed',
         data: {
           object: {
+            ...checkout,
             id: 'cs_dedup_001',
             payment_status: 'paid',
             customer_details: { email: 'repeat@acme.dev' },
@@ -399,7 +527,8 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       // Attempt 3 (webhook retry for same order) -> 200 duplicate, delivery NOT called again.
       const third = await relay.fetch(makeReq())
       expect(third.status).toBe(200)
-      expect(await third.json()).toMatchObject({ ok: true, duplicate: true, orderId: 'cs_dedup_001' })
+      expect(await third.json()).toMatchObject({ ok: true, duplicate: true, orderId: 'cs_dedup_001', tier: 'pro' })
+      expect(lookups).toBe(2)
       expect(deliveryAttempts).toBe(2)
     }
     finally {

@@ -9,7 +9,8 @@ import { join } from 'node:path'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
+import { finishAssistantTurn } from './review.ts'
 
 export interface CodexDriverOptions {
   binary?: string
@@ -352,7 +353,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     let sessionId: string | undefined = resumeSessionId
     let turnMessage: string | undefined
-    let lastAgentMessage: string | undefined
+    const assistantMessages: string[] = []
     let usage: Usage | undefined
     let isError = false
     const errorLines: string[] = []
@@ -389,7 +390,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
         if (described)
           ctx.onEvent({ type: 'agent.log', stream: described.stream, summary: described.summary })
         if (parsed.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string')
-          lastAgentMessage = item.text
+          assistantMessages.push(item.text)
         else if (parsed.type === 'item.completed' && item.type === 'error' && typeof item.message === 'string' && item.message.trim().length > 0)
           errorLines.push(item.message.trim())
         return
@@ -406,8 +407,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
             : typeof parsed.response === 'string'
               ? parsed.response
               : undefined
-        if (finalCandidate !== undefined && finalCandidate.trim().length > 0)
+        if (finalCandidate !== undefined && finalCandidate.trim().length > 0) {
+          if (turnMessage)
+            assistantMessages.push(turnMessage)
           turnMessage = finalCandidate
+        }
         return
       }
 
@@ -553,15 +557,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       return classifyCodexFailure(diagnostic, usage)
     }
 
-    const finalText = (turnMessage ?? lastAgentMessage ?? '').trim()
-    const proposals = await extractDriverTurnProposals(ctx, finalText)
-
-    return ok({
+    return finishAssistantTurn(ctx, {
       ...(canPersistSession && sessionId !== undefined ? { sessionId } : {}),
-      proposals,
-      finalText,
+      finalText: (turnMessage ?? assistantMessages.at(-1) ?? '').trim(),
       ...(usage !== undefined ? { usage } : {}),
-    })
+    }, assistantMessages)
   }
 
   return {

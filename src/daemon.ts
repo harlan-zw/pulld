@@ -38,6 +38,7 @@ import {
   parseProposalsFromText,
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
+import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
@@ -55,6 +56,7 @@ import {
   parseToolResultFrame,
   PROTOCOL_VERSION,
   RELAY_CAPABILITY_ROUND_READY,
+  requiresReviewVerdict,
 } from './protocol.ts'
 import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
@@ -336,23 +338,6 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
     }
     default:
       return err({ _tag: 'Configuration', message: `Unsupported relay frame: ${raw._tag}.` })
-  }
-}
-
-function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Usage | undefined {
-  if (!next)
-    return prev
-  if (!prev)
-    return next
-  const cached = (prev.cachedInputTokens ?? 0) + (next.cachedInputTokens ?? 0)
-  const costUsd = prev.costUsd !== null && next.costUsd !== null
-    ? prev.costUsd + next.costUsd
-    : (prev.costUsd ?? next.costUsd)
-  return {
-    inputTokens: prev.inputTokens + next.inputTokens,
-    outputTokens: prev.outputTokens + next.outputTokens,
-    ...(cached > 0 ? { cachedInputTokens: cached } : {}),
-    costUsd,
   }
 }
 
@@ -1851,7 +1836,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
-      const sandboxResult = await prepareJobSandbox({
+      const prepareSandbox = () => prepareJobSandbox({
         job,
         profile: effectiveProfile,
         ...(snapshotArchive ? { snapshotArchive } : {}),
@@ -1863,6 +1848,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
         onContainerScheduled: recordScheduledContainer,
       })
+      const sandboxResult = await prepareSandbox()
       if (entry.cancelled) {
         if (sandboxResult._tag === 'Ok')
           sandbox = sandboxResult.value
@@ -1976,7 +1962,40 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const triedDrivers = new Set<ConcreteAgentBackend>([activeDriver.id])
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
-      let turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
+      let reviewRetried = false
+      const requiresReview = requiresReviewVerdict(job.trigger, clampedOutputs)
+      const runFirstTurn = (driver: AgentDriver) => {
+        const context = makeContext(round, activeModel)
+        if (requiresReview && job.repo.prNumber !== undefined) {
+          return runReviewTurn(driver, context, job.repo.prNumber, {
+            onRetry: () => { reviewRetried = true },
+            freshContext: async () => {
+              const fresh = await prepareSandbox()
+              if (fresh._tag === 'Err')
+                return fresh
+              // The job can finish while a replacement workspace is being extracted.
+              if (context.signal.aborted) {
+                await cleanupSandboxWithRetry(fresh.value, job.id, 'after cancelled retry')
+                return err({ _tag: 'Permanent', message: 'Review cancelled before retry.' })
+              }
+              const previous = sandbox
+              sandbox = fresh.value
+              entry.workspaceDir = sandbox.paths.workspaceDir
+              entry.stopContainers = sandbox.stopContainers
+              if (previous)
+                await cleanupSandboxWithRetry(previous, job.id, 'before review retry')
+              systemPrompt = await buildJobSystemPrompt(fresh.value.paths.agentConfigDir, fresh.value.sandboxBackend)
+              return ok(makeContext(round, activeModel))
+            },
+            onDiscard: async (diagnostics) => {
+              const emitted = await processAndEmitProposals(diagnostics, round)
+              return emitted._tag === 'Err' ? emitted : ok(undefined)
+            },
+          })
+        }
+        return driver.run(context)
+      }
+      let turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
 
       while (true) {
         if (entry.cancelled) {
@@ -1993,7 +2012,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (failureTag === 'Capacity')
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
-            if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals) {
+            if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals && !reviewRetried) {
               const nextDriver = await selectDriver(job, {
                 excludeIds: triedDrivers,
                 allowCooledFallback: false,
@@ -2014,18 +2033,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
                   return
                 }
-                const freshSandboxResult = await prepareJobSandbox({
-                  job,
-                  profile: effectiveProfile,
-                  ...(snapshotArchive ? { snapshotArchive } : {}),
-                  ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
-                  ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
-                  ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
-                  ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
-                  ...(options.env !== undefined ? { hostEnv: options.env } : {}),
-                  ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
-                  onContainerScheduled: recordScheduledContainer,
-                })
+                const freshSandboxResult = await prepareSandbox()
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')
                     sandbox = freshSandboxResult.value
@@ -2078,7 +2086,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   backend: activeDriver.id,
                   ...(activeModel ? { model: activeModel } : {}),
                 })
-                turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
+                turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
                 continue
               }
             }
@@ -2208,6 +2216,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
         }
 
+        if (requiresReview && round > 1 && job.repo.prNumber !== undefined) {
+          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber)
+          if (conflict) {
+            finishWithStatus('failed', conflict, totalUsage)
+            return
+          }
+        }
         const proposalResult = await processAndEmitProposals(effectiveProposals, round)
         if (proposalResult._tag === 'Err') {
           finishWithStatus('failed', proposalResult.error.message, totalUsage)

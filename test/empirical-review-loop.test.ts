@@ -1035,6 +1035,7 @@ describe('structured post_review classification in observe mode', () => {
 
   it('enforces classifierMode: enforce end-to-end in runAction for escalation, soft-floor relaxation, and Sensitive monotonicity', async () => {
     const runEnforceCase = async (options: {
+      separateReviewRounds?: boolean
       files: Array<{ filename: string, status: string, additions: number, deletions: number, patch?: string }> | null
       proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
       securityPassProposals?: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
@@ -1240,7 +1241,7 @@ describe('structured post_review classification in observe mode', () => {
             }
             emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
             turnProposals.forEach((proposal, idx) => {
-              emit(idx + 2, { type: 'job.proposal', round: 1, proposal })
+              emit(idx + 2, { type: 'job.proposal', round: options.separateReviewRounds && idx > 0 ? 2 : 1, proposal })
             })
             emit(turnProposals.length + 2, { type: 'job.completed', status: 'succeeded' })
           })
@@ -1418,6 +1419,32 @@ describe('structured post_review classification in observe mode', () => {
       conclusion: 'failure',
       title: 'Review incomplete',
     })
+
+    // No verdict can borrow a classification from another verdict.
+    const unclassified = { type: 'post_review' as const, prNumber: 29, event: 'COMMENT' as const, body: '', comments: [], findings: [], value: 82 }
+    const classified = {
+      ...unclassified,
+      classification: {
+        risk: { level: 'low', reason: 'Small change.' },
+        architecture: { status: 'preserved', reason: 'No changes.' },
+        decisions: { needsHuman: false },
+      },
+    } as const
+    for (const separateReviewRounds of [false, true]) {
+      const mixed = await runEnforceCase({
+        separateReviewRounds,
+        files: [{ filename: 'src/helper.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' }],
+        proposals: [
+          classified,
+          unclassified,
+          { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+        ],
+      })
+      expect(mixed.res).toMatchObject({ _tag: 'Ok', value: { shouldFail: true } })
+      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Review incomplete' })
+      expect(mixed.autoMergeGraphqlCalls).toBe(0)
+      expect(mixed.postedComments).toHaveLength(0)
+    }
 
     const legacyApproveNoFindings = await runEnforceCase({
       files: [
@@ -3064,7 +3091,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Security pass incomplete')
+    expect(finalCheck?.title).toBe('Review incomplete')
   })
 
   it('fails check run and preserves prior findings without resolving threads when the dedicated security pass fails', async () => {
@@ -3548,10 +3575,10 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
   })
 
-  it('preserves explicit merge vetoes across duplicate post_review proposals and fails closed when security pass emits multiple reviews', async () => {
+  it.each([true, false])('preserves explicit merge vetoes across duplicate reviews (hard rejection %s)', async (hardReject) => {
     const repoDir = await makeStrictPulldRepo()
 
-    // Case A: duplicate primary reviews where 2nd review vetoes with worth: 0 & visionFit: Misaligned
+    // The event alone can veto a merge even when both reviews have an empty findings array.
     let jobIdA = ''
     const postedA: string[] = []
     const checksA: Array<{ conclusion?: string, title?: string }> = []
@@ -3627,7 +3654,7 @@ describe('incomplete required security pass fails closed', () => {
           emit(3, {
             type: 'job.proposal',
             round: 1,
-            proposal: { type: 'post_review', prNumber: 10, event: 'REQUEST_CHANGES', body: 'Out of scope', comments: [], findings: [], worth: 0, visionFit: 'Misaligned', scopeFit: 'WrongPremise' },
+            proposal: { type: 'post_review', prNumber: 10, event: 'REQUEST_CHANGES', body: 'Out of scope', comments: [], findings: [], ...(hardReject ? { worth: 0, visionFit: 'Misaligned', scopeFit: 'WrongPremise' } as const : {}) },
           })
           emit(4, { type: 'job.proposal', round: 1, proposal: { type: 'enable_auto_merge', prNumber: 10 } })
           emit(5, { type: 'job.completed', status: 'succeeded' })
@@ -3640,8 +3667,13 @@ describe('incomplete required security pass fails closed', () => {
     expect(postedA).toHaveLength(1)
     expect(postedA[0]).not.toContain('Ready')
     expect(checksA.at(-1)?.title).toBe('Changes needed')
+    expect(checksA.at(-1)?.conclusion).toBe('failure')
+    expect(resA).toMatchObject({ value: { shouldFail: true } })
+  })
 
-    // Case B: security pass emits 2 post_review proposals (first clean, second blocking) + comment error -> check stays failure
+  it('fails closed when the dedicated pass emits multiple reviews', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    const repoDirBaseSha10 = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let jobIdB = ''
     let jobCountB = 0
     const checksB: Array<{ conclusion?: string, title?: string }> = []

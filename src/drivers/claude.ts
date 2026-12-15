@@ -5,9 +5,10 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
-import { err, isPlainObject, ok } from '../types.ts'
+import { err, isPlainObject } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
+import { finishAssistantTurn } from './review.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
@@ -214,6 +215,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let usage: Usage | undefined
     let isError = false
     const assistantTextParts: string[] = []
+    const textDeltas: string[] = []
     const errorLines: string[] = []
 
     const handleNdjsonLine = (rawLine: string): void => {
@@ -235,6 +237,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         sessionId = parsed.session_id.trim()
 
       if (parsed.type === 'assistant' && isPlainObject(parsed.message) && Array.isArray(parsed.message.content)) {
+        const message: string[] = []
         for (const block of parsed.message.content) {
           if (!isPlainObject(block) || typeof block.type !== 'string')
             continue
@@ -244,19 +247,27 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           else if (block.type === 'tool_use' && typeof block.name === 'string' && block.name.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
-          else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
-            assistantTextParts.push(block.text)
-            ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
+          else if (block.type === 'text' && typeof block.text === 'string') {
+            message.push(block.text)
+            if (block.text.trim())
+              ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
         }
+        if (message.length)
+          assistantTextParts.push(message.join(''))
         return
       }
 
-      if (parsed.type === 'content_block_delta' && isPlainObject(parsed.delta)) {
-        if (parsed.delta.type === 'thinking_delta' && typeof parsed.delta.thinking === 'string' && parsed.delta.thinking.trim().length > 0)
-          ctx.onEvent({ type: 'agent.log', stream: 'thought', summary: truncateSummary(parsed.delta.thinking) })
-        else if (parsed.delta.type === 'text_delta' && typeof parsed.delta.text === 'string' && parsed.delta.text.trim().length > 0)
-          ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(parsed.delta.text) })
+      const event = parsed.type === 'stream_event' && isPlainObject(parsed.event) ? parsed.event : parsed
+      if (event.type === 'content_block_delta' && isPlainObject(event.delta)) {
+        if (event.delta.type === 'thinking_delta' && typeof event.delta.thinking === 'string' && event.delta.thinking.trim().length > 0) {
+          ctx.onEvent({ type: 'agent.log', stream: 'thought', summary: truncateSummary(event.delta.thinking) })
+        }
+        else if (event.delta.type === 'text_delta' && typeof event.delta.text === 'string') {
+          textDeltas.push(event.delta.text)
+          if (event.delta.text.trim())
+            ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(event.delta.text) })
+        }
         return
       }
 
@@ -270,6 +281,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
               errorLines.push(parsed.result.trim())
           }
           else {
+            if (resultText)
+              assistantTextParts.push(resultText)
             resultText = parsed.result
           }
         }
@@ -409,15 +422,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       return classifyClaudeFailure(diagnostic, usage)
     }
 
-    const finalText = (resultText ?? assistantTextParts.join('\n')).trim()
-    const proposals = await extractDriverTurnProposals(ctx, finalText)
-
-    return ok({
+    return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
-      proposals,
-      finalText,
+      finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
       ...(usage !== undefined ? { usage } : {}),
-    })
+    }, textDeltas.length ? [...assistantTextParts, textDeltas.join('')] : assistantTextParts)
   }
 
   return {

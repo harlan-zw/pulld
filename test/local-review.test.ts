@@ -1,4 +1,5 @@
 import type { AgentDriver, DriverRunContext } from '../src/drivers/types.ts'
+import type { SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -6,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { createHttpDriver } from '../src/drivers/index.ts'
 import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
 import {
   derivePullRequestIsFork,
@@ -195,27 +197,69 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(text).toContain('Reviewed locally via pulldemon')
   })
 
+  const baseGitExec = (numstatZ: string, nameStatusZ: string) => async (cmd: string, args: readonly string[]) => {
+    if (cmd === 'git' && args[0] === 'remote')
+      return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+    if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
+      return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+    if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
+      return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+    if (cmd === 'git' && args[0] === 'ls-tree')
+      return { exitCode: 0, stdout: '', stderr: '' }
+    if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
+      return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hello\n', stderr: '' }
+    if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
+      return { exitCode: 0, stdout: numstatZ, stderr: '' }
+    if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
+      return { exitCode: 0, stdout: nameStatusZ, stderr: '' }
+    return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
+  }
+
+  it('accepts a scrubbed HTTP review without exposing private data or provider markers', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-http-review-'))
+    tempDirs.push(dir)
+    const apiKey = 'fixture-key-for-review-test'
+    const marker = '<!-- pulld:reviewed-sha:fixture -->'
+    const logs: string[] = []
+    let completions = 0
+    const driver = createHttpDriver({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'local',
+      apiKey,
+      fetch: async (_input, init) => {
+        if (init?.method === 'GET')
+          return Response.json({ data: [] })
+        completions++
+        const content = JSON.stringify({ proposals: [{
+          type: 'post_review',
+          event: 'COMMENT',
+          prNumber: 1,
+          body: `Reviewed the change. ${marker} ${apiKey}`,
+          findings: [],
+        }] })
+        return Response.json({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] })
+      },
+    })
+    const result = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      driver: 'http',
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [driver],
+      onLog: log => logs.push(log),
+      exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', summary: expect.stringContaining('Reviewed the change.') } })
+    expect(completions).toBe(1)
+    expect(JSON.stringify(result)).not.toContain(marker)
+    expect(JSON.stringify({ result, logs })).not.toContain(apiKey)
+  })
+
   it('fails closed when driver returns no structured post_review findings and gates Ready on real CI + protected renames', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-gate-'))
     tempDirs.push(dir)
-
-    const baseGitExec = (numstatZ: string, nameStatusZ: string) => async (cmd: string, args: readonly string[]) => {
-      if (cmd === 'git' && args[0] === 'remote')
-        return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
-      if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
-        return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
-      if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
-        return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
-      if (cmd === 'git' && args[0] === 'ls-tree')
-        return { exitCode: 0, stdout: '', stderr: '' }
-      if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
-        return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hello\n', stderr: '' }
-      if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
-        return { exitCode: 0, stdout: numstatZ, stderr: '' }
-      if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
-        return { exitCode: 0, stdout: nameStatusZ, stderr: '' }
-      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
-    }
 
     // 0. Without bwrap and without unsafeNoSandbox, runLocalReview must fail closed before running any driver.
     let driverInvokedWithoutSandbox = false
@@ -241,10 +285,14 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(driverInvokedWithoutSandbox).toBe(false)
 
     // 1. Driver emits prose only with no structured post_review -> fail closed (Err).
+    let incompleteCalls = 0
     const unstructuredDriver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
-      run: async () => ok({ finalText: 'Looks fine to me!', proposals: [] }),
+      run: async () => {
+        incompleteCalls++
+        return ok({ finalText: 'Looks fine to me!', proposals: [] })
+      },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
     const unstructuredRes = await runLocalReview({
@@ -256,7 +304,8 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [unstructuredDriver],
       exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
     })
-    expect(unstructuredRes._tag).toBe('Err')
+    expect(unstructuredRes).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Review incomplete') } })
+    expect(incompleteCalls).toBe(1)
 
     // 2. Local diff with zero findings and unverified CI must NOT report Ready (both stdout and markdown say Review).
     const cleanDriver: AgentDriver = {
@@ -279,17 +328,42 @@ describe('local-first pulld review execution and security hardening', () => {
       }),
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
+    const localAttempts: DriverRunContext[] = []
+    const retryDriver: AgentDriver = {
+      ...cleanDriver,
+      run: async (ctx) => {
+        localAttempts.push(ctx)
+        if (localAttempts.length === 1) {
+          await writeFile(join(ctx.sandbox.workspaceDir, 'first-turn.txt'), 'first attempt')
+          return ok({
+            finalText: '{"proposals":[]}',
+            proposals: [],
+            usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 },
+          })
+        }
+        expect(existsSync(join(ctx.sandbox.workspaceDir, 'first-turn.txt'))).toBe(false)
+        const result = await cleanDriver.run(ctx)
+        if (result._tag === 'Err')
+          return result
+        return ok({ ...result.value, usage: { inputTokens: 12, outputTokens: 7, costUsd: 0.02 } })
+      },
+    }
     const localUnverified = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
       unsafeNoSandbox: true,
-      drivers: [cleanDriver],
+      drivers: [retryDriver],
       exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
     })
     expect(localUnverified._tag).toBe('Ok')
+    expect(localAttempts).toHaveLength(2)
+    expect(localAttempts[1]!.sandbox.workspaceDir).not.toBe(localAttempts[0]!.sandbox.workspaceDir)
+    expect(localAttempts[1]!.userPrompt).toContain('Include the findings array')
+    expect(localAttempts[1]!.userPrompt).not.toContain('"proposals":[]')
     if (localUnverified._tag === 'Ok') {
+      expect(localUnverified.value.usage).toEqual({ inputTokens: 22, outputTokens: 12, costUsd: 0.03 })
       expect(localUnverified.value.ciStatus).toBe('missing')
       expect(localUnverified.value.verdict).toBe('review')
       expect(localUnverified.value.renderedMarkdown).toContain('⚪ **Review**')
@@ -329,6 +403,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(reqChangesRes._tag).toBe('Ok')
     if (reqChangesRes._tag === 'Ok') {
       expect(reqChangesRes.value.verdict).toBe('blocked')
+      expect(reqChangesRes.value.assessment?.verdict).toBe('Blocked')
       expect(reqChangesRes.value.renderedMarkdown).toContain('🟠 **Blocked**')
       expect(reqChangesRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
@@ -544,7 +619,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postedBody).toContain(`<!-- pulld:reviewed-base-sha:${BASE_SHA} -->`)
     expect(postedBody).not.toContain('ghp_1234567890abcdefghijklmnop')
     expect(postedBody).not.toContain('deadbeef')
-    expect(postedBody).toContain('<sub>Reviewed locally via <a href="https://pulld.dev">pulldemon</a></sub>')
+    expect(postedBody).toContain('<strong>pulldemon</strong>')
 
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'
@@ -2596,49 +2671,271 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postArgs[repoIdx + 1]).toBe('git.corp.example.com/acme/app')
   })
 
-  it('requires exactly one matching structured post_review proposal per pass and rejects duplicate proposals', async () => {
+  it.each([
+    { format: 'parsed', rejection: null },
+    { format: 'raw', rejection: null },
+    { format: 'raw', rejection: { event: 'REQUEST_CHANGES' } },
+    { format: 'parsed', rejection: { value: 0 } },
+    { format: 'parsed', rejection: { worth: 0 } },
+    { format: 'parsed', rejection: { visionFit: 'Misaligned' } },
+    { format: 'parsed', rejection: { scopeFit: 'WrongPremise' } },
+    { format: 'parsed', rejection: { event: 'APPROVE' } },
+    { format: 'parsed', rejection: { value: 12 } },
+    { format: 'parsed', rejection: { worth: 1 } },
+    { format: 'parsed', rejection: { worth: 5 } },
+    { format: 'raw', rejection: { visionFit: 'Reconsider' } },
+    { format: 'parsed', rejection: { scopeFit: 'ScopeCreep' } },
+    { format: 'parsed', rejection: { body: 'Requires a product decision before merging.' } },
+    { format: 'raw', rejection: {
+      classification: {
+        risk: { level: 'low', reason: 'No risk found.' },
+        architecture: { status: 'preserved', reason: 'No changed boundaries.' },
+        decisions: { needsHuman: true, question: 'Should this setting ship by default?' },
+      },
+    } },
+    { format: 'parsed', rejection: {
+      classification: {
+        risk: { level: 'medium', reason: 'Unverified assumption.' },
+        architecture: { status: 'concern', reason: 'New coupling.' },
+        decisions: { needsHuman: false, hasUnverifiedAssumptions: true },
+      },
+    } },
+    { format: 'parsed', rejection: { valueSignals: { impact: 0, craft: 0, proof: 0 } } },
+    { format: 'raw', rejection: { valueSignals: { impact: 1, craft: 0, proof: 0 } } },
+    { format: 'finding object', rejection: null },
+    { format: 'partial classification', rejection: null },
+    { format: 'finding string', rejection: null },
+    { format: 'invalid comments', rejection: null },
+    { format: 'conflicting driver', rejection: null },
+    { format: 'duplicate proposals', rejection: null },
+    { format: 'duplicate escaped event', rejection: null },
+    { format: 'duplicate findings with trailing comma', rejection: null },
+    { format: 'malformed', rejection: null },
+    { format: 'missing type', rejection: null },
+    { format: 'mislabelled finding', rejection: null },
+    { format: 'unknown type', rejection: null },
+    { format: 'outside envelope', rejection: null },
+    { format: 'nested verdict', rejection: null },
+    { format: 'malformed classification', rejection: null },
+    { format: 'unbalanced preamble', rejection: null },
+    { format: 'mixed', rejection: null },
+    { format: 'wrong target', rejection: null },
+    { format: 'rejected metadata', rejection: null },
+    { format: 'multiple blocks', rejection: null },
+    { format: 'two envelopes in one fence', rejection: null },
+    { format: 'wrapped verdict', rejection: null },
+    { format: 'invalid fence', rejection: null },
+    { format: 'empty fence', rejection: null },
+    { format: 'unclosed fence', rejection: null },
+    { format: 'bad header', rejection: null },
+    { format: 'bare wrapper', rejection: null },
+    { format: 'bare finding', rejection: null },
+    { format: 'wrapped finding', rejection: null },
+    { format: 'truncated stray finding', rejection: null },
+    { format: 'finding in comment', rejection: null },
+    { format: 'finding on other proposal', rejection: null },
+    { format: 'leading garbage in fence', rejection: null },
+    { format: 'invalid bare json', rejection: null },
+    { format: 'unquoted keys', rejection: null },
+    { format: 'orphaned event', rejection: null },
+    { format: 'cut off object', rejection: null },
+    { format: 'second envelope', rejection: null },
+    { format: 'stray worth', rejection: null },
+    { format: 'stray value', rejection: null },
+    { format: 'stray scope', rejection: null },
+    { format: 'stray vision', rejection: null },
+    { format: 'stray decision', rejection: null },
+    { format: 'stray architecture', rejection: null },
+    { format: 'stray risk', rejection: null },
+    { format: 'misplaced score', rejection: null },
+    { format: 'truncated', rejection: null },
+    { format: 'truncated finding', rejection: null },
+    { format: 'truncated with clean', rejection: null },
+    { format: 'truncated after clean', rejection: null },
+    { format: 'metadata before proposals', rejection: null },
+    { format: 'missing closing fence', rejection: null },
+    { format: 'incomplete envelope after prose', rejection: null },
+    { format: 'plain feedback', rejection: null },
+    { format: 'feedback before empty envelope', rejection: null },
+    { format: 'feedback after empty envelope', rejection: null },
+    { format: 'metadata', rejection: null },
+    { format: 'unknown review field', rejection: null },
+    { format: 'truncated array', rejection: null },
+  ] as const)('never retries conflicting or rejected reviews ($format, $rejection)', async ({ format, rejection }) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
     tempDirs.push(dir)
-
-    const duplicateDriver: AgentDriver = {
+    const proposals: Extract<SafeOutputProposal, { type: 'post_review' }>[] = [
+      {
+        type: 'post_review',
+        prNumber: 1,
+        event: 'APPROVE',
+        body: 'Clean.',
+        comments: [],
+        worth: 4,
+        value: 85,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        findings: [],
+      },
+      {
+        type: 'post_review',
+        prNumber: 1,
+        event: 'REQUEST_CHANGES',
+        body: 'Actually blocked.',
+        comments: [],
+        worth: 2,
+        value: 30,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        findings: [{
+          summary: 'Real bug',
+          proof: 'Breaks auth',
+          severity: 'high',
+          confidence: 95,
+          path: 'src/auth.ts',
+          line: 10,
+        }],
+      },
+    ]
+    let attempts = 0
+    const first: SafeOutputProposal[] = rejection
+      ? [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], ...rejection }]
+      : proposals
+    const conflictingDriver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
-      run: async () => ok({
-        finalText: '',
-        proposals: [
-          {
-            type: 'post_review',
-            prNumber: 1,
-            event: 'APPROVE',
-            body: 'Clean.',
-            comments: [],
-            worth: 4,
-            value: 85,
-            visionFit: 'Aligned',
-            scopeFit: 'Focused',
-            findings: [],
-          },
-          {
-            type: 'post_review',
-            prNumber: 1,
-            event: 'REQUEST_CHANGES',
-            body: 'Actually blocked.',
-            comments: [],
-            worth: 2,
-            value: 30,
-            visionFit: 'Aligned',
-            scopeFit: 'Focused',
-            findings: [{
-              summary: 'Real bug',
-              proof: 'Breaks auth',
-              severity: 'high',
-              confidence: 95,
-              path: 'src/auth.ts',
-              line: 10,
-            }],
-          },
-        ],
-      }),
+      run: async () => {
+        attempts++
+        const clean = proposals.slice(0, 1)
+        if (attempts === 1) {
+          const blocking = proposals[1]!
+          const feedback = 'A maintainer must decide whether to change the fee.'
+          const finding = blocking.findings![0]!
+          if (format === 'bare finding' || format === 'wrapped finding' || format === 'truncated stray finding') {
+            const raw = format === 'wrapped finding' ? JSON.stringify({ report: [finding] }) : JSON.stringify(finding)
+            const stray = format === 'truncated stray finding' ? raw.slice(0, -2) : raw
+            return ok({ finalText: [JSON.stringify({ proposals: clean }), stray].join('\n'), proposals: clean })
+          }
+          if (format === 'finding in comment') {
+            const comment = { ...finding, path: 'src/a.ts', line: 1, body: 'See finding.' }
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], comments: [comment] }] }), proposals: [] })
+          }
+          if (format === 'finding on other proposal') {
+            const comment = { type: 'comment', target: 'pr', number: 1, body: 'Note.', extra: finding }
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, comment] }), proposals: clean })
+          }
+          if (format === 'missing type' || format === 'mislabelled finding' || format === 'unknown type') {
+            const type = format === 'missing type' ? undefined : format === 'unknown type' ? 'review' : 'comment'
+            const second = { ...blocking, type, target: 'pr', number: 1 }
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, second] }), proposals: clean })
+          }
+          if (format === 'outside envelope')
+            return ok({ finalText: JSON.stringify({ proposals: clean, findings: blocking.findings }), proposals: clean })
+          if (format === 'nested verdict')
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], review: blocking }] }), proposals: clean })
+          if (format === 'malformed classification')
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], classification: { decisions: { needsHuman: true } } }] }), proposals: clean })
+          const empty = '```pulld-proposals\n{"proposals":[]}\n```'
+          if (format === 'plain feedback')
+            return ok({ finalText: feedback, proposals: [] })
+          if (format === 'feedback before empty envelope')
+            return ok({ finalText: `${feedback}\n${empty}`, proposals: [] })
+          if (format === 'feedback after empty envelope')
+            return ok({ finalText: `${empty}\n${feedback}`, proposals: [] })
+          if (format === 'metadata')
+            return ok({ finalText: JSON.stringify({ proposals: [], decision: feedback }), proposals: [] })
+          if (format === 'unknown review field')
+            return ok({ finalText: JSON.stringify({ proposals: [{ type: 'post_review', event: 'COMMENT', prNumber: 1, body: '', comments: [], decision: feedback }] }), proposals: [] })
+          if (format === 'truncated array')
+            return ok({ finalText: '{"proposals":[', proposals: [] })
+          if (format === 'conflicting driver')
+            return ok({ finalText: JSON.stringify({ proposals: [blocking] }), proposals: clean })
+          if (format === 'duplicate proposals')
+            return ok({ finalText: `{"proposals":[${JSON.stringify(blocking)}],"proposals":${JSON.stringify(clean)}}`, proposals: clean })
+          if (format === 'duplicate escaped event')
+            return ok({ finalText: JSON.stringify({ proposals: clean }).replace('"event":', '"event":"REQUEST_CHANGES","\\u0065vent":'), proposals: [] })
+          if (format === 'duplicate findings with trailing comma') {
+            const duplicate = JSON.stringify(clean[0]).replace('"findings":[]', `"findings":${JSON.stringify(blocking.findings)},"findings":[],`)
+            return ok({ finalText: ['```pulld-proposals', `{"proposals":[${duplicate}]}`, '```'].join('\n'), proposals: [] })
+          }
+          if (format === 'partial classification') {
+            const review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], classification: { decisions: { needsHuman: true } } }
+            return ok({ finalText: JSON.stringify({ proposals: [review] }), proposals: [] })
+          }
+          if (format === 'finding object' || format === 'finding string' || format === 'invalid comments') {
+            const data = format === 'invalid comments'
+              ? { comments: { path: finding.path, body: finding.summary } }
+              : { findings: format === 'finding string' ? finding.summary : finding }
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], ...data }] }), proposals: [] })
+          }
+          const partial = JSON.stringify({ proposals: [{ ...blocking, event: 'COMMENT' }] }).slice(0, -3)
+          if (format === 'metadata before proposals')
+            return ok({ finalText: partial.replace('{', '{"version":1,'), proposals: [] })
+          if (format === 'missing closing fence')
+            return ok({ finalText: ['```pulld-proposals', JSON.stringify(blocking).slice(0, -1)].join('\n'), proposals: [] })
+          if (format === 'incomplete envelope after prose')
+            return ok({ finalText: `Review:\n${partial.replace('{', '{"version":1,')}`, proposals: [] })
+          if (format === 'truncated')
+            return ok({ finalText: partial, proposals: [] })
+          if (format === 'truncated finding')
+            return ok({ finalText: ['```pulld-proposals', partial.slice(0, -12)].join('\n'), proposals: [] })
+          if (format === 'truncated with clean')
+            return ok({ finalText: ['```pulld-proposals', partial, '```', JSON.stringify({ proposals: clean })].join('\n'), proposals: clean })
+          if (format === 'truncated after clean')
+            return ok({ finalText: [JSON.stringify({ proposals: clean }), partial].join('\n'), proposals: clean })
+          const malformed = { ...blocking, event: 'COMMENT', findings: [...blocking.findings!, { summary: 'Missing evidence' }] }
+          if (format === 'malformed')
+            return ok({ finalText: JSON.stringify({ proposals: [malformed] }), proposals: [] })
+          if (format === 'unbalanced preamble') {
+            const finalText = ['Notes {', '```pulld-proposals', JSON.stringify({ proposals: [malformed] }), '```'].join('\n')
+            return ok({ finalText, proposals: [] })
+          }
+          if (format === 'mixed')
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, malformed] }), proposals: clean })
+          if (format === 'wrong target')
+            return ok({ finalText: '', proposals: [{ ...blocking, prNumber: 999 }] })
+          if (format === 'rejected metadata')
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...blocking, findings: [], comments: 'bad' }] }), proposals: [] })
+          if (format === 'multiple blocks' || format === 'two envelopes in one fence') {
+            const blocks = [blocking, clean[0]].map(review => JSON.stringify({ proposals: [review] })).join('\n')
+            const finalText = format === 'multiple blocks' ? blocks : ['```pulld-proposals', blocks, '```'].join('\n')
+            return ok({ finalText, proposals: clean })
+          }
+          const wrapped = JSON.stringify({ result: { proposals: [blocking] } })
+          const valid = JSON.stringify({ proposals: clean })
+          const invalid = {
+            'stray worth': '{"worth":5}',
+            'stray value': '{"value":0}',
+            'stray scope': '{"scopeFit":"WrongPremise"}',
+            'stray vision': '{"visionFit":"Misaligned"}',
+            'stray decision': '{"decisions":{"hasUnverifiedAssumptions":true}}',
+            'stray architecture': '{"architecture":{"status":"violated","reason":"Breaks the contract."}}',
+            'stray risk': '{"risk":{"level":"high","reason":"Incompatible."}}',
+            'misplaced score': JSON.stringify({ proposals: [...clean, { type: 'comment', target: 'pr', number: 1, body: 'Decision.', worth: 0 }] }),
+            'invalid bare json': '{\'proposals\':[{\'type\':\'post_review\',\'event\':\'REQUEST_CHANGES\'}]}',
+            'unquoted keys': '{proposals:[{type: "post_review", event: "REQUEST_CHANGES"}]}',
+            'orphaned event': '"event":"REQUEST_CHANGES"',
+            'cut off object': '{"propo',
+            'second envelope': '{"proposals":[]}',
+            'wrapped verdict': ['```pulld-proposals', wrapped, '```'].join('\n'),
+            'invalid fence': '```pulld-proposals\nREQUEST_CHANGES\n```',
+            'empty fence': '~~~pulld-proposals\n\n~~~',
+            'unclosed fence': '```pulld-proposals\nREQUEST_CHANGES',
+            'bad header': [`~~~pulld-proposals ${wrapped}`, valid, '~~~'].join('\n'),
+            'bare wrapper': wrapped,
+            'leading garbage in fence': ['```pulld-proposals', 'REQUEST_CHANGES', valid, '```'].join('\n'),
+          }
+          if (format in invalid) {
+            const firstBlock = invalid[format as keyof typeof invalid]
+            const finalText = firstBlock.includes(valid) || format === 'misplaced score' ? firstBlock : [firstBlock, '```pulld-proposals', valid, '```'].join('\n')
+            return ok({ finalText, proposals: clean })
+          }
+        }
+        const result = attempts === 1 ? first : clean
+        return format === 'raw'
+          ? ok({ finalText: JSON.stringify({ proposals: result }), proposals: [] })
+          : ok({ finalText: '', proposals: result })
+      },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
 
@@ -2648,7 +2945,7 @@ describe('local-first pulld review execution and security hardening', () => {
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
       unsafeNoSandbox: true,
-      drivers: [duplicateDriver],
+      drivers: [conflictingDriver],
       exec: async (cmd, args) => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
           return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
@@ -2671,6 +2968,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
 
     expect(res._tag).toBe('Err')
+    expect(attempts).toBe(1)
     if (res._tag === 'Err')
       expect(res.error.message).toContain('structured review')
   })
