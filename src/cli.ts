@@ -865,7 +865,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const recall = summary.incidentRecall !== null ? `${Math.round(summary.incidentRecall * 100)}%` : 'n/a'
       const noise = summary.cleanNoiseRate !== null ? `${Math.round(summary.cleanNoiseRate * 100)}%` : 'n/a'
       const precision = summary.zeroHumanPrecision !== null ? `${Math.round(summary.zeroHumanPrecision * 100)}%` : 'n/a'
-      stdout(`Eval replay (${summary.totalCases} cases, preset=${config.policy.name}): incident recall ${recall} (${summary.bugsCaught}/${summary.bugCases}), clean noise ${noise} (${summary.cleanFlagged}/${summary.cleanCases}), zero-human precision ${precision}\n`)
+      stdout(`${[
+        `Policy replay (${summary.totalCases} cases, preset=${config.policy.name}). No agent reviewed these changes.`,
+        `Incidents held for review: ${recall} (${summary.bugsCaught}/${summary.bugCases})`,
+        `Clean cases held for review: ${noise} (${summary.cleanFlagged}/${summary.cleanCases})`,
+        `Clean share of allowed cases: ${precision}`,
+      ].join('\n')}\n`)
       if (summary.baselineDiff?.regressed) {
         for (const reason of summary.baselineDiff.reasons)
           stdout(`  REGRESSION: ${reason}\n`)
