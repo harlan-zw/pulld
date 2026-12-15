@@ -21,7 +21,7 @@ jobs:
     if: github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'
     uses: harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0
     with:
-      app-id: ${{ vars.PULLD_REVIEW_APP_ID }}
+      # Use the job token even when an organization supplies a default App ID.
+      app-id: '0'
     secrets:
-      app-private-key: ${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}
       PULLD_LICENSE_KEY: ${{ secrets.PULLD_LICENSE_KEY }}

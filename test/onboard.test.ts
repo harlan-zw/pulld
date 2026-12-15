@@ -24,6 +24,15 @@ afterEach(async () => {
   }
 })
 
+describe('repository reviews', () => {
+  it.each(['pulld-review.yml', 'pulld-commands.yml'])('keeps App signing keys out of %s', async (file) => {
+    const workflow = parseYaml(await readFile(join(REPO_ROOT, '.github', 'workflows', file), 'utf8'))
+    for (const job of Object.values(workflow.jobs) as Array<{ secrets?: unknown }>) {
+      expect(job.secrets).toEqual({ PULLD_LICENSE_KEY: `\${{ secrets.PULLD_LICENSE_KEY }}` })
+    }
+  })
+})
+
 describe('review-only onboarding', () => {
   const repo = 'alice/demo'
   const relayUrl = 'https://relay.pulld.dev'
