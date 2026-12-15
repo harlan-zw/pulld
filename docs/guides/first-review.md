@@ -33,6 +33,12 @@ If that diff is empty, Pulld reviews staged and unstaged changes to tracked file
 Use `--base main` to choose the base branch explicitly.
 Pulld reads `.pulld.yaml` and trusted rules from the base commit.
 
+If your checkout has no changes, review the latest commit in a repository with at least two commits.
+
+```bash
+npx pulldemon review --base HEAD~1
+```
+
 ## Connect GitHub
 
 For automatic reviews, use a public repository you own personally.
@@ -101,6 +107,9 @@ git commit -m "ci: review pull requests with Pulld" -- .github/workflows/pulld.y
 Push the branch and merge the workflow into your default branch.
 Open a non-draft pull request from another branch in the same repository.
 Check the Actions run and the review on the pull request.
+If the review says **Waiting**, check `npx pulldemon status`.
+When the daemon has a free slot, rerun the workflow on the latest commit.
+Push a second change and check that Pulld updates the same review summary.
 
 The workflow encrypts the snapshot before upload and allows only `post_review` output.
 It skips forks, drafts, issue events, commands, patches and monitors.
