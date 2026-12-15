@@ -2937,7 +2937,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (workingCommentId === undefined || effectivePrNumber === undefined || workingRunMarker === undefined)
       return
     const commentPath = `${repoPath}/issues/comments/${workingCommentId}`
-    const current = await githubRest('comment', commentPath, { method: 'GET' })
+    let current = await githubRest('comment', commentPath, { method: 'GET' })
+    if (current._tag === 'Err' && current.error._tag === 'Transient')
+      current = await githubRest('comment', commentPath, { method: 'GET' })
     if (current._tag === 'Err') {
       log(`[pulld] system: Warning: skipped status comment update (could not verify current comment): ${current.error.message}`)
       return

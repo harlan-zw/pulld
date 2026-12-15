@@ -8764,6 +8764,7 @@ export default async function () {
     let clockMs = 1_000_000
     let registeredJobId = 'job-progress-scope-1'
     let liveCommentBody = ''
+    let terminalCommentReads = 0
     const commentEdits: string[] = []
     const checkProgress: string[] = []
     const appAuth = {
@@ -8815,6 +8816,9 @@ export default async function () {
           return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 201, headers: { 'content-type': 'application/json' } })
         }
         if (url.includes('/issues/comments/8801') && method === 'GET') {
+          terminalCommentReads++
+          if (!superseded && terminalCommentReads === 1)
+            return new Response(null, { status: 502 })
           return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         if (url.includes('/issues/comments/8801') && method === 'PATCH') {
