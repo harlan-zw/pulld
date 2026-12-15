@@ -1,4 +1,4 @@
-import type { SafeOutputProposal } from '../protocol.ts'
+import type { SafeOutputProposal, SafeOutputType } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
@@ -14,21 +14,24 @@ type ReviewResponse
     | { _tag: 'Incomplete' | 'Rejected', reason: string, proposals: SafeOutputProposal[] }
 
 // A retry replaces the entire answer. Require positive evidence that it was empty.
-function isEmptyResponseText(raw: string): boolean {
+function isEmptyResponseText(raw: string, logSummary = false): boolean {
   const text = raw.trim()
   if (!text)
     return true
-  const fence = /^(`{3,}|~{3,})[ \t]*(?:(?:pulld-proposals|json)[ \t]*)?\r?\n([\s\S]*?)\r?\n\1$/i.exec(text)
+  // HTTP and Agy replace line breaks with spaces in log summaries.
+  const fence = logSummary
+    ? /^(`{3,}|~{3,})(?:[ \t]*(?:pulld-proposals|json))?\s+(\{[^{}]*\})\s+\1$/i.exec(text)
+    : /^(`{3,}|~{3,})[ \t]*(?:(?:pulld-proposals|json)[ \t]*)?\r?\n([\s\S]*?)\r?\n\1$/i.exec(text)
   // Match the entire envelope so duplicate keys, prose and other fields cannot be dropped.
   return /^\{\s*"proposals"\s*:\s*\[\s*\]\s*\}$/.test(fence?.[2]?.trim() ?? text)
 }
 
-function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean, streamedFeedback: boolean): ReviewResponse {
-  let proposals = turn.proposals.filter(p => p.type === 'post_review' || p.type === 'report_harness_issue' || (allowComments && p.type === 'comment'))
+function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean): ReviewResponse {
+  let proposals = turn.proposals.filter(p => p.type === 'report_harness_issue' || allowed.includes(p.type))
   // Local branches have no GitHub number. Some providers emit zero as a placeholder.
   const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
   if (!proposals.some(p => p.type === 'post_review')) {
-    const parsed = parseProposalsFromText(text, allowComments ? ['post_review', 'comment'] : ['post_review'])
+    const parsed = parseProposalsFromText(text, allowed)
     if (parsed._tag === 'Extracted') {
       const supplied = new Set(proposals.map(p => p.type))
       proposals.push(...parsed.proposals.filter(p => !supplied.has(p.type)))
@@ -36,21 +39,32 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   }
   if (localBranch)
     proposals = proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
-  const reviews = proposals.filter(p => p.type === 'post_review')
-  const review = reviews[0]
+  const review = proposals.find(p => p.type === 'post_review')
   if (!review && !streamedFeedback && isEmptyResponseText(text) && turn.proposals.every(p => p.type === 'report_harness_issue'))
     return { _tag: 'Incomplete', reason: 'Return one post_review proposal. An empty proposals array cannot complete the review.', proposals }
-  if (!review || review.prNumber !== prNumber || !Array.isArray(review.findings))
-    return { _tag: 'Rejected', reason: 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
+  const reason = reviewConflict(text, proposals, prNumber)
+  if (reason || !review)
+    return { _tag: 'Rejected', reason: reason ?? 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
+  return { _tag: 'Complete', review, proposals }
+}
+
+/** A patch verification round can omit the verdict. Any supplied verdict must be unambiguous. */
+export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number): string | undefined {
+  const reviews = proposals.filter(p => p.type === 'post_review')
+  const review = reviews[0]
   const candidates = reviewCandidates(text)
   if (candidates === null)
-    return { _tag: 'Rejected', reason: 'The structured review was cut off or malformed. Inspect the review before continuing.', proposals }
+    return 'The structured review was cut off or malformed. Inspect the review before continuing.'
+  if (!review && !candidates.length)
+    return undefined
+  if (!review || review.prNumber !== prNumber || !Array.isArray(review.findings))
+    return 'Expected one structured review for this PR with a findings array. Inspect the partial answer.'
   // Drivers may have scrubbed the typed proposal already. Compare both after the same normalization.
   const candidate = candidates[0]
   const conflicting = candidate && !isDeepStrictEqual(scrubProposal(candidate), scrubProposal(review))
   if (reviews.length > 1 || candidates.length > 1 || conflicting)
-    return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
-  return { _tag: 'Complete', review, proposals }
+    return 'Return exactly one structured review using post_review.'
+  return undefined
 }
 
 export function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Usage | undefined {
@@ -70,7 +84,7 @@ export function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Us
   }
 }
 
-/** Retry invalid review output before publication, never an operational failure or a tool-enabled job. */
+/** Validate every review before publication. Only retry empty, read-only turns. */
 export async function runReviewTurn(
   driver: AgentDriver,
   context: DriverRunContext,
@@ -92,7 +106,7 @@ export async function runReviewTurn(
       ...context,
       userPrompt: correction ? `${userPrompt}\n\n${correction}` : userPrompt,
       onEvent(event) {
-        if (event.type === 'agent.log' && event.stream === 'text' && !isEmptyResponseText(event.summary))
+        if (event.type === 'agent.log' && event.stream === 'text' && !isEmptyResponseText(event.summary, true))
           streamedFeedback = true
         onEvent(event)
       },
@@ -105,7 +119,8 @@ export async function runReviewTurn(
     }
     const turn = result.value
     usage = mergeUsage(usage, turn.usage)
-    const response = readReview(turn, prNumber, options.localBranch === true, context.job.allowedOutputs.includes('comment'), streamedFeedback)
+    const allowed = context.job.allowedOutputs
+    const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback)
     if (response._tag === 'Complete')
       return ok({ ...turn, proposals: response.proposals, review: response.review, ...(usage ? { usage } : {}) })
 
@@ -115,7 +130,8 @@ export async function runReviewTurn(
       if (discarded._tag === 'Err')
         return err({ ...discarded.error, ...(usage ? { usage } : {}) })
     }
-    if (response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
+    const readOnly = allowed.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
+    if (!readOnly || response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
       || Object.keys(context.sandbox.mcps).length > 0 || context.job.limits.maxTurns !== undefined) {
       return err({
         _tag: 'Permanent',

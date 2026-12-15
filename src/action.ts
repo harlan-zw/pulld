@@ -3630,7 +3630,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let activeSocket: ActionWebSocket | null = null
 
   let currentProposalRound = 0
-  const nonPatchProposals: SafeOutputProposal[] = []
+  let nonPatchProposals: SafeOutputProposal[] = []
   let roundPatchProposals: PatchProposal[] = []
   let verifiedPatchProposals: PatchProposal[] = []
   const verifiedBaseCommits = new Map<string, string>()
@@ -4294,7 +4294,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (event.round > currentProposalRound) {
           await flushPendingVerify()
           currentProposalRound = event.round
-          nonPatchProposals.length = 0
+          // Verification can replace a patch, but it cannot withdraw an earlier review.
+          nonPatchProposals = trigger === 'pr_review' ? nonPatchProposals.filter(p => p.type === 'post_review') : []
           roundPatchProposals = []
           verifiedPatchProposals = []
           verifiedBaseCommits.clear()

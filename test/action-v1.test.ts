@@ -333,6 +333,7 @@ describe('pulld action v1', () => {
     ['delicate', 'passed', 'needs-review'],
     ['rejected', 'passed', 'blocked'],
     ['changes requested', 'passed', 'blocked'],
+    ['later clean round', 'passed', 'blocked'],
     ['reuse blocked', 'passed', 'blocked'],
     ['reuse blocked', 'without App', 'blocked'],
     ['clean', 'failed', 'blocked'],
@@ -378,7 +379,7 @@ describe('pulld action v1', () => {
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
-    const veto = scenario === 'changes requested' || scenario === 'reuse blocked'
+    const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round'
     const withApp = veto && ci !== 'without App'
     let checkConclusion: string | undefined
     let mergeSha = 'c'.repeat(40)
@@ -582,7 +583,20 @@ describe('pulld action v1', () => {
                 },
               })
             }
-            sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+            if (scenario === 'later clean round') {
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: {
+                  seq: 2,
+                  ts: 2,
+                  jobId,
+                  type: 'job.proposal',
+                  round: 2,
+                  proposal: { type: 'post_review', prNumber: 47, event: 'COMMENT', body: '', comments: [], findings: [] },
+                },
+              })
+            }
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
           })
           return sock
         },

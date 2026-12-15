@@ -38,7 +38,7 @@ import {
   parseProposalsFromText,
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
-import { mergeUsage, runReviewTurn } from './drivers/review.ts'
+import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
@@ -1963,12 +1963,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
       let reviewRetried = false
-      // All reviews need a verdict. Only repeat a turn with read-only outputs.
-      const readOnlyReview = requiresReviewVerdict(job.trigger, clampedOutputs)
-        && clampedOutputs.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
+      const requiresReview = requiresReviewVerdict(job.trigger, clampedOutputs)
       const runFirstTurn = (driver: AgentDriver) => {
         const context = makeContext(round, activeModel)
-        if (readOnlyReview && job.repo.prNumber !== undefined) {
+        if (requiresReview && job.repo.prNumber !== undefined) {
           return runReviewTurn(driver, context, job.repo.prNumber, {
             onRetry: () => { reviewRetried = true },
             freshContext: async () => {
@@ -2218,6 +2216,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
         }
 
+        if (requiresReview && round > 1 && job.repo.prNumber !== undefined) {
+          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber)
+          if (conflict) {
+            finishWithStatus('failed', conflict, totalUsage)
+            return
+          }
+        }
         const proposalResult = await processAndEmitProposals(effectiveProposals, round)
         if (proposalResult._tag === 'Err') {
           finishWithStatus('failed', proposalResult.error.message, totalUsage)

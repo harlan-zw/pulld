@@ -86,7 +86,7 @@ function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
     trustTier: 'trusted',
     prompt: 'Fix the failing unit test.',
     backend: 'claude',
-    allowedOutputs: ['comment', 'post_review', 'propose_patch'],
+    allowedOutputs: ['comment', 'propose_patch'],
     limits: {
       timeoutSec: 30,
       maxVerifyRounds: 2,
@@ -757,7 +757,7 @@ describe('startPulldDaemon', () => {
         const finalText = attempts.length === 1 || !recover
           ? first
           : '{"proposals":[{"type":"post_review","event":"REQUEST_CHANGES","prNumber":7,"findings":[]}]}'
-        ctx.onEvent({ type: 'agent.log', stream: 'text', summary: finalText })
+        ctx.onEvent({ type: 'agent.log', stream: 'text', summary: finalText.replace(/[\r\n]+/g, ' ') })
         if (interrupted)
           return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', usage })
         return ok({ finalText, proposals: [], usage })
@@ -877,6 +877,65 @@ describe('startPulldDaemon', () => {
       expect(JSON.stringify(proposals)).not.toContain('private-fixture-dir')
       expect(JSON.stringify(proposals)).not.toContain('Approval requires a product decision.')
       expect(events.find(e => e.type === 'job.completed')?.status).toBe(recover ? 'succeeded' : 'failed')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it.each(['conflicting', 'missing', 'valid', 'typed', 'verification'] as const)('checks the whole review before allowing writes (%s)', async (scenario) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const review = { type: 'post_review', event: 'COMMENT', prNumber: 7, findings: [], body: '', comments: [] } as const
+    const merge = { type: 'enable_auto_merge', prNumber: 7 } as const
+    const clean = ['```pulld-proposals', JSON.stringify({ proposals: [review, merge] }), '```'].join('\n')
+    const run = vi.fn<AgentDriver['run']>(async () => {
+      if (scenario === 'verification') {
+        return ok({
+          sessionId: 'fix-patch',
+          finalText: '',
+          proposals: [
+            { ...review, comments: [], findings: [] },
+            { type: 'propose_patch', title: 'Fix test', body: 'Fix', diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new' },
+          ],
+        })
+      }
+      if (scenario === 'missing')
+        return ok({ finalText: '{"proposals":[]}', proposals: [] })
+      if (scenario === 'conflicting')
+        return ok({ finalText: `${clean.replace('COMMENT', 'REQUEST_CHANGES')}\n${clean}`, proposals: [] })
+      if (scenario === 'typed')
+        return ok({ finalText: '', proposals: [{ ...review, comments: [], findings: [] }, merge] })
+      return ok({ finalText: clean, proposals: [] })
+    })
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-write-review',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run,
+        resume: async () => ok({ finalText: `${clean.replace('COMMENT', 'REQUEST_CHANGES')}\n${clean}`, proposals: [] }),
+      }],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const job = makeJob({ allowedOutputs: ['post_review', 'enable_auto_merge', 'propose_patch'] })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job })
+      if (scenario === 'verification') {
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.proposal'))
+        ws.receiveFromRelay({ _tag: 'JobVerifyFeedback', jobId: job.id, round: 1, passed: false, outputTail: 'Failed test.' })
+      }
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+      const valid = scenario === 'valid' || scenario === 'typed'
+      expect(run).toHaveBeenCalledOnce()
+      const expected = scenario === 'verification' ? ['post_review', 'propose_patch'] : valid ? ['post_review', 'enable_auto_merge'] : []
+      expect(events.flatMap(e => e.type === 'job.proposal' ? [e.proposal.type] : [])).toEqual(expected)
+      expect(events.find(e => e.type === 'job.completed')?.status).toBe(valid ? 'succeeded' : 'failed')
     }
     finally {
       await handle.stop()
