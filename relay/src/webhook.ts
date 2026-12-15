@@ -753,10 +753,21 @@ interface VerifiedPullRequestMetadata {
   hasReadyLabel?: boolean
 }
 
-export type MergeParentProof
+export type PublicRevisionProof
   = | { _tag: 'Verified', matches: boolean }
     | { _tag: 'Unaccessible' }
     | { _tag: 'Retry', retryAfterSec: number }
+
+async function publicReadFailure(res: Response): Promise<TaskFailure | Extract<PublicRevisionProof, { _tag: 'Retry' }>> {
+  const now = Date.now()
+  const failure = githubHttpFailure(res, now)
+  await res.body?.cancel().catch(() => {
+    // The HTTP status already determines whether we can retry.
+  })
+  if (failure._tag === 'Capacity' && failure.retryAt)
+    return { _tag: 'Retry', retryAfterSec: Math.ceil((Date.parse(failure.retryAt) - now) / 1000) }
+  return failure
+}
 
 /** Both commit endpoints must prove the signed merge SHA and its exact second parent. */
 export async function verifyMergeCommitSecondParentPublic(options: {
@@ -765,7 +776,7 @@ export async function verifyMergeCommitSecondParentPublic(options: {
   expectedHeadSha: string
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
-}): Promise<MergeParentProof> {
+}): Promise<PublicRevisionProof> {
   const parsed = parseRepositoryName(options.repo)
   if (parsed._tag === 'Err')
     return { _tag: 'Unaccessible' }
@@ -792,13 +803,9 @@ export async function verifyMergeCommitSecondParentPublic(options: {
     if (!res)
       continue
     if (!res.ok) {
-      const now = Date.now()
-      const failure = githubHttpFailure(res, now)
-      await res.body?.cancel().catch(() => {
-        // The HTTP status already determines whether we can retry.
-      })
-      if (failure._tag === 'Capacity' && failure.retryAt)
-        return { _tag: 'Retry', retryAfterSec: Math.ceil((Date.parse(failure.retryAt) - now) / 1000) }
+      const failure = await publicReadFailure(res)
+      if (failure._tag === 'Retry')
+        return failure
       if (path === 'commits' && res.status === 404) {
         primaryNotFound = true
         continue
@@ -834,7 +841,7 @@ export async function verifyLivePullRequestHeadPublic(options: {
   requireOpen?: boolean
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
-}): Promise<{ _tag: 'Verified', matches: boolean } | { _tag: 'Unaccessible' }> {
+}): Promise<PublicRevisionProof> {
   const parsed = parseRepositoryName(options.repo)
   if (parsed._tag === 'Err')
     return { _tag: 'Unaccessible' }
@@ -860,8 +867,10 @@ export async function verifyLivePullRequestHeadPublic(options: {
     return { _tag: 'Unaccessible' }
   }
 
-  if (res.status === 401 || res.status === 403 || res.status === 404 || !res.ok)
-    return { _tag: 'Unaccessible' }
+  if (!res.ok) {
+    const failure = await publicReadFailure(res)
+    return failure._tag === 'Retry' ? failure : { _tag: 'Unaccessible' }
+  }
 
   let body: unknown
   try {

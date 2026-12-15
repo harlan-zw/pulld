@@ -25,7 +25,7 @@ import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
 import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
-import type { MergeParentProof, WebhookJobRecord } from './webhook.ts'
+import type { PublicRevisionProof, WebhookJobRecord } from './webhook.ts'
 import { DurableObject } from 'cloudflare:workers'
 import {
   applyMergedPrOutcome,
@@ -54,7 +54,7 @@ import {
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
 import { handleLicenseWebhook, isLicenseWebhookEnabled } from './license-webhook.ts'
-import { handleGitHubOAuthCallback, handleGitHubOAuthStart } from './oauth.ts'
+import { handleGitHubOAuthCallback, handleGitHubOAuthStart, publicGitHubReads } from './oauth.ts'
 import {
   buildOidcPolicy,
   deriveMaxTrustTier,
@@ -371,6 +371,9 @@ const WEBHOOK_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_TENANT_RATE_LIMIT_PER_MIN = 60
 const TENANT_RATE_WINDOW_MS = 60_000
+// Any rolling hour overlaps at most 61 minute buckets. Leave headroom below 5,000 app reads.
+const GITHUB_APP_READS_PER_MINUTE = 72
+const GITHUB_OWNER_READS_PER_MINUTE = 12
 const DEFAULT_FALLBACK_BUDGET_PER_HOUR = 20
 const FALLBACK_BUDGET_WINDOW_MS = 60 * 60 * 1000
 const INTERNAL_TENANT_OWNER_HEADER = 'x-pulld-internal-tenant-owner-id'
@@ -776,6 +779,15 @@ function jsonResponse(body: JsonValue, status: number, extraHeaders?: Record<str
 
 function errorResponse(status: number, code: string, message: string, extraHeaders?: Record<string, string>): Response {
   return jsonResponse({ ok: false, error: { code, message } }, status, extraHeaders)
+}
+
+function githubVerificationUnavailable(retryAfterSec: number): Response {
+  return errorResponse(
+    502,
+    'github_unavailable',
+    `GitHub could not verify the pull request. Retry in ${retryAfterSec} seconds.`,
+    { 'retry-after': String(retryAfterSec) },
+  )
 }
 
 function normalizeCloseCode(code: number): number {
@@ -1794,6 +1806,23 @@ export class BridgeRelay extends DurableObject<Env> {
     return { allowed: true }
   }
 
+  // One Durable Object per OAuth app. No await between the checks and the write.
+  private reserveGitHubRead(ownerId: string): { allowed: boolean, retryAfterSec?: number } {
+    const now = Date.now()
+    const remainingMs = TENANT_RATE_WINDOW_MS - now % TENANT_RATE_WINDOW_MS
+    const sql = this.ctx.storage.sql
+    sql.exec('DELETE FROM tenant_rate_limits WHERE reset_at <= ?', now)
+    const counts = sql.exec<{ total: number, owner: number }>(
+      `SELECT COALESCE(SUM(count), 0) AS total, COALESCE(MAX(CASE WHEN bucket = ? THEN count END), 0) AS owner
+       FROM tenant_rate_limits`,
+      ownerId,
+    ).one()
+    if (counts.total >= GITHUB_APP_READS_PER_MINUTE || counts.owner >= GITHUB_OWNER_READS_PER_MINUTE)
+      return { allowed: false, retryAfterSec: Math.ceil(remainingMs / 1000) }
+    sql.exec('INSERT OR REPLACE INTO tenant_rate_limits (bucket, count, reset_at) VALUES (?, ?, ?)', ownerId, counts.owner + 1, now + remainingMs)
+    return { allowed: true }
+  }
+
   private async handleInternalQuota(request: Request): Promise<Response> {
     const bodyRes = await readBoundedJsonObject(request, 8_192)
     if (bodyRes._tag === 'Err') {
@@ -1801,7 +1830,9 @@ export class BridgeRelay extends DurableObject<Env> {
         return errorResponse(413, 'payload_too_large', 'Quota request body too large.')
       return errorResponse(400, 'invalid_request_error', bodyRes.error.message)
     }
-    const { bucket, limit, windowMs } = bodyRes.value
+    const { githubOwnerId, bucket, limit, windowMs } = bodyRes.value
+    if (typeof githubOwnerId === 'string' && /^\d{1,20}$/.test(githubOwnerId))
+      return jsonResponse(this.reserveGitHubRead(githubOwnerId), 200)
     if (
       !isNonEmptyString(bucket)
       || typeof limit !== 'number'
@@ -1833,12 +1864,19 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!namespace || typeof namespace.getByName !== 'function')
       return this.consumeLocalQuota(bucket, limit, windowMs)
 
+    return this.requestQuota(`quota:${normalizedOwner}`, { bucket, limit, windowMs })
+  }
+
+  private async requestQuota(
+    name: string,
+    quota: { bucket: string, limit: number, windowMs: number } | { githubOwnerId: string },
+  ): Promise<{ allowed: boolean, retryAfterSec?: number }> {
     try {
-      const quotaStub = namespace.getByName(`quota:${normalizedOwner}`)
+      const quotaStub = this.env.BRIDGE_RELAY.getByName(name)
       const res = await quotaStub.fetch(new Request('https://internal.pulld/internal/quota', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ bucket, limit, windowMs }),
+        body: JSON.stringify(quota),
       }))
       if (!res.ok)
         return { allowed: false, retryAfterSec: 60 }
@@ -2693,11 +2731,26 @@ export class BridgeRelay extends DurableObject<Env> {
       ) && spec.repo.prNumber !== undefined
 
       const appAuth = resolveGitHubAppAuth(this.env)
+      const githubOwnerId = auth.value.identity.repositoryOwnerId ?? ''
+      // Reject repeat submissions from the same workflow before spending a read.
+      // Keep the final check below for concurrent requests and other callers.
+      const prior = this.getJob(spec.id)
+      if (prior && prior.repo.toLowerCase() === repoFull.toLowerCase() && prior.owner_run === this.oidcOwnerRun(auth.value.identity))
+        return errorResponse(409, 'conflict', `Job ${spec.id} already exists.`)
+
+      // A workflow identity proves repository ownership, not enrollment in this pool.
+      // Only a connected daemon can use the shared OAuth app allocation.
+      const connected = githubOwnerId && !appAuth && this.listAuthenticatedDaemons().some(({ attachment }) =>
+        attachment.tenantOwnerId === githubOwnerId && !attachment.draining && daemonMatchesRepo(attachment.repos, repoFull),
+      )
+      const publicReads = publicGitHubReads(this.env, connected
+        ? client => this.requestQuota(`github-quota:${client}`, { githubOwnerId })
+        : undefined)
 
       const verifyPullRequestMergeCommitSecondParent = async (
         prNumber: number,
         mergeCommitSha: string,
-      ): Promise<MergeParentProof> => {
+      ): Promise<PublicRevisionProof> => {
         if (appAuth) {
           const mergeCheck = await verifyLivePullRequestHead({
             repo: repoFull,
@@ -2717,14 +2770,14 @@ export class BridgeRelay extends DurableObject<Env> {
           repo: repoFull,
           mergeCommitSha,
           expectedHeadSha: spec.repo.headSha,
-          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          ...publicReads,
         })
       }
 
       const verifySubmittedPrHead = async (
         prNumber: number,
         requireOpen: boolean,
-      ): Promise<'Verified' | 'Mismatch' | 'Unaccessible'> => {
+      ): Promise<PublicRevisionProof> => {
         if (appAuth) {
           const prCheck = await verifyLivePullRequestHead({
             repo: repoFull,
@@ -2735,8 +2788,8 @@ export class BridgeRelay extends DurableObject<Env> {
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
           if (prCheck._tag === 'Err')
-            return 'Unaccessible'
-          return prCheck.value.matches ? 'Verified' : 'Mismatch'
+            return { _tag: 'Unaccessible' }
+          return { _tag: 'Verified', matches: prCheck.value.matches }
         }
         const verifiedRow = this.ctx.storage.sql
           .exec<{ job_id: string }>(
@@ -2750,18 +2803,15 @@ export class BridgeRelay extends DurableObject<Env> {
           )
           .toArray()[0]
         if (verifiedRow)
-          return 'Verified'
+          return { _tag: 'Verified', matches: true }
 
-        const publicPr = await verifyLivePullRequestHeadPublic({
+        return verifyLivePullRequestHeadPublic({
           repo: repoFull,
           prNumber,
           expectedHeadSha: spec.repo.headSha,
           requireOpen,
-          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          ...publicReads,
         })
-        if (publicPr._tag === 'Unaccessible')
-          return 'Unaccessible'
-        return publicPr.matches ? 'Verified' : 'Mismatch'
       }
       const allowUnaccessibleStandaloneOidc = !appAuth && !isMultiTenantMode(this.env)
 
@@ -2790,14 +2840,8 @@ export class BridgeRelay extends DurableObject<Env> {
           spec.repo.prNumber,
           auth.value.identity.sha,
         )
-        if (mergeParentCheck._tag === 'Retry') {
-          return errorResponse(
-            502,
-            'github_unavailable',
-            `GitHub could not verify the merge commit. Retry in ${mergeParentCheck.retryAfterSec} seconds.`,
-            { 'retry-after': String(mergeParentCheck.retryAfterSec) },
-          )
-        }
+        if (mergeParentCheck._tag === 'Retry')
+          return githubVerificationUnavailable(mergeParentCheck.retryAfterSec)
         if (mergeParentCheck._tag === 'Verified' ? !mergeParentCheck.matches : !allowUnaccessibleStandaloneOidc) {
           return errorResponse(
             403,
@@ -2827,10 +2871,9 @@ export class BridgeRelay extends DurableObject<Env> {
           spec.repo.prNumber!,
           eventName === 'workflow_dispatch' || eventName === 'pull_request_target',
         )
-        if (
-          prHeadCheck === 'Mismatch'
-          || (prHeadCheck === 'Unaccessible' && !allowUnaccessibleStandaloneOidc)
-        ) {
+        if (prHeadCheck._tag === 'Retry')
+          return githubVerificationUnavailable(prHeadCheck.retryAfterSec)
+        if (prHeadCheck._tag === 'Verified' ? !prHeadCheck.matches : !allowUnaccessibleStandaloneOidc) {
           return errorResponse(
             403,
             'authorization_error',
