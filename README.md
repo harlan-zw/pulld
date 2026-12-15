@@ -324,7 +324,7 @@ reviewers: [correctness, security]
 
 Reviews, monitors and the dashboard are free under [MIT](./LICENSE.md).
 Your agent provider may charge for usage.
-By default, review summaries link to Pulld with “Reviewed locally via pulldemon”.
+Each review summary links to [pulldemon](https://pulld.dev) once. Inline findings stay free of promotional links.
 
 An optional one-time key removes the promotional link. The automated review disclosure stays visible.
 [Purchase is coming soon](https://pulld.dev/#license).

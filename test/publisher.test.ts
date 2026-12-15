@@ -3548,7 +3548,7 @@ describe('createSafeOutputsPublisher', () => {
     expect(body).toContain('- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)')
     expect(body).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
     expect(body).toContain(`- **Logs:** [View CI run](${runUrl})`)
-    expect(body).toContain(`<sub>pulld automated review · \`claude\` · \`claude-opus-5-5\` · [run logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
+    expect(body).toContain(`<sub>Automated review · \`claude\` · \`claude-opus-5-5\` · [run logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
   })
 
   it('publishes report_harness_issue with secret redaction and zero GitHub mutations', async () => {

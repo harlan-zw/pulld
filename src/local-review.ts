@@ -1329,7 +1329,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     ...(options?.customFooter ? { customFooter: options.customFooter } : {}),
   })
   if (attribution) {
-    const plainAttribution = attribution.replace(/<[^>]+>/g, '').trim()
+    const plainAttribution = options?.customFooter
+      ? attribution.replace(/<[^>]+>/g, '').trim()
+      : 'Reviewed locally via pulldemon · https://pulld.dev'
     if (plainAttribution)
       lines.push('', plainAttribution)
   }

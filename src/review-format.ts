@@ -682,7 +682,7 @@ function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   return trimmed
 }
 
-export const DEFAULT_ATTRIBUTION_FOOTER = '<sub>Reviewed locally via <a href="https://pulld.dev">pulldemon</a></sub>'
+export const DEFAULT_ATTRIBUTION_FOOTER = '<a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="18" height="18" alt="" align="absmiddle"> <strong>pulldemon</strong></a>'
 
 export interface AttributionFooterOptions {
   hideBranding?: boolean
@@ -731,6 +731,17 @@ export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
   if (options.includeMergeNote !== false)
     parts.push('a person merges')
   return `<sub>${parts.join(' · ')}</sub>`
+}
+
+/** Keep promotion on the one updated summary. Inline findings carry only the disclosure. */
+function formatSummaryFooter(input: ReviewFooterOptions & AttributionFooterOptions): string {
+  const attribution = formatAttributionFooter(input)
+  const disclosure = formatReviewFooter({ ...input, disclosure: cleanDisclosureText(input.disclosure) || 'Automated review' })
+  if (!attribution)
+    return disclosure
+  return attribution === DEFAULT_ATTRIBUTION_FOOTER
+    ? `${attribution} <sub>·</sub> ${disclosure}`
+    : `${disclosure}\n${attribution}`
 }
 
 function followUpScope(finding: ReviewFindingProposal): ReviewFindingScope {
@@ -1063,14 +1074,13 @@ function buildScoreBreakdownSection(breakdown: ReviewScoreBreakdown | undefined)
   ]
 }
 
-type WorkingReviewComment = {
+type WorkingReviewComment = AttributionFooterOptions & {
   prNumber: number
   lastReviewedSha?: string
   repairLineage?: RepairLineageState
   previousHeadline?: string
   runUrl?: string
   policyUrl?: string
-  disclosure?: string
 } & ({ headSha: string, repository?: string } | { statusText: string })
 
 /** Keep the last completed review markers until a new verdict replaces the temporary status. */
@@ -1090,7 +1100,9 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
     headline,
     ...(previous ? ['', `<sub>Previous: ${previous}</sub>`] : []),
     '',
-    formatReviewFooter({
+    formatSummaryFooter({
+      ...(input.hideBranding ? { hideBranding: true } : {}),
+      ...(input.customFooter ? { customFooter: input.customFooter } : {}),
       ...('statusText' in input && runUrl ? { runUrl } : {}),
       ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
       ...(input.disclosure ? { disclosure: input.disclosure } : {}),
@@ -1197,19 +1209,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
 
   const cleanSummaryNote = input.summaryNote ? cleanLine(input.summaryNote) : ''
 
-  const footer = formatReviewFooter({
-    ...(input.backend ? { backend: input.backend } : {}),
-    ...(input.model ? { model: input.model } : {}),
-    ...(input.runUrl ? { runUrl: input.runUrl } : {}),
-    ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-    ...(input.commands ? { commands: input.commands } : {}),
-  })
-  const attributionFooter = formatAttributionFooter({
-    ...(input.hideBranding === true ? { hideBranding: true } : {}),
-    ...(input.customFooter ? { customFooter: input.customFooter } : {}),
-    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-  })
+  const footer = formatSummaryFooter(input)
 
   const headerAndSummary: string[] = [
     ...markers,
@@ -1221,7 +1221,6 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   const below: string[] = [
     ...scoreBreakdownLines,
     footer,
-    ...(attributionFooter ? [attributionFooter] : []),
   ]
 
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
@@ -1302,19 +1301,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
   ]
 
-  const footer = formatReviewFooter({
-    ...(input.backend ? { backend: input.backend } : {}),
-    ...(input.model ? { model: input.model } : {}),
-    ...(input.runUrl ? { runUrl: input.runUrl } : {}),
-    ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-    ...(input.commands ? { commands: input.commands } : {}),
-  })
-  const attributionFooter = formatAttributionFooter({
-    ...(input.hideBranding === true ? { hideBranding: true } : {}),
-    ...(input.customFooter ? { customFooter: input.customFooter } : {}),
-    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-  })
+  const footer = formatSummaryFooter(input)
 
   const cleanedBody = cleanText(input.body) || riskReason
   const commentNotes = (input.comments ?? []).map((item) => {
@@ -1324,7 +1311,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   })
 
   const headerLines = [...markers, status, '']
-  const footerLines = [footer, ...(attributionFooter ? [attributionFooter] : [])]
+  const footerLines = [footer]
   const notesBlock = commentNotes.length > 0
     ? [
         `<details><summary><b>${plural(commentNotes.length, 'inline note')}</b></summary>`,

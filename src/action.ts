@@ -2645,6 +2645,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
+  const trustedRepoLicenseKey = repoPolicyTrusted ? repoConfig.licenseKey : undefined
+  const envLicensePublicKeyPem = process.env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined
+  const resolvedLicense = resolvePulldLicense({
+    ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
+    ...(trustedRepoLicenseKey ? { repoConfigKey: trustedRepoLicenseKey } : {}),
+    ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
+    ...(envLicensePublicKeyPem ? { envPublicKeyPem: envLicensePublicKeyPem } : {}),
+  })
+  if (options.licenseKey)
+    addActionPrivateDetail(options.licenseKey)
+  if (trustedRepoLicenseKey)
+    addActionPrivateDetail(trustedRepoLicenseKey)
+  const warning = licenseWarning(resolvedLicense)
+  if (warning && !options.isSecurityPass)
+    log(`[pulld] ${warning}`)
+  const branding = resolvedLicense.valid
+    ? { hideBranding: true, ...(resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}) }
+    : {}
+
   // Load prior review state and publish the initial review status.
   let lastReviewedSha: string | undefined
   let lastReviewedBaseRef: string | undefined
@@ -2875,6 +2894,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (effectivePostWorkingComment && !options.dryRun) {
       workingRunMarker = `<!-- pulld:working-run:${options.headSha.trim().slice(0, 12)}:${randomUUID().slice(0, 8)} -->`
       const workingReview = renderWorkingStatusComment({
+        ...branding,
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2953,6 +2973,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (typeof currentBody !== 'string' || !currentBody.includes(workingRunMarker))
       return
     const statusBody = renderWorkingStatusComment({
+      ...branding,
       prNumber: effectivePrNumber,
       statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -3002,22 +3023,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         },
       })
     : undefined
-
-  const trustedRepoLicenseKey = repoPolicyTrusted ? repoConfig.licenseKey : undefined
-  const envLicensePublicKeyPem = process.env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined
-  const resolvedLicense = resolvePulldLicense({
-    ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
-    ...(trustedRepoLicenseKey ? { repoConfigKey: trustedRepoLicenseKey } : {}),
-    ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
-    ...(envLicensePublicKeyPem ? { envPublicKeyPem: envLicensePublicKeyPem } : {}),
-  })
-  if (options.licenseKey)
-    addActionPrivateDetail(options.licenseKey)
-  if (trustedRepoLicenseKey)
-    addActionPrivateDetail(trustedRepoLicenseKey)
-  const warning = licenseWarning(resolvedLicense)
-  if (warning && !options.isSecurityPass)
-    log(`[pulld] ${warning}`)
 
   const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
     await progressProjector?.stop()
@@ -5187,8 +5192,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.githubToken ? { token: options.githubToken } : {}),
         ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
         ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
-        ...(resolvedLicense.valid ? { hideBranding: true } : {}),
-        ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+        ...branding,
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
         ...(stateKey ? { allowedStateKey: stateKey } : {}),

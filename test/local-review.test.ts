@@ -571,7 +571,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postedBody).toContain(`<!-- pulld:reviewed-base-sha:${BASE_SHA} -->`)
     expect(postedBody).not.toContain('ghp_1234567890abcdefghijklmnop')
     expect(postedBody).not.toContain('deadbeef')
-    expect(postedBody).toContain('<sub>Reviewed locally via <a href="https://pulld.dev">pulldemon</a></sub>')
+    expect(postedBody).toContain('<strong>pulldemon</strong>')
 
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'

@@ -1781,7 +1781,7 @@ describe('pulld action v1', () => {
     expect(registeredPrompt).toBe('Review this pull request diff for bugs.')
     expect(postedOverviewBody).toContain('🟠 **Blocked** · 1 issue to fix before merge')
     expect(postedOverviewBody).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
-    expect(postedOverviewBody).toContain('<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · `@pulld repair` · a person merges</sub>')
+    expect(postedOverviewBody).toContain('<sub>Automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · `@pulld repair` · a person merges</sub>')
     expect(postedReviewBody).toMatchObject({ commit_id: headSha, event: 'COMMENT', body: '' })
   })
 
