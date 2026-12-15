@@ -5685,6 +5685,43 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(okRes._tag).toBe('Ok')
     if (okRes._tag === 'Ok')
       expect(okRes.value.proposals[0]?.type).toBe('post_review')
+
+    const review = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [] }
+    const finding = { summary: 'Wrong fee', proof: 'Expected 600', confidence: 95, severity: 'high' }
+    const reply = { type: 'reply_review_comment', prNumber: 42, commentId: 8, body: 'Thanks.' }
+    const conflict = { ...review, event: 'REQUEST_CHANGES' }
+    const normal = await runWithContent(JSON.stringify({ proposals: [review, reply] }))
+    expect(normal).toMatchObject({ _tag: 'Ok', value: { proposals: [review] } })
+    const fence = (proposal: unknown) => ['```json pulld-proposals', JSON.stringify({ proposals: [proposal] }), '```'].join('\n')
+    expect((await runWithContent(fence(review)))._tag).toBe('Ok')
+    for (const invalid of [
+      JSON.stringify({ proposals: [review, finding] }),
+      JSON.stringify({ proposals: [review, { ...reply, findings: [finding] }] }),
+      JSON.stringify({ proposals: [{ ...review, hidden: finding }] }),
+      JSON.stringify({ proposals: [review, { type: 'unknown', body: 'Unexpected output' }] }),
+      [fence(review), fence(conflict)].join('\n'),
+      JSON.stringify({ proposals: [review, conflict] }),
+      JSON.stringify({ proposals: [review], ignored: conflict }),
+      JSON.stringify({ proposals: [review, { ...conflict, findings: null }] }),
+    ]) {
+      expect((await runWithContent(invalid))._tag).toBe('Err')
+    }
+  })
+
+  it.each([
+    ['disabled reply', '{"event":"REQUEST_CHANGES"}'],
+    ['truncated finding', '{"summary":"Wrong fee","proof":"Expected 600","severity":"high","confidence":97'],
+    ['malformed envelope', '{"proposals":['],
+  ])('rejects a fallback verdict inside a %s before filtering', async (_, body) => {
+    const clean = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [] }
+    const reply = { type: 'reply_review_comment', prNumber: 42, commentId: 8, body }
+    const content = JSON.stringify({ proposals: [clean, reply] })
+    const result = await executeFallbackJob({
+      spec: makeJobSpec({ allowedOutputs: ['post_review'], metadata: { prDiff: '+example' } }),
+      config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
+      fetch: async () => Response.json({ choices: [{ message: { content } }] }),
+    })
+    expect(result._tag).toBe('Err')
   })
 
   it('round 8 (4): revalidates live PR revision and merge_commit_sha immediately before both pulld:ready writes', async () => {

@@ -2,6 +2,7 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
+import { containsNestedProposals, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
@@ -229,7 +230,6 @@ export type ProposalExtractionResult
     | { _tag: 'Malformed', reason: string }
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
-const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
 const RAW_PROPOSALS_LINE_REGEX = /^[ \t]*\{\s*"proposals"\s*:\s*\[/m
 const WHOLE_GENERIC_FENCE_REGEX = /^(`{3,}|~{3,})(?:pulld-proposals|json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n\1[ \t]*)?$/i
 
@@ -245,39 +245,6 @@ export function containsRawProposalsPayload(text: string): boolean {
   if (fenceMatch?.[2] !== undefined && RAW_PROPOSALS_LINE_REGEX.test(fenceMatch[2].trim()))
     return true
   return false
-}
-
-// JSON.parse keeps the last value for repeated keys. Scan valid JSON before
-// trusting its verdict, including escaped spellings and nested findings.
-function hasDuplicateKeys(raw: string): boolean {
-  const scopes: Set<string>[] = []
-  for (const match of raw.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(?:\s*:)?/g)) {
-    const token = match[0]
-    if (token === '{') {
-      scopes.push(new Set())
-    }
-    else if (token === '}') {
-      scopes.pop()
-    }
-    else if (token.endsWith(':')) {
-      const keys = scopes.at(-1)!
-      const key = JSON.parse(match[1]!) as string
-      if (keys.has(key))
-        return true
-      keys.add(key)
-    }
-  }
-  return false
-}
-
-function parseJsonSafely(raw: string): unknown {
-  try {
-    const value: unknown = JSON.parse(raw)
-    return hasDuplicateKeys(raw) ? null : value
-  }
-  catch {
-    return null
-  }
 }
 
 function stripTrailingJsonCommas(raw: string): string {
@@ -379,52 +346,6 @@ function dropStrayClosingDelimiters(raw: string, maxDrops = MAX_RECOVERABLE_STRA
   return out
 }
 
-function extractBalancedJsonObjects(text: string): string[] {
-  const candidates: string[] = []
-  let depth = 0
-  let start = -1
-  let inString = false
-  let escaped = false
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]
-    if (inString) {
-      if (escaped) {
-        escaped = false
-      }
-      else if (ch === '\\') {
-        escaped = true
-      }
-      else if (ch === '"') {
-        inString = false
-      }
-      continue
-    }
-
-    if (ch === '"') {
-      inString = true
-      continue
-    }
-
-    if (ch === '{') {
-      if (depth === 0)
-        start = i
-      depth++
-    }
-    else if (ch === '}') {
-      if (depth > 0) {
-        depth--
-        if (depth === 0 && start !== -1) {
-          candidates.push(text.slice(start, i + 1))
-          start = -1
-        }
-      }
-    }
-  }
-
-  return candidates
-}
-
 function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean, extraFields: boolean } | null {
   const trimmed = rawJson.trim()
   if (!trimmed)
@@ -505,23 +426,6 @@ function containsReviewData(value: unknown): boolean {
   return false
 }
 
-// The protocol normalizes optional fields. A review cannot silently drop data
-// from a comment, finding or classification when accepting a verdict.
-function droppedReviewFields(raw: unknown, parsed: unknown): boolean {
-  if (Array.isArray(raw))
-    return !Array.isArray(parsed) || raw.some((value, index) => droppedReviewFields(value, parsed[index]))
-  if (!isPlainObject(raw))
-    return false
-  if (!isPlainObject(parsed))
-    return true
-  return Object.entries(raw).some(([key, value]) => {
-    if (Object.hasOwn(parsed, key))
-      return droppedReviewFields(value, parsed[key])
-    // The protocol omits empty optional values after validation.
-    return value !== null && !(typeof value === 'string' && !value.trim()) && !(Array.isArray(value) && !value.length)
-  })
-}
-
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
 export function reviewCandidates(text: string, progress = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
@@ -558,6 +462,8 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
         return null
       sawEnvelope = true
       for (const proposal of envelope.proposals) {
+        if (containsNestedProposals(proposal))
+          return null
         if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
           return null
         if (proposal.type !== 'post_review') {
