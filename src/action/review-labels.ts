@@ -3,8 +3,8 @@ import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../review-format.ts'
-import { computeHeadCiAssessment, extractLabelNames, isBlockingReviewHeadline } from './router.ts'
-import { fetchHeadCiEvidence, fetchRequiredContexts } from './state.ts'
+import { readReviewCi } from './review-status.ts'
+import { extractLabelNames, isBlockingReviewHeadline } from './router.ts'
 
 // pulld:review and pulld:repair are maintainer commands. Never add or remove them.
 const labels = {
@@ -154,41 +154,15 @@ export function createReviewLabels(target: ReviewTarget) {
       if (verdict !== 'Ready' && verdict !== 'Delicate' && verdict !== 'Review')
         return
 
-      const [requiredContexts, head, merge] = await Promise.all([
-        fetchRequiredContexts(repoPath, live.base, github),
-        fetchHeadCiEvidence(repoPath, headSha, github),
-        live.mergeSha && live.mergeSha !== headSha ? fetchHeadCiEvidence(repoPath, live.mergeSha, github) : undefined,
-      ])
-      // Reused reviews have no current check ID. Pair earlier App checks with their Actions jobs.
-      type Run = typeof head.checkRuns[number]
-      const ownReview = (run: Run) => (reviewCheckId !== undefined && run.id === reviewCheckId)
-        || (target.trust.appId !== undefined && run.appId === target.trust.appId && run.name === 'pulld / review')
-      const reviewUrls = new Set(target.runUrl ? [target.runUrl] : [])
-      for (const run of [...head.checkRuns, ...(merge?.checkRuns ?? [])]) {
-        if (ownReview(run) && run.detailsUrl)
-          reviewUrls.add(run.detailsUrl)
-      }
-      const reviewJob = (run: Run) => run.isActions && /(?:^| \/ )(?:pulld|fork-review|retarget-stack)$/i.test(run.name)
-      const external = (run: Run) => !ownReview(run)
-        && !(reviewJob(run) && run.detailsUrl && reviewUrls.has(run.detailsUrl.split('/job/')[0]!))
-      // Select the test merge only when it has CI of its own. Preserve all required contexts.
-      const counts = (run: Run) => external(run)
-        || (requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(run.name.trim()))
-      const evidence = merge && (merge.checkRuns.some(counts) || merge.commitStatuses.length) ? merge : head
-      const checkRuns = evidence.checkRuns.filter(counts)
-      const { commitStatuses } = evidence
-      const { status: ci } = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts, excludePulld: false })
+      const { ci, running } = await readReviewCi(target, live.base, live.mergeSha, reviewCheckId)
       if (ci === 'failed')
         return publish('pulld:blocked')
-      if (!evidence.readComplete || merge?.readComplete === false || requiredContexts._tag === 'Unknown') {
+      if (ci === 'unverified') {
         warn('Could not verify CI. Check read access to checks, commit statuses and branch rules.')
         return publish('pulld:needs-review')
       }
-      // A previous installation can leave a review behind. An ambiguous name alone cannot prove CI ran.
-      const hasCI = commitStatuses.length > 0 || checkRuns.some(run => external(run) && !reviewJob(run) && run.name !== 'pulld / review')
-      if (live.mergeSha && ci === 'passed' && hasCI)
+      if (ci === 'passed')
         return publish(verdict === 'Ready' ? 'pulld:ready' : 'pulld:needs-review')
-      const running = checkRuns.some(run => run.status !== 'completed') || commitStatuses.some(s => s.state === 'pending')
       // Show working only while this run can still refresh the label.
       if (!running || attempt >= 8)
         return publish('pulld:needs-review')

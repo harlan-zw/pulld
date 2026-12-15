@@ -326,6 +326,7 @@ export function extractEffectivePreviousHeadline(overviewBody: string): string |
 export function renderDeterministicCommandReply(
   commandTag: 'Help' | 'Status' | 'Configuration',
   details: {
+    prStatus?: string
     repoConfig: RepoPulldConfig
     agent: AgentBackend
     model?: string
@@ -353,13 +354,16 @@ export function renderDeterministicCommandReply(
       '- `@pulld review`: run an incremental pull request review',
       '- `@pulld review full`: run a full pull request diff review',
       '- `@pulld repair <finding>`: propose a verified fix patch',
-      '- `@pulld status`: show active repository settings',
+      '- `@pulld status`: check the current review and CI on a pull request, or show settings on an issue',
       '- `@pulld configuration`: show loaded `.pulld.yaml` policy',
       '- `@pulld help`: list available commands',
       '',
       footer,
     ].join('\n')
   }
+
+  if (commandTag === 'Status' && details.prStatus)
+    return ['**Pulld status**', '', details.prStatus, '', footer].join('\n')
 
   const lines: string[] = [
     commandTag === 'Status' ? '🟢 **Pulld status**' : '⚪ **Pulld configuration**',

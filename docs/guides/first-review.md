@@ -155,7 +155,20 @@ Pulld uses checks on GitHub's test merge commit when available. Otherwise it che
 Missing CI never counts as passing.
 Pulld rechecks active CI every 30 seconds for up to four minutes after review.
 If CI is missing or still running after that wait, Pulld sets `pulld:needs-review`.
-If CI finishes later or you rerun a check, rerun the Pulld workflow to refresh the status.
+To update the label after that wait, rerun the Pulld workflow.
+
+## Check a pull request without another review
+
+If the full workflow handles comments, a maintainer can post `@pulld status` on the pull request.
+Pulld checks the current commit, the base branch, the review and CI once.
+It replies with the commit, the verdict, the CI result and the next step.
+It leaves labels, checks and the original review unchanged. It makes no agent call.
+
+If the review still says Reviewing, Pulld checks the linked workflow run for cancellation.
+If GitHub limits read access, Pulld reports what it could verify.
+When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
+
+Use `@pulld configuration` for repository settings. On an issue, `@pulld status` still shows settings.
 
 ## Next steps
 

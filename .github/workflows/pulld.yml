@@ -265,6 +265,7 @@ jobs:
           INPUT_POST_WORKING_COMMENT: ${{ inputs.post-working-comment }}
           INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon }}
           INPUT_APP_ID: ${{ inputs.app-id || vars.PULLD_APP_ID }}
+          PULLD_REVIEW_APP_ID: ${{ vars.PULLD_REVIEW_APP_ID }}
           INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
           INPUT_BOT_NAME: ${{ inputs.bot-name }}
           INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
