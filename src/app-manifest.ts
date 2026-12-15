@@ -5,15 +5,16 @@ import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { githubId, githubObject } from './github-auth.ts'
+import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { loadDaemonProfile } from './profile.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_APP_NAME_CHARS = 34
@@ -862,48 +863,38 @@ export function filterVisibleDriverStatuses(
   return statuses.filter(driver => driver.kind !== 'agy' || driver.ready || showAgy)
 }
 
-function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): {
-  status: DoctorCheckStatus
-  detail: string
-  remedy?: string
-} {
-  if (env.PULLD_OUTER_SANDBOX === '1') {
+function defaultCheckSandbox(platform: NodeJS.Platform): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
+  const sandbox = detectLocalSandbox({ platform })
+  if (sandbox._tag === 'Err')
+    return { status: 'fail', ...sandbox.error }
+  const name = sandbox.value === 'seatbelt' ? 'macOS Seatbelt (sandbox-exec)' : 'Bubblewrap (bwrap)'
+  return { status: 'pass', detail: `${name} is ready.` }
+}
+
+function describeRelayHealth(url: string, health: Record<string, unknown>): DoctorCheck {
+  const info = { id: 'relay', label: 'Relay health' } as const
+  const { connectedWorkers, activeJobs } = health
+  if (typeof connectedWorkers !== 'number' || !Number.isSafeInteger(connectedWorkers) || connectedWorkers < 0) {
     return {
-      status: 'pass',
-      detail: 'Outer sandbox active (PULLD_OUTER_SANDBOX=1).',
+      ...info,
+      status: 'warn',
+      detail: `${url} is healthy. Daemon status is unknown.`,
+      remedy: 'Run "pulld status" on the machine that runs your daemon.',
     }
   }
-  if (platform === 'linux') {
-    try {
-      execFileSync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true'], { stdio: 'ignore', timeout: 2000 })
-      return { status: 'pass', detail: 'Bubblewrap (bwrap) namespace isolation is ready.' }
-    }
-    catch {
-      return {
-        status: 'warn',
-        detail: 'Bubblewrap (bwrap) is unavailable on this Linux host.',
-        remedy: 'Install Bubblewrap ("sudo apt install bubblewrap"), or run the daemon in Docker.',
-      }
+  if (connectedWorkers === 0) {
+    return {
+      ...info,
+      status: 'warn',
+      detail: `${url} is healthy, with 0 daemons connected.`,
+      remedy: `Start your local daemon: pulld start --relay ${url}`,
     }
   }
-  if (platform === 'darwin') {
-    try {
-      execFileSync('sandbox-exec', ['-p', '(version 1) (allow default)', '/usr/bin/true'], { stdio: 'ignore', timeout: 2000 })
-      return { status: 'pass', detail: 'macOS Seatbelt (sandbox-exec) is ready.' }
-    }
-    catch {
-      return {
-        status: 'warn',
-        detail: 'macOS Seatbelt (sandbox-exec) check failed.',
-        remedy: 'Run the daemon in Docker or Colima to isolate untrusted pull request runs.',
-      }
-    }
-  }
-  return {
-    status: 'warn',
-    detail: `Native OS sandbox is unavailable on platform "${platform}".`,
-    remedy: 'Run "pulld start" in a Linux container or WSL2 with Bubblewrap.',
-  }
+  const daemonCount = `${connectedWorkers} ${connectedWorkers === 1 ? 'daemon' : 'daemons'}`
+  const jobCount = typeof activeJobs === 'number' && Number.isSafeInteger(activeJobs) && activeJobs >= 0
+    ? `, ${activeJobs} active ${activeJobs === 1 ? 'job' : 'jobs'}`
+    : ''
+  return { ...info, status: 'pass', detail: `${url} is healthy (${daemonCount} connected${jobCount}).` }
 }
 
 function parseNodeMajor(version: string): number {
@@ -940,40 +931,35 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     })
   }
 
-  // 2. OS sandbox readiness (checked before drivers so sandboxed provider auth matches execution)
-  const sandboxResult = options.checkSandbox
-    ? options.checkSandbox()
-    : defaultCheckSandbox(platform, env)
-
-  // 3. Installed local drivers
-  const profilePath = options.profilePath
-    ?? env.PULLD_PROFILE
-    ?? (env.XDG_CONFIG_HOME?.trim()
-      ? join(env.XDG_CONFIG_HOME.trim(), 'pulld', 'profile.yaml')
-      : join(env.HOME?.trim() || homedir(), '.config', 'pulld', 'profile.yaml'))
-  const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-  const drivers = options.drivers ?? createDefaultDrivers({
-    env,
-    sandboxed: sandboxResult.status === 'pass',
-  })
-  const rawStatuses = await probeAllDrivers(drivers)
-  const visibleDrivers = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
-  const readyDrivers = visibleDrivers.filter(d => d.ready)
-  if (readyDrivers.length > 0) {
-    checks.push({
-      id: 'drivers',
-      label: 'Agent providers',
-      status: 'pass',
-      detail: `Ready: ${readyDrivers.map(d => d.kind).join(', ')}.`,
-    })
-  }
-  else {
+  const sandboxResult = options.checkSandbox?.() ?? defaultCheckSandbox(platform)
+  const profilePath = options.profilePath ?? localProfilePath(env)
+  const profile = await loadDaemonProfile(profilePath)
+  let visibleDrivers: DaemonDriverStatus[] = []
+  if (profile._tag === 'Err') {
     checks.push({
       id: 'drivers',
       label: 'Agent providers',
       status: 'fail',
-      detail: 'No signed-in local agent provider found (claude, codex, or opencode).',
-      remedy: 'Install and sign in to claude, codex, or opencode, then run "pulld auth".',
+      detail: profile.error.message,
+      remedy: `Correct the daemon profile at ${profilePath}.`,
+    })
+  }
+  else {
+    const { statuses, selection } = await probeLocalReview({
+      env,
+      profile: profile.value,
+      sandboxed: true,
+      ...(options.drivers ? { drivers: options.drivers } : {}),
+    })
+    visibleDrivers = filterVisibleDriverStatuses(statuses, {
+      agyExplicitlyConfigured: await isAgyExplicitlyConfiguredInProfile(profilePath),
+    })
+    checks.push({
+      id: 'drivers',
+      label: 'Agent providers',
+      ...(selection._tag === 'Ok'
+        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.` }
+        : { status: 'fail', ...selection.error }),
     })
   }
 
@@ -1057,27 +1043,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           })
         }
         else {
-          const connected = typeof json.connectedWorkers === 'number' ? json.connectedWorkers : 0
-          const active = typeof json.activeJobs === 'number' ? json.activeJobs : 0
-          const daemonCount = `${connected} ${connected === 1 ? 'daemon' : 'daemons'}`
-          const jobCount = `${active} active ${active === 1 ? 'job' : 'jobs'}`
-          if (connected > 0) {
-            checks.push({
-              id: 'relay',
-              label: 'Relay health',
-              status: 'pass',
-              detail: `${rawRelay} is healthy (${daemonCount} connected, ${jobCount}).`,
-            })
-          }
-          else {
-            checks.push({
-              id: 'relay',
-              label: 'Relay health',
-              status: 'warn',
-              detail: `${rawRelay} is healthy, with 0 daemons connected.`,
-              remedy: `Start your local daemon: pulld start --relay ${rawRelay}`,
-            })
-          }
+          checks.push(describeRelayHealth(rawRelay, json))
         }
       }
     }
@@ -1107,7 +1073,7 @@ export function formatDoctorReport(report: DoctorReport): string {
     lines.push('')
     lines.push('Agent providers:')
     for (const driver of report.drivers) {
-      const state = driver.ready ? 'ready' : 'missing'
+      const state = driver.ready ? 'ready' : 'unavailable'
       lines.push(`  ${driver.kind.padEnd(9)}  ${state.padEnd(7)}  ${driver.detail ?? ''}`.trimEnd())
     }
   }

@@ -1063,6 +1063,42 @@ function buildScoreBreakdownSection(breakdown: ReviewScoreBreakdown | undefined)
   ]
 }
 
+type WorkingReviewComment = {
+  prNumber: number
+  lastReviewedSha?: string
+  repairLineage?: RepairLineageState
+  previousHeadline?: string
+  runUrl?: string
+  policyUrl?: string
+  disclosure?: string
+} & ({ headSha: string, repository?: string } | { statusText: string })
+
+/** Keep the last completed review markers until a new verdict replaces the temporary status. */
+export function renderWorkingStatusComment(input: WorkingReviewComment): string {
+  const runUrl = sanitizeHttpsUrl(input.runUrl)
+  const previous = cleanLine(input.previousHeadline ?? '')
+  const headline = 'statusText' in input
+    ? input.statusText
+    : [
+        ['⚪ **Reviewing**', commitLink(input.repository, input.headSha)].filter(Boolean).join(' '),
+        ...(runUrl ? [`[view run](${runUrl})`] : []),
+      ].join(' · ')
+  return [
+    formatOverviewMarker(input.prNumber),
+    ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    headline,
+    ...(previous ? ['', `<sub>Previous: ${previous}</sub>`] : []),
+    '',
+    formatReviewFooter({
+      ...('statusText' in input && runUrl ? { runUrl } : {}),
+      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
+      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
+      includeMergeNote: false,
+    }),
+  ].join('\n')
+}
+
 /** Renders the single canonical PR overview comment from structured review findings. */
 export function renderCanonicalReviewComment(input: CanonicalReviewInput): string {
   const dismissed = input.dismissedFingerprints

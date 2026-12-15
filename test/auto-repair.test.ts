@@ -12,9 +12,7 @@ import {
   computeNextRepairLineage,
   evaluateAutoRepairHandoff,
   evaluatePostReviewGovernance,
-  renderWorkingStatusComment,
 } from '../src/action/router.ts'
-import { renderWorkingReviewComment } from '../src/interactive-controls.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
 import { createSafeOutputsPublisher, validateProposalPolicy } from '../src/publisher.ts'
@@ -27,6 +25,7 @@ import {
   hasRepairLineage,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
   renderCanonicalReviewComment,
+  renderWorkingStatusComment,
 } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 
@@ -175,7 +174,7 @@ describe('repair lineage marker roundtrip', () => {
     })
     expect(extractRepairLineage(withLineage)).toEqual(lineage)
 
-    const working = renderWorkingReviewComment({
+    const working = renderWorkingStatusComment({
       repository: 'harlan-zw/pulld',
       headSha: HEAD_SHA,
       prNumber: 12,

@@ -272,3 +272,8 @@ export function resolvePulldLicense(sources: {
     ...(firstFailureReason ? { reason: firstFailureReason } : {}),
   }
 }
+
+export function licenseWarning(license: ResolvedPulldLicense): string | undefined {
+  if (license.reason)
+    return `Pulld could not verify the license key (${license.reason}). Using the default review footer.`
+}

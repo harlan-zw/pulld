@@ -12,7 +12,6 @@ import {
   createGitHubRestHelper,
   everyGitHubPullRequestFileHasTextPatch,
   hasAmbiguousZeroLinePullRequestFile,
-  hasBinaryNumstatEntry,
   hasGitHubPullRequestBinaryFile,
   mapGitHubPullRequestFiles,
   parseGitHubLinkHeader,
@@ -685,47 +684,6 @@ export async function fetchPullRequestFiles(
     allFilesHaveTextPatch: !pageRes.value.truncated && everyGitHubPullRequestFileHasTextPatch(pageRes.value.items),
     hasAmbiguousZeroLineFiles: !pageRes.value.truncated && hasAmbiguousZeroLinePullRequestFile(pageRes.value.items),
   })
-}
-
-const COMMIT_SHA_40_PATTERN = /^[a-f\d]{40}$/i
-
-/**
- * Verifies binary diff status between two exact 40-char commit SHAs in a local git workspace
- * using `git diff --numstat <baseSha>..<headSha>`. Fails closed as `'unknown'` when commits or
- * git execution are unavailable.
- */
-export async function verifyGitCommitRangeBinaryStatus(
-  workspaceDir: string | undefined,
-  baseSha: string | undefined,
-  headSha: string | undefined,
-  runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>,
-): Promise<'binary' | 'clean' | 'unknown'> {
-  if (!workspaceDir || !baseSha || !headSha)
-    return 'unknown'
-  const cleanBase = baseSha.trim()
-  const cleanHead = headSha.trim()
-  if (!COMMIT_SHA_40_PATTERN.test(cleanBase) || !COMMIT_SHA_40_PATTERN.test(cleanHead))
-    return 'unknown'
-
-  const args = ['diff', '--numstat', `${cleanBase}...${cleanHead}`]
-  if (runGit) {
-    const res = await runGit(args, workspaceDir)
-    if (res._tag === 'Err')
-      return 'unknown'
-    return hasBinaryNumstatEntry(res.value) ? 'binary' : 'clean'
-  }
-
-  try {
-    const { stdout } = await execFileAsync('git', args, {
-      cwd: workspaceDir,
-      timeout: 10_000,
-      maxBuffer: 2 * 1024 * 1024,
-    })
-    return hasBinaryNumstatEntry(stdout) ? 'binary' : 'clean'
-  }
-  catch {
-    return 'unknown'
-  }
 }
 
 function mapGitStatusCode(rawCode: string): PullRequestFile['status'] {

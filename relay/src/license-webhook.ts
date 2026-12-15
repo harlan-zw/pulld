@@ -1,7 +1,7 @@
 import type { PulldLicenseTier } from '../../src/license.ts'
 import type { Result } from '../../src/types.ts'
 import { Buffer } from 'node:buffer'
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { signPulldLicense } from '../../src/license.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 
@@ -262,7 +262,7 @@ function inferTierFromLabel(raw: unknown): PulldLicenseTier | undefined {
 
 type ParsedPaidOrder
   = | { _tag: 'Ignore', provider: LicenseWebhookProvider, eventType: string, reason?: string }
-    | { _tag: 'PaidOrder', provider: LicenseWebhookProvider, orderId: string, email?: string, sub: string, tier: PulldLicenseTier }
+    | { _tag: 'PaidOrder', provider: LicenseWebhookProvider, orderId: string, email?: string, tier: PulldLicenseTier }
     | { _tag: 'Invalid', message: string }
 
 function parsePolarEvent(payload: Record<string, unknown>): ParsedPaidOrder {
@@ -300,7 +300,6 @@ function parsePolarEvent(payload: Record<string, unknown>): ParsedPaidOrder {
     provider: 'polar',
     orderId,
     ...(email ? { email } : {}),
-    sub: email ?? orderId,
     tier,
   }
 }
@@ -335,7 +334,6 @@ function parseStripeEvent(payload: Record<string, unknown>): ParsedPaidOrder {
     provider: 'stripe',
     orderId,
     ...(email ? { email } : {}),
-    sub: email ?? orderId,
     tier,
   }
 }
@@ -455,7 +453,8 @@ export async function handleLicenseWebhook(options: {
   const signed = signPulldLicense(
     {
       tier: parsed.tier,
-      sub: parsed.sub,
+      // The signed payload is readable. Keep buyer details in the delivery request.
+      sub: `order:${createHash('sha256').update(dedupKey).digest('hex')}`,
       hideBranding: true,
     },
     options.env.PULLD_LICENSE_SIGNING_KEY!.trim(),

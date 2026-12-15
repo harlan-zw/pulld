@@ -17,11 +17,7 @@ import {
   cleanFindingSummary,
   extractStatusHeadline,
   findingFingerprint,
-  formatOverviewMarker,
-  formatRepairLineageMarker,
-  formatReviewedShaMarker,
   formatReviewFooter,
-  hasRepairLineage,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
 } from '../review-format.ts'
 import { neutralizeGitHubMarkdown, redactSecrets } from '../scrubber.ts'
@@ -320,36 +316,6 @@ export function extractEffectivePreviousHeadline(overviewBody: string): string |
     return prevMatch?.[1]?.trim() || undefined
   }
   return headline
-}
-
-export function renderWorkingStatusComment(input: {
-  prNumber: number
-  statusText: string
-  lastReviewedSha?: string
-  repairLineage?: RepairLineageState
-  previousHeadline?: string
-  runUrl?: string
-  policyUrl?: string
-  disclosure?: string
-}): string {
-  const lines: string[] = [
-    formatOverviewMarker(input.prNumber),
-    ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
-    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    input.statusText,
-  ]
-  if (input.previousHeadline)
-    lines.push('', `<sub>Previous: ${input.previousHeadline}</sub>`)
-  lines.push(
-    '',
-    formatReviewFooter({
-      ...(input.runUrl ? { runUrl: input.runUrl } : {}),
-      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-      includeMergeNote: false,
-    }),
-  )
-  return lines.join('\n')
 }
 
 export function renderDeterministicCommandReply(

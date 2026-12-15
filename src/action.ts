@@ -52,7 +52,6 @@ import {
   isTrustedIssueLabeler,
   readEventPayload,
   renderDeterministicCommandReply,
-  renderWorkingStatusComment,
   routeCheckRunEvent,
   ZERO_TOUCH_EVENTS,
 } from './action/router.ts'
@@ -75,7 +74,6 @@ import {
   isWorkspaceCheckedOutAtSha,
   loadStateIssue,
   toStateIssueJson,
-  verifyGitCommitRangeBinaryStatus,
   verifyPendingCiBlockedByGitHub,
 } from './action/state.ts'
 import {
@@ -101,6 +99,7 @@ import { resolveBuiltinAutomation } from './automations/index.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
+import { verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -110,8 +109,8 @@ import {
 import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
-import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
-import { resolvePulldLicense } from './license.ts'
+import { detectCheckedControls } from './interactive-controls.ts'
+import { licenseWarning, resolvePulldLicense } from './license.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -181,6 +180,7 @@ import {
   formatReviewFooter,
   hasRepairLineage,
   normalizeBranchRefName,
+  renderWorkingStatusComment,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -1985,6 +1985,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const trigger: JobTrigger = resolvedTrigger ?? inferTriggerFromEvent(options.eventName)
+  const reviewOnly = trigger === 'pr_review' && workflowAllowedOutputs?.length === 1 && workflowAllowedOutputs[0] === 'post_review'
+  const rerunInstruction = reviewOnly ? 'Re-run the workflow' : 'Re-run `@pulld review`'
 
   // PR Steward default-branch health gate: pause PR CI repair when main is already failing on the same check.
   if (
@@ -2657,7 +2659,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let reportedHarnessIssues: HarnessIssueProposal[] = []
 
   // The outer review owns status during its automatic repair and security passes.
-  const reviewLabels = hasGitHubAuth && !options.dryRun && !options.isSecurityPass
+  const reviewLabels = !reviewOnly && hasGitHubAuth && !options.dryRun && !options.isSecurityPass
     && effectivePrNumber !== undefined && /^[a-f\d]{40}$/i.test(options.headSha)
     && ((trigger === 'pr_review' && allowedOutputs.includes('post_review'))
       || (trigger === 'repair' && options.requirePatchTargetPrNumber === undefined && allowedOutputs.includes('propose_patch')))
@@ -2869,7 +2871,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     await reviewLabels?.set('pulld:working')
     if (effectivePostWorkingComment && !options.dryRun) {
       workingRunMarker = `<!-- pulld:working-run:${options.headSha.trim().slice(0, 12)}:${randomUUID().slice(0, 8)} -->`
-      const workingReview = renderWorkingReviewComment({
+      const workingReview = renderWorkingStatusComment({
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -3010,6 +3012,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     addActionPrivateDetail(options.licenseKey)
   if (trustedRepoLicenseKey)
     addActionPrivateDetail(trustedRepoLicenseKey)
+  const warning = licenseWarning(resolvedLicense)
+  if (warning && !options.isSecurityPass)
+    log(`[pulld] ${warning}`)
 
   const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
     await progressProjector?.stop()
@@ -3434,22 +3439,34 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     return registerRes
   }
 
-  if (registerRes.value.status === 503) {
-    await cleanupPreFlightFailure('⚪ **Waiting** · no Pulld daemon online', 'Waiting for daemon', 'No Pulld daemon is currently connected to the relay.')
+  const finishWaiting = async (id: string, reason: 'daemon_offline' | 'daemon_busy', rounds: VerifyRoundSummary[], waitSec?: number) => {
+    const busy = reason === 'daemon_busy'
+    const status = busy ? 'Pulld daemon busy' : 'no Pulld daemon online'
+    const retry = busy
+      ? 'Re-run the workflow on the latest commit when a slot opens.'
+      : 'Re-run the workflow on the latest commit when the daemon reconnects.'
+    const detail = waitSec === undefined
+      ? 'No Pulld daemon is currently connected to the relay.'
+      : `No Pulld daemon claimed the job within ${waitSec}s.`
+    const message = `${busy ? 'Pulld daemon busy. ' : ''}${detail} ${retry}`
+    await cleanupPreFlightFailure(`⚪ **Waiting** · ${status}. ${retry}`, busy ? 'Daemon busy' : 'Waiting for daemon', message)
     const neutral: ActionRunResult = {
-      jobId,
+      jobId: id,
       status: 'neutral',
-      neutralReason: 'daemon_offline',
-      message: 'No Pulld daemon is currently connected to the relay. Exiting neutrally.',
-      verifyRounds: [],
+      neutralReason: reason,
+      message,
+      verifyRounds: rounds,
       proposals: [],
       published: [],
       shouldFail: false,
     }
-    log(`[pulld] system: ${neutral.message}`)
+    log(`[pulld] system: ${message}`)
     await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
     return ok(neutral)
   }
+
+  if (registerRes.value.status === 503)
+    return finishWaiting(jobId, 'daemon_offline', [])
 
   if (!registerRes.value.ok) {
     const detail = await readRelayErrorDetail(registerRes.value, actionPrivateDetails)
@@ -4549,32 +4566,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return ok(failed)
     }
 
-    const neutralReason = daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline'
-    const waitingBanner = daemonOnlineAtQueue
-      ? `⚪ **Waiting** · Pulld daemon busy (queue timeout after ${effectiveClaimWaitSec}s)`
-      : '⚪ **Waiting** · no Pulld daemon online'
-    const checkTitle = daemonOnlineAtQueue ? 'Daemon busy' : 'Waiting for daemon'
-    const checkSummary = daemonOnlineAtQueue
-      ? `Pulld daemon was online but all slots remained busy for ${effectiveClaimWaitSec}s.`
-      : `No Pulld daemon claimed job within ${offlineWaitSec}s.`
-    const neutralMessage = daemonOnlineAtQueue
-      ? `Pulld daemon is online but busy; job was not claimed within ${effectiveClaimWaitSec}s. Exiting neutrally.`
-      : `No Pulld daemon claimed job within ${offlineWaitSec}s. Exiting neutrally.`
-
-    await cleanupPreFlightFailure(waitingBanner, checkTitle, checkSummary)
-    const neutral: ActionRunResult = {
-      jobId: effectiveJobId,
-      status: 'neutral',
-      neutralReason,
-      message: neutralMessage,
-      verifyRounds,
-      proposals: [],
-      published: [],
-      shouldFail: false,
-    }
-    log(`[pulld] system: ${neutral.message}`)
-    await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
-    return ok(neutral)
+    return finishWaiting(effectiveJobId, daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline', verifyRounds, effectiveClaimWaitSec)
   }
 
   const assembledProposals: SafeOutputProposal[] = [...nonPatchProposals]
@@ -4892,7 +4884,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       securityFailureCheckCompleted = await completeCheckRun(
         'failure',
         'Security pass incomplete',
-        `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+        `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
       )
     }
     const autoMergeProposals = securityPassIncompleteReason
@@ -4992,7 +4984,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       enforceFailureCheckCompleted = await completeCheckRun(
         'failure',
         'Review incomplete',
-        `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+        `${enforceIncompleteReason} ${rerunInstruction} once structured review evidence can complete.`,
       )
     }
 
@@ -5210,7 +5202,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
-        ...(trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
+        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
@@ -5240,7 +5232,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             await completeCheckRun(
               'failure',
               'Security pass incomplete',
-              `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+              `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
             )
           }
         }
@@ -5249,7 +5241,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             await completeCheckRun(
               'failure',
               'Review incomplete',
-              `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+              `${enforceIncompleteReason} ${rerunInstruction} once structured review evidence can complete.`,
             )
           }
         }
@@ -5474,7 +5466,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         await completeCheckRun(
           'failure',
           'Security pass incomplete',
-          `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+          `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
         )
       }
     }
@@ -5487,7 +5479,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         await completeCheckRun(
           'failure',
           'Review incomplete',
-          `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+          `${enforceIncompleteReason} ${rerunInstruction} once structured review evidence can complete.`,
         )
       }
     }
@@ -5506,7 +5498,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         await completeCheckRun(
           'failure',
           'Policy unverified',
-          `${basePolicyUnverifiedReason} Re-run \`@pulld review\` once base policy can be verified.`,
+          `${basePolicyUnverifiedReason} ${rerunInstruction} once base policy can be verified.`,
         )
       }
       else if (trigger === 'pr_review' && !postReviewPublished) {

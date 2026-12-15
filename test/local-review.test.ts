@@ -9,6 +9,7 @@ import { runCli } from '../src/cli.ts'
 import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
 import {
   derivePullRequestIsFork,
+  formatLocalReviewTerminalOutput,
   isSensitiveCredentialPath,
   parseGitDiffFilesZ,
   parseGitNumstat,
@@ -137,9 +138,10 @@ describe('local-first pulld review execution and security hardening', () => {
     }
 
     const stdout: string[] = []
+    const warnings: string[] = []
     const code = await runCli(['review', '--base', 'main', '--unsafe-no-sandbox'], {
       cwd: dir,
-      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PULLD_LICENSE_KEY: 'invalid-test-license' },
       drivers: [mockDriver],
       exec: async (cmd, args) => {
         if (cmd === 'git' && args[0] === 'remote')
@@ -167,9 +169,11 @@ describe('local-first pulld review execution and security hardening', () => {
         return { exitCode: 1, stdout: '', stderr: `unexpected: ${cmd} ${args.join(' ')}` }
       },
       stdout: c => stdout.push(c),
-      stderr: () => {},
+      stderr: c => warnings.push(c),
     })
 
+    expect(warnings.join('')).toContain('Using the default review footer')
+    expect(warnings.join('')).not.toContain('invalid-test-license')
     expect(code).toBe(1)
     expect(capturedCtx).toBeDefined()
     expect(capturedCtx!.trustTier).toBe('untrusted')
@@ -639,8 +643,11 @@ describe('local-first pulld review execution and security hardening', () => {
     })
 
     expect(res._tag).toBe('Ok')
-    if (res._tag === 'Ok')
+    if (res._tag === 'Ok') {
       expect(res.value.status).toBe('no_changes')
+      expect(formatLocalReviewTerminalOutput(res.value)).toContain('npx pulldemon review --base HEAD~1')
+      expect(formatLocalReviewTerminalOutput({ ...res.value, prNumber: 2 })).not.toContain('HEAD~1')
+    }
     expect(driverCalled).toBe(false)
   })
 

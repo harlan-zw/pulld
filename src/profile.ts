@@ -125,7 +125,7 @@ export const DEFAULT_DAEMON_PROFILE: DaemonProfile = {
   repoMcps: {},
   protectedPaths: [],
   defaultAgent: 'auto',
-  driverOrder: ['claude', 'codex', 'agy', 'opencode'],
+  driverOrder: ['claude', 'codex', 'agy', 'opencode', 'http'],
   concurrency: 2,
   models: {},
   privateDetails: [],

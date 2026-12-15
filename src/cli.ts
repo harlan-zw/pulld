@@ -72,6 +72,7 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
+import { createLocalReviewDrivers } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
@@ -79,7 +80,7 @@ import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from '
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
-import { formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
+import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
@@ -740,13 +741,16 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     if (!repo)
       return emitError({ _tag: 'Configuration', message: 'onboard requires a <owner/repo> argument.' }, parsedOnboard.value.json)
 
-    const relayUrl = parsedOnboard.value.relayUrl ?? env.PULLD_RELAY_URL
+    const relayUrl = parsedOnboard.value.relayUrl ?? env.PULLD_RELAY_URL ?? (parsedOnboard.value.reviewOnly ? DEFAULT_PUBLIC_RELAY_URL : undefined)
     if (!relayUrl)
       return emitError({ _tag: 'Configuration', message: '--relay-url is required (or set PULLD_RELAY_URL).' }, parsedOnboard.value.json)
 
     const outcome = await runOnboardRepo({
       repo,
       relayUrl,
+      env,
+      reviewOnly: parsedOnboard.value.reviewOnly,
+      ...(parsedOnboard.value.publicKey !== undefined ? { publicKey: parsedOnboard.value.publicKey } : {}),
       ...(parsedOnboard.value.appId !== undefined ? { appId: parsedOnboard.value.appId } : {}),
       ...(parsedOnboard.value.botHandle !== undefined ? { botHandle: parsedOnboard.value.botHandle } : {}),
       ...(parsedOnboard.value.appPrivateKeyFile !== undefined ? { appPrivateKeyFile: parsedOnboard.value.appPrivateKeyFile } : {}),
@@ -981,6 +985,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
         post: command.post,
+        ...(deps.platform ? { platform: deps.platform } : {}),
+        ...(deps.probeSandbox ? { probeSandbox: deps.probeSandbox } : {}),
         ...(command.preset ? { preset: command.preset } : {}),
         ...(command.driver ? { driver: command.driver } : {}),
         ...(command.model ? { model: command.model } : {}),
@@ -992,6 +998,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       })
       if (reviewRes._tag === 'Err')
         return emitError(reviewRes.error, command.json)
+      if (reviewRes.value.licenseWarning)
+        stderr(`${reviewRes.value.licenseWarning}\n`)
 
       if (command.json) {
         stdout(`${JSON.stringify(reviewRes.value)}\n`)
@@ -1144,7 +1152,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Init': {
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-      const drivers = deps.drivers ?? createDefaultDrivers({ env })
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()

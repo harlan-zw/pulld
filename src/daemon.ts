@@ -1769,9 +1769,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             env,
             allowGlobalModelEnv,
           })
-          if (resolved._tag === 'Ok')
+          if (resolved._tag === 'Err')
+            log(`Failed to resolve model for driver "${driverId}" with tier "${job.modelTier}": ${resolved.error.message}`)
+          else if (resolved.value)
             return resolved.value
-          log(`Failed to resolve model for driver "${driverId}" with tier "${job.modelTier}": ${resolved.error.message}`)
           return profileModel || undefined
         }
 

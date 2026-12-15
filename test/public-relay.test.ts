@@ -317,6 +317,8 @@ describe('public relay GitHub OAuth endpoints and pulld login flow', () => {
       },
     })
     expect(defaultPoolRes._tag).toBe('Ok')
+    if (defaultPoolRes._tag === 'Ok')
+      expect(formatPulldLoginTextOutput(defaultPoolRes.value)).toContain('npx pulldemon onboard harlan-zw/REPO --review-only --dir . --dry-run')
     const updatedEnvContent = await readFile(daemonEnvPath, 'utf8')
     expect(updatedEnvContent).toContain('PULLD_POOL=default')
     expect(updatedEnvContent).not.toContain('PULLD_POOL=reviewers')
@@ -327,6 +329,7 @@ describe('public relay GitHub OAuth endpoints and pulld login flow', () => {
     // Confirm ZERO secret output in JSON result, formatted CLI text, or logs!
     const jsonOutput = JSON.stringify(loginRes.value)
     const textOutput = formatPulldLoginTextOutput(loginRes.value)
+    expect(textOutput).not.toContain('--review-only')
     const allLogs = logs.join('\n')
     for (const surface of [jsonOutput, textOutput, allLogs]) {
       expect(surface).not.toContain(capturedDaemonToken)

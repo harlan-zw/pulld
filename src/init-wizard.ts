@@ -231,9 +231,7 @@ export function buildGuidedProfileYaml(options: GuidedProfileOptions = {}): stri
   const readyFromStatuses = (options.statuses ?? []).filter(d => d.ready).map(d => d.kind)
   const resolvedOrder: readonly ConcreteAgentBackend[] = options.driverOrder && options.driverOrder.length > 0
     ? options.driverOrder
-    : readyFromStatuses.length > 0
-      ? readyFromStatuses
-      : ['claude', 'codex', 'opencode']
+    : readyFromStatuses
 
   // Defense in depth: filter out any host-only skill even if passed explicitly.
   const optedInSkills: string[] = []
@@ -274,8 +272,7 @@ export function buildGuidedProfileYaml(options: GuidedProfileOptions = {}): stri
   lines.push(
     'defaultAgent: auto',
     `concurrency: ${concurrency}`,
-    'driverOrder:',
-    ...resolvedOrder.map(driver => `  - ${driver}`),
+    ...(resolvedOrder.length > 0 ? ['driverOrder:', ...resolvedOrder.map(driver => `  - ${driver}`)] : []),
     '',
     'globalRules: []',
     'skills: []',

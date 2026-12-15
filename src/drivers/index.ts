@@ -124,11 +124,8 @@ export function isHttpDriverEnabled(
     return true
   if (!profile)
     return false
-  return (
-    profile.defaultAgent === 'http'
-    || profile.driverOrder.includes('http')
-    || Boolean(profile.models.http?.trim())
-  )
+  // The default order ranks HTTP last. Order alone does not configure an endpoint.
+  return profile.defaultAgent === 'http' || Boolean(profile.models.http?.trim())
 }
 
 export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriver[] {

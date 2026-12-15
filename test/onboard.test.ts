@@ -1,12 +1,13 @@
 import type { OnboardExecFn, OnboardRepoResult } from '../src/onboard.ts'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
+import { generateE2eeKeyPair, loadOrCreateE2eeKeyPair, resolveDefaultE2eeKeyPath } from '../src/crypto.ts'
 import {
   buildMonitorsWorkflowTemplate,
   BUILTIN_ONBOARD_MONITORS,
@@ -21,6 +22,169 @@ afterEach(async () => {
     const dir = tempDirs.pop()!
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+describe('review-only onboarding', () => {
+  const repo = 'alice/demo'
+  const relayUrl = 'https://relay.pulld.dev'
+  const options = { repo, relayUrl, reviewOnly: true, publicKey: generateE2eeKeyPair().publicKey }
+
+  it('rejects contradictory init flags without writing a workflow', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-init-'))
+    tempDirs.push(dir)
+    const code = await runCli(['init', '--profile-only', '--with-workflow'], {
+      cwd: dir,
+      env: { XDG_CONFIG_HOME: dir },
+      drivers: [],
+      stdout: () => {},
+      stderr: () => {},
+    })
+    expect(code).toBe(1)
+    expect(existsSync(join(dir, '.github'))).toBe(false)
+  })
+
+  it('refuses to reconfigure an existing different workflow without explicit replacement', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-existing-'))
+    tempDirs.push(dir)
+    await mkdir(join(dir, '.github', 'workflows'), { recursive: true })
+    await writeFile(join(dir, '.github', 'workflows', 'pulld.yml'), 'name: Existing')
+    const calls: string[] = []
+    const result = await runOnboardRepo({
+      ...options,
+      dir,
+      exec: async (_, args) => {
+        calls.push(args[0]!)
+        return { exitCode: 0, stdout: '', stderr: '' }
+      },
+    })
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('--force') } })
+    expect(calls).toEqual([])
+  })
+
+  it('previews one encrypted review workflow from a login without contacting GitHub', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-preview-'))
+    tempDirs.push(dir)
+    const env = { XDG_CONFIG_HOME: dir }
+    const login = await loadOrCreateE2eeKeyPair(resolveDefaultE2eeKeyPath(env))
+    if (login._tag === 'Err')
+      throw new Error(login.error.message)
+    const output: string[] = []
+    const code = await runCli(['onboard', repo, '--review-only', '--dry-run', '--dir', '.', '--json'], {
+      env,
+      cwd: dir,
+      stdout: chunk => output.push(chunk),
+      stderr: chunk => output.push(chunk),
+      exec: async () => { throw new Error('Unexpected GitHub call') },
+    })
+    expect(code, output.join('')).toBe(0)
+    expect(output.join('')).not.toContain(login.value.keyPair.privateKey)
+    const plan = JSON.parse(output.join('')) as OnboardRepoResult
+    expect(plan.variables).toEqual(expect.arrayContaining([
+      { name: 'PULLD_PUBLIC_KEY', value: login.value.keyPair.publicKey },
+      { name: 'PULLD_RELAY_URL', value: relayUrl },
+    ]))
+    expect(plan.secrets).toEqual([])
+    expect(plan.plannedFiles.map(file => file.relativePath)).toEqual([join('.github', 'workflows', 'pulld.yml')])
+    expect(existsSync(join(dir, '.github'))).toBe(false)
+    const workflow = parseYaml(plan.plannedFiles[0]!.content)
+    expect(workflow.on).toEqual({ pull_request: { types: ['opened', 'synchronize', 'reopened', 'ready_for_review'] } })
+    expect(workflow.permissions.contents).toBe('read')
+    expect(workflow.permissions.issues).toBeUndefined()
+    expect(workflow.jobs.pulld.if).toContain('github.event.pull_request.head.repo.full_name == github.repository')
+    expect(workflow.jobs.pulld.if).toContain('!github.event.pull_request.draft')
+    expect(workflow.jobs.pulld.steps).toContainEqual(expect.objectContaining({
+      uses: 'harlan-zw/pulld@v0',
+      with: expect.objectContaining({
+        'trust-tier': 'untrusted',
+        'allowed-outputs': 'post_review',
+        'relay-url': `\${{ vars.PULLD_RELAY_URL }}`,
+        'encryption-public-key': `\${{ vars.PULLD_PUBLIC_KEY }}`,
+        'license-key': `\${{ secrets.PULLD_LICENSE_KEY }}`,
+      }),
+    }))
+  })
+
+  it('sets both variables before writing the workflow with an explicit public key', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-apply-'))
+    tempDirs.push(dir)
+    const calls: string[][] = []
+    const output: string[] = []
+    const code = await runCli(['onboard', repo, '--review-only', '--public-key', options.publicKey, '--dir', dir], {
+      env: { XDG_CONFIG_HOME: dir },
+      stdout: chunk => output.push(chunk),
+      stderr: chunk => output.push(chunk),
+      exec: async (command, args) => {
+        calls.push([command, ...args])
+        return { exitCode: 0, stdout: JSON.stringify({ nameWithOwner: 'Alice/demo', visibility: 'PUBLIC', isInOrganization: false }), stderr: '' }
+      },
+    })
+    expect(code, output.join('')).toBe(0)
+    expect(calls.slice(1)).toEqual([
+      ['gh', 'variable', 'set', 'PULLD_PUBLIC_KEY', '--body', options.publicKey, '-R', repo],
+      ['gh', 'variable', 'set', 'PULLD_RELAY_URL', '--body', relayUrl, '-R', repo],
+    ])
+    expect(existsSync(join(dir, '.github', 'workflows', 'pulld.yml'))).toBe(true)
+    expect(output.join('')).toMatch(/commit/i)
+  })
+
+  it.each([
+    { isInOrganization: true, visibility: 'PUBLIC', nameWithOwner: repo },
+    { isInOrganization: false, visibility: 'PRIVATE', nameWithOwner: repo },
+    { isInOrganization: false, visibility: 'PUBLIC', nameWithOwner: 'bob/demo' },
+    {},
+  ])('leaves GitHub untouched if public relay routing cannot be established for %j', async (metadata) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-unsupported-'))
+    tempDirs.push(dir)
+    const calls: string[] = []
+    const result = await runOnboardRepo({
+      ...options,
+      dir,
+      exec: async (_, args) => {
+        calls.push(args[0]!)
+        return { exitCode: 0, stdout: JSON.stringify(metadata), stderr: '' }
+      },
+    })
+    expect(result._tag).toBe('Err')
+    expect(calls).toEqual(['repo'])
+    expect(existsSync(join(dir, '.github'))).toBe(false)
+  })
+
+  it.each([
+    { monitors: ['ci-review'] },
+    { githubTokenFile: 'token' },
+    { varsOnly: true },
+    { forkCommands: true },
+    { publicKey: 'invalid' },
+  ])('rejects incompatible review options before setup for %j', async (override) => {
+    const result = await runOnboardRepo({ ...options, ...override, dryRun: true })
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+  })
+
+  it('requires a prior login or an explicit public key and never creates keys during preview', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-no-login-'))
+    tempDirs.push(dir)
+    const env = { XDG_CONFIG_HOME: dir }
+    const result = await runOnboardRepo({ repo, relayUrl, reviewOnly: true, dryRun: true, env })
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/login.*--public-key/) } })
+    expect(existsSync(resolveDefaultE2eeKeyPath(env))).toBe(false)
+  })
+
+  it('rejects a non-directory target before updating repository variables', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-target-'))
+    tempDirs.push(dir)
+    await writeFile(join(dir, '.github'), 'file')
+    const calls: string[] = []
+    const result = await runOnboardRepo({
+      ...options,
+      dir,
+      exec: async (_, args) => {
+        calls.push(args[0]!)
+        return { exitCode: 0, stdout: JSON.stringify({ nameWithOwner: repo, visibility: 'PUBLIC', isInOrganization: false }), stderr: '' }
+      },
+    })
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+    expect(calls).toEqual([])
+  })
 })
 
 describe('buildMonitorsWorkflowTemplate and runOnboardRepo --monitors', () => {

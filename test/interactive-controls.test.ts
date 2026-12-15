@@ -4,13 +4,13 @@ import {
   detectCheckedControls,
   formatActionCheckbox,
   parseActionCheckboxes,
-  renderWorkingReviewComment,
 } from '../src/interactive-controls.ts'
 import {
   extractReviewedSha,
   extractStatusHeadline,
   formatOverviewMarker,
   formatReviewedShaMarker,
+  renderWorkingStatusComment,
 } from '../src/review-format.ts'
 
 const REPO = 'harlan-zw/pulld'
@@ -123,9 +123,9 @@ describe('detectCheckedControls', () => {
   })
 })
 
-describe('renderWorkingReviewComment', () => {
+describe('renderWorkingStatusComment', () => {
   it('renders complete working comment without advancing reviewed-sha when lastReviewedSha is omitted', () => {
-    const rendered = renderWorkingReviewComment({
+    const rendered = renderWorkingStatusComment({
       repository: REPO,
       headSha: SHA,
       prNumber: 47,
@@ -149,7 +149,7 @@ describe('renderWorkingReviewComment', () => {
 
   it('preserves lastReviewedSha marker instead of headSha when lastReviewedSha is supplied', () => {
     const prevSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-    const rendered = renderWorkingReviewComment({
+    const rendered = renderWorkingStatusComment({
       repository: REPO,
       headSha: SHA,
       lastReviewedSha: prevSha,
@@ -171,7 +171,7 @@ describe('renderWorkingReviewComment', () => {
   })
 
   it('omits view run when runUrl is missing or unsafe, omits Previous when absent, and respects disclosure', () => {
-    const minimal = renderWorkingReviewComment({
+    const minimal = renderWorkingStatusComment({
       headSha: SHA,
       prNumber: 12,
     })
@@ -184,7 +184,7 @@ describe('renderWorkingReviewComment', () => {
     expect(extractReviewedSha(minimal)).toBeUndefined()
     assertNoForbiddenDashes(minimal)
 
-    const unsafeUrl = renderWorkingReviewComment({
+    const unsafeUrl = renderWorkingStatusComment({
       repository: REPO,
       headSha: SHA,
       prNumber: 12,
@@ -196,7 +196,7 @@ describe('renderWorkingReviewComment', () => {
     expect(unsafeUrl).toContain('<sub>Custom reviewer</sub>')
     assertNoForbiddenDashes(unsafeUrl)
 
-    const withPolicy = renderWorkingReviewComment({
+    const withPolicy = renderWorkingStatusComment({
       repository: REPO,
       headSha: SHA,
       prNumber: 12,

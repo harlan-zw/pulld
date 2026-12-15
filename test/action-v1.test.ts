@@ -1999,6 +1999,7 @@ describe('pulld action v1', () => {
     expect(patchedBodies[0]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
 
     expect(patchedBodies[1]).toContain('⚪ **Waiting** · no Pulld daemon online')
+    expect(patchedBodies[1]).toContain('Re-run the workflow')
     expect(patchedBodies[1]).toContain(`<!-- pulld:reviewed-sha:${reviewedSha} -->`)
     expect(patchedBodies[1]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
 
@@ -4024,7 +4025,7 @@ describe('pulld action v1', () => {
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))
     tempDirs.push(cliDir)
-    const initCode = await runCli(['init', '--force'], {
+    const initCode = await runCli(['init', '--with-workflow', '--force'], {
       cwd: cliDir,
       env: { HOME: cliDir, XDG_CONFIG_HOME: cliDir },
       stdout: () => {},
@@ -7572,8 +7573,16 @@ export default async function () {
         sock.send = (data: string) => {
           originalSend(data)
           const frame = JSON.parse(data) as Record<string, unknown>
-          if (frame._tag === 'ToolResult')
-            sentToolResults.push(frame)
+          if (frame._tag !== 'ToolResult')
+            return
+          sentToolResults.push(frame)
+          // The daemon completes only after all four tool replies arrive.
+          if (sentToolResults.length === 4) {
+            queueMicrotask(() => sock.receive({
+              _tag: 'RelayEvent',
+              event: { type: 'job.completed', status: 'succeeded', seq: 2, ts: Date.now(), jobId: getJobId() },
+            }))
+          }
         }
         queueMicrotask(() => {
           sock.open()
@@ -7589,9 +7598,6 @@ export default async function () {
           sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-ok-1', tool: 'svc-lookup', args: { 'item-id': '00555' } })
           // A 2nd valid call must hit maxToolCalls: 1
           sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-over-1', tool: 'svc-lookup', args: { 'item-id': '00556' } })
-          setTimeout(() => {
-            emit(2, { type: 'job.completed', status: 'succeeded' })
-          }, 250)
         })
         return sock
       },
@@ -8904,6 +8910,7 @@ export default async function () {
       basePulldYaml?: string
       headPulldYaml?: string
       env?: Record<string, string>
+      logs?: string[]
     }): Promise<string> => {
       const repoDir = await mkdtemp(join(tmpdir(), 'pulld-action-lic-'))
       try {
@@ -8987,7 +8994,7 @@ export default async function () {
               return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
             return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
           },
-          onLog: () => {},
+          onLog: line => opts.logs?.push(line),
           createWebSocket: (url) => {
             const sock = new MockActionSocket(url)
             queueMicrotask(() => {
@@ -9047,6 +9054,17 @@ export default async function () {
     })
     expect(envComment).not.toContain('pulld.dev')
     expect(envComment).toContain('<sub>Reviewed by Env License</sub>')
+
+    const logs: string[] = []
+    const reviewOnly = await runReviewInRepo({
+      env: { INPUT_ALLOWED_OUTPUTS: 'post_review', INPUT_LICENSE_KEY: 'invalid-test-license' },
+      logs,
+    })
+    expect(reviewOnly).toContain(DEFAULT_ATTRIBUTION_FOOTER)
+    expect(reviewOnly).not.toContain('@pulld repair')
+    expect(reviewOnly).not.toContain('@pulld review')
+    expect(logs.join(' ')).toContain('Using the default review footer')
+    expect(logs.join(' ')).not.toContain('invalid-test-license')
   })
 
   it('parses deferred completion messages, exits neutrally with Deferred check run, and forwards validated pool header and WS query param', async () => {

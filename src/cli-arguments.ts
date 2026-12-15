@@ -454,7 +454,8 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const relayUrl = tokens.value.values.get('--relay')
       const skipWorkflow = tokens.value.booleans.has('--profile-only') || tokens.value.booleans.has('--no-workflow')
       const explicitWorkflow = Boolean(workflowPath) || tokens.value.booleans.has('--with-workflow')
-      const withWorkflow = explicitWorkflow || !skipWorkflow
+      if (skipWorkflow && explicitWorkflow)
+        return err({ _tag: 'Configuration', message: 'Choose either profile-only setup or workflow generation.' })
       return ok({
         _tag: 'Init',
         ...(profilePath ? { profilePath } : {}),
@@ -462,7 +463,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         ...(relayUrl ? { relayUrl } : {}),
         mode: rawMode,
         includeSkills: tokens.value.booleans.has('--include-skills'),
-        withWorkflow,
+        withWorkflow: explicitWorkflow,
         force: tokens.value.booleans.has('--force'),
         json: tokens.value.booleans.has('--json'),
       })
@@ -1107,6 +1108,8 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
 export interface ParsedOnboardArgs {
   repo?: string
   relayUrl?: string
+  reviewOnly: boolean
+  publicKey?: string
   appId?: string
   botHandle?: string
   appPrivateKeyFile?: string
@@ -1129,6 +1132,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
     args,
     new Set([
       '--relay-url',
+      '--public-key',
       '--app-id',
       '--bot-handle',
       '--app-private-key-file',
@@ -1138,7 +1142,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
       '--monitors',
       '--dir',
     ]),
-    new Set(['--pr-conformance', '--fork-commands', '--vars-only', '--force', '--dry-run', '--json']),
+    new Set(['--review-only', '--pr-conformance', '--fork-commands', '--vars-only', '--force', '--dry-run', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -1147,6 +1151,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
 
   const repo = tokens.value.positionals[0]
   const relayUrl = tokens.value.values.get('--relay-url')
+  const publicKey = tokens.value.values.get('--public-key')
   const appId = tokens.value.values.get('--app-id')
   const botHandle = tokens.value.values.get('--bot-handle')
   const appPrivateKeyFile = tokens.value.values.get('--app-private-key-file')
@@ -1173,6 +1178,8 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
   return ok({
     ...(repo !== undefined ? { repo } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),
+    reviewOnly: tokens.value.booleans.has('--review-only'),
+    ...(publicKey !== undefined ? { publicKey } : {}),
     ...(appId !== undefined ? { appId } : {}),
     ...(botHandle !== undefined ? { botHandle } : {}),
     ...(appPrivateKeyFile !== undefined ? { appPrivateKeyFile } : {}),
@@ -1537,10 +1544,13 @@ Usage:
 export const ONBOARD_HELP_TEXT = `pulld onboard: Configure GitHub Actions variables, secrets, and zero-touch workflows for a repository
 
 Usage:
+  pulld onboard <owner/repo> --review-only --dir . [--public-key KEY] [--dry-run]
   pulld onboard <owner/repo> --relay-url <url> [options]
 
 Options:
-  --relay-url <url>               HTTPS URL of the Pulld relay (required, or PULLD_RELAY_URL)
+  --review-only                   Review same-repository pull requests. Use --dir to apply.
+  --public-key <key>              Override the local login public key for --review-only
+  --relay-url <url>               HTTPS relay URL or PULLD_RELAY_URL. Review-only defaults to relay.pulld.dev.
   --app-id <id>                   Optional GitHub App ID (sets PULLD_APP_ID variable)
   --bot-handle <handle>           Optional custom bot handle without @ (sets PULLD_BOT_HANDLE variable)
   --app-private-key-file <path>   Optional PEM key file piped via stdin to PULLD_APP_PRIVATE_KEY
@@ -1569,6 +1579,7 @@ Usage:
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
   pulld doctor [--relay URL] [--json]
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode review-only|laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]
+  pulld onboard <owner/repo> --review-only --dir . [--public-key KEY] [--relay-url URL] [--dry-run] [--json]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
