@@ -2259,6 +2259,10 @@ describe('driver registry & failover selection', () => {
     expect(extractProposalsFromText(buildDriverSystemPrompt(job), job.allowedOutputs)).toMatchObject([
       { type: 'post_review', prNumber: 42, event: 'COMMENT', findings: [] },
     ])
+    const enforce = buildDriverSystemPrompt({ ...job, metadata: { classifierMode: 'enforce' } })
+    expect(extractProposalsFromText(enforce, job.allowedOutputs)).toMatchObject([
+      { type: 'post_review', prNumber: 42, findings: [], classification: { risk: {}, architecture: {}, decisions: {} } },
+    ])
   })
 
   it('renders per-tool flag signatures and call budget in buildDriverSystemPrompt for trusted jobs only', () => {

@@ -2711,6 +2711,12 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'duplicate escaped event', rejection: null },
     { format: 'duplicate findings with trailing comma', rejection: null },
     { format: 'malformed', rejection: null },
+    { format: 'missing type', rejection: null },
+    { format: 'mislabelled finding', rejection: null },
+    { format: 'unknown type', rejection: null },
+    { format: 'outside envelope', rejection: null },
+    { format: 'nested verdict', rejection: null },
+    { format: 'malformed classification', rejection: null },
     { format: 'unbalanced preamble', rejection: null },
     { format: 'mixed', rejection: null },
     { format: 'wrong target', rejection: null },
@@ -2779,6 +2785,17 @@ describe('local-first pulld review execution and security hardening', () => {
         if (attempts === 1) {
           const blocking = proposals[1]!
           const feedback = 'A maintainer must decide whether to change the fee.'
+          if (format === 'missing type' || format === 'mislabelled finding' || format === 'unknown type') {
+            const type = format === 'missing type' ? undefined : format === 'unknown type' ? 'review' : 'comment'
+            const second = { ...blocking, type, target: 'pr', number: 1 }
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, second] }), proposals: clean })
+          }
+          if (format === 'outside envelope')
+            return ok({ finalText: JSON.stringify({ proposals: clean, findings: blocking.findings }), proposals: clean })
+          if (format === 'nested verdict')
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], review: blocking }] }), proposals: clean })
+          if (format === 'malformed classification')
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], classification: { decisions: { needsHuman: true } } }] }), proposals: clean })
           const empty = '```pulld-proposals\n{"proposals":[]}\n```'
           if (format === 'plain feedback')
             return ok({ finalText: feedback, proposals: [] })

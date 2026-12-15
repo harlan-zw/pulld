@@ -6447,7 +6447,7 @@ describe('pulld action v1', () => {
     }
   })
 
-  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base'])('checks the base before reusing %s on ignored files', async (verdict) => {
+  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base', 'Blocked before dismissal'])('checks the base before reusing %s on ignored files', async (verdict) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
     tempDirs.push(repoDir)
 
@@ -6465,6 +6465,7 @@ describe('pulld action v1', () => {
 
     await execFileAsync('git', ['checkout', '-b', 'feat/rebuild-only'], { cwd: repoDir })
     const oldBase = verdict === 'Blocked on old base'
+    const dismissed = verdict === 'Blocked before dismissal'
     const reviewedBase = oldBase ? 'c'.repeat(40) : (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
     await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
     await execFileAsync('git', ['commit', '-am', 'feat: bump version'], { cwd: repoDir })
@@ -6517,10 +6518,10 @@ describe('pulld action v1', () => {
             `<!-- pulld:reviewed-base-sha:${reviewedBase} -->`,
             verdict === 'Review incomplete'
               ? '🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · changes requested</sub>'
-              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${oldBase ? 'Blocked' : verdict}** · V65`,
+              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : verdict}** · V65`,
             '<sub>pulld automated review</sub>',
           ].join('\n'),
-        }]), { status: 200 })
+        }, ...(dismissed ? [{ id: 9102, user: { login: 'github-actions[bot]' }, body: formatDismissedMarker('f'.repeat(64)) }] : [])]), { status: 200 })
       }
       if (method === 'GET' && url.includes('/pulls/91/comments'))
         return new Response(JSON.stringify([]), { status: 200 })
@@ -6550,7 +6551,7 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
 
-    if (oldBase) {
+    if (oldBase || dismissed) {
       expect(relayCalled).toBe(true)
       expect(checkRunBodies).not.toContainEqual(expect.objectContaining({ conclusion: 'failure' }))
       return

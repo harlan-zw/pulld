@@ -2888,6 +2888,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       || options.metadata?.passType === 'security',
     )
     const needsFreshEvidence = reviewBaseChanged
+      || (dismissedFingerprints.size > 0 && isBlockingReviewHeadline(previousHeadline))
       || isDedicatedSecurityPass
       || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
       || repoConfig.classifierMode === 'enforce'

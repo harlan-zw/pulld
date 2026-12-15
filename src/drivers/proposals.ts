@@ -2,7 +2,7 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
-import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
+import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
@@ -142,10 +142,29 @@ export function buildDriverSystemPrompt(
     'Do not emit any output type outside this allowlist.',
     'At the end of your response, emit a fenced `pulld-proposals` JSON block containing `{"proposals":[...]}`:',
     ...(reviewPr ? ['Return one post_review. For a clean diff, use an empty findings array as shown below.'] : []),
+    ...(reviewPr && classifierActive ? ['Assess the actual change. Replace every example classification and reason with your own assessment.'] : []),
     '',
     '```pulld-proposals',
     reviewPr
-      ? `{"proposals":[{"type":"post_review","prNumber":${reviewPr},"event":"COMMENT","body":"","findings":[],"comments":[]}]}`
+      ? JSON.stringify({
+          proposals: [{
+            type: 'post_review',
+            prNumber: reviewPr,
+            event: 'COMMENT',
+            body: '',
+            findings: [],
+            comments: [],
+            ...(classifierActive
+              ? {
+                  classification: {
+                    risk: { level: 'low', reason: 'Only a test name changed.' },
+                    architecture: { status: 'preserved', reason: 'The test uses the same public API.' },
+                    decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+                  },
+                }
+              : {}),
+          }],
+        })
       : '{"proposals": []}',
     '```',
     '',
@@ -408,27 +427,27 @@ function extractBalancedJsonObjects(text: string): string[] {
   return candidates
 }
 
-function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean } | null {
+function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean, extraFields: boolean } | null {
   const trimmed = rawJson.trim()
   if (!trimmed)
     return null
 
   const strict = parseJsonSafely(trimmed)
   if (isPlainObject(strict) && Array.isArray(strict.proposals))
-    return { proposals: strict.proposals, recovered: false }
+    return { proposals: strict.proposals, recovered: false, extraFields: Object.keys(strict).length > 1 }
 
   const withoutTrailingCommas = stripTrailingJsonCommas(trimmed)
   if (withoutTrailingCommas !== trimmed) {
     const parsedNoTrailing = parseJsonSafely(withoutTrailingCommas)
     if (isPlainObject(parsedNoTrailing) && Array.isArray(parsedNoTrailing.proposals))
-      return { proposals: parsedNoTrailing.proposals, recovered: true }
+      return { proposals: parsedNoTrailing.proposals, recovered: true, extraFields: Object.keys(parsedNoTrailing).length > 1 }
   }
 
   const balanced = dropStrayClosingDelimiters(withoutTrailingCommas)
   if (balanced !== null) {
     const parsedBalanced = parseJsonSafely(balanced)
     if (isPlainObject(parsedBalanced) && Array.isArray(parsedBalanced.proposals))
-      return { proposals: parsedBalanced.proposals, recovered: true }
+      return { proposals: parsedBalanced.proposals, recovered: true, extraFields: Object.keys(parsedBalanced).length > 1 }
   }
 
   return null
@@ -461,19 +480,27 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
       if (!envelope) {
         // Keep plain JSON examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
-        if (object === duplicateKeys)
+        if (object === duplicateKeys || (isPlainObject(object) && ('proposals' in object || 'findings' in object || 'event' in object || object.type === 'post_review')))
           return null
-        if (!isPlainObject(object) || 'proposals' in object || object.type === 'post_review')
+        if (!isPlainObject(object))
           unparsed.push(candidate)
         continue
       }
+      // Never infer a clean verdict from only the entries the output parser kept.
+      if (envelope.extraFields)
+        return null
       for (const proposal of envelope.proposals) {
-        if (!isPlainObject(proposal) || proposal.type !== 'post_review')
+        if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
+          return null
+        if (proposal.type !== 'post_review') {
+          if ('findings' in proposal || 'event' in proposal || 'classification' in proposal || 'review' in proposal || 'proposals' in proposal)
+            return null
           continue
+        }
         const parsed = parseSafeOutputProposal(proposal)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
-        if (proposal.classification !== undefined && parsed.value.classification === undefined && !parsed.value.findings)
+        if (Object.keys(proposal).some(key => !Object.hasOwn(parsed.value, key)))
           return null
         reviews.push(parsed.value)
       }
@@ -486,7 +513,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
       if (start < 0)
         continue
       const payload = part.slice(start)
-      if (/"proposals"\s*:\s*\[\s*\{/.test(payload) || /"type"\s*:\s*"post_review"/.test(payload))
+      if (/"(?:proposals|findings|event)"\s*:/.test(payload) || /"type"\s*:\s*"post_review"/.test(payload))
         return null
     }
   }
