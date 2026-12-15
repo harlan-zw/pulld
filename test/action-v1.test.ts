@@ -6991,6 +6991,21 @@ describe('pulld action v1', () => {
   })
 
   it('executes allowed brokered tool.request frames on trusted jobs, scrubs secrets, enforces call limits, and blocks untrusted jobs', async () => {
+    function completeAfterReplies(socket: MockActionSocket, jobId: string, seq: number, callIds: string[]) {
+      const pending = new Set(callIds)
+      const send = socket.send.bind(socket)
+      socket.send = (data) => {
+        send(data)
+        const frame = socket.sent.at(-1)
+        if (frame?._tag !== 'ToolResult' || frame.jobId !== jobId || !pending.delete(frame.callId) || pending.size)
+          return
+        queueMicrotask(() => socket.receive({
+          _tag: 'RelayEvent',
+          event: { seq, ts: 1, jobId, type: 'job.completed', status: 'succeeded' },
+        }))
+      }
+    }
+
     let executedCalls = 0
     const customRegistry = createPulldToolRegistry([
       definePulldTool<{ id: number }>({
@@ -7033,6 +7048,7 @@ describe('pulld action v1', () => {
       }), { status: 201, headers: { 'content-type': 'application/json' } }),
       createWebSocket: (url) => {
         socket = new MockActionSocket(url)
+        completeAfterReplies(socket, 'job_action_tools_1', 2, ['c1', 'c2', 'c3', 'c4'])
         queueMicrotask(() => {
           socket.open()
           socket.receive({
@@ -7075,12 +7091,6 @@ describe('pulld action v1', () => {
             tool: 'pr-list',
             args: { id: 12 },
           })
-          setTimeout(() => {
-            socket.receive({
-              _tag: 'RelayEvent',
-              event: { seq: 2, ts: 2, jobId: 'job_action_tools_1', type: 'job.completed', status: 'succeeded' },
-            })
-          }, 30)
         })
         return socket
       },
@@ -7150,6 +7160,7 @@ describe('pulld action v1', () => {
       },
       createWebSocket: (url) => {
         untrustedSocket = new MockActionSocket(url)
+        completeAfterReplies(untrustedSocket, 'job_action_tools_untrusted', 1, ['u1'])
         queueMicrotask(() => {
           untrustedSocket.open()
           untrustedSocket.receive({
@@ -7160,12 +7171,6 @@ describe('pulld action v1', () => {
             tool: 'pr-list',
             args: {},
           })
-          setTimeout(() => {
-            untrustedSocket.receive({
-              _tag: 'RelayEvent',
-              event: { seq: 1, ts: 1, jobId: 'job_action_tools_untrusted', type: 'job.completed', status: 'succeeded' },
-            })
-          }, 20)
         })
         return untrustedSocket
       },
