@@ -7573,8 +7573,16 @@ export default async function () {
         sock.send = (data: string) => {
           originalSend(data)
           const frame = JSON.parse(data) as Record<string, unknown>
-          if (frame._tag === 'ToolResult')
-            sentToolResults.push(frame)
+          if (frame._tag !== 'ToolResult')
+            return
+          sentToolResults.push(frame)
+          // The daemon completes only after all four tool replies arrive.
+          if (sentToolResults.length === 4) {
+            queueMicrotask(() => sock.receive({
+              _tag: 'RelayEvent',
+              event: { type: 'job.completed', status: 'succeeded', seq: 2, ts: Date.now(), jobId: getJobId() },
+            }))
+          }
         }
         queueMicrotask(() => {
           sock.open()
@@ -7590,9 +7598,6 @@ export default async function () {
           sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-ok-1', tool: 'svc-lookup', args: { 'item-id': '00555' } })
           // A 2nd valid call must hit maxToolCalls: 1
           sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-over-1', tool: 'svc-lookup', args: { 'item-id': '00556' } })
-          setTimeout(() => {
-            emit(2, { type: 'job.completed', status: 'succeeded' })
-          }, 250)
         })
         return sock
       },
