@@ -13,7 +13,7 @@ import {
   signTenantDaemonToken,
   verifyTenantDaemonToken,
 } from '../relay/src/oidc.ts'
-import { createByteCapTransformStream, proxyCodeloadSnapshot } from '../relay/src/webhook.ts'
+import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitSecondParentPublic } from '../relay/src/webhook.ts'
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
@@ -387,6 +387,44 @@ async function signJwt(
 afterEach(() => {
   vi.restoreAllMocks()
   restoreCloudflareGlobals()
+})
+
+describe('public pull request merge proof', () => {
+  const mergeCommitSha = '1'.repeat(40)
+  const expectedHeadSha = '2'.repeat(40)
+  const baseSha = '3'.repeat(40)
+  const request = { repo: 'sample/delivery', mergeCommitSha, expectedHeadSha }
+  const commit = { sha: mergeCommitSha, parents: [{ sha: baseSha }, { sha: expectedHeadSha }] }
+  const gitCommitUrl = `https://api.github.com/repos/sample/delivery/git/commits/${mergeCommitSha}`
+
+  it.each([404, 502])('checks the exact Git commit if the repository commit API returns %i', async (status) => {
+    const result = await verifyMergeCommitSecondParentPublic({
+      ...request,
+      fetchFn: async url => String(url) === gitCommitUrl ? Response.json(commit) : new Response(null, { status }),
+    })
+    expect(result).toEqual({ _tag: 'Verified', matches: true })
+  })
+
+  it.each([
+    { ...commit, sha: baseSha },
+    { ...commit, parents: [{ sha: expectedHeadSha }, { sha: baseSha }] },
+  ])('rejects mismatched commit evidence on the fallback read (case %$)', async (evidence) => {
+    const result = await verifyMergeCommitSecondParentPublic({
+      ...request,
+      fetchFn: async (url) => {
+        if (String(url) !== gitCommitUrl)
+          throw new Error('connection reset')
+        return Response.json(evidence)
+      },
+    })
+    expect(result).toEqual({ _tag: 'Verified', matches: false })
+  })
+
+  it('stops at a conflicting commit even when the second parent matches', async () => {
+    const fetchFn = vi.fn(async () => Response.json({ ...commit, sha: baseSha }))
+    expect(await verifyMergeCommitSecondParentPublic({ ...request, fetchFn })).toEqual({ _tag: 'Verified', matches: false })
+    expect(fetchFn).toHaveBeenCalledOnce()
+  })
 })
 
 describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App', () => {
@@ -6105,6 +6143,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     )
     const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
     const kid = 'kid-r10-oidc'
+    let rateLimited = false
 
     const baseSha = '1'.repeat(40)
     const prHeadSha = '2'.repeat(40)
@@ -6133,6 +6172,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         })
       }
       if (url.pathname.endsWith(`/repos/pub-org/app/commits/${mergeSha}`)) {
+        if (rateLimited)
+          return new Response(null, { status: 403, headers: { 'retry-after': '120' } })
         return new Response(JSON.stringify({
           sha: mergeSha,
           parents: [{ sha: baseSha }, { sha: prHeadSha }],
@@ -6188,6 +6229,18 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       })),
     })
     expect(pubBad.status).toBe(403)
+
+    rateLimited = true
+    const retryLater = await mt.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${pubJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r10-mt-limited',
+        repo: { owner: 'pub-org', name: 'app', prNumber: 151, headSha: prHeadSha },
+      })),
+    })
+    expect(retryLater.status).toBe(502)
+    expect(retryLater.headers.get('retry-after')).toBe('120')
 
     // 2b. Standalone single-tenant pull_request_target without App auth:
     // explicit head mismatch (PR #152 with wrong headSha) fails closed (403), while valid PR #152 succeeds (201),

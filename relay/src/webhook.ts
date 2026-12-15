@@ -20,7 +20,7 @@ import {
   fetchTrustedDefaultBranchRules,
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
-import { createGitHubAppAuth, githubId, githubObject, parseRepositoryName } from '../../src/github-auth.ts'
+import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense } from '../../src/license.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
@@ -753,17 +753,20 @@ interface VerifiedPullRequestMetadata {
   hasReadyLabel?: boolean
 }
 
-/**
- * Verifies a pull request's live `head.sha` against GitHub REST API (used by multi-tenant OIDC
- * PR-workflow revision verification and stale-job suppression).
- */
+export type MergeParentProof
+  = | { _tag: 'Verified', matches: boolean }
+    | { _tag: 'Unaccessible' }
+    | { _tag: 'Retry', retryAfterSec: number }
+
+/** Both commit endpoints must prove the signed merge SHA and its exact second parent. */
 export async function verifyMergeCommitSecondParentPublic(options: {
   repo: string
   mergeCommitSha: string
   expectedHeadSha: string
+  allowSecondaryRead?: boolean
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
-}): Promise<{ _tag: 'Verified', matches: boolean } | { _tag: 'Unaccessible' }> {
+}): Promise<MergeParentProof> {
   const parsed = parseRepositoryName(options.repo)
   if (parsed._tag === 'Err')
     return { _tag: 'Unaccessible' }
@@ -772,52 +775,47 @@ export async function verifyMergeCommitSecondParentPublic(options: {
 
   const fetchFn = options.fetchFn ?? globalThis.fetch
   const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
-  const url = `${apiUrl}/repos/${encodeURIComponent(parsed.value.owner)}/${encodeURIComponent(parsed.value.name)}/commits/${encodeURIComponent(options.mergeCommitSha.trim())}`
-
-  let res: Response
-  try {
-    res = await fetchFn(url, {
+  const repo = `${apiUrl}/repos/${encodeURIComponent(parsed.value.owner)}/${encodeURIComponent(parsed.value.name)}`
+  const merge = options.mergeCommitSha.trim().toLowerCase()
+  const head = options.expectedHeadSha.trim().toLowerCase()
+  // The Git database endpoint can return the same object without computing the diff.
+  const paths = options.allowSecondaryRead === false ? ['commits'] : ['commits', 'git/commits']
+  for (const path of paths) {
+    const res = await fetchFn(`${repo}/${path}/${merge}`, {
       method: 'GET',
       headers: {
         'accept': 'application/vnd.github+json',
         'user-agent': 'pulld-relay',
         'x-github-api-version': '2022-11-28',
       },
-    })
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => undefined) // Transport errors can use the secondary read.
+    if (!res)
+      continue
+    if (!res.ok) {
+      const now = Date.now()
+      const failure = githubHttpFailure(res, now)
+      await res.body?.cancel().catch(() => {
+        // The HTTP status already determines whether we can retry.
+      })
+      if (failure._tag === 'Capacity' && failure.retryAt)
+        return { _tag: 'Retry', retryAfterSec: Math.ceil((Date.parse(failure.retryAt) - now) / 1000) }
+      if (failure._tag === 'Transient' || (res.status === 404 && path === 'commits'))
+        continue
+      return { _tag: 'Unaccessible' }
+    }
+    const body = await readGitHubJson(res)
+    if (body._tag === 'Err')
+      continue
+    const commit = githubObject(body.value)
+    if (typeof commit?.sha !== 'string' || commit.sha.toLowerCase() !== merge)
+      return { _tag: 'Verified', matches: false }
+    if (!Array.isArray(commit.parents) || commit.parents.length < 2)
+      return { _tag: 'Unaccessible' }
+    const second = githubObject(commit.parents[1])?.sha
+    return { _tag: 'Verified', matches: typeof second === 'string' && second.toLowerCase() === head }
   }
-  catch {
-    return { _tag: 'Unaccessible' }
-  }
-
-  if (res.status === 401 || res.status === 403 || res.status === 404)
-    return { _tag: 'Unaccessible' }
-  if (!res.ok)
-    return { _tag: 'Unaccessible' }
-
-  let body: unknown
-  try {
-    body = await res.json()
-  }
-  catch {
-    return { _tag: 'Unaccessible' }
-  }
-
-  const commitObj = githubObject(body)
-  const parents = Array.isArray(commitObj?.parents) ? commitObj.parents : []
-  if (parents.length < 2)
-    return { _tag: 'Unaccessible' }
-
-  const rawSecondParent = githubObject(parents[1])?.sha
-  const secondParentSha = typeof rawSecondParent === 'string' && FULL_SHA_PATTERN.test(rawSecondParent.trim())
-    ? rawSecondParent.trim().toLowerCase()
-    : undefined
-  if (!secondParentSha)
-    return { _tag: 'Verified', matches: false }
-
-  return {
-    _tag: 'Verified',
-    matches: secondParentSha === options.expectedHeadSha.trim().toLowerCase(),
-  }
+  return { _tag: 'Retry', retryAfterSec: 5 }
 }
 
 export async function verifyLivePullRequestHeadPublic(options: {
