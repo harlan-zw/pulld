@@ -27,12 +27,21 @@ interface ReviewTarget {
   runUrl: string | undefined
   trust: TrustedStateAuthorOptions
   autoMergeLabel: string
+  refresh?: { previous: Label, mergeSha: string | undefined, body: string }
   log: (message: string) => void
   signal: AbortSignal | undefined
 }
 
 function isStatusLabel(name: string): name is Label {
   return Object.hasOwn(labels, name)
+}
+
+export function settledReviewLabel(raw: unknown) {
+  if (!Array.isArray(raw))
+    return
+  const names = extractLabelNames(raw).map(name => name.toLowerCase()).filter(isStatusLabel)
+  if (names.length === 1 && names[0] !== 'pulld:working')
+    return names[0]
 }
 
 export function createReviewLabels(target: ReviewTarget) {
@@ -78,10 +87,10 @@ export function createReviewLabels(target: ReviewTarget) {
 
   const remove = async (label: Label) => {
     const result = await github.request('comment', `${issueLabels}/${encodeURIComponent(label)}`, { method: 'DELETE' })
-    if (result._tag === 'Ok' || result.error.status === 404)
-      return true
-    warn(result.error.message)
-    return false
+    if (result._tag === 'Err' && result.error.status !== 404) {
+      warn(result.error.message)
+      return result.error
+    }
   }
 
   // A second review can replace the verdict on the same commit while we read CI or create a label.
@@ -91,6 +100,11 @@ export function createReviewLabels(target: ReviewTarget) {
     const live = await current()
     if (!live || (expectedBase && live.base !== expectedBase))
       return
+    // A CI completion must not take ownership from a new review or repair.
+    if (target.refresh && (!live.eligible || !next || live.mergeSha !== target.refresh.mergeSha
+      || live.names.length !== 1 || live.names[0] !== target.refresh.previous)) {
+      return
+    }
     if (!live.eligible)
       next = null
     if (next === 'pulld:ready' && (!checkedMerge || checkedMerge !== live.mergeSha))
@@ -100,19 +114,24 @@ export function createReviewLabels(target: ReviewTarget) {
         continue
       if (review && await readOverview(review.id) !== review.body)
         return
-      if (!await remove(old))
-        return
+      const failure = await remove(old)
+      if (failure)
+        return failure
     }
     if (!next || live.names.includes(next))
       return
     const definition = `${repoPath}/labels/${encodeURIComponent(next)}`
     const found = await github.request('comment', definition)
     if (found._tag === 'Err') {
-      if (found.error.status !== 404)
-        return warn(found.error.message)
+      if (found.error.status !== 404) {
+        warn(found.error.message)
+        return found.error
+      }
       const created = await github.request('comment', `${repoPath}/labels`, { method: 'POST', body: { name: next, ...labels[next] } })
-      if (created._tag === 'Err' && (created.error.status !== 422 || (await github.request('comment', definition))._tag === 'Err'))
-        return warn(created.error.message)
+      if (created._tag === 'Err' && (created.error.status !== 422 || (await github.request('comment', definition))._tag === 'Err')) {
+        warn(created.error.message)
+        return created.error
+      }
     }
     // The head may have changed during label creation.
     const fresh = await current()
@@ -121,14 +140,16 @@ export function createReviewLabels(target: ReviewTarget) {
     if (review && await readOverview(review.id) !== review.body)
       return
     const added = await github.request('comment', issueLabels, { method: 'POST', body: { labels: [next] } })
-    if (added._tag === 'Err')
-      return warn(added.error.message)
+    if (added._tag === 'Err') {
+      warn(added.error.message)
+      return added.error
+    }
     // GitHub cannot condition a label write on the revision or comment version.
     if (next === 'pulld:ready' && review) {
       const [after, body] = await Promise.all([current(), readOverview(review.id)])
       if (!after?.eligible || after.base !== live.base || after.mergeSha !== checkedMerge
         || after.names.some(name => name !== next) || body !== review.body) {
-        await remove(next)
+        return remove(next)
       }
     }
   }
@@ -141,6 +162,8 @@ export function createReviewLabels(target: ReviewTarget) {
       if (!live.eligible)
         return set(null)
       const body = await readOverview(overviewId)
+      if (target.refresh && (body !== target.refresh.body || live.mergeSha !== target.refresh.mergeSha))
+        return
       if (!body)
         return set(null, live.base)
       const publish = (label: Label | null) => set(label, live.base, live.mergeSha, { id: overviewId, body })
@@ -164,7 +187,7 @@ export function createReviewLabels(target: ReviewTarget) {
       if (ci === 'passed')
         return publish(verdict === 'Ready' ? 'pulld:ready' : 'pulld:needs-review')
       // Show working only while this run can still refresh the label.
-      if (!running || attempt >= 8)
+      if (target.refresh || !running || attempt >= 8)
         return publish('pulld:needs-review')
       if (attempt === 0)
         await publish(verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review')

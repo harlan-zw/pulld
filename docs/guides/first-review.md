@@ -155,7 +155,22 @@ Pulld uses checks on GitHub's test merge commit when available. Otherwise it che
 Missing CI never counts as passing.
 Pulld rechecks active CI every 30 seconds for up to four minutes after review.
 If CI is missing or still running after that wait, Pulld sets `pulld:needs-review`.
-To update the label after that wait, rerun the Pulld workflow.
+If CI finishes later, rerun Pulld or enable automatic label updates.
+
+## Refresh the label when CI finishes
+
+If you use the full workflow, copy [pulld-refresh.yml](../../examples/workflows/pulld-refresh.yml) into `.github/workflows/` on the default branch.
+Replace `Check` with the names of your CI workflows.
+If a GitHub App publishes the review, set `app-id` to that App’s numeric ID.
+Otherwise, leave it empty for `github-actions[bot]`.
+
+Each completed CI run triggers one check of the current review and CI results.
+For example, a successful rerun can change `pulld:blocked` to `pulld:ready` when only CI failed.
+A review blocker keeps the blocked label even when CI passes.
+
+The refresh requires an existing status label on an open, non-draft pull request from the same repository.
+It skips `pulld:working` and reviews for a different commit or base.
+It runs without a checkout, relay or agent. It never posts a comment or requests a merge.
 
 ## Check a pull request without another review
 

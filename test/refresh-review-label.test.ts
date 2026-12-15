@@ -1,0 +1,162 @@
+import { Buffer } from 'node:buffer'
+import { describe, expect, it } from 'vitest'
+import { runActionFromEnv } from '../src/action.ts'
+import { renderCanonicalReviewComment } from '../src/review-format.ts'
+
+const repository = 'owner/repo'
+const headSha = 'a'.repeat(40)
+const base = { ref: 'main', sha: 'b'.repeat(40) }
+const mergeSha = 'c'.repeat(40)
+
+async function refresh(scenario: string, initial: string = 'pulld:needs-review') {
+  const labels = new Set(['bug', 'pulld:review', initial])
+  const writes: string[] = []
+  const reads: string[] = []
+  const head = { sha: headSha, repo: { full_name: repository } }
+  const pr = { number: 47, head, base, state: 'open', draft: false, merge_commit_sha: mergeSha }
+  const comment = {
+    id: 91,
+    user: { login: scenario === 'default publisher' ? 'github-actions[bot]' : 'reviewer[bot]' },
+    performed_via_github_app: { id: scenario === 'untrusted' ? 42 : 88 },
+    body: renderCanonicalReviewComment({
+      repository,
+      prNumber: pr.number,
+      headSha: scenario === 'old review' ? mergeSha : headSha,
+      baseRef: base.ref,
+      reviewedBaseSha: scenario === 'old base' ? mergeSha : base.sha,
+      findings: [],
+      changesRequested: scenario === 'blocked',
+    }),
+  }
+  const response = await runActionFromEnv({
+    INPUT_REFRESH_REVIEW_LABEL: 'true',
+    INPUT_APP_ID: scenario === 'default publisher' ? '' : '88',
+    GITHUB_TOKEN: 'fixture',
+    GITHUB_REPOSITORY: repository,
+    GITHUB_EVENT_NAME: scenario === 'wrong event' ? 'issue_comment' : 'workflow_run',
+    GITHUB_SHA: base.sha,
+  }, {
+    onLog: () => {},
+    eventPayload: {
+      action: scenario === 'not completed' ? 'requested' : 'completed',
+      workflow_run: {
+        event: 'pull_request',
+        status: 'completed',
+        head_sha: scenario === 'old run' ? mergeSha : headSha,
+        head_repository: { full_name: scenario === 'fork' ? 'other/repo' : repository },
+        pull_requests: ['missing association', 'ambiguous'].includes(scenario) ? [] : [{ number: 47, head, base }],
+        // A passing workflow does not prove the other required checks passed.
+        conclusion: 'success',
+      },
+    },
+    fetch: async (input, init) => {
+      const url = new URL(String(input))
+      const path = url.pathname.replace('/repos/owner/repo', '')
+      const method = init?.method ?? 'GET'
+      if (url.hostname !== 'api.github.com' || method !== 'GET') {
+        writes.push(`${method} ${path}`)
+        if (scenario === 'denied')
+          return Response.json({}, { status: 403 })
+        if (method === 'DELETE')
+          labels.delete(decodeURIComponent(path.split('/').at(-1)!))
+        if (path === '/issues/47/labels' && method === 'POST')
+          labels.add(JSON.parse(String(init?.body)).labels[0])
+        return Response.json({})
+      }
+      reads.push(path)
+      if (path === `/commits/${headSha}/pulls`)
+        return Response.json(scenario === 'ambiguous' ? [pr, { ...pr, number: 48 }] : [pr])
+      if (path === '/pulls/47')
+        return Response.json({ ...pr, draft: scenario === 'draft', state: scenario === 'closed' ? 'closed' : 'open', labels: [...labels].map(name => ({ name })) })
+      if (path === '/issues/47/comments')
+        return Response.json([comment])
+      if (path === '/issues/comments/91')
+        return Response.json(comment)
+      if (path === '/pulls/47/files')
+        return Response.json([{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 0 }])
+      if (path.startsWith('/contents/')) {
+        if (url.searchParams.get('ref') !== base.sha || scenario === 'policy denied')
+          return Response.json({}, { status: 403 })
+        if (scenario === 'label conflict' && path === '/contents/src/.pulld.yaml') {
+          const text = 'autoMergeLabel: pulld:ready\n'
+          return Response.json({ type: 'file', size: text.length, content: Buffer.from(text).toString('base64'), encoding: 'base64' })
+        }
+        return Response.json({}, { status: 404 })
+      }
+      if (path === '/rules/branches/main')
+        return Response.json([])
+      if (path === '/branches/main')
+        return Response.json({ protection: { required_status_checks: { checks: [{ context: 'test' }] } } })
+      if (path.endsWith('/check-runs')) {
+        if (scenario === 'superseded')
+          comment.body = 'A new review started'
+        if (scenario === 'new commit')
+          head.sha = mergeSha
+        if (scenario === 'replaced merge')
+          pr.merge_commit_sha = 'e'.repeat(40)
+        if (scenario === 'repair started') {
+          labels.delete(initial)
+          labels.add('pulld:working')
+        }
+        const failed = path.includes(mergeSha) && scenario === 'merge failed'
+        if (path.includes(mergeSha) && !failed)
+          return Response.json({ check_runs: [] })
+        return Response.json({ check_runs: [{ name: 'test', status: scenario === 'pending' ? 'in_progress' : 'completed', conclusion: failed ? 'failure' : 'success' }] })
+      }
+      if (path.endsWith('/status'))
+        return Response.json({ statuses: [] })
+      if (path.startsWith('/labels/'))
+        return Response.json({})
+      return Response.json({}, { status: 404 })
+    },
+  })
+  return { response, labels, writes, reads }
+}
+
+describe('review label refresh after CI', () => {
+  it.each([
+    ['late success', 'pulld:needs-review', 'pulld:ready'],
+    ['default publisher', 'pulld:needs-review', 'pulld:ready'],
+    ['missing association', 'pulld:blocked', 'pulld:ready'],
+    ['merge failed', 'pulld:ready', 'pulld:blocked'],
+    ['blocked', 'pulld:needs-review', 'pulld:blocked'],
+    ['pending', 'pulld:ready', 'pulld:needs-review'],
+  ] as const)('uses live evidence once for %s', async (scenario, old, expected) => {
+    const { response, writes, labels, reads } = await refresh(scenario, old)
+    expect(response).toMatchObject({ _tag: 'Ok', value: { shouldFail: false } })
+    expect(writes).toEqual([`DELETE /issues/47/labels/${encodeURIComponent(old)}`, 'POST /issues/47/labels'])
+    expect(labels).toEqual(new Set(['bug', 'pulld:review', expected]))
+    expect(reads.filter(path => path.endsWith('/check-runs')).length).toBeLessThanOrEqual(2)
+  })
+
+  it.each([
+    'untrusted',
+    'old base',
+    'old review',
+    'old run',
+    'ambiguous',
+    'fork',
+    'not completed',
+    'wrong event',
+    'new commit',
+    'replaced merge',
+    'repair started',
+    'closed',
+    'draft',
+    'label conflict',
+    'policy denied',
+    'superseded',
+  ])('leaves a %s PR alone', async (scenario) => {
+    expect((await refresh(scenario)).writes).toEqual([])
+  })
+
+  it.each(['pulld:ready', 'pulld:working', 'unmanaged'])('leaves %s alone on a successful rerun', async (initial) => {
+    expect((await refresh('late success', initial)).writes).toEqual([])
+  })
+
+  it('reports denied label writes so operators can correct the permissions', async () => {
+    const { response, labels } = await refresh('denied')
+    expect(response).toMatchObject({ _tag: 'Err' })
+    expect(labels.has('pulld:needs-review')).toBe(true)
+  })
+})
