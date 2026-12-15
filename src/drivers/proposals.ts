@@ -2,6 +2,7 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
+import { containsNestedProposals, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
@@ -229,7 +230,6 @@ export type ProposalExtractionResult
     | { _tag: 'Malformed', reason: string }
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
-const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
 const RAW_PROPOSALS_LINE_REGEX = /^[ \t]*\{\s*"proposals"\s*:\s*\[/m
 const WHOLE_GENERIC_FENCE_REGEX = /^(`{3,}|~{3,})(?:pulld-proposals|json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n\1[ \t]*)?$/i
 
@@ -245,97 +245,6 @@ export function containsRawProposalsPayload(text: string): boolean {
   if (fenceMatch?.[2] !== undefined && RAW_PROPOSALS_LINE_REGEX.test(fenceMatch[2].trim()))
     return true
   return false
-}
-
-function hasProposalEnvelope(object: unknown): boolean {
-  const pending = [object]
-  while (pending.length) {
-    const item = pending.pop()
-    if (!isPlainObject(item) && !Array.isArray(item))
-      continue
-    if (isPlainObject(item) && Array.isArray(item.proposals)) {
-      for (const entry of item.proposals) {
-        if (!isPlainObject(entry))
-          continue
-        if (typeof entry.type === 'string' && VALID_SAFE_OUTPUTS.has(entry.type as SafeOutputType))
-          return true
-        if ('findings' in entry || entry.event === 'REQUEST_CHANGES')
-          return true
-      }
-    }
-    for (const child of Object.values(item))
-      pending.push(child)
-  }
-  return false
-}
-
-function commentContainsProposals(body: unknown): boolean {
-  if (typeof body !== 'string')
-    return false
-  if (FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(body))
-    return true
-  // Decode complete examples separately. A partial envelope can precede or
-  // follow an unrelated JSON example in the same comment.
-  let cursor = 0
-  const unparsed: string[] = []
-  for (const text of extractBalancedJsonObjects(body)) {
-    const start = body.indexOf(text, cursor)
-    unparsed.push(body.slice(cursor, start))
-    cursor = start + text.length
-    const decoded = parseJsonSafely(text)
-    if (decoded === null)
-      unparsed.push(text)
-    else if (hasProposalEnvelope(decoded))
-      return true
-  }
-  unparsed.push(body.slice(cursor))
-  return unparsed.some((part) => {
-    const decoded = part.replace(/\\u([\da-f]{4})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
-    return /[{,]\s*["']?proposals["']?\s*:\s*\[/.test(decoded)
-  })
-}
-
-/** A proposal inside a comment is neither publishable text nor a reliable verdict. */
-export function containsNestedProposals(proposal: unknown): boolean {
-  if (!isPlainObject(proposal))
-    return false
-  if (proposal.type !== 'comment' && proposal.type !== 'post_review' && proposal.type !== 'reply_review_comment')
-    return false
-  return commentContainsProposals(proposal.body) || (Array.isArray(proposal.comments)
-    && proposal.comments.some(comment => isPlainObject(comment) && commentContainsProposals(comment.body)))
-}
-
-// JSON.parse keeps the last value for repeated keys. Scan valid JSON before
-// trusting its verdict, including escaped spellings and nested findings.
-function hasDuplicateKeys(raw: string): boolean {
-  const scopes: Set<string>[] = []
-  for (const match of raw.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(?:\s*:)?/g)) {
-    const token = match[0]
-    if (token === '{') {
-      scopes.push(new Set())
-    }
-    else if (token === '}') {
-      scopes.pop()
-    }
-    else if (token.endsWith(':')) {
-      const keys = scopes.at(-1)!
-      const key = JSON.parse(match[1]!) as string
-      if (keys.has(key))
-        return true
-      keys.add(key)
-    }
-  }
-  return false
-}
-
-function parseJsonSafely(raw: string): unknown {
-  try {
-    const value: unknown = JSON.parse(raw)
-    return hasDuplicateKeys(raw) ? null : value
-  }
-  catch {
-    return null
-  }
 }
 
 function stripTrailingJsonCommas(raw: string): string {
@@ -435,52 +344,6 @@ function dropStrayClosingDelimiters(raw: string, maxDrops = MAX_RECOVERABLE_STRA
     return null
 
   return out
-}
-
-function extractBalancedJsonObjects(text: string): string[] {
-  const candidates: string[] = []
-  let depth = 0
-  let start = -1
-  let inString = false
-  let escaped = false
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]
-    if (inString) {
-      if (escaped) {
-        escaped = false
-      }
-      else if (ch === '\\') {
-        escaped = true
-      }
-      else if (ch === '"') {
-        inString = false
-      }
-      continue
-    }
-
-    if (ch === '"') {
-      inString = true
-      continue
-    }
-
-    if (ch === '{') {
-      if (depth === 0)
-        start = i
-      depth++
-    }
-    else if (ch === '}') {
-      if (depth > 0) {
-        depth--
-        if (depth === 0 && start !== -1) {
-          candidates.push(text.slice(start, i + 1))
-          start = -1
-        }
-      }
-    }
-  }
-
-  return candidates
 }
 
 function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean, extraFields: boolean } | null {

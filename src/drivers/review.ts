@@ -2,10 +2,11 @@ import type { SafeOutputProposal, SafeOutputType } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
+import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { containsNestedProposals, extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
+import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }

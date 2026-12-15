@@ -98,7 +98,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
-import { containsNestedProposals, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
+import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
 import {
@@ -132,6 +132,7 @@ import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, should
 import { probeBwrapAvailable } from './process-runner.ts'
 import { POOL_NAME_PATTERN } from './profile.ts'
 import { createProgressProjector, DEFAULT_PROGRESS_MIN_INTERVAL_MS } from './progress.ts'
+import { containsNestedProposals } from './proposal-payload.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,

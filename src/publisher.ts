@@ -8,11 +8,11 @@ import type {
   TrustedStateAuthorOptions,
 } from './publisher/types.ts'
 import type { Result, TaskFailure } from './types.ts'
-import { containsNestedProposals } from './drivers/proposals.ts'
 import { verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
 import { createGitHubAppAuth, githubObject, parseRepositoryName } from './github-auth.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { isProtectedPath } from './profile.ts'
+import { containsNestedProposals } from './proposal-payload.ts'
 import { isValidStateKey, normalizeStateKey } from './protocol.ts'
 import {
   publishComment,
