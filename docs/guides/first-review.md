@@ -16,6 +16,11 @@ export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 For sandboxed Codex or OpenCode, install the CLI and set a local provider key such as `OPENAI_API_KEY`.
 A CLI login alone won't work.
 
+For Codex, `CODEX_API_KEY` takes precedence over `OPENAI_API_KEY`.
+`doctor` checks the CLI and local configuration. The first review checks provider access.
+If Codex rejects the key, check that key and model access.
+If you have configured OpenCode, you can choose it with `npx pulldemon review --driver opencode`.
+
 From the checkout, check your sandbox and agent provider. Then run the review.
 
 ```bash
