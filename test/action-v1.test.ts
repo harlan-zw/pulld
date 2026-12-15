@@ -1951,6 +1951,8 @@ describe('pulld action v1', () => {
           },
         ]), { status: 200 })
       }
+      if (method === 'GET' && url.includes('/issues/comments/7701'))
+        return Response.json({ id: 7701, body: patchedBodies.at(-1) })
       if (method === 'PATCH' && url.includes('/issues/comments/7701')) {
         patchedBodies.push(String(body?.body ?? ''))
         return new Response(JSON.stringify({ id: 7701 }), { status: 200 })
@@ -3948,6 +3950,8 @@ describe('pulld action v1', () => {
       }
       if (method === 'GET' && url.includes('/pulls/81/comments'))
         return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/comments/8101'))
+        return Response.json({ id: 8101, body: patchedComments.at(-1) })
       if (method === 'PATCH' && url.includes('/issues/comments/8101')) {
         patchedComments.push(String(body.body ?? ''))
         return new Response(JSON.stringify({ id: 8101 }), { status: 200 })
@@ -7519,6 +7523,8 @@ export default async function () {
           statusBodies.push(parsed.body ?? '')
           return new Response(JSON.stringify({ id: 501 }), { status: 201, headers: { 'content-type': 'application/json' } })
         }
+        if (url.includes('/issues/comments/501') && (init?.method ?? 'GET') === 'GET')
+          return Response.json({ id: 501, body: statusBodies.at(-1) })
         if (url.includes('/issues/comments/501') && init?.method === 'PATCH') {
           const parsed = JSON.parse(String(init.body ?? '{}')) as { body?: string }
           statusBodies.push(parsed.body ?? '')
@@ -8750,12 +8756,23 @@ export default async function () {
     expect(cmdVerifyFrame && cmdVerifyFrame._tag === 'ClientVerifyResult' ? cmdVerifyFrame.retryable : 'missing').toBeUndefined()
   })
 
-  it('scopes live progress comment updates to the active working run and never overwrites a completed review', async () => {
+  it.each([
+    { hasApp: true, superseded: false },
+    { hasApp: true, superseded: true },
+    { hasApp: false, superseded: true },
+  ])('keeps live progress out of PR comments (App: $hasApp, superseded: $superseded)', async ({ hasApp, superseded }) => {
     let clockMs = 1_000_000
     let registeredJobId = 'job-progress-scope-1'
     let liveCommentBody = ''
-    let progressPatches = 0
-    let overwrittenCompletedReview = false
+    let terminalCommentReads = 0
+    const commentEdits: string[] = []
+    const checkProgress: string[] = []
+    const appAuth = {
+      appId: 12345,
+      token: async () => ok({ token: 'ghs_app_inst_token', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }),
+      identity: async () => ok({ id: 12345, slug: 'pulld-bot' }),
+      invalidate: () => {},
+    }
 
     const res = await runAction({
       relayUrl: 'https://relay.pulld.dev',
@@ -8767,12 +8784,21 @@ export default async function () {
       postWorkingComment: true,
       skipSnapshot: true,
       githubToken: 'ghp_1234567890abcdef1234567890abcdef1234',
+      ...(hasApp ? { appAuth } : {}),
       relayToken: 'static-client-token',
       progressMinIntervalMs: 8_000,
       progressNow: () => clockMs,
       fetch: async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         const method = init?.method ?? 'GET'
+        if (url.endsWith('/check-runs') && method === 'POST')
+          return Response.json({ id: 9801 }, { status: 201 })
+        if (url.endsWith('/check-runs/9801') && method === 'PATCH') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { status?: string, output?: { summary?: string } }
+          if (parsed.status === 'in_progress' && parsed.output?.summary)
+            checkProgress.push(parsed.output.summary)
+          return Response.json({ id: 9801 })
+        }
         if (url.endsWith('/v1/jobs') && method === 'POST') {
           const spec = JSON.parse(String(init?.body ?? '{}')) as { id?: string }
           if (spec.id)
@@ -8790,16 +8816,15 @@ export default async function () {
           return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 201, headers: { 'content-type': 'application/json' } })
         }
         if (url.includes('/issues/comments/8801') && method === 'GET') {
+          terminalCommentReads++
+          if (!superseded && terminalCommentReads === 1)
+            return new Response(null, { status: 502 })
           return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         if (url.includes('/issues/comments/8801') && method === 'PATCH') {
           const parsed = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
-          const nextBody = parsed.body ?? ''
-          if (liveCommentBody.includes('🟢 **Ready**'))
-            overwrittenCompletedReview = true
-          if (nextBody.includes('Claimed by claude'))
-            progressPatches++
-          liveCommentBody = nextBody
+          liveCommentBody = parsed.body ?? ''
+          commentEdits.push(liveCommentBody)
           return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         if (url.includes('/pulls/88/comments') && method === 'GET')
@@ -8816,13 +8841,14 @@ export default async function () {
           const emit = (seq: number, payload: JobEventPayload) => {
             sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: clockMs, jobId: registeredJobId } as JobEvent })
           }
-          // 1. Advance past minIntervalMs while this run still owns comment 8801 -> live progress PATCH succeeds.
+          // Advance past the first live progress interval.
           clockMs += 10_000
           emit(1, { type: 'job.claimed', daemonId: 'd1', backend: 'claude' })
           emit(2, { type: 'agent.log', stream: 'tool', summary: 'Read: src/app.ts' })
           setTimeout(() => {
-            // 2. Simulate a newer completed review overwriting comment 8801 (no working-run marker).
-            liveCommentBody = '<!-- pulld:overview:pr-88 -->\n<!-- pulld:reviewed-sha:9999999999999999999999999999999999999999 -->\n🟢 **Ready**\n'
+            // Simulate another run publishing its verdict before the next progress interval.
+            if (superseded)
+              liveCommentBody = '<!-- pulld:overview:pr-88 -->\n<!-- pulld:reviewed-sha:9999999999999999999999999999999999999999 -->\n🟢 **Ready**\n'
             clockMs += 10_000
             emit(3, { type: 'agent.log', stream: 'tool', summary: 'Grep: src/' })
             setTimeout(() => {
@@ -8835,9 +8861,17 @@ export default async function () {
     })
 
     expect(res._tag).toBe('Ok')
-    expect(progressPatches).toBe(1)
-    expect(overwrittenCompletedReview).toBe(false)
-    expect(liveCommentBody).toContain('🟢 **Ready**')
+    if (superseded) {
+      expect(commentEdits).toEqual([])
+      expect(liveCommentBody).toContain('🟢 **Ready**')
+    }
+    else {
+      expect(commentEdits).toEqual([expect.stringContaining('review produced no output')])
+    }
+    if (hasApp)
+      expect(checkProgress).toEqual(expect.arrayContaining([expect.stringContaining('Claimed by claude')]))
+    else
+      expect(checkProgress).toEqual([])
   })
 
   it('honors INPUT_LICENSE_KEY and base-pinned .pulld.yaml licenseKey while ignoring PR head .pulld.yaml', async () => {

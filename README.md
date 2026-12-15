@@ -105,6 +105,8 @@ Pulld separates fast reviews from sandboxed patch verification across two planes
 | **Plane 1: Zero-YAML reviews** | Private GitHub App + Cloudflare Relay (`relay.pulld.dev` or self-hosted) | Pull request reviews, `@pulld` commands, thread replies, and live status updates. Needs no workflow files in target repos. |
 | **Plane 2: Verified patches and tools** | Reusable GitHub Actions workflow (`@v0`) | In-runner `verify` inside Bubblewrap, scheduled monitors, and `tool-secrets` kept off your daemon. |
 
+For GitHub Actions reviews, live progress appears in `pulld / review` when a GitHub App creates the check run. The PR comment shows the initial status and final result.
+
 ## Zero-Knowledge E2EE and Self-Hosted Relay
 
 ### Zero-knowledge snapshots on `https://relay.pulld.dev` (Plane 2)

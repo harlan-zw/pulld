@@ -119,7 +119,7 @@ inputs:
     required: false
     default: 'false'
   post-working-comment:
-    description: Show a live Reviewing status placeholder on pull request reviews while running.
+    description: Post a Reviewing comment when a pull request review starts.
     required: false
     default: 'true'
   automation-script:
