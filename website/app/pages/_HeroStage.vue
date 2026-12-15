@@ -108,6 +108,8 @@
 .poster-giant {
   font-size: clamp(3.4rem, 8vw, 7.2rem);
   white-space: nowrap;
+  /* Rotated glyphs can intercept clicks outside the headline's line box. */
+  pointer-events: none;
 }
 
 .workbench-spacer {
