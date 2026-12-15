@@ -128,6 +128,9 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
   it.each([
     {},
     { PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro', PULLD_LICENSE_TEAM_PRODUCT_ID: 'polar_pro' },
+    { PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro', PULLD_LICENSE_TEAM_PRODUCT_ID: ' ' },
+    { PULLD_LICENSE_PRO_PRODUCT_ID: 'x'.repeat(257), PULLD_LICENSE_TEAM_PRODUCT_ID: 'polar_team' },
+    { PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro', PULLD_LICENSE_TEAM_PRODUCT_ID: 'bad\nvalue' },
   ])('returns a retryable error for missing or ambiguous product configuration %j', async (config) => {
     const delivery = vi.fn(async () => new Response())
     const res = await handleLicenseWebhook({ request: signedOrder('polar', polarOrder), env: { ...env, ...config }, fetch: delivery })

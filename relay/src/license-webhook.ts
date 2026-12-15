@@ -453,8 +453,11 @@ export async function handleLicenseWebhook(options: {
 
   const pro = readCleanString(options.env.PULLD_LICENSE_PRO_PRODUCT_ID)
   const team = readCleanString(options.env.PULLD_LICENSE_TEAM_PRODUCT_ID)
-  if (pro === team)
+  if (pro === team
+    || (options.env.PULLD_LICENSE_PRO_PRODUCT_ID !== undefined && !pro)
+    || (options.env.PULLD_LICENSE_TEAM_PRODUCT_ID !== undefined && !team)) {
     return errorResponse(503, 'configuration_error', 'Configure a distinct product ID for each license tier you sell.')
+  }
 
   const fetchFn = options.fetch ?? globalThis.fetch
   let productId: string | null

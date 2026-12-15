@@ -21,7 +21,7 @@ export async function finishAssistantTurn(
     for (const message of messages) {
       if (message.trim() === turn.finalText)
         continue
-      const earlier = reviewCandidates(message)
+      const earlier = reviewCandidates(message, true)
       if (earlier?.length === 0)
         continue
       if (earlier?.length !== 1 || !isDeepStrictEqual(earlier, final)) {

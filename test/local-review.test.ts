@@ -2740,6 +2740,14 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'orphaned event', rejection: null },
     { format: 'cut off object', rejection: null },
     { format: 'second envelope', rejection: null },
+    { format: 'stray worth', rejection: null },
+    { format: 'stray value', rejection: null },
+    { format: 'stray scope', rejection: null },
+    { format: 'stray vision', rejection: null },
+    { format: 'stray decision', rejection: null },
+    { format: 'stray architecture', rejection: null },
+    { format: 'stray risk', rejection: null },
+    { format: 'misplaced score', rejection: null },
     { format: 'truncated', rejection: null },
     { format: 'truncated finding', rejection: null },
     { format: 'truncated with clean', rejection: null },
@@ -2896,6 +2904,14 @@ describe('local-first pulld review execution and security hardening', () => {
           const wrapped = JSON.stringify({ result: { proposals: [blocking] } })
           const valid = JSON.stringify({ proposals: clean })
           const invalid = {
+            'stray worth': '{"worth":5}',
+            'stray value': '{"value":0}',
+            'stray scope': '{"scopeFit":"WrongPremise"}',
+            'stray vision': '{"visionFit":"Misaligned"}',
+            'stray decision': '{"decisions":{"hasUnverifiedAssumptions":true}}',
+            'stray architecture': '{"architecture":{"status":"violated","reason":"Breaks the contract."}}',
+            'stray risk': '{"risk":{"level":"high","reason":"Incompatible."}}',
+            'misplaced score': JSON.stringify({ proposals: [...clean, { type: 'comment', target: 'pr', number: 1, body: 'Decision.', worth: 0 }] }),
             'invalid bare json': '{\'proposals\':[{\'type\':\'post_review\',\'event\':\'REQUEST_CHANGES\'}]}',
             'unquoted keys': '{proposals:[{type: "post_review", event: "REQUEST_CHANGES"}]}',
             'orphaned event': '"event":"REQUEST_CHANGES"',
@@ -2911,7 +2927,7 @@ describe('local-first pulld review execution and security hardening', () => {
           }
           if (format in invalid) {
             const firstBlock = invalid[format as keyof typeof invalid]
-            const finalText = firstBlock.includes(valid) ? firstBlock : [firstBlock, '```pulld-proposals', valid, '```'].join('\n')
+            const finalText = firstBlock.includes(valid) || format === 'misplaced score' ? firstBlock : [firstBlock, '```pulld-proposals', valid, '```'].join('\n')
             return ok({ finalText, proposals: clean })
           }
         }

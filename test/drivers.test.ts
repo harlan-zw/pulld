@@ -919,11 +919,11 @@ describe('completed review messages', () => {
       }[backend]
       return { stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }
     }
-    const { spawn } = createMockSpawn([stream(blocked), stream(clean), stream('Reading files.')])
+    const { spawn } = createMockSpawn([stream(blocked), stream(clean), stream('Reading files.'), stream('Checking `function f() { return 0 }`.')])
     const driver = { codex: createCodexDriver, claude: createClaudeDriver, blocks: createClaudeDriver, deltas: createClaudeDriver, agy: createAgyDriver }[backend]({ spawn })
     const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'propose_patch'] }) })
     expect(await driver.run(ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent', message: expect.stringMatching(/review/i) } })
-    for (let i = 0; i < 2; i++)
+    for (let i = 0; i < 3; i++)
       expect(await driver.run(ctx)).toMatchObject({ _tag: 'Ok', value: { proposals: [{ type: 'post_review', event: 'COMMENT' }] } })
   })
 })

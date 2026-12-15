@@ -461,14 +461,37 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
   return { fencedBlocks, outside }
 }
 
+// Keep the same verdict vocabulary for decoded objects and incomplete messages.
+const reviewKeys = new Set([
+  'proposals',
+  'findings',
+  'event',
+  'classification',
+  'severity',
+  'confidence',
+  'proof',
+  'worth',
+  'value',
+  'valueSignals',
+  'visionFit',
+  'scopeFit',
+  'risk',
+  'architecture',
+  'decisions',
+  'needsHuman',
+  'hasUnverifiedAssumptions',
+  'breakGlass',
+])
+const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
+const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
+
 // A bare JSON example in prose is fine unless it contains a misplaced verdict.
 function containsReviewData(value: unknown): boolean {
   const pending = [value]
   while (pending.length > 0) {
     const item = pending.pop()
     if (isPlainObject(item)) {
-      if ('proposals' in item || 'findings' in item || 'event' in item || 'classification' in item || item.type === 'post_review'
-        || 'severity' in item || 'confidence' in item || 'proof' in item || 'needsHuman' in item) {
+      if (item.type === 'post_review' || Object.keys(item).some(key => reviewKeys.has(key))) {
         return true
       }
       for (const child of Object.values(item))
@@ -501,7 +524,10 @@ function droppedReviewFields(raw: unknown, parsed: unknown): boolean {
 
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function reviewCandidates(text: string): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
+export function reviewCandidates(text: string, progress = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
+  // Progress can quote ordinary code. Only parse it when it resembles a verdict.
+  if (progress && !reviewSignal.test(text) && !reviewField.test(text) && !text.includes('\\u'))
+    return []
   const reviews: Extract<SafeOutputProposal, { type: 'post_review' }>[] = []
   const { fencedBlocks, outside } = splitProposalFences(text)
   // Only prose may contain embedded JSON. A declared output block must parse
@@ -535,7 +561,10 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
         if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
           return null
         if (proposal.type !== 'post_review') {
-          if (containsReviewData(proposal))
+          // Some other proposals have their own worth or value fields. Permit
+          // only fields their schema consumes. Patch diffs may come from disk.
+          const other = parseSafeOutputProposal(proposal)
+          if (other._tag === 'Ok' ? droppedReviewFields(proposal, other.value) : containsReviewData(proposal))
             return null
           continue
         }
@@ -551,7 +580,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
     // fragments are ambiguous even when their field names are malformed.
     unparsed.push(block.slice(cursor))
     for (const part of unparsed) {
-      if (/[{}]|\bREQUEST_CHANGES\b|["'](?:proposals|findings|event|classification|severity|confidence|proof|needsHuman)["']\s*:/i.test(part))
+      if (/[{}]|\bREQUEST_CHANGES\b/i.test(part) || reviewField.test(part))
         return null
     }
   }
