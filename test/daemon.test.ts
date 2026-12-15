@@ -792,10 +792,10 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it.each(['budget', 'incomplete', 'recovered', 'with comments'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
+  it.each(['budget', 'incomplete', 'recovered', 'with comments', 'prose', 'backticks'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
     const ws = new MockWebSocket('ws://localhost')
     const mixed = scenario === 'with comments'
-    const recover = mixed || scenario === 'recovered'
+    const recover = mixed || scenario === 'recovered' || scenario === 'prose' || scenario === 'backticks'
     let attempts = 0
     const priorWrites: boolean[] = []
     const driver: AgentDriver = {
@@ -817,6 +817,13 @@ describe('startPulldDaemon', () => {
         }
         if (!recover)
           return ok({ finalText: '', proposals: [] })
+        if (scenario === 'prose' || scenario === 'backticks') {
+          const body = scenario === 'backticks' ? 'The sample uses ``` for Markdown.' : ''
+          const review = { type: 'post_review', prNumber: 7, event: 'COMMENT', body, findings: [] }
+          const preamble = scenario === 'prose' ? 'The example contains {"value": 5}.' : ''
+          const finalText = [preamble, '```pulld-proposals', JSON.stringify({ proposals: [review] }), '```'].join('\n')
+          return ok({ finalText, proposals: [] })
+        }
         return ok({
           finalText: '',
           proposals: [

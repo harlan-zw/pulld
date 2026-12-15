@@ -1,6 +1,8 @@
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { resolvePullRequestValue } from '../presets/scoring.ts'
 import { err, ok } from '../types.ts'
 import { parseProposalsFromText, reviewCandidates } from './proposals.ts'
 
@@ -11,19 +13,18 @@ type ReviewResponse
   = | { _tag: 'Complete', review: Review, proposals: SafeOutputProposal[] }
     | { _tag: 'Incomplete' | 'Rejected', reason: string, proposals: SafeOutputProposal[] }
 
-function hasEvidence(review: Record<string, unknown>): boolean {
-  return review.event === 'REQUEST_CHANGES' || review.worth === 0 || review.value === 0
+function hasEvidence(review: Review): boolean {
+  return review.event === 'REQUEST_CHANGES' || review.worth === 0 || resolvePullRequestValue(review).rawValue === 0
     || review.visionFit === 'Misaligned' || review.scopeFit === 'WrongPremise'
-    || (Array.isArray(review.findings) && review.findings.length > 0)
-    || (Array.isArray(review.comments) && review.comments.length > 0)
+    || (review.findings?.length ?? 0) > 0 || review.comments.length > 0
 }
 
 function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'post_review' || p.type === 'report_harness_issue' || (allowComments && p.type === 'comment'))
   let reason = 'Return one post_review proposal. An empty proposals array cannot complete the review.'
+  // Local branches have no GitHub number. Some providers emit zero as a placeholder.
+  const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
   if (!proposals.some(p => p.type === 'post_review')) {
-    // Local branches have no GitHub number. Some providers emit zero as a placeholder.
-    const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
     const parsed = parseProposalsFromText(text, allowComments ? ['post_review', 'comment'] : ['post_review'])
     if (parsed._tag === 'Malformed') {
       reason = 'Use valid JSON inside a pulld-proposals fence.'
@@ -41,16 +42,15 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
     proposals = proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
-  const candidates = reviewCandidates(turn.finalText)
+  const candidates = reviewCandidates(text)
   if (candidates === null)
     return { _tag: 'Rejected', reason: 'The structured review was cut off or malformed. Inspect the review before continuing.', proposals }
   // A fresh answer could silently replace a blocker in one of the conflicting verdicts.
-  if (reviews.length > 1 || candidates.length > 1)
+  if (reviews.length > 1 || candidates.length > 1 || (candidates[0] && !isDeepStrictEqual(candidates[0], review)))
     return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
   if (review && review.prNumber === prNumber && Array.isArray(review.findings))
     return { _tag: 'Complete', review, proposals }
-  // An unrelated field can invalidate an entire proposal, including genuine findings.
-  if (candidates.some(hasEvidence) || (review && hasEvidence(review)))
+  if (review && hasEvidence(review))
     return { _tag: 'Rejected', reason: 'The incomplete structured review contains findings or a rejection. Inspect the review before continuing.', proposals }
   if (!review)
     return { _tag: 'Incomplete', reason, proposals }

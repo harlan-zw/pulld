@@ -409,7 +409,7 @@ function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[]
 }
 
 function splitProposalFences(text: string): { fencedBlocks: string[], outside: string } {
-  const fencedPattern = /(`{3,}|~{3,})[ \t]*pulld-proposals[^\n]*\n([\s\S]*?)\1/gi
+  const fencedPattern = /(`{3,}|~{3,})[ \t]*pulld-proposals[^\n]*\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim
   const fencedBlocks: string[] = []
   const outside = text.replace(fencedPattern, (_match, _fence, body: string) => {
     fencedBlocks.push(body)
@@ -420,8 +420,8 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
 
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function reviewCandidates(text: string): Record<string, unknown>[] | null {
-  const reviews: Record<string, unknown>[] = []
+export function reviewCandidates(text: string): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
+  const reviews: Extract<SafeOutputProposal, { type: 'post_review' }>[] = []
   const { fencedBlocks, outside } = splitProposalFences(text)
   for (const block of [...fencedBlocks, outside]) {
     const whole = parseProposalsJsonWithRecovery(block)
@@ -435,14 +435,18 @@ export function reviewCandidates(text: string): Record<string, unknown>[] | null
       unparsed.push(block.slice(cursor, start))
       cursor = start + candidate.length
       for (const proposal of envelope.proposals) {
-        if (isPlainObject(proposal) && proposal.type === 'post_review')
-          reviews.push(proposal)
+        if (!isPlainObject(proposal) || proposal.type !== 'post_review')
+          continue
+        const parsed = parseSafeOutputProposal(proposal)
+        if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
+          return null
+        reviews.push(parsed.value)
       }
     }
     // A truncated answer can contain a complete finding before its closing
     // delimiters go missing. Only retry an empty envelope or unstructured text.
     unparsed.push(block.slice(cursor))
-    if (unparsed.some(part => /"proposals"\s*:\s*\[\s*\{|"post_review"|"REQUEST_CHANGES"|"(?:findings|comments|event|worth|value|visionFit|scopeFit)"\s*:/.test(part)))
+    if (unparsed.some(part => /"proposals"\s*:\s*\[\s*\{|"type"\s*:\s*"post_review"/.test(part)))
       return null
   }
   return reviews

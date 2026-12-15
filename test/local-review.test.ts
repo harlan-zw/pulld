@@ -293,7 +293,7 @@ describe('local-first pulld review execution and security hardening', () => {
         if (localAttempts.length === 1) {
           await writeFile(join(ctx.sandbox.workspaceDir, 'first-turn.txt'), 'first attempt')
           return ok({
-            finalText: '{"proposals":[{"type":"post_review","prNumber":1,"event":"COMMENT","findings":"bad"}]}',
+            finalText: '{"proposals":[{"type":"post_review","prNumber":1,"event":"COMMENT","body":"","comments":[]}]}',
             proposals: [],
             usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 },
           })
@@ -317,8 +317,8 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(localUnverified._tag).toBe('Ok')
     expect(localAttempts).toHaveLength(2)
     expect(localAttempts[1]!.sandbox.workspaceDir).not.toBe(localAttempts[0]!.sandbox.workspaceDir)
-    expect(localAttempts[1]!.userPrompt).toContain('findings must be an array')
-    expect(localAttempts[1]!.userPrompt).not.toContain('"findings":"bad"')
+    expect(localAttempts[1]!.userPrompt).toContain('Include a findings array')
+    expect(localAttempts[1]!.userPrompt).not.toContain('"comments":[]')
     if (localUnverified._tag === 'Ok') {
       expect(localUnverified.value.usage).toEqual({ inputTokens: 22, outputTokens: 12, costUsd: 0.03 })
       expect(localUnverified.value.ciStatus).toBe('missing')
@@ -2635,6 +2635,12 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'parsed', rejection: { worth: 0 } },
     { format: 'parsed', rejection: { visionFit: 'Misaligned' } },
     { format: 'parsed', rejection: { scopeFit: 'WrongPremise' } },
+    { format: 'parsed', rejection: { valueSignals: { impact: 0, craft: 0, proof: 0 } } },
+    { format: 'raw', rejection: { valueSignals: { impact: 1, craft: 0, proof: 0 } } },
+    { format: 'finding object', rejection: null },
+    { format: 'finding string', rejection: null },
+    { format: 'invalid comments', rejection: null },
+    { format: 'conflicting driver', rejection: null },
     { format: 'malformed', rejection: null },
     { format: 'unbalanced preamble', rejection: null },
     { format: 'mixed', rejection: null },
@@ -2694,6 +2700,15 @@ describe('local-first pulld review execution and security hardening', () => {
         const clean = proposals.slice(0, 1)
         if (attempts === 1) {
           const blocking = proposals[1]!
+          if (format === 'conflicting driver')
+            return ok({ finalText: JSON.stringify({ proposals: [blocking] }), proposals: clean })
+          if (format === 'finding object' || format === 'finding string' || format === 'invalid comments') {
+            const finding = blocking.findings![0]!
+            const data = format === 'invalid comments'
+              ? { comments: { path: finding.path, body: finding.summary } }
+              : { findings: format === 'finding string' ? finding.summary : finding }
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], ...data }] }), proposals: [] })
+          }
           const partial = JSON.stringify({ proposals: [{ ...blocking, event: 'COMMENT' }] }).slice(0, -3)
           if (format === 'truncated')
             return ok({ finalText: partial, proposals: [] })
