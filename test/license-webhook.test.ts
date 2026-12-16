@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
+import { deliverLicense, licenseDelivery } from '../relay/src/license-delivery.ts'
 import { handleLicenseWebhook } from '../relay/src/license-webhook.ts'
 import { generatePulldLicenseKeyPair, verifyPulldLicense } from '../src/license.ts'
 
@@ -577,6 +578,25 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     PULLD_LICENSE_RESEND_API_KEY: 're_test',
     PULLD_LICENSE_RESEND_FROM: 'keys@example.org',
   }
+
+  it.each([
+    'bill.o\'neill+pulld@example.org',
+    'sales@shop.xn--p1ai',
+  ])('passes a single buyer address to Resend unchanged (%s)', async (email) => {
+    const delivery = licenseDelivery(mailEnv)
+    if (delivery._tag === 'Err')
+      throw new Error(delivery.error)
+    const send = vi.fn(async (_url: unknown, _init?: RequestInit) => Response.json({ id: 'message-id' }))
+    await deliverLicense(delivery.value, { email, orderId: 'cs_abc', tier: 'pro', licenseKey: 'synthetic' }, {
+      dedupKey: 'stripe:cs_abc',
+      mode: 'live',
+      now: 100,
+      reserve: (_, attempt) => attempt,
+      fetch: send,
+    })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(send.mock.calls[0]![1]?.body)).to).toEqual([email])
+  })
 
   function paidEmailOrder(email = 'delivered@resend.dev') {
     return signedOrder('stripe', { ...checkout, id: 'cs_test_mail', livemode: false, customer_details: { email }, payment_link: link.id })

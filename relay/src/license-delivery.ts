@@ -16,7 +16,13 @@ type Delivery
 
 // Only a single bare mailbox. Do not accept display names, lists or header separators.
 function isMailbox(address: string): boolean {
-  return address.length <= 254 && /^[\w.%+-]+@(?:[\w-]+\.)+[a-z]+$/i.test(address)
+  if (address.length > 254)
+    return false
+  const [local, domain, extra] = address.split('@')
+  if (!local || !domain || extra !== undefined || !domain.includes('.'))
+    return false
+  return local.split('.').every(part => /^[\w!#$%&'*+/=?^`{|}~-]+$/.test(part))
+    && domain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
 }
 
 export function licenseDelivery(env: LicenseDeliveryEnv): Result<Delivery, string> {
