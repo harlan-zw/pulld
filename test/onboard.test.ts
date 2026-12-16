@@ -1,5 +1,5 @@
 import type { OnboardExecFn, OnboardRepoResult } from '../src/onboard.ts'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -83,14 +83,33 @@ describe('repository reviews', () => {
     git('commit', '-qam', 'change')
     const head = git('rev-parse', 'HEAD')
     const output = join(dir, 'output')
-    const prepare = () => execFileSync('bash', ['-c', context.run], {
+    const summary = join(dir, 'summary')
+    const prepare = (headSha = head) => spawnSync('bash', ['-c', context.run], {
       cwd,
-      env: { ...process.env, GITHUB_OUTPUT: output, RUNNER_TEMP: dir, BASE_SHA: base, HEAD_SHA: head },
-      stdio: 'pipe',
+      env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, RUNNER_TEMP: dir, BASE_SHA: base, HEAD_SHA: headSha },
+      encoding: 'utf8',
     })
-    expect(prepare).toThrow()
+    const refuses = async (reason: RegExp, sha = head) => {
+      await writeFile(summary, '')
+      const result = prepare(sha)
+      expect(result.status).toBe(1)
+      expect(result.stdout).toContain('::error::')
+      expect(result.stdout).toMatch(reason)
+      expect(await readFile(summary, 'utf8')).toMatch(reason)
+      expect(existsSync(output)).toBe(false)
+    }
+    await refuses(/checkout/i)
     git('checkout', '-q', '--detach', base)
-    prepare()
+    git('update-ref', 'refs/remotes/origin/main', head)
+    await refuses(/sync.*main/i)
+    const message = await readFile(summary, 'utf8')
+    expect(message).toContain(base)
+    expect(message).toContain(head)
+    git('update-ref', '-d', 'refs/remotes/origin/main')
+    await refuses(/missing.*origin\/main/i)
+    git('update-ref', 'refs/remotes/origin/main', base)
+    await refuses(/common ancestor/i, git('commit-tree', 'HEAD^{tree}', '-m', 'unrelated'))
+    expect(prepare().status).toBe(0)
     const file = (await readFile(output, 'utf8')).trim().replace(/^file=/, '')
     const archive = join(dir, 'review.tar.gz')
     const result = await runActionFromEnv({

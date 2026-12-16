@@ -78,7 +78,10 @@ export interface DxFunnelMetrics {
   reviewRoundsP50: number | null
   reviewRoundsP95: number | null
   waitForApprovalMedianHours: number | null
+  approvalSampleSize?: number
+  /** Legacy field name. GitHub supplies the PR creation time. */
   firstPushToMergeMedianHours: number | null
+  /** Legacy field name. Auto-merge can include human approval. */
   zeroHumanMergeShare: number | null
   topAutoMergeBlockers: BlockerCount[]
   observeReviewedCount?: number
@@ -196,7 +199,7 @@ export function evaluateOutcomeCircuitBreaker(
 
 /**
  * Computes empirical DX funnel metrics (review rounds P50/P95, wait-for-approval,
- * first-push-to-merge, zero-human share) and top auto-merge blockers by path or reason.
+ * PR opening to merge, recorded auto-merge share) and top auto-merge blockers by path or reason.
  */
 export function computeDxFunnelMetrics(
   records: readonly OutcomeRecord[],
@@ -210,6 +213,7 @@ export function computeDxFunnelMetrics(
       reviewRoundsP50: null,
       reviewRoundsP95: null,
       waitForApprovalMedianHours: null,
+      approvalSampleSize: 0,
       firstPushToMergeMedianHours: null,
       zeroHumanMergeShare: null,
       topAutoMergeBlockers: [],
@@ -276,6 +280,7 @@ export function computeDxFunnelMetrics(
     reviewRoundsP50: percentile(rounds, 0.5),
     reviewRoundsP95: percentile(rounds, 0.95),
     waitForApprovalMedianHours: waitP50 !== null ? round2(waitP50) : null,
+    approvalSampleSize: approvalHours.length,
     firstPushToMergeMedianHours: mergeP50 !== null ? round2(mergeP50) : null,
     zeroHumanMergeShare: round2(autoMergedCount / mergedCount),
     topAutoMergeBlockers,
@@ -307,15 +312,17 @@ export function renderOutcomeHealthSection(
     const p50 = metrics.reviewRoundsP50 ?? '-'
     const p95 = metrics.reviewRoundsP95 ?? '-'
     const mean = metrics.reviewRoundsMean ?? '-'
-    const zeroHumanPct = metrics.zeroHumanMergeShare !== null ? `${Math.round(metrics.zeroHumanMergeShare * 100)}%` : '-'
+    const autoMergePct = metrics.zeroHumanMergeShare !== null ? `${Math.round(metrics.zeroHumanMergeShare * 100)}%` : '-'
     const waitStr = metrics.waitForApprovalMedianHours !== null ? `${metrics.waitForApprovalMedianHours}h` : '-'
     const mergeStr = metrics.firstPushToMergeMedianHours !== null ? `${metrics.firstPushToMergeMedianHours}h` : '-'
     lines.push(
       '',
-      '| Merged PRs | Rounds (mean / P50 / P95) | Zero-human merge | Wait for approval (P50) | Push to merge (P50) |',
+      '| Merged PRs | Rounds (mean / P50 / P95) | Auto-merge recorded | PR opened to approval (P50) | PR opened to merge (P50) |',
       '| --- | --- | --- | --- | --- |',
-      `| ${metrics.mergedCount} | ${mean} / ${p50} / ${p95} | ${zeroHumanPct} | ${waitStr} | ${mergeStr} |`,
+      `| ${metrics.mergedCount} | ${mean} / ${p50} / ${p95} | ${autoMergePct} | ${waitStr} | ${mergeStr} |`,
     )
+    if (metrics.approvalSampleSize !== undefined)
+      lines.push('', `Approval timing uses ${metrics.approvalSampleSize} of ${metrics.mergedCount} merged ${metrics.mergedCount === 1 ? 'PR' : 'PRs'}.`)
   }
 
   if (metrics.observeReviewedCount && metrics.observeReviewedCount > 0) {
@@ -950,6 +957,7 @@ export function formatOutcomeSummaryMarker(
     reviewRoundsP50: metrics.reviewRoundsP50,
     reviewRoundsP95: metrics.reviewRoundsP95,
     waitForApprovalMedianHours: metrics.waitForApprovalMedianHours,
+    approvalSampleSize: metrics.approvalSampleSize,
     zeroHumanMergeShare: metrics.zeroHumanMergeShare,
     firstPushToMergeMedianHours: metrics.firstPushToMergeMedianHours,
     ...(metrics.observeReviewedCount !== undefined

@@ -5,6 +5,7 @@ import { matchCodeownersForPath, matchCodeownersForPaths, parseCodeowners } from
 import { runFleetDigest } from '../src/fleet.ts'
 import { applyOrgPulldPolicy } from '../src/org-policy.ts'
 import { parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
+import { fleetOverview, fleetRevision } from './fixtures/fleet.ts'
 
 describe('codeowners parsing and matching', () => {
   it('applies last-match-wins semantics, directory rules, wildcards, and unowned overrides', () => {
@@ -160,16 +161,14 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
             title: 'feat: update checkout invoice',
             draft: false,
             html_url: 'https://github.com/acme/app/pull/12',
-            head: { sha: 'a'.repeat(40), repo: { full_name: 'acme/app' } },
-            base: { ref: 'main' },
+            ...fleetRevision('acme/app'),
           },
           {
             number: 13,
             title: 'docs: tweak readme',
             draft: false,
             html_url: 'https://github.com/acme/app/pull/13',
-            head: { sha: 'b'.repeat(40), repo: { full_name: 'acme/app' } },
-            base: { ref: 'release' },
+            ...fleetRevision('acme/app', 'release'),
           },
         ]), { status: 200 })
       }
@@ -188,7 +187,7 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
           id: 1,
           user: { login: 'github-actions[bot]' },
           author_association: 'NONE',
-          body: '<!-- pulld:overview:pr-12 -->\n⚪ **Delicate** · V80',
+          body: fleetOverview(12, 80, 'main', true),
         }]), { status: 200 })
       }
       if (url.includes('/issues/13/comments')) {
@@ -196,7 +195,7 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
           id: 2,
           user: { login: 'github-actions[bot]' },
           author_association: 'NONE',
-          body: '<!-- pulld:overview:pr-13 -->\n⚪ **Delicate** · V70',
+          body: fleetOverview(13, 70, 'release', true),
         }]), { status: 200 })
       }
       if (url.includes('/rules/branches/'))

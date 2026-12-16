@@ -14,6 +14,7 @@ import { startPulldDaemon } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { FLEET_NEEDS_YOU_MARKER, parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
 import { err, ok } from '../src/types.ts'
+import { fleetOverview, fleetRevision, headSha } from './fixtures/fleet.ts'
 
 const tempDirs: string[] = []
 
@@ -194,17 +195,16 @@ describe('cli init and digest commands', () => {
           title: 'Fix sitemap robots directive',
           html_url: 'https://github.com/nuxt-modules/robots/pull/77',
           draft: false,
-          head: { sha: 'sha77', repo: { full_name: 'nuxt-modules/robots' } },
-          base: { ref: 'main' },
+          ...fleetRevision('nuxt-modules/robots'),
         }])
       }
       if (url.pathname === '/repos/nuxt-modules/robots/rules/branches/main')
         return jsonResponse([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / test' }] } }])
       if (url.pathname === '/repos/nuxt-modules/robots/branches/main')
         return jsonResponse({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } })
-      if (url.pathname === '/repos/nuxt-modules/robots/commits/sha77/check-runs')
+      if (url.pathname === `/repos/nuxt-modules/robots/commits/${headSha}/check-runs`)
         return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / test', status: 'completed', conclusion: 'success' }] })
-      if (url.pathname === '/repos/nuxt-modules/robots/commits/sha77/status')
+      if (url.pathname === `/repos/nuxt-modules/robots/commits/${headSha}/status`)
         return jsonResponse({ statuses: [] })
       if (url.pathname === '/repos/nuxt-modules/robots/pulls/77/files')
         return jsonResponse([{ filename: '.github/workflows/ci.yml', status: 'modified', additions: 10, deletions: 2 }])
@@ -213,7 +213,7 @@ describe('cli init and digest commands', () => {
           id: 7701,
           user: { login: 'github-actions[bot]' },
           author_association: 'NONE',
-          body: '<!-- pulld:overview:pr-77 -->\n🟢 **Ready** · V90\n\nLooks clean.',
+          body: fleetOverview(77, 90),
         }])
       }
       if (url.pathname === '/repos/nuxt-modules/robots/issues')

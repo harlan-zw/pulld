@@ -104,6 +104,8 @@ export interface NeedsYouPullRequestInput {
 
 export interface RenderFleetNeedsYouDigestOptions {
   updatedAt?: string
+  incomplete?: boolean
+  hasFollowUps?: boolean
 }
 
 function configError(message: string): TaskFailure {
@@ -1235,9 +1237,21 @@ export function renderFleetNeedsYouDigest(
     footerParts.push(`updated ${updatedAt}`)
   const footer = `<sub>${footerParts.join(' · ')}</sub>`
 
+  const header = [FLEET_NEEDS_YOU_MARKER]
+  if (options.incomplete)
+    header.push('⚠️ **Partial scan** · Some results may be missing. See warnings below.', '')
+
   if (ranked.length === 0) {
+    if (options.incomplete || options.hasFollowUps) {
+      return [
+        ...header,
+        options.hasFollowUps ? '⚪ **Review or CI follow-up needed**' : 'No confirmed decisions in the available results.',
+        '',
+        footer,
+      ].join('\n')
+    }
     return [
-      FLEET_NEEDS_YOU_MARKER,
+      ...header,
       '🟢 **Queue clear**',
       '',
       'No pull requests need human attention.',
@@ -1262,7 +1276,7 @@ export function renderFleetNeedsYouDigest(
   })
 
   return [
-    FLEET_NEEDS_YOU_MARKER,
+    ...header,
     statusHeadline,
     '',
     '| Repo | PR | Verdict | Value | Reason |',

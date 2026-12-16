@@ -1,5 +1,6 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
+import type { RequiredContextsRead } from './router.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, extractStatusHeadline } from '../review-format.ts'
@@ -20,18 +21,19 @@ function reviewJob(run: Evidence['checkRuns'][number]) {
   return run.isActions && /(?:^| \/ )(?:pulld|fork-review|retarget-stack)$/i.test(run.name)
 }
 
-// Both the label poller and the one-shot status command must count the same checks.
+// The fleet digest, label poller and status command must count the same checks.
 export async function readReviewCi(
-  { github, repoPath, headSha, trust: { appId }, runUrl }: StatusSource & { headSha: string },
+  source: StatusSource & { headSha: string, repository?: string, requiredContexts?: RequiredContextsRead },
   base: string,
   mergeSha: string | undefined,
   reviewCheckId?: number,
   workingRunUrl?: string,
 ): Promise<{ ci: CiStatus, running: boolean, head: Evidence }> {
+  const { github, repoPath, headSha, trust: { appId }, runUrl, repository } = source
   const [requiredContexts, head, merge] = await Promise.all([
-    fetchRequiredContexts(repoPath, base, github),
-    fetchHeadCiEvidence(repoPath, headSha, github),
-    mergeSha && mergeSha !== headSha ? fetchHeadCiEvidence(repoPath, mergeSha, github) : undefined,
+    source.requiredContexts ?? fetchRequiredContexts(repoPath, base, github, repository),
+    fetchHeadCiEvidence(repoPath, headSha, github, repository),
+    mergeSha && mergeSha !== headSha ? fetchHeadCiEvidence(repoPath, mergeSha, github, repository) : undefined,
   ])
   // Reused reviews have no current check ID. Pair earlier App checks with their Actions jobs.
   type Run = typeof head.checkRuns[number]
@@ -123,13 +125,21 @@ async function readVerdict(source: StatusRequest, revision: Revision, body: stri
       return run.conclusion === 'cancelled' ? 'cancelled' : 'incomplete'
     return run.status === 'in_progress' || run.status === 'queued' ? 'in progress' : 'unverified'
   }
-  if (!extractReviewedSha(body) || !extractReviewedBaseSha(body))
+  const verdict = reviewForRevision(body, revision)
+  return isBlockingReviewHeadline(verdict) ? 'Blocked' : verdict
+}
+
+export function reviewForRevision(body: string, revision: Pick<Revision, 'headSha' | 'base' | 'baseSha'>) {
+  const headSha = extractReviewedSha(body)
+  const baseSha = extractReviewedBaseSha(body)
+  const base = extractReviewedBaseRef(body)
+  if (!headSha || !baseSha || !base || !revision.headSha || !revision.baseSha || !revision.base)
     return 'incomplete'
-  if (extractReviewedSha(body) !== revision.headSha || extractReviewedBaseRef(body) !== revision.base
-    || extractReviewedBaseSha(body) !== revision.baseSha) {
+  if (headSha !== revision.headSha || base !== revision.base || baseSha !== revision.baseSha)
     return 'stale'
-  }
-  const verdict = headline?.split(' · ')[0]
+  const verdict = extractStatusHeadline(body)?.split(' · ')[0]
+  if (verdict === 'Dismissal recommended')
+    return verdict
   if (isBlockingReviewHeadline(verdict))
     return 'Blocked'
   return verdict === 'Ready' || verdict === 'Review' || verdict === 'Delicate' ? verdict : 'incomplete'

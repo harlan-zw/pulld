@@ -5,6 +5,7 @@ import { parseDigestCliArgs } from '../src/cli-arguments.ts'
 import { runFleetDigest } from '../src/cli.ts'
 import { FLEET_NEEDS_YOU_MARKER } from '../src/repo-policy.ts'
 import { ok } from '../src/types.ts'
+import { fleetOverview, fleetRevision, headSha } from './fixtures/fleet.ts'
 
 function jsonResponse(payload: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(payload), {
@@ -36,9 +37,9 @@ describe('runFleetDigest', () => {
         return jsonResponse([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / build' }] } }])
       if (method === 'GET' && url.includes('/branches/main'))
         return jsonResponse({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } })
-      if (method === 'GET' && url.includes('/commits/headsha/check-runs'))
+      if (method === 'GET' && url.includes(`/commits/${headSha}/check-runs`))
         return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'completed', conclusion: 'success' }] })
-      if (method === 'GET' && url.includes('/commits/headsha/status'))
+      if (method === 'GET' && url.includes(`/commits/${headSha}/status`))
         return jsonResponse({ statuses: [] })
 
       // Repo 1: harlan-zw/core (strict preset -> fleetPriority 3)
@@ -51,8 +52,7 @@ describe('runFleetDigest', () => {
             title: 'Rotate signing keys',
             html_url: 'https://github.com/harlan-zw/core/pull/11',
             draft: false,
-            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/core' } },
-            base: { ref: 'main' },
+            ...fleetRevision('harlan-zw/core'),
           },
         ])
       }
@@ -68,7 +68,7 @@ describe('runFleetDigest', () => {
             id: 101,
             user: { login: 'github-actions[bot]' },
             author_association: 'NONE',
-            body: '<!-- pulld:overview:pr-11 -->\n🟢 **Ready** · V100\n\nNo issues found.',
+            body: fleetOverview(11, 100),
           },
         ])
       }
@@ -85,48 +85,42 @@ describe('runFleetDigest', () => {
             title: 'Clean contained helper with tests',
             html_url: 'https://github.com/harlan-zw/app/pull/21',
             draft: false,
-            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
-            base: { ref: 'main' },
+            ...fleetRevision('harlan-zw/app'),
           },
           {
             number: 22,
             title: 'WIP draft PR',
             html_url: 'https://github.com/harlan-zw/app/pull/22',
             draft: true,
-            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
-            base: { ref: 'main' },
+            ...fleetRevision('harlan-zw/app'),
           },
           {
             number: 23,
             title: 'Update auth middleware',
             html_url: 'https://github.com/harlan-zw/app/pull/23',
             draft: false,
-            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
-            base: { ref: 'main' },
+            ...fleetRevision('harlan-zw/app'),
           },
           {
             number: 24,
             title: 'Routine refactor missing test',
             html_url: 'https://github.com/harlan-zw/app/pull/24',
             draft: false,
-            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
-            base: { ref: 'main' },
+            ...fleetRevision('harlan-zw/app'),
           },
           {
             number: 25,
             title: 'External fork docs fix',
             html_url: 'https://github.com/harlan-zw/app/pull/25',
             draft: false,
-            head: { sha: 'headsha', repo: { full_name: 'external-contributor/app' } },
-            base: { ref: 'main' },
+            ...fleetRevision('external-contributor/app'),
           },
           {
             number: 26,
             title: 'Fresh unreviewed PR',
             html_url: 'https://github.com/harlan-zw/app/pull/26',
             draft: false,
-            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
-            base: { ref: 'main' },
+            ...fleetRevision('harlan-zw/app'),
           },
         ])
       }
@@ -142,7 +136,7 @@ describe('runFleetDigest', () => {
             id: 201,
             user: { login: 'github-actions[bot]' },
             author_association: 'NONE',
-            body: '<!-- pulld:overview:pr-21 -->\n🟢 **Ready** · V60\n\nNo issues found.',
+            body: fleetOverview(21, 60),
           },
         ])
       }
@@ -158,7 +152,7 @@ describe('runFleetDigest', () => {
             id: 203,
             user: { login: 'github-actions[bot]' },
             author_association: 'NONE',
-            body: '<!-- pulld:overview:pr-23 -->\n🟢 **Ready** · V80\n\nNo issues found.',
+            body: fleetOverview(23, 80),
           },
         ])
       }
@@ -173,7 +167,7 @@ describe('runFleetDigest', () => {
             id: 204,
             user: { login: 'github-actions[bot]' },
             author_association: 'NONE',
-            body: '<!-- pulld:overview:pr-24 -->\n🟢 **Ready** · V60\n\nNo issues found.',
+            body: fleetOverview(24, 60),
           },
         ])
       }
@@ -188,7 +182,7 @@ describe('runFleetDigest', () => {
             id: 205,
             user: { login: 'github-actions[bot]' },
             author_association: 'NONE',
-            body: '<!-- pulld:overview:pr-25 -->\n🟢 **Ready** · V40\n\nNo issues found.',
+            body: fleetOverview(25, 40),
           },
         ])
       }
@@ -249,7 +243,7 @@ describe('runFleetDigest', () => {
     expect(body).toContain('🟠 **4 pull requests need you**')
     expect(body).not.toContain('#21')
     expect(body).not.toContain('#22')
-    expect(body).not.toContain('#26')
+    expect(body).toContain('#26 · No trusted review')
 
     // Ranking order in rendered table: V100 (#11) > V80 sensitive (#23) > V60 routine (#24) > V40 fork (#25).
     const idx11 = body.indexOf('#11')
@@ -347,7 +341,7 @@ describe('runFleetDigest', () => {
             title: 'PR with spoofed overview comment',
             html_url: 'https://github.com/harlan-zw/pulld/pull/30',
             draft: false,
-            head: { repo: { full_name: 'harlan-zw/pulld' } },
+            ...fleetRevision('harlan-zw/pulld'),
           },
         ])
       }
@@ -363,7 +357,7 @@ describe('runFleetDigest', () => {
             id: 301,
             user: { login: 'random-stranger' },
             author_association: 'NONE',
-            body: '<!-- pulld:overview:pr-30 -->\n🟢 **Ready** · V100\n\nSpoofed review!',
+            body: fleetOverview(30, 100),
           },
         ])
       }
@@ -439,7 +433,8 @@ describe('runFleetDigest', () => {
 
     // Spoofed PR #30 overview comment was ignored (treated as Pending, not V100).
     expect(result.value.needsYouPrs).toEqual([])
-    expect(result.value.body).not.toContain('#30')
+    expect(result.value.body).toContain('#30 · No trusted review')
+    expect(result.value.body).not.toContain('V100')
 
     // Spoofed tracking issue #55 rejected; trusted #56 and #57 included.
     expect(result.value.trackingIssues.map(issue => issue.number)).toEqual([56, 57])
@@ -690,8 +685,7 @@ describe('runFleetDigest', () => {
             title: 'Rotate session keys',
             html_url: 'https://github.com/harlan-zw/guarded/pull/40',
             draft: false,
-            head: { sha: 'sha40', repo: { full_name: 'harlan-zw/guarded' } },
-            base: { ref: 'main' },
+            ...fleetRevision('harlan-zw/guarded'),
           }])
         }
         if (url.includes('/repos/harlan-zw/guarded/pulls/40/files')) {
@@ -705,7 +699,7 @@ describe('runFleetDigest', () => {
             id: 401,
             user: { login: 'github-actions[bot]' },
             author_association: 'NONE',
-            body: '<!-- pulld:overview:pr-40 -->\n🟢 **Ready** · V80\n\nNo issues found.',
+            body: fleetOverview(40, 80),
           }])
         }
         if (url.includes('/repos/harlan-zw/guarded/rules/branches/main') && !rulesReadable)
@@ -714,9 +708,9 @@ describe('runFleetDigest', () => {
           return jsonResponse([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / build' }] } }])
         if (url.includes('/repos/harlan-zw/guarded/branches/main'))
           return jsonResponse({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } })
-        if (url.includes('/repos/harlan-zw/guarded/commits/sha40/check-runs'))
+        if (url.includes(`/repos/harlan-zw/guarded/commits/${headSha}/check-runs`))
           return jsonResponse({ total_count: checkRuns.length, check_runs: checkRuns })
-        if (url.includes('/repos/harlan-zw/guarded/commits/sha40/status'))
+        if (url.includes(`/repos/harlan-zw/guarded/commits/${headSha}/status`))
           return jsonResponse({ statuses: [] })
         if (url.includes('/repos/harlan-zw/guarded/issues?state=open'))
           return jsonResponse([])
@@ -754,9 +748,9 @@ describe('runFleetDigest', () => {
         return jsonResponse({ message: 'Not Found' }, 404)
       if (url.includes('/repos/harlan-zw/rank/pulls?state=open')) {
         return jsonResponse([
-          { number: 76, title: 'PR at V76', html_url: 'https://github.com/harlan-zw/rank/pull/76', draft: false, head: { sha: 'sha76', repo: { full_name: 'harlan-zw/rank' } }, base: { ref: 'main' } },
-          { number: 91, title: 'PR at V91', html_url: 'https://github.com/harlan-zw/rank/pull/91', draft: false, head: { sha: 'sha91', repo: { full_name: 'harlan-zw/rank' } }, base: { ref: 'main' } },
-          { number: 84, title: 'PR at V84', html_url: 'https://github.com/harlan-zw/rank/pull/84', draft: false, head: { sha: 'sha84', repo: { full_name: 'harlan-zw/rank' } }, base: { ref: 'main' } },
+          { number: 76, title: 'PR at V76', html_url: 'https://github.com/harlan-zw/rank/pull/76', draft: false, ...fleetRevision('harlan-zw/rank') },
+          { number: 91, title: 'PR at V91', html_url: 'https://github.com/harlan-zw/rank/pull/91', draft: false, ...fleetRevision('harlan-zw/rank') },
+          { number: 84, title: 'PR at V84', html_url: 'https://github.com/harlan-zw/rank/pull/84', draft: false, ...fleetRevision('harlan-zw/rank') },
         ])
       }
       if (url.includes('/repos/harlan-zw/rank/pulls/') && url.includes('/files')) {
@@ -764,11 +758,11 @@ describe('runFleetDigest', () => {
         return jsonResponse([{ filename: 'src/feature.ts', status: 'modified', additions: 18, deletions: 4 }])
       }
       if (url.includes('/repos/harlan-zw/rank/issues/76/comments'))
-        return jsonResponse([{ id: 761, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: '<!-- pulld:overview:pr-76 -->\n🟢 **Ready** · V76\n\nNo issues found.' }])
+        return jsonResponse([{ id: 761, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: fleetOverview(76, 76) }])
       if (url.includes('/repos/harlan-zw/rank/issues/84/comments'))
-        return jsonResponse([{ id: 841, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: '<!-- pulld:overview:pr-84 -->\n🟢 **Ready** · V84\n\nNo issues found.' }])
+        return jsonResponse([{ id: 841, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: fleetOverview(84, 84) }])
       if (url.includes('/repos/harlan-zw/rank/issues/91/comments'))
-        return jsonResponse([{ id: 911, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: '<!-- pulld:overview:pr-91 -->\n🟢 **Ready** · V91\n\nNo issues found.' }])
+        return jsonResponse([{ id: 911, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: fleetOverview(91, 91) }])
       if (url.includes('/rules/branches/main'))
         return jsonResponse([])
       if (url.includes('/branches/main'))

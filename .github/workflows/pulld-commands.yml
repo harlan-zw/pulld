@@ -66,9 +66,20 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$BASE_SHA"
-          test "$(git rev-parse refs/remotes/origin/main)" = "$BASE_SHA"
-          git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null
+          fail_review_context() {
+            echo "::error::$1"
+            printf '### Review stopped\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          checkout_sha=$(git rev-parse --verify HEAD) || fail_review_context "Cannot read the checkout. Retry the workflow."
+          if [[ "$checkout_sha" != "$BASE_SHA" ]]; then
+            fail_review_context "Checkout $checkout_sha differs from the expected base $BASE_SHA. Retry the workflow."
+          fi
+          main_sha=$(git rev-parse --verify refs/remotes/origin/main) || fail_review_context "Missing origin/main. Check the checkout and fetch history."
+          if [[ "$main_sha" != "$BASE_SHA" ]]; then
+            fail_review_context "The event used $BASE_SHA. Main now points to $main_sha. Sync your branch with main and push again."
+          fi
+          git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null || fail_review_context "Cannot verify a common ancestor for $BASE_SHA and $HEAD_SHA. Check the branch history and retry."
           file="$RUNNER_TEMP/pulld-context.json"
           echo '{"workspaceRevision":"base","reviewContext":"Files show the base revision. Read .pulld-diff.patch for the proposed changes."}' > "$file"
           echo "file=$file" >> "$GITHUB_OUTPUT"
