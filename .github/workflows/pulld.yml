@@ -2,6 +2,25 @@ name: Pulld
 
 on:
   workflow_call:
+    outputs:
+      review-status:
+        description: completed, reused, skipped or incomplete. Empty means no report.
+        value: ${{ jobs.pulld.outputs.review-status }}
+      reviewed-sha:
+        description: Commit targeted by the review or the original reused commit.
+        value: ${{ jobs.pulld.outputs.reviewed-sha }}
+      review-verdict:
+        description: ready, review, delicate, blocked or dismiss for completed reviews.
+        value: ${{ jobs.pulld.outputs.review-verdict }}
+      blocking-count:
+        description: Number of active blocking findings for completed reviews.
+        value: ${{ jobs.pulld.outputs.blocking-count }}
+      review-reason:
+        description: Reason for reuse, skip or incomplete review.
+        value: ${{ jobs.pulld.outputs.review-reason }}
+      review-retryable:
+        description: True when another attempt is recommended.
+        value: ${{ jobs.pulld.outputs.review-retryable }}
     inputs:
       relay-url:
         description: Optional URL of the Pulld relay Worker (defaults to repository or organization variable PULLD_RELAY_URL).
@@ -110,6 +129,13 @@ on:
 
 jobs:
   pulld:
+    outputs:
+      review-status: ${{ steps.review.outputs.review-status }}
+      reviewed-sha: ${{ steps.review.outputs.reviewed-sha }}
+      review-verdict: ${{ steps.review.outputs.review-verdict }}
+      blocking-count: ${{ steps.review.outputs.blocking-count }}
+      review-reason: ${{ steps.review.outputs.review-reason }}
+      review-retryable: ${{ steps.review.outputs.review-retryable }}
     if: >-
       (inputs.relay-url != '' || vars.PULLD_RELAY_URL != '') &&
       (github.event_name != 'pull_request' || (github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) &&
@@ -243,6 +269,7 @@ jobs:
           echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
           chmod -R a-w "$PULLD_ACTION_DIR"
       - name: Run Pulld Action
+        id: review
         shell: bash
         env:
           PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}

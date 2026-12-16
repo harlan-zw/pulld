@@ -2,6 +2,41 @@
 
 Pulld splits operation across three stateless or lightweight components: GitHub Actions (job dispatch and safe publication), your Cloudflare Durable Object relay (OIDC auth and WebSocket queue), and your self-hosted daemon (`pulld start` inside Bubblewrap or Docker).
 
+## Read a review result in GitHub Actions
+
+A successful job can skip review. Use the outputs from the [composite action](../../action.yml) or [reusable workflow](../../.github/workflows/pulld.yml).
+
+| Output | Meaning |
+| --- | --- |
+| `review-status` | `completed`, `reused`, `skipped` or `incomplete`. Missing output means no confirmed result. |
+| `reviewed-sha` | Commit targeted by this review. A reused review reports its original commit. |
+| `review-verdict` | Only completed reviews report `ready`, `review`, `delicate`, `blocked` or `dismiss`. |
+| `blocking-count` | Active blocking findings after dismissals. Empty unless completed. Explicit change requests can block with zero findings. |
+| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed` or `partial_review`. |
+| `review-retryable` | `true` for busy or offline workers, deferred jobs and unverified PR state. |
+
+For a pull request workflow with a reusable job called `review`, use this condition on a downstream job.
+
+```yaml
+needs: review
+if: >-
+  needs.review.outputs.review-status == 'completed' &&
+  needs.review.outputs.reviewed-sha == github.event.pull_request.head.sha &&
+  needs.review.outputs.review-verdict == 'ready'
+```
+
+For a composite action step with `id: review`, use `steps.review.outputs` instead.
+Check the status first. GitHub can treat an empty value as zero in numeric comparisons.
+These outputs leave the repository's approval and merge rules unchanged.
+
+## Compare review inputs
+
+Open **Review context** in the PR overview or run a local review.
+Compare the base and head, file source, changed paths, rule files and policy files.
+A rename lists both paths. Long lists show up to ten paths and count hidden entries.
+The summary identifies supplied inputs. It cannot prove which files the agent read.
+Check the review reason and score breakdown for the hold.
+
 ## Check live health
 
 Check connected daemons, active jobs, and provider readiness on the relay:

@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseDeferredCompletionMessage, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
+import { reviewOutputs } from '../src/action/review-outputs.ts'
 import { buildPullRequestDiffContext, capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
 import { runCli } from '../src/cli.ts'
 import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
@@ -269,7 +270,9 @@ describe('pulld action v1', () => {
     ['same repository', 'Owner/Repo', false],
     ['external repository', 'other/repo', true],
     ['unknown repository', null, false],
-  ] as const)('uses head identity on untrusted reviews from %s', async (_scenario, fullName, isFork) => {
+    ['closed PR', 'Owner/Repo', false],
+    ['truncated diff', 'Owner/Repo', false],
+  ] as const)('uses head identity on untrusted reviews from %s', async (scenario, fullName, isFork) => {
     const relay = makeRelayFetch()
     const headSha = 'a'.repeat(40)
     const head = { sha: headSha, repo: fullName ? { full_name: fullName } : null }
@@ -278,6 +281,8 @@ describe('pulld action v1', () => {
     const result = await runAction({
       repository: 'owner/repo',
       headSha,
+      reportReview: true,
+      metadata: { prDiff: '+updated', prDiffTruncated: scenario === 'truncated diff' },
       eventName: 'pull_request',
       eventPayload: { action: 'opened', pull_request: pr, repository: { full_name: 'owner/repo' } },
       trustTier: 'untrusted',
@@ -299,6 +304,8 @@ describe('pulld action v1', () => {
           return Response.json(pr)
         if (url.pathname.endsWith('/issues/42/comments') && init?.method === 'POST') {
           overview = JSON.parse(String(init.body)).body
+          if (scenario === 'closed PR')
+            pr.state = 'closed'
           return Response.json({ id: 42 }, { status: 201 })
         }
         return Response.json([])
@@ -325,6 +332,12 @@ describe('pulld action v1', () => {
       },
     })
     expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'succeeded' } })
+    if (scenario === 'closed PR' || scenario === 'truncated diff')
+      expect(reviewOutputs(result)).toMatchObject({ 'review-status': 'incomplete', 'review-reason': scenario === 'closed PR' ? 'closed' : 'partial_review', 'blocking-count': '' })
+    else
+      expect(reviewOutputs(result)).toMatchObject({ 'review-status': 'completed', 'reviewed-sha': headSha, 'review-verdict': 'review', 'blocking-count': '0' })
+    expect(overview).toContain('Review context')
+    expect(overview).toContain('src/math.ts')
     expect(overview).toContain('**Review**')
     expect(/fork/i.test(overview)).toBe(isFork)
   })
@@ -542,6 +555,8 @@ describe('pulld action v1', () => {
       const action = runAction({
         repository: 'owner/repo',
         headSha: sha,
+        reportReview: true,
+        metadata: { prDiff: '+updated' },
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
@@ -625,6 +640,17 @@ describe('pulld action v1', () => {
         expect(await action).toMatchObject({ value: { shouldFail: true } })
       if (withApp)
         expect(checkConclusion).toBe('failure')
+      const outputs = reviewOutputs(await action)
+      if (scenario === 'new head' || ci === 'head changed during write' || ci === 'base changed during write')
+        expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'reviewed-sha': sha, 'review-reason': ci === 'base changed during write' ? 'base_changed' : 'head_changed', 'blocking-count': '' })
+      if (scenario === 'changes requested')
+        expect(outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'blocked', 'blocking-count': '0' })
+      if (scenario === 'rejected')
+        expect(outputs['review-verdict']).toBe('dismiss')
+      if (scenario === 'publish failed' || scenario === 'dry run')
+        expect(outputs['blocking-count']).toBe('')
+      if (scenario === 'already reviewed' || scenario === 'reuse blocked')
+        expect(outputs).toMatchObject({ 'review-status': 'reused', 'reviewed-sha': sha, 'review-reason': 'same_head', 'blocking-count': '', 'review-verdict': '' })
       if (scenario === 'already reviewed' || scenario === 'missing files' || scenario === 'reuse blocked')
         expect(relay.getJobId()).toBe('')
       else if (scenario === 'fork')
@@ -1054,6 +1080,7 @@ describe('pulld action v1', () => {
     if (res._tag === 'Ok') {
       expect(res.value.status).toBe('neutral')
       expect(res.value.neutralReason).toBe('daemon_busy')
+      expect(reviewOutputs(res)).toMatchObject({ 'review-status': 'skipped', 'review-reason': 'daemon_busy', 'review-retryable': 'true', 'blocking-count': '' })
       expect(res.value.message).toContain('busy')
       expect(res.value.shouldFail).toBe(false)
     }

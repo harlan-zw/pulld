@@ -44,6 +44,7 @@ import {
 } from '../../src/publisher/review.ts'
 import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
 import { loadEffectiveRepoPulldConfigFromReader, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
+import { reviewContext } from '../../src/review-context.ts'
 import {
   extractReviewedBaseRef,
   extractReviewedBaseSha,
@@ -97,6 +98,7 @@ export interface WebhookJobRecord {
   headSha?: string
   baseRef?: string
   baseSha?: string
+  ruleFiles?: string[]
   trustedPolicyYaml?: string
   nestedPolicies?: Record<string, string>
   changedFiles?: PullRequestFile[]
@@ -684,6 +686,7 @@ const PULL_REQUEST_FILE_STATUSES = new Set<PullRequestFile['status']>([
 ])
 
 interface EffectiveWebhookPolicy {
+  sourcePolicyFiles?: string[]
   valid: boolean
   autoMergeEnabled: boolean
   policy: ReviewPolicy
@@ -719,6 +722,7 @@ async function resolveEffectiveWebhookPolicy(
   return {
     valid: true,
     autoMergeEnabled: resolved.value.autoMerge === true,
+    sourcePolicyFiles: resolved.value.sourcePolicyFiles ?? [],
     policy: resolved.value.policy,
     protectedPaths: [...(resolved.value.protectedPaths ?? [])],
     ...(resolved.value.licenseKey ? { licenseKey: resolved.value.licenseKey } : {}),
@@ -2113,6 +2117,18 @@ export async function publishWebhookJobOutputs(options: {
     ...(options.record.baseRef ? { baseRef: options.record.baseRef, baseRefIsLiteralBranch: true } : {}),
     ...(options.record.baseSha ? { baseSha: options.record.baseSha, reviewedBaseSha: options.record.baseSha } : {}),
     ...(options.record.headSha ? { headSha: options.record.headSha } : {}),
+    reviewContext: reviewContext({
+      source: 'GitHub App',
+      head: options.record.headSha,
+      base: options.record.baseSha,
+      files: options.record.changedFiles,
+      rules: options.record.ruleFiles?.filter(name => name !== '.pulld.yaml'),
+      policies: effectivePolicy.sourcePolicyFiles,
+      limitations: [
+        ...(!compareComplete ? ['Partial comparison'] : []),
+        ...(!policyCoverageComplete || !effectivePolicy.valid ? ['Base policy incomplete'] : []),
+      ],
+    }),
     mergeRiskPolicy: effectivePolicy.policy.mergeRisk,
     ...(effectivePolicy.protectedPaths.length > 0 ? { protectedPaths: effectivePolicy.protectedPaths } : {}),
     jobId: options.record.jobId,
