@@ -2314,6 +2314,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
     if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
       const release = !isFork && !prHasMergeConflicts && !changeDataIncompleteReason && !enforceIncompleteReason && !stalePrReason
+        && !securityPassIncompleteReason && findings.length === 0
         ? patchReleaseReviewFlag(floor, scrubbedProposal)
         : undefined
       riskFlag = release ?? {
