@@ -16,6 +16,19 @@ If GitHub limits reads, rerun the workflow after the displayed time.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/harlan-zw/pulld/tree/main/relay)
 
+## Promote public relay secrets
+
+Only the public relay maintainer needs these steps. Keep secret values out of GitHub inputs and logs.
+
+1. Confirm the latest upload on `pulld-public-relay` serves all traffic. Record its UUID as `public_base_version`.
+2. From `relay/`, pipe one JSON object into `pnpm exec wrangler versions secret bulk --config wrangler.public.jsonc`.
+   This stages the updates. Record the new UUID as `public_secret_version`.
+3. Run [Deploy Relay](../.github/workflows/deploy-relay.yml) on `main` with both UUIDs. Leave both empty for a normal deployment.
+
+Promotion requires consecutive versions with matching code, runtime and non-secret bindings. It rejects secret deletions.
+The workflow checks public traffic and `/health`. It skips the private relay.
+If a check fails, inspect the active version before retrying.
+
 ## Two-Plane Relay Roles
 
 - **Plane 1, GitHub App reviews:** Receives signed webhooks at `POST /webhooks/github` and sends read-only review jobs to your daemon. Requires a Plane 1 relay deployment and needs no workflow YAML in target repos.
