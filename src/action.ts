@@ -1,3 +1,4 @@
+import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
@@ -174,6 +175,7 @@ import {
   loadRepoPulldConfig,
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
+import { reviewContext } from './review-context.ts'
 import {
   commitLink,
   extractFindingSummaryByFingerprint,
@@ -318,6 +320,7 @@ export interface RunActionOptions {
   /** Separate review publisher for read-only PR status replies. */
   statusReviewAppId?: number
   publisher?: SafeOutputsPublisher
+  reportReview?: boolean
   summaryPath?: string
   maxReconnects?: number
   reconnectDelayMs?: number
@@ -362,6 +365,7 @@ export function parseDeferredCompletionMessage(message: string | undefined): Def
 }
 
 export interface ActionRunResult {
+  review?: ReviewReport
   jobId: string
   status: JobTerminalStatus | 'neutral'
   neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op' | 'deferred'
@@ -1149,11 +1153,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     return fetchRequiredContexts(repoPath, typeof prBase === 'string' ? prBase : undefined, githubHelper)
   }
 
-  const returnNeutralNoOp = async (message: string): Promise<Result<ActionRunResult, TaskFailure>> => {
+  const returnNeutralNoOp = async (message: string, review?: ReviewReport): Promise<Result<ActionRunResult, TaskFailure>> => {
     const neutral: ActionRunResult = {
       jobId,
       status: 'neutral',
       neutralReason: 'no_op',
+      ...(review ? { review } : {}),
       message,
       verifyRounds: [],
       proposals: [],
@@ -2093,6 +2098,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
   let mergeRiskFloor: MergeRiskFloorResult | undefined
+  let reviewFiles: PullRequestFile[] | undefined
+  let completeFileList = false
   let allPrChangedPaths: string[] | undefined
   let preFlightHasMergeConflicts = false
   let preFlightHasBinaryFiles = false
@@ -2230,6 +2237,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     let allPolicyLayersVerifiedOnBaseCommit = false
     const fileListComplete = collectedFiles !== null && collectedFiles.truncated !== true && fileListMatchesReviewedCommits
+    reviewFiles = collectedFiles?.files
+    completeFileList = fileListComplete
     const touchedPathsForPolicy = collectedFiles !== null
       ? collectedFiles.files.flatMap(file => (file.previousFilename ? [file.path, file.previousFilename] : [file.path]))
       : []
@@ -2479,7 +2488,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               },
             }
           : {}),
-        ...(repoConfig.sourcePolicyFiles && repoConfig.sourcePolicyFiles.length > 1
+        ...(repoConfig.sourcePolicyFiles?.some(path => path !== '.pulld.yaml')
           ? { policyFiles: [...repoConfig.sourcePolicyFiles] }
           : {}),
       }
@@ -2776,7 +2785,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (trigger === 'repair')
     await reviewLabels?.set('pulld:working')
 
-  const reusePreviousReview = async (sinceSha: string, reason: string): Promise<Result<ActionRunResult>> => {
+  const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string): Promise<Result<ActionRunResult>> => {
     if (sinceSha !== options.headSha)
       await reviewLabels?.set(null)
     const blocked = isBlockingReviewHeadline(previousHeadline)
@@ -2800,9 +2809,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (createdCheck._tag === 'Err')
         log(`[pulld] system: Warning: failed to post Check Run "pulld / review": ${createdCheck.error.message}`)
     }
+    const review: ReviewReport = { status: 'reused', sha: sinceSha, reason: code }
     if (!blocked)
-      return returnNeutralNoOp(message)
-    const result: ActionRunResult = { jobId, status: 'failed', message, verifyRounds: [], proposals: [], published: [], shouldFail: true }
+      return returnNeutralNoOp(message, review)
+    const result: ActionRunResult = { jobId, review, status: 'failed', message, verifyRounds: [], proposals: [], published: [], shouldFail: true }
     log(`[pulld] system: ${message}`)
     await writeSummaryIfConfigured(options.summaryPath, result)
     return ok(result)
@@ -2902,7 +2912,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           await reviewLabels?.settle(existingOverview.id)
         else
           await reviewLabels?.set(null)
-        return reusePreviousReview(lastReviewedSha, `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
+        return reusePreviousReview(lastReviewedSha, 'same_head', `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
       }
       if (options.workspaceDir) {
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
@@ -2915,7 +2925,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           && !mergeRiskFloor?.hasProtectedPaths
           && !mergeRiskFloor?.hasSensitivePaths
         ) {
-          return reusePreviousReview(lastReviewedSha, `Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
+          return reusePreviousReview(lastReviewedSha, 'ignored_changes', `Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
         if (incrementalResult._tag === 'Diff') {
           const candidateIncrementalDiff = incrementalResult.diff
@@ -2931,7 +2941,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
           })
           if (intentDecision._tag === 'ShortCircuitReview' && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
-            return reusePreviousReview(lastReviewedSha, `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
+            return reusePreviousReview(lastReviewedSha, 'same_intent', `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
           if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
@@ -3277,6 +3287,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   addActionPrivateDetail(relayAuthToken)
 
   // 2. Build and upload stripped snapshot unless skipped.
+  let snapshotRules: string[] = []
+  let strippedEntries = 0
   let snapshotUrl: string | undefined
   let snapshotHeadVerified: boolean | undefined
   if (!options.skipSnapshot && options.workspaceDir) {
@@ -3297,6 +3309,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return built
     }
 
+    snapshotRules = built.value.ruleFiles
+    strippedEntries = built.value.strippedFiles.length
     const snapshotId = `snap-${jobId}`
     const uploadEndpoint = `${relayBase}/v1/snapshots/${encodeURIComponent(snapshotId)}`
     let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
@@ -5352,6 +5366,21 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowImplicitOwnedPatchPrConformance ? { allowImplicitOwnedPatchPrConformance: true } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
+        reviewContext: reviewContext({
+          source: snapshotUrl ? 'Workspace snapshot' : securityDiffDelivered ? 'Diff only' : 'PR metadata',
+          head: options.headSha,
+          base: effectiveDiffBaseSha,
+          files: reviewFiles,
+          rules: snapshotRules.filter(path => path !== '.pulld.yaml'),
+          policies: repoConfig.sourcePolicyFiles,
+          limitations: [
+            ...(!completeFileList ? ['File list unverified'] : []),
+            ...(securityDiffIncompleteReason ? [securityDiffTruncated ? 'Partial diff' : 'Pinned diff unavailable'] : []),
+            ...(snapshotHeadVerified === false ? ['Workspace does not match the head commit'] : []),
+            ...(strippedEntries ? [`Snapshot entries omitted · ${strippedEntries}`] : []),
+            ...(basePolicyUnverifiedReason ? ['Base policy unverified'] : []),
+          ],
+        }),
         ...(publisherBaseSha ? { baseSha: publisherBaseSha } : {}),
         ...(verifiedReviewInputs && verifiedPolicyBaseSha && trigger === 'pr_review' ? { reviewedBaseSha: verifiedPolicyBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
@@ -5752,6 +5781,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       await reviewLabels.settle(overview.id, checkRunId)
     else
       await reviewLabels.set(null)
+  }
+  if (options.reportReview && trigger === 'pr_review' && !options.dryRun && finalStatus === 'succeeded' && effectivePrNumber !== undefined) {
+    const sha = options.headSha
+    const overview = published.find(item => item.type === 'post_review')
+    if (!overview?.id || !overview.verdict || overview.blockingCount === undefined || securityPassIncompleteReason
+      || enforceIncompleteReason || autoMergeUnsafeStateReason || basePolicyUnverifiedReason || securityDiffIncompleteReason || !completeFileList) {
+      result.review = { status: 'incomplete', reason: 'partial_review', sha }
+    }
+    else {
+      const current = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+      const pr = current._tag === 'Ok' ? githubObject(current.value.data) : null
+      const head = githubObject(pr?.head)?.sha
+      const base = githubObject(pr?.base)?.sha
+      const expectedBase = effectiveDiffBaseSha
+      const reason = pr?.state === 'closed'
+        ? 'closed'
+        : pr?.state !== 'open' || !head || !expectedBase || !base
+          ? 'unverified'
+          : head !== sha
+            ? 'head_changed'
+            : base !== expectedBase ? 'base_changed' : undefined
+      result.review = reason
+        ? { status: 'incomplete', reason, sha }
+        : { status: 'completed', sha, verdict: overview.verdict, blockingCount: overview.blockingCount }
+    }
   }
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)
   return ok(result)
@@ -6517,6 +6571,7 @@ export async function runActionFromEnv(
     ?? (Object.keys(eventContextJson).length > 0 ? eventContextJson : undefined)
 
   return runAction({
+    reportReview: Boolean(env.GITHUB_OUTPUT),
     ...overrides,
     relayUrl,
     ...(pool !== undefined ? { pool } : {}),

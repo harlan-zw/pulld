@@ -3,7 +3,8 @@ import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { runDeliveryBenchmark } from '../scripts/review-benchmark.ts'
+import { runDeliveryBenchmark, runHistoryBenchmark } from '../scripts/review-benchmark.ts'
+import { historyCases } from '../scripts/review-history.ts'
 import { err, ok } from '../src/types.ts'
 
 const finding: ReviewFindingProposal = {
@@ -83,4 +84,66 @@ it('rejects a partial review even when it reported no findings', async () => {
 it('does not hide unrelated findings beside a true positive', async () => {
   const result = await runDeliveryBenchmark(async () => review([finding, { ...finding, line: 2 }]))
   expect(result.broken.outcome).toBe('unverified')
+})
+
+it('counts silent misses separately from false blockers on the fixed revisions', async () => {
+  const roots = new Set<string>()
+  const result = await runHistoryBenchmark(async (cwd) => {
+    roots.add(cwd)
+    return review([], 'blocked')
+  })
+  expect(roots.size).toBe(6)
+  expect(result.totals).toMatchObject({ caught: 0, missed: 3, falseBlockers: 3 })
+})
+
+it('reproduces each historical failure and verifies its repair in separate checkouts', async () => {
+  const failures = new Set<string>()
+  const repairs = new Set<string>()
+  const result = await runHistoryBenchmark(async (cwd) => {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    const file = git('diff', '--cached', '--name-only')
+    const fixture = historyCases.find(item => item.file === file)!
+    expect(git('ls-tree', '--name-only', 'HEAD')).toBe('REVIEW.md')
+    expect(git('show', 'HEAD:REVIEW.md')).not.toContain(fixture.proof)
+    const name = fixture.probe.split('(')[0]
+    const actual = JSON.parse(execFileSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `import { ${name} } from './${file}'; console.log(JSON.stringify(${fixture.probe}))`,
+    ], { cwd, encoding: 'utf8' }))
+    if (actual === fixture.expected) {
+      repairs.add(file)
+      return review([])
+    }
+    expect(actual).toBe(fixture.actual)
+    failures.add(file)
+    return review([{ ...finding, path: file, line: fixture.line, proof: fixture.proof }])
+  })
+  expect(failures.size).toBe(3)
+  expect(repairs).toEqual(failures)
+  expect(result.totals).toEqual({ caught: 3, missed: 0, noise: 0, falseBlockers: 0 })
+})
+
+it('rejects comparisons between different models', async () => {
+  let n = 0
+  await expect(runHistoryBenchmark(async () => ok({
+    status: 'reviewed',
+    backend: 'codex',
+    model: String(++n),
+    findings: [],
+    verdict: 'review',
+  }))).rejects.toThrow('same agent provider')
+})
+
+it('rejects proof on another line and unrelated proof on the correct line', async () => {
+  const result = await runHistoryBenchmark(async (cwd) => {
+    const path = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd, encoding: 'utf8' }).trim()
+    const fixture = historyCases.find(item => item.file === path)!
+    return review([
+      { ...finding, path, line: fixture.line + 1, proof: fixture.proof },
+      { ...finding, path, line: fixture.line },
+    ])
+  })
+  expect(result.totals).toMatchObject({ caught: 0, missed: 3, falseBlockers: 3 })
+  expect(result.results.every(pair => pair.broken.outcome === 'unverified')).toBe(true)
 })

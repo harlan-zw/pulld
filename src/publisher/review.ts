@@ -8,6 +8,7 @@ import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
 import {
+  canonicalReview,
   cleanFindingSummary,
   extractBlockingSummaries,
   extractFindingFingerprints,
@@ -18,7 +19,6 @@ import {
   hasRepairLineage,
   isListedFollowUpFinding,
   normalizeBranchRefName,
-  renderCanonicalReviewComment,
   renderInlineFindingComment,
   renderLegacyReviewComment,
   renderResolvedThreadBody,
@@ -263,9 +263,10 @@ export async function publishPostReview(
     ? options.baseRef.trim()
     : baseBranch
 
-  const overviewBody = scopedFindings !== undefined
-    ? renderCanonicalReviewComment({
+  const structured = scopedFindings !== undefined
+    ? canonicalReview({
         repository: options.repository,
+        ...(options.reviewContext ? { reviewContext: options.reviewContext } : {}),
         ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
         ...(options.headSha ? { headSha: options.headSha } : {}),
         ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
@@ -297,31 +298,33 @@ export async function publishPostReview(
         ...(options.observeShadow ? { observeShadow: options.observeShadow } : {}),
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
       })
-    : renderLegacyReviewComment({
-        repository: options.repository,
-        ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
-        ...(options.headSha ? { headSha: options.headSha } : {}),
-        ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
-        prNumber: proposal.prNumber,
-        event: proposal.event,
-        body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' }),
-        comments: proposal.comments.map(comment => ({
-          ...comment,
-          body: neutralizeGitHubMarkdown(comment.body, { mode: 'pr-body' }),
-        })),
-        ...(options.backend ? { backend: options.backend } : {}),
-        ...(options.model ? { model: options.model } : {}),
-        ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
-        ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
-        ...(options.runUrl ? { runUrl: options.runUrl } : {}),
-        ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
-        ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-        ...(options.commands ? { commands: options.commands } : {}),
-        ...(options.hideBranding === true ? { hideBranding: true } : {}),
-        ...(options.customFooter ? { customFooter: options.customFooter } : {}),
-        ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
-        ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
-      })
+    : undefined
+  const overviewBody = structured?.body ?? renderLegacyReviewComment({
+    repository: options.repository,
+    ...(options.reviewContext ? { reviewContext: options.reviewContext } : {}),
+    ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
+    ...(options.headSha ? { headSha: options.headSha } : {}),
+    ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
+    prNumber: proposal.prNumber,
+    event: proposal.event,
+    body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' }),
+    comments: proposal.comments.map(comment => ({
+      ...comment,
+      body: neutralizeGitHubMarkdown(comment.body, { mode: 'pr-body' }),
+    })),
+    ...(options.backend ? { backend: options.backend } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+    ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
+    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
+    ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+    ...(options.commands ? { commands: options.commands } : {}),
+    ...(options.hideBranding === true ? { hideBranding: true } : {}),
+    ...(options.customFooter ? { customFooter: options.customFooter } : {}),
+    ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
+    ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
+  })
 
   let overviewId = 0
   let overviewUrl: string | undefined
@@ -642,6 +645,7 @@ export async function publishPostReview(
   return ok({
     type: 'post_review',
     id: overviewId,
+    ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : {}),
     ...(overviewUrl ? { url: overviewUrl } : {}),
     ...(reviewId !== undefined ? { reviewId } : {}),
     updated: overviewUpdated,

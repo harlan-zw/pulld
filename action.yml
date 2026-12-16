@@ -143,6 +143,26 @@ inputs:
     required: false
     default: ''
 
+outputs:
+  review-status:
+    description: completed, reused, skipped or incomplete. Empty means no report.
+    value: ${{ steps.review.outputs.review-status }}
+  reviewed-sha:
+    description: Commit targeted by the review or the original reused commit.
+    value: ${{ steps.review.outputs.reviewed-sha }}
+  review-verdict:
+    description: ready, review, delicate, blocked or dismiss for completed reviews.
+    value: ${{ steps.review.outputs.review-verdict }}
+  blocking-count:
+    description: Number of active blocking findings for completed reviews.
+    value: ${{ steps.review.outputs.blocking-count }}
+  review-reason:
+    description: Reason for reuse, skip or incomplete review.
+    value: ${{ steps.review.outputs.review-reason }}
+  review-retryable:
+    description: True when another attempt is recommended.
+    value: ${{ steps.review.outputs.review-retryable }}
+
 runs:
   using: composite
   steps:
@@ -161,6 +181,7 @@ runs:
       with:
         node-version: '24'
     - name: Run Pulld Action
+      id: review
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}

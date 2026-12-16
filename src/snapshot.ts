@@ -123,6 +123,7 @@ const SAFE_EXTRA_FILE_NAME_PATTERN = /^[\w.-]+$/
 
 export interface BuiltSnapshot {
   archive: Buffer
+  ruleFiles: string[]
   includedFiles: number
   strippedFiles: string[]
   bytes: number
@@ -275,6 +276,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
   try {
     await mkdir(stagingDir, { recursive: true })
 
+    const ruleFiles: string[] = []
     let includedFiles = 0
     const strippedFiles: string[] = []
     const seenUntrustedRules = new Set<string>()
@@ -341,6 +343,8 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         const destPath = join(stagingDir, relPath)
         await mkdir(dirname(destPath), { recursive: true })
         await copyFile(fullPath, destPath)
+        if (TRUSTED_RULE_SET.has(relPath))
+          ruleFiles.push(relPath)
         includedFiles++
       }
     }
@@ -354,6 +358,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
           const destPath = join(stagingDir, rulePath)
           await mkdir(dirname(destPath), { recursive: true })
           await writeFile(destPath, trustedContent)
+          ruleFiles.push(rulePath)
           includedFiles++
         }
         else if (seenUntrustedRules.has(rulePath)) {
@@ -400,6 +405,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
     return ok({
       archive,
       includedFiles,
+      ruleFiles,
       strippedFiles,
       bytes: archive.byteLength,
     })
