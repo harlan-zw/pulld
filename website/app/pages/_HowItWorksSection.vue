@@ -287,7 +287,7 @@ const { copy, copied, text } = useClipboard({ legacy: true })
           </li>
         </ol>
         <p class="bg-bar p-5 sm:p-6 border-t border-chalk/10 text-chalk/80">
-          To apply the plan, remove <code class="font-mono text-sm">--dry-run</code>. Pulld sets two repository variables and writes one workflow.
+          To apply the plan, remove <code class="font-mono text-sm">--dry-run</code>. Pulldemon sets two repository variables and writes one workflow.
           Review and commit the file. Open a pull request from the same repository to test it.
         </p>
       </div>

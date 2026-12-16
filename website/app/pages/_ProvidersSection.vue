@@ -435,7 +435,7 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
             <template v-else>
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">02:14:01</span>
-                <span class="text-hazard font-semibold">No daemon online. Pulld reports Waiting.</span>
+                <span class="text-hazard font-semibold">No daemon online. Pulldemon reports Waiting.</span>
               </div>
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">02:14:15</span>

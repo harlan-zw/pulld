@@ -23,7 +23,7 @@ const installSpec = [
       <div class="flex flex-wrap items-center justify-between gap-4 border-b border-white/15 pb-4">
         <div class="flex items-center gap-3">
           <PulldemonMark :size="22" />
-          <strong class="text-sm">pulldemon / pulld (/raw)</strong>
+          <strong class="text-sm">Pulldemon /raw</strong>
         </div>
         <NuxtLink
           to="/"
@@ -41,7 +41,7 @@ const installSpec = [
           <p class="text-sm leading-relaxed text-chalk/85">
             Use Node.js 24+, Bubblewrap on Linux or Seatbelt on macOS, and a compatible agent provider.
             Sandboxed Codex and OpenCode require a local API key. Your provider receives your diff and review context.
-            Pulld prints results in the terminal by default.
+            Pulldemon prints results in the terminal by default.
           </p>
         </section>
 
@@ -84,7 +84,7 @@ const installSpec = [
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
             <li>Rate-limit failover: Rotates local agent providers automatically on 429 without losing SQLite workflow run state.</li>
-            <li>Every feature ships free under MIT. Each review summary links to Pulld once.</li>
+            <li>Every feature ships free under MIT. Each review summary links to Pulldemon once.</li>
             <li>Optional one-time keys remove the promotional link. The automated review disclosure remains visible. Keep PULLD_LICENSE_KEY in the publisher environment or GitHub Actions secrets. <NuxtLink to="/#license" class="text-mint underline">Check availability</NuxtLink>.</li>
           </ul>
         </section>

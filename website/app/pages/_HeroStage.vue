@@ -7,7 +7,7 @@
         aria-label="Pulldemon home"
       >
         <PulldemonMark :size="26" />
-        <span>pulldemon</span>
+        <span>Pulldemon</span>
       </NuxtLink>
 
       <nav class="hidden lg:flex items-center gap-4 lg:gap-6 text-sm font-semibold text-ink/72" aria-label="Primary">

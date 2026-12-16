@@ -15,10 +15,10 @@ const faqItems = [
   },
   {
     q: 'What happens when a provider hits a rate limit or my laptop sleeps?',
-    a: 'Pulld can switch to another configured provider after a rate limit. If your machine sleeps, a review may time out. Check the daemon and retry when it reconnects.',
+    a: 'Pulldemon can switch to another configured provider after a rate limit. If your machine sleeps, a review may time out. Check the daemon and retry when it reconnects.',
   },
   {
-    q: 'How do I run Pulld as a background service on macOS, Linux, or Windows?',
+    q: 'How do I run Pulldemon as a background service on macOS, Linux, or Windows?',
     a: 'After login and setup, run npx pulldemon service install. The installer supports launchd on macOS and systemd user services on Linux. Windows has no native service installer.',
   },
 ]
@@ -98,7 +98,7 @@ const faqItems = [
           aria-label="Pulldemon home"
         >
           <PulldemonMark :size="24" />
-          <span>pulldemon</span>
+          <span>Pulldemon</span>
         </NuxtLink>
 
         <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm font-medium text-chalk/72">
