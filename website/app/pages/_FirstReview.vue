@@ -50,7 +50,7 @@ import ReviewCommand from './_ReviewCommand.vue'
             The workflow ignored the encryption key.
           </h3>
           <p class="mt-2 text-base text-chalk/80">
-            The docs promised encrypted snapshots. Pulld found that the GitHub Actions workflow never passed the public key.
+            The docs promised encrypted snapshots. Pulldemon found that the GitHub Actions workflow never passed the public key.
           </p>
           <div class="mt-5 border-t border-chalk/15 pt-2">
             <a
@@ -60,7 +60,7 @@ import ReviewCommand from './_ReviewCommand.vue'
               <UIcon name="i-lucide-circle-check" class="size-5" aria-hidden="true" />
               Fixed in 7fea7f1
             </a>
-            <p class="text-chalk/80">The workflow now passes <code class="font-mono text-sm text-chalk">PULLD_PUBLIC_KEY</code> to Pulld.</p>
+            <p class="text-chalk/80">The workflow now passes <code class="font-mono text-sm text-chalk">PULLD_PUBLIC_KEY</code> to Pulldemon.</p>
           </div>
           <a
             href="https://github.com/harlan-zw/pulld/pull/160#issuecomment-7694863428"

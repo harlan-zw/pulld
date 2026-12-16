@@ -7,7 +7,7 @@ export const automaticReviewSteps = [
   {
     title: 'Sign in to the public relay',
     command: 'npx pulldemon login',
-    detail: 'Authorize this computer with GitHub. Pulld saves your snapshot key pair locally.',
+    detail: 'Authorize this computer with GitHub. Pulldemon saves your snapshot key pair locally.',
   },
   {
     title: 'Start the review service',

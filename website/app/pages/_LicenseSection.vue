@@ -35,7 +35,7 @@ whenever(visible, () => execute(), { once: true })
           <div class="rounded-xl bg-terminal p-4 font-mono text-sm text-chalk/80">
             <p>
               <a class="inline-flex items-center gap-1.5 align-middle font-sans font-extrabold text-mint hover:underline" href="#first-review">
-                <PulldemonMark variant="color" :size="18" /> Pulld
+                <PulldemonMark variant="color" :size="18" /> Pulldemon
               </a>
               · Automated review · <code>http</code> · a person merges
             </p>
@@ -63,7 +63,7 @@ whenever(visible, () => execute(), { once: true })
             <p>Automated review · <code>http</code> · a person merges</p>
           </div>
           <p class="text-base text-chalk/75">
-            Pulld verifies keys offline. Store <code class="font-mono text-sm">PULLD_LICENSE_KEY</code> on the publishing machine or in GitHub Actions secrets.
+            Pulldemon verifies keys offline. Store <code class="font-mono text-sm">PULLD_LICENSE_KEY</code> on the publishing machine or in GitHub Actions secrets.
             Keep it out of source control.
           </p>
         </div>
