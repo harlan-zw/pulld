@@ -4942,7 +4942,17 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
+    // Read only names from the pinned overlay. Keep rule contents out of published output.
+    const ruleFiles = this.ctx.storage.sql
+      .exec<{ name: string }>(
+        `SELECT rule.key AS name FROM jobs, json_each(jobs.spec_json, '$.metadata.trustedOverlay') AS rule
+         WHERE jobs.id = ? AND rule.type = 'text'`,
+        row.job_id,
+      )
+      .toArray()
+      .map(rule => rule.name)
     const record: WebhookJobRecord = {
+      ruleFiles,
       jobId: row.job_id,
       repo: row.repo,
       ...(row.pr_number !== null ? { prNumber: row.pr_number } : {}),

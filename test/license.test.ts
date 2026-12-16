@@ -355,6 +355,8 @@ describe('review summary attribution footer', () => {
       const res = await publishWebhookJobOutputs({
         record: {
           jobId: 'job_wh_lic_1',
+          ruleFiles: ['AGENTS.md', 'COPY.md'],
+          changedFiles: [{ path: 'docs/api.md', previousFilename: 'src/api.ts', additions: 0, deletions: 0, status: 'renamed' }],
           repo: 'acme/repo',
           prNumber: 12,
           headSha,
@@ -389,6 +391,9 @@ describe('review summary attribution footer', () => {
       licensePublicKeyPem: keys.publicKeyPem,
     })
     expect(withEnvLicense).not.toContain('pulld.dev')
+    expect(withEnvLicense).toContain('Review context')
+    expect(withEnvLicense).toContain('COPY.md')
+    expect(withEnvLicense).toContain('src/api.ts')
     expect(withEnvLicense).toContain('<sub>Reviewed by Acme Bot</sub>')
 
     const custom = signPulldLicense({ tier: 'team', sub: 'acme', hideBranding: true, reviewBrand: brand }, keys.privateKeyPem)

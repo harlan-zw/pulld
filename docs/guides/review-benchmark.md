@@ -1,7 +1,32 @@
-# Check a review against a known delivery fee
+# Check a review against known defects
 
 Run this from a Pulld source checkout with dependencies installed and an agent provider configured.
 Use Node.js 24 or later.
+
+## Replay three Pulld regressions
+
+Set `MODEL` to a model supported by your provider.
+
+```sh
+node scripts/review-benchmark.ts --suite history --driver opencode --model "$MODEL"
+```
+
+This runs six local reviews. Normal provider charges apply.
+Each checkout contains the contract and one staged file. The reviewer receives no labels or paired implementation.
+Each pair shares rules and the local review budget. Pulld rejects changes to the reported provider or model.
+
+| Reduced case | Regression |
+| --- | --- |
+| [Score](https://github.com/harlan-zw/pulld/pull/186) | An earlier score leaked into an unscored review. |
+| [Threads](https://github.com/harlan-zw/pulld/pull/179) | A reworded finding closed its active thread. |
+| [Queue](https://github.com/harlan-zw/pulld/pull/186) | An incomplete scan reported a clear queue. |
+
+A catch requires the changed line and the concrete input, actual result and expected result.
+The totals count missed cases, false blockers on repairs and other noise on repairs separately.
+Inspect `unverified` findings for wording differences. They count as misses.
+Any miss, false blocker, noise or provider failure makes the command exit nonzero.
+
+## Check the delivery threshold
 
 ```sh
 node scripts/review-benchmark.ts --driver opencode

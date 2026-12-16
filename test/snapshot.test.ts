@@ -174,6 +174,7 @@ describe('buildStrippedSnapshot', () => {
     const entries = await listTarEntries(result.value.archive)
     expect(entries).not.toContain('.pulld.yaml')
     expect(entries).not.toContain('GEMINI.md')
+    expect(result.value.ruleFiles.sort()).toEqual(['AGENTS.md', 'CLAUDE.md', 'REVIEW.md', 'VISION.md'])
     expect(result.value.strippedFiles).toContain('.pulld.yaml')
     expect(result.value.strippedFiles).toContain('GEMINI.md')
   })
