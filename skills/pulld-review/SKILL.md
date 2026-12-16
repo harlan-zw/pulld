@@ -1,9 +1,9 @@
 ---
 name: pulld-review
-description: Review local Git changes when the user asks for Pulld or pulld-review. Run the Pulld CLI and explain its findings. Offer a read-only chat preview when setup is missing.
+description: Review local Git changes when the user asks for Pulldemon, Pulld or pulld-review. Run the Pulldemon CLI and explain its findings. Offer a read-only chat preview when setup is missing.
 ---
 
-# Review local changes with Pulld
+# Review local changes with Pulldemon
 
 Work from the root of a trusted Git checkout. Keep the review read-only.
 Never stage files, run project scripts, disable the sandbox or post to GitHub.
@@ -16,14 +16,14 @@ Run `git status --short`. If Git fails or there is no commit, explain the proble
 - Default to combined staged and unstaged edits. Check `git diff --no-ext-diff --no-textconv --stat HEAD --`.
   Mention untracked files excluded from the diff.
 - For requested commits, check the same diff with a range like `HEAD~1..HEAD` or `main...HEAD` instead of `HEAD`.
-  Pulld 0.25.1 can include working files as context for committed changes.
+  Pulldemon 0.25.1 can include working files as context for committed changes.
   If local edits could affect that review, skip the CLI and offer a chat preview of the range.
 - For staged changes alone, use `--cached` instead of `HEAD`. Skip the CLI and offer a chat preview.
 
 If the selected diff is empty, say so and stop. Never silently switch targets.
 If the user requests a preview only, skip the CLI.
 
-## Run Pulld
+## Run Pulldemon
 
 Use Node.js 24+ and Bubblewrap on Linux or Seatbelt on macOS.
 Check readiness with `npx pulldemon doctor --json`.
@@ -43,7 +43,7 @@ npx pulldemon review --base HEAD --driver http --json
 
 For a committed range, replace `--base HEAD` with the chosen range, such as `--base main...HEAD`.
 Read the JSON even on exit code 1. Both `blocked` and `dismiss` can return 1.
-Only `status: reviewed` supplies a Pulld verdict. Report `no_changes` or errors without claiming success.
+Only `status: reviewed` supplies a Pulldemon verdict. Report `no_changes` or errors without claiming success.
 
 Lead with the verdict and `targetLabel`. Include `context` when available, especially `diff_only`.
 Report blocking findings first. Give each location, consequence and suggested fix.
@@ -52,12 +52,12 @@ Keep uncertainty and missing checks visible. Never treat a local verdict as merg
 ## Chat preview
 
 Only preview when the user accepts or requests it. Label the result **Chat preview**.
-Say that the current agent inspected the diff without running a Pulld review.
+Say that the current agent inspected the diff without running a Pulldemon review.
 Keep the diff in this chat. Never invoke a second provider.
 Inspect the selected Git diff without `--stat`, limiting paths to relevant source files.
 Skip credentials, private keys and environment files. Never display secret values.
 Report concrete regressions with a changed line, triggering input and consequence.
-State the scope and any omissions. Omit Pulld scores and verdicts.
+State the scope and any omissions. Omit Pulldemon scores and verdicts.
 
 See [local setup and scope](https://github.com/harlan-zw/pulld/blob/main/docs/guides/first-review.md#review-a-local-change),
 [0.25.1 context](https://github.com/harlan-zw/pulld/blob/v0.25.1/src/local-review.ts)
