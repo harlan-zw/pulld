@@ -1,6 +1,6 @@
 # Validates and deploys the Pulld Cloudflare Worker relay (`relay/`).
 # Runs typecheck and Wrangler dry-run on pull requests touching relay or shared protocol types.
-# Deploys with `--keep-vars` on pushes to main and manual dispatches, then smokes `/health`.
+# An optional manual promotion changes only the public relay's active version.
 
 name: Deploy Relay
 
@@ -11,6 +11,7 @@ on:
       - src/protocol.ts
       - src/types.ts
       - src/model-tier.ts
+      - scripts/promote-public-relay.ts
       - .github/workflows/deploy-relay.yml
   push:
     branches: [main]
@@ -20,7 +21,14 @@ on:
       - src/types.ts
       - src/model-tier.ts
       - .github/workflows/deploy-relay.yml
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      public_base_version:
+        description: Active public relay version UUID before staging. Leave both fields empty for normal deployment.
+        type: string
+      public_secret_version:
+        description: New public relay version UUID from wrangler versions secret bulk. Skips private deployment.
+        type: string
 
 permissions:
   contents: read
@@ -56,6 +64,7 @@ jobs:
     needs: [verify, deploy-public]
     if: >-
       !cancelled() && needs.verify.result == 'success' &&
+      inputs.public_base_version == '' && inputs.public_secret_version == '' &&
       (needs.deploy-public.result == 'success' || vars.PULLD_PUBLIC_RELAY_URL == '') &&
       github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     environment: production
@@ -110,7 +119,9 @@ jobs:
 
   deploy-public:
     needs: verify
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.PULLD_PUBLIC_RELAY_URL != ''
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (vars.PULLD_PUBLIC_RELAY_URL != '' || inputs.public_base_version != '' || inputs.public_secret_version != '')
     environment: production
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -140,12 +151,22 @@ jobs:
               ;;
           esac
       - name: Install relay dependencies
+        if: inputs.public_base_version == '' && inputs.public_secret_version == ''
         run: pnpm --dir relay install --ignore-workspace --frozen-lockfile --ignore-scripts
       - name: Deploy public relay Worker
+        if: inputs.public_base_version == '' && inputs.public_secret_version == ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: pnpm --dir relay deploy:public
+      - name: Promote public relay secrets
+        if: github.event_name == 'workflow_dispatch' && (inputs.public_base_version != '' || inputs.public_secret_version != '')
+        env:
+          PUBLIC_BASE_VERSION: ${{ inputs.public_base_version }}
+          PUBLIC_SECRET_VERSION: ${{ inputs.public_secret_version }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: node scripts/promote-public-relay.ts
       - name: Smoke public relay health endpoint
         env:
           PUBLIC_RELAY_URL: ${{ vars.PULLD_PUBLIC_RELAY_URL }}
