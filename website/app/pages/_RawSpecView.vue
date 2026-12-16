@@ -23,7 +23,7 @@ const installSpec = [
       <div class="flex flex-wrap items-center justify-between gap-4 border-b border-white/15 pb-4">
         <div class="flex items-center gap-3">
           <PulldemonMark :size="22" />
-          <strong class="text-sm">pulldemon / pulld (/raw)</strong>
+          <strong class="text-sm">Pulld /raw</strong>
         </div>
         <NuxtLink
           to="/"

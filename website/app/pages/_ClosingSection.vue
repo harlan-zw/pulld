@@ -95,10 +95,10 @@ const faqItems = [
         <NuxtLink
           to="/"
           class="inline-flex items-center gap-2.5 min-h-11 font-extrabold text-[18px] tracking-[-0.04em] text-chalk"
-          aria-label="Pulldemon home"
+          aria-label="Pulld home"
         >
           <PulldemonMark :size="24" />
-          <span>pulldemon</span>
+          <span>Pulld</span>
         </NuxtLink>
 
         <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm font-medium text-chalk/72">

@@ -4,10 +4,10 @@
       <NuxtLink
         to="/"
         class="inline-flex items-center gap-2.5 min-h-11 font-extrabold text-[19px] tracking-[-0.04em] text-ink"
-        aria-label="Pulldemon home"
+        aria-label="Pulld home"
       >
-        <PulldemonMark :size="26" />
-        <span>pulldemon</span>
+        <PulldemonMark :size="26" variant="color" />
+        <span>Pulld</span>
       </NuxtLink>
 
       <nav class="hidden lg:flex items-center gap-4 lg:gap-6 text-sm font-semibold text-ink/72" aria-label="Primary">
@@ -39,7 +39,7 @@
     <section class="hero-stage-outer relative w-full max-w-[1440px] mx-auto flex flex-col justify-start overflow-hidden">
       <img
         src="/brand/hero-stage.webp"
-        alt="Hazard Yellow coiled pipe-cleaner Pulldemon figurine inside a clear Gachapon capsule beside a small retro desktop Gachapon dispenser on a pale stone bench"
+        alt="The yellow Pulld mascot in a clear capsule beside a tabletop dispenser."
         width="1344"
         height="756"
         fetchpriority="high"

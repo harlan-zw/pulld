@@ -56,8 +56,8 @@ const rows: CompareRow[] = [
                 </th>
                 <th scope="col" class="py-4 px-5 sm:px-6 text-sm font-extrabold text-ink w-[39%] min-w-[240px]">
                   <span class="inline-flex items-center gap-2">
-                    <PulldemonMark :size="18" />
-                    <span>Pulldemon (local daemon)</span>
+                    <PulldemonMark :size="18" variant="color" />
+                    <span>Pulld (local daemon)</span>
                   </span>
                 </th>
                 <th scope="col" class="py-4 px-5 sm:px-6 text-sm font-bold text-ink-muted w-[39%] min-w-[240px]">

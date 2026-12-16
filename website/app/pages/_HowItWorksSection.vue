@@ -58,7 +58,7 @@ const { copy, copied, text } = useClipboard({ legacy: true })
           <div
             class="inline-flex rounded-lg bg-white/[0.05] border border-white/10 p-1"
             role="tablist"
-            aria-label="Pulldemon execution planes"
+            aria-label="Pulld execution planes"
           >
             <button
               type="button"
@@ -93,7 +93,7 @@ const { copy, copied, text } = useClipboard({ legacy: true })
         <div
           class="grid grid-cols-1 lg:grid-cols-[1fr_auto_1fr_auto_1.25fr_auto_1fr] gap-5 lg:gap-0 items-center"
           role="tablist"
-          aria-label="How Pulldemon works"
+          aria-label="How Pulld works"
         >
           <!-- 1. GitHub entry -->
           <button
@@ -184,7 +184,7 @@ const { copy, copied, text } = useClipboard({ legacy: true })
             </div>
           </div>
 
-          <!-- 3. Your Machine (dashed Hazard Yellow bwrap capsule around Pulldemon + live cycling CLI) -->
+          <!-- 3. Your Machine (dashed Hazard Yellow bwrap capsule around Pulld + live cycling CLI) -->
           <button
             type="button"
             role="tab"
