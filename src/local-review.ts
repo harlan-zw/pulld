@@ -54,6 +54,7 @@ import {
   cleanFindingSummary,
   formatAttributionFooter,
   isListedFollowUpFinding,
+  patchReleaseReviewFlag,
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
@@ -2312,7 +2313,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let riskFlag: ReviewRiskFlag | undefined
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
     if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
-      riskFlag = {
+      const release = !isFork && !prHasMergeConflicts && !changeDataIncompleteReason && !enforceIncompleteReason && !stalePrReason
+        ? patchReleaseReviewFlag(floor, scrubbedProposal)
+        : undefined
+      riskFlag = release ?? {
         kind: 'delicate',
         label: floor.hasProtectedPaths ? 'protected paths' : 'sensitive changes',
         reason: (effectiveRisk._tag === 'Sensitive' ? effectiveRisk.reason : undefined)

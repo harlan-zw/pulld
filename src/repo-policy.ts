@@ -590,6 +590,7 @@ export function mergeNestedRepoPulldConfig(
         ? Math.min(parent.policy.mergeRisk.maximumChangedLines, child.policy.mergeRisk.maximumChangedLines)
         : child.policy.mergeRisk.maximumChangedLines,
       sensitivePaths,
+      ...(inherit && parent.policy.mergeRisk.explicitManifestSensitivity ? { explicitManifestSensitivity: true } : {}),
       containedPaths: mergedContainedPaths,
       ...(mergedContainedGroups.length > 0 ? { containedPathGroups: mergedContainedGroups } : {}),
       ignorePaths,
@@ -727,6 +728,7 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
           maximumChangedFiles: Math.min(acc.policy.mergeRisk.maximumChangedFiles, next.policy.mergeRisk.maximumChangedFiles),
           maximumChangedLines: Math.min(acc.policy.mergeRisk.maximumChangedLines, next.policy.mergeRisk.maximumChangedLines),
           sensitivePaths,
+          ...(acc.policy.mergeRisk.explicitManifestSensitivity || next.policy.mergeRisk.explicitManifestSensitivity ? { explicitManifestSensitivity: true } : {}),
           containedPaths: combinedContainedPaths,
           ...(combinedGroups.length > 0 ? { containedPathGroups: combinedGroups } : {}),
           ...(hasPerFileContained ? { perFileContainedPaths: mergedPerFileContained } : {}),

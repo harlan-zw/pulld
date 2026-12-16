@@ -20,6 +20,8 @@ export interface MergeRiskPolicy {
   maximumChangedLines: number
   requireTestChange: boolean
   sensitivePaths: string[]
+  /** An explicit manifest rule must survive deduplication with the built-in glob. */
+  explicitManifestSensitivity?: true
   ignorePaths?: readonly string[]
 }
 
@@ -29,6 +31,8 @@ export interface PullRequestFile {
   additions: number
   deletions: number
   previousFilename: string | null
+  /** A one-step patch bump proven by a complete GitHub manifest hunk. */
+  packagePatchVersion?: string
 }
 
 export interface MergeRiskFloorOptions {
@@ -54,6 +58,8 @@ export interface MergeRiskFloorResult {
   /** True when any raw touched path (current or previous, before ignorePaths filtering) is a lockfile. */
   hasLockfiles?: boolean
   isProseOnly: boolean
+  /** Presentation only. This never changes merge eligibility or review depth. */
+  packagePatchVersion?: string
   reasons: string[]
   /** Non-relaxable structural floor reasons that classifierMode: enforce must never relax to Contained. */
   hardFloorReasons?: string[]
@@ -291,8 +297,15 @@ export function evaluateMergeRiskFloor(
     hardFloorReasons.push('Pull request has merge conflicts.')
   }
 
+  const version = files[0]?.packagePatchVersion
+  const onlyPatchVersions = version !== undefined && hasSensitivePaths && !hasProtectedPaths
+    && hardFloorReasons.length === 1 && !policy.explicitManifestSensitivity
+    && files.every(file => file.packagePatchVersion === version && !policy.sensitivePaths.some(pattern =>
+      pattern !== '**/package.json' && matchesGlob(file.path, pattern)))
+
   return {
     risk,
+    ...(onlyPatchVersions ? { packagePatchVersion: version } : {}),
     easeFloor,
     hasProtectedPaths,
     hasSensitivePaths,

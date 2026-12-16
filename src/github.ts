@@ -53,6 +53,32 @@ export function toSameOriginApiPath(linkUrl: string, apiBase: string): string | 
   }
 }
 
+// Require context from the opening brace. A "version" line alone could belong
+// to a nested object. Retain only the new version, never the source patch.
+function packagePatchVersion(file: Record<string, unknown>, filename: string): string | undefined {
+  if (!/(?:^|\/)package\.json$/.test(filename) || /payment|billing|stripe/i.test(filename)
+    || file.filename !== filename || file.status !== 'modified' || file.previous_filename != null
+    || file.additions !== 1 || file.deletions !== 1 || (file.changes !== undefined && file.changes !== 2)
+    || file.binary === true || file.truncated === true || typeof file.patch !== 'string' || file.patch.length > 8192) {
+    return
+  }
+
+  const [header, start, ...lines] = file.patch.split(/\r?\n/)
+  const size = /^@@ -1,([2-7]) \+1,\1 @@$/.exec(header ?? '')
+  if (!size || start !== ' {' || lines.length !== Number(size[1]))
+    return
+  const index = lines.findIndex(line => line.startsWith('-'))
+  if (index < 0 || !lines.slice(0, index).every(line => /^\s+"(?:name|type|description)":\s*"[^"]*",$/.test(line))
+    || !lines.slice(index + 2).every(line => line.startsWith(' '))) {
+    return
+  }
+  const before = /^-([ \t]*"version":[ \t]*")((?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})\.)(0|[1-9]\d{0,8})(",?)$/.exec(lines[index]!)
+  if (!before)
+    return
+  const next = before[2]! + (Number(before[3]) + 1)
+  return lines[index + 1] === `+${before[1]}${next}${before[4]}` ? next : undefined
+}
+
 export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] {
   if (!Array.isArray(rawFiles))
     return []
@@ -77,13 +103,19 @@ export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] 
     const previousFilename = typeof obj?.previous_filename === 'string' && obj.previous_filename.trim().length > 0
       ? obj.previous_filename.trim()
       : null
+    const version = obj && packagePatchVersion(obj, filename)
     files.push({
       path: filename,
+      ...(version ? { packagePatchVersion: version } : {}),
       status,
       additions,
       deletions,
       previousFilename,
     })
+  }
+  if (files.length !== rawFiles.length) {
+    for (const file of files)
+      delete file.packagePatchVersion
   }
   return files
 }
