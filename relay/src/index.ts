@@ -23,6 +23,7 @@ import type {
 } from '../../src/protocol.ts'
 import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
+import type { DeliveryAttempt } from './license-delivery.ts'
 import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
 import type { GitHubVerifier } from './public.ts'
@@ -1271,6 +1272,13 @@ export class BridgeRelay extends DurableObject<Env> {
         order_id TEXT NOT NULL,
         tier TEXT NOT NULL,
         delivered_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS license_delivery_attempts (
+        dedup_key TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        started_at INTEGER NOT NULL
       )
     `)
     this.schemaReady = true
@@ -5024,6 +5032,19 @@ export class BridgeRelay extends DurableObject<Env> {
             .toArray()
           return rows[0]?.tier
         },
+        reserve: (dedupKey, attempt) => {
+          const sql = this.ctx.storage.sql
+          sql.exec(
+            'INSERT OR IGNORE INTO license_delivery_attempts (dedup_key, fingerprint, started_at) VALUES (?, ?, ?)',
+            dedupKey,
+            attempt.fingerprint,
+            attempt.startedAt,
+          )
+          return sql.exec<Pick<DeliveryAttempt, 'fingerprint' | 'startedAt'>>(
+            'SELECT fingerprint, started_at AS startedAt FROM license_delivery_attempts WHERE dedup_key = ?',
+            dedupKey,
+          ).one()
+        },
         markDelivered: (record) => {
           this.ctx.storage.sql.exec(
             'INSERT OR IGNORE INTO license_deliveries (dedup_key, provider, order_id, tier, delivered_at) VALUES (?, ?, ?, ?, ?)',
@@ -5033,6 +5054,7 @@ export class BridgeRelay extends DurableObject<Env> {
             record.tier,
             record.deliveredAt,
           )
+          this.ctx.storage.sql.exec('DELETE FROM license_delivery_attempts WHERE dedup_key = ?', record.dedupKey)
         },
       },
     })

@@ -1,8 +1,9 @@
 import type { Checkout } from './license-offer.ts'
 import type { LicenseWebhookEnvLike } from './license-webhook.ts'
 import { isPlainObject } from '../../src/types.ts'
+import { licenseDelivery } from './license-delivery.ts'
 import { isPaymentLink } from './license-offer.ts'
-import { isLicenseWebhookEnabled, licenseProducts, parseDeliveryUrl, stripeLicenseMode, stripeRead } from './license-webhook.ts'
+import { isLicenseWebhookEnabled, licenseProducts, stripeLicenseMode, stripeRead } from './license-webhook.ts'
 
 async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<Checkout | null> {
   const id = env.PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID?.trim()
@@ -11,7 +12,7 @@ async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<Checkout |
   const product = licenseProducts(env)?.pro
   if (!id || !/^plink_[a-zA-Z0-9]+$/.test(id) || !priceId || !/^price_[a-zA-Z0-9]+$/.test(priceId)
     || !key || !product || !isLicenseWebhookEnabled(env)
-    || parseDeliveryUrl(env.PULLD_LICENSE_DELIVERY_URL)._tag === 'Err') {
+    || licenseDelivery(env)._tag === 'Err') {
     return null
   }
 

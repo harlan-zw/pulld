@@ -1,13 +1,15 @@
 import type { PulldLicenseTier } from '../../src/license.ts'
 import type { Result } from '../../src/types.ts'
+import type { LicenseDeliveryEnv, ReserveDelivery } from './license-delivery.ts'
 import { Buffer } from 'node:buffer'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { signPulldLicense, verifyPulldLicense } from '../../src/license.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
+import { deliverLicense, licenseDelivery } from './license-delivery.ts'
 
 export type LicenseWebhookProvider = 'polar' | 'stripe'
 
-export interface LicenseWebhookEnvLike {
+export interface LicenseWebhookEnvLike extends LicenseDeliveryEnv {
   PULLD_LICENSE_PUBLIC_KEY?: string
   PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID?: string
   PULLD_LICENSE_STRIPE_PRICE_ID?: string
@@ -16,8 +18,6 @@ export interface LicenseWebhookEnvLike {
   PULLD_LICENSE_PRO_PRODUCT_ID?: string
   PULLD_LICENSE_TEAM_PRODUCT_ID?: string
   PULLD_LICENSE_STRIPE_RESTRICTED_KEY?: string
-  PULLD_LICENSE_DELIVERY_URL?: string
-  PULLD_LICENSE_DELIVERY_TOKEN?: string
 }
 
 export interface LicenseDeliveryRecord {
@@ -30,6 +30,7 @@ export interface LicenseDeliveryRecord {
 
 export interface LicenseWebhookDedupStore {
   deliveredTier: (dedupKey: string) => PulldLicenseTier | undefined
+  reserve: ReserveDelivery
   markDelivered: (record: LicenseDeliveryRecord) => void
 }
 
@@ -386,26 +387,10 @@ function detectProvider(headers: Headers): LicenseWebhookProvider | null {
   return null
 }
 
-export function parseDeliveryUrl(raw: string | undefined): Result<string, string> {
-  const trimmed = raw?.trim() ?? ''
-  if (trimmed.length === 0)
-    return err('License delivery endpoint is not configured.')
-  let parsed: URL
-  try {
-    parsed = new URL(trimmed)
-  }
-  catch {
-    return err('License delivery endpoint URL is invalid.')
-  }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password)
-    return err('License delivery endpoint must use HTTPS.')
-  return ok(parsed.toString())
-}
-
 /**
  * Handles `POST /webhooks/license`: verifies Polar (Standard Webhooks) or Stripe webhook signatures,
- * mints an offline-verifiable `pulld_lic_v1` Ed25519 license key on paid orders, and delivers it
- * to `PULLD_LICENSE_DELIVERY_URL`. Fails closed with 503 if delivery URL is unset and 502 if
+ * mints an offline-verifiable `pulld_lic_v1` Ed25519 license key on paid orders, and delivers it.
+ * Fails closed with 503 if delivery is not configured and 502 if
  * delivery fails so the billing provider retries automatically. Never returns or logs raw license keys.
  */
 export async function handleLicenseWebhook(options: {
@@ -476,16 +461,16 @@ export async function handleLicenseWebhook(options: {
   }
 
   const dedupKey = `${parsed.provider}:${parsed.orderId}`
+  const duplicate = (tier: PulldLicenseTier) => jsonResponse({
+    ok: true,
+    duplicate: true,
+    provider: parsed.provider,
+    orderId: parsed.orderId,
+    tier,
+  }, 200)
   const deliveredTier = options.dedup?.deliveredTier(dedupKey)
-  if (deliveredTier) {
-    return jsonResponse({
-      ok: true,
-      duplicate: true,
-      provider: parsed.provider,
-      orderId: parsed.orderId,
-      tier: deliveredTier,
-    }, 200)
-  }
+  if (deliveredTier)
+    return duplicate(deliveredTier)
 
   const products = licenseProducts(options.env)
   if (!products)
@@ -494,6 +479,7 @@ export async function handleLicenseWebhook(options: {
 
   const fetchFn = options.fetch ?? globalThis.fetch
   let productId: string | null
+  let mode: 'live' | 'test' | null = null
   if (parsed.provider === 'stripe') {
     const key = options.env.PULLD_LICENSE_STRIPE_RESTRICTED_KEY?.trim()
     if (!key)
@@ -504,11 +490,15 @@ export async function handleLicenseWebhook(options: {
         return errorResponse(503, 'configuration_error', 'Configure the one-time Stripe price ID.')
       if (!parsed.email)
         return errorResponse(503, 'delivery_error', 'Stripe Checkout must supply a buyer email for license delivery.')
-      const mode = stripeLicenseMode(options.env, key)
+      mode = stripeLicenseMode(options.env, key)
       if (!mode || parsed.livemode !== (mode === 'live'))
         return errorResponse(503, 'configuration_error', 'Check the Stripe mode and license signing key.')
     }
     const product = await loadStripeProduct(parsed.orderId, key, fetchFn, pro, priceId)
+    // Another event for this order can finish while the object waits on Stripe.
+    const delivered = options.dedup?.deliveredTier(dedupKey)
+    if (delivered)
+      return duplicate(delivered)
     if (product._tag === 'Err')
       return errorResponse(502, 'product_lookup_error', product.error)
     productId = product.value
@@ -520,9 +510,9 @@ export async function handleLicenseWebhook(options: {
   if (!tier)
     return jsonResponse({ ok: true, ignored: true, provider: parsed.provider, reason: 'ineligible_product' }, 200)
 
-  const deliveryUrlRes = parseDeliveryUrl(options.env.PULLD_LICENSE_DELIVERY_URL)
-  if (deliveryUrlRes._tag === 'Err')
-    return errorResponse(503, 'configuration_error', deliveryUrlRes.error)
+  const delivery = licenseDelivery(options.env)
+  if (delivery._tag === 'Err')
+    return errorResponse(503, 'configuration_error', delivery.error)
 
   const signed = signPulldLicense(
     {
@@ -536,35 +526,26 @@ export async function handleLicenseWebhook(options: {
   if (signed._tag === 'Err')
     return errorResponse(503, 'configuration_error', 'License signing key is invalid.')
 
-  const deliveryToken = options.env.PULLD_LICENSE_DELIVERY_TOKEN?.trim()
-  let deliveryRes: Response
   try {
-    deliveryRes = await fetchFn(deliveryUrlRes.value, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
-        'idempotency-key': `pulld-license:${dedupKey}`,
-        ...(deliveryToken ? { authorization: `Bearer ${deliveryToken}` } : {}),
-      },
-      body: JSON.stringify({
-        email: parsed.email ?? null,
-        orderId: parsed.orderId,
-        tier,
-        licenseKey: signed.value,
-      }),
-      redirect: 'manual',
+    const result = await deliverLicense(delivery.value, {
+      email: parsed.email ?? null,
+      orderId: parsed.orderId,
+      tier,
+      licenseKey: signed.value,
+    }, {
+      dedupKey,
+      mode,
+      now,
+      reserve: options.dedup?.reserve,
+      fetch: fetchFn,
     })
+    if (result._tag === 'Err')
+      return errorResponse(503, 'delivery_error', result.error)
   }
   catch {
+    // Never reflect a provider response. It may echo the buyer's address or key.
     return errorResponse(502, 'delivery_error', 'License delivery failed.')
   }
-
-  await deliveryRes.body?.cancel().catch(() => {
-    // Discard delivery response body; never reflect or log it in case it echoes licenseKey.
-  })
-
-  if (!deliveryRes.ok)
-    return errorResponse(502, 'delivery_error', 'License delivery failed.')
 
   options.dedup?.markDelivered({
     dedupKey,
