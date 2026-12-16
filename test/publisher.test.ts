@@ -2143,6 +2143,7 @@ describe('createSafeOutputsPublisher', () => {
     })
 
     expect(res._tag).toBe('Ok')
+    expect(res).toMatchObject({ value: { verdict: 'blocked', blockingCount: 5 } })
     // Dismissed finding is absent from overview and inline threads.
     expect(overviewBody).not.toContain('Dismissed blocking alert')
     // Default showControls: true renders 1-click checkboxes under folded follow-ups.

@@ -29,6 +29,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment } from './action/router.ts'
+import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { githubObject } from './github-auth.ts'
@@ -50,6 +51,7 @@ import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from 
 import { loadDaemonProfile } from './profile.ts'
 import { MAX_PROMPT_CHARS } from './protocol.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
+import { reviewContext } from './review-context.ts'
 import {
   cleanFindingSummary,
   formatAttributionFooter,
@@ -80,67 +82,7 @@ const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
 const ROOT_TRUSTED_RULE_SET = new Set<string>(TRUSTED_RULE_FILES)
 
-const CREDENTIAL_FILE_EXTENSIONS = new Set([
-  '.pem',
-  '.key',
-  '.p12',
-  '.pfx',
-  '.jks',
-  '.keystore',
-  '.kdbx',
-  '.ovpn',
-])
-
-const CREDENTIAL_EXACT_NAMES = new Set([
-  '.env',
-  '.npmrc',
-  '.netrc',
-  '.pypirc',
-  '.git-credentials',
-  '.htpasswd',
-  '.pgpass',
-  '.credentials.json',
-  'credentials.json',
-  'service-account.json',
-  'serviceaccount.json',
-  'secrets.json',
-  'secrets.yaml',
-  'secrets.yml',
-  'daemon.env',
-])
-
-const CREDENTIAL_DIR_SEGMENTS = new Set([
-  '.ssh',
-  '.gnupg',
-  '.aws',
-])
-
-const PRIVATE_SSH_KEY_PREFIXES = ['id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa'] as const
-
-/** Returns true when a repo-relative path points to an environment, private key, or credential file. */
-export function isSensitiveCredentialPath(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
-  if (!normalized)
-    return false
-  const segments = normalized.split('/').map(s => s.toLowerCase())
-  for (const segment of segments) {
-    if (CREDENTIAL_DIR_SEGMENTS.has(segment))
-      return true
-  }
-  const lowerName = segments.at(-1) ?? ''
-  if (CREDENTIAL_EXACT_NAMES.has(lowerName) || lowerName.startsWith('.env.'))
-    return true
-  if (lowerName === 'auth.json' && (segments.includes('.codex') || segments.includes('opencode')))
-    return true
-  for (const prefix of PRIVATE_SSH_KEY_PREFIXES) {
-    if ((lowerName === prefix || lowerName.startsWith(`${prefix}.`)) && !lowerName.endsWith('.pub'))
-      return true
-  }
-  const dotIdx = lowerName.lastIndexOf('.')
-  if (dotIdx > 0 && CREDENTIAL_FILE_EXTENSIONS.has(lowerName.slice(dotIdx)))
-    return true
-  return false
-}
+export { isSensitiveCredentialPath } from './credential-path.ts'
 
 function unquoteGitDiffPath(raw: string): string {
   const trimmed = raw.trim()
@@ -308,6 +250,7 @@ export interface LocalReviewOptions {
 
 export interface LocalReviewResult extends ReviewBranding {
   /** Additional context made available alongside the patch. */
+  reviewContext?: string[]
   context?: 'commit' | 'working_tree' | 'diff_only'
   licenseWarning?: string
   status: 'reviewed' | 'no_changes'
@@ -1310,7 +1253,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
   ]
 
-  if (result.context === 'commit')
+  if (result.reviewContext)
+    lines.push('Review context', ...result.reviewContext)
+  else if (result.context === 'commit')
     lines.push(`Files from ${result.headSha?.slice(0, 7)}. Local edits excluded.`)
   else if (result.context === 'working_tree')
     lines.push('Tracked working tree files included.')
@@ -1926,6 +1871,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   let snapshotArchive: Buffer | undefined
+  let strippedEntries = 0
   let context: LocalReviewResult['context'] = 'diff_only'
   if (isLocalBranchReview && options.exec === undefined && selectedDriver.id !== 'http') {
     const trackedTempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-'))
@@ -1952,6 +1898,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           if (strippedChangedCreds.length > 0) {
             changeDataIncompleteReason ??= `Credential filtering omitted ${strippedChangedCreds.length} changed ${strippedChangedCreds.length === 1 ? 'file' : 'files'} from review (${strippedChangedCreds.slice(0, 3).join(', ')}).`
           }
+          strippedEntries = builtSnapshot.value.strippedFiles.length
           snapshotArchive = builtSnapshot.value.archive
           context = workspaceCommit ? 'commit' : 'working_tree'
         }
@@ -2411,7 +2358,21 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   })
 
   const warning = licenseWarning(resolvedLicense)
+  const inputs = reviewContext({
+    source: context === 'commit' ? 'Commit files' : context === 'working_tree' ? 'Tracked working tree' : 'Diff and rules only',
+    head: headSha,
+    base: policyBaseSha,
+    files,
+    rules: safeRules.map(rule => rule.name),
+    policies: repoConfig.sourcePolicyFiles,
+    limitations: [
+      ...(changeDataIncompleteReason ? ['Partial change data'] : []),
+      ...(credentialTouchedPaths.size ? [`Filtered paths · ${credentialTouchedPaths.size}`] : []),
+      ...(strippedEntries ? [`Snapshot entries omitted · ${strippedEntries}`] : []),
+    ],
+  })
   const rawRenderedMarkdown = renderCanonicalReviewComment({
+    reviewContext: inputs,
     ...(repository ? { repository } : {}),
     ...(headSha ? { headSha } : {}),
     ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
@@ -2472,6 +2433,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   return ok({
     status: 'reviewed',
+    reviewContext: inputs,
     context,
     targetLabel,
     ...(repository ? { repository } : {}),

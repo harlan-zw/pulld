@@ -797,7 +797,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
 
   const rootConfig: RepoPulldConfig = {
     ...parsedRoot,
-    sourcePolicyFiles: parsedRoot.sourcePolicyFiles ?? [PULLD_CONFIG_FILENAME],
+    sourcePolicyFiles: rootFile.value === null ? [] : [PULLD_CONFIG_FILENAME],
   }
   const ancestorDirs = ancestorDirectoriesForPaths(touchedPaths)
   if (ancestorDirs.length === 0)

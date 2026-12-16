@@ -426,6 +426,10 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(renamedProtected.value.verdict).toBe('review')
       expect(renamedProtected.value.riskFlag?.kind).toBe('delicate')
       expect(renamedProtected.value.renderedMarkdown).toContain('⚪ **Delicate**')
+      expect(renamedProtected.value.renderedMarkdown).toContain('Review context')
+      expect(renamedProtected.value.renderedMarkdown).toContain('.github/workflows/ci.yml')
+      expect(renamedProtected.value.renderedMarkdown).toContain('docs/ci.md')
+      expect(renamedProtected.value.renderedMarkdown).not.toContain('.pulld.yaml')
     }
 
     // 5. Security boundary path triggers dedicated security pass and merges discovered findings.

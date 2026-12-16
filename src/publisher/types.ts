@@ -6,7 +6,7 @@ import type { MergeRiskPolicy } from '../presets/merge-risk.ts'
 import type { ReviewPolicy } from '../presets/policy.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { HarnessIssueCategory, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
-import type { ObserveShadowMarkerState, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from '../review-format.ts'
+import type { ObserveShadowMarkerState, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown, ReviewVerdict } from '../review-format.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { normalizeStateKey } from '../protocol.ts'
@@ -17,6 +17,7 @@ const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
 const BUILTIN_TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]'])
 
 export interface SafePublisherOptions extends ReviewBranding {
+  reviewContext?: string[]
   repository: string
   allowedOutputs: readonly SafeOutputType[]
   token?: string
@@ -107,7 +108,7 @@ export interface SafePublisherOptions extends ReviewBranding {
 
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
-    | { type: 'post_review', id: number, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
+    | { type: 'post_review', id: number, verdict?: ReviewVerdict, blockingCount?: number, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
     | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }

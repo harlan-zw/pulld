@@ -22,6 +22,7 @@ import {
   valueBand,
   worthToValue,
 } from './presets/scoring.ts'
+import { reviewContextSection } from './review-context.ts'
 
 export type StatusDot = 'work' | 'ready' | 'act' | 'done'
 
@@ -159,6 +160,7 @@ export interface RepairLineageState {
 }
 
 export interface CanonicalReviewInput extends ReviewBranding {
+  reviewContext?: string[]
   repository?: string
   headSha?: string
   reviewedBaseSha?: string
@@ -193,6 +195,7 @@ export interface CanonicalReviewInput extends ReviewBranding {
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
+  reviewContext?: string[]
   repository?: string
   headSha?: string
   reviewedBaseSha?: string
@@ -1136,6 +1139,12 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
 
 /** Renders the single canonical PR overview comment from structured review findings. */
 export function renderCanonicalReviewComment(input: CanonicalReviewInput): string {
+  return canonicalReview(input).body
+}
+
+export type ReviewVerdict = 'ready' | 'review' | 'delicate' | 'blocked' | 'dismiss'
+
+export function canonicalReview(input: CanonicalReviewInput) {
   const dismissed = input.dismissedFingerprints
   const activeFindings = dismissed && dismissed.size > 0
     ? input.findings.filter(f => !dismissed.has(findingFingerprint(f)))
@@ -1181,7 +1190,15 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ? cleanLine(input.riskFlag.reason)
     : ''
 
-  const status = isHardReject
+  const verdict: ReviewVerdict = isHardReject
+    ? 'dismiss'
+    : blocking.length || input.changesRequested
+      ? 'blocked'
+      : input.riskFlag?.kind === 'delicate'
+        ? 'delicate'
+        : input.riskFlag || advisoryRisk ? 'review' : 'ready'
+
+  const status = verdict === 'dismiss'
     ? statusLine('act', 'Dismissal recommended', valueBadge)
     : blocking.length > 0
       ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
@@ -1243,6 +1260,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   const scoreBreakdownLines = buildScoreBreakdownSection(input.scoreBreakdown)
   const below: string[] = [
     ...scoreBreakdownLines,
+    ...reviewContextSection(input.reviewContext),
     footer,
   ]
 
@@ -1295,7 +1313,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     input.showControls === true,
   )
 
-  return [...above, ...followUpLines, ...below].join('\n')
+  return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
 }
 
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
@@ -1334,7 +1352,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   })
 
   const headerLines = [...markers, status, '']
-  const footerLines = [footer]
+  const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0
     ? [
         `<details><summary><b>${plural(commentNotes.length, 'inline note')}</b></summary>`,
