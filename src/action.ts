@@ -3611,6 +3611,26 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const effectiveClaimWaitSec = daemonOnlineAtQueue
     ? (options.queueWaitSec ?? Math.min(options.timeoutSec ?? 900, Math.max(offlineWaitSec, 300)))
     : offlineWaitSec
+  // Keep the original queue position. Submitting another job could start two reviews.
+  const retryWaitSec = daemonOnlineAtQueue && options.queueWaitSec === undefined
+    && requiresReviewVerdict(trigger, allowedOutputs) && !isDedicatedSecurityPass
+    && hasGitHubAuth && !options.dryRun && effectivePrNumber !== undefined
+    && effectiveDiffBaseSha && explicitPolicyBaseBranch
+    ? Math.min(300, jobSpec.limits.timeoutSec - effectiveClaimWaitSec)
+    : 0
+  let retriedClaim = false
+  let stoppedReview: string | undefined
+  const checkQueuedReview = async () => {
+    const res = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+    if (res._tag === 'Err')
+      return 'Pulld could not verify the queued review. Check GitHub access and retry.'
+    const pr = githubObject(res.value.data)
+    const base = githubObject(pr?.base)
+    if (pr?.state !== 'open' || pr.draft !== false)
+      return 'The pull request is no longer open for review.'
+    if (githubObject(pr.head)?.sha !== options.headSha || base?.sha !== effectiveDiffBaseSha || base?.ref !== explicitPolicyBaseBranch)
+      return 'The pull request changed. Request a review of the current revision.'
+  }
 
   const effectiveJobId = isPlainObject(registerJson) && typeof registerJson.id === 'string'
     ? registerJson.id
@@ -4452,12 +4472,33 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
-    const daemonTimer = setTimeout(() => {
+    const stopWaiting = () => {
       if (claimed || finished)
         return
       neutralOffline = true
       sendFrame({ _tag: 'ClientCancel', jobId: effectiveJobId, reason: 'No daemon claimed job within wait timeout.' })
       finish(ok(undefined))
+    }
+    const verifyQueuedReview = async () => {
+      const reason = await checkQueuedReview()
+      if (finished || !reason)
+        return
+      stoppedReview = reason
+      sendFrame({ _tag: 'ClientCancel', jobId: effectiveJobId, reason })
+      finish(ok(undefined))
+    }
+    let daemonTimer = setTimeout(() => {
+      if (claimed || finished)
+        return
+      if (retryWaitSec <= 0)
+        return stopWaiting()
+      retriedClaim = true
+      daemonTimer = setTimeout(stopWaiting, retryWaitSec * 1000)
+      // Serialize with incoming claims, including claims that race the GitHub read.
+      eventQueue = eventQueue.then(verifyQueuedReview).then(() => {
+        if (!finished)
+          log(`[pulld] system: Daemon busy. Keeping the same review queued for up to ${retryWaitSec}s more.`)
+      })
     }, waitForDaemonMs)
 
     const replayUnackedFrames = (socket: ActionWebSocket, frames: Iterable<string>) => {
@@ -4540,7 +4581,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             return
           lastSeq = frame.event.seq
           const event = frame.event
-          eventQueue = eventQueue.then(() => handleEvent(event)).then(() => {
+          // Stop the queue timer when the claim arrives. GitHub verification may finish later.
+          if (retriedClaim && event.type !== 'job.queued')
+            clearTimeout(daemonTimer)
+          eventQueue = eventQueue.then(async () => {
+            if (retriedClaim && !claimed && event.type !== 'job.queued' && !finished)
+              await verifyQueuedReview()
+            if (!retriedClaim || !finished)
+              await handleEvent(event)
             if (event.type === 'job.completed')
               finish(ok(undefined))
           })
@@ -4653,7 +4701,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return ok(failed)
     }
 
-    return finishWaiting(effectiveJobId, daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline', verifyRounds, effectiveClaimWaitSec)
+    const waited = effectiveClaimWaitSec + (retriedClaim ? retryWaitSec : 0)
+    return finishWaiting(effectiveJobId, daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline', verifyRounds, waited)
+  }
+
+  if (retriedClaim) {
+    const reason = stoppedReview ?? await checkQueuedReview()
+    if (reason) {
+      await cleanupPreFlightFailure(`⚪ **Skipped** · ${reason}`, 'Review skipped', reason)
+      return returnNeutralNoOp(reason)
+    }
   }
 
   const assembledProposals: SafeOutputProposal[] = [...nonPatchProposals]

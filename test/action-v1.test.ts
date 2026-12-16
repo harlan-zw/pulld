@@ -1013,6 +1013,155 @@ describe('pulld action v1', () => {
     expect(sockets[0]!.sent.some(f => f._tag === 'ClientCancel')).toBe(true)
   })
 
+  it.each([
+    'late claim',
+    'still busy',
+    'closed',
+    'draft',
+    'head moved',
+    'base moved',
+    'retargeted',
+    'unreadable',
+    'closed before claim',
+    'closed before publication',
+    'explicit limit',
+    'job timeout',
+    'offline',
+    'abort',
+  ])('bounds the busy review retry (%s)', async (scenario) => {
+    const headSha = 'a'.repeat(40)
+    const base = { ref: 'main', sha: 'b'.repeat(40) }
+    const pr = { number: 42, state: 'open', draft: false, head: { sha: headSha, repo: { full_name: 'owner/repo' } }, base }
+    const controller = new AbortController()
+    const socket = new MockActionSocket('ws://test')
+    let markReady!: () => void
+    const ready = new Promise<void>((resolve) => {
+      markReady = resolve
+    })
+    const registrations: string[] = []
+    const published: string[] = []
+    const logs: string[] = []
+    let live = pr
+    let slowRead = false
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const result = runAction({
+        repository: 'owner/repo',
+        headSha,
+        eventName: 'pull_request',
+        eventPayload: { action: 'opened', pull_request: pr, repository: { full_name: 'owner/repo' } },
+        trustTier: 'untrusted',
+        allowedOutputs: ['post_review'],
+        relayUrl: 'https://relay.pulld.dev',
+        relayToken: 'relay-token',
+        githubToken: 'gh-token',
+        skipSnapshot: true,
+        postWorkingComment: false,
+        dedicatedSecurityPass: false,
+        ...(scenario === 'explicit limit' ? { queueWaitSec: 300 } : {}),
+        ...(scenario === 'job timeout' ? { timeoutSec: 360 } : {}),
+        signal: controller.signal,
+        onLog: line => logs.push(line),
+        fetch: async (input, init) => {
+          const url = new URL(String(input))
+          if (url.pathname === '/v1/jobs') {
+            const { id } = JSON.parse(String(init?.body))
+            registrations.push(id)
+            return Response.json({ id, connectedWorkers: scenario === 'offline' ? 0 : 1 }, { status: 201 })
+          }
+          if (url.pathname.endsWith('/pulls/42/files'))
+            return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
+          if (url.pathname.endsWith('/pulls/42') && slowRead) {
+            slowRead = false
+            await new Promise(resolve => setTimeout(resolve, 5))
+          }
+          if (url.pathname.endsWith('/pulls/42'))
+            return scenario === 'unreadable' && registrations.length ? Response.json({}, { status: 403 }) : Response.json(live)
+          if (url.pathname.endsWith('/issues/42/comments') && init?.method === 'POST') {
+            published.push(JSON.parse(String(init.body)).body)
+            return Response.json({ id: 42 }, { status: 201 })
+          }
+          return Response.json([])
+        },
+        createWebSocket: () => {
+          queueMicrotask(() => {
+            socket.open()
+            markReady()
+          })
+          return socket
+        },
+      })
+      await ready
+      if (scenario === 'closed')
+        live = { ...pr, state: 'closed' }
+      if (scenario === 'draft')
+        live = { ...pr, draft: true }
+      if (scenario === 'head moved')
+        live = { ...pr, head: { ...pr.head, sha: 'c'.repeat(40) } }
+      if (scenario === 'base moved')
+        live = { ...pr, base: { ...base, sha: 'd'.repeat(40) } }
+      if (scenario === 'retargeted')
+        live = { ...pr, base: { ...base, ref: 'other' } }
+      await vi.advanceTimersByTimeAsync(scenario === 'offline' ? 30_000 : 300_000)
+      const retry = ['late claim', 'still busy', 'job timeout', 'closed before claim', 'closed before publication', 'abort'].includes(scenario)
+      expect(socket.readyState).toBe(retry ? 1 : 3)
+      if (scenario === 'abort')
+        controller.abort()
+      if (scenario === 'still busy' || scenario === 'job timeout') {
+        await vi.advanceTimersByTimeAsync(scenario === 'job timeout' ? 59_999 : 299_999)
+        expect(socket.readyState).toBe(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(socket.readyState).toBe(3)
+      }
+      if (scenario === 'late claim' || scenario === 'closed before claim' || scenario === 'closed before publication') {
+        if (scenario === 'closed before claim')
+          live = { ...pr, state: 'closed' }
+        if (scenario === 'late claim') {
+          await vi.advanceTimersByTimeAsync(299_999)
+          slowRead = true
+        }
+        const jobId = registrations[0]!
+        socket.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'worker', backend: 'codex' } })
+        await vi.advanceTimersByTimeAsync(5)
+        if (scenario === 'closed before publication') {
+          await vi.advanceTimersByTimeAsync(1000)
+          live = { ...pr, state: 'closed' }
+        }
+        socket.receive({
+          _tag: 'RelayEvent',
+          event: {
+            seq: 2,
+            ts: 2,
+            jobId,
+            type: 'job.proposal',
+            round: 1,
+            proposal: { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: 75 },
+          },
+        })
+        socket.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
+      }
+      const res = await result
+      expect(registrations).toHaveLength(1)
+      const completed = scenario === 'late claim' || scenario === 'closed before publication'
+      expect(socket.sent.filter(frame => frame._tag === 'ClientCancel')).toHaveLength(completed ? 0 : 1)
+      expect(published).toHaveLength(scenario === 'late claim' ? 1 : 0)
+      if (scenario === 'abort')
+        expect(res._tag).toBe('Err')
+      else if (scenario === 'late claim')
+        expect(res).toMatchObject({ _tag: 'Ok', value: { status: 'succeeded' } })
+      else if (scenario === 'still busy' || scenario === 'explicit limit' || scenario === 'offline' || scenario === 'job timeout')
+        expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: scenario === 'offline' ? 'daemon_offline' : 'daemon_busy' } })
+      else
+        expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'no_op' } })
+      if (scenario === 'still busy')
+        expect(logs.join('\n')).toContain('600s')
+    }
+    finally {
+      controller.abort()
+      vi.useRealTimers()
+    }
+  })
+
   it('distinguishes daemon_busy from daemon_offline and waits queueWaitSec when daemons are connected', async () => {
     let registeredJobId = ''
     const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
