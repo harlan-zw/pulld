@@ -171,8 +171,11 @@ Reconcile the order against Cloudflare delivery logs before manual fulfillment. 
 
 Leave `PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID` unset until the delivery service and webhook work.
 The site reads `GET https://relay.pulld.dev/license/checkout` when the license section enters view.
-It only links to live US$49 checkouts on `buy.stripe.com`. Stripe displays the final total.
-Self-hosted relays can configure their own prices.
+It only links to live US$49 checkouts plus applicable tax on `buy.stripe.com`.
+Enable [Stripe Managed Payments](https://docs.stripe.com/payments/managed-payments/use-payment-links) on the Payment Link.
+Set the Price's `tax_behavior` to `exclusive`. Stripe displays the final total.
+Check [regional tax coverage](https://docs.stripe.com/payments/managed-payments/tax-compliance#unsupported-countries-for-tax-coverage) separately.
+The public relay sets `PULLD_PUBLIC_LICENSE_CHECKOUT=1` for all its hostnames. Self-hosted relays retain their own checkout settings.
 
 1. Configure the Stripe webhook and delivery settings above. Require a buyer email.
 2. Create a [Stripe Payment Link](https://docs.stripe.com/payment-links) for the Pro product with one fixed, positive one-time price.
