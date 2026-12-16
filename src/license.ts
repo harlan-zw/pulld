@@ -329,5 +329,5 @@ export function resolvePulldLicense(sources: {
 
 export function licenseWarning(license: ResolvedPulldLicense): string | undefined {
   if (license.reason)
-    return `Pulld could not verify the license key (${license.reason}). Using the default review footer.`
+    return `Pulldemon could not verify the license key (${license.reason}). Using the default review footer.`
 }

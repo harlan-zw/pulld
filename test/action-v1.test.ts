@@ -774,7 +774,7 @@ describe('pulld action v1', () => {
     expect(logs.some(line => line.includes('[pulld] thought: Analyzing src/math.ts'))).toBe(true)
 
     const summaryMd = await readFile(summaryPath, 'utf8')
-    expect(summaryMd).toContain('## Pulld Run Summary')
+    expect(summaryMd).toContain('## Pulldemon Run Summary')
     expect(summaryMd).toContain('Patch PR #9')
   })
 
@@ -2244,6 +2244,7 @@ describe('pulld action v1', () => {
     })
     expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'succeeded' } })
     expect(writes).toEqual(['/issues/47/comments'])
+    expect(reply).toContain('**Pulldemon status**')
     expect(reply).toContain(summary)
     expect(reply).toContain(action)
     if (scenario === 'cancelled job')
@@ -2338,6 +2339,7 @@ describe('pulld action v1', () => {
     }
     expect(relayCalls).toBe(0)
     expect(postedReplies).toHaveLength(1)
+    expect(postedReplies[0]).toContain('**Pulldemon commands**')
     expect(postedReplies[0]).toContain('@pulld review')
     expect(postedReplies[0]).toContain('@pulld repair')
   })
@@ -2560,7 +2562,8 @@ describe('pulld action v1', () => {
     expect(patchedBodies[0]).toContain('[view run](https://github.com/harlan-zw/pulld/actions/runs/999)')
     expect(patchedBodies[0]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
 
-    expect(patchedBodies[1]).toContain('⚪ **Waiting** · no Pulld daemon online')
+    expect(patchedBodies[1]).toContain('⚪ **Waiting** · no daemon online')
+    expect(patchedBodies[1]?.match(/Pulldemon/g)).toHaveLength(1)
     expect(patchedBodies[1]).toContain('Re-run the workflow')
     expect(patchedBodies[1]).toContain(`<!-- pulld:reviewed-sha:${reviewedSha} -->`)
     expect(patchedBodies[1]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
@@ -6268,6 +6271,7 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
     expect(dismissRes._tag).toBe('Ok')
+    expect(postedComments[1]).toContain('Pulldemon interactive control')
     expect(postedComments[1]).toContain(`[run logs](${runUrl})`)
     expect(postedComments[1]).toContain(`[AI policy](${policyUrl})`)
 
@@ -9769,7 +9773,7 @@ export default async function () {
       headPulldYaml: `preset: balanced\nlicenseKey: ${prHeadLicense.value}\n`,
     })
     expect(headOnlyComment).toContain(DEFAULT_ATTRIBUTION_FOOTER)
-    expect(headOnlyComment).toContain('<strong>Pulld</strong>')
+    expect(headOnlyComment).toContain('<strong>Pulldemon</strong>')
     expect(headOnlyComment).not.toContain('Injected PR Footer')
 
     // 2. Base-pinned .pulld.yaml licenseKey IS trusted -> suppresses branding and renders customFooter.

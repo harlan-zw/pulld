@@ -349,7 +349,7 @@ describe('formatPrConformancePromptInstructions', () => {
     expect(instructions).toContain('[body:body_missing_heading]')
     expect(instructions).toContain('Resolves #N')
     expect(instructions).toContain('Verification, Testing, Test Plan, or QA')
-    expect(instructions).toContain(PR_CONFORMANCE_DISCLOSURE)
+    expect(instructions).toContain('Pulldemon updated this pull request description.')
     expect(instructions).toContain('Broken title.')
     expect(instructions).toContain('https://example.com/shot.png')
   })
@@ -446,13 +446,13 @@ describe('org template, bot conformance, and propose_patch instructions', () => 
       policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
     })
     expect(disclosure).toBe(
-      '> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](https://harlanzw.com/blog/ai-in-open-source).',
+      '> 🤖 AI disclosure: [Pulldemon](https://github.com/harlan-zw/pulld) modified this description. [AI policy](https://harlanzw.com/blog/ai-in-open-source).',
     )
     expect(formatPrPatchDisclosure({ policyUrl: 'https://user:secret@harlanzw.com/policy' })).toBe(
-      '> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description.',
+      '> 🤖 AI disclosure: [Pulldemon](https://github.com/harlan-zw/pulld) modified this description.',
     )
     expect(formatPrPatchDisclosure({ policyUrl: 'http://harlanzw.com/policy' })).toBe(
-      '> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description.',
+      '> 🤖 AI disclosure: [Pulldemon](https://github.com/harlan-zw/pulld) modified this description.',
     )
 
     const instructions = formatPrPatchPromptInstructions({

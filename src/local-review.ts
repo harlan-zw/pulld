@@ -1321,7 +1321,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
       ? `Reviewed locally via ${options.reviewBrand.name} · ${options.reviewBrand.url}`
       : options.customFooter
         ? attribution.replace(/<[^>]+>/g, '').trim()
-        : 'Reviewed locally via Pulld · https://pulld.dev'
+        : 'Reviewed locally via Pulldemon · https://pulld.dev'
     if (plainAttribution)
       lines.push('', plainAttribution)
   }

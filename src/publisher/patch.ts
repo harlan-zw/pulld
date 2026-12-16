@@ -1191,7 +1191,7 @@ export async function publishProposePatch(
     if (unauthorized && githubId(unauthorized.number)) {
       return err({
         _tag: 'Authorization',
-        message: `Refusing to replace branch "${branchName}" on existing open PR #${unauthorized.number}: pull request is not owned by Pulld. Set targetPrNumber with allowPushToPrBranch to append commits on top of an allowlisted PR head.`,
+        message: `Refusing to replace branch "${branchName}" on existing open PR #${unauthorized.number}: pull request is not owned by Pulldemon. Set targetPrNumber with allowPushToPrBranch to append commits on top of an allowlisted PR head.`,
       })
     }
     return ok(openPrs[0])

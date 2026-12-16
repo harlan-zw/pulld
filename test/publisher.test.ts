@@ -561,7 +561,7 @@ describe('createSafeOutputsPublisher', () => {
       draft: false,
     })
     expect(missingDisclosureRes._tag).toBe('Ok')
-    expect(createdBodies[0]).toContain(`> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](${policyUrl}).`)
+    expect(createdBodies[0]).toContain(`> 🤖 AI disclosure: [Pulldemon](https://github.com/harlan-zw/pulld) modified this description. [AI policy](${policyUrl}).`)
     expect(createdBodies[0]).not.toContain('<sub>> 🤖 AI disclosure:')
 
     const existingDisclosure = `> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](${policyUrl}).`

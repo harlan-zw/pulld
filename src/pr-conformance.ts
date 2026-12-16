@@ -25,9 +25,9 @@ export const PR_CONFORMANCE_DEFAULT_TEMPLATE = [
   '<!-- why this is needed, then 1 to 2 sentences on what changed -->',
 ].join('\n')
 
-export const PR_CONFORMANCE_DISCLOSURE = '> 🤖 AI disclosure: Pulld updated this pull request description.'
+export const PR_CONFORMANCE_DISCLOSURE = '> 🤖 AI disclosure: Pulldemon updated this pull request description.'
 
-export const PR_PATCH_DEFAULT_DISCLOSURE = '> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description.'
+export const PR_PATCH_DEFAULT_DISCLOSURE = '> 🤖 AI disclosure: [Pulldemon](https://github.com/harlan-zw/pulld) modified this description.'
 
 export const CONVENTIONAL_TITLE_PATTERN = /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([^)\s]+\))?!?: \S/
 

@@ -90,7 +90,7 @@ export function routeCheckRunEvent(eventPayload: JsonObject | undefined): CheckR
   if (!checkRunName || !isPulldCheckRunName(checkRunName)) {
     return {
       _tag: 'Ignore',
-      reason: `Ignoring rerequested check_run "${checkRunName || 'unnamed'}" not owned by Pulld. Exiting neutrally.`,
+      reason: `Ignoring rerequested check_run "${checkRunName || 'unnamed'}" not owned by Pulldemon. Exiting neutrally.`,
     }
   }
 
@@ -342,7 +342,7 @@ export function renderDeterministicCommandReply(
   },
 ): string {
   const footer = formatReviewFooter({
-    disclosure: details.disclosure ?? 'pulld command response',
+    disclosure: details.disclosure ?? 'Automated response',
     ...(details.runUrl ? { runUrl: details.runUrl } : {}),
     ...(details.policyUrl ? { policyUrl: details.policyUrl } : {}),
     includeMergeNote: false,
@@ -350,7 +350,7 @@ export function renderDeterministicCommandReply(
 
   if (commandTag === 'Help') {
     return [
-      '⚪ **Pulld commands**',
+      '⚪ **Pulldemon commands**',
       '',
       '- `@pulld review`: run an incremental pull request review',
       '- `@pulld review full`: run a full pull request diff review',
@@ -364,10 +364,10 @@ export function renderDeterministicCommandReply(
   }
 
   if (commandTag === 'Status' && details.prStatus)
-    return ['**Pulld status**', '', details.prStatus, '', footer].join('\n')
+    return ['**Pulldemon status**', '', details.prStatus, '', footer].join('\n')
 
   const lines: string[] = [
-    commandTag === 'Status' ? '🟢 **Pulld status**' : '⚪ **Pulld configuration**',
+    commandTag === 'Status' ? '🟢 **Pulldemon status**' : '⚪ **Pulldemon configuration**',
     '',
     `- Policy preset: \`${details.repoConfig.policy.name}\``,
     `- Agent: \`${details.agent}\`${details.model ? ` (\`${details.model}\`)` : ''}`,
