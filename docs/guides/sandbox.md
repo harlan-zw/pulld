@@ -1,11 +1,11 @@
-# Sandbox the Pulld Daemon
+# Sandbox the Pulldemon Daemon
 
 Run `pulld start` inside an OS-level sandbox on your machine.
-This guide pairs with [Run Pulld in GitHub Actions](github-ci-bridge.md) and [pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service).
+This guide pairs with [Run Pulldemon in GitHub Actions](github-ci-bridge.md) and [pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service).
 
 ## Four-layer threat model
 
-Pulld isolates untrusted pull request data through four independent layers.
+Pulldemon isolates untrusted pull request data through four independent layers.
 An OS sandbox adds Layer 4 so a vendor CLI bug or prompt injection cannot reach host files.
 
 ```mermaid
@@ -58,7 +58,7 @@ EOF
 - **Scoped auth mounts only:** Only `%h/.claude`, `%h/.claude.json`, and `%h/.codex` bind-mount read-write so vendor CLIs can refresh OAuth tokens.
 - **Hidden secrets and repos:** `~/.ssh`, `~/.config/gh`, `~/.config/pulld/daemon.env`, and local code repositories do not exist inside the sandbox.
 - **Environment injection:** systemd reads `EnvironmentFile=%h/.config/pulld/daemon.env` before launching `bwrap`.
-  Pulld strips `PULLD_DAEMON_TOKEN` before spawning `claude`, `codex`, `agy`, or `opencode`.
+  Pulldemon strips `PULLD_DAEMON_TOKEN` before spawning `claude`, `codex`, `agy`, or `opencode`.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 

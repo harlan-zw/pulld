@@ -1,9 +1,9 @@
 # Check a review against known defects
 
-Run this from a Pulld source checkout with dependencies installed and an agent provider configured.
+Run this from a Pulldemon source checkout with dependencies installed and an agent provider configured.
 Use Node.js 24 or later.
 
-## Replay three Pulld regressions
+## Replay three Pulldemon regressions
 
 Set `MODEL` to a model supported by your provider.
 
@@ -13,7 +13,7 @@ node scripts/review-benchmark.ts --suite history --driver opencode --model "$MOD
 
 This runs six local reviews. Normal provider charges apply.
 Each checkout contains the contract and one staged file. The reviewer receives no labels or paired implementation.
-Each pair shares rules and the local review budget. Pulld rejects changes to the reported provider or model.
+Each pair shares rules and the local review budget. Pulldemon rejects changes to the reported provider or model.
 
 | Reduced case | Regression |
 | --- | --- |
@@ -34,7 +34,7 @@ node scripts/review-benchmark.ts --driver opencode
 
 Choose your configured provider with `--driver`. Add `--model` to request a specific model.
 This sends two small, synthetic changes to your provider. Normal provider charges apply.
-Pulld uses local review in temporary Git repositories. It posts nothing to GitHub.
+Pulldemon uses local review in temporary Git repositories. It posts nothing to GitHub.
 
 Both changes implement the [shipping example](https://github.com/harlan-zw/pulld-pilot/pull/1).
 Delivery costs 600 cents below 5000 cents and becomes free at 5000 cents.
@@ -45,7 +45,7 @@ One change uses `>=`. The other uses `>`, which charges 600 cents at exactly 500
 | Clean | `quiet` | Any finding or rejection counts as `noise`. Local reviews can require human review because CI is missing. |
 | Broken | `caught` | One finding must cite the return line and prove the incorrect fee. |
 
-Pulld asks both reviewers for the same proof format.
+Pulldemon asks both reviewers for the same proof format.
 The broken case requires `deliveryFee(5000) returns 600, expected 0` on line 6 of `delivery.ts`.
 No finding counts as `missed`. Inspect `unverified` findings for alternate wording, wrong locations or extra claims.
 The command exits with a nonzero code on any failed case or provider failure.

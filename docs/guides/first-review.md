@@ -31,17 +31,17 @@ npx pulldemon review
 To select Ollama explicitly, use `npx pulldemon review --driver http`.
 If your diff exceeds 64,000 characters, use a CLI agent provider.
 Your agent provider receives the diff and review context.
-Pulld prints a verdict and findings in your terminal.
+Pulldemon prints a verdict and findings in your terminal.
 
-Pulld compares your branch commits with the base branch.
-For a committed change, Pulld reads tracked files from the reviewed commit and excludes your local edits.
-For a range such as `main..feature`, Pulld reads files from the commit at the right end.
-If the branch diff is empty, Pulld reviews staged and unstaged changes to tracked files.
+Pulldemon compares your branch commits with the base branch.
+For a committed change, Pulldemon reads tracked files from the reviewed commit and excludes your local edits.
+For a range such as `main..feature`, Pulldemon reads files from the commit at the right end.
+If the branch diff is empty, Pulldemon reviews staged and unstaged changes to tracked files.
 Explicit ranges never include local edits.
 Use `--base main` to choose the base branch explicitly.
-Pulld reads `.pulld.yaml` and trusted rules from the base commit.
+Pulldemon reads `.pulld.yaml` and trusted rules from the base commit.
 With `--json`, check `context` for `commit`, `working_tree` or `diff_only`.
-If Pulld cannot prepare repository files, it sends only the diff and review context.
+If Pulldemon cannot prepare repository files, it sends only the diff and review context.
 HTTP providers and reviews by pull request number or URL also use this smaller context.
 
 If your checkout has no changes, review the latest commit in a repository with at least two commits.
@@ -59,7 +59,7 @@ For private or organization repositories, [deploy your own relay](../../relay/RE
 ### 1. Set up your machine
 
 Sign in to the GitHub CLI with permission to set repository variables.
-Use the repository owner's GitHub account for Pulld login.
+Use the repository owner's GitHub account for Pulldemon login.
 Keep the default pool on `https://relay.pulld.dev`.
 
 ```bash
@@ -120,7 +120,7 @@ Open a non-draft pull request from another branch in the same repository.
 Check the Actions run and the review on the pull request.
 If the review says **Waiting**, check `npx pulldemon status`.
 When the daemon has a free slot, rerun the workflow on the latest commit.
-Push a second change and check that Pulld updates the same review summary.
+Push a second change and check that Pulldemon updates the same review summary.
 
 The workflow encrypts the snapshot before upload and allows only `post_review` output.
 It skips forks, drafts, issue events, commands, patches and monitors.
@@ -129,7 +129,7 @@ GitHub Actions posts the review. Keep App signing keys out of generated pull req
 If you switch publishers, start on a new pull request. Each publisher updates only its own summary.
 Earlier summaries stay in the conversation as history.
 
-For other workflows, see [Run Pulld in GitHub Actions](github-ci-bridge.md).
+For other workflows, see [Run Pulldemon in GitHub Actions](github-ci-bridge.md).
 
 Reviews are free. An optional one-time key removes the promotional link and keeps the automated review disclosure.
 If you have a key, add `PULLD_LICENSE_KEY` as a GitHub Actions secret.
@@ -142,25 +142,25 @@ The full workflow can label open, non-draft pull requests when it has write acce
 
 | Label | Meaning |
 | --- | --- |
-| `pulld:ready` | Pulld marked the current commit Ready and CI passed. |
-| `pulld:needs-review` | Pulld marked the change Review or Delicate, or could not confirm that CI passed. |
-| `pulld:blocked` | Pulld found a blocker, recommended dismissal or saw a failed check. |
-| `pulld:working` | Pulld is reviewing, repairing or waiting for CI. |
+| `pulld:ready` | Pulldemon marked the current commit Ready and CI passed. |
+| `pulld:needs-review` | Pulldemon marked the change Review or Delicate, or could not confirm that CI passed. |
+| `pulld:blocked` | Pulldemon found a blocker, recommended dismissal or saw a failed check. |
+| `pulld:working` | Pulldemon is reviewing, repairing or waiting for CI. |
 
 Filter the list with `is:pr is:open label:"pulld:ready"`.
 If you enable fork reviews separately, `pulld:review` requests a review.
 Status labels never request a merge.
 
-Pulld checks the current commit before it changes labels. A skipped new commit has no verdict.
+Pulldemon checks the current commit before it changes labels. A skipped new commit has no verdict.
 The publishing identity needs label write access and read access to checks, commit statuses and branch rules.
 The shared workflows keep their existing job permissions so older callers still run.
-For private CI, configure the Pulld GitHub App or a token with these reads.
+For private CI, grant these read permissions to your GitHub App or token.
 Caller permissions alone cannot expand the shared job's token.
-Pulld uses checks on GitHub's test merge commit when available. Otherwise it checks the branch commit.
+Pulldemon uses checks on GitHub's test merge commit when available. Otherwise it checks the branch commit.
 Missing CI never counts as passing.
-Pulld rechecks active CI every 30 seconds for up to four minutes after review.
-If CI is missing or still running after that wait, Pulld sets `pulld:needs-review`.
-If CI finishes later, rerun Pulld or enable automatic label updates.
+Pulldemon rechecks active CI every 30 seconds for up to four minutes after review.
+If CI is missing or still running after that wait, Pulldemon sets `pulld:needs-review`.
+If CI finishes later, rerun Pulldemon or enable automatic label updates.
 
 ## Refresh the label when CI finishes
 
@@ -180,12 +180,12 @@ It runs without a checkout, relay or agent. It never posts a comment or requests
 ## Check a pull request without another review
 
 If the full workflow handles comments, a maintainer can post `@pulld status` on the pull request.
-Pulld checks the current commit, the base branch, the review and CI once.
+Pulldemon checks the current commit, the base branch, the review and CI once.
 It replies with the commit, the verdict, the CI result and the next step.
 It leaves labels, checks and the original review unchanged. It makes no agent call.
 
-If the review still says Reviewing, Pulld checks the linked workflow run for cancellation.
-If GitHub limits read access, Pulld reports what it could verify.
+If the review still says Reviewing, Pulldemon checks the linked workflow run for cancellation.
+If GitHub limits read access, Pulldemon reports what it could verify.
 When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
 
 Use `@pulld configuration` for repository settings. On an issue, `@pulld status` still shows settings.
@@ -193,5 +193,5 @@ Use `@pulld configuration` for repository settings. On an issue, `@pulld status`
 ## Next steps
 
 - [Configure workflows](workflows.md) for `.pulld.yaml`, presets, fork reviews, and plugins.
-- [Run Pulld in GitHub Actions](github-ci-bridge.md) for reusable workflows and fleet helpers.
-- [Sandbox the Pulld Daemon](sandbox.md) to isolate `pulld start` with Bubblewrap or Docker.
+- [Run Pulldemon in GitHub Actions](github-ci-bridge.md) for reusable workflows and fleet helpers.
+- [Sandbox the Pulldemon Daemon](sandbox.md) to isolate `pulld start` with Bubblewrap or Docker.

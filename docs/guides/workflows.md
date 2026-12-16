@@ -1,6 +1,6 @@
 # Configure workflows
 
-Pulld separates GitHub Actions plumbing from repository policy.
+Pulldemon separates GitHub Actions plumbing from repository policy.
 Install one zero-touch GitHub Actions workflow, then configure review roles, presets, and gates in `.pulld.yaml` on your default branch (and any other base branch that receives pull requests).
 
 ## Zero-touch GitHub Actions workflow
@@ -54,12 +54,12 @@ Reusable GitHub Actions workflows (`pulld.yml@v0`, `automations.yml@v0`, and `ru
 
 1. **GitHub App bot:** Pass explicit `app-id` and `app-private-key`, or set repository or organization variable `PULLD_APP_ID` and secret `PULLD_APP_PRIVATE_KEY`.
 2. **User bot:** Pass explicit `github-token`, or set repository or organization secret `PULLD_GITHUB_TOKEN`.
-3. **Default fallback:** When neither secret is configured, Pulld publishes with `GITHUB_TOKEN`.
+3. **Default fallback:** When neither secret is configured, Pulldemon publishes with `GITHUB_TOKEN`.
 
 ## Configure `.pulld.yaml` on the base branch
 
 Keep repository review rules declarative in `.pulld.yaml` at the repository root.
-Pulld reads `.pulld.yaml` strictly from the target base branch (or default branch) so a pull request cannot weaken its own review policy.
+Pulldemon reads `.pulld.yaml` strictly from the target base branch (or default branch) so a pull request cannot weaken its own review policy.
 On fork pull request comments, `pulld.yml@v0` checks out only the trusted base branch with `fetch-depth: 1`, `skip-snapshot: 'true'`, and `trust-tier: 'untrusted'`.
 
 ```yaml
@@ -136,7 +136,7 @@ Call `harlan-zw/pulld/.github/workflows/automations.yml@v0` for scheduled mainte
 
 - **Built-in maintenance:** Pass `routine: ci-review`, `dependency-updates`, or `stale-prs` (see [pulld-automations.yml](../../examples/workflows/pulld-automations.yml)). `dependency-updates` creates stacked pull requests (minor and patch first, majors stacked on top) and skips waking the daemon when packages are current.
 - **Built-in site and performance routines:** Pass `routine: perf-review`, `seo-review`, `vitals-review`, `d1-query-review`, `sentry`, `security-audit`, `eval-review`, or `daily-checkin` directly with `script-env:` and `tool-secrets:` without copying scripts into your repository.
-- **Custom isolated scripts and read tools:** Pass `script:` (for example [examples/automations/ci-watch.ts](../../examples/automations/ci-watch.ts)), `script-env:` (multiline `KEY=VALUE` lines for non-secret settings such as `NUXTSEO_ORIGIN` or `D1_DATABASE_PREFIXES`), and `tool-secrets` (multiline `KEY=VALUE` lines for credentials). Pulld pins scripts and standalone `tools:` files to the resolved base or default branch commit SHA, runs them inside a read-only Bubblewrap child process that hides `$HOME` and parent GitHub tokens, passes `script-env` into `ctx.env` for both scripts and brokered tools, injects only declared `secrets`, and scrubs secret values before tool outputs return to the daemon.
+- **Custom isolated scripts and read tools:** Pass `script:` (for example [examples/automations/ci-watch.ts](../../examples/automations/ci-watch.ts)), `script-env:` (multiline `KEY=VALUE` lines for non-secret settings such as `NUXTSEO_ORIGIN` or `D1_DATABASE_PREFIXES`), and `tool-secrets` (multiline `KEY=VALUE` lines for credentials). Pulldemon pins scripts and standalone `tools:` files to the resolved base or default branch commit SHA, runs them inside a read-only Bubblewrap child process that hides `$HOME` and parent GitHub tokens, passes `script-env` into `ctx.env` for both scripts and brokered tools, injects only declared `secrets`, and scrubs secret values before tool outputs return to the daemon.
 - **Agent tool discovery:** Brokered tools declare typed `args` schemas surfaced via `pulld tool list` and `pulld tool <name> --help`. Test custom tools locally before shipping with `pulld tool <name> --local --tools <path> --env-file .env`.
 - **Post-release checks:** Call `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` on `release: [published]` to run a live `smoke-command` and wake the daemon only if verification fails (see [pulld-verify-release.yml](../../examples/workflows/pulld-verify-release.yml)).
 - **Branch repair:** Call `harlan-zw/pulld/.github/workflows/run.yml@v0` with explicit `app-private-key` or `github-token`, `allow-push-to-pr-branch: true`, and `verify` to push verified repair commits directly to same-repo pull request branches (see [pulld-repair.yml](../../examples/workflows/pulld-repair.yml)).

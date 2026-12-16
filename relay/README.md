@@ -1,6 +1,6 @@
-# Pulld Cloudflare Relay
+# Pulldemon Cloudflare Relay
 
-Deploy a private relay on Cloudflare Workers and Durable Objects for Pulld jobs, snapshots, webhooks, and WebSocket event streams.
+Deploy a private relay on Cloudflare Workers and Durable Objects for Pulldemon jobs, snapshots, webhooks, and WebSocket event streams.
 The Durable Object hibernates when idle, so idle connections cost zero compute duration.
 
 Your local agent provider credentials never touch the relay.
@@ -122,7 +122,7 @@ For Plane 1 reviews, store `PULLD_LICENSE_KEY` as a Worker secret.
 For GitHub Actions, use an Actions secret with the same name.
 Never commit a license key.
 
-Pulld verifies the signature offline. A valid one-time key removes the promotional link from review summaries.
+Pulldemon verifies the signature offline. A valid one-time key removes the promotional link from review summaries.
 The automated review disclosure stays visible.
 Private deployments can set `PULLD_LICENSE_PUBLIC_KEY` to override the embedded Ed25519 verification key.
 
