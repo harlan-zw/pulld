@@ -134,6 +134,7 @@ export interface Env extends LicenseWebhookEnvLike {
   PULLD_CODELOAD_BASE_URL?: string
   PULLD_EXEC_WORKFLOW_FILE?: string
   PULLD_LICENSE_KEY?: string
+  PULLD_PUBLIC_LICENSE_CHECKOUT?: string
 }
 
 type DaemonSocketAttachment
@@ -1293,7 +1294,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     if (url.pathname === '/license/checkout')
-      return this.licenseCheckout()
+      return this.licenseCheckout(this.env.PULLD_PUBLIC_LICENSE_CHECKOUT === '1' || url.hostname === 'relay.pulld.dev')
 
     if (url.pathname === '/webhooks/license') {
       if (!isLicenseWebhookEnabled(this.env))

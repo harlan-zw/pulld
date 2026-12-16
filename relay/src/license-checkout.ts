@@ -1,10 +1,15 @@
-import type { Checkout } from './license-offer.ts'
+import type { Checkout, PublicCheckout } from './license-offer.ts'
 import type { LicenseWebhookEnvLike } from './license-webhook.ts'
 import { isPlainObject } from '../../src/types.ts'
 import { isPaymentLink } from './license-offer.ts'
 import { isLicenseWebhookEnabled, licenseProducts, parseDeliveryUrl, stripeLicenseMode, stripeRead } from './license-webhook.ts'
 
-async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<Checkout | null> {
+interface VerifiedLink {
+  checkout: Checkout
+  publicCheckout: PublicCheckout | null
+}
+
+async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<VerifiedLink | null> {
   const id = env.PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID?.trim()
   const key = env.PULLD_LICENSE_STRIPE_RESTRICTED_KEY?.trim()
   const priceId = env.PULLD_LICENSE_STRIPE_PRICE_ID?.trim()
@@ -38,7 +43,12 @@ async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<Checkout |
     || typeof price.unit_amount !== 'number' || !Number.isSafeInteger(price.unit_amount) || price.unit_amount <= 0) {
     return null
   }
-  return { url: link.url, currency: price.currency, unitAmount: price.unit_amount }
+  const checkout = { url: link.url, currency: price.currency, unitAmount: price.unit_amount }
+  // The pinned Stripe version documents only enabled. Don't assume future restrictions apply worldwide.
+  const managed = link.managed_payments
+  const eligible = isPlainObject(managed) && managed.enabled === true && Object.keys(managed).length === 1
+    && price.tax_behavior === 'exclusive' && price.currency === 'usd' && price.unit_amount === 4900
+  return { checkout, publicCheckout: eligible ? { ...checkout, managedPayments: true, taxBehavior: 'exclusive' } : null }
 }
 
 export function checkoutResponse(checkout: Checkout | null): Response {
@@ -49,11 +59,12 @@ export function checkoutResponse(checkout: Checkout | null): Response {
 
 // Collapse concurrent visits and failed lookups inside the single billing Durable Object.
 export function createLicenseCheckout(env: LicenseWebhookEnvLike) {
-  let cached: { expires: number, checkout: Promise<Checkout | null> } | undefined
-  return async (): Promise<Response> => {
+  let cached: { expires: number, checkout: Promise<VerifiedLink | null> } | undefined
+  return async (publicSite: boolean): Promise<Response> => {
     const now = Date.now()
     if (!cached || cached.expires <= now)
       cached = { expires: now + 60_000, checkout: lookupPaymentLink(env) }
-    return checkoutResponse(await cached.checkout)
+    const link = await cached.checkout
+    return checkoutResponse(link && (publicSite ? link.publicCheckout : link.checkout))
   }
 }

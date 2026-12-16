@@ -718,4 +718,44 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       relay.close()
     }
   })
+
+  it.each([
+    [undefined, { tax_behavior: 'exclusive' }, false],
+    [null, { tax_behavior: 'exclusive' }, false],
+    [{ enabled: false }, { tax_behavior: 'exclusive' }, false],
+    [{ enabled: 'true' }, { tax_behavior: 'exclusive' }, false],
+    [{ enabled: true, excluded_countries: ['US'] }, { tax_behavior: 'exclusive' }, false],
+    [{ enabled: true }, {}, false],
+    [{ enabled: true }, { tax_behavior: 'unspecified' }, false],
+    [{ enabled: true }, { tax_behavior: 'inclusive' }, false],
+    [{ enabled: true }, { tax_behavior: 'exclusive', currency: 'aud' }, false],
+    [{ enabled: true }, { tax_behavior: 'exclusive', unit_amount: 490 }, false],
+    [{ enabled: true }, { tax_behavior: 'exclusive' }, true],
+  ] as const)('requires managed payments and exclusive tax on the public relay (%#)', async (managed, price, eligible) => {
+    const item = link.line_items.data[0]!
+    const stripeLink = {
+      ...link,
+      managed_payments: managed,
+      line_items: { has_more: false, data: [{ ...item, price: { ...item.price, ...price } }] },
+    }
+    vi.stubGlobal('fetch', async () => Response.json(stripeLink))
+    const hosted = await checkoutRelay({ ...linkEnv, PULLD_PUBLIC_LICENSE_CHECKOUT: '1' })
+    const custom = await checkoutRelay(linkEnv)
+    try {
+      const { currency, unit_amount: unitAmount } = stripeLink.line_items.data[0]!.price
+      const checkout = { url: link.url, currency, unitAmount }
+      expect(await (await custom.checkout()).json()).toEqual(checkout)
+      const expected = eligible
+        ? { ...checkout, managedPayments: true, taxBehavior: 'exclusive' }
+        : { url: null }
+      expect(await (await hosted.checkout()).json()).toEqual(expected)
+      const canonical = await custom.request(new Request('https://relay.pulld.dev/license/checkout'))
+      expect(await canonical.json()).toEqual(expected)
+    }
+    finally {
+      vi.unstubAllGlobals()
+      hosted.close()
+      custom.close()
+    }
+  })
 })
