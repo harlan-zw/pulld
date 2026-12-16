@@ -20,3 +20,6 @@ export const automaticReviewSteps = [
     detail: 'Sign in to the GitHub CLI. From your checkout, replace owner/repo with a public repository you own personally.',
   },
 ]
+
+export const skillCommand = 'npx skills add harlan-zw/pulld --skill pulld-review'
+export const skillPrompt = 'Use pulld-review on my uncommitted edits with my configured provider. If setup is missing, preview the diff here.'

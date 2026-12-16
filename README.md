@@ -50,6 +50,9 @@ The CLI sends the diff and review context to your configured agent provider.
 A chat preview uses your current agent alone and gives no Pulldemon verdict.
 Neither path posts to GitHub.
 
+No local edits? Ask for the latest commit in a project with at least two commits.
+[Compare real findings and fixes](https://pulld.dev/#examples) or [share your first review result](https://pulld.dev/#first-review).
+
 ### Run the CLI directly
 
 Use Node.js 24+ and a Git checkout with changes.
