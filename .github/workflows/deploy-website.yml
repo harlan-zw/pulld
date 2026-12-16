@@ -96,4 +96,4 @@ jobs:
           home_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/)"
           grep -q "STOP PAYING" <<< "$home_html"
           raw_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/raw)"
-          grep -q "pulldemon / pulld (/raw)" <<< "$raw_html"
+          grep -Fq ">Pulldemon /raw<" <<< "$raw_html"
