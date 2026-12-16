@@ -23,7 +23,6 @@ import type {
 } from '../../src/protocol.ts'
 import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
-import type { DeliveryAttempt } from './license-delivery.ts'
 import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
 import type { GitHubVerifier } from './public.ts'
@@ -99,6 +98,7 @@ export type {
 export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 
 export interface Env extends LicenseWebhookEnvLike {
+  PULLD_LICENSE_EMAIL?: SendEmail
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
   GITHUB_VERIFIER?: Service<GitHubVerifier>
   SNAPSHOTS?: R2Bucket
@@ -1277,7 +1277,7 @@ export class BridgeRelay extends DurableObject<Env> {
     sql.exec(`
       CREATE TABLE IF NOT EXISTS license_delivery_attempts (
         dedup_key TEXT PRIMARY KEY,
-        fingerprint TEXT NOT NULL,
+        channel TEXT NOT NULL,
         started_at INTEGER NOT NULL
       )
     `)
@@ -5032,18 +5032,26 @@ export class BridgeRelay extends DurableObject<Env> {
             .toArray()
           return rows[0]?.tier
         },
-        reserve: (dedupKey, attempt) => {
+        reserve: async (dedupKey, channel, now) => {
           const sql = this.ctx.storage.sql
-          sql.exec(
-            'INSERT OR IGNORE INTO license_delivery_attempts (dedup_key, fingerprint, started_at) VALUES (?, ?, ?)',
+          // Only the HTTPS receiver supports idempotent requests.
+          const inserted = sql.exec(
+            `INSERT INTO license_delivery_attempts (dedup_key, channel, started_at) VALUES (?, ?, ?)
+             ON CONFLICT(dedup_key) DO UPDATE SET channel = excluded.channel
+             WHERE channel = 'Webhook' AND excluded.channel = 'Webhook'
+             RETURNING dedup_key`,
             dedupKey,
-            attempt.fingerprint,
-            attempt.startedAt,
-          )
-          return sql.exec<Pick<DeliveryAttempt, 'fingerprint' | 'startedAt'>>(
-            'SELECT fingerprint, started_at AS startedAt FROM license_delivery_attempts WHERE dedup_key = ?',
-            dedupKey,
-          ).one()
+            channel,
+            now,
+          ).toArray()
+          if (!inserted.length)
+            return false
+          if (channel === 'Email')
+            await this.ctx.storage.sync()
+          return true
+        },
+        release: (dedupKey) => {
+          this.ctx.storage.sql.exec('DELETE FROM license_delivery_attempts WHERE dedup_key = ?', dedupKey)
         },
         markDelivered: (record) => {
           this.ctx.storage.sql.exec(

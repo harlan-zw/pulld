@@ -11,13 +11,12 @@ async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<Checkout |
   const priceId = env.PULLD_LICENSE_STRIPE_PRICE_ID?.trim()
   const product = licenseProducts(env)?.pro
   if (!id || !/^plink_[a-zA-Z0-9]+$/.test(id) || !priceId || !/^price_[a-zA-Z0-9]+$/.test(priceId)
-    || !key || !product || !isLicenseWebhookEnabled(env)
-    || licenseDelivery(env)._tag === 'Err') {
+    || !key || !product || !isLicenseWebhookEnabled(env)) {
     return null
   }
 
   const mode = stripeLicenseMode(env, key)
-  if (!mode)
+  if (!mode || licenseDelivery(env, mode)._tag === 'Err')
     return null
   const link = await stripeRead(`payment_links/${id}?expand[]=line_items&expand[]=optional_items`, key, globalThis.fetch)
   if (!isPlainObject(link) || link.id !== id || link.active !== true || link.livemode !== (mode === 'live')

@@ -2,7 +2,6 @@ import { Buffer } from 'node:buffer'
 import { createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
-import { deliverLicense, licenseDelivery } from '../relay/src/license-delivery.ts'
 import { handleLicenseWebhook } from '../relay/src/license-webhook.ts'
 import { generatePulldLicenseKeyPair, verifyPulldLicense } from '../src/license.ts'
 
@@ -560,10 +559,10 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     },
   }
 
-  async function checkoutRelay(config: Record<string, string>, db = new DatabaseSync(':memory:')) {
+  async function checkoutRelay(config: Record<string, unknown>, db = new DatabaseSync(':memory:')) {
     const path: string = '../relay/src/index.ts'
     const { default: worker, BridgeRelay } = await import(path)
-    const relay = new BridgeRelay({ storage: { sql: createFakeSql(db) } }, config)
+    const relay = new BridgeRelay({ storage: { sql: createFakeSql(db), sync: async () => {} } }, config)
     const bindings = { ...config, BRIDGE_RELAY: { getByName: () => relay } }
     return {
       request: (input: Request) => worker.fetch(input, bindings) as Promise<Response>,
@@ -572,106 +571,69 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     }
   }
 
+  const testBuyer = 'orders@example.org'
   const mailEnv = {
     ...linkEnv,
     PULLD_LICENSE_DELIVERY_URL: '',
-    PULLD_LICENSE_RESEND_API_KEY: 're_test',
-    PULLD_LICENSE_RESEND_FROM: 'keys@example.org',
+    PULLD_LICENSE_DELIVERY_METHOD: 'cloudflare',
+    PULLD_LICENSE_EMAIL_TEST_TO: testBuyer,
+  }
+
+  function paidEmailOrder(email = testBuyer) {
+    return signedOrder('stripe', { ...checkout, id: 'cs_test_mail', livemode: false, customer_details: { email }, payment_link: link.id })
+  }
+
+  function stubStripe() {
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.startsWith('https://api.stripe.com/v1/payment_links/'))
+        return Response.json(link)
+      if (url.startsWith('https://api.stripe.com/v1/checkout/sessions/'))
+        return Response.json({ has_more: false, data: [{ ...link.line_items.data[0], amount_total: 4900, amount_discount: 0 }] })
+      throw new Error('Unexpected destination')
+    })
   }
 
   it.each([
     'bill.o\'neill+pulld@example.org',
     'sales@shop.xn--p1ai',
-  ])('passes a single buyer address to Resend unchanged (%s)', async (email) => {
-    const delivery = licenseDelivery(mailEnv)
-    if (delivery._tag === 'Err')
-      throw new Error(delivery.error)
-    const send = vi.fn(async (_url: unknown, _init?: RequestInit) => Response.json({ id: 'message-id' }))
-    await deliverLicense(delivery.value, { email, orderId: 'cs_abc', tier: 'pro', licenseKey: 'synthetic' }, {
-      dedupKey: 'stripe:cs_abc',
-      mode: 'live',
-      now: 100,
-      reserve: (_, attempt) => attempt,
-      fetch: send,
-    })
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(String(send.mock.calls[0]![1]?.body)).to).toEqual([email])
-  })
-
-  function paidEmailOrder(email = 'delivered@resend.dev') {
-    return signedOrder('stripe', { ...checkout, id: 'cs_test_mail', livemode: false, customer_details: { email }, payment_link: link.id })
-  }
-
-  function stubMail(send: (init: RequestInit) => Promise<Response>) {
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      if (url.startsWith('https://api.stripe.com/v1/payment_links/'))
-        return Response.json(link)
-      if (url.startsWith('https://api.stripe.com/v1/checkout/sessions/'))
-        return Response.json({ has_more: false, data: [{ ...link.line_items.data[0], amount_total: 4900, amount_discount: 0 }] })
-      if (url === 'https://api.resend.com/emails')
-        return send(init)
-      throw new Error('Unexpected destination')
-    })
-  }
-
-  it('retries identical mail after an uncertain send and remembers acceptance across restarts', async () => {
+  ])('emails one offline key to the Stripe buyer and remembers acceptance after restart (%s)', async (email) => {
     const db = new DatabaseSync(':memory:')
-    const relay = await checkoutRelay(mailEnv, db)
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
-    const send = vi.fn(async (_init: RequestInit) => Response.json({ id: 'message-id' }))
-      .mockResolvedValueOnce(Response.json({ error: 'provider details' }))
-    stubMail(send)
+    const send = vi.fn(async (_mail: { subject: string, html: string, text: string }) => ({ messageId: 'message-id' }))
+    const settings = { ...mailEnv, PULLD_LICENSE_EMAIL_TEST_TO: email, PULLD_LICENSE_EMAIL: { send } }
+    const relay = await checkoutRelay(settings, db)
+    stubStripe()
     try {
       expect(await (await relay.checkout()).json()).toMatchObject({ url: link.url })
-      const uncertain = await relay.request(paidEmailOrder())
-      expect(uncertain.status).toBe(502)
-      expect(await uncertain.text()).not.toContain('provider details')
-      clock.mockReturnValue(Date.now() + 3600_000)
-      const retried = await relay.request(paidEmailOrder())
-      expect(await retried.json()).toMatchObject({ delivered: true })
-      clock.mockReturnValue(Date.now() + 48 * 3600_000)
-      const restarted = await checkoutRelay(mailEnv, db)
-      expect(await (await restarted.request(paidEmailOrder())).json()).toMatchObject({ duplicate: true })
-      expect(send).toHaveBeenCalledTimes(2)
-      const [first, second] = send.mock.calls
-      expect(first![0].body).toBe(second![0].body)
-      expect(first![0].redirect).toBe('manual')
-      for (const [init] of send.mock.calls) {
-        const headers = new Headers(init.headers)
-        expect(headers.get('idempotency-key')).toBe('pulld-license:stripe:cs_test_mail')
-        expect(headers.get('authorization')).toBe('Bearer re_test')
-      }
-      const mail = JSON.parse(String(first![0].body))
-      expect(mail).toMatchObject({ to: ['delivered@resend.dev'], from: 'keys@example.org' })
+      const response = await relay.request(paidEmailOrder(email))
+      expect(await response.json()).toMatchObject({ delivered: true })
+      const restarted = await checkoutRelay(settings, db)
+      expect(await (await restarted.request(paidEmailOrder(email))).json()).toMatchObject({ duplicate: true })
+      expect(send).toHaveBeenCalledTimes(1)
+      const mail = send.mock.calls[0]![0]
+      expect(mail).toMatchObject({ to: email, from: { name: 'Pulld', email: 'keys@pulld.dev' } })
       expect(mail.text).toContain('PULLD_LICENSE_KEY')
       const key = mail.text.match(/pulld_lic_v1\.[\w-]+\.[\w-]+/)?.[0]
       expect(verifyPulldLicense(key, keys.publicKeyPem)).toMatchObject({ _tag: 'Ok', value: { tier: 'pro', hideBranding: true } })
+      expect(mail.html).toContain(key)
+      expect(mail.subject).not.toContain(key)
+      expect(mail.html.match(/(?:href|src)="[^"]*"/g)?.join(' ')).not.toContain(key)
     }
     finally {
-      clock.mockRestore()
       vi.unstubAllGlobals()
       relay.close()
     }
   })
 
-  it('ignores a delayed lookup that finishes after another request confirmed the same order', async () => {
-    const relay = await checkoutRelay(mailEnv)
-    const send = vi.fn(async () => Response.json({ id: 'message-id' }))
-    stubMail(send)
-    const perform = globalThis.fetch
-    let other: Response | undefined
-    let first = true
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      if (first) {
-        first = false
-        other = await relay.request(paidEmailOrder())
-      }
-      return perform(url, init)
+  it('blocks overlapping sends until Cloudflare confirms the first delivery', async () => {
+    const send = vi.fn(async () => {
+      const pending = await relay.request(paidEmailOrder())
+      expect(pending.status).toBe(503)
+      return { messageId: 'message-id' }
     })
+    const relay = await checkoutRelay({ ...mailEnv, PULLD_LICENSE_EMAIL: { send } })
+    stubStripe()
     try {
-      const delayed = await relay.request(paidEmailOrder())
-      expect(await other?.json()).toMatchObject({ delivered: true })
-      expect(await delayed.json()).toMatchObject({ duplicate: true })
+      expect(await (await relay.request(paidEmailOrder())).json()).toMatchObject({ delivered: true })
       expect(send).toHaveBeenCalledTimes(1)
     }
     finally {
@@ -680,32 +642,52 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     }
   })
 
-  it('stops uncertain sends after the Resend idempotency window, even after a restart', async () => {
+  it.each(['missing message ID', 'lost acknowledgement'])('holds an uncertain send across restarts (%s)', async (failure) => {
     const db = new DatabaseSync(':memory:')
-    const relay = await checkoutRelay(mailEnv, db)
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
     const send = vi.fn(async () => {
-      throw new Error('lost acknowledgement')
+      if (failure === 'lost acknowledgement')
+        throw new Error('provider details')
+      return {}
     })
-    stubMail(send)
+    const settings = { ...mailEnv, PULLD_LICENSE_EMAIL: { send } }
+    const relay = await checkoutRelay(settings, db)
+    stubStripe()
+    try {
+      const response = await relay.request(paidEmailOrder())
+      expect(response.status).toBe(502)
+      expect(await response.text()).not.toContain('provider details')
+      const restarted = await checkoutRelay(settings, db)
+      expect((await restarted.request(paidEmailOrder())).status).toBe(503)
+      const switched = await checkoutRelay(linkEnv, db)
+      expect((await switched.request(paidEmailOrder())).status).toBe(503)
+      expect(send).toHaveBeenCalledTimes(1)
+    }
+    finally {
+      vi.unstubAllGlobals()
+      relay.close()
+    }
+  })
+
+  it('retries a confirmed rate limit refusal', async () => {
+    const send = vi.fn(async () => ({ messageId: 'message-id' }))
+      .mockRejectedValueOnce(Object.assign(new Error('rate limited'), { code: 'E_RATE_LIMIT_EXCEEDED' }))
+    const relay = await checkoutRelay({ ...mailEnv, PULLD_LICENSE_EMAIL: { send } })
+    stubStripe()
     try {
       expect((await relay.request(paidEmailOrder())).status).toBe(502)
-      clock.mockReturnValue(Date.now() + 24 * 3600_000)
-      const restarted = await checkoutRelay(mailEnv, db)
-      expect((await restarted.request(paidEmailOrder())).status).toBe(503)
-      expect(send).toHaveBeenCalledTimes(1)
+      expect(await (await relay.request(paidEmailOrder())).json()).toMatchObject({ delivered: true })
+      expect(send).toHaveBeenCalledTimes(2)
     }
     finally {
-      clock.mockRestore()
       vi.unstubAllGlobals()
       relay.close()
     }
   })
 
-  it.each(['', 'buyer@example.org', 'delivered@resend.dev,buyer@example.org'])('never sends sandbox mail to an unrelated buyer (%$)', async (email) => {
-    const relay = await checkoutRelay(mailEnv)
-    const send = vi.fn(async () => Response.json({ id: 'message-id' }))
-    stubMail(send)
+  it.each(['', 'buyer@example.org', 'orders@example.org,buyer@example.org'])('never sends sandbox mail to an unrelated buyer (%$)', async (email) => {
+    const send = vi.fn(async () => ({ messageId: 'message-id' }))
+    const relay = await checkoutRelay({ ...mailEnv, PULLD_LICENSE_EMAIL: { send } })
+    stubStripe()
     try {
       expect((await relay.request(paidEmailOrder(email))).status).toBe(503)
       expect(send).not.toHaveBeenCalled()
@@ -814,11 +796,11 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
   })
 
   it.each([
-    { PULLD_LICENSE_RESEND_FROM: 'keys@example.org' },
-    { ...mailEnv, PULLD_LICENSE_DELIVERY_TOKEN: 'test' },
-    { ...mailEnv, PULLD_LICENSE_DELIVERY_URL: env.PULLD_LICENSE_DELIVERY_URL },
-    { ...mailEnv, PULLD_LICENSE_RESEND_API_KEY: '' },
-    { ...mailEnv, PULLD_LICENSE_RESEND_FROM: 'one@example.org,two@example.org' },
+    { ...mailEnv },
+    { ...mailEnv, PULLD_LICENSE_EMAIL: { send: vi.fn() }, PULLD_LICENSE_DELIVERY_METHOD: '' },
+    { ...mailEnv, PULLD_LICENSE_EMAIL: { send: vi.fn() }, PULLD_LICENSE_DELIVERY_TOKEN: 'test' },
+    { ...mailEnv, PULLD_LICENSE_EMAIL: { send: vi.fn() }, PULLD_LICENSE_DELIVERY_URL: env.PULLD_LICENSE_DELIVERY_URL },
+    { ...mailEnv, PULLD_LICENSE_EMAIL: { send: vi.fn() }, PULLD_LICENSE_EMAIL_TEST_TO: '' },
     { PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID: '' },
     { PULLD_LICENSE_STRIPE_PRICE_ID: '' },
     { PULLD_LICENSE_WEBHOOK_SECRET: '' },

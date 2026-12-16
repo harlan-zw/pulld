@@ -1,18 +1,18 @@
 import type { PulldLicenseTier } from '../../src/license.ts'
 import type { Result } from '../../src/types.ts'
-import { createHash } from 'node:crypto'
-import { err, isPlainObject, ok } from '../../src/types.ts'
+import { err, ok } from '../../src/types.ts'
 
 export interface LicenseDeliveryEnv {
   PULLD_LICENSE_DELIVERY_URL?: string
   PULLD_LICENSE_DELIVERY_TOKEN?: string
-  PULLD_LICENSE_RESEND_API_KEY?: string
-  PULLD_LICENSE_RESEND_FROM?: string
+  PULLD_LICENSE_DELIVERY_METHOD?: string
+  PULLD_LICENSE_EMAIL_TEST_TO?: string
+  PULLD_LICENSE_EMAIL?: { send: (message: ReturnType<typeof licenseEmail>) => Promise<{ messageId: string }> }
 }
 
 type Delivery
   = | { _tag: 'Webhook', url: string, token: string }
-    | { _tag: 'Resend', from: string, token: string }
+    | { _tag: 'Email', binding: NonNullable<LicenseDeliveryEnv['PULLD_LICENSE_EMAIL']>, testTo: string }
 
 // Only a single bare mailbox. Do not accept display names, lists or header separators.
 function isMailbox(address: string): boolean {
@@ -25,17 +25,18 @@ function isMailbox(address: string): boolean {
     && domain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
 }
 
-export function licenseDelivery(env: LicenseDeliveryEnv): Result<Delivery, string> {
+export function licenseDelivery(env: LicenseDeliveryEnv, mode: 'live' | 'test' | null): Result<Delivery, string> {
   const url = env.PULLD_LICENSE_DELIVERY_URL?.trim()
   const token = env.PULLD_LICENSE_DELIVERY_TOKEN?.trim() ?? ''
-  const apiKey = env.PULLD_LICENSE_RESEND_API_KEY?.trim()
-  const from = env.PULLD_LICENSE_RESEND_FROM?.trim()
-  if (apiKey || from) {
-    if (url || token)
-      return err('Choose either Resend or a license delivery endpoint.')
-    if (!apiKey || !/^re_[\w-]+$/.test(apiKey) || !from || !isMailbox(from))
-      return err('Configure a Resend API key and a verified sender address.')
-    return ok({ _tag: 'Resend', from, token: apiKey })
+  const method = env.PULLD_LICENSE_DELIVERY_METHOD?.trim()
+  if (method) {
+    const binding = env.PULLD_LICENSE_EMAIL
+    const testTo = env.PULLD_LICENSE_EMAIL_TEST_TO?.trim() ?? ''
+    if (method !== 'cloudflare' || !binding || typeof binding.send !== 'function' || url || token)
+      return err('Check the Cloudflare Email binding and remove custom delivery settings.')
+    if (!mode || (mode === 'test' ? !isMailbox(testTo) : testTo !== ''))
+      return err('Check the Stripe price and sandbox recipient settings.')
+    return ok({ _tag: 'Email', binding, testTo })
   }
   if (!url)
     return err('License delivery endpoint is not configured.')
@@ -51,12 +52,10 @@ export function licenseDelivery(env: LicenseDeliveryEnv): Result<Delivery, strin
   return ok({ _tag: 'Webhook', url: parsed.toString(), token })
 }
 
-export interface DeliveryAttempt {
-  fingerprint: string
-  startedAt: number
+export interface DeliveryAttempts {
+  reserve: (dedupKey: string, channel: Delivery['_tag'], now: number) => Promise<boolean>
+  release: (dedupKey: string) => void
 }
-
-export type ReserveDelivery = (dedupKey: string, attempt: DeliveryAttempt) => DeliveryAttempt
 
 interface Order {
   email: string | null
@@ -65,76 +64,79 @@ interface Order {
   licenseKey: string
 }
 
-// Allow a safety margin inside Resend's 24-hour idempotency window.
-const MAIL_RETRY_WINDOW_SEC = 23 * 3600
+function licenseEmail(to: string, key: string) {
+  const intro = 'Thanks for supporting Pulld. Your key removes the promotional link from review summaries.'
+  const note = 'Keep your key private. The automated review disclosure stays visible.'
+  return {
+    from: { name: 'Pulld', email: 'keys@pulld.dev' },
+    to,
+    subject: 'Your Pulld license key',
+    text: [intro, 'Save this key as PULLD_LICENSE_KEY where you publish reviews.', key, note].join('\n\n'),
+    // The signer emits only the fixed prefix and base64url segments. Never interpolate order fields.
+    html: `<div style="max-width:540px;margin:auto;padding:28px;font:16px/1.5 Arial,sans-serif;color:#171717;background:#fff">
+      <div style="font-size:22px;font-weight:bold"><img src="https://pulld.dev/brand/mark-color.svg" alt="Pulld" width="36" height="36" style="vertical-align:middle"> Pulld</div>
+      <h1 style="font-size:26px">Your license key</h1>
+      <p>${intro}</p>
+      <p>Save this key as <code>PULLD_LICENSE_KEY</code> where you publish reviews.</p>
+      <div style="padding:16px;background:#171717;border-top:4px solid #f4c224;color:#fff;font:14px/1.6 monospace;word-break:break-all">${key}</div>
+      <p style="font-size:14px">${note}</p>
+    </div>`,
+  }
+}
 
 export async function deliverLicense(
   delivery: Delivery,
   order: Order,
   options: {
     dedupKey: string
-    mode: 'live' | 'test' | null
     now: number
-    reserve: ReserveDelivery | undefined
+    attempts: DeliveryAttempts | undefined
     fetch: typeof globalThis.fetch
   },
 ): Promise<Result<void, string>> {
-  const { dedupKey, mode, now, reserve } = options
-  let url: string
-  let body: string
-  if (delivery._tag === 'Resend') {
-    if (!reserve || !mode || order.tier !== 'pro')
-      return err('Resend requires a Stripe Pro price and persistent delivery records.')
-    if (!order.email || !isMailbox(order.email) || (mode === 'test' && order.email !== 'delivered@resend.dev'))
+  const { dedupKey, now, attempts } = options
+  const pending = err('Reconcile the earlier license delivery before retrying this order.')
+  if (delivery._tag === 'Email') {
+    if (!attempts || order.tier !== 'pro')
+      return err('Cloudflare Email requires Stripe Pro and persistent delivery records.')
+    if (!order.email || !isMailbox(order.email) || (delivery.testTo && order.email !== delivery.testTo))
       return err('Check the Stripe buyer address before sending a license.')
-    url = 'https://api.resend.com/emails'
-    body = JSON.stringify({
-      from: delivery.from,
-      to: [order.email],
-      subject: 'Your Pulld license key',
-      text: [
-        'Thanks for supporting Pulld.',
-        'Save this key as PULLD_LICENSE_KEY where you publish reviews. Keep it private.',
-        order.licenseKey,
-        'The key removes the promotional link. The automated review disclosure stays visible.',
-      ].join('\n\n'),
-    })
-  }
-  else {
-    url = delivery.url
-    body = JSON.stringify(order)
-  }
-
-  if (reserve) {
-    // Custom receivers own their retry policy. Never change delivery channels during a retry.
-    const fingerprint = delivery._tag === 'Webhook' ? 'webhook' : createHash('sha256').update(body).digest('hex')
-    const first = reserve(dedupKey, { fingerprint, startedAt: now })
-    if (first.fingerprint !== fingerprint || (delivery._tag === 'Resend' && now - first.startedAt >= MAIL_RETRY_WINDOW_SEC))
-      return err('Reconcile the earlier license delivery before retrying this order.')
+    if (!await attempts.reserve(dedupKey, delivery._tag, now))
+      return pending
+    try {
+      const result = await delivery.binding.send(licenseEmail(order.email, order.licenseKey))
+      if (typeof result?.messageId !== 'string' || !result.messageId.trim())
+        throw new Error('Missing Cloudflare message ID.')
+    }
+    catch (cause) {
+      // Only a definitive pre-send refusal permits a retry. A lost acknowledgement stays reserved.
+      if (cause instanceof Error && 'code' in cause && (
+        cause.code === 'E_RATE_LIMIT_EXCEEDED' || cause.code === 'E_DAILY_LIMIT_EXCEEDED' || cause.code === 'E_EMAIL_SENDING_NOT_READY'
+      )) {
+        attempts.release(dedupKey)
+      }
+      throw cause
+    }
+    return ok(undefined)
   }
 
-  const response = await options.fetch(url, {
+  if (attempts && !await attempts.reserve(dedupKey, delivery._tag, now))
+    return pending
+  const response = await options.fetch(delivery.url, {
     method: 'POST',
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'idempotency-key': `pulld-license:${dedupKey}`,
       ...(delivery.token ? { authorization: `Bearer ${delivery.token}` } : {}),
     },
-    body,
+    body: JSON.stringify(order),
     redirect: 'manual',
     signal: AbortSignal.timeout(10000),
   })
-  if (delivery._tag === 'Resend' && response.ok) {
-    const data: unknown = await response.json()
-    if (!isPlainObject(data) || typeof data.id !== 'string' || !data.id.trim())
-      throw new Error('Missing Resend message ID.')
-  }
-  else {
-    await response.body?.cancel().catch(() => {
-      // Only the custom receiver's HTTP status matters. Discard its body without logging it.
-    })
-    if (!response.ok)
-      throw new Error('License delivery failed.')
-  }
+  await response.body?.cancel().catch(() => {
+    // Only the custom receiver's HTTP status matters. Discard its body without logging it.
+  })
+  if (!response.ok)
+    throw new Error('License delivery failed.')
   return ok(undefined)
 }

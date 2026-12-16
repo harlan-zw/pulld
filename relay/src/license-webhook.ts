@@ -1,6 +1,6 @@
 import type { PulldLicenseTier } from '../../src/license.ts'
 import type { Result } from '../../src/types.ts'
-import type { LicenseDeliveryEnv, ReserveDelivery } from './license-delivery.ts'
+import type { DeliveryAttempts, LicenseDeliveryEnv } from './license-delivery.ts'
 import { Buffer } from 'node:buffer'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { signPulldLicense, verifyPulldLicense } from '../../src/license.ts'
@@ -28,9 +28,8 @@ export interface LicenseDeliveryRecord {
   deliveredAt: number
 }
 
-export interface LicenseWebhookDedupStore {
+export interface LicenseWebhookDedupStore extends DeliveryAttempts {
   deliveredTier: (dedupKey: string) => PulldLicenseTier | undefined
-  reserve: ReserveDelivery
   markDelivered: (record: LicenseDeliveryRecord) => void
 }
 
@@ -510,7 +509,7 @@ export async function handleLicenseWebhook(options: {
   if (!tier)
     return jsonResponse({ ok: true, ignored: true, provider: parsed.provider, reason: 'ineligible_product' }, 200)
 
-  const delivery = licenseDelivery(options.env)
+  const delivery = licenseDelivery(options.env, mode)
   if (delivery._tag === 'Err')
     return errorResponse(503, 'configuration_error', delivery.error)
 
@@ -534,9 +533,8 @@ export async function handleLicenseWebhook(options: {
       licenseKey: signed.value,
     }, {
       dedupKey,
-      mode,
       now,
-      reserve: options.dedup?.reserve,
+      attempts: options.dedup,
       fetch: fetchFn,
     })
     if (result._tag === 'Err')

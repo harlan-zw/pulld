@@ -88,10 +88,7 @@
   //   PULLD_LICENSE_PRO_PRODUCT_ID: One-time Pro product ID. Configure at least one tier.
   //   PULLD_LICENSE_TEAM_PRODUCT_ID: One-time Team product ID. Use distinct IDs for each tier.
   //   PULLD_LICENSE_STRIPE_RESTRICTED_KEY: Stripe only. Grant read access to Checkout Sessions.
-  //   PULLD_LICENSE_DELIVERY_URL: HTTPS endpoint that receives { email, orderId, tier, licenseKey } POSTs.
+  //   PULLD_LICENSE_DELIVERY_URL: HTTPS endpoint that receives { email, orderId, tier, licenseKey } POSTs (fails closed with 503 if unset).
   //   PULLD_LICENSE_DELIVERY_TOKEN: Optional Bearer token sent to PULLD_LICENSE_DELIVERY_URL.
-  // For Stripe Pro, use both settings below instead of the HTTPS endpoint and token:
-  //   PULLD_LICENSE_RESEND_API_KEY: Sending-only API key for Resend.
-  //   PULLD_LICENSE_RESEND_FROM: Bare sender address on a verified domain.
   "vars": {}
 }
