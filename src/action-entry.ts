@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import type { JsonValue, Result } from './types.ts'
 import { constants as fsConstants } from 'node:fs'
-import { mkdir, open, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, open, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { runActionFromEnv } from './action.ts'
+import { reviewOutputs } from './action/review-outputs.ts'
 import { parseCliArguments } from './cli-arguments.ts'
 import { collectMainBranchWorkflowRunsSnapshot, collectRoutineContext } from './collectors.ts'
 import { err, ok } from './types.ts'
@@ -127,6 +128,10 @@ async function main(args: string[]): Promise<number> {
     ...(command.dryRun ? { dryRun: true } : {}),
   })
 
+  if (env.GITHUB_OUTPUT) {
+    const lines = Object.entries(reviewOutputs(outcome)).map(([key, value]) => `${key}=${value}\n`)
+    await appendFile(env.GITHUB_OUTPUT, lines.join(''))
+  }
   if (outcome._tag === 'Err')
     return writeResult(outcome, command.json)
 
