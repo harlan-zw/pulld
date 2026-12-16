@@ -65,16 +65,16 @@ interface Order {
 }
 
 function licenseEmail(to: string, key: string) {
-  const intro = 'Thanks for supporting Pulld. Your key removes the promotional link from review summaries.'
+  const intro = 'Thanks for supporting Pulldemon. Your key removes the promotional link from review summaries.'
   const note = 'Keep your key private. The automated review disclosure stays visible.'
   return {
-    from: { name: 'Pulld', email: 'keys@pulld.dev' },
+    from: { name: 'Pulldemon', email: 'keys@pulld.dev' },
     to,
-    subject: 'Your Pulld license key',
+    subject: 'Your Pulldemon license key',
     text: [intro, 'Save this key as PULLD_LICENSE_KEY where you publish reviews.', key, note].join('\n\n'),
     // The signer emits only the fixed prefix and base64url segments. Never interpolate order fields.
     html: `<div style="max-width:540px;margin:auto;padding:28px;font:16px/1.5 Arial,sans-serif;color:#171717;background:#fff">
-      <div style="font-size:22px;font-weight:bold"><img src="https://pulld.dev/brand/mark-color.svg" alt="Pulld" width="36" height="36" style="vertical-align:middle"> Pulld</div>
+      <div style="font-size:22px;font-weight:bold"><img src="https://pulld.dev/brand/mark-color.svg" alt="Pulldemon" width="36" height="36" style="vertical-align:middle"> Pulldemon</div>
       <h1 style="font-size:26px">Your license key</h1>
       <p>${intro}</p>
       <p>Save this key as <code>PULLD_LICENSE_KEY</code> where you publish reviews.</p>

@@ -118,8 +118,8 @@ const MAX_WEBHOOK_PR_DIFF_BYTES = 256 * 1024
 const MAINTAINER_PERMISSIONS = new Set(['write', 'maintain', 'admin'])
 
 const PULLD_STATUS_LABELS = {
-  'pulld:working': { color: '1d76db', description: 'Pulld is reviewing, repairing or waiting for checks.' },
-  'pulld:ready': { color: '0e8a16', description: 'Pulld marked this revision ready and CI passed.' },
+  'pulld:working': { color: '1d76db', description: 'Pulldemon is reviewing, repairing or waiting for checks.' },
+  'pulld:ready': { color: '0e8a16', description: 'Pulldemon marked this revision ready and CI passed.' },
   'pulld:needs-review': { color: 'fb8c00', description: 'Check the review or CI before merging.' },
   'pulld:blocked': { color: 'd73a4a', description: 'A review finding or failed check blocks this change.' },
 } as const
@@ -307,7 +307,7 @@ async function createReviewCheckRun(options: {
       status: 'in_progress',
       output: {
         title: '⚪ Reviewing',
-        summary: 'Pulld is reviewing this pull request.',
+        summary: 'Pulldemon is reviewing this pull request.',
       },
     },
   })

@@ -8,8 +8,8 @@ import { extractLabelNames, isBlockingReviewHeadline } from './router.ts'
 
 // pulld:review and pulld:repair are maintainer commands. Never add or remove them.
 const labels = {
-  'pulld:working': { color: '1d76db', description: 'Pulld is reviewing, repairing or waiting for checks.' },
-  'pulld:ready': { color: '0e8a16', description: 'Pulld marked this revision ready and CI passed.' },
+  'pulld:working': { color: '1d76db', description: 'Pulldemon is reviewing, repairing or waiting for checks.' },
+  'pulld:ready': { color: '0e8a16', description: 'Pulldemon marked this revision ready and CI passed.' },
   'pulld:needs-review': { color: 'fb8c00', description: 'Check the review or CI before merging.' },
   'pulld:blocked': { color: 'd73a4a', description: 'A review finding or failed check blocks this change.' },
 }

@@ -206,6 +206,7 @@ describe('review summary attribution footer', () => {
       expect(body).toContain('href="https://acme.test/review?a=1&amp;b=2"><img src="https://acme.test/agent.svg"')
       expect(body).toContain('<strong>Acme &amp; Co</strong></a> <sub>·</sub> <sub>Automated review')
       expect(body).not.toContain('pulld.dev')
+      expect(body).not.toContain('Pulldemon')
     }
   })
 
@@ -232,16 +233,18 @@ describe('review summary attribution footer', () => {
     ]
     for (const body of reviews) {
       expect(body.match(/href="https:\/\/pulld\.dev"/g)).toHaveLength(1)
-      expect(body.split('\n').at(-1)).toMatch(/mark-color\.svg.*<strong>Pulld<\/strong>.*Automated review/)
+      expect(body.split('\n').at(-1)).toMatch(/mark-color\.svg.*<strong>Pulldemon<\/strong>.*Automated review/)
     }
     const inline = renderInlineFindingComment({ summary: 'Check units', proof: 'Expected cents.', severity: 'high', confidence: 90 })
     expect(inline).not.toContain('pulld.dev')
+    expect(inline).not.toContain('Pulldemon')
     expect(inline).toContain('<sub>Automated review</sub>')
   })
 
   it('keeps licensed summaries free of promotion while a review is running', () => {
     const body = renderWorkingStatusComment({ prNumber: 12, headSha: 'a'.repeat(40), hideBranding: true })
     expect(body).not.toContain('pulld.dev')
+    expect(body).not.toContain('Pulldemon')
     expect(body).toContain('Automated review')
   })
 

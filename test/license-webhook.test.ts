@@ -610,7 +610,10 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       expect(await (await restarted.request(paidEmailOrder(email))).json()).toMatchObject({ duplicate: true })
       expect(send).toHaveBeenCalledTimes(1)
       const mail = send.mock.calls[0]![0]
-      expect(mail).toMatchObject({ to: email, from: { name: 'Pulld', email: 'keys@pulld.dev' } })
+      expect(mail).toMatchObject({ to: email, from: { name: 'Pulldemon', email: 'keys@pulld.dev' }, subject: 'Your Pulldemon license key' })
+      expect(mail.text).toContain('Thanks for supporting Pulldemon.')
+      expect(mail.html).toContain('https://pulld.dev/brand/mark-color.svg')
+      expect(mail.html).toContain('Pulldemon</div>')
       expect(mail.text).toContain('PULLD_LICENSE_KEY')
       const key = mail.text.match(/pulld_lic_v1\.[\w-]+\.[\w-]+/)?.[0]
       expect(verifyPulldLicense(key, keys.publicKeyPem)).toMatchObject({ _tag: 'Ok', value: { tier: 'pro', hideBranding: true } })

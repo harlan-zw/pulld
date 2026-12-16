@@ -707,7 +707,7 @@ function brandLink(brand: ReviewBrand): string {
   return `<a href="${escape(brand.url)}"><img src="${escape(brand.logoUrl)}" width="18" height="18" alt="" align="absmiddle"> <strong>${escape(brand.name)}</strong></a>`
 }
 
-export const DEFAULT_ATTRIBUTION_FOOTER = brandLink({ name: 'Pulld', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' })
+export const DEFAULT_ATTRIBUTION_FOOTER = brandLink({ name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' })
 
 export interface AttributionFooterOptions extends ReviewBranding {
   disclosure?: string

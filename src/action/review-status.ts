@@ -147,7 +147,7 @@ export function reviewForRevision(body: string, revision: Pick<Revision, 'headSh
 
 function nextStep(review: string, ci: CiStatus) {
   if (review === 'waiting')
-    return 'Retry the review when a Pulld daemon is available.'
+    return 'Retry the review when a daemon is available.'
   if (review === 'in progress')
     return 'Wait for the review.'
   if (review === 'unverified')

@@ -608,7 +608,7 @@ export function formatActionSummaryMarkdown(
   trace?: readonly AgentTraceEntry[],
 ): string {
   const lines: string[] = [
-    '## Pulld Run Summary',
+    '## Pulldemon Run Summary',
     '',
     '| Field | Value |',
     '| --- | --- |',
@@ -1184,18 +1184,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const commentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
     if (eventAction === 'edited') {
       if (!payloadComment)
-        return returnNeutralNoOp('Ignoring edited comment not owned by Pulld bot. Exiting neutrally.')
+        return returnNeutralNoOp('Ignoring edited comment not owned by Pulldemon bot. Exiting neutrally.')
 
       const changesObj = githubObject(eventPayload?.changes)
       const bodyChanges = githubObject(changesObj?.body)
       const beforeBody = typeof bodyChanges?.from === 'string' ? bodyChanges.from : ''
       const checkedControls = detectCheckedControls(beforeBody, commentBody)
       if (checkedControls.length === 0)
-        return returnNeutralNoOp('Comment edit did not check a Pulld action control. Exiting neutrally.')
+        return returnNeutralNoOp('Comment edit did not check a Pulldemon action control. Exiting neutrally.')
 
       await ensureBotIdentityResolved()
       if (!isTrustedBotAuthor(payloadComment, getTrustOptions()))
-        return returnNeutralNoOp('Ignoring edited comment not owned by Pulld bot. Exiting neutrally.')
+        return returnNeutralNoOp('Ignoring edited comment not owned by Pulldemon bot. Exiting neutrally.')
 
       const trustedEditor = eventPayload
         ? await isTrustedCheckboxEditor(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper)
@@ -1279,7 +1279,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               method: 'POST',
               body: {
                 body: `${filedLine}\n\n${formatReviewFooter({
-                  disclosure: options.identity?.disclosure ?? 'pulld interactive control',
+                  disclosure: options.identity?.disclosure ?? 'Pulldemon interactive control',
                   ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
                   ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
                   includeMergeNote: false,
@@ -1317,7 +1317,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           '⚪ **Dismissed** · finding suppressed on future runs.',
           '',
           formatReviewFooter({
-            disclosure: options.identity?.disclosure ?? 'pulld interactive control',
+            disclosure: options.identity?.disclosure ?? 'Pulldemon interactive control',
             ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
             ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
             includeMergeNote: false,
@@ -1359,7 +1359,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             method: 'POST',
             body: {
               body: `${ackText}\n\n${formatReviewFooter({
-                disclosure: options.identity?.disclosure ?? 'pulld interactive control',
+                disclosure: options.identity?.disclosure ?? 'Pulldemon interactive control',
                 ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
                 ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
                 includeMergeNote: false,
@@ -1503,7 +1503,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           effectivePriority = effectivePriority ?? defaults.priority
         }
         else if (command._tag === 'Run') {
-          effectivePrompt = `Run the "${command.workflow}" Pulld workflow for this thread and report concrete results.`
+          effectivePrompt = `Run the "${command.workflow}" Pulldemon workflow for this thread and report concrete results.`
           resolvedTrigger = resolvedTrigger ?? 'issue_comment'
           resolvedOutputs = resolvedOutputs ?? ['comment', 'propose_patch']
           effectivePriority = effectivePriority ?? 10
@@ -1541,11 +1541,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
 
       if (effectivePrNumber === undefined)
-        return returnNeutralNoOp('No open pull request found for rerequested Pulld check run. Exiting neutrally.')
+        return returnNeutralNoOp('No open pull request found for rerequested Pulldemon check run. Exiting neutrally.')
     }
     if (normalizedEventName === 'issues' && effectivePrompt.length === 0) {
       if (hasPulldStateMarker(payloadIssue?.body) || hasPulldStateMarker(effectiveContextJson?.issueBody))
-        return returnNeutralNoOp('Ignoring Pulld state tracking issue. Exiting neutrally.')
+        return returnNeutralNoOp('Ignoring Pulldemon state tracking issue. Exiting neutrally.')
 
       const payloadSender = githubObject(eventPayload?.sender)
       if (isBotGitHubActor(payloadSender))
@@ -1605,7 +1605,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     })
     if (defaults === null) {
       if (effectivePrompt.length === 0)
-        return returnNeutralNoOp(`Event "${normalizedEventName}"${eventAction ? ` (${eventAction})` : ''} does not trigger Pulld work. Exiting neutrally.`)
+        return returnNeutralNoOp(`Event "${normalizedEventName}"${eventAction ? ` (${eventAction})` : ''} does not trigger Pulldemon work. Exiting neutrally.`)
     }
     else {
       if (normalizedEventName === 'issues' && eventAction === 'labeled' && effectivePrompt.length === 0) {
@@ -3034,7 +3034,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
           output: {
             title: 'Reviewing pull request',
-            summary: 'Pulld is reviewing this pull request.',
+            summary: 'Pulldemon is reviewing this pull request.',
           },
         },
       })
@@ -3274,7 +3274,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(options.signal ? { signal: options.signal } : {}),
     })
     if (oidc._tag === 'Err') {
-      await cleanupPreFlightFailure('⚪ **Error** · failed to authenticate with Pulld relay', 'Review failed', oidc.error.message)
+      await cleanupPreFlightFailure('⚪ **Error** · failed to authenticate with the relay', 'Review failed', oidc.error.message)
       return oidc
     }
     relayAuthToken = oidc.value
@@ -3542,25 +3542,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const { conclusion, githubRetry, ...failure } = registerRes.error
     if (githubRetry) {
       const commit = /^[a-f\d]{40}$/i.test(options.headSha) ? commitLink(options.repository, options.headSha) : 'this commit'
-      const summary = `Pulld could not review ${commit} because GitHub could not verify the pull request. ${githubRetry}`
+      const summary = `GitHub could not verify the pull request for ${commit}. ${githubRetry}`
       await cleanupPreFlightFailure(`⚪ **Review incomplete** · ${summary}`, 'Review incomplete', summary, conclusion)
     }
     else {
-      await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message, conclusion)
+      await cleanupPreFlightFailure('⚪ **Error** · failed to register job with the relay', 'Review failed', failure.message, conclusion)
     }
     return err(failure)
   }
 
   const finishWaiting = async (id: string, reason: 'daemon_offline' | 'daemon_busy', rounds: VerifyRoundSummary[], waitSec?: number) => {
     const busy = reason === 'daemon_busy'
-    const status = busy ? 'Pulld daemon busy' : 'no Pulld daemon online'
+    const status = busy ? 'daemon busy' : 'no daemon online'
     const retry = busy
       ? 'Re-run the workflow on the latest commit when a slot opens.'
       : 'Re-run the workflow on the latest commit when the daemon reconnects.'
     const detail = waitSec === undefined
-      ? 'No Pulld daemon is currently connected to the relay.'
-      : `No Pulld daemon claimed the job within ${waitSec}s.`
-    const message = `${busy ? 'Pulld daemon busy. ' : ''}${detail} ${retry}`
+      ? 'No daemon is currently connected to the relay.'
+      : `No daemon claimed the job within ${waitSec}s.`
+    const message = `${busy ? 'Daemon busy. ' : ''}${detail} ${retry}`
     await cleanupPreFlightFailure(`⚪ **Waiting** · ${status}. ${retry}`, busy ? 'Daemon busy' : 'Waiting for daemon', message)
     const neutral: ActionRunResult = {
       jobId: id,
@@ -3637,7 +3637,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const checkQueuedReview = async () => {
     const res = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
     if (res._tag === 'Err')
-      return 'Pulld could not verify the queued review. Check GitHub access and retry.'
+      return 'Could not verify the queued review. Check GitHub access and retry.'
     const pr = githubObject(res.value.data)
     const base = githubObject(pr?.base)
     if (pr?.state !== 'open' || pr.draft !== false)
@@ -4063,7 +4063,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           branchName: resolvedBranch,
         }, getTrustOptions()))
         if (unauthorizedPr && githubId(unauthorizedPr.number)) {
-          failVerifyRound(`Refusing to replace branch "${resolvedBranch}" on existing open PR #${unauthorizedPr.number}: pull request is not owned by Pulld.`)
+          failVerifyRound(`Refusing to replace branch "${resolvedBranch}" on existing open PR #${unauthorizedPr.number}: pull request is not owned by Pulldemon.`)
           return
         }
         const existingPr = openPrs[0]
@@ -4482,7 +4482,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     const onAbort = () => {
       sendFrame({ _tag: 'ClientCancel', jobId: effectiveJobId, reason: 'Action aborted by signal.' })
-      finish(err({ _tag: 'Permanent', message: 'Pulld action was cancelled.' }))
+      finish(err({ _tag: 'Permanent', message: 'Pulldemon action was cancelled.' }))
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -4685,18 +4685,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     await Promise.allSettled([...pendingToolRequests])
 
   if (streamResult._tag === 'Err') {
-    await cleanupPreFlightFailure('⚪ **Error** · lost connection to Pulld relay', 'Review incomplete', streamResult.error.message)
+    await cleanupPreFlightFailure('⚪ **Error** · lost connection to the relay', 'Review incomplete', streamResult.error.message)
     return streamResult
   }
 
   if (neutralOffline) {
     if (!daemonOnlineAtQueue && relayIncompatibleWorkers > 0) {
       const incompatibleMessage = redactSecrets(
-        `Connected Pulld worker(s) (${relayIncompatibleWorkers}) cannot run ${trustTier} jobs for backend "${effectiveAgent}"${effectiveModel ? ` (model "${effectiveModel}")` : ''}; no compatible worker claimed the job within ${offlineWaitSec}s.`,
+        `Connected worker(s) (${relayIncompatibleWorkers}) cannot run ${trustTier} jobs for backend "${effectiveAgent}"${effectiveModel ? ` (model "${effectiveModel}")` : ''}; no compatible worker claimed the job within ${offlineWaitSec}s.`,
         { privateDetails: actionPrivateDetails },
       )
       await cleanupPreFlightFailure(
-        '🟠 **Blocked** · no compatible Pulld worker for this trust tier',
+        '🟠 **Blocked** · no compatible worker for this trust tier',
         'Incompatible worker',
         incompatibleMessage,
         'failure',
@@ -6260,7 +6260,7 @@ export async function runActionFromEnv(
       jobId: 'unconfigured',
       status: 'neutral',
       neutralReason: 'relay_unconfigured',
-      message: 'Pulld relay URL is not configured (set relay-url input or PULLD_RELAY_URL). Exiting neutrally.',
+      message: 'Pulldemon relay URL is not configured (set relay-url input or PULLD_RELAY_URL). Exiting neutrally.',
       verifyRounds: [],
       proposals: [],
       published: [],
