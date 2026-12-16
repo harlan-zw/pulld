@@ -1195,6 +1195,47 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(secMismatch.value.riskFlag?.label).toBe('security review incomplete')
       expect(secMismatch.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
+
+    // A verified patch bump still needs a matching, complete second pass.
+    const patch = '@@ -1,3 +1,3 @@\n {\n-  "version": "1.0.0"\n+  "version": "1.0.1"\n }'
+    const manifestReview = (driver: AgentDriver) => runLocalReview({
+      prNumber: 42,
+      preset: 'strict',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [driver],
+      exec: async (cmd, args) => {
+        const compare = `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`
+        if (cmd === 'gh' && args[1] === compare) {
+          const files = [{ filename: 'package.json', status: 'modified', additions: 1, deletions: 1, patch }]
+          return { exitCode: 0, stdout: JSON.stringify({ files }), stderr: '' }
+        }
+        if (cmd === 'gh' && args[3] === compare)
+          return { exitCode: 0, stdout: `diff --git a/package.json b/package.json\n${patch}`, stderr: '' }
+        return basePrExec(cmd, args)
+      },
+    })
+    const matchingDriver = (warning: boolean): AgentDriver => ({
+      ...wrongSecurityDriver,
+      run: async ctx => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 42,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: warning && ctx.round === 2
+            ? [{ severity: 'medium', confidence: 95, summary: 'Incomplete release', proof: 'The SDK still uses the old version.' }]
+            : [],
+        }],
+      }),
+    })
+    expect(await manifestReview(matchingDriver(false))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { label: 'patch release' } } })
+    expect(await manifestReview(matchingDriver(true))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
+    expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
   })
 
   it('keeps provider login credentials completely outside the bwrap sandbox filesystem', async () => {

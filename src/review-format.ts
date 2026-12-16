@@ -1,4 +1,5 @@
 import type { ReviewBrand, ReviewBranding } from './license.ts'
+import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
 import type {
   ReviewCommentItem,
   ReviewFindingProposal,
@@ -6,6 +7,7 @@ import type {
   ReviewValueSignals,
   ReviewVisionFit,
   ReviewWorthTier,
+  SafeOutputProposal,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
 import { formatActionCheckbox } from './interactive-controls.ts'
@@ -110,6 +112,27 @@ export interface ReviewRiskFlag {
   kind: 'delicate' | 'review'
   label: string
   reason?: string
+}
+
+/** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
+export function patchReleaseReviewFlag(
+  floor: MergeRiskFloorResult,
+  review: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined,
+): ReviewRiskFlag | undefined {
+  const version = floor.packagePatchVersion
+  const classification = review?.classification
+  if (!version || floor.hasProtectedPaths || !review || review.findings?.length !== 0
+    || review.event === 'REQUEST_CHANGES' || review.worth === 5
+    || (review.scopeFit && review.scopeFit !== 'Focused') || (review.visionFit && review.visionFit !== 'Aligned')
+    || (classification && (classification.risk.level !== 'low' || classification.architecture.status !== 'preserved'
+      || classification.decisions.needsHuman || classification.decisions.hasUnverifiedAssumptions))) {
+    return
+  }
+  return {
+    kind: 'review',
+    label: 'patch release',
+    reason: `Only package versions changed. Confirm the packages included in ${version} before release.`,
+  }
 }
 
 export interface ReviewScoreBreakdown {

@@ -19,6 +19,7 @@ import {
   findingFingerprint,
   formatReviewFooter,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
+  patchReleaseReviewFlag,
 } from '../review-format.ts'
 import { neutralizeGitHubMarkdown, redactSecrets } from '../scrubber.ts'
 import { isJsonValue, isPlainObject } from '../types.ts'
@@ -842,7 +843,12 @@ export function evaluatePostReviewGovernance(input: {
       }
     }
     else if (effectiveFloor?.hasSensitivePaths) {
-      riskFlag = {
+      const release = trustTier === 'trusted' && !input.isExternalFork && !input.hasMergeConflicts
+        && !input.hasBinaryFiles && !input.binaryStatusUnknown && !input.ambiguousBinaryUnverified
+        && !input.basePolicyUnverifiedReason && !incompleteEnforceEvidenceReason
+        ? patchReleaseReviewFlag(effectiveFloor, postReview)
+        : undefined
+      riskFlag = release ?? {
         kind: 'delicate',
         label: 'sensitive path',
         ...(effectiveFloor.reasons[0] ? { reason: effectiveFloor.reasons[0] } : {}),

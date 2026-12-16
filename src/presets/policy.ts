@@ -496,6 +496,8 @@ export function resolveReviewPolicy(config: PresetSelectionConfig): Result<Revie
   if (config.reviewers?.add)
     reviewers = dedupe([...reviewers, ...config.reviewers.add])
 
+  const explicitManifestSensitivity = config.sensitivePaths?.includes('**/package.json')
+    || config.policy?.sensitivePaths?.add?.includes('**/package.json')
   const sensitivePaths = dedupe([
     ...BUILTIN_SENSITIVE_PATHS,
     ...base.mergeRisk.sensitivePaths,
@@ -522,6 +524,7 @@ export function resolveReviewPolicy(config: PresetSelectionConfig): Result<Revie
     mergeRisk: {
       ...base.mergeRisk,
       sensitivePaths,
+      ...(explicitManifestSensitivity ? { explicitManifestSensitivity: true } : {}),
       containedPaths: [...(config.policy?.containedPaths ?? base.mergeRisk.containedPaths)],
       ignorePaths,
       requireTestChange: fastMerge.requireTestChange,
