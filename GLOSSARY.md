@@ -1,17 +1,18 @@
 # Glossary
 
-Vocabulary for the Pulld package.
+Use Pulldemon for the product and `pulldemon` for the npm package.
+Keep `pulld` in CLI commands, repository paths and GitHub identifiers.
 The map describes ownership across the runtime and public API.
 
-Pulld adopts the requested workflow and task vocabulary.
+Pulldemon adopts the requested workflow and task vocabulary.
 The [source glossary](https://github.com/harlan-zw/harlan-agent-kit/blob/2d184d86bf2aebd9c22ca7d17e30898a7e7f759e/packages/harlan-github-agent/GLOSSARY.md) governs the existing service.
-Its restriction of workflow to GitHub Actions does not govern Pulld workflows.
+Its restriction of workflow to GitHub Actions does not govern Pulldemon workflows.
 
 ## Map
 
 | Term | Owner | Relationship | Customer word |
 | --- | --- | --- | --- |
-| Pulld | Package | Runs workflows for configured repositories | Pulld |
+| Pulldemon | Package | Runs workflows for configured repositories | Pulldemon |
 | Event | Ingestion | May select several workflows | event |
 | Workflow | Repository configuration | Defines an ordered chain of tasks | workflow |
 | Workflow run | Runtime | Pins one event, workflow version, and repository snapshot | run |
@@ -52,7 +53,7 @@ Avoid pipeline and Routine as replacement nouns.
 One durable execution against a pinned repository snapshot and workflow version.
 A deliberate re-run creates another workflow run.
 Recovery continues the original workflow run.
-Use run when context already identifies a Pulld workflow.
+Use run when context already identifies a Pulldemon workflow.
 Avoid session as a replacement noun.
 
 ### Task and task attempt
@@ -100,7 +101,7 @@ External monitors plug into `monitors.yml@v0` with `script:` and runner-scoped `
 
 ## Banned
 
-| Avoid in Pulld prose | Use instead | Reason |
+| Avoid in Pulldemon prose | Use instead | Reason |
 | --- | --- | --- |
 | Routine for an event-driven definition | workflow | Routine names the existing scheduled service feature |
 | worker for an agent provider | agent provider | Scheduling and model execution have different owners |

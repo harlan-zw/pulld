@@ -1,6 +1,6 @@
-# Run Pulld in GitHub Actions
+# Run Pulldemon in GitHub Actions
 
-Use Pulld in GitHub Actions with zero API keys on GitHub runners.
+Use Pulldemon in GitHub Actions with zero API keys on GitHub runners.
 GitHub Actions authenticates to your Cloudflare relay with short-lived OIDC tokens (`id-token: write`).
 Your local daemon runs coding agents with your existing CLI logins and proposes structured safe outputs.
 Read [COMPLIANCE.md](../../COMPLIANCE.md) before connecting a personal subscription to CI.
@@ -21,7 +21,7 @@ flowchart LR
 
 ## Zero-touch setup
 
-Pulld requires Node.js 24 or newer on your daemon host.
+Pulldemon requires Node.js 24 or newer on your daemon host.
 
 1. Authenticate your local CLI (`claude auth login`, `codex login`, `agy`, or `opencode`) and check driver readiness:
 
@@ -70,7 +70,7 @@ jobs:
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
 ```
 
-Pulld reads `vars.PULLD_RELAY_URL` automatically.
+Pulldemon reads `vars.PULLD_RELAY_URL` automatically.
 If `PULLD_RELAY_URL` is unset or no daemon is online, the job exits neutrally.
 Customize review roles, ignored paths, and merge gates in `.pulld.yaml` without editing the GitHub Actions workflow.
 

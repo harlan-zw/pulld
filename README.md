@@ -24,18 +24,18 @@
 </table>
 </div>
 
-## Why Pulld
+## Why Pulldemon
 
 Review changes in your terminal. Use your own agent provider. Connect GitHub when you’re ready.
 
-On [PR #160](https://github.com/harlan-zw/pulld/pull/160#discussion_r4911346084), Pulld found that the GitHub Actions workflow ignored the snapshot encryption key.
+On [PR #160](https://github.com/harlan-zw/pulld/pull/160#discussion_r4911346084), Pulldemon found that the GitHub Actions workflow ignored the snapshot encryption key.
 [The fix](https://github.com/harlan-zw/pulld/commit/7fea7f1938c4150a39fa705b7aadd89c3a774c19) passed `PULLD_PUBLIC_KEY` to the action.
 
 ## Review a change before you push
 
 ### Ask your coding agent
 
-From your project, install the [Pulld review skill](https://github.com/harlan-zw/pulld/tree/main/skills/pulld-review) for your agent.
+From your project, install the [Pulldemon review skill](https://github.com/harlan-zw/pulld/tree/main/skills/pulld-review) for your agent.
 
 ```bash
 npx skills add harlan-zw/pulld --skill pulld-review
@@ -47,7 +47,7 @@ Open a new chat in that project and ask your agent for a review.
 
 The skill checks your setup and runs the CLI on tracked edits, including staged changes.
 The CLI sends the diff and review context to your configured agent provider.
-A chat preview uses your current agent alone and gives no Pulld verdict.
+A chat preview uses your current agent alone and gives no Pulldemon verdict.
 Neither path posts to GitHub.
 
 ### Run the CLI directly
@@ -62,7 +62,7 @@ npx pulldemon doctor
 npx pulldemon review
 ```
 
-Pulld sends the diff and review context to your agent provider.
+Pulldemon sends the diff and review context to your agent provider.
 It prints the verdict and findings in your terminal.
 You need no GitHub login, relay or daemon.
 
@@ -98,7 +98,7 @@ For reviews alone, use `pulld onboard owner/repo --review-only --dir .` after lo
   </a>
 </p>
 
-Pulld separates fast reviews from sandboxed patch verification across two planes.
+Pulldemon separates fast reviews from sandboxed patch verification across two planes.
 
 | Plane | Setup | What it runs |
 | --- | --- | --- |
@@ -161,7 +161,7 @@ See [Sandbox guide](./docs/guides/sandbox.md) and [pulld-daemon-bwrap.service](.
 
 ## Execution Lanes and Capacity Controls
 
-Pulld separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
+Pulldemon separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
 
 - **`lanes.review`**: Fast, read-only pull request reviews (`allowMcps: false`, `skills: []`).
 - **`lanes.patch`**: Verified fixes, repairs, and monitor pull requests with concurrency limits, daily job caps, degraded-priority gates, and optional opt-in craft skills.
@@ -339,7 +339,7 @@ reviewers: [correctness, security]
 - 🖥️ **Loopback local web UI:** Run `npx pulldemon ui` (`127.0.0.1:4319`) to inspect lanes, agent providers, recent jobs, and pause or resume work live.
 - 🚦 **Execution lanes and capacity caps:** Separate `lanes.review` from `lanes.patch` with `maxConcurrency`, `maxJobsPerDay`, and `minPriorityWhenDegraded`, controlled via `pulld status`, `pause`, and `resume`.
 - 🛡️ **Hardened OS background service:** `pulld service install` sets up `launchd` + Seatbelt on macOS or `systemd --user` + per-job `bwrap` on Linux.
-- 🔁 Pulld can switch to another ready agent provider when one hits a **rate limit**.
+- 🔁 Pulldemon can switch to another ready agent provider when one hits a **rate limit**.
 - 📜 **Base-branch policy:** Reads presets, reviewers, and protected paths from `.pulld.yaml` on the base branch so pull requests cannot weaken their own rules.
 - ⏱️ **Zero-token monitors:** Built-in monitors (`ci-review`, `dependency-updates`, `eval-review`, `security-audit`), custom `script:` monitors with runner-scoped `tool-secrets:`, and safe laptop wake catch-up (`pulld monitors run`).
 - 📡 **Live throttled progress:** Updates the pull request comment and Check Run without spamming GitHub.
@@ -348,14 +348,14 @@ reviewers: [correctness, security]
 
 Reviews, monitors and the dashboard are free under [MIT](./LICENSE.md).
 Your agent provider may charge for usage.
-Each review summary links to [Pulld](https://pulld.dev) once. Inline findings stay free of promotional links.
+Each review summary links to [Pulldemon](https://pulld.dev) once. Inline findings stay free of promotional links.
 
 An optional one-time key removes the promotional link. The automated review disclosure stays visible.
 [Purchase is coming soon](https://pulld.dev/#license).
 
 If you have a key, set `PULLD_LICENSE_KEY` where you publish reviews.
 Use a GitHub Actions secret for workflows or a local environment variable for `review --post`.
-Pulld verifies the signature offline. Never commit a key.
+Pulldemon verifies the signature offline. Never commit a key.
 
 A signed key can replace the summary link with your own name, logo and destination.
 Set `reviewBrand` with a plain `name`, an HTTPS `logoUrl` and an HTTPS `url` when signing the key.
@@ -366,10 +366,10 @@ Use either `reviewBrand` or `customFooter`. The GitHub App that publishes the re
 | Guide | Covers |
 | --- | --- |
 | [Run your first review](./docs/guides/first-review.md) | Review a local change, then connect GitHub if you want automatic reviews. |
-| [Run Pulld in GitHub Actions](./docs/guides/github-ci-bridge.md) | OIDC trust flow and fork-safe reviews. |
+| [Run Pulldemon in GitHub Actions](./docs/guides/github-ci-bridge.md) | OIDC trust flow and fork-safe reviews. |
 | [Configure workflows](./docs/guides/workflows.md) | `.pulld.yaml` policy, state keys, and codemode scripts. |
-| [Sandbox the Pulld daemon](./docs/guides/sandbox.md) | Threat model and Bubblewrap (`bwrap`) isolation. |
-| [Operate Pulld](./docs/guides/operations.md) | Inspecting runs, pausing admission, and cancellation. |
+| [Sandbox the Pulldemon daemon](./docs/guides/sandbox.md) | Threat model and Bubblewrap (`bwrap`) isolation. |
+| [Operate Pulldemon](./docs/guides/operations.md) | Inspecting runs, pausing admission, and cancellation. |
 | [Provider Compliance Guide](./COMPLIANCE.md) | Credential isolation and provider terms. |
 
 ## Reusable GitHub Actions (`@v0`)

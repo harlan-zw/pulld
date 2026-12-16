@@ -1,13 +1,13 @@
 # Vision
 
-Pulld runs pull request reviews and reactive GitHub workflows using your own local agent provider.
+Pulldemon runs pull request reviews and reactive GitHub workflows using your own local agent provider.
 
 Optimize for operator control, strict trust boundaries, and zero vendor lock-in.
 Never upload personal provider credentials, OAuth tokens, or API keys to remote relays or GitHub secrets.
 
 ## Two-Plane Architecture
 
-Pulld separates fast review dispatch from sandboxed patch verification across two planes.
+Pulldemon separates fast review dispatch from sandboxed patch verification across two planes.
 
 - **Plane 1, Zero-YAML reviews:** A private GitHub App sends webhook events to a Plane 1 Cloudflare Relay (self-hosted or `relay.pulld.dev`). Your local daemon runs the review with your local logins and posts structured findings to GitHub.
 - **Plane 2, verified patches and tools:** GitHub Actions signs in to your relay with short-lived OIDC tokens. It runs `verify` inside Bubblewrap and keeps `tool-secrets` off your daemon.

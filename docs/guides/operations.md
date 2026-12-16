@@ -1,6 +1,6 @@
-# Operate Pulld
+# Operate Pulldemon
 
-Pulld splits operation across three stateless or lightweight components: GitHub Actions (job dispatch and safe publication), your Cloudflare Durable Object relay (OIDC auth and WebSocket queue), and your self-hosted daemon (`pulld start` inside Bubblewrap or Docker).
+Pulldemon splits operation across three stateless or lightweight components: GitHub Actions (job dispatch and safe publication), your Cloudflare Durable Object relay (OIDC auth and WebSocket queue), and your self-hosted daemon (`pulld start` inside Bubblewrap or Docker).
 
 ## Read a review result in GitHub Actions
 
@@ -116,17 +116,17 @@ Sending `SIGTERM` drains active jobs up to `TimeoutStopSec` before exiting.
 If no daemon is connected, GitHub Actions waits up to `wait-for-daemon-sec` (30 seconds by default).
 
 If every connected daemon is busy, the default queue wait is five minutes.
-For a PR review, Pulld checks that the PR remains open, ready for review and on the same revision.
-If that check passes, Pulld keeps the same job queued for up to five more minutes.
-Pulld checks the head commit, base commit and target branch again at claim and before publication.
-If a check fails, Pulld skips the review.
+For a PR review, Pulldemon checks that the PR remains open, ready for review and on the same revision.
+If that check passes, Pulldemon keeps the same job queued for up to five more minutes.
+Pulldemon checks the head commit, base commit and target branch again at claim and before publication.
+If a check fails, Pulldemon skips the review.
 
 The extra wait stays within the job timeout. An explicit `INPUT_QUEUE_WAIT_SEC` sets a single hard limit.
 If the review still shows **Waiting** after the timeout, rerun the workflow when a daemon has capacity.
 
 ## Handle provider limits and auth failures
 
-Set `driverOrder` in `~/.config/pulld/profile.yaml` so Pulld fails over automatically when a provider hits usage or rate limits:
+Set `driverOrder` in `~/.config/pulld/profile.yaml` so Pulldemon fails over automatically when a provider hits usage or rate limits:
 
 ```yaml
 driverOrder:
@@ -156,12 +156,12 @@ Run the zero-LLM fleet digest to summarize pull requests needing human attention
 pulld digest --repos owner/repo-a,owner/repo-b --target owner/control-repo
 ```
 
-Pulld ranks a PR when its trusted review matches the head commit, base branch and base commit.
+Pulldemon ranks a PR when its trusted review matches the head commit, base branch and base commit.
 The review must include a score, and CI must pass.
-Pulld lists missing reviews, retries, author changes and CI problems separately.
+Pulldemon lists missing reviews, retries, author changes and CI problems separately.
 If a review lacks base information, request a new review.
 
-Pulld reads up to ten pages each for open PRs, changed files, comments and tracking issues.
+Pulldemon reads up to ten pages each for open PRs, changed files, comments and tracking issues.
 If a read fails or more pages remain, the digest shows **Partial scan**.
 Check the warnings before acting on the queue.
 

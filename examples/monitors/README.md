@@ -1,12 +1,12 @@
 # External Monitor Recipes
 
-Pulld keeps built-in monitors focused on GitHub-native checks (`ci-review`, `dependency-updates`, `eval-review`, `security-audit`) that need only `GH_TOKEN`.
+Pulldemon keeps built-in monitors focused on GitHub-native checks (`ci-review`, `dependency-updates`, `eval-review`, `security-audit`) that need only `GH_TOKEN`.
 Vendor integrations such as Sentry and Cloudflare D1 plug into `monitors.yml@v0` through the Monitor SDK without bloating `pulldemon` core.
 
 ## Monitor SDK Contract
 
 A Monitor script is a TypeScript or JavaScript module checked into your repository (for example, `.pulld/monitors/sentry.ts`).
-Pulld runs the script inside the GitHub Actions runner before waking your daemon.
+Pulldemon runs the script inside the GitHub Actions runner before waking your daemon.
 
 ```ts
 import type { AutomationContext, AutomationScriptReturn } from 'pulldemon'
