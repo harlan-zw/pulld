@@ -98,6 +98,7 @@ export type {
 export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 
 export interface Env extends LicenseWebhookEnvLike {
+  PULLD_LICENSE_EMAIL?: SendEmail
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
   GITHUB_VERIFIER?: Service<GitHubVerifier>
   SNAPSHOTS?: R2Bucket
@@ -1271,6 +1272,13 @@ export class BridgeRelay extends DurableObject<Env> {
         order_id TEXT NOT NULL,
         tier TEXT NOT NULL,
         delivered_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS license_delivery_attempts (
+        dedup_key TEXT PRIMARY KEY,
+        channel TEXT NOT NULL,
+        started_at INTEGER NOT NULL
       )
     `)
     this.schemaReady = true
@@ -5034,6 +5042,27 @@ export class BridgeRelay extends DurableObject<Env> {
             .toArray()
           return rows[0]?.tier
         },
+        reserve: async (dedupKey, channel, now) => {
+          const sql = this.ctx.storage.sql
+          // Only the HTTPS receiver supports idempotent requests.
+          const inserted = sql.exec(
+            `INSERT INTO license_delivery_attempts (dedup_key, channel, started_at) VALUES (?, ?, ?)
+             ON CONFLICT(dedup_key) DO UPDATE SET channel = excluded.channel
+             WHERE channel = 'Webhook' AND excluded.channel = 'Webhook'
+             RETURNING dedup_key`,
+            dedupKey,
+            channel,
+            now,
+          ).toArray()
+          if (!inserted.length)
+            return false
+          if (channel === 'Email')
+            await this.ctx.storage.sync()
+          return true
+        },
+        release: (dedupKey) => {
+          this.ctx.storage.sql.exec('DELETE FROM license_delivery_attempts WHERE dedup_key = ?', dedupKey)
+        },
         markDelivered: (record) => {
           this.ctx.storage.sql.exec(
             'INSERT OR IGNORE INTO license_deliveries (dedup_key, provider, order_id, tier, delivered_at) VALUES (?, ?, ?, ?, ?)',
@@ -5043,6 +5072,7 @@ export class BridgeRelay extends DurableObject<Env> {
             record.tier,
             record.deliveredAt,
           )
+          this.ctx.storage.sql.exec('DELETE FROM license_delivery_attempts WHERE dedup_key = ?', record.dedupKey)
         },
       },
     })

@@ -9,6 +9,13 @@
   "observability": {
     "enabled": true
   },
+  // Set PULLD_LICENSE_DELIVERY_METHOD=cloudflare only after onboarding the sender.
+  "send_email": [
+    {
+      "name": "PULLD_LICENSE_EMAIL",
+      "allowed_sender_addresses": ["keys@pulld.dev"]
+    }
+  ],
   "routes": [
     {
       "pattern": "relay.pulld.dev",
