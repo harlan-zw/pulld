@@ -116,10 +116,10 @@ Sending `SIGTERM` drains active jobs up to `TimeoutStopSec` before exiting.
 If no daemon is connected, GitHub Actions waits up to `wait-for-daemon-sec` (30 seconds by default).
 
 If every connected daemon is busy, the default queue wait is five minutes.
-For a PR review, Pulld checks that the PR remains open, ready for review and on the same revision.
-If that check passes, Pulld keeps the same job queued for up to five more minutes.
-Pulld checks the head commit, base commit and target branch again at claim and before publication.
-If a check fails, Pulld skips the review.
+For a PR review, Pulldemon checks that the PR remains open, ready for review and on the same revision.
+If that check passes, Pulldemon keeps the same job queued for up to five more minutes.
+Pulldemon checks the head commit, base commit and target branch again at claim and before publication.
+If a check fails, Pulldemon skips the review.
 
 The extra wait stays within the job timeout. An explicit `INPUT_QUEUE_WAIT_SEC` sets a single hard limit.
 If the review still shows **Waiting** after the timeout, rerun the workflow when a daemon has capacity.
