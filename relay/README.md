@@ -100,7 +100,7 @@ To offload large snapshots to R2, uncomment the `SNAPSHOTS` bucket binding in `r
 | `GET` | `/health` | Returns connected daemon count (`connectedWorkers`), active job count, and aggregated `providers` readiness. |
 | `POST` | `/webhooks/github` | Receives signed Plane 1 GitHub App webhooks (requires a Plane 1 relay deployment). |
 | `GET` | `/license/checkout` | Returns the Stripe Payment Link, currency and unit amount in minor units. Unavailable checkout returns `{ "url": null }`. |
-| `POST` | `/webhooks/license` | Optional Polar/Stripe billing webhook that mints `pulld_lic_v1` Ed25519 tokens and forwards them to `PULLD_LICENSE_DELIVERY_URL`. Returns `404` when disabled. |
+| `POST` | `/webhooks/license` | Optional Polar/Stripe billing webhook. Delivers signed keys through an HTTPS endpoint or Cloudflare Email. Returns `404` when disabled. |
 | `GET` | `/v1/ps` | Lists connected daemons, recent jobs, and active (`Elevated`/`Tripped`) circuit breakers. Accepts GitHub Actions OIDC JWTs or `PULLD_DAEMON_TOKEN`. |
 | `POST` | `/v1/jobs` | Creates a job, clamps trust tier and outputs for OIDC callers, and dispatches it to a ready daemon. |
 | `POST` | `/v1/jobs/:id/cancel` | Cancels a queued or running job and notifies subscribed clients and the assigned daemon. |
@@ -134,7 +134,7 @@ Missing product settings pause delivery. Existing keys continue to work offline.
 1. Choose one billing provider per relay. Use a dedicated one-time product for each tier you sell.
 2. Set `PULLD_LICENSE_PRO_PRODUCT_ID`, `PULLD_LICENSE_TEAM_PRODUCT_ID` or both. Use distinct product IDs from your provider.
 3. For Stripe, store `PULLD_LICENSE_STRIPE_RESTRICTED_KEY` as a Worker secret. Grant read access to Checkout Sessions.
-4. Set `PULLD_LICENSE_DELIVERY_URL` to an HTTPS endpoint. Optionally set `PULLD_LICENSE_DELIVERY_TOKEN` for Bearer authentication.
+4. Set `PULLD_LICENSE_DELIVERY_URL` to an HTTPS endpoint. Optionally set `PULLD_LICENSE_DELIVERY_TOKEN` for Bearer authentication. Stripe Pro can use [Cloudflare Email](#send-stripe-pro-keys-through-cloudflare-email) instead.
 5. Store the Ed25519 PKCS#8 PEM in `PULLD_LICENSE_SIGNING_KEY` and the provider secret in `PULLD_LICENSE_WEBHOOK_SECRET`.
 
 `POST /webhooks/license` returns `404` until both signing secrets exist.
@@ -149,6 +149,23 @@ The endpoint receives `{ email, orderId, tier, licenseKey }` with a non-expiring
 Honor `Idempotency-Key: pulld-license:<provider>:<orderId>` to prevent duplicate delivery during retries.
 The relay records successful deliveries in `license_deliveries` without storing keys. It acknowledges later duplicates without sending another request.
 Configuration errors return `503`. Failed Stripe lookups and failed deliveries return `502` so the provider can retry.
+
+### Send Stripe Pro keys through Cloudflare Email
+
+The public relay has a [send_email binding](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/) named `PULLD_LICENSE_EMAIL`.
+It allows only `keys@pulld.dev`. Email delivery stays off unless you select it.
+
+1. Onboard `pulld.dev` for Cloudflare Email Sending. Confirm the account can send to buyers.
+2. Configure the Stripe Pro product, price, webhook and signing key. Leave the Payment Link ID unset until delivery works.
+3. Unset both `PULLD_LICENSE_DELIVERY_URL` and `PULLD_LICENSE_DELIVERY_TOKEN`. Set `PULLD_LICENSE_DELIVERY_METHOD=cloudflare`.
+4. On a separate sandbox relay, set `PULLD_LICENSE_EMAIL_TEST_TO` to one address you control.
+   Use that address at checkout. The relay rejects other sandbox buyers. Leave this setting unset for live sales.
+
+The relay reserves the order in `license_delivery_attempts` before sending the signed key to the buyer.
+Cloudflare must return a message ID before the relay records acceptance. Check delivery and bounces separately.
+A confirmed rate limit, daily quota or setup delay permits a retry.
+If acceptance is uncertain, the relay keeps the reservation across restarts. Later attempts return `503` without sending.
+Reconcile the order against Cloudflare delivery logs before manual fulfillment. Never assume a missing acknowledgement means delivery failed.
 
 ### Offer a one-time key on pulld.dev
 
@@ -166,7 +183,7 @@ Self-hosted relays can configure their own prices.
    Set `PULLD_LICENSE_PUBLIC_KEY` to the matching test public key.
 5. Set `PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID` to the sandbox link ID (`plink_…`).
    Check the returned URL, complete a sandbox payment, and verify the delivered key offline against the test public key.
-   Retry the same event and confirm the buyer receives only one key.
+   Retry the same event and confirm a single delivery.
 6. For sales, repeat setup on the public relay with live Stripe settings and a signing key matching the CLI's embedded key.
    Confirm delivery before setting the live link ID.
 
