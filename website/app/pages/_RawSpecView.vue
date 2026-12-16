@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import { automaticReviewSteps, doctorCommand, reviewCommand, selfHostCommand, uiCommand } from '~/quickstart'
+import { automaticReviewSteps, doctorCommand, reviewCommand, selfHostCommand, skillCommand, skillPrompt, uiCommand } from '~/quickstart'
 
 const installSpec = [
+  '# Optional coding agent skill. Install from your project.',
+  skillCommand,
+  `# Ask in a new chat. ${skillPrompt}`,
+  '',
   '# Review a local Git checkout with changes. No GitHub login required.',
   doctorCommand,
   reviewCommand,

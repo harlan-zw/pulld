@@ -1,5 +1,21 @@
 # Run your first review
 
+## Ask your coding agent
+
+From your project, install the [review skill](../../skills/pulld-review/SKILL.md).
+
+```bash
+npx skills add harlan-zw/pulld --skill pulld-review
+```
+
+Start a new chat in the project and ask for a review.
+
+> Use pulld-review on my uncommitted edits with my configured provider. If setup is missing, preview the diff here.
+
+The skill checks staged and unstaged edits to tracked files. Your provider receives the diff and review context.
+If setup is missing, the agent can preview your edits in chat without a Pulldemon verdict.
+Neither path posts to GitHub.
+
 ## Review a local change
 
 Use Node.js 24+ and a Git checkout with changes.

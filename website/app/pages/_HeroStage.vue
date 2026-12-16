@@ -11,6 +11,7 @@
       </NuxtLink>
 
       <nav class="hidden lg:flex items-center gap-4 lg:gap-6 text-sm font-semibold text-ink/72" aria-label="Primary">
+        <a href="#examples" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Real reviews</a>
         <a href="#how-it-works" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">How it works</a>
         <a href="#sandbox" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Sandbox</a>
         <a href="#providers" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Providers</a>
@@ -22,10 +23,10 @@
           href="https://github.com/harlan-zw/pulld"
           target="_blank"
           rel="noopener"
-          class="inline-flex items-center gap-1.5 min-h-11 px-3.5 rounded-full border border-ink/18 bg-white/75 hover:bg-white hover:border-ink/40 font-mono text-[13px] font-semibold text-ink transition-colors"
+          class="inline-flex items-center gap-1.5 min-h-11 min-w-11 justify-center px-3.5 rounded-full border border-ink/18 bg-white/75 hover:bg-white hover:border-ink/40 font-mono text-[13px] font-semibold text-ink transition-colors"
         >
           <UIcon name="i-simple-icons-github" class="size-3.5" aria-hidden="true" />
-          <span>GitHub</span>
+          <span class="max-[360px]:sr-only">GitHub</span>
         </a>
         <NuxtLink
           to="/raw"
