@@ -55,7 +55,7 @@ whenever(visible, () => execute(), { once: true })
               :href="data"
               class="inline-flex items-center min-h-11 px-4 rounded-full bg-mint text-obsidian text-sm font-bold hover:bg-mint-hover"
             >
-              Buy on Stripe for US$49
+              Buy for US$49 plus applicable tax
             </a>
             <span v-else class="font-mono text-sm font-bold text-hazard">Coming soon</span>
           </div>
