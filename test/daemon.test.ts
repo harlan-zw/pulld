@@ -186,6 +186,7 @@ describe('startPulldDaemon', () => {
         maxConcurrency: 3,
         drivers: [{ kind: 'claude', id: 'claude', ready: true, detail: 'v1' }],
         activeJobIds: [],
+        pausedLanes: [],
       })
 
       ws.receiveFromRelay({ _tag: 'RelayPing', ts: 123456 })
@@ -1052,7 +1053,9 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it('fails over on Capacity errors in backend=auto, cools down the limited driver, and respects explicit backends', async () => {
+  it('fails over on Capacity errors in backend=auto, cools down the limited driver, auto-pauses when all providers are exhausted, and respects explicit backends', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-failover-state-'))
+    const socketPath = join(stateDir, 'control.sock')
     const sockets: MockWebSocket[] = []
     let currentTime = 1_000_000
     const claudeModels: Array<string | undefined> = []
@@ -1121,6 +1124,8 @@ describe('startPulldDaemon', () => {
         ...DEFAULT_DAEMON_PROFILE,
         driverOrder: ['claude', 'codex'],
       },
+      stateDir,
+      controlSocketPath: socketPath,
       drivers: [
         {
           id: 'claude',
@@ -1143,6 +1148,7 @@ describe('startPulldDaemon', () => {
     })
 
     try {
+      await handle.controlReady
       const ws = sockets[0]!
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
@@ -1229,7 +1235,7 @@ describe('startPulldDaemon', () => {
         usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
       })
 
-      // 4. When all ready drivers enter cooldown, a subsequent auto job tries the least-recently-cooled driver.
+      // 4. When all ready drivers enter cooldown, auto-pause all lanes and stop calling cooled drivers.
       currentTime += 60_000
       codexShouldFail = true
       ws.receiveFromRelay({
@@ -1247,40 +1253,74 @@ describe('startPulldDaemon', () => {
         status: 'failed',
       })
 
-      // Now both claude (cooled earlier) and codex (cooled later) are in cooldown.
+      const laneFrames = ws.sentFrames.filter(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonLanes' }> => f._tag === 'DaemonLanes',
+      )
+      expect(laneFrames.at(-1)).toEqual({
+        _tag: 'DaemonLanes',
+        pausedLanes: ['review', 'patch'],
+        pauseReason: 'All ready providers reached their usage limit.',
+      })
+      expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(true)
+
+      // Both claude (cooled earlier) and codex (cooled later) are in cooldown: later jobs are deferred without pinging them.
       claudeShouldFail = false
       currentTime += 1000
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
-          id: 'job-all-cooled-fallback',
+          id: 'job-all-cooled-paused',
           backend: 'auto',
           limits: { timeoutSec: 30, maxVerifyRounds: 0 },
         }),
       })
-      await waitFor(() => eventsFor('job-all-cooled-fallback').some(e => e.type === 'job.completed'))
+      await waitFor(() => eventsFor('job-all-cooled-paused').some(e => e.type === 'job.completed'))
 
-      expect(claudeRun).toHaveBeenCalledTimes(3)
-      expect(eventsFor('job-all-cooled-fallback').at(-1)).toMatchObject({
+      expect(claudeRun).toHaveBeenCalledTimes(2)
+      expect(codexRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-all-cooled-paused').at(-1)).toMatchObject({
         type: 'job.completed',
-        status: 'succeeded',
+        status: 'cancelled',
+        message: '[pulld:deferred:paused] Lane "patch" is paused on this daemon.',
       })
 
-      // 5. After cooldown expires, normal driverOrder (claude first) resumes automatically.
+      // 5. Cooldown expiry does not auto-resume: lanes stay paused until explicit resume.
       currentTime += RATE_LIMIT_COOLDOWN_MS + 1
       codexShouldFail = false
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
-          id: 'job-after-cooldown',
+          id: 'job-after-cooldown-still-paused',
           backend: 'auto',
           limits: { timeoutSec: 30, maxVerifyRounds: 0 },
         }),
       })
-      await waitFor(() => eventsFor('job-after-cooldown').some(e => e.type === 'job.completed'))
+      await waitFor(() => eventsFor('job-after-cooldown-still-paused').some(e => e.type === 'job.completed'))
+      expect(claudeRun).toHaveBeenCalledTimes(2)
+      expect(eventsFor('job-after-cooldown-still-paused').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'cancelled',
+      })
 
-      expect(claudeRun).toHaveBeenCalledTimes(4)
-      expect(eventsFor('job-after-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
+      const resumed = await requestControl({ path: socketPath, command: 'resume', args: { lane: 'all' } })
+      expect(resumed?._tag).toBe('Ok')
+      await waitFor(() => ws.sentFrames.filter(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonLanes' }> => f._tag === 'DaemonLanes',
+      ).at(-1)?.pausedLanes.length === 0)
+      expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(false)
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-after-resume',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-after-resume').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-after-resume').filter(e => e.type === 'job.claimed')).toEqual([
         { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
       ])
 
@@ -1297,7 +1337,7 @@ describe('startPulldDaemon', () => {
       })
       await waitFor(() => eventsFor('job-explicit-model-no-failover').some(e => e.type === 'job.completed'))
 
-      expect(claudeRun).toHaveBeenCalledTimes(5)
+      expect(claudeRun).toHaveBeenCalledTimes(4)
       expect(codexRun).toHaveBeenCalledTimes(3)
       expect(eventsFor('job-explicit-model-no-failover').at(-1)).toMatchObject({
         type: 'job.completed',
@@ -1318,7 +1358,7 @@ describe('startPulldDaemon', () => {
       })
       await waitFor(() => eventsFor('job-explicit-model-ignores-cooldown').some(e => e.type === 'job.completed'))
 
-      expect(claudeRun).toHaveBeenCalledTimes(6)
+      expect(claudeRun).toHaveBeenCalledTimes(5)
       expect(codexRun).toHaveBeenCalledTimes(3)
       expect(eventsFor('job-explicit-model-ignores-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
         { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
@@ -1326,6 +1366,144 @@ describe('startPulldDaemon', () => {
     }
     finally {
       await handle.stop()
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists auto-paused lanes across restarts until explicit resume', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-auto-pause-persist-'))
+    const socketPath = join(stateDir, 'control.sock')
+    let currentTime = 2_000_000
+    let claudeShouldFail = true
+    const sockets: MockWebSocket[] = []
+    const claudeRun = vi.fn(async () => {
+      if (claudeShouldFail) {
+        return err({
+          _tag: 'Capacity' as const,
+          message: 'Claude reached its usage limit. Retry after capacity returns.',
+        })
+      }
+      return ok({
+        finalText: 'Resumed',
+        proposals: [{
+          type: 'comment' as const,
+          target: 'pr' as const,
+          number: 7,
+          body: 'Resumed after explicit resume',
+        }],
+      })
+    })
+
+    const createDaemon = () => startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-auto-pause',
+      now: () => currentTime,
+      env: {},
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        driverOrder: ['claude'],
+      },
+      stateDir,
+      controlSocketPath: socketPath,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: claudeRun,
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    const eventsFor = (ws: MockWebSocket, jobId: string) => ws.sentFrames
+      .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+        f._tag === 'DaemonEvent' && f.jobId === jobId,
+      )
+      .map(f => f.event)
+
+    const handle1 = createDaemon()
+    try {
+      await handle1.controlReady
+      const ws1 = sockets[0]!
+      ws1.open()
+      await waitFor(() => ws1.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws1.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-auto-pause-trigger', backend: 'auto', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() => eventsFor(ws1, 'job-auto-pause-trigger').some(e => e.type === 'job.completed'))
+      expect(claudeRun).toHaveBeenCalledTimes(1)
+      expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(true)
+      const persisted = JSON.parse(await readFile(join(stateDir, 'paused-lanes.json'), 'utf8')) as Record<string, unknown>
+      expect(persisted).toEqual({
+        paused: ['review', 'patch'],
+        reason: 'All ready providers reached their usage limit.',
+      })
+    }
+    finally {
+      await handle1.stop('restart')
+    }
+
+    const handle2 = createDaemon()
+    try {
+      await handle2.controlReady
+      const ws2 = sockets.at(-1)!
+      ws2.open()
+      await waitFor(() => ws2.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws2.sentFrames.find(f => f._tag === 'DaemonHello')
+      expect(hello).toMatchObject({
+        pausedLanes: ['review', 'patch'],
+        pauseReason: 'All ready providers reached their usage limit.',
+      })
+
+      claudeShouldFail = false
+      currentTime += RATE_LIMIT_COOLDOWN_MS + 1
+      ws2.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-still-paused-after-restart', backend: 'auto', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() => eventsFor(ws2, 'job-still-paused-after-restart').some(e => e.type === 'job.completed'))
+      expect(claudeRun).toHaveBeenCalledTimes(1)
+      expect(eventsFor(ws2, 'job-still-paused-after-restart').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'cancelled',
+        message: '[pulld:deferred:paused] Lane "patch" is paused on this daemon.',
+      })
+
+      const resumed = await requestControl({ path: socketPath, command: 'resume', args: { lane: 'all' } })
+      expect(resumed?._tag).toBe('Ok')
+      expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(false)
+
+      ws2.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-after-explicit-resume', backend: 'auto', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() => eventsFor(ws2, 'job-after-explicit-resume').some(e => e.type === 'job.completed'))
+      expect(claudeRun).toHaveBeenCalledTimes(2)
+      expect(eventsFor(ws2, 'job-after-explicit-resume').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'succeeded',
+      })
+    }
+    finally {
+      await handle2.stop('done')
+    }
+
+    const handle3 = createDaemon()
+    try {
+      const ws3 = sockets.at(-1)!
+      ws3.open()
+      await waitFor(() => ws3.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws3.sentFrames.find(f => f._tag === 'DaemonHello')
+      expect(hello).toMatchObject({ pausedLanes: [] })
+      expect(hello && hello._tag === 'DaemonHello' ? hello.pauseReason : undefined).toBeUndefined()
+    }
+    finally {
+      await handle3.stop('done')
+      await rm(stateDir, { recursive: true, force: true })
     }
   })
 

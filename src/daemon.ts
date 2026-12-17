@@ -74,6 +74,7 @@ const MAX_PENDING_OUTBOUND_FRAMES = 256
 const MAX_LOCAL_BROKER_BODY_BYTES = MAX_TOOL_ARGS_BYTES + 2048
 
 export const RATE_LIMIT_COOLDOWN_MS = 15 * 60 * 1000
+const AUTO_PAUSE_ALL_PROVIDERS_REASON = 'All ready providers reached their usage limit.'
 
 export interface PulldDaemonOptions {
   relayUrl: string
@@ -617,6 +618,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     pausedLanes.add('review')
   if (resolveLaneProfile(effectiveProfile, 'patch').paused)
     pausedLanes.add('patch')
+  let lanePauseReason: string | undefined
   const recentJobs: DaemonControlRecentJob[] = []
 
   const resolveDaemonE2eePrivateKey = async (): Promise<Result<string, TaskFailure>> => {
@@ -731,9 +733,99 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const laneUsageFilePath = effectiveStateDir
     ? join(effectiveStateDir, 'lane-usage.json')
     : undefined
+  const lanePauseStateFilePath = effectiveStateDir
+    ? join(effectiveStateDir, 'paused-lanes.json')
+    : undefined
   let containerCleanupRetryTimer: ReturnType<typeof setTimeout> | null = null
   let loggedStateDirReadOnly = false
   let loggedLaneUsageReadOnly = false
+  let loggedLanePauseStateReadOnly = false
+
+  interface PersistedLanePauseState {
+    paused: ExecutionLane[]
+    reason?: string
+  }
+  const parseLanePauseStateFile = (raw: string): PersistedLanePauseState => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    }
+    catch {
+      return { paused: [] }
+    }
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.paused))
+      return { paused: [] }
+    const paused: ExecutionLane[] = []
+    for (const item of parsed.paused) {
+      if (typeof item !== 'string' || (item !== 'review' && item !== 'patch') || paused.includes(item))
+        continue
+      paused.push(item)
+    }
+    const reason = typeof parsed.reason === 'string' && parsed.reason.trim() && parsed.reason.trim().length <= 256
+      ? parsed.reason.trim()
+      : undefined
+    return {
+      paused,
+      ...(reason !== undefined ? { reason } : {}),
+    }
+  }
+  if (lanePauseStateFilePath) {
+    try {
+      const existingRaw = readFileSync(lanePauseStateFilePath, 'utf8')
+      const persisted = parseLanePauseStateFile(existingRaw)
+      for (const lane of persisted.paused)
+        pausedLanes.add(lane)
+      if (persisted.paused.length > 0 && persisted.reason !== undefined)
+        lanePauseReason = persisted.reason
+    }
+    catch {
+      // File does not exist yet or cannot be read; keep profile and in-memory lane pause state.
+    }
+  }
+  const pausedLaneList = (): ExecutionLane[] => (['review', 'patch'] as const).filter(lane => pausedLanes.has(lane))
+  const persistLanePauseStateAtomic = (): void => {
+    if (!lanePauseStateFilePath || !effectiveStateDir)
+      return
+    const paused = pausedLaneList()
+    let tmpPath: string | null = null
+    try {
+      if (paused.length === 0) {
+        rmSync(lanePauseStateFilePath, { force: true })
+        return
+      }
+      mkdirSync(effectiveStateDir, { recursive: true, mode: 0o700 })
+      try {
+        chmodSync(effectiveStateDir, 0o700)
+      }
+      catch {
+        // Best-effort directory permissions enforcement.
+      }
+      const payload: PersistedLanePauseState = {
+        paused,
+        ...(lanePauseReason !== undefined ? { reason: lanePauseReason } : {}),
+      }
+      tmpPath = `${lanePauseStateFilePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+      chmodSync(tmpPath, 0o600)
+      renameSync(tmpPath, lanePauseStateFilePath)
+      tmpPath = null
+    }
+    catch (error: unknown) {
+      if (tmpPath) {
+        try {
+          rmSync(tmpPath, { force: true })
+        }
+        catch {
+          // Best-effort cleanup of temp file after failed atomic rename.
+        }
+      }
+      if (!loggedLanePauseStateReadOnly) {
+        loggedLanePauseStateReadOnly = true
+        const message = error instanceof Error ? error.message : String(error)
+        log(`Unable to persist lane pause state in "${effectiveStateDir}" (${message}); continuing in memory.`)
+      }
+    }
+  }
 
   const utcDateKey = (timestampMs: number): string => new Date(timestampMs).toISOString().slice(0, 10)
   const laneUsageByDate = new Map<string, { review: number, patch: number }>()
@@ -1084,6 +1176,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
+  const publishLanePauseState = (): void => {
+    persistLanePauseStateAtomic()
+    if (!helloSent || !currentWs || currentWs.readyState !== 1)
+      return
+    sendFrame({
+      _tag: 'DaemonLanes',
+      pausedLanes: pausedLaneList(),
+      ...(lanePauseReason !== undefined ? { pauseReason: lanePauseReason } : {}),
+    })
+  }
+
   const getJobScrubberOpts = (jobId: string): ScrubberOptions => {
     const token = activeJobs.get(jobId)?.toolBrokerToken
     if (!token)
@@ -1419,6 +1522,25 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     return until
   }
 
+  const autoPauseLanesWhenAllProvidersExhausted = (): void => {
+    const readyDriverIds = options.drivers
+      .map(driver => driver.id)
+      .filter(id => driverStatuses.get(id)?.ready === true)
+    if (readyDriverIds.length === 0)
+      return
+    const currentTime = now()
+    if (!readyDriverIds.every(id => getCooldownUntil(id, currentTime) !== undefined))
+      return
+    const neededPause = pausedLaneList().length < 2
+    for (const lane of ['review', 'patch'] as const)
+      pausedLanes.add(lane)
+    if (!neededPause && lanePauseReason === AUTO_PAUSE_ALL_PROVIDERS_REASON)
+      return
+    lanePauseReason = AUTO_PAUSE_ALL_PROVIDERS_REASON
+    log('Auto-paused all lanes: all ready providers reached their usage limit. Run "pulld resume all" to retry.')
+    publishLanePauseState()
+  }
+
   const selectDriver = async (
     job: JobSpec,
     selectOptions: {
@@ -1436,7 +1558,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       byId.set(driver.id, driver)
 
     const excludeIds = selectOptions.excludeIds
-    const allowCooledFallback = selectOptions.allowCooledFallback ?? true
+    const allowCooledFallback = selectOptions.allowCooledFallback ?? false
     const isReady = (id: ConcreteAgentBackend): boolean => driverStatuses.get(id)?.ready === true
 
     if (job.backend !== 'auto') {
@@ -2009,8 +2131,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         if (turnOutcome._tag === 'Err') {
           totalUsage = mergeUsage(totalUsage, turnOutcome.error.usage)
           const failureTag = turnOutcome.error._tag
-          if (failureTag === 'Capacity')
+          if (failureTag === 'Capacity') {
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
+            autoPauseLanesWhenAllProvidersExhausted()
+          }
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
             if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals && !reviewRetried) {
               const nextDriver = await selectDriver(job, {
@@ -2479,6 +2603,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),
           ...(laneLimits !== undefined ? { laneLimits } : {}),
+          pausedLanes: pausedLaneList(),
+          ...(lanePauseReason !== undefined ? { pauseReason: lanePauseReason } : {}),
         })
         helloSent = true
         flushPendingOutboundFrames()
@@ -2663,10 +2789,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             const targets: ExecutionLane[] = laneRes.value === 'all' ? ['review', 'patch'] : [laneRes.value]
             for (const target of targets)
               pausedLanes.add(target)
+            lanePauseReason = undefined
+            publishLanePauseState()
             log(`Paused ${laneRes.value === 'all' ? 'all lanes' : `${laneRes.value} lane`} via local control socket.`)
             return ok({
               lane: laneRes.value,
-              paused: [...pausedLanes],
+              paused: pausedLaneList(),
               lanes: {
                 review: pausedLanes.has('review'),
                 patch: pausedLanes.has('patch'),
@@ -2680,10 +2808,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             const targets: ExecutionLane[] = laneRes.value === 'all' ? ['review', 'patch'] : [laneRes.value]
             for (const target of targets)
               pausedLanes.delete(target)
+            lanePauseReason = undefined
+            publishLanePauseState()
             log(`Resumed ${laneRes.value === 'all' ? 'all lanes' : `${laneRes.value} lane`} via local control socket.`)
             return ok({
               lane: laneRes.value,
-              paused: [...pausedLanes],
+              paused: pausedLaneList(),
               lanes: {
                 review: pausedLanes.has('review'),
                 patch: pausedLanes.has('patch'),

@@ -349,6 +349,8 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
       pool?: string
       maxConcurrency?: number
       laneLimits?: { review?: number, patch?: number }
+      pausedLanes?: Array<'review' | 'patch'>
+      pauseReason?: string
       drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string, trustTiers?: Array<'trusted' | 'untrusted'> }>
       token?: string
       activeJobIds?: string[]
@@ -377,6 +379,8 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
         ...(opts.activeJobIds !== undefined ? { activeJobIds: opts.activeJobIds } : {}),
         ...(opts.activeJobTokens !== undefined ? { activeJobTokens: opts.activeJobTokens } : {}),
         ...(opts.laneLimits !== undefined ? { laneLimits: opts.laneLimits } : {}),
+        ...(opts.pausedLanes !== undefined ? { pausedLanes: opts.pausedLanes } : {}),
+        ...(opts.pauseReason !== undefined ? { pauseReason: opts.pauseReason } : {}),
       }))
 
       return {
@@ -516,6 +520,46 @@ describe('cloudflare DO Relay v1', () => {
     expect(ps.jobs.find(j => j.id === 'job_health_01')?.state).toBe('running')
     expect(ps.jobs.find(j => j.id === 'job_health_codex_01')?.state).toBe('queued')
     expect(ps.jobs.find(j => j.id === 'job_health_auto_01')?.state).toBe('running')
+  })
+
+  it('exposes daemon lane pause state and reason on /v1/ps and updates it from DaemonLanes frames', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-paused',
+      pausedLanes: ['review', 'patch'],
+      pauseReason: 'All ready providers reached their usage limit.',
+    })
+
+    const readDaemon = async () => {
+      const psRes = await h.fetch('/v1/ps', {
+        headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+      })
+      expect(psRes.status).toBe(200)
+      const ps = await psRes.json() as { ok: boolean, daemons: DaemonStatus[] }
+      expect(ps.ok).toBe(true)
+      return ps.daemons[0]!
+    }
+
+    expect(await readDaemon()).toMatchObject({
+      daemonId: 'daemon-paused',
+      pausedLanes: ['review', 'patch'],
+      pauseReason: 'All ready providers reached their usage limit.',
+    })
+
+    await daemon.send({ _tag: 'DaemonLanes', pausedLanes: ['patch'] })
+    let current = await readDaemon()
+    expect(current.pausedLanes).toEqual(['patch'])
+    expect(current.pauseReason).toBeUndefined()
+
+    await daemon.send({ _tag: 'DaemonLanes', pausedLanes: ['patch'], pauseReason: 'Manual pause' })
+    current = await readDaemon()
+    expect(current.pausedLanes).toEqual(['patch'])
+    expect(current.pauseReason).toBe('Manual pause')
+
+    await daemon.send({ _tag: 'DaemonLanes', pausedLanes: [] })
+    current = await readDaemon()
+    expect(current.pausedLanes).toEqual([])
+    expect(current.pauseReason).toBeUndefined()
   })
 
   it('reports connectedWorkers === 0 for auto jobs when connected daemons have no ready drivers', async () => {
