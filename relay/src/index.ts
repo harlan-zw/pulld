@@ -679,7 +679,9 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
     const uniquePausedLanes = pausedLanes
       ? [...new Set(pausedLanes)]
       : undefined
-    const pauseReason = isNonEmptyString(raw.pauseReason, 256) ? raw.pauseReason.trim() : undefined
+    const pauseReason = typeof raw.pauseReason === 'string' && raw.pauseReason.trim() && raw.pauseReason.trim().length <= 256
+      ? raw.pauseReason.trim()
+      : undefined
     return {
       role: 'daemon',
       authenticated: true,
