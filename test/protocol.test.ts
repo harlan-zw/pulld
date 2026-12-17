@@ -862,12 +862,33 @@ describe('parseJobSpec', () => {
       drivers: [{ kind: 'codex', id: 'codex', ready: true }],
       activeJobIds: ['job-1'],
       draining: true,
+      pausedLanes: ['patch', 'review', 'patch'],
+      pauseReason: '  All ready providers reached their usage limit.  ',
     })
     expect(drainingHello._tag).toBe('Ok')
     if (drainingHello._tag === 'Ok' && drainingHello.value._tag === 'DaemonHello') {
       expect(drainingHello.value.draining).toBe(true)
       expect(drainingHello.value.instanceId).toBe('inst-1')
+      expect(drainingHello.value.pausedLanes).toEqual(['patch', 'review'])
+      expect(drainingHello.value.pauseReason).toBe('All ready providers reached their usage limit.')
     }
+
+    expect(parseDaemonFrame({ _tag: 'DaemonLanes', pausedLanes: ['review', 'patch'], pauseReason: '  usage limit  ' })).toEqual({
+      _tag: 'Ok',
+      value: { _tag: 'DaemonLanes', pausedLanes: ['review', 'patch'], pauseReason: 'usage limit' },
+    })
+    expect(parseDaemonFrame({ _tag: 'DaemonLanes', pausedLanes: [] })).toEqual({
+      _tag: 'Ok',
+      value: { _tag: 'DaemonLanes', pausedLanes: [] },
+    })
+    expect(parseDaemonFrame({ _tag: 'DaemonLanes', pausedLanes: ['review', 'review'] })).toEqual({
+      _tag: 'Ok',
+      value: { _tag: 'DaemonLanes', pausedLanes: ['review'] },
+    })
+    expect(parseDaemonFrame({ _tag: 'DaemonLanes', pausedLanes: ['unknown'] })._tag).toBe('Err')
+    expect(parseDaemonFrame({ _tag: 'DaemonLanes', pausedLanes: 'review' })._tag).toBe('Err')
+    expect(parseDaemonFrame({ _tag: 'DaemonLanes', pausedLanes: ['review'], pauseReason: '   ' })._tag).toBe('Err')
+    expect(parseDaemonFrame({ _tag: 'DaemonHello', version: 1, token: 'secret-token', daemonId: 'hogwild', maxConcurrency: 4, drivers: [], pausedLanes: ['bad'] })._tag).toBe('Err')
 
     expect(parseDaemonFrame({
       _tag: 'DaemonHello',

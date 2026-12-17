@@ -377,6 +377,8 @@ export interface DaemonStatus {
   priority?: number
   tags?: string[]
   repos?: string[]
+  pausedLanes?: ExecutionLane[]
+  pauseReason?: string
 }
 
 export interface JobSummary {
@@ -441,10 +443,19 @@ export type DaemonToRelayFrame
     repos?: string[]
     /** Optional per-lane concurrency caps advertised by the daemon. */
     laneLimits?: DaemonLaneLimits
+    /** Optional paused execution lanes on this daemon. */
+    pausedLanes?: ExecutionLane[]
+    /** Optional short reason why lanes are paused (for example exhausted provider limits). */
+    pauseReason?: string
   }
   | {
     _tag: 'DaemonDrain'
     reason?: string
+  }
+  | {
+    _tag: 'DaemonLanes'
+    pausedLanes: ExecutionLane[]
+    pauseReason?: string
   }
   | {
     _tag: 'DaemonJobRejected'
@@ -1650,6 +1661,27 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
   }
 }
 
+function parsePausedLanesField(raw: unknown, context: string): Result<ExecutionLane[], TaskFailure> {
+  if (!Array.isArray(raw) || raw.length > 8)
+    return err({ _tag: 'Configuration', message: `Invalid ${context} pausedLanes.` })
+  const pausedLanes: ExecutionLane[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !VALID_EXECUTION_LANES.has(item as ExecutionLane))
+      return err({ _tag: 'Configuration', message: `Invalid ${context} pausedLanes entry.` })
+    if (!pausedLanes.includes(item as ExecutionLane))
+      pausedLanes.push(item as ExecutionLane)
+  }
+  return ok(pausedLanes)
+}
+
+function parsePauseReasonField(raw: unknown, context: string): Result<string | undefined, TaskFailure> {
+  if (raw === undefined)
+    return ok(undefined)
+  if (!isNonEmptyString(raw, 256))
+    return err({ _tag: 'Configuration', message: `Invalid ${context} pauseReason.` })
+  return ok(raw.trim())
+}
+
 export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskFailure> {
   if (!isPlainObject(raw))
     return err({ _tag: 'Configuration', message: 'Daemon frame must be an object with _tag.' })
@@ -1767,6 +1799,16 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         if (parsedLaneLimits.review !== undefined || parsedLaneLimits.patch !== undefined)
           laneLimits = parsedLaneLimits
       }
+      let pausedLanes: ExecutionLane[] | undefined
+      if (raw.pausedLanes !== undefined) {
+        const parsedPausedLanes = parsePausedLanesField(raw.pausedLanes, 'DaemonHello')
+        if (parsedPausedLanes._tag === 'Err')
+          return parsedPausedLanes
+        pausedLanes = parsedPausedLanes.value
+      }
+      const pauseReason = parsePauseReasonField(raw.pauseReason, 'DaemonHello')
+      if (pauseReason._tag === 'Err')
+        return pauseReason
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1783,6 +1825,8 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         ...(tags !== undefined ? { tags } : {}),
         ...(repos !== undefined ? { repos } : {}),
         ...(laneLimits !== undefined ? { laneLimits } : {}),
+        ...(pausedLanes !== undefined ? { pausedLanes } : {}),
+        ...(pauseReason.value !== undefined ? { pauseReason: pauseReason.value } : {}),
       })
     }
     case 'DaemonDrain': {
@@ -1791,6 +1835,19 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       return ok({
         _tag: 'DaemonDrain',
         ...(raw.reason !== undefined ? { reason: raw.reason.trim() } : {}),
+      })
+    }
+    case 'DaemonLanes': {
+      const pausedLanes = parsePausedLanesField(raw.pausedLanes, 'DaemonLanes')
+      if (pausedLanes._tag === 'Err')
+        return pausedLanes
+      const pauseReason = parsePauseReasonField(raw.pauseReason, 'DaemonLanes')
+      if (pauseReason._tag === 'Err')
+        return pauseReason
+      return ok({
+        _tag: 'DaemonLanes',
+        pausedLanes: pausedLanes.value,
+        ...(pauseReason.value !== undefined ? { pauseReason: pauseReason.value } : {}),
       })
     }
     case 'DaemonJobRejected': {

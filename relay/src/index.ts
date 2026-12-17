@@ -162,6 +162,8 @@ type DaemonSocketAttachment
     tags?: string[]
     repos?: string[]
     laneLimits?: DaemonLaneLimits
+    pausedLanes?: ExecutionLane[]
+    pauseReason?: string
   }
 
 type AuthenticatedDaemonAttachment = Extract<DaemonSocketAttachment, { authenticated: true }>
@@ -671,6 +673,13 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       if (parsedLimits.review !== undefined || parsedLimits.patch !== undefined)
         laneLimits = parsedLimits
     }
+    const pausedLanes = Array.isArray(raw.pausedLanes)
+      ? raw.pausedLanes.filter((item): item is ExecutionLane => item === 'review' || item === 'patch')
+      : undefined
+    const uniquePausedLanes = pausedLanes
+      ? [...new Set(pausedLanes)]
+      : undefined
+    const pauseReason = isNonEmptyString(raw.pauseReason, 256) ? raw.pauseReason.trim() : undefined
     return {
       role: 'daemon',
       authenticated: true,
@@ -688,6 +697,8 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       ...(tags !== undefined && tags.length > 0 ? { tags } : {}),
       ...(repos !== undefined && repos.length > 0 ? { repos } : {}),
       ...(laneLimits !== undefined ? { laneLimits } : {}),
+      ...(uniquePausedLanes !== undefined ? { pausedLanes: uniquePausedLanes } : {}),
+      ...(pauseReason !== undefined ? { pauseReason } : {}),
     }
   }
   if (raw.role === 'client' && raw.authenticated === true) {
@@ -2058,6 +2069,8 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(attachment.priority !== undefined ? { priority: attachment.priority } : {}),
       ...(attachment.tags !== undefined ? { tags: attachment.tags } : {}),
       ...(attachment.repos !== undefined ? { repos: attachment.repos } : {}),
+      ...(attachment.pausedLanes !== undefined ? { pausedLanes: attachment.pausedLanes } : {}),
+      ...(attachment.pauseReason !== undefined ? { pauseReason: attachment.pauseReason } : {}),
     }))
 
     const jobRows = auth.value._tag === 'Oidc'
@@ -3463,6 +3476,8 @@ export class BridgeRelay extends DurableObject<Env> {
         ...(hello.tags !== undefined ? { tags: hello.tags } : {}),
         ...(hello.repos !== undefined ? { repos: hello.repos } : {}),
         ...(hello.laneLimits !== undefined ? { laneLimits: hello.laneLimits } : {}),
+        ...(hello.pausedLanes !== undefined ? { pausedLanes: hello.pausedLanes } : {}),
+        ...(hello.pauseReason !== undefined ? { pauseReason: hello.pauseReason } : {}),
       }
       ws.serializeAttachment(nextAttachment)
 
@@ -3542,6 +3557,15 @@ export class BridgeRelay extends DurableObject<Env> {
           }
         }
         const nextTenantOwnerId = tokenCheck.value.tenantOwnerId ?? attachment.tenantOwnerId
+        const nextLaneState = frame.pausedLanes !== undefined
+          ? {
+              pausedLanes: frame.pausedLanes,
+              ...(frame.pauseReason !== undefined ? { pauseReason: frame.pauseReason } : {}),
+            }
+          : {
+              ...(attachment.pausedLanes !== undefined ? { pausedLanes: attachment.pausedLanes } : {}),
+              ...(attachment.pauseReason !== undefined ? { pauseReason: attachment.pauseReason } : {}),
+            }
         const updatedAttachment: AuthenticatedDaemonAttachment = {
           role: 'daemon',
           authenticated: true,
@@ -3559,6 +3583,7 @@ export class BridgeRelay extends DurableObject<Env> {
           ...(frame.tags !== undefined ? { tags: frame.tags } : attachment.tags !== undefined ? { tags: attachment.tags } : {}),
           ...(frame.repos !== undefined ? { repos: frame.repos } : attachment.repos !== undefined ? { repos: attachment.repos } : {}),
           ...(frame.laneLimits !== undefined ? { laneLimits: frame.laneLimits } : attachment.laneLimits !== undefined ? { laneLimits: attachment.laneLimits } : {}),
+          ...nextLaneState,
         }
         ws.serializeAttachment(updatedAttachment)
         this.upsertDaemonOwner(frame.daemonId, nextInstanceId, nextDraining)
@@ -3577,6 +3602,18 @@ export class BridgeRelay extends DurableObject<Env> {
           } satisfies AuthenticatedDaemonAttachment)
         }
         this.markDaemonOwnerDraining(attachment.daemonId, attachment.instanceId)
+        return
+      }
+      case 'DaemonLanes': {
+        const updatedLaneAttachment: AuthenticatedDaemonAttachment = {
+          ...attachment,
+          pausedLanes: frame.pausedLanes,
+        }
+        if (frame.pauseReason === undefined)
+          delete updatedLaneAttachment.pauseReason
+        else
+          updatedLaneAttachment.pauseReason = frame.pauseReason
+        ws.serializeAttachment(updatedLaneAttachment)
         return
       }
       case 'DaemonJobRejected': {
