@@ -3210,11 +3210,15 @@ describe('incomplete required security pass fails closed', () => {
   })
 
   it.each([
-    ['partial_review', 'status "failed"'],
-    ['daemon_offline', 'No daemon is online'],
-    ['daemon_busy', 'The daemon is busy'],
-    ['deferred', 'The daemon deferred the security pass'],
-  ] as const)('fails closed and preserves prior findings when the dedicated security pass returns %s', async (reason, message) => {
+    ['partial_review', 'status "failed"', 'security'],
+    ['daemon_offline', 'No daemon is online', 'security'],
+    ['daemon_busy', 'The daemon is busy', 'security'],
+    ['deferred', 'The daemon deferred the security pass', 'security'],
+    ['provider_capacity', 'The agent provider reached its usage limit', 'security'],
+    ['provider_capacity', 'The agent provider reached its usage limit', 'primary'],
+    ['daemon_offline', 'no daemon online', 'comment'],
+  ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
+    const primary = pass === 'primary'
     const repoDir = await makeStrictPulldRepo()
     const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let lastJobId = ''
@@ -3239,7 +3243,7 @@ describe('incomplete required security pass fails closed', () => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
         lastJobId = body.id
         jobCount += 1
-        if (jobCount === 2 && reason === 'daemon_offline')
+        if ((jobCount === 2 || pass === 'comment') && reason === 'daemon_offline')
           return new Response(null, { status: 503 })
         return new Response(JSON.stringify({ id: body.id, connectedWorkers: 1 }), { status: 201 })
       }
@@ -3303,7 +3307,7 @@ describe('incomplete required security pass fails closed', () => {
       trigger: 'pr_review',
       prNumber: 8,
       prompt: 'Review this PR.',
-      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      allowedOutputs: pass === 'comment' ? ['comment'] : ['post_review', 'comment', 'enable_auto_merge'],
       skipSnapshot: true,
       postWorkingComment: true,
       autoRepair: false,
@@ -3325,6 +3329,10 @@ describe('incomplete required security pass fails closed', () => {
             sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
           }
           emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (reason === 'provider_capacity' && (primary || currentJobNumber === 2)) {
+            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', message: 'Unavailable' })
+            return
+          }
           if (currentJobNumber === 1) {
             emit(2, {
               type: 'job.proposal',
@@ -3352,33 +3360,44 @@ describe('incomplete required security pass fails closed', () => {
             emit(2, { type: 'job.completed', status: 'cancelled', message: '[pulld:deferred:paused] Lane paused' })
           }
           else {
-            emit(2, { type: 'job.completed', status: 'failed', message: 'security pass timed out' })
+            emit(2, { type: 'job.completed', status: 'failed', message: 'provider capacity unavailable' })
           }
         })
         return sock
       },
     })
 
+    if (pass === 'comment') {
+      expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
+      expect(patchedComments.at(-1)).not.toContain('pulld:retry:')
+      return
+    }
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
       expect(res.value.shouldFail).toBe(true)
       expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
     }
-    expect(jobCount).toBe(2)
+    expect(jobCount).toBe(primary ? 1 : 2)
     expect(autoMergeAttempted).toBe(false)
     expect(threadResolveAttempted).toBe(false)
     const finalStatusComment = patchedComments.at(-1) ?? ''
-    expect(finalStatusComment).toContain('Security pass incomplete')
+    const title = primary ? 'Review incomplete' : 'Security pass incomplete'
+    expect(finalStatusComment).toContain(title)
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(finalStatusComment).not.toContain('Ready')
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Security pass incomplete')
+    expect(finalCheck?.title).toBe(title)
     if (reason === 'partial_review')
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
     expect(finalStatusComment).toContain(message)
+    if (reason === 'partial_review')
+      expect(finalStatusComment).not.toContain('pulld:retry:')
+    else
+      expect(finalStatusComment).toContain(`<!-- pulld:retry:v1:${reason}:abcdef1234567890abcdef1234567890abcdef12:${baseSha}:main -->`)
+    expect(finalStatusComment).not.toContain('pulld:reviewed-sha:abcdef')
     expect(finalCheck?.summary).not.toContain('Reported total')
     expect(reviewOutputs(res)).toMatchObject({
       'review-status': 'incomplete',

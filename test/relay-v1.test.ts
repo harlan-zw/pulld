@@ -1379,6 +1379,23 @@ describe('cloudflare DO Relay v1', () => {
     expect(ps.jobs.every(j => j.state === 'succeeded')).toBe(true)
   })
 
+  it('keeps a typed provider failure terminal even with a legacy concurrency message', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon()
+    const job = makeJobSpec()
+    await submitJob(h, job)
+    const client = await h.connectClient(`/ws/client?jobId=${job.id}`, { authorization: `Bearer ${BRIDGE_SECRET}` })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job.id,
+      event: { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', message: 'Daemon is at maximum concurrency.' },
+    })
+    expect(client.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity' },
+    })
+  })
+
   it('re-queues a job instead of failing it when a daemon rejects with maximum concurrency', async () => {
     const h = await createRelayHarness()
     const daemon = await h.connectDaemon({

@@ -3920,6 +3920,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (
       payload.type === 'job.completed'
       && payload.status === 'failed'
+      && payload.failureReason === undefined
       && payload.usage === undefined
       && isConcurrencyRejectionMessage(payload.message)
     ) {

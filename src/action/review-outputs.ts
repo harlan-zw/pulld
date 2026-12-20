@@ -1,8 +1,9 @@
 import type { ActionRunResult } from '../action.ts'
-import type { ReviewVerdict } from '../review-format.ts'
+import type { ReviewCapacityReason, ReviewVerdict } from '../review-format.ts'
 import type { Result } from '../types.ts'
+import { REVIEW_CAPACITY_REASONS } from '../review-format.ts'
 
-export type ReviewCapacityReason = 'daemon_busy' | 'daemon_offline' | 'deferred'
+const retryableReasons: readonly string[] = [...REVIEW_CAPACITY_REASONS, 'unverified']
 
 export type ReviewReport
   = | { status: 'reused', sha: string, reason: 'same_head' | 'ignored_changes' | 'same_intent' }
@@ -26,6 +27,6 @@ export function reviewOutputs(result: Result<ActionRunResult>) {
     'review-verdict': completed?.verdict ?? '',
     'blocking-count': completed ? String(completed.blockingCount) : '',
     'review-reason': reason,
-    'review-retryable': String(['daemon_busy', 'daemon_offline', 'deferred', 'unverified'].includes(reason)),
+    'review-retryable': String(retryableReasons.includes(reason)),
   }
 }

@@ -2220,7 +2220,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
               }
             }
           }
-          finishWithStatus('failed', turnOutcome.error.message, totalUsage)
+          completionState.event = {
+            type: 'job.completed',
+            status: 'failed',
+            message: turnOutcome.error.message,
+            ...(failureTag === 'Capacity' ? { failureReason: 'provider_capacity' } : {}),
+            ...(totalUsage ? { usage: totalUsage } : {}),
+          }
           return
         }
 

@@ -5,6 +5,7 @@ import type { CircuitBreakerPolicy, CircuitBreakerStatus, DxFunnelMetrics, Outco
 import type { EaseTier } from './presets/merge-risk.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
 import type { NeedsYouPullRequestInput, RepoPulldConfig } from './repo-policy.ts'
+import type { ReviewRetry } from './review-format.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { readReviewCi, reviewForRevision } from './action/review-status.ts'
@@ -38,7 +39,7 @@ import {
   parseRepoPulldConfigYaml,
   renderFleetNeedsYouDigest,
 } from './repo-policy.ts'
-import { extractStatusHeadline, formatOverviewMarker } from './review-format.ts'
+import { extractStatusHeadline, formatOverviewMarker, reviewRetryForRevision } from './review-format.ts'
 import { err, ok } from './types.ts'
 
 const LEGACY_FLEET_DIGEST_MARKER = '<!-- pulld:state:fleet-digest -->'
@@ -94,6 +95,7 @@ export interface FleetTrackingIssue {
 export interface FleetDigestResult {
   body: string
   needsYouPrs: NeedsYouPullRequestInput[]
+  retryablePrs: (ReviewRetry & { repo: string, prNumber: number })[]
   /** Resolved CODEOWNERS handles keyed by `owner/repo#prNumber` when CODEOWNERS rules matched. */
   prOwners?: Record<string, string[]>
   trackingIssues: FleetTrackingIssue[]
@@ -387,6 +389,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   }
 
   const needsYouPrs: NeedsYouPullRequestInput[] = []
+  const retryablePrs: FleetDigestResult['retryablePrs'] = []
   const prOwners: Record<string, string[]> = {}
   const trackingIssues: FleetTrackingIssue[] = []
   const warnings: string[] = []
@@ -539,6 +542,14 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       const headObj = githubObject(pr.head)
       const headSha = typeof headObj?.sha === 'string' ? headObj.sha : ''
       const baseSha = typeof baseObj?.sha === 'string' ? baseObj.sha : ''
+      const retry = latestOverviewBody && pr.draft === false
+        ? reviewRetryForRevision(latestOverviewBody, { headSha, baseSha, baseRef: base })
+        : undefined
+      if (retry) {
+        retryablePrs.push({ repo, prNumber, ...retry })
+        followUp(`Retry the review when capacity returns (\`${retry.reason}\`).`)
+        continue
+      }
       const overview = fleetReview(latestOverviewBody, { headSha, base, baseSha })
       if (typeof overview === 'string') {
         followUp(overview)
@@ -705,6 +716,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     return ok({
       body,
       needsYouPrs,
+      retryablePrs,
       ...(hasMatchedOwners ? { prOwners } : {}),
       trackingIssues,
       warnings,
@@ -764,6 +776,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     return ok({
       body,
       needsYouPrs,
+      retryablePrs,
       ...(hasMatchedOwners ? { prOwners } : {}),
       trackingIssues,
       warnings,
@@ -791,6 +804,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   return ok({
     body,
     needsYouPrs,
+    retryablePrs,
     ...(hasMatchedOwners ? { prOwners } : {}),
     trackingIssues,
     warnings,
