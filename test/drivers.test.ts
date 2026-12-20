@@ -206,6 +206,7 @@ it('counts late resumes of sampled reviews after the budget sample fills', async
     starts: 1001,
     wouldDefer: 1,
     startsThatFit: 1000,
+    pullRequests: { observed: 1, anyRunFits: 1, lastRunFits: 0 },
     byRevision: {
       firstObserved: { runs: 1, starts: 2 },
       sameHead: { runs: 999, starts: 999 },
@@ -227,6 +228,8 @@ it('separates reviews without a PR from distinct PRs with identical commits', as
     const repo = { owner, name, headSha, ...(prNumber ? { prNumber } : {}) }
     await driver.run(makeContext({ job: makeJob({ repo }) }).ctx)
   }
+  expect(budget.preview(0).pullRequests).toEqual({ observed: 2, anyRunFits: 0, lastRunFits: 0 })
+  expect(budget.preview(2).pullRequests).toEqual({ observed: 2, anyRunFits: 1, lastRunFits: 1 })
   expect(budget.preview(0).byRevision).toMatchObject({
     unlinked: { runs: 1, starts: 1, missingUsage: 1 },
     firstObserved: { runs: 2, starts: 2 },

@@ -157,6 +157,8 @@ describe('startPulldDaemon', () => {
         providers: { claude: { starts: 4, missingUsage: 1, inputTokens: 27, cachedInputTokens: 12, outputTokens: 9 } },
       })
       await assign('new-run', 'first', 'run-2')
+      expect((await preview(2)).pullRequests).toEqual({ observed: 2, anyRunFits: 2, lastRunFits: 2 })
+      expect((await preview(4)).pullRequests).toEqual({ observed: 2, anyRunFits: 2, lastRunFits: 1 })
       expect(await preview(0)).toMatchObject({ starts: 5, runs: 3, wouldDefer: 3, startsThatFit: 0 })
       expect(await preview(5)).toMatchObject({ starts: 5, runs: 3, wouldDefer: 0, startsThatFit: 5 })
       let text = ''
@@ -169,6 +171,7 @@ describe('startPulldDaemon', () => {
       expect(relay).not.toHaveBeenCalled()
       expect(text).toContain('5 provider starts across 3 runs')
       expect(text).toContain('Runs that would wait: 1')
+      expect(text).toContain('PRs observed 2 · Any run fits 2 · Last observed run fits 2')
       expect(text).toContain('Same head')
       await assign('new-head', 'first', 'run-3', 'pr_review', 'd'.repeat(40))
       await assign('retry-new-head', 'FIRST', 'run-4', 'pr_review', 'D'.repeat(40))
@@ -177,6 +180,7 @@ describe('startPulldDaemon', () => {
       expect(await preview(2)).toMatchObject({
         starts: 9,
         runs: 6,
+        pullRequests: { observed: 2, anyRunFits: 2, lastRunFits: 1 },
         byRevision: {
           firstObserved: { runs: 2, starts: 5, missingUsage: 2, inputTokens: 27, cachedInputTokens: 12, outputTokens: 9 },
           newHead: { runs: 1, starts: 1, missingUsage: 0, inputTokens: 9 },

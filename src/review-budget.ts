@@ -26,12 +26,13 @@ export interface ReviewBudgetPreview {
   runs: number
   wouldDefer: number
   truncated: boolean
+  pullRequests: { observed: number, anyRunFits: number, lastRunFits: number }
   providers: Record<string, ProviderUsage>
   byRevision: Record<RevisionGroup, ProviderUsage & { runs: number }>
 }
 
 export function createReviewBudget() {
-  const runs = new Map<string, { group: RevisionGroup, providers: Map<ConcreteAgentBackend, ProviderUsage> }>()
+  const runs = new Map<string, { pr: string | undefined, group: RevisionGroup, providers: Map<ConcreteAgentBackend, ProviderUsage> }>()
   const headsByPr = new Map<string, Set<string>>()
   let truncated = false
 
@@ -69,7 +70,7 @@ export function createReviewBudget() {
         return start()
       }
       const pr = prNumber === undefined ? undefined : `${repo}#${prNumber}`
-      run = { group: classify(pr, head), providers: new Map() }
+      run = { pr, group: classify(pr, head), providers: new Map() }
       runs.set(key, run)
     }
     const usage = run.providers.get(id) ?? emptyUsage()
@@ -101,6 +102,8 @@ export function createReviewBudget() {
     let starts = 0
     let startsThatFit = 0
     let wouldDefer = 0
+    const anyRunFits = new Set<string>()
+    const lastRunFits = new Set<string>()
     const providers: Record<string, ProviderUsage> = {}
     const byRevision = {
       firstObserved: { runs: 0, ...emptyUsage() },
@@ -118,12 +121,21 @@ export function createReviewBudget() {
         count += usage.starts
       }
       starts += count
-      if (startsThatFit + count <= limit)
+      if (startsThatFit + count <= limit) {
         startsThatFit += count
-      else
+        if (run.pr) {
+          anyRunFits.add(run.pr)
+          lastRunFits.add(run.pr)
+        }
+      }
+      else {
         wouldDefer++
+        if (run.pr)
+          lastRunFits.delete(run.pr)
+      }
     }
-    return { limit, starts, startsThatFit, runs: runs.size, wouldDefer, truncated, providers, byRevision }
+    const pullRequests = { observed: headsByPr.size, anyRunFits: anyRunFits.size, lastRunFits: lastRunFits.size }
+    return { limit, starts, startsThatFit, runs: runs.size, wouldDefer, truncated, pullRequests, providers, byRevision }
   }
 
   return { track, preview }
