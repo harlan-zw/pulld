@@ -77,6 +77,28 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
     }
   })
 
+  it.each([
+    ['Reverts #1', true],
+    ['Reverts other/repo#1', false],
+    ['Reverts #3', false],
+    ['', false],
+  ] as const)('checks the PR reference "%s" against a shared commit', async (reference, expected) => {
+    const shared = 'a'.repeat(40)
+    const history = [
+      { number: 4, title: 'Revert', body: `${reference}\nThis reverts commit ${shared}.`, merged_at: new Date().toISOString() },
+      { number: 3, title: 'Unrelated', head: { sha: 'b'.repeat(40) }, merged_at: earlier },
+      { number: 2, title: 'Backport', head: { sha: shared }, merged_at: earlier },
+      { number: 1, title: 'Original', head: { sha: shared }, merged_at: earlier },
+    ]
+    const decision = await evalReviewAutomation.default(makeCtx({
+      ghJson: async args => args[1]?.includes('/pulls?') ? history : [],
+    }))
+    if (expected)
+      expect(decision).toMatchObject({ context: { escapes: [{ prNumber: 1, outcome: 'reverted', remedialPrNumber: 4 }] } })
+    else
+      expect(decision).toBeNull()
+  })
+
   it('links only earlier local changes by PR number or unique commit in both replay and monitoring', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-eval-links-'))
     const now = new Date().toISOString()

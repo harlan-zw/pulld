@@ -389,9 +389,13 @@ export function linkMergedChanges(repo: string, changes: readonly MergedChange[]
     const sha = target.targetSha
     if (sha) {
       const candidates = changes.filter(pr => earlier(pr) && (pr.mergeCommitSha.startsWith(sha) || pr.headSha.startsWith(sha)))
-      if (candidates.length > 1)
-        continue
-      match = candidates[0] ?? match
+      if (candidates.length > 1) {
+        if (!match || !candidates.includes(match))
+          continue
+      }
+      else {
+        match = candidates[0] ?? match
+      }
     }
     if (!match || !earlier(match))
       continue
