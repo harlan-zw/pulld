@@ -680,7 +680,7 @@ describe('runAction automatic repair handoff integration', () => {
                   },
                 },
               })
-              sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded', usage: { inputTokens: 500, outputTokens: 80, costUsd: null } } })
             }
           })
           return sock
@@ -729,6 +729,9 @@ describe('runAction automatic repair handoff integration', () => {
         expect(res.value.autoRepair?.verifyRounds).toHaveLength(1)
         expect(res.value.autoRepair?.verifyRounds[0]?.passed).toBe(true)
         const summaryMd = formatActionSummaryMarkdown(res.value)
+        expect(summaryMd).toContain('Repair · 500 in / 80 out')
+        expect(summaryMd).toContain('Primary · Usage unavailable')
+        expect(summaryMd).not.toContain('Reported total')
         expect(summaryMd).toContain('| Auto-repair | Round 1/3 (**succeeded**, pushed fix to PR branch) |')
       }
     }

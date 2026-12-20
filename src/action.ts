@@ -364,6 +364,8 @@ export function parseDeferredCompletionMessage(message: string | undefined): Def
   return { reason, summary }
 }
 
+type FollowUpUsage = Partial<Record<'security' | 'repair', { backend?: ConcreteAgentBackend, usage?: Usage }>>
+
 export interface ActionRunResult {
   review?: ReviewReport
   jobId: string
@@ -373,7 +375,10 @@ export interface ActionRunResult {
   backend?: ConcreteAgentBackend
   model?: string
   message?: string
+  /** Usage for this job alone. */
   usage?: Usage
+  /** Each entry represents an attempted follow-up, even when usage is unavailable. */
+  followUpUsage?: FollowUpUsage
   verifyRounds: VerifyRoundSummary[]
   proposals: SafeOutputProposal[]
   published: PublishedOutput[]
@@ -603,6 +608,33 @@ function renderHarnessIssuesDetails(
   return `### Harness Issues\n\n${lines.join('\n')}`
 }
 
+function reportedJobUsage(result: Result<ActionRunResult, TaskFailure>) {
+  const backend = result._tag === 'Ok' ? result.value.backend : undefined
+  const usage = result._tag === 'Ok' ? result.value.usage : result.error.usage
+  return { ...(backend ? { backend } : {}), ...(usage ? { usage } : {}) }
+}
+
+function formatUsage(usage: Usage): string {
+  const cached = usage.cachedInputTokens !== undefined ? ` (${usage.cachedInputTokens} cached)` : ''
+  const cost = usage.costUsd !== null ? ` ($${usage.costUsd.toFixed(4)})` : ''
+  return `${usage.inputTokens} in / ${usage.outputTokens} out${cached}${cost}`
+}
+
+function reviewUsageLines(primary: string | undefined, usage: Usage | undefined, followUps: FollowUpUsage): string[] {
+  const jobs = [{ label: 'Primary', backend: primary, usage }]
+  for (const [label, job] of Object.entries(followUps))
+    jobs.push({ label: label === 'security' ? 'Security' : 'Repair', backend: job.backend, usage: job.usage })
+  const lines = jobs.map(job =>
+    [job.label, job.backend, job.usage ? formatUsage(job.usage) : 'Usage unavailable'].filter(Boolean).join(' · '))
+  const reports = jobs.flatMap(job => job.usage ?? [])
+  if (reports.length === jobs.length) {
+    const input = reports.reduce((sum, report) => sum + report.inputTokens, 0)
+    const output = reports.reduce((sum, report) => sum + report.outputTokens, 0)
+    lines.push(`Reported total · ${input} in / ${output} out`)
+  }
+  return lines
+}
+
 export function formatActionSummaryMarkdown(
   result: ActionRunResult,
   trace?: readonly AgentTraceEntry[],
@@ -625,10 +657,10 @@ export function formatActionSummaryMarkdown(
     const pushedNote = result.autoRepair.pushedToPrBranch ? ', pushed fix to PR branch' : ''
     lines.push(`| Auto-repair | Round ${result.autoRepair.round}/${result.autoRepair.maxRounds} (**${result.autoRepair.status}**${pushedNote}) |`)
   }
-  if (result.usage) {
-    const cost = result.usage.costUsd !== null ? ` ($${result.usage.costUsd.toFixed(4)})` : ''
-    lines.push(`| Usage | ${result.usage.inputTokens} in / ${result.usage.outputTokens} out${cost} |`)
-  }
+  if (result.followUpUsage)
+    lines.push(`| Usage | ${reviewUsageLines(result.backend, result.usage, result.followUpUsage).join('<br>')} |`)
+  else if (result.usage)
+    lines.push(`| Usage | ${formatUsage(result.usage)} |`)
   if (result.published.length > 0) {
     lines.push('', '### Published Outputs', '')
     for (const item of result.published) {
@@ -846,6 +878,10 @@ async function registerRelayJob(options: {
 }
 
 export async function runAction(options: RunActionOptions): Promise<Result<ActionRunResult, TaskFailure>> {
+  return runActionWithContext(options)
+}
+
+async function runActionWithContext(options: RunActionOptions, generatedDiff?: string): Promise<Result<ActionRunResult, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const log = options.onLog ?? ((line: string) => {
     process.stdout.write(`${line}\n`)
@@ -2760,6 +2796,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
   let terminalUsage: Usage | undefined
+  const followUpUsage: FollowUpUsage = {}
   let reportedHarnessIssues: HarnessIssueProposal[] = []
 
   // The outer review owns status during its automatic repair and security passes.
@@ -3119,18 +3156,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     await progressProjector?.stop()
     if (checkRunId === undefined || !derivedAppAuth)
       return true
-    const telemetryParts: string[] = []
-    if (backend || model)
-      telemetryParts.push(backend && model ? `${backend} (${model})` : (backend ?? model ?? ''))
-    if (terminalUsage) {
-      const cost = terminalUsage.costUsd !== null ? ` ($${terminalUsage.costUsd.toFixed(4)})` : ''
-      telemetryParts.push(`${terminalUsage.inputTokens} in / ${terminalUsage.outputTokens} out${cost}`)
-    }
+    const provider = backend && model ? `${backend} (${model})` : backend ?? model
     const summaryParts: string[] = [summary]
     if (reportedHarnessIssues.length > 0)
       summaryParts.push(`Reported ${reportedHarnessIssues.length} harness issue(s).`)
-    if (telemetryParts.length > 0)
-      summaryParts.push(telemetryParts.join(' · '))
+    if (followUpUsage.security || followUpUsage.repair)
+      summaryParts.push(...reviewUsageLines(provider, terminalUsage, followUpUsage))
+    else if (provider || terminalUsage)
+      summaryParts.push([provider, terminalUsage && formatUsage(terminalUsage)].filter(Boolean).join(' · '))
     const fullSummary = summaryParts.join('\n\n')
     const harnessText = renderHarnessIssuesDetails(
       reportedHarnessIssues,
@@ -3297,10 +3330,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const snapshotMaxBytes = encryptionPublicKey
       ? Math.floor((MAX_SNAPSHOT_BYTES - 4096) * 3 / 4)
       : undefined
+    // Git can clip the generated preview. Keep custom context and the repair input intact.
+    let snapshotContext = effectiveContextJson
+    if (trigger === 'pr_review' && generatedDiff && generatedDiff === snapshotContext?.diff
+      && capturedDiff && !capturedDiff.truncated && capturedDiff.diff.startsWith(generatedDiff)) {
+      snapshotContext = { ...snapshotContext }
+      delete snapshotContext.diff
+    }
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
-      ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+      ...(snapshotContext ? { contextJson: snapshotContext } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
       ...(snapshotMaxBytes !== undefined ? { maxBytes: snapshotMaxBytes } : {}),
     })
@@ -4955,7 +4995,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
         progressProjector?.transition('security_pass')
         const securityExpectedBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
-        const securityRes = await runAction({
+        const securityRes = await runActionWithContext({
           relayUrl: options.relayUrl,
           ...(effectivePool ? { pool: effectivePool } : {}),
           repository: options.repository,
@@ -5011,7 +5051,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
           onLog: log,
           ...(options.signal ? { signal: options.signal } : {}),
-        })
+        }, generatedDiff)
+        followUpUsage.security = reportedJobUsage(securityRes)
         if (securityRes._tag === 'Err') {
           securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -5615,6 +5656,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         onLog: log,
         ...(options.signal ? { signal: options.signal } : {}),
       })
+      followUpUsage.repair = reportedJobUsage(repairRes)
       if (repairRes._tag === 'Err') {
         log(`[pulld] system: Warning: automatic repair round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds} failed (non-fatal): ${repairRes.error.message}`)
         autoRepairSummary = {
@@ -5761,6 +5803,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(model ? { model } : {}),
     ...(terminalMessage ? { message: terminalMessage } : {}),
     ...(terminalUsage ? { usage: terminalUsage } : {}),
+    ...(followUpUsage.security || followUpUsage.repair ? { followUpUsage } : {}),
     verifyRounds,
     proposals: finalProposals,
     published,
@@ -6570,7 +6613,8 @@ export async function runActionFromEnv(
   const mergedContextJson = overrides.contextJson
     ?? (Object.keys(eventContextJson).length > 0 ? eventContextJson : undefined)
 
-  return runAction({
+  const generatedDiff = !overrides.contextJson && !Object.hasOwn(fileContextJson ?? {}, 'diff') ? prDiffContext.diff : undefined
+  return runActionWithContext({
     reportReview: Boolean(env.GITHUB_OUTPUT),
     ...overrides,
     relayUrl,
@@ -6633,5 +6677,5 @@ export async function runActionFromEnv(
     ...(stateKey !== undefined ? { stateKey } : {}),
     ...(mergedContextJson ? { contextJson: mergedContextJson } : {}),
     ...(metadata ? { metadata } : {}),
-  })
+  }, generatedDiff)
 }
