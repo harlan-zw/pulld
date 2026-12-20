@@ -2,10 +2,12 @@ import type { ActionRunResult } from '../action.ts'
 import type { ReviewVerdict } from '../review-format.ts'
 import type { Result } from '../types.ts'
 
+export type ReviewCapacityReason = 'daemon_busy' | 'daemon_offline' | 'deferred'
+
 export type ReviewReport
   = | { status: 'reused', sha: string, reason: 'same_head' | 'ignored_changes' | 'same_intent' }
     | { status: 'completed', sha: string, verdict: ReviewVerdict, blockingCount: number }
-    | { status: 'incomplete', sha: string, reason: 'closed' | 'head_changed' | 'base_changed' | 'unverified' | 'partial_review' }
+    | { status: 'incomplete', sha: string, reason: 'closed' | 'head_changed' | 'base_changed' | 'unverified' | 'partial_review' | ReviewCapacityReason }
 
 export function reviewOutputs(result: Result<ActionRunResult>) {
   const value = result._tag === 'Ok' ? result.value : undefined

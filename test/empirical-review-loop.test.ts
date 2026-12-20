@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from '../src/action/baseline.ts'
+import { reviewOutputs } from '../src/action/review-outputs.ts'
 import { runCli } from '../src/cli.ts'
 import {
   collectEvalFixturesFromGitHub,
@@ -3208,7 +3209,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(finalCheck?.title).toBe('Review incomplete')
   })
 
-  it('fails check run and preserves prior findings without resolving threads when the dedicated security pass fails', async () => {
+  it.each(['partial_review', 'daemon_offline', 'daemon_busy', 'deferred'])('fails closed and preserves prior findings when the dedicated security pass returns %s', async (reason) => {
     const repoDir = await makeStrictPulldRepo()
     const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let lastJobId = ''
@@ -3233,7 +3234,9 @@ describe('incomplete required security pass fails closed', () => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
         lastJobId = body.id
         jobCount += 1
-        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+        if (jobCount === 2 && reason === 'daemon_offline')
+          return new Response(null, { status: 503 })
+        return new Response(JSON.stringify({ id: body.id, connectedWorkers: 1 }), { status: 201 })
       }
       if (method === 'GET' && url.endsWith('/pulls/8')) {
         return new Response(JSON.stringify({
@@ -3303,11 +3306,15 @@ describe('incomplete required security pass fails closed', () => {
       appAuth: makeMockAppAuth(),
       fetch: mockFetch,
       onLog: () => {},
+      reportReview: true,
+      queueWaitSec: 0.1,
       createWebSocket: (url) => {
         const sock = new MockReviewSocket(url)
         const currentJobNumber = jobCount
         queueMicrotask(() => {
           sock.open()
+          if (currentJobNumber === 2 && reason === 'daemon_busy')
+            return
           const jobId = lastJobId
           const emit = (seq: number, payload: JobEventPayload) => {
             sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
@@ -3336,6 +3343,9 @@ describe('incomplete required security pass fails closed', () => {
             })
             emit(4, { type: 'job.completed', status: 'succeeded', usage: { inputTokens: 80, outputTokens: 20, costUsd: 0.01 } })
           }
+          else if (reason === 'deferred') {
+            emit(2, { type: 'job.completed', status: 'cancelled', message: '[pulld:deferred:paused] Lane paused' })
+          }
           else {
             emit(2, { type: 'job.completed', status: 'failed', message: 'security pass timed out' })
           }
@@ -3360,8 +3370,16 @@ describe('incomplete required security pass fails closed', () => {
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
     expect(finalCheck?.title).toBe('Security pass incomplete')
-    expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
+    if (reason === 'partial_review')
+      expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).not.toContain('Reported total')
+    expect(reviewOutputs(res)).toMatchObject({
+      'review-status': 'incomplete',
+      'review-reason': reason,
+      'review-retryable': String(reason !== 'partial_review'),
+      'review-verdict': '',
+      'blocking-count': '',
+    })
   })
 
   it('treats a dedicated security pass that returns status succeeded with shouldFail true as incomplete', async () => {

@@ -1,4 +1,4 @@
-import type { ReviewReport } from './action/review-outputs.ts'
+import type { ReviewCapacityReason, ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
@@ -371,7 +371,7 @@ export interface ActionRunResult {
   review?: ReviewReport
   jobId: string
   status: JobTerminalStatus | 'neutral'
-  neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op' | 'deferred'
+  neutralReason?: ReviewCapacityReason | 'relay_unconfigured' | 'no_op'
   deferredReason?: string
   backend?: ConcreteAgentBackend
   model?: string
@@ -4937,6 +4937,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && options.dedicatedSecurityPass !== false
     && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   let securityPassIncompleteReason: string | undefined
+  let securityCapacityReason: ReviewCapacityReason | undefined
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
   const enforceReviewEvidenceRequired = trigger === 'pr_review'
@@ -5115,6 +5116,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
         }
         else if (securityRes.value.status !== 'succeeded' || securityRes.value.shouldFail) {
+          const reason = securityRes.value.neutralReason
+          if (reason === 'daemon_busy' || reason === 'daemon_offline' || reason === 'deferred')
+            securityCapacityReason = reason
           securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
             ? `dedicated security pass ended with status "${securityRes.value.status}"`
             : `dedicated security pass failed verification${securityRes.value.message ? `: ${securityRes.value.message}` : ''}`
@@ -5889,7 +5893,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const overview = published.find(item => item.type === 'post_review')
     if (!overview?.id || !overview.verdict || overview.blockingCount === undefined || securityPassIncompleteReason
       || enforceIncompleteReason || autoMergeUnsafeStateReason || basePolicyUnverifiedReason || securityDiffIncompleteReason || !completeFileList) {
-      result.review = { status: 'incomplete', reason: 'partial_review', sha }
+      result.review = { status: 'incomplete', reason: securityCapacityReason ?? 'partial_review', sha }
     }
     else {
       const current = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)

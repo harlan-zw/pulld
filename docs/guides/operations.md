@@ -15,6 +15,11 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed` or `partial_review`. |
 | `review-retryable` | `true` for busy or offline workers, deferred jobs and unverified PR state. |
 
+When a daemon pauses a lane, the relay can assign work to another matching daemon.
+If all matching daemons pause that lane, jobs wait until a lane resumes or the wait expires.
+If a required security pass loses capacity, the check fails and reports `incomplete`.
+Check `review-retryable` before requesting a new review on the latest commit.
+
 For a pull request workflow with a reusable job called `review`, use this condition on a downstream job.
 
 ```yaml
