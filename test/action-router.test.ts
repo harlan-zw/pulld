@@ -156,12 +156,15 @@ describe('check_run.rerequested routing', () => {
           {
             number: 88,
             state: 'open',
+            body: 'Fixes #81',
             head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
             base: { ref: 'main' },
             labels: [],
           },
         ]), { status: 200 })
       }
+      if (method === 'GET' && url.endsWith('/issues/81'))
+        return Response.json({ number: 81, title: 'Original report', state: 'open' })
       if (method === 'GET' && url.includes('/pulls/88/files'))
         return new Response(JSON.stringify([{ filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200 })
       if (method === 'GET' && url.includes('/issues/88/comments')) {
@@ -232,6 +235,7 @@ describe('check_run.rerequested routing', () => {
     expect(submittedJob).toMatchObject({
       trigger: 'pr_review',
       repo: { prNumber: 88 },
+      metadata: { prContext: { relatedWork: [{ number: 81, kind: 'issue', state: 'open' }] } },
     })
 
     // Non-pulld check run exits neutrally with zero job submission

@@ -2148,6 +2148,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let reviewFiles: PullRequestFile[] | undefined
   let verifiedFileList: ReviewFileList | undefined
   let preparedPatch: CapturedPullRequestDiff | undefined
+  let liveReviewPr: Record<string, unknown> | null = null
   let completeFileList = false
   let allPrChangedPaths: string[] | undefined
   let preFlightHasMergeConflicts = false
@@ -2202,6 +2203,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (/^[0-9a-f]{40}$/i.test(fetchedHeadSha))
         livePrHeadSha = fetchedHeadSha
       livePrMetaVerified = livePrBaseSha !== undefined && livePrHeadSha !== undefined
+      liveReviewPr = livePrMetaVerified && livePrHeadSha?.toLowerCase() === options.headSha.toLowerCase()
+        ? fetchedPrObj
+        : null
       return livePrMetaVerified
     }
     if ((prBaseSha === undefined || preListHeadSha === undefined) && resolvedCheckRunPr) {
@@ -3301,7 +3305,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     return err(failure)
   }
 
-  const reviewedPr = isPayloadPrComment && payloadIssueNumber === effectivePrNumber ? payloadIssue : payloadPr
+  const reviewedPr = isPayloadPrComment && payloadIssueNumber === effectivePrNumber
+    ? payloadIssue
+    : payloadPr ?? resolvedCheckRunPr ?? liveReviewPr
   const relatedWork = trigger === 'pr_review' && !isDedicatedSecurityPass && allowedOutputs.includes('post_review')
     && effectivePrNumber !== undefined && hasGitHubAuth
     && (willUploadSnapshot || (!effectivePrDiffTruncated && baseMetadata?.prContext === undefined))
