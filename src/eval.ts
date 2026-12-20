@@ -427,9 +427,9 @@ export function scoreEvalReplay(
     }
   }
 
-  const incidentRecall = bugCases > 0 ? round3(bugsCaught / bugCases) : null
-  const cleanNoiseRate = cleanCases > 0 ? round3(cleanFlagged / cleanCases) : null
-  const zeroHumanPrecision = zeroHumanTotal > 0 ? round3(zeroHumanClean / zeroHumanTotal) : null
+  const incidentRecall = bugCases > 0 ? bugsCaught / bugCases : null
+  const cleanNoiseRate = cleanCases > 0 ? cleanFlagged / cleanCases : null
+  const zeroHumanPrecision = zeroHumanTotal > 0 ? zeroHumanClean / zeroHumanTotal : null
 
   let baselineDiff: EvalSummary['baselineDiff']
   if (baseline) {
@@ -442,18 +442,21 @@ export function scoreEvalReplay(
         insufficient.push(metric)
         return null
       }
-      return round3(value - target)
+      return value - target
     }
     const recallDelta = delta('incidentRecall', incidentRecall)
     const noiseDelta = delta('cleanNoiseRate', cleanNoiseRate)
     const precisionDelta = delta('zeroHumanPrecision', zeroHumanPrecision)
     const reasons: string[] = []
-    if (recallDelta !== null && recallDelta < -0.02)
-      reasons.push(`The incident flag rate fell ${Math.abs(round3(recallDelta * 100))} percentage points below baseline.`)
-    if (noiseDelta !== null && noiseDelta > 0.05)
+    // Binary subtraction can push an exact boundary past the tolerance (0.2 - 0.15 > 0.05).
+    if (recallDelta !== null && recallDelta < -0.02 - Number.EPSILON)
+      reasons.push(`The incident flag rate fell ${round3(-recallDelta * 100)} percentage points below baseline.`)
+    if (noiseDelta !== null && noiseDelta > 0.05 + Number.EPSILON)
       reasons.push(`The clean PR flag rate rose ${round3(noiseDelta * 100)} percentage points above baseline.`)
-    if (precisionDelta !== null && precisionDelta < 0)
-      reasons.push(`The clean share of allowed cases fell ${Math.abs(round3(precisionDelta * 100))} percentage points below baseline.`)
+    if (precisionDelta !== null && precisionDelta < 0) {
+      const points = round3(-precisionDelta * 100)
+      reasons.push(`The clean share of allowed cases fell ${points || 'less than 0.001'} percentage points below baseline.`)
+    }
     baselineDiff = {
       regressed: reasons.length > 0,
       insufficient,
@@ -472,9 +475,9 @@ export function scoreEvalReplay(
     bugsMissed: bugCases - bugsCaught,
     cleanFlagged,
     cleanAllowedZeroHuman: zeroHumanClean,
-    incidentRecall,
-    cleanNoiseRate,
-    zeroHumanPrecision,
+    incidentRecall: incidentRecall === null ? null : round3(incidentRecall),
+    cleanNoiseRate: cleanNoiseRate === null ? null : round3(cleanNoiseRate),
+    zeroHumanPrecision: zeroHumanPrecision === null ? null : round3(zeroHumanPrecision),
     ...(baselineDiff ? { baselineDiff } : {}),
     results: [...results],
   }

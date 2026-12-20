@@ -750,6 +750,50 @@ describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and
     expect(summary.baselineDiff).toMatchObject({ regressed: true, precisionDelta: -1, insufficient: [] })
   })
 
+  it.each([
+    ['0.9504', '0.04'],
+    ['0.950001', 'less than 0.001'],
+  ])('fails the CLI when 19 of 20 allowed cases fall short of %s precision', async (target, points) => {
+    const cwd = await makeTempDir('pulld-eval-')
+    const cases = Array.from({ length: 20 }, (_, i) => JSON.stringify({
+      id: `app#${i + 1}`,
+      repo: 'acme/app',
+      title: 'Change',
+      prNumber: i + 1,
+      files: [makeFile('README.md')],
+      label: i === 0 ? 'incident' : 'clean',
+    }))
+    await writeFile(join(cwd, 'history.jsonl'), cases.join('\n'))
+    let output = ''
+    const exit = await runCli(['eval', 'run', '--file', 'history.jsonl', '--baseline-precision', target], {
+      cwd,
+      stdout: (chunk) => { output += chunk },
+    })
+    expect(exit).toBe(1)
+    expect(output).toContain(`${points} percentage points below baseline`)
+  })
+
+  it.each([
+    ['incident', 47, 50, { incidentRecall: 0.96 }, false],
+    ['incident', 47, 50, { incidentRecall: 0.9604 }, true],
+    ['clean', 1, 5, { cleanNoiseRate: 0.15 }, false],
+    ['clean', 1, 5, { cleanNoiseRate: 0.1496 }, true],
+    ['incident', 2, 3, { incidentRecall: 0.687 }, true],
+    ['clean', 1, 3, { cleanNoiseRate: 0.283 }, true],
+  ] as const)('checks the unrounded %s rate for %i of %i cases against %j', (label, flagged, total, baseline, regressed) => {
+    const cases = Array.from({ length: total }, (_, i) => ({
+      fixtureId: `app#${i + 1}`,
+      repo: 'acme/app',
+      prNumber: i + 1,
+      label,
+      flagged: i < flagged,
+      allowedZeroHuman: i >= flagged,
+      blockingFindings: 0,
+      reason: 'policy',
+    }))
+    expect(scoreEvalReplay(cases, baseline).baselineDiff?.regressed).toBe(regressed)
+  })
+
   it('does not impose a noise target when only recall was requested', async () => {
     const cwd = await makeTempDir('pulld-eval-')
     const cases = ['incident', 'clean'].map((label, i) => JSON.stringify({
