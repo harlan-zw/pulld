@@ -475,9 +475,9 @@ export function scoreEvalReplay(
     bugsMissed: bugCases - bugsCaught,
     cleanFlagged,
     cleanAllowedZeroHuman: zeroHumanClean,
-    incidentRecall: incidentRecall === null ? null : round3(incidentRecall),
-    cleanNoiseRate: cleanNoiseRate === null ? null : round3(cleanNoiseRate),
-    zeroHumanPrecision: zeroHumanPrecision === null ? null : round3(zeroHumanPrecision),
+    incidentRecall,
+    cleanNoiseRate,
+    zeroHumanPrecision,
     ...(baselineDiff ? { baselineDiff } : {}),
     results: [...results],
   }

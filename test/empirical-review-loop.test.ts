@@ -743,6 +743,21 @@ describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and
     expect(JSON.parse(output).baselineDiff).toMatchObject({ insufficient: [metric], regressed: false })
   })
 
+  it('can reuse reported precision on the same sample without a false regression', () => {
+    const cases = (['incident', 'clean', 'clean'] as const).map((label, i) => ({
+      fixtureId: `app#${i + 1}`,
+      repo: 'acme/app',
+      prNumber: i + 1,
+      label,
+      flagged: false,
+      allowedZeroHuman: true,
+      blockingFindings: 0,
+      reason: 'allowed',
+    }))
+    const { zeroHumanPrecision } = scoreEvalReplay(cases)
+    expect(scoreEvalReplay(cases, { zeroHumanPrecision: zeroHumanPrecision! }).baselineDiff?.regressed).toBe(false)
+  })
+
   it('flags an allowed incident below the requested precision', () => {
     const summary = scoreEvalReplay([
       { fixtureId: 'a#1', repo: 'a/b', prNumber: 1, label: 'incident', flagged: false, allowedZeroHuman: true, blockingFindings: 0, reason: 'missed' },

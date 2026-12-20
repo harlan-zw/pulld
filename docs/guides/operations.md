@@ -191,7 +191,8 @@ pulld eval run --repo owner/repo
 pulld eval run --repo owner/repo --baseline-recall 0.8 --baseline-noise 0.2 --baseline-precision 0.95
 ```
 
-Replace the example rates with your first run's rates.
+To reuse a baseline, copy the rates from `pulld eval run --repo owner/repo --json`.
+The text display rounds percentages. Using those rounded values can flag an unchanged sample.
 Replay checks which changes the policy holds for review. It never calls an agent provider.
 Review the labels before relying on them. A clean sample can include an unreported defect.
 
