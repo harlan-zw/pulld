@@ -20,6 +20,39 @@ function review(findings: ReviewFindingProposal[], verdict: LocalReviewResult['v
   return ok({ status: 'reviewed' as const, backend: 'codex' as const, verdict, findings })
 }
 
+it('keeps reported usage separate from missing usage', async () => {
+  let n = 0
+  const usage = { inputTokens: 500, cachedInputTokens: 300, outputTokens: 100, costUsd: null }
+  const result = await runDeliveryBenchmark(async () => ++n === 1
+    ? ok({ status: 'reviewed', backend: 'codex', findings: [], verdict: 'review', usage })
+    : review([finding]))
+  expect(result).toMatchObject({ clean: { usage }, broken: { usage: null } })
+})
+
+it('shows authors only regression checks for the supplied files without a provider', () => {
+  const checks = (...files: string[]) => JSON.parse(execFileSync(process.execPath, [
+    'scripts/review-history.ts',
+    ...files,
+  ], { encoding: 'utf8' }))
+  expect(checks('src/unrelated.ts', 'other/src/fleet.ts')).toEqual([])
+  expect(checks('./src/fleet.ts', 'src/fleet.ts')).toEqual([
+    { fix: '50bd20f', test: 'test/fleet-evidence.test.ts', proof: historyCases[0].proof },
+    { fix: '50bd20f', test: 'test/fleet-evidence.test.ts', proof: historyCases[2].proof },
+  ])
+  const [thread] = checks('src/publisher/review.ts')
+  expect(thread).toMatchObject({ test: 'test/publisher.test.ts', fix: 'bbb593d' })
+  expect(existsSync(thread.test)).toBe(true)
+})
+
+it.each([
+  ['--driver', 'opencode', '--model', 'x', '--tier', 'fast'],
+  ['--driver', 'codex', '--tier', 'fast'],
+  ['--driver', 'codex', '--model', 'x', '--tier', 'unknown'],
+])('rejects invalid tier comparisons before starting a review (%s %s)', (...args) => {
+  expect(() => execFileSync(process.execPath, ['scripts/review-benchmark.ts', ...args], { stdio: 'pipe' }))
+    .toThrow('Use --tier fast, standard or flagship with --driver codex and --model.')
+})
+
 it('reviews two isolated diffs with one counterexample at exactly 5000 cents', async () => {
   const roots: string[] = []
   const result = await runDeliveryBenchmark(async (cwd) => {
@@ -124,9 +157,22 @@ it('reproduces each historical failure and verifies its repair in separate check
   expect(result.totals).toEqual({ caught: 3, missed: 0, noise: 0, falseBlockers: 0 })
 })
 
-it('rejects comparisons between different models', async () => {
+it('rejects an extra blocker beside a proven historical regression', async () => {
+  const fixture = historyCases[0]
   let n = 0
-  await expect(runHistoryBenchmark(async () => ok({
+  const result = await runHistoryBenchmark(async () => review(++n === 2
+    ? [{ ...finding, path: fixture.file, line: fixture.line, proof: fixture.proof }, finding]
+    : []))
+  expect(result.results[0]?.broken.outcome).toBe('unverified')
+  expect(result.totals).toMatchObject({ caught: 0, missed: 3 })
+})
+
+it.each([
+  { suite: 'history', benchmark: runHistoryBenchmark },
+  { suite: 'delivery', benchmark: runDeliveryBenchmark },
+])('rejects comparisons between different models in $suite', async ({ benchmark }) => {
+  let n = 0
+  await expect(benchmark(async () => ok({
     status: 'reviewed',
     backend: 'codex',
     model: String(++n),
