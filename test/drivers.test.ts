@@ -2329,6 +2329,20 @@ describe('driver registry & failover selection', () => {
     ])
   })
 
+  it('shares the review instructions across PRs and binds each example to its own revision', () => {
+    const prompt = (prNumber: number, headSha: string) => buildDriverSystemPrompt(makeJob({
+      repo: { ...makeJob().repo, prNumber, headSha },
+      allowedOutputs: ['post_review'],
+    }))
+    const first = prompt(12, 'a'.repeat(40))
+    const second = prompt(34, 'b'.repeat(40))
+    const prefix = first.slice(0, first.indexOf('a'.repeat(40)))
+    expect(prefix).toContain('PR Value Calibration')
+    expect(second.startsWith(prefix)).toBe(true)
+    expect(second).not.toContain('a'.repeat(40))
+    expect(extractProposalsFromText(second, ['post_review'])).toMatchObject([{ prNumber: 34 }])
+  })
+
   it('gives the provider a publishable clean review example for the actual PR', () => {
     const job = makeJob({ allowedOutputs: ['post_review'] })
     expect(extractProposalsFromText(buildDriverSystemPrompt(job), job.allowedOutputs)).toMatchObject([

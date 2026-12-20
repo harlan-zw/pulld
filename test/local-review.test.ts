@@ -215,13 +215,16 @@ describe('local-first pulld review execution and security hardening', () => {
     return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
   }
 
-  it('accepts a scrubbed HTTP review without exposing private data or provider markers', async () => {
+  it.each([
+    { path: 'README.md', retry: false, requests: 1 },
+    { path: 'src/auth/verify.ts', retry: true, requests: 3 },
+  ])('sends the scrubbed HTTP patch once per request for $path', async ({ path, retry, requests }) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-http-review-'))
     tempDirs.push(dir)
     const apiKey = 'fixture-key-for-review-test'
     const marker = '<!-- pulld:reviewed-sha:fixture -->'
     const logs: string[] = []
-    let completions = 0
+    const prompts: string[] = []
     const driver = createHttpDriver({
       baseUrl: 'http://127.0.0.1:11434',
       model: 'local',
@@ -229,14 +232,16 @@ describe('local-first pulld review execution and security hardening', () => {
       fetch: async (_input, init) => {
         if (init?.method === 'GET')
           return Response.json({ data: [] })
-        completions++
-        const content = JSON.stringify({ proposals: [{
+        const request = JSON.parse(String(init?.body))
+        prompts.push(request.messages.at(-1).content)
+        const proposals = [{
           type: 'post_review',
           event: 'COMMENT',
           prNumber: 1,
           body: `Reviewed the change. ${marker} ${apiKey}`,
           findings: [],
-        }] })
+        }]
+        const content = JSON.stringify({ proposals: retry && prompts.length === 1 ? [] : proposals })
         return Response.json({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] })
       },
     })
@@ -244,15 +249,18 @@ describe('local-first pulld review execution and security hardening', () => {
       baseRef: 'main',
       cwd: dir,
       driver: 'http',
+      preset: 'strict',
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
       unsafeNoSandbox: true,
       drivers: [driver],
       onLog: log => logs.push(log),
-      exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
+      exec: baseGitExec(`1\t0\t${path}\0`, `M\0${path}\0`),
     })
     expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', summary: expect.stringContaining('Reviewed the change.') } })
-    expect(completions).toBe(1)
+    expect(prompts).toHaveLength(requests)
+    for (const prompt of prompts)
+      expect(prompt.match(/\+hello/g)).toHaveLength(1)
     expect(JSON.stringify(result)).not.toContain(marker)
     expect(JSON.stringify({ result, logs })).not.toContain(apiKey)
   })

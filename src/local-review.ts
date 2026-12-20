@@ -1149,6 +1149,15 @@ async function packMinimalStrippedArchive(input: {
   }
 }
 
+function formatReviewDiff(inlineDiff: string | undefined, limit = MAX_DIFF_CHARS): string {
+  if (inlineDiff === undefined)
+    return 'Review the .pulld-diff.patch file in the workspace context.'
+  const diff = inlineDiff.length > limit
+    ? `${inlineDiff.slice(0, limit)}\n... [diff truncated at ${limit} chars]`
+    : inlineDiff
+  return `Diff:\n\`\`\`diff\n${diff}\n\`\`\``
+}
+
 function buildLocalReviewPrompt(input: {
   targetLabel: string
   prNumber: number
@@ -1161,7 +1170,7 @@ function buildLocalReviewPrompt(input: {
   floor: MergeRiskFloorResult
   rules: readonly { name: string, content: string }[]
   files: readonly PullRequestFile[]
-  diffText: string
+  inlineDiff: string | undefined
 }): string {
   const sections: string[] = [
     `Review the pull request diff for ${input.targetLabel}.`,
@@ -1208,11 +1217,7 @@ function buildLocalReviewPrompt(input: {
 
   const headerText = sections.join('\n')
   const availableDiffBudget = Math.max(4_000, Math.min(MAX_DIFF_CHARS, MAX_PROMPT_CHARS - headerText.length - 512))
-  const truncatedDiff = input.diffText.length > availableDiffBudget
-    ? `${input.diffText.slice(0, availableDiffBudget)}\n... [diff truncated at ${availableDiffBudget} chars]`
-    : input.diffText
-
-  return `${headerText}\n\nDiff:\n\`\`\`diff\n${truncatedDiff}\n\`\`\``
+  return `${headerText}\n\n${formatReviewDiff(input.inlineDiff, availableDiffBudget)}`
 }
 
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
@@ -1799,21 +1804,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const isLocalBranchReview = prNumber === undefined
   const driverPrNumber = prNumber ?? LOCAL_BRANCH_SYNTHETIC_PR_NUMBER
-  const reviewPrompt = buildLocalReviewPrompt({
-    targetLabel: safeTargetLabel,
-    prNumber: driverPrNumber,
-    ...(safePrTitle ? { prTitle: safePrTitle } : {}),
-    ...(safePrBody ? { prBody: safePrBody } : {}),
-    preset: repoConfig.policy.name,
-    reviewers: repoConfig.policy.reviewers,
-    ...(repoConfig.reviewPrompt ? { customPrompt: repoConfig.reviewPrompt } : {}),
-    ...(classifierInstruction ? { classifierInstruction } : {}),
-    floor,
-    rules: safeRules,
-    files,
-    diffText: safeDiffText,
-  })
-
   const sandbox = detectLocalSandbox(options)
   if (sandbox._tag === 'Err') {
     return err({
@@ -1835,6 +1825,23 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (selection._tag === 'Err')
     return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
   const selectedDriver = selection.value
+  // The HTTP driver appends the complete scrubbed patch from the review workspace.
+  const inlineDiff = selectedDriver.id === 'http' ? undefined : safeDiffText
+  const reviewPrompt = buildLocalReviewPrompt({
+    targetLabel: safeTargetLabel,
+    prNumber: driverPrNumber,
+    ...(safePrTitle ? { prTitle: safePrTitle } : {}),
+    ...(safePrBody ? { prBody: safePrBody } : {}),
+    preset: repoConfig.policy.name,
+    reviewers: repoConfig.policy.reviewers,
+    ...(repoConfig.reviewPrompt ? { customPrompt: repoConfig.reviewPrompt } : {}),
+    ...(classifierInstruction ? { classifierInstruction } : {}),
+    floor,
+    rules: safeRules,
+    files,
+    inlineDiff,
+  })
+
   const effectiveModel = model ?? profile.models[selectedDriver.id]
   const repoParts = repository?.split('/') ?? ['local', 'workspace']
   const jobSpec: JobSpec = {
@@ -2016,10 +2023,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             '',
             `Emit exactly one structured \`post_review\` proposal inside a \`pulld-proposals\` JSON fence with "prNumber": ${driverPrNumber}, "event": "COMMENT" | "APPROVE" | "REQUEST_CHANGES", and "findings": [...] (empty array if no concrete security vulnerability exists).`,
             '',
-            'Diff:',
-            '```diff',
-            safeDiffText.slice(0, MAX_DIFF_CHARS),
-            '```',
+            formatReviewDiff(inlineDiff),
           ].join('\n')
           const secJob: JobSpec = {
             ...jobSpec,
