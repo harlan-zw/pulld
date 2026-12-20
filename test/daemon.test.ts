@@ -123,11 +123,11 @@ describe('startPulldDaemon', () => {
       await handle.controlReady
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
-      async function assign(id: string, name: string, run: string, trigger: JobSpec['trigger'] = 'pr_review') {
+      async function assign(id: string, name: string, run: string, trigger: JobSpec['trigger'] = 'pr_review', headSha = makeJob().repo.headSha) {
         const job = makeJob({
           id,
           trigger,
-          repo: { ...makeJob().repo, name },
+          repo: { ...makeJob().repo, name, headSha },
           metadata: { reviewRunId: run },
           limits: { timeoutSec: 30, maxVerifyRounds: 0 },
         })
@@ -169,6 +169,21 @@ describe('startPulldDaemon', () => {
       expect(relay).not.toHaveBeenCalled()
       expect(text).toContain('5 provider starts across 3 runs')
       expect(text).toContain('Runs that would wait: 1')
+      expect(text).toContain('Same head')
+      await assign('new-head', 'first', 'run-3', 'pr_review', 'd'.repeat(40))
+      await assign('retry-new-head', 'FIRST', 'run-4', 'pr_review', 'D'.repeat(40))
+      await assign('late-repair', 'first', 'run-1', 'repair')
+      await assign('previous-head', 'first', 'run-5')
+      expect(await preview(2)).toMatchObject({
+        starts: 9,
+        runs: 6,
+        byRevision: {
+          firstObserved: { runs: 2, starts: 5, missingUsage: 2, inputTokens: 27, cachedInputTokens: 12, outputTokens: 9 },
+          newHead: { runs: 1, starts: 1, missingUsage: 0, inputTokens: 9 },
+          sameHead: { runs: 3, starts: 3, missingUsage: 0, inputTokens: 27 },
+          unlinked: { runs: 0, starts: 0 },
+        },
+      })
       expect(await requestControl({ path: socket, command: 'status', args: { reviewBudget: -1 } })).toMatchObject({ _tag: 'Err' })
     }
     finally {

@@ -151,6 +151,19 @@ The JSON field `reviewBudget.providers` shows reported token counts across the e
 Check `missingUsage` before comparing providers. It includes pending starts and starts without a usage report.
 Cached input counts are part of input where providers report them.
 
+Use `reviewBudget.byRevision` to see which changes account for the most starts and tokens.
+
+| Group | What the daemon observed |
+| --- | --- |
+| `firstObserved` | The first run for a pull request in this sample. Earlier reviews may exist. |
+| `newHead` | Another run for that pull request on a commit the sample has not seen for it. |
+| `sameHead` | Another run for that pull request on a previously observed commit. |
+| `unlinked` | No pull request number. |
+
+Linked passes and retries count with their original run, even after another push.
+A repeated head can reflect a changed base or a requested review. Check the reason before skipping work.
+Provider and revision totals describe the same starts. Do not add the two sets of totals.
+
 ## Manage the daemon service
 
 On Linux hosts running [examples/sandbox/pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service):

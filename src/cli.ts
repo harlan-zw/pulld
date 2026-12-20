@@ -214,6 +214,14 @@ function formatDaemonStatusCard(
       for (const [id, report] of Object.entries(budget.providers)) {
         lines.push(`  ${id} · ${report.starts} starts · ${report.inputTokens} in / ${report.outputTokens} out reported · ${report.missingUsage} missing usage`)
       }
+      if (budget.byRevision) {
+        const labels = { firstObserved: 'First observed', newHead: 'New head', sameHead: 'Same head', unlinked: 'No PR' }
+        for (const key of Object.keys(labels) as (keyof typeof labels)[]) {
+          const group = budget.byRevision[key]
+          if (group.runs)
+            lines.push(`  ${labels[key]} · ${group.runs} runs · ${group.starts} starts · ${group.inputTokens} in / ${group.outputTokens} out reported · ${group.missingUsage} missing usage`)
+        }
+      }
     }
     lines.push('Lanes:')
     for (const laneName of ['review', 'patch'] as const) {

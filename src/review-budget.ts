@@ -9,6 +9,15 @@ function emptyUsage() {
 }
 
 type ProviderUsage = ReturnType<typeof emptyUsage>
+type RevisionGroup = 'firstObserved' | 'newHead' | 'sameHead' | 'unlinked'
+
+function addUsage(total: ProviderUsage, usage: ProviderUsage) {
+  total.starts += usage.starts
+  total.missingUsage += usage.missingUsage
+  total.inputTokens += usage.inputTokens
+  total.cachedInputTokens += usage.cachedInputTokens
+  total.outputTokens += usage.outputTokens
+}
 
 export interface ReviewBudgetPreview {
   limit: number
@@ -18,11 +27,27 @@ export interface ReviewBudgetPreview {
   wouldDefer: number
   truncated: boolean
   providers: Record<string, ProviderUsage>
+  byRevision: Record<RevisionGroup, ProviderUsage & { runs: number }>
 }
 
 export function createReviewBudget() {
-  const runs = new Map<string, Map<ConcreteAgentBackend, ProviderUsage>>()
+  const runs = new Map<string, { group: RevisionGroup, providers: Map<ConcreteAgentBackend, ProviderUsage> }>()
+  const headsByPr = new Map<string, Set<string>>()
   let truncated = false
+
+  function classify(pr: string | undefined, head: string): RevisionGroup {
+    if (!pr)
+      return 'unlinked'
+    const heads = headsByPr.get(pr)
+    if (!heads) {
+      headsByPr.set(pr, new Set([head]))
+      return 'firstObserved'
+    }
+    if (heads.has(head))
+      return 'sameHead'
+    heads.add(head)
+    return 'newHead'
+  }
 
   // Correlation is advisory. No routing or permission decision uses job metadata.
   async function observe(id: ConcreteAgentBackend, ctx: DriverRunContext, start: () => Promise<Result<DriverTurnResult>>) {
@@ -33,7 +58,9 @@ export function createReviewBudget() {
       return start()
 
     const { owner, name, prNumber, headSha } = job.repo
-    const key = JSON.stringify([owner, name, prNumber, headSha, runId ?? job.id])
+    const repo = `${owner}/${name}`.toLowerCase()
+    const head = headSha.toLowerCase()
+    const key = JSON.stringify([repo, prNumber, head, runId ?? job.id])
     let run = runs.get(key)
     if (!run) {
       if (runs.size >= MAX_RUNS) {
@@ -41,11 +68,12 @@ export function createReviewBudget() {
         truncated = true
         return start()
       }
-      run = new Map()
+      const pr = prNumber === undefined ? undefined : `${repo}#${prNumber}`
+      run = { group: classify(pr, head), providers: new Map() }
       runs.set(key, run)
     }
-    const usage = run.get(id) ?? emptyUsage()
-    run.set(id, usage)
+    const usage = run.providers.get(id) ?? emptyUsage()
+    run.providers.set(id, usage)
     usage.starts++
     // A cancelled or interrupted driver might never return a report.
     usage.missingUsage++
@@ -74,15 +102,19 @@ export function createReviewBudget() {
     let startsThatFit = 0
     let wouldDefer = 0
     const providers: Record<string, ProviderUsage> = {}
+    const byRevision = {
+      firstObserved: { runs: 0, ...emptyUsage() },
+      newHead: { runs: 0, ...emptyUsage() },
+      sameHead: { runs: 0, ...emptyUsage() },
+      unlinked: { runs: 0, ...emptyUsage() },
+    }
     for (const run of runs.values()) {
       let count = 0
-      for (const [id, usage] of run) {
-        const totals = providers[id] ??= emptyUsage()
-        totals.starts += usage.starts
-        totals.missingUsage += usage.missingUsage
-        totals.inputTokens += usage.inputTokens
-        totals.cachedInputTokens += usage.cachedInputTokens
-        totals.outputTokens += usage.outputTokens
+      const group = byRevision[run.group]
+      group.runs++
+      for (const [id, usage] of run.providers) {
+        addUsage(providers[id] ??= emptyUsage(), usage)
+        addUsage(group, usage)
         count += usage.starts
       }
       starts += count
@@ -91,7 +123,7 @@ export function createReviewBudget() {
       else
         wouldDefer++
     }
-    return { limit, starts, startsThatFit, runs: runs.size, wouldDefer, truncated, providers }
+    return { limit, starts, startsThatFit, runs: runs.size, wouldDefer, truncated, providers, byRevision }
   }
 
   return { track, preview }
