@@ -3562,6 +3562,7 @@ describe('incomplete required security pass fails closed', () => {
     const repoDir = await makeStrictPulldRepo()
     let lastJobId = ''
     let jobCount = 0
+    const reviewRuns: unknown[] = []
     const postedComments: string[] = []
     const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
 
@@ -3570,7 +3571,8 @@ describe('incomplete required security pass fails closed', () => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = (init?.method ?? 'GET').toUpperCase()
       if (method === 'POST' && url.endsWith('/v1/jobs')) {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string, metadata?: { reviewRunId?: string } }
+        reviewRuns.push(body.metadata?.reviewRunId ?? body.id)
         lastJobId = body.id
         jobCount += 1
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
@@ -3685,6 +3687,7 @@ describe('incomplete required security pass fails closed', () => {
 
     expect(res._tag).toBe('Ok')
     expect(jobCount).toBe(2)
+    expect(reviewRuns[0]).toBe(reviewRuns[1])
     expect(postedComments).toHaveLength(1)
     expect(postedComments[0]).toContain('JWT signature check skipped for alg none')
     expect(postedComments[0]).not.toContain('Ready')

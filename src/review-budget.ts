@@ -1,0 +1,98 @@
+import type { AgentDriver, DriverRunContext, DriverTurnResult } from './drivers/types.ts'
+import type { ConcreteAgentBackend } from './protocol.ts'
+import type { Result } from './types.ts'
+
+const MAX_RUNS = 1000
+
+function emptyUsage() {
+  return { starts: 0, missingUsage: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
+}
+
+type ProviderUsage = ReturnType<typeof emptyUsage>
+
+export interface ReviewBudgetPreview {
+  limit: number
+  starts: number
+  startsThatFit: number
+  runs: number
+  wouldDefer: number
+  truncated: boolean
+  providers: Record<string, ProviderUsage>
+}
+
+export function createReviewBudget() {
+  const runs = new Map<string, Map<ConcreteAgentBackend, ProviderUsage>>()
+  let truncated = false
+
+  // Correlation is advisory. No routing or permission decision uses job metadata.
+  async function observe(id: ConcreteAgentBackend, ctx: DriverRunContext, start: () => Promise<Result<DriverTurnResult>>) {
+    const { job } = ctx
+    const parent = job.metadata?.reviewRunId
+    const runId = typeof parent === 'string' && /^[\w.-]{1,128}$/.test(parent) ? parent : undefined
+    if (job.trigger !== 'pr_review' && !(job.trigger === 'repair' && runId))
+      return start()
+
+    const { owner, name, prNumber, headSha } = job.repo
+    const key = JSON.stringify([owner, name, prNumber, headSha, runId ?? job.id])
+    let run = runs.get(key)
+    if (!run) {
+      if (runs.size >= MAX_RUNS) {
+        // Keep the first runs so late follow-ups cannot lose their earlier starts.
+        truncated = true
+        return start()
+      }
+      run = new Map()
+      runs.set(key, run)
+    }
+    const usage = run.get(id) ?? emptyUsage()
+    run.set(id, usage)
+    usage.starts++
+    // A cancelled or interrupted driver might never return a report.
+    usage.missingUsage++
+    const result = await start()
+    const report = result._tag === 'Ok' ? result.value.usage : result.error.usage
+    if (report) {
+      usage.missingUsage--
+      usage.inputTokens += report.inputTokens
+      usage.cachedInputTokens += report.cachedInputTokens ?? 0
+      usage.outputTokens += report.outputTokens
+    }
+    return result
+  }
+
+  function track(driver: AgentDriver): AgentDriver {
+    return {
+      id: driver.id,
+      probe: signal => driver.probe(signal),
+      run: ctx => observe(driver.id, ctx, () => driver.run(ctx)),
+      resume: (ctx, sessionId, feedback) => observe(driver.id, ctx, () => driver.resume(ctx, sessionId, feedback)),
+    }
+  }
+
+  function preview(limit: number): ReviewBudgetPreview {
+    let starts = 0
+    let startsThatFit = 0
+    let wouldDefer = 0
+    const providers: Record<string, ProviderUsage> = {}
+    for (const run of runs.values()) {
+      let count = 0
+      for (const [id, usage] of run) {
+        const totals = providers[id] ??= emptyUsage()
+        totals.starts += usage.starts
+        totals.missingUsage += usage.missingUsage
+        totals.inputTokens += usage.inputTokens
+        totals.cachedInputTokens += usage.cachedInputTokens
+        totals.outputTokens += usage.outputTokens
+        count += usage.starts
+      }
+      starts += count
+      if (startsThatFit + count <= limit)
+        startsThatFit += count
+      else
+        wouldDefer++
+    }
+    return { limit, starts, startsThatFit, runs: runs.size, wouldDefer, truncated, providers }
+  }
+
+  return { track, preview }
+}

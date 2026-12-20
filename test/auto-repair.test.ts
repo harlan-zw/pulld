@@ -694,6 +694,7 @@ describe('runAction automatic repair handoff integration', () => {
       const reviewJob = submittedJobs[0]!
       const repairJob = submittedJobs[1]!
       expect(reviewJob.id).not.toBe(repairJob.id)
+      expect(repairJob.metadata).toMatchObject({ reviewRunId: reviewJob.id })
       expect(reviewJob.trigger).toBe('pr_review')
       expect(reviewJob.allowedOutputs).toEqual(['post_review', 'comment'])
       expect(reviewJob.allowedOutputs).not.toContain('propose_patch')
