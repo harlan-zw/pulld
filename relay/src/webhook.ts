@@ -906,6 +906,7 @@ export async function verifyLivePullRequestHead(options: {
   repo: string
   prNumber: number
   expectedHeadSha: string
+  expectedBase?: { ref: string, sha: string }
   appAuth: GitHubAppAuth
   /** Optional synthetic merge commit SHA (from GitHub Actions `pull_request` OIDC `sha` claim). */
   mergeCommitSha?: string
@@ -968,8 +969,13 @@ export async function verifyLivePullRequestHead(options: {
     : undefined
   if (!liveHeadSha)
     return ok({ matches: false, ...(state !== undefined ? { state } : {}) })
+  const base = githubObject(prObj?.base)
+  const baseMatches = !options.expectedBase || (
+    base?.ref === options.expectedBase.ref
+    && typeof base.sha === 'string' && base.sha.toLowerCase() === options.expectedBase.sha.toLowerCase()
+  )
   return ok({
-    matches: liveHeadSha === expectedLower,
+    matches: liveHeadSha === expectedLower && baseMatches,
     liveHeadSha,
     ...(state !== undefined ? { state } : {}),
   })
