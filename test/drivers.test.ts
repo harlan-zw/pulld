@@ -31,6 +31,7 @@ import {
   parseJobSpec,
   parseSafeOutputProposal,
 } from '../src/protocol.ts'
+import { createReviewBudget } from '../src/review-budget.ts'
 import { err, ok } from '../src/types.ts'
 
 interface SpawnCall {
@@ -183,6 +184,30 @@ const VERIFY_FEEDBACK: VerifyFeedback = {
   passed: false,
   outputTail: 'FAIL test/foo.test.ts: expected 2 to equal 3',
 }
+
+it('counts late resumes of sampled reviews after the budget sample fills', async () => {
+  const budget = createReviewBudget()
+  const start = vi.fn(async () => ok({ finalText: 'Complete', proposals: [] }))
+  const driver = budget.track({
+    id: 'claude',
+    probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+    run: start,
+    resume: start,
+  })
+  const { ctx } = makeContext({ job: makeJob({ id: 'first', trigger: 'pr_review' }) })
+  await driver.run(ctx)
+  for (let i = 0; i < 1000; i++)
+    await driver.run({ ...ctx, job: { ...ctx.job, id: `next-${i}` } })
+  await driver.resume(ctx, 'session', VERIFY_FEEDBACK)
+  expect(start).toHaveBeenCalledTimes(1002)
+  expect(budget.preview(1000)).toMatchObject({
+    truncated: true,
+    runs: 1000,
+    starts: 1001,
+    wouldDefer: 1,
+    startsThatFit: 1000,
+  })
+})
 
 describe('proposals & prompts', () => {
   it('builds an agnostic system prompt with untrusted-data boundary and allowed output schemas', () => {

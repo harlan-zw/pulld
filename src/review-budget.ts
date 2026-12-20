@@ -37,8 +37,9 @@ export function createReviewBudget() {
     let run = runs.get(key)
     if (!run) {
       if (runs.size >= MAX_RUNS) {
-        runs.delete(runs.keys().next().value!)
+        // Keep the first runs so late follow-ups cannot lose their earlier starts.
         truncated = true
+        return start()
       }
       run = new Map()
       runs.set(key, run)

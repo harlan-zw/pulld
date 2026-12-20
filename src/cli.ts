@@ -210,7 +210,7 @@ function formatDaemonStatusCard(
       lines.push(`Review budget preview · ${budget.starts} provider starts across ${budget.runs} runs on this daemon`)
       lines.push(`Starts that fit: ${budget.startsThatFit}/${budget.limit} · Runs that would wait: ${budget.wouldDefer} · No jobs changed`)
       if (budget.truncated)
-        lines.push('This sample excludes older runs.')
+        lines.push('This sample includes only the first 1,000 runs since startup.')
       for (const [id, report] of Object.entries(budget.providers)) {
         lines.push(`  ${id} · ${report.starts} starts · ${report.inputTokens} in / ${report.outputTokens} out reported · ${report.missingUsage} missing usage`)
       }
