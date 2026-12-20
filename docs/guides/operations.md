@@ -22,6 +22,11 @@ Check `review-retryable` before requesting a new review on the latest commit.
 If either pass exhausts available agent provider capacity, the action reports `provider_capacity`.
 The check still fails. Wait for capacity before requesting a new review.
 
+When a security pass runs, the check and action summary show whether it introduced a review blocker.
+The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
+An explicit change request can introduce a blocker without a finding. An advisory finding alone cannot.
+Count completed passes separately from incomplete attempts. The repository's merge rules still apply.
+
 For a pull request workflow with a reusable job called `review`, use this condition on a downstream job.
 
 ```yaml

@@ -3382,6 +3382,8 @@ describe('incomplete required security pass fails closed', () => {
     expect(threadResolveAttempted).toBe(false)
     const finalStatusComment = patchedComments.at(-1) ?? ''
     const title = primary ? 'Review incomplete' : 'Security pass incomplete'
+    if (res._tag === 'Ok')
+      expect(res.value.followUpUsage?.security?.blockingOutcome).toBe(primary ? undefined : 'incomplete')
     expect(finalStatusComment).toContain(title)
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(finalStatusComment).not.toContain('Ready')
@@ -3389,6 +3391,8 @@ describe('incomplete required security pass fails closed', () => {
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
     expect(finalCheck?.title).toBe(title)
+    if (!primary)
+      expect(finalCheck?.summary).toContain('Security pass incomplete')
     if (reason === 'partial_review')
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
@@ -3602,7 +3606,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.at(-1)?.title).toBe('Security pass incomplete')
   })
 
-  it('publishes only one canonical post_review with merged security findings when primary review emits duplicate reviews', async () => {
+  it.each(['blocker', 'veto', 'clean'] as const)('reports the security pass outcome after merging duplicate reviews (%s)', async (outcome) => {
     const repoDir = await makeStrictPulldRepo()
     let lastJobId = ''
     let jobCount = 0
@@ -3708,18 +3712,20 @@ describe('incomplete required security pass fails closed', () => {
               proposal: {
                 type: 'post_review',
                 prNumber: 9,
-                event: 'COMMENT',
+                event: outcome === 'veto' ? 'REQUEST_CHANGES' : 'COMMENT',
                 body: '',
                 comments: [],
-                findings: [{
-                  summary: 'JWT signature check skipped for alg none',
-                  proof: 'verifyToken accepts unsigned tokens when header.alg is none.',
-                  fix: 'Pin allowed asymmetric algorithms before verification.',
-                  severity: 'critical',
-                  confidence: 98,
-                  path: 'src/auth/verify.ts',
-                  line: 12,
-                }],
+                findings: outcome !== 'blocker'
+                  ? []
+                  : [{
+                      summary: 'JWT signature check skipped for alg none',
+                      proof: 'verifyToken accepts unsigned tokens when header.alg is none.',
+                      fix: 'Pin allowed asymmetric algorithms before verification.',
+                      severity: 'critical',
+                      confidence: 98,
+                      path: 'src/auth/verify.ts',
+                      line: 12,
+                    }],
               },
             })
             emit(3, { type: 'job.completed', status: 'succeeded', usage: { inputTokens: 300, cachedInputTokens: 200, outputTokens: 50, costUsd: null } })
@@ -3733,12 +3739,23 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCount).toBe(2)
     expect(reviewRuns[0]).toBe(reviewRuns[1])
     expect(postedComments).toHaveLength(1)
+    const summary = completedCheckRuns.at(-1)?.summary
+    expect(res).toMatchObject({ value: { followUpUsage: { security: { blockingOutcome: outcome === 'clean' ? 'unchanged' : 'introduced' } } } })
+    if (outcome === 'clean') {
+      expect(summary).toContain('Security pass added no review blocker')
+      return
+    }
+    expect(summary).toContain('Security pass introduced a review blocker')
+    if (outcome === 'veto') {
+      expect(res).toMatchObject({ value: { shouldFail: true } })
+      expect(completedCheckRuns.at(-1)?.conclusion).toBe('failure')
+      return
+    }
     expect(postedComments[0]).toContain('JWT signature check skipped for alg none')
     expect(postedComments[0]).not.toContain('Ready')
     expect(res).toMatchObject({ value: { shouldFail: false } })
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
     expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
-    const summary = completedCheckRuns.at(-1)?.summary
     expect(summary).toContain('Primary · claude · 100 in / 20 out')
     expect(summary).toContain('Security · claude · 300 in / 50 out')
     expect(summary).toContain('200 cached')

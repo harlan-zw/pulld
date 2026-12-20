@@ -365,7 +365,15 @@ export function parseDeferredCompletionMessage(message: string | undefined): Def
   return { reason, summary }
 }
 
-type FollowUpUsage = Partial<Record<'security' | 'repair', { backend?: ConcreteAgentBackend, usage?: Usage }>>
+interface JobUsage {
+  backend?: ConcreteAgentBackend
+  usage?: Usage
+}
+
+interface FollowUpUsage {
+  security?: JobUsage & { blockingOutcome: 'introduced' | 'unchanged' | 'incomplete' }
+  repair?: JobUsage
+}
 
 export interface ActionRunResult {
   review?: ReviewReport
@@ -628,6 +636,14 @@ function reviewUsageLines(primary: string | undefined, usage: Usage | undefined,
     jobs.push({ label: label === 'security' ? 'Security' : 'Repair', backend: job.backend, usage: job.usage })
   const lines = jobs.map(job =>
     [job.label, job.backend, job.usage ? formatUsage(job.usage) : 'Usage unavailable'].filter(Boolean).join(' · '))
+  if (followUps.security) {
+    const descriptions = {
+      introduced: 'Security pass introduced a review blocker',
+      unchanged: 'Security pass added no review blocker',
+      incomplete: 'Security pass incomplete',
+    }
+    lines.push(descriptions[followUps.security.blockingOutcome])
+  }
   const reports = jobs.flatMap(job => job.usage ?? [])
   if (reports.length === jobs.length) {
     const input = reports.reduce((sum, report) => sum + report.inputTokens, 0)
@@ -5121,7 +5137,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           onLog: log,
           ...(options.signal ? { signal: options.signal } : {}),
         }, generated?.diff ? { diff: generated.diff } : undefined, securityInputs)
-        followUpUsage.security = reportedJobUsage(securityRes)
+        followUpUsage.security = { ...reportedJobUsage(securityRes), blockingOutcome: 'incomplete' }
         if (securityRes._tag === 'Err') {
           securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -5170,8 +5186,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             if (idx >= 0)
               finalProposals[idx] = merged
             postReviewProposal = merged
-            if (matchingSecReview.findings.length > 0)
-              log(`[pulld] system: Dedicated security pass merged ${matchingSecReview.findings.length} finding(s) before governance and auto-merge.`)
+            followUpUsage.security.blockingOutcome = hasBlockingReviewOutcome([merged], dismissedFingerprints) ? 'introduced' : 'unchanged'
           }
         }
       }
