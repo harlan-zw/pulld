@@ -237,6 +237,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         sessionId = parsed.session_id.trim()
 
       if (parsed.type === 'assistant' && isPlainObject(parsed.message) && Array.isArray(parsed.message.content)) {
+        // Claude sends quota notices as synthetic assistant text before the final result.
+        if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
+          isError = true
+          errorLines.push('Claude rate limit')
+          return
+        }
         const message: string[] = []
         for (const block of parsed.message.content) {
           if (!isPlainObject(block) || typeof block.type !== 'string')
