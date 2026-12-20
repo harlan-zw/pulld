@@ -844,18 +844,17 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       config = { ...config, policy: policyRes.value }
     }
 
-    const baseline = parsedEval.value.baselineRecall !== undefined || parsedEval.value.baselineNoise !== undefined
-      ? {
-          incidentRecall: parsedEval.value.baselineRecall ?? 0.8,
-          cleanNoiseRate: parsedEval.value.baselineNoise ?? 0.25,
-          zeroHumanPrecision: 0.95,
-        }
-      : undefined
+    const { baselineRecall, baselineNoise, baselinePrecision } = parsedEval.value
+    const baseline = {
+      ...(baselineRecall !== undefined ? { incidentRecall: baselineRecall } : {}),
+      ...(baselineNoise !== undefined ? { cleanNoiseRate: baselineNoise } : {}),
+      ...(baselinePrecision !== undefined ? { zeroHumanPrecision: baselinePrecision } : {}),
+    }
 
     const summary = await runEvalReplay({
       fixtures: loadedFixtures.value,
       config,
-      ...(baseline ? { baseline } : {}),
+      ...(Object.keys(baseline).length ? { baseline } : {}),
     })
 
     if (parsedEval.value.json) {
@@ -871,12 +870,19 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         `Clean cases held for review: ${noise} (${summary.cleanFlagged}/${summary.cleanCases})`,
         `Clean share of allowed cases: ${precision}`,
       ].join('\n')}\n`)
-      if (summary.baselineDiff?.regressed) {
+      if (summary.baselineDiff) {
+        const missing = {
+          incidentRecall: 'Cannot check recall. Add at least one incident, revert or follow-up fix.',
+          cleanNoiseRate: 'Cannot check noise. Add at least one clean case.',
+          zeroHumanPrecision: 'Cannot check precision. The policy must allow at least one case.',
+        }
+        for (const metric of summary.baselineDiff.insufficient)
+          stdout(`  ${missing[metric]}\n`)
         for (const reason of summary.baselineDiff.reasons)
           stdout(`  REGRESSION: ${reason}\n`)
       }
     }
-    return summary.baselineDiff?.regressed ? 1 : 0
+    return summary.baselineDiff?.regressed || summary.baselineDiff?.insufficient.length ? 1 : 0
   }
 
   if (args[0] === 'digest') {

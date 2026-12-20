@@ -2,8 +2,7 @@ import type { AutomationContext, AutomationScriptReturn } from '../automation.ts
 import type { OutcomeRecord } from '../outcomes.ts'
 import type { TrustedStateAuthorOptions } from '../publisher/types.ts'
 import { createHash } from 'node:crypto'
-import { detectFixForwardTarget, detectRevertTarget } from '../finding-scope.ts'
-import { computeDxFunnelMetrics, evaluateOutcomeCircuitBreaker, renderOutcomeHealthSection } from '../outcomes.ts'
+import { computeDxFunnelMetrics, evaluateOutcomeCircuitBreaker, linkMergedChanges, renderOutcomeHealthSection } from '../outcomes.ts'
 import { isTrustedStateAuthor } from '../publisher/types.ts'
 import { extractDismissedFingerprints } from '../review-format.ts'
 
@@ -209,7 +208,6 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
   const cutoffMs = nowMs - windowDays * DAY_MS
   const cutoffIso = new Date(cutoffMs).toISOString()
   const repoPath = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
-  const repoLower = `${repo.owner}/${repo.name}`.toLowerCase()
 
   interface MergedPrItem {
     number: number
@@ -219,6 +217,7 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
     mergeCommitSha: string
     createdAt?: string
     mergedAt: string
+    mergedMs: number
     autoMerged: boolean
   }
 
@@ -263,43 +262,12 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
       mergeCommitSha: typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha.trim().toLowerCase() : '',
       ...(typeof pr.created_at === 'string' ? { createdAt: pr.created_at } : {}),
       mergedAt: pr.merged_at,
+      mergedMs,
       autoMerged: pr.auto_merge !== null && pr.auto_merge !== undefined,
     })
   }
 
-  const matchTargetPrByCommit = (commitSha: string | undefined): number | undefined => {
-    const prefix = commitSha?.trim().toLowerCase()
-    if (!prefix || prefix.length < 7)
-      return undefined
-    const matched = merged.find(pr =>
-      (pr.mergeCommitSha.length >= prefix.length && pr.mergeCommitSha.startsWith(prefix))
-      || (pr.headSha.length >= prefix.length && pr.headSha.startsWith(prefix)),
-    )
-    return matched?.number
-  }
-
-  const revertedTargets = new Map<number, number>()
-  const fixForwardTargets = new Map<number, number>()
-  for (const pr of merged) {
-    const rev = detectRevertTarget(pr.title, pr.body)
-    if (rev !== null) {
-      if (rev.targetRepo && rev.targetRepo.trim().toLowerCase() !== repoLower)
-        continue
-      const targetPr = rev.targetPrNumber ?? matchTargetPrByCommit(rev.targetSha)
-      if (targetPr !== undefined)
-        revertedTargets.set(targetPr, pr.number)
-      continue
-    }
-    const fix = detectFixForwardTarget(pr.title, pr.body)
-    if (fix !== null) {
-      if (fix.targetRepo && fix.targetRepo.trim().toLowerCase() !== repoLower)
-        continue
-      const targetPr = fix.targetPrNumber ?? matchTargetPrByCommit(fix.targetSha)
-      if (targetPr !== undefined)
-        fixForwardTargets.set(targetPr, pr.number)
-    }
-  }
-
+  const { revertedTargets, fixForwardTargets } = linkMergedChanges(ctx.repository, merged)
   const records: OutcomeRecord[] = []
   const escapes: EvalEscapeSignal[] = []
   for (const pr of merged) {

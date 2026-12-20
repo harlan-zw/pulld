@@ -8,8 +8,8 @@ import evalReview, {
   computeEvalReviewFingerprint,
   extractEvalDismissedSignals,
 } from '../src/automations/eval-review.ts'
-import { resolveBuiltinAutomation } from '../src/automations/index.ts'
-import { collectEvalFixturesFromGitHub, parseEvalFixturesJsonl, serializeEvalFixturesJsonl } from '../src/eval.ts'
+import { evalReviewAutomation, resolveBuiltinAutomation } from '../src/automations/index.ts'
+import { collectEvalFixturesFromGitHub, parseEvalFixturesJsonl, runEvalReplay, serializeEvalFixturesJsonl } from '../src/index.ts'
 
 function makeStateIssue(body: string, updatedAt = new Date().toISOString()): StateIssueContext {
   return {
@@ -48,6 +48,79 @@ function makeCtx(overrides: {
 }
 
 describe('eval-review automation and dismissal-aware fixtures', () => {
+  const earlier = new Date(Date.now() - 60_000).toISOString()
+
+  it('includes protected files from later pages and refuses a truncated file list', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-eval-files-'))
+    const collect = (next: string) => collectEvalFixturesFromGitHub({
+      repo: 'acme/app',
+      outFile: join(dir, 'history.jsonl'),
+      includeDismissals: false,
+      token: 'tok',
+      fetch: async (url) => {
+        if (String(url).includes('/pulls?'))
+          return Response.json([{ number: 1, title: 'Update docs', merged_at: earlier }])
+        if (String(url).endsWith('&page=2'))
+          return Response.json([{ filename: '.github/workflows/check.yml', additions: 1 }])
+        return Response.json([{ filename: 'README.md', additions: 1 }], { headers: { link: `<${next}>; rel="next"` } })
+      },
+    })
+    try {
+      const result = await collect('https://api.github.com/repos/acme/app/pulls/1/files?per_page=100&page=2')
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      expect((await runEvalReplay({ fixtures: result.value.fixtures })).cleanFlagged).toBe(1)
+      expect(await collect('https://other.example/files')).toMatchObject({ _tag: 'Err' })
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('links only earlier local changes by PR number or unique commit in both replay and monitoring', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-eval-links-'))
+    const now = new Date().toISOString()
+    const history = [
+      { number: 10, body: 'Reverts other/repo#1', merged_at: now },
+      { number: 9, body: 'This reverts commit a123456.', merged_at: now },
+      { number: 8, body: 'Fixes regression from commit b123456', merged_at: now },
+      { number: 7, body: 'This reverts commit c123456.', merged_at: now },
+      { number: 6, body: 'Fixes regression from #1', merged_at: earlier },
+      { number: 5, merge_commit_sha: 'c1234560', merged_at: earlier },
+      { number: 4, merge_commit_sha: 'c1234561', merged_at: earlier },
+      { number: 3, head: { sha: 'b1234567' }, merged_at: earlier },
+      { number: 2, merge_commit_sha: 'a1234567', merged_at: earlier },
+      { number: 1, merged_at: now },
+    ].map(pr => ({ title: 'Update', ...pr }))
+    try {
+      const result = await collectEvalFixturesFromGitHub({
+        repo: 'acme/app',
+        outFile: join(dir, 'history.jsonl'),
+        token: 'tok',
+        fetch: async url => Response.json(String(url).includes('/pulls?') ? history : []),
+      })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      expect(result.value.fixtures.map(f => [f.prNumber, f.label, f.linkedTargetPr])).toEqual([
+        [2, 'reverted', 9],
+        [3, 'fix_forward', 8],
+        [5, 'clean', undefined],
+        [4, 'clean', undefined],
+        [1, 'clean', undefined],
+      ])
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+    const decision = await evalReviewAutomation.default(makeCtx({
+      ghJson: async args => args[1]?.includes('/pulls?') ? history : [],
+    }))
+    expect(decision).toMatchObject({ context: { escapes: [
+      { prNumber: 3, outcome: 'fix_forward', remedialPrNumber: 8 },
+      { prNumber: 2, outcome: 'reverted', remedialPrNumber: 9 },
+    ] } })
+  })
+
   it('harvests trusted dismissed finding markers into eval fixtures and preserves them across JSONL round-trip', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-eval-dismiss-'))
     const fp = 'a'.repeat(64)
@@ -154,8 +227,8 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
             number: 21,
             title: 'feat: cache layer',
             body: '',
-            created_at: now,
-            merged_at: now,
+            created_at: earlier,
+            merged_at: earlier,
             auto_merge: { enabled_by: { login: 'pulld-app[bot]' } },
             head: { sha: 'e'.repeat(40) },
           },
@@ -178,7 +251,7 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
         title: 'feat: cache layer',
         outcome: 'reverted',
         autoMerged: true,
-        mergedAt: now,
+        mergedAt: earlier,
         remedialPrNumber: 22,
       }],
       dismissals: [],
@@ -228,9 +301,9 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
               number: 30,
               title: 'feat: router',
               body: '',
-              created_at: now,
+              created_at: earlier,
               updated_at: now,
-              merged_at: now,
+              merged_at: earlier,
               auto_merge: null,
               head: { sha: 'e'.repeat(40) },
               merge_commit_sha: mergeSha,
@@ -303,9 +376,9 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
               number: 60,
               title: 'feat: payment webhook',
               body: '',
-              created_at: now,
+              created_at: earlier,
               updated_at: now,
-              merged_at: now,
+              merged_at: earlier,
               auto_merge: { enabled_by: { login: 'bot' } },
               head: { sha: 'a'.repeat(40) },
               merge_commit_sha: 'b'.repeat(40),

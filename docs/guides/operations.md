@@ -168,4 +168,43 @@ Check the warnings before acting on the queue.
 **Auto-merge recorded** counts PRs where GitHub recorded an auto-merge request. A person may have approved them.
 Merge and approval times start when the PR opened. Approval timing includes only PRs with usable approval timestamps.
 
+### Compare review decisions with later fixes
+
+Preview the last 30 days without posting an issue.
+
+```bash
+pulld digest --repos owner/repo --outcomes --outcome-window-days 30 --dry-run
+```
+
+With `classifierMode: observe`, compare each suggested risk change with later reverts and follow-up fixes.
+The digest counts only trusted overviews that identify the merged PR head.
+Both the original PR and the fix must fall within the window.
+Missing links and recent merges can hide problems. Check the sample size before changing policy.
+
+### Check a policy against past PRs
+
+From the repository checkout, save one sample and reuse it across policy changes.
+
+```bash
+pulld eval collect --repo owner/repo
+pulld eval run --repo owner/repo
+pulld eval run --repo owner/repo --baseline-recall 0.8 --baseline-noise 0.2 --baseline-precision 0.95
+```
+
+Replace the example rates with your first run's rates.
+Replay checks which changes the policy holds for review. It never calls an agent provider.
+Review the labels before relying on them. A clean sample can include an unreported defect.
+
+Only the baselines you specify apply.
+Recall needs a known incident, revert or follow-up fix. Noise needs a clean case.
+Precision measures the clean share of cases the policy allows. It needs at least one allowed case.
+The command exits with code 1 when any of these conditions apply.
+
+- Recall falls by more than two percentage points.
+- Noise rises by more than five percentage points.
+- Precision falls below the specified minimum.
+- A requested metric lacks cases.
+
+With `--json`, check `baselineDiff.insufficient` for missing samples and `baselineDiff.regressed` for measured regressions.
+
 See [examples/workflows/pulld-fleet-digest.yml](../../examples/workflows/pulld-fleet-digest.yml) and [examples/workflows/pulld-fleet-automations.yml](../../examples/workflows/pulld-fleet-automations.yml) to automate daily digests and weekly fleet runs.
