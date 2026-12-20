@@ -1059,6 +1059,39 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(req4.headers.get('retry-after')).toBeTruthy()
   })
 
+  it('aborts a pending fallback request when the relay cancels its job', async () => {
+    let signal: AbortSignal | null | undefined
+    let finish!: (response: Response) => void
+    const response = new Promise<Response>((resolve) => {
+      finish = resolve
+    })
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      signal = init?.signal
+      return response
+    })
+    const h = await createDoHarness({
+      PULLD_FALLBACK_API_KEY: 'sk-ant-test-fallback',
+      PULLD_FALLBACK_PROVIDER: 'anthropic',
+      PULLD_FALLBACK_MODEL: 'claude-sonnet-4-5',
+    })
+    const headers = { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' }
+    const started = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_cancel_fallback',
+        allowedOutputs: ['post_review'],
+        metadata: { prDiff: 'diff --git a/file.ts b/file.ts\n+hello\n' },
+      })),
+    })
+    expect(await started.json()).toMatchObject({ fallback: true })
+    const cancelled = await h.fetch('/v1/jobs/job_cancel_fallback/cancel', { method: 'POST', headers })
+    finish(new Response(null, { status: 503 }))
+    await h.flushWaitUntil()
+    expect(await cancelled.json()).toMatchObject({ state: 'cancelled' })
+    expect(signal?.aborted).toBe(true)
+  })
+
   it('executes eligible read-only jobs on BYO API-key sleep fallback when 0 workers are online, includes framed diff and rules, fails closed without prDiff, and skips propose_patch jobs', async () => {
     let apiCalls = 0
     let lastUserPrompt = ''
@@ -3095,7 +3128,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       drivers: [{ kind: 'claude', id: 'claude', ready: true }],
     })
 
-    const sendWh = async (delivery: string, prNumber: number, headSha: string) => {
+    const sendWh = async (delivery: string, prNumber: number, headSha: string, harness = h) => {
       const body = JSON.stringify({
         action: 'synchronize',
         installation: { id: 999 },
@@ -3108,7 +3141,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
         },
       })
-      return h.fetch('/webhooks/github', {
+      return harness.fetch('/webhooks/github', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -3187,6 +3220,24 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job72v1.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
     expect(pr72Comments).toHaveLength(0)
+
+    const offline = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    for (const head of ['a', 'b', 'c']) {
+      livePr72Head = head.repeat(40)
+      expect((await sendWh(`queued-${head}`, 72, livePr72Head, offline)).status).toBe(202)
+      await offline.flushWaitUntil()
+    }
+    offline.getDo().hibernate()
+    const reconnected = await offline.connectDaemon({
+      daemonId: 'daemon-reconnected',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    expect(reconnected.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.repo.headSha)).toEqual([livePr72Head])
 
     // Finding 7 (Round 3): Multi-tenant workflow_dispatch OIDC verifies PR headSha separately from workflow sha
     const mt = await createDoHarness({
@@ -3741,7 +3792,26 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     const pr102First = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r5-pr102-a')!
     const firstCheckId = String(pr102First.job.metadata?.checkRunId)
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr102First.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r5-1', backend: 'claude' } })
 
+    // The old result is still being verified when a newer push cancels its job.
+    let resume!: () => void
+    const paused = new Promise<void>((resolve) => {
+      resume = resolve
+    })
+    const digest = crypto.subtle.digest.bind(crypto.subtle)
+    const pending = vi.spyOn(crypto.subtle, 'digest').mockImplementationOnce(async (algorithm, data) => {
+      await paused
+      return digest(algorithm, data)
+    })
+    const oldCompletion = daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: pr102First.job.id,
+      assignmentToken: pr102First.snapshotToken,
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    await vi.waitFor(() => expect(pending).toHaveBeenCalled())
+    pending.mockRestore()
     pr102LiveHead = 'c'.repeat(40)
     await sendWh('pull_request', 'deliv-r5-pr102-b', {
       action: 'synchronize',
@@ -3755,10 +3825,13 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
       },
     })
+    resume()
+    await oldCompletion
     expect(checkPatches.find(p => p.id === firstCheckId)?.body).toMatchObject({
       conclusion: 'cancelled',
       output: expect.objectContaining({ title: '⚪ Review superseded' }),
     })
+    expect(daemon.frames().filter(f => f._tag === 'JobCancel').map(f => f.jobId)).toEqual([pr102First.job.id])
 
     // 2. PR #103: 17 distinct touched directories -> incomplete policy coverage withholds Ready & auto-merge
     await sendWh('pull_request', 'deliv-r5-pr103', {

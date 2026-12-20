@@ -985,6 +985,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private readonly licenseCheckout = createLicenseCheckout(this.env)
   private schemaReady = false
   private readonly prPublishChains = new Map<string, Promise<void>>()
+  private readonly fallbackRequests = new Map<string, AbortController>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -1520,21 +1521,7 @@ export class BridgeRelay extends DurableObject<Env> {
       )
       .toArray()
     for (const job of expiredDeadlineJobs) {
-      const reason = 'Job deadline exceeded (daemon unresponsive).'
-      const event = this.appendJobEvent(
-        job,
-        { type: 'job.completed', status: 'failed', message: reason },
-        'failed',
-        job.daemon_id,
-      )
-      this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
-      if (job.daemon_id !== null) {
-        const daemon = this.findDaemonSocket(job.daemon_id)
-        if (daemon)
-          sendDaemonFrame(daemon.socket, { _tag: 'JobCancel', jobId: job.id, reason })
-      }
-      this.cleanupJobAuxTables(job.id)
-      this.maybePublishWebhookJobCompletion(job.id, 'failed', reason)
+      this.stopJob(job, 'failed', 'Job deadline exceeded (daemon unresponsive).')
     }
 
     // 1. Purge expired SQLite snapshots, grants, lazy snapshots, webhook deliveries, and rate limits.
@@ -3858,6 +3845,15 @@ export class BridgeRelay extends DurableObject<Env> {
       await this.scheduleCleanupAlarm(retryAt)
   }
 
+  private currentAssignment(previous: JobRow): JobRow | null {
+    const current = this.getJob(previous.id)
+    if (current?.state !== 'running' || current.daemon_id !== previous.daemon_id
+      || current.assignment_token !== previous.assignment_token || current.assigned_connection_id !== previous.assigned_connection_id) {
+      return null
+    }
+    return current
+  }
+
   private async handleDaemonEvent(
     ws: WebSocket,
     attachment: AuthenticatedDaemonAttachment,
@@ -3865,7 +3861,7 @@ export class BridgeRelay extends DurableObject<Env> {
     payload: JobEventPayload,
     assignmentToken?: string,
   ): Promise<void> {
-    const job = this.getJob(jobId)
+    let job = this.getJob(jobId)
     if (!job) {
       sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Unknown job.', jobId })
       return
@@ -3906,6 +3902,10 @@ export class BridgeRelay extends DurableObject<Env> {
         sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid assignment token for job event.', jobId })
         return
       }
+      // Cancellation or another event can advance the sequence during verification.
+      job = this.currentAssignment(job)
+      if (!job)
+        return
     }
     else if (job.assigned_connection_id !== attachment.connectionId) {
       sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job event requires proof of the active assignment.', jobId })
@@ -4288,6 +4288,31 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
   }
 
+  private stopJob(job: JobRow, status: 'cancelled' | 'failed', reason: string): JobEvent {
+    const jobId = job.id
+    const event = this.appendJobEvent(
+      job,
+      { type: 'job.completed', status, message: reason },
+      status,
+      job.daemon_id,
+    )
+    this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
+
+    const fallback = this.fallbackRequests.get(jobId)
+    if (fallback) {
+      fallback.abort()
+    }
+    else if (job.daemon_id !== null) {
+      const daemon = this.findDaemonSocket(job.daemon_id)
+      if (daemon)
+        sendDaemonFrame(daemon.socket, { _tag: 'JobCancel', jobId, reason })
+    }
+
+    this.cleanupJobAuxTables(jobId)
+    this.maybePublishWebhookJobCompletion(jobId, status, reason)
+    return event
+  }
+
   private async cancelJob(jobId: string, reason: string): Promise<JobState | null> {
     const job = this.getJob(jobId)
     if (!job)
@@ -4295,22 +4320,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (isTerminalState(job.state))
       return job.state
 
-    const event = this.appendJobEvent(
-      job,
-      { type: 'job.completed', status: 'cancelled', message: reason },
-      'cancelled',
-      job.daemon_id,
-    )
-    this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
-
-    if (job.daemon_id !== null) {
-      const daemon = this.findDaemonSocket(job.daemon_id)
-      if (daemon)
-        sendDaemonFrame(daemon.socket, { _tag: 'JobCancel', jobId, reason })
-    }
-
-    this.cleanupJobAuxTables(jobId)
-    this.maybePublishWebhookJobCompletion(jobId, 'cancelled', reason)
+    const event = this.stopJob(job, 'cancelled', reason)
     await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
     const dispatchDeadline = this.dispatchQueuedJobs()
     if (dispatchDeadline !== null)
@@ -4389,26 +4399,28 @@ export class BridgeRelay extends DurableObject<Env> {
         ? 'Daemon disconnected.'
         : 'Daemon restarted without active job.'
       let latestTs = 0
-      for (const job of runningJobs) {
-        if (liveSet.has(job.id)) {
-          if (job.assigned_connection_id === attachment.connectionId)
-            continue
-          const providedToken = activeJobTokens?.[job.id]
-          const provedResume = job.assignment_token !== null
-            && typeof providedToken === 'string'
-            && await timingSafeTokenEqual(providedToken, job.assignment_token)
-          const allowLegacySingleTenantResume = !isMultiTenantMode(this.env)
-            && attachment.tenantOwnerId === undefined
-            && !evictedDuplicate
-            && activeJobTokens === undefined
-          if (provedResume || allowLegacySingleTenantResume) {
-            this.ctx.storage.sql.exec(
-              'UPDATE jobs SET assigned_connection_id = ? WHERE id = ?',
-              attachment.connectionId,
-              job.id,
-            )
-            continue
-          }
+      const allowLegacySingleTenantResume = !isMultiTenantMode(this.env)
+        && attachment.tenantOwnerId === undefined
+        && !evictedDuplicate
+        && activeJobTokens === undefined
+      for (const previous of runningJobs) {
+        const reported = liveSet.has(previous.id)
+        if (reported && previous.assigned_connection_id === attachment.connectionId)
+          continue
+        const providedToken = activeJobTokens?.[previous.id]
+        const provedResume = reported && previous.assignment_token !== null
+          && typeof providedToken === 'string'
+          && await timingSafeTokenEqual(providedToken, previous.assignment_token)
+        const job = this.currentAssignment(previous)
+        if (!job)
+          continue
+        if (reported && (provedResume || allowLegacySingleTenantResume)) {
+          this.ctx.storage.sql.exec(
+            'UPDATE jobs SET assigned_connection_id = ? WHERE id = ?',
+            attachment.connectionId,
+            job.id,
+          )
+          continue
         }
         const failReason = liveSet.has(job.id)
           ? 'Daemon failed assignment proof on reconnect.'
@@ -4631,7 +4643,10 @@ export class BridgeRelay extends DurableObject<Env> {
     this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: claimEvent })
 
     const run = async (): Promise<void> => {
-      const result = await executeFallbackJob({ spec, config })
+      const controller = new AbortController()
+      this.fallbackRequests.set(spec.id, controller)
+      const result = await executeFallbackJob({ spec, config, signal: controller.signal })
+        .finally(() => this.fallbackRequests.delete(spec.id))
       const liveJob = this.getJob(spec.id)
       if (!liveJob || isTerminalState(liveJob.state))
         return
@@ -5636,6 +5651,13 @@ export class BridgeRelay extends DurableObject<Env> {
       )
 
       markProcessed()
+
+      // Stop all displaced jobs before an await can dispatch an older queued revision.
+      for (const prior of supersededPriorReviews) {
+        const job = this.getJob(prior.job_id)
+        if (job && !isTerminalState(job.state))
+          this.stopJob(job, 'cancelled', `Superseded by newer review job ${spec.id}.`)
+      }
 
       if (lazySnapshot)
         await this.scheduleCleanupAlarm(lazySnapshot.expiresAt)
