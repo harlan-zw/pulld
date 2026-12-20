@@ -3209,7 +3209,12 @@ describe('incomplete required security pass fails closed', () => {
     expect(finalCheck?.title).toBe('Review incomplete')
   })
 
-  it.each(['partial_review', 'daemon_offline', 'daemon_busy', 'deferred'])('fails closed and preserves prior findings when the dedicated security pass returns %s', async (reason) => {
+  it.each([
+    ['partial_review', 'status "failed"'],
+    ['daemon_offline', 'No daemon is online'],
+    ['daemon_busy', 'The daemon is busy'],
+    ['deferred', 'The daemon deferred the security pass'],
+  ] as const)('fails closed and preserves prior findings when the dedicated security pass returns %s', async (reason, message) => {
     const repoDir = await makeStrictPulldRepo()
     const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let lastJobId = ''
@@ -3372,6 +3377,8 @@ describe('incomplete required security pass fails closed', () => {
     expect(finalCheck?.title).toBe('Security pass incomplete')
     if (reason === 'partial_review')
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
+    expect(finalCheck?.summary).toContain(message)
+    expect(finalStatusComment).toContain(message)
     expect(finalCheck?.summary).not.toContain('Reported total')
     expect(reviewOutputs(res)).toMatchObject({
       'review-status': 'incomplete',

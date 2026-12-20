@@ -5117,11 +5117,19 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
         else if (securityRes.value.status !== 'succeeded' || securityRes.value.shouldFail) {
           const reason = securityRes.value.neutralReason
-          if (reason === 'daemon_busy' || reason === 'daemon_offline' || reason === 'deferred')
+          if (reason === 'daemon_busy' || reason === 'daemon_offline' || reason === 'deferred') {
             securityCapacityReason = reason
-          securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
-            ? `dedicated security pass ended with status "${securityRes.value.status}"`
-            : `dedicated security pass failed verification${securityRes.value.message ? `: ${securityRes.value.message}` : ''}`
+            securityPassIncompleteReason = {
+              daemon_busy: 'The daemon is busy',
+              daemon_offline: 'No daemon is online',
+              deferred: 'The daemon deferred the security pass',
+            }[reason]
+          }
+          else {
+            securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
+              ? `dedicated security pass ended with status "${securityRes.value.status}"`
+              : `dedicated security pass failed verification${securityRes.value.message ? `: ${securityRes.value.message}` : ''}`
+          }
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
         }
         else {
