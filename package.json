@@ -1,7 +1,7 @@
 {
   "name": "pulldemon",
   "type": "module",
-  "version": "0.27.0",
+  "version": "0.27.1",
   "description": "Review local changes and GitHub pull requests with Pulldemon and your own agent provider.",
   "homepage": "https://pulld.dev",
   "license": "MIT",
