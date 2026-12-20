@@ -1475,6 +1475,8 @@ describe('cli onboard command', () => {
       expect(parsedStart.value.noControlSocket).toBe(true)
     }
 
+    expect(parseCliArguments(['status', '--review-budget', '-1'])._tag).toBe('Err')
+    expect(parseCliArguments(['status', '--review-budget', '1.5'])._tag).toBe('Err')
     const defaultPause = parseCliArguments(['pause'])
     expect(defaultPause._tag).toBe('Ok')
     if (defaultPause._tag === 'Ok' && defaultPause.value._tag === 'Pause')

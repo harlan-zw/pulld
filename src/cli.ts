@@ -205,6 +205,16 @@ function formatDaemonStatusCard(
         }).join(', ')
       : 'none'
     lines.push(`Providers: ${providers}`)
+    if (local.reviewBudget) {
+      const budget = local.reviewBudget
+      lines.push(`Review budget preview · ${budget.starts} provider starts across ${budget.runs} runs on this daemon`)
+      lines.push(`Starts that fit: ${budget.startsThatFit}/${budget.limit} · Runs that would wait: ${budget.wouldDefer} · No jobs changed`)
+      if (budget.truncated)
+        lines.push('This sample excludes older runs.')
+      for (const [id, report] of Object.entries(budget.providers)) {
+        lines.push(`  ${id} · ${report.starts} starts · ${report.inputTokens} in / ${report.outputTokens} out reported · ${report.missingUsage} missing usage`)
+      }
+    }
     lines.push('Lanes:')
     for (const laneName of ['review', 'patch'] as const) {
       const lane = local.lanes[laneName]
@@ -1369,16 +1379,19 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const localRes = await requestControl({
         path: socketPath,
         command: 'status',
-        args: {},
+        args: command.reviewBudget === undefined ? {} : { reviewBudget: command.reviewBudget },
         timeoutMs: 5000,
       })
       if (localRes !== null && localRes._tag === 'Err')
         return emitError(localRes.error, command.json)
 
       const localStatus = localRes !== null ? (localRes.value as unknown as DaemonControlStatus) : null
+      if (command.reviewBudget !== undefined && !localStatus?.reviewBudget)
+        return emitError({ _tag: 'Configuration', message: 'Review budget previews require a running local daemon with preview support.' }, command.json)
+      const localPreview = command.reviewBudget !== undefined && !command.relayUrl
       const needsFallbackProfile = (!command.relayUrl && !env.PULLD_RELAY_URL) || (!localStatus?.pool?.trim() && !env.PULLD_POOL?.trim())
-      const fallbackProfile = needsFallbackProfile ? await loadFallbackProfile(env) : undefined
-      const rawRelayCandidate = (command.relayUrl ?? env.PULLD_RELAY_URL ?? fallbackProfile?.relayUrl ?? '').trim()
+      const fallbackProfile = !localPreview && needsFallbackProfile ? await loadFallbackProfile(env) : undefined
+      const rawRelayCandidate = localPreview ? '' : (command.relayUrl ?? env.PULLD_RELAY_URL ?? fallbackProfile?.relayUrl ?? '').trim()
       const effectivePool = (localStatus?.pool?.trim() || env.PULLD_POOL?.trim() || fallbackProfile?.pool?.trim() || undefined)
 
       let relayInfo: { daemons: DaemonStatus[], jobs: JobSummary[], error?: string } | undefined
