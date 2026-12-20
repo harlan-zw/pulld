@@ -5407,7 +5407,6 @@ export class BridgeRelay extends DurableObject<Env> {
 
       const normalizedEventName = options.eventName.trim().toLowerCase()
       const isRevisionDrivenReview = classified._tag === 'ReviewPr' && normalizedEventName === 'pull_request'
-      const isExplicitReviewRerequest = classified._tag === 'ReviewPr' && normalizedEventName === 'check_run'
 
       if (classified._tag === 'ReviewPr') {
         // Short-circuit BEFORE preparation if a newer webhook delivery has already recorded a review for this PR.
@@ -5486,21 +5485,19 @@ export class BridgeRelay extends DurableObject<Env> {
         markProcessed()
         return
       }
-      let liveHeadMatches = false
+      let supersededPriorReviews: Array<{ job_id: string, check_run_id: number | null }> = []
       if (spec.trigger === 'pr_review' && spec.repo.prNumber !== undefined) {
-        // Confirm the incoming review delivery still targets the live PR head before superseding
-        // any existing review job, so an older delayed delivery can never cancel a newer head's review.
-        const liveHeadCheck = await verifyLivePullRequestHead({
+        // The base can change while the relay prepares the patch and loads repository policy.
+        const revision = await verifyLivePullRequestHead({
           repo: repoFull,
           prNumber: spec.repo.prNumber,
           expectedHeadSha: spec.repo.headSha,
+          ...(baseSha && spec.repo.baseRef ? { expectedBase: { ref: spec.repo.baseRef, sha: baseSha } } : {}),
           appAuth,
           ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
         })
-        liveHeadMatches = liveHeadCheck._tag === 'Ok' && liveHeadCheck.value.matches
-        const isStaleLiveHead = liveHeadCheck._tag === 'Ok'
-          && liveHeadCheck.value.liveHeadSha !== undefined
-          && !liveHeadCheck.value.matches
+        const verified = revision._tag === 'Ok' && revision.value.matches
+        const stale = revision._tag === 'Ok' && revision.value.liveHeadSha !== undefined && !verified
 
         // Re-check delivery order synchronously AFTER all awaits so a newer delivery that arrived
         // while this older delivery was preparing is NEVER superseded or overwritten.
@@ -5515,26 +5512,22 @@ export class BridgeRelay extends DurableObject<Env> {
           )
           .toArray()[0]
 
-        // Revision-driven pull_request deliveries must not duplicate or cancel an active review
-        // already running for the exact same head SHA; explicit re-requests (`check_run.rerequested`
-        // or `@pulld review`) are handled separately and may replay on the live head.
-        const duplicateSameHeadReview = isRevisionDrivenReview && !isExplicitReviewRerequest
-          ? this.ctx.storage.sql
-            .exec<{ job_id: string }>(
-              `SELECT job_id FROM webhook_jobs
-                 WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
-                   AND LOWER(head_sha) = ? AND job_id != ? AND published = 0
-                   AND publish_state IN ('pending', 'publishing')
-                 LIMIT 1`,
-              repoFull.toLowerCase(),
-              spec.repo.prNumber,
-              spec.repo.headSha.trim().toLowerCase(),
-              spec.id,
-            )
-            .toArray()[0]
-          : undefined
-
-        if (isStaleLiveHead || newerRecordedReview !== undefined || duplicateSameHeadReview !== undefined) {
+        const supersedeFilterSql = `WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
+               AND delivery_seq < ? AND job_id != ?
+               AND published = 0 AND publish_state IN ('pending', 'publishing')`
+        const supersedeArgs = [repoFull.toLowerCase(), spec.repo.prNumber, options.deliverySeq, spec.id]
+        const priorReviews = this.ctx.storage.sql
+          .exec<Pick<WebhookJobRow, 'job_id' | 'check_run_id' | 'head_sha' | 'base_sha' | 'base_ref'>>(
+            `SELECT job_id, check_run_id, head_sha, base_sha, base_ref FROM webhook_jobs ${supersedeFilterSql}`,
+            ...supersedeArgs,
+          )
+          .toArray()
+        // Explicit review requests may repeat the same revision.
+        const duplicate = isRevisionDrivenReview && priorReviews.some(prior =>
+          prior.head_sha?.toLowerCase() === spec.repo.headSha.toLowerCase()
+          && (!verified || (prior.base_sha?.toLowerCase() === baseSha?.toLowerCase() && prior.base_ref === spec.repo.baseRef)),
+        )
+        if (stale || newerRecordedReview !== undefined || duplicate) {
           if (checkRunId !== undefined) {
             await completeReviewCheckRun({
               repo: repoFull,
@@ -5551,30 +5544,9 @@ export class BridgeRelay extends DurableObject<Env> {
           markProcessed()
           return
         }
-      }
-
-      // Perform supersession UPDATE + new job INSERT synchronously (zero awaits in between)
-      // so concurrent deliveries cannot race or cancel a newer review's Check Run.
-      let supersededPriorReviews: Array<{ job_id: string, check_run_id: number | null }> = []
-      if (spec.trigger === 'pr_review' && spec.repo.prNumber !== undefined && liveHeadMatches) {
-        const supersedeFilterSql = isRevisionDrivenReview
-          ? `WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
-               AND delivery_seq < ? AND job_id != ? AND LOWER(head_sha) != ?
-               AND published = 0 AND publish_state IN ('pending', 'publishing')`
-          : `WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
-               AND delivery_seq < ? AND job_id != ?
-               AND published = 0 AND publish_state IN ('pending', 'publishing')`
-        const supersedeArgs = isRevisionDrivenReview
-          ? [repoFull.toLowerCase(), spec.repo.prNumber, options.deliverySeq, spec.id, spec.repo.headSha.trim().toLowerCase()]
-          : [repoFull.toLowerCase(), spec.repo.prNumber, options.deliverySeq, spec.id]
-
-        supersededPriorReviews = this.ctx.storage.sql
-          .exec<{ job_id: string, check_run_id: number | null }>(
-            `SELECT job_id, check_run_id FROM webhook_jobs ${supersedeFilterSql}`,
-            ...supersedeArgs,
-          )
-          .toArray()
-        if (supersededPriorReviews.length > 0) {
+        // Keep the update and job insertion synchronous so a later delivery cannot interleave.
+        if (verified && priorReviews.length > 0) {
+          supersededPriorReviews = priorReviews
           this.ctx.storage.sql.exec(
             `UPDATE webhook_jobs SET publish_state = 'superseded', next_publish_at = NULL ${supersedeFilterSql}`,
             ...supersedeArgs,

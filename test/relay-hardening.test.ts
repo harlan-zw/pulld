@@ -2985,6 +2985,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     let failPr71Once = true
     let livePr72Head = 'a'.repeat(40)
+    let livePr72Base = { ref: 'main', sha: 'b'.repeat(40) }
+    let baseAfterPreparation: typeof livePr72Base | undefined
     const pr72Comments: string[] = []
     const checkRunPatches: Array<{ id: string, body: unknown }> = []
     let pr70Overview = ''
@@ -3077,11 +3079,13 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
       // PR #72: superseded job test
       if (method === 'GET' && url.pathname.endsWith('/pulls/72')) {
+        const base = livePr72Base
+        livePr72Base = baseAfterPreparation ?? base
         return new Response(JSON.stringify({
           number: 72,
           state: 'open',
           changed_files: 1,
-          base: { ref: 'main', sha: 'b'.repeat(40) },
+          base,
           head: { sha: livePr72Head, repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200 })
       }
@@ -3128,9 +3132,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       drivers: [{ kind: 'claude', id: 'claude', ready: true }],
     })
 
-    const sendWh = async (delivery: string, prNumber: number, headSha: string, harness = h) => {
+    const sendWh = async (delivery: string, prNumber: number, headSha: string, harness = h, action = 'synchronize') => {
       const body = JSON.stringify({
-        action: 'synchronize',
+        action,
         installation: { id: 999 },
         repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
         sender: { login: 'harlan-zw', type: 'User' },
@@ -3138,7 +3142,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           number: prNumber,
           draft: false,
           head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
-          base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ...livePr72Base, repo: { full_name: 'harlan-zw/pulld' } },
         },
       })
       return harness.fetch('/webhooks/github', {
@@ -3238,6 +3242,37 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       drivers: [{ kind: 'claude', id: 'claude', ready: true }],
     })
     expect(reconnected.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.repo.headSha)).toEqual([livePr72Head])
+
+    // A PR can return to review with an unchanged head and a different base.
+    const original = { ref: 'main', sha: 'b'.repeat(40) }
+    const moved = { ...original, sha: 'd'.repeat(40) }
+    for (const [target, finalBase, expected] of [
+      [moved, moved, 'replacement'],
+      [{ ...original, ref: 'Main' }, { ...original, ref: 'Main' }, 'replacement'],
+      [original, original, 'initial'],
+      [moved, original, 'initial'],
+    ] as const) {
+      const queue = await createDoHarness({
+        PULLD_WEBHOOK_SECRET: webhookSecret,
+        PULLD_APP_ID: '12345',
+        PULLD_APP_PRIVATE_KEY: pemKey,
+      })
+      livePr72Base = original
+      baseAfterPreparation = undefined
+      await sendWh('initial', 72, livePr72Head, queue, 'opened')
+      await queue.flushWaitUntil()
+      livePr72Base = target
+      baseAfterPreparation = finalBase
+      await sendWh('replacement', 72, livePr72Head, queue, 'ready_for_review')
+      await queue.flushWaitUntil()
+      queue.getDo().hibernate()
+      const resumed = await queue.connectDaemon({
+        daemonId: 'resumed',
+        maxConcurrency: 4,
+        drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+      })
+      expect(resumed.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.metadata?.deliveryId)).toEqual([expected])
+    }
 
     // Finding 7 (Round 3): Multi-tenant workflow_dispatch OIDC verifies PR headSha separately from workflow sha
     const mt = await createDoHarness({
