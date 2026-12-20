@@ -151,6 +151,31 @@ The JSON field `reviewBudget.providers` shows reported token counts across the e
 Check `missingUsage` before comparing providers. It includes pending starts and starts without a usage report.
 Cached input counts are part of input where providers report them.
 
+Use `reviewBudget.pullRequests` to see how many distinct PRs the budget covers.
+The preview counts PRs by repository and number. Unlinked runs consume starts but do not count as PRs.
+
+- `observed` counts all PRs in the sample.
+- `anyRunFits` counts PRs with at least one run that fits.
+- `lastRunFits` counts PRs whose last observed run fits, including repeat reviews on the same commit.
+
+Runs keep their original start order when a follow-up arrives. The preview does not check GitHub or confirm verdicts.
+For example, 50 PRs each get a second run after all first runs start.
+If only the first 50 runs fit, `anyRunFits` is 50 and `lastRunFits` is zero.
+Increasing the limit can admit a large early run and leave less room for later runs.
+
+Use `reviewBudget.byRevision` to see which changes account for the most starts and tokens.
+
+| Group | What the daemon observed |
+| --- | --- |
+| `firstObserved` | The first run for a pull request in this sample. Earlier reviews may exist. |
+| `newHead` | Another run for that pull request on a commit the sample has not seen for it. |
+| `sameHead` | Another run for that pull request on a previously observed commit. |
+| `unlinked` | No pull request number. |
+
+Linked passes and retries count with their original run, even after another push.
+A repeated head can reflect a changed base or a requested review. Check the reason before skipping work.
+Provider and revision totals describe the same starts. Do not add the two sets of totals.
+
 ## Manage the daemon service
 
 On Linux hosts running [examples/sandbox/pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service):

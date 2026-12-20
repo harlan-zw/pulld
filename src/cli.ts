@@ -209,10 +209,22 @@ function formatDaemonStatusCard(
       const budget = local.reviewBudget
       lines.push(`Review budget preview · ${budget.starts} provider starts across ${budget.runs} runs on this daemon`)
       lines.push(`Starts that fit: ${budget.startsThatFit}/${budget.limit} · Runs that would wait: ${budget.wouldDefer} · No jobs changed`)
+      if (budget.pullRequests) {
+        const { observed, anyRunFits, lastRunFits } = budget.pullRequests
+        lines.push(`PRs observed ${observed} · Any run fits ${anyRunFits} · Last observed run fits ${lastRunFits}`)
+      }
       if (budget.truncated)
         lines.push('This sample includes only the first 1,000 runs since startup.')
       for (const [id, report] of Object.entries(budget.providers)) {
         lines.push(`  ${id} · ${report.starts} starts · ${report.inputTokens} in / ${report.outputTokens} out reported · ${report.missingUsage} missing usage`)
+      }
+      if (budget.byRevision) {
+        const labels = { firstObserved: 'First observed', newHead: 'New head', sameHead: 'Same head', unlinked: 'No PR' }
+        for (const key of Object.keys(labels) as (keyof typeof labels)[]) {
+          const group = budget.byRevision[key]
+          if (group.runs)
+            lines.push(`  ${labels[key]} · ${group.runs} runs · ${group.starts} starts · ${group.inputTokens} in / ${group.outputTokens} out reported · ${group.missingUsage} missing usage`)
+        }
       }
     }
     lines.push('Lanes:')
