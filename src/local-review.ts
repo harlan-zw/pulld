@@ -49,7 +49,6 @@ import {
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
-import { MAX_PROMPT_CHARS } from './protocol.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
@@ -1149,15 +1148,6 @@ async function packMinimalStrippedArchive(input: {
   }
 }
 
-function formatReviewDiff(inlineDiff: string | undefined, limit = MAX_DIFF_CHARS): string {
-  if (inlineDiff === undefined)
-    return 'Review the .pulld-diff.patch file in the workspace context.'
-  const diff = inlineDiff.length > limit
-    ? `${inlineDiff.slice(0, limit)}\n... [diff truncated at ${limit} chars]`
-    : inlineDiff
-  return `Diff:\n\`\`\`diff\n${diff}\n\`\`\``
-}
-
 function buildLocalReviewPrompt(input: {
   targetLabel: string
   prNumber: number
@@ -1170,7 +1160,6 @@ function buildLocalReviewPrompt(input: {
   floor: MergeRiskFloorResult
   rules: readonly { name: string, content: string }[]
   files: readonly PullRequestFile[]
-  inlineDiff: string | undefined
 }): string {
   const sections: string[] = [
     `Review the pull request diff for ${input.targetLabel}.`,
@@ -1215,9 +1204,7 @@ function buildLocalReviewPrompt(input: {
     }
   }
 
-  const headerText = sections.join('\n')
-  const availableDiffBudget = Math.max(4_000, Math.min(MAX_DIFF_CHARS, MAX_PROMPT_CHARS - headerText.length - 512))
-  return `${headerText}\n\n${formatReviewDiff(input.inlineDiff, availableDiffBudget)}`
+  return sections.join('\n')
 }
 
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
@@ -1794,7 +1781,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }))
 
   if (safeDiffText.length > MAX_DIFF_CHARS)
-    changeDataIncompleteReason ??= `Diff exceeded the ${MAX_DIFF_CHARS}-character prompt limit and was truncated.`
+    changeDataIncompleteReason ??= `Diff exceeds the ${MAX_DIFF_CHARS}-character review limit.`
 
   const effectiveClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
     ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
@@ -1825,8 +1812,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (selection._tag === 'Err')
     return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
   const selectedDriver = selection.value
-  // The HTTP driver appends the complete scrubbed patch from the review workspace.
-  const inlineDiff = selectedDriver.id === 'http' ? undefined : safeDiffText
+  // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
     prNumber: driverPrNumber,
@@ -1839,7 +1825,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     floor,
     rules: safeRules,
     files,
-    inlineDiff,
   })
 
   const effectiveModel = model ?? profile.models[selectedDriver.id]
@@ -2022,8 +2007,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             securityPassDecision.prompt,
             '',
             `Emit exactly one structured \`post_review\` proposal inside a \`pulld-proposals\` JSON fence with "prNumber": ${driverPrNumber}, "event": "COMMENT" | "APPROVE" | "REQUEST_CHANGES", and "findings": [...] (empty array if no concrete security vulnerability exists).`,
-            '',
-            formatReviewDiff(inlineDiff),
           ].join('\n')
           const secJob: JobSpec = {
             ...jobSpec,
