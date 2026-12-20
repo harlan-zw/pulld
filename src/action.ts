@@ -23,7 +23,7 @@ import type {
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { ZeroTouchEventInput } from './repo-policy.ts'
-import type { ObserveShadowMarkerState, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
+import type { ObserveShadowMarkerState, RepairLineageState, ReviewCapacityReason, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { ArchitectureStatus, FourAxisClassification, JsonObject, Result, RiskLevel, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -365,13 +365,22 @@ export function parseDeferredCompletionMessage(message: string | undefined): Def
   return { reason, summary }
 }
 
-type FollowUpUsage = Partial<Record<'security' | 'repair', { backend?: ConcreteAgentBackend, usage?: Usage }>>
+interface JobUsage {
+  backend?: ConcreteAgentBackend
+  usage?: Usage
+}
+
+interface FollowUpUsage {
+  security?: JobUsage & { blockingOutcome: 'introduced' | 'unchanged' | 'incomplete' }
+  repair?: JobUsage
+}
 
 export interface ActionRunResult {
   review?: ReviewReport
   jobId: string
   status: JobTerminalStatus | 'neutral'
-  neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op' | 'deferred'
+  neutralReason?: Exclude<ReviewCapacityReason, 'provider_capacity'> | 'relay_unconfigured' | 'no_op'
+  failureReason?: 'provider_capacity'
   deferredReason?: string
   backend?: ConcreteAgentBackend
   model?: string
@@ -627,6 +636,14 @@ function reviewUsageLines(primary: string | undefined, usage: Usage | undefined,
     jobs.push({ label: label === 'security' ? 'Security' : 'Repair', backend: job.backend, usage: job.usage })
   const lines = jobs.map(job =>
     [job.label, job.backend, job.usage ? formatUsage(job.usage) : 'Usage unavailable'].filter(Boolean).join(' · '))
+  if (followUps.security) {
+    const descriptions = {
+      introduced: 'Security pass introduced a review blocker',
+      unchanged: 'Security pass added no review blocker',
+      incomplete: 'Security pass incomplete',
+    }
+    lines.push(descriptions[followUps.security.blockingOutcome])
+  }
   const reports = jobs.flatMap(job => job.usage ?? [])
   if (reports.length === jobs.length) {
     const input = reports.reduce((sum, report) => sum + report.inputTokens, 0)
@@ -2824,6 +2841,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
   let terminalUsage: Usage | undefined
+  let failureReason: ActionRunResult['failureReason']
   const followUpUsage: FollowUpUsage = {}
   let reportedHarnessIssues: HarnessIssueProposal[] = []
 
@@ -3111,7 +3129,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
-  const updateWorkingCommentStatus = async (statusText: string): Promise<void> => {
+  const updateWorkingCommentStatus = async (statusText: string, reason?: ReviewCapacityReason): Promise<void> => {
     if (workingCommentId === undefined || effectivePrNumber === undefined || workingRunMarker === undefined)
       return
     const commentPath = `${repoPath}/issues/comments/${workingCommentId}`
@@ -3129,6 +3147,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...branding,
       prNumber: effectivePrNumber,
       statusText,
+      ...(reason && requiresReviewVerdict(trigger, allowedOutputs) && verifiedReviewInputs && verifiedPolicyBaseSha && explicitPolicyBaseBranch
+        && /^[a-f0-9]{40}$/i.test(options.headSha)
+        ? { retry: { reason, headSha: options.headSha, baseSha: verifiedPolicyBaseSha, baseRef: explicitPolicyBaseBranch } }
+        : {}),
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
       ...(hasRepairLineage(priorRepairLineage) ? { repairLineage: priorRepairLineage } : {}),
       ...(previousHeadline ? { previousHeadline } : {}),
@@ -3222,9 +3244,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     checkTitle: string,
     summary: string,
     conclusion: 'neutral' | 'failure' = 'neutral',
+    retryReason?: ReviewCapacityReason,
   ): Promise<void> => {
     await progressProjector?.stop()
-    await updateWorkingCommentStatus(statusText)
+    await updateWorkingCommentStatus(statusText, retryReason)
     await completeCheckRun(conclusion, checkTitle, summary)
     await reviewLabels?.set(null)
   }
@@ -3650,7 +3673,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ? 'No daemon is currently connected to the relay.'
       : `No daemon claimed the job within ${waitSec}s.`
     const message = `${busy ? 'Daemon busy. ' : ''}${detail} ${retry}`
-    await cleanupPreFlightFailure(`⚪ **Waiting** · ${status}. ${retry}`, busy ? 'Daemon busy' : 'Waiting for daemon', message)
+    await cleanupPreFlightFailure(`⚪ **Waiting** · ${status}. ${retry}`, busy ? 'Daemon busy' : 'Waiting for daemon', message, 'neutral', reason)
     const neutral: ActionRunResult = {
       jobId: id,
       status: 'neutral',
@@ -4493,6 +4516,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         await flushPendingVerify()
         progressProjector?.ingestEvent(event)
         terminalStatus = event.status
+        failureReason = event.failureReason
         terminalMessage = event.message
         terminalUsage = event.usage
         log(`[pulld] system: Job completed with status "${event.status}"${event.message ? `: ${event.message}` : ''}.`)
@@ -4850,6 +4874,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         `⚪ **Deferred** · ${deferredInfo.summary}`,
         `Deferred (${deferredInfo.reason})`,
         deferredInfo.summary,
+        'neutral',
+        'deferred',
       )
       const neutral: ActionRunResult = {
         jobId: effectiveJobId,
@@ -4937,6 +4963,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && options.dedicatedSecurityPass !== false
     && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   let securityPassIncompleteReason: string | undefined
+  const providerCapacityMessage = 'The agent provider reached its usage limit'
+  let securityCapacityReason: ReviewCapacityReason | undefined
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
   const enforceReviewEvidenceRequired = trigger === 'pr_review'
@@ -5109,15 +5137,27 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           onLog: log,
           ...(options.signal ? { signal: options.signal } : {}),
         }, generated?.diff ? { diff: generated.diff } : undefined, securityInputs)
-        followUpUsage.security = reportedJobUsage(securityRes)
+        followUpUsage.security = { ...reportedJobUsage(securityRes), blockingOutcome: 'incomplete' }
         if (securityRes._tag === 'Err') {
           securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
         }
         else if (securityRes.value.status !== 'succeeded' || securityRes.value.shouldFail) {
-          securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
-            ? `dedicated security pass ended with status "${securityRes.value.status}"`
-            : `dedicated security pass failed verification${securityRes.value.message ? `: ${securityRes.value.message}` : ''}`
+          const reason = securityRes.value.failureReason ?? securityRes.value.neutralReason
+          if (reason === 'daemon_busy' || reason === 'daemon_offline' || reason === 'deferred' || reason === 'provider_capacity') {
+            securityCapacityReason = reason
+            securityPassIncompleteReason = {
+              daemon_busy: 'The daemon is busy',
+              daemon_offline: 'No daemon is online',
+              deferred: 'The daemon deferred the security pass',
+              provider_capacity: providerCapacityMessage,
+            }[reason]
+          }
+          else {
+            securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
+              ? `dedicated security pass ended with status "${securityRes.value.status}"`
+              : `dedicated security pass failed verification${securityRes.value.message ? `: ${securityRes.value.message}` : ''}`
+          }
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
         }
         else {
@@ -5146,8 +5186,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             if (idx >= 0)
               finalProposals[idx] = merged
             postReviewProposal = merged
-            if (matchingSecReview.findings.length > 0)
-              log(`[pulld] system: Dedicated security pass merged ${matchingSecReview.findings.length} finding(s) before governance and auto-merge.`)
+            followUpUsage.security.blockingOutcome = hasBlockingReviewOutcome([merged], dismissedFingerprints) ? 'introduced' : 'unchanged'
           }
         }
       }
@@ -5158,7 +5197,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       postReviewProposal = undefined
       await progressProjector?.stop()
       if (workingCommentId !== undefined) {
-        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
         securityFailureStatusUpdated = true
       }
       securityFailureCheckCompleted = await completeCheckRun(
@@ -5756,7 +5795,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const postReviewPublished = published.some(item => item.type === 'post_review')
     if (securityPassIncompleteReason) {
       if (!securityFailureStatusUpdated && workingCommentId !== undefined) {
-        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
         securityFailureStatusUpdated = true
       }
       if (!securityFailureCheckCompleted) {
@@ -5844,6 +5883,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
   }
+  else if (requiresReview && finalStatus === 'failed' && failureReason === 'provider_capacity') {
+    const detail = `${providerCapacityMessage}. Request a new review when capacity returns.`
+    await cleanupPreFlightFailure(`🔴 **Review incomplete** · ${detail}`, 'Review incomplete', detail, 'failure', failureReason)
+  }
   else {
     await cleanupPreFlightFailure(
       requiresReview && finalStatus === 'failed'
@@ -5858,6 +5901,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const result: ActionRunResult = {
     jobId: effectiveJobId,
     status: finalStatus,
+    ...(failureReason ? { failureReason } : {}),
     ...(backend ? { backend } : {}),
     ...(model ? { model } : {}),
     ...(terminalMessage ? { message: terminalMessage } : {}),
@@ -5884,12 +5928,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     else
       await reviewLabels.set(null)
   }
+  if (options.reportReview && requiresReview && !options.dryRun && effectivePrNumber !== undefined && failureReason)
+    result.review = { status: 'incomplete', reason: failureReason, sha: options.headSha }
   if (options.reportReview && trigger === 'pr_review' && !options.dryRun && finalStatus === 'succeeded' && effectivePrNumber !== undefined) {
     const sha = options.headSha
     const overview = published.find(item => item.type === 'post_review')
     if (!overview?.id || !overview.verdict || overview.blockingCount === undefined || securityPassIncompleteReason
       || enforceIncompleteReason || autoMergeUnsafeStateReason || basePolicyUnverifiedReason || securityDiffIncompleteReason || !completeFileList) {
-      result.review = { status: 'incomplete', reason: 'partial_review', sha }
+      result.review = { status: 'incomplete', reason: securityCapacityReason ?? 'partial_review', sha }
     }
     else {
       const current = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)

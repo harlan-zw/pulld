@@ -1099,6 +1099,37 @@ function buildScoreBreakdownSection(breakdown: ReviewScoreBreakdown | undefined)
   ]
 }
 
+export const REVIEW_CAPACITY_REASONS = ['daemon_busy', 'daemon_offline', 'deferred', 'provider_capacity'] as const
+export type ReviewCapacityReason = typeof REVIEW_CAPACITY_REASONS[number]
+
+export interface ReviewRetry {
+  headSha: string
+  baseSha: string
+  baseRef: string
+  reason: ReviewCapacityReason
+}
+
+function formatReviewRetryMarker(retry: ReviewRetry): string {
+  const ref = encodeURIComponent(retry.baseRef).replaceAll('-', '%2D')
+  return `<!-- pulld:retry:v1:${retry.reason}:${retry.headSha}:${retry.baseSha}:${ref} -->`
+}
+
+export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry, 'reason'>): ReviewRetry | undefined {
+  const marker = body.trimStart().split(/\r?\n/, 2)[1]
+  if (!marker?.startsWith('<!-- pulld:retry:v1:') || !revision.baseRef
+    || !/^[a-f0-9]{40}$/i.test(revision.headSha) || !/^[a-f0-9]{40}$/i.test(revision.baseSha)) {
+    return
+  }
+  const headline = extractStatusHeadline(body) ?? ''
+  if (!/^(?:Waiting|Deferred|Review incomplete|Security pass incomplete)(?: · |$)/.test(headline))
+    return
+  for (const reason of REVIEW_CAPACITY_REASONS) {
+    const retry = { ...revision, reason }
+    if (marker === formatReviewRetryMarker(retry))
+      return retry
+  }
+}
+
 type WorkingReviewComment = AttributionFooterOptions & {
   prNumber: number
   lastReviewedSha?: string
@@ -1106,7 +1137,7 @@ type WorkingReviewComment = AttributionFooterOptions & {
   previousHeadline?: string
   runUrl?: string
   policyUrl?: string
-} & ({ headSha: string, repository?: string } | { statusText: string })
+} & ({ headSha: string, repository?: string } | { statusText: string, retry?: ReviewRetry })
 
 /** Keep the last completed review markers until a new verdict replaces the temporary status. */
 export function renderWorkingStatusComment(input: WorkingReviewComment): string {
@@ -1120,6 +1151,7 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
       ].join(' · ')
   return [
     formatOverviewMarker(input.prNumber),
+    ...('retry' in input && input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
     headline,

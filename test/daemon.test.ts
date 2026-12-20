@@ -1353,6 +1353,7 @@ describe('startPulldDaemon', () => {
       expect(eventsFor('job-explicit-claude').at(-1)).toEqual({
         type: 'job.completed',
         status: 'failed',
+        failureReason: 'provider_capacity',
         message: 'Claude reached its usage limit. Retry after capacity returns.',
         usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
       })
@@ -1373,6 +1374,7 @@ describe('startPulldDaemon', () => {
       expect(eventsFor('job-codex-limited').at(-1)).toMatchObject({
         type: 'job.completed',
         status: 'failed',
+        failureReason: 'provider_capacity',
       })
 
       const laneFrames = ws.sentFrames.filter(
@@ -1820,6 +1822,7 @@ describe('startPulldDaemon', () => {
         status: 'failed',
         message: 'Codex refused the request under its content policy.',
       })
+      expect(eventsFor('job-policy-explicit').at(-1)).not.toHaveProperty('failureReason')
 
       // 4. Chained refusals: codex -> claude -> opencode succeeds.
       claudeRefuse = true

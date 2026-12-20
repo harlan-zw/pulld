@@ -197,7 +197,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(text).toContain('Reviewed locally via Pulldemon · https://pulld.dev')
   })
 
-  const baseGitExec = (numstatZ: string, nameStatusZ: string) => async (cmd: string, args: readonly string[]) => {
+  const baseGitExec = (numstatZ: string, nameStatusZ: string, patch = 'diff --git a/README.md b/README.md\n+hello\n') => async (cmd: string, args: readonly string[]) => {
     if (cmd === 'git' && args[0] === 'remote')
       return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
     if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
@@ -207,13 +207,49 @@ describe('local-first pulld review execution and security hardening', () => {
     if (cmd === 'git' && args[0] === 'ls-tree')
       return { exitCode: 0, stdout: '', stderr: '' }
     if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
-      return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hello\n', stderr: '' }
+      return { exitCode: 0, stdout: patch, stderr: '' }
     if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
       return { exitCode: 0, stdout: numstatZ, stderr: '' }
     if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
       return { exitCode: 0, stdout: nameStatusZ, stderr: '' }
     return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
   }
+
+  it('delivers one complete CLI patch on the first attempt, retry and independent pass', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-review-'))
+    tempDirs.push(dir)
+    const diff = 'diff --git a/src/auth/verify.ts b/src/auth/verify.ts\n@@ -0,0 +1 @@\n+export const enabled = true\n'
+    const inputs: string[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Available' }),
+      run: async ({ systemPrompt, userPrompt, sandbox }) => {
+        const patch = await readFile(join(sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8')
+        inputs.push([systemPrompt, userPrompt, patch].join('\n'))
+        if (inputs.length === 1)
+          return ok({ finalText: '{"proposals":[]}', proposals: [] })
+        return ok({
+          finalText: '',
+          proposals: [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [] }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const result = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      preset: 'strict',
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      unsafeNoSandbox: true,
+      bwrapAvailable: false,
+      drivers: [driver],
+      exec: baseGitExec('1\t0\tsrc/auth/verify.ts\0', 'M\0src/auth/verify.ts\0', diff),
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(inputs).toHaveLength(3)
+    for (const input of inputs)
+      expect(input.split(diff).length - 1).toBe(1)
+  })
 
   it.each([
     { path: 'README.md', retry: false, requests: 1 },
@@ -1768,7 +1804,7 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(pagedRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
 
-    // 2. Truncated diff (> prompt budget / clipped output) MUST withhold Ready even when CI passes.
+    // 2. Oversized diffs must withhold Ready even when CI passes.
     mode = 'truncated_diff'
     const truncRes = await runLocalReview({
       prNumber: 91,
@@ -2636,14 +2672,14 @@ describe('local-first pulld review execution and security hardening', () => {
     tempDirs.push(dir)
 
     const diffCalls: string[][] = []
-    let capturedPrompt = ''
+    let reviewInput = ''
     let rawDiff = 'diff --git .env .env\n--- .env\n+++ .env\n+TOP_SECRET_CRED=leak_me_not\ndiff --git README.md README.md\n--- README.md\n+++ README.md\n+safe change\n'
 
     const driver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
       run: async (ctx) => {
-        capturedPrompt = ctx.userPrompt
+        reviewInput = ctx.userPrompt + await readFile(join(ctx.sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8')
         return ok({
           finalText: '',
           proposals: [{
@@ -2699,8 +2735,8 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(diffCalls[0]).toContain('diff.noprefix=false')
     expect(diffCalls[0]).toContain('--src-prefix=a/')
     expect(diffCalls[0]).toContain('--dst-prefix=b/')
-    expect(capturedPrompt).not.toContain('TOP_SECRET_CRED')
-    expect(capturedPrompt).toContain('safe change')
+    expect(reviewInput).not.toContain('TOP_SECRET_CRED')
+    expect(reviewInput).toContain('safe change')
 
     // 2. If a credential file appears in changed files but its diff section has an unrecognizable header, fail closed (omit diff).
     rawDiff = '--- /dev/null\n+++ mystery-header\n+UNSTRIPPED_SECRET_VALUE=boom\n'
@@ -2714,7 +2750,7 @@ describe('local-first pulld review execution and security hardening', () => {
       exec: makeExec(),
     })
     expect(res2._tag).toBe('Ok')
-    expect(capturedPrompt).not.toContain('UNSTRIPPED_SECRET_VALUE')
+    expect(reviewInput).not.toContain('UNSTRIPPED_SECRET_VALUE')
   })
 
   it('fails closed when no trusted base branch can be detected instead of falling back to HEAD', async () => {

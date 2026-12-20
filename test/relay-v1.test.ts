@@ -1379,6 +1379,23 @@ describe('cloudflare DO Relay v1', () => {
     expect(ps.jobs.every(j => j.state === 'succeeded')).toBe(true)
   })
 
+  it('keeps a typed provider failure terminal even with a legacy concurrency message', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon()
+    const job = makeJobSpec()
+    await submitJob(h, job)
+    const client = await h.connectClient(`/ws/client?jobId=${job.id}`, { authorization: `Bearer ${BRIDGE_SECRET}` })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job.id,
+      event: { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', message: 'Daemon is at maximum concurrency.' },
+    })
+    expect(client.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity' },
+    })
+  })
+
   it('re-queues a job instead of failing it when a daemon rejects with maximum concurrency', async () => {
     const h = await createRelayHarness()
     const daemon = await h.connectDaemon({
@@ -2886,6 +2903,57 @@ describe('cloudflare DO Relay v1', () => {
     }
   })
 
+  async function submitJob(harness: Awaited<ReturnType<typeof createRelayHarness>>, spec: JobSpec) {
+    const res = await harness.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(spec),
+    })
+    expect(res.status).toBe(201)
+    return res.json()
+  }
+
+  it('routes around a paused review lane even when it connected first', async () => {
+    const h = await createRelayHarness()
+    const paused = await h.connectDaemon({ pausedLanes: ['review'] })
+    const ready = await h.connectDaemon({ daemonId: 'daemon-beta' })
+    await submitJob(h, makeJobSpec())
+    expect(paused.frames().filter(f => f._tag === 'JobAssign')).toHaveLength(0)
+    expect(ready.frames().filter(f => f._tag === 'JobAssign')).toHaveLength(1)
+  })
+
+  it('keeps a paused review queued through hibernation and dispatches it once on resume', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon()
+    await daemon.send({ _tag: 'DaemonLanes', pausedLanes: ['review'] })
+    const queued = await submitJob(h, makeJobSpec({ id: 'job_review_paused' }))
+    expect(queued).toMatchObject({ state: 'queued', connectedWorkers: 1 })
+    await submitJob(h, makeJobSpec({
+      id: 'job_patch_open',
+      trustTier: 'trusted',
+      trigger: 'repair',
+      allowedOutputs: ['propose_patch'],
+    }))
+    const assigned = () => daemon.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.id)
+    expect(assigned()).toEqual(['job_patch_open'])
+    h.simulateHibernation()
+    await daemon.send({ _tag: 'DaemonLanes', pausedLanes: [] })
+    await daemon.send({ _tag: 'DaemonLanes', pausedLanes: [] })
+    expect(assigned()).toEqual(['job_patch_open', 'job_review_paused'])
+  })
+
+  it('skips an expired paused review when resume beats the cleanup alarm', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({ pausedLanes: ['review'] })
+    await submitJob(h, makeJobSpec())
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000)
+    await daemon.send({ _tag: 'DaemonLanes', pausedLanes: [] })
+    expect(daemon.frames().filter(f => f._tag === 'JobAssign')).toHaveLength(0)
+  })
+
   it('prevents a full patch lane from starving queued review jobs via laneLimits and per-lane at_capacity backoff', async () => {
     // 1. Proactive laneLimits advertised in DaemonHello: 1 running patch job + 1 queued patch job must NOT starve a queued review job.
     const h1 = await createRelayHarness()
@@ -2895,18 +2963,6 @@ describe('cloudflare DO Relay v1', () => {
       laneLimits: { patch: 1, review: 2 },
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
     })
-
-    const submitJob = async (harness: typeof h1, spec: JobSpec) => {
-      const res = await harness.fetch('/v1/jobs', {
-        method: 'POST',
-        headers: {
-          'authorization': `Bearer ${BRIDGE_SECRET}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify(spec),
-      })
-      expect(res.status).toBe(201)
-    }
 
     // Patch job 1 occupies the single patch slot.
     await submitJob(h1, makeJobSpec({

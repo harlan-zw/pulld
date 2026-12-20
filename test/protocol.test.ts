@@ -912,6 +912,14 @@ describe('parseJobSpec', () => {
     expect(badHello._tag).toBe('Err')
   })
 
+  it('preserves provider capacity only on failed jobs', () => {
+    const event = { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity' }
+    expect(parseJobEventPayload(event)).toEqual({ _tag: 'Ok', value: event })
+    for (const status of ['succeeded', 'cancelled'])
+      expect(parseJobEventPayload({ ...event, status })._tag).toBe('Err')
+    expect(parseJobEventPayload({ ...event, failureReason: 'other' })._tag).toBe('Err')
+  })
+
   it('validates job.round_ready event payloads, ToolDescriptor.timeoutMs, and http backend', () => {
     const validRoundReady = parseJobEventPayload({ type: 'job.round_ready', round: 1, proposalCount: 2 })
     expect(validRoundReady).toEqual({
