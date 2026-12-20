@@ -28,7 +28,7 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
-import { computeHeadCiAssessment } from './action/router.ts'
+import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
@@ -1997,14 +1997,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     rawPostReview = turnResult.value.review
     usage = turnResult.value.usage
-    const primaryBlocked = rawPostReview.event === 'REQUEST_CHANGES'
-      || (rawPostReview.findings ?? []).some(isBlockingFinding)
-    const primaryHardReject = rawPostReview.worth === 0
-      || rawPostReview.value === 0
-      || rawPostReview.visionFit === 'Misaligned'
-      || rawPostReview.scopeFit === 'WrongPremise'
-
-    if (!primaryBlocked && !primaryHardReject) {
+    if (!hasBlockingReviewOutcome([rawPostReview])) {
       securityPassDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files,

@@ -37,6 +37,24 @@ A rename lists both paths. Long lists show up to ten paths and count hidden entr
 The summary identifies supplied inputs. It cannot prove which files the agent read.
 Check the review reason and score breakdown for the hold.
 
+### Include related work
+
+In the PR title or description, write `Fixes #12`, `Related to #34`, or `Stacked on #56`.
+The GitHub action looks up at most three distinct references in the same repository.
+It skips the current PR, unavailable references and examples in code blocks.
+Without explicit references, the action makes no related work requests.
+
+The PR overview lists the type and number of each result under **Review context**.
+The primary review also receives the state. Workspace snapshots include up to 120 characters of each title.
+The action omits linked descriptions and comments. These references never grant approval or permission to close issues.
+
+### Compare review passes
+
+When both commits match, the action can reuse the verified file list and full patch for the security review.
+It checks the live commits again and builds each snapshot separately.
+Incremental reviews read `.pulld-incremental.patch` in the snapshot. The full patch stays available in `.pulld-diff.patch`.
+Reviews without a snapshot use the full comparison and keep the existing size limits.
+
 ## Check live health
 
 Check connected daemons, active jobs, and provider readiness on the relay:

@@ -498,6 +498,49 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
+  it.each([
+    [undefined, 1],
+    [85, 2],
+  ] as const)('skips a second review only when zero signals force dismissal (explicit value %s)', async (value, expectedStarts) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-value-'))
+    tempDirs.push(dir)
+    let starts = 0
+    const result = await runLocalReview({
+      baseRef: 'main',
+      preset: 'strict',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async () => {
+          starts++
+          return ok({
+            finalText: '',
+            proposals: [{
+              type: 'post_review',
+              prNumber: 1,
+              event: 'COMMENT',
+              body: '',
+              comments: [],
+              findings: [],
+              ...(value !== undefined ? { value } : {}),
+              valueSignals: { impact: 1, craft: 0, proof: 0 },
+            }],
+          })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      exec: baseGitExec('10\t2\tsrc/auth/verify.ts\0', 'M\0src/auth/verify.ts\0'),
+    })
+    expect(result._tag).toBe('Ok')
+    if (value === undefined)
+      expect(result).toMatchObject({ value: { verdict: 'dismiss' } })
+    expect(starts).toBe(expectedStarts)
+  })
+
   it('pins PR compare diff to baseSha...headSha, scrubs secrets before --post, and fails closed if PR head moves', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-pr-'))
     tempDirs.push(dir)

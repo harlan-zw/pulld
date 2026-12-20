@@ -262,7 +262,7 @@ function normalizeIssueRef(raw: string): string {
  * Extracts the normalized issue reference immediately following a closing keyword ending at `end`,
  * or returns `null` when no GitHub auto-closing reference follows.
  */
-function extractIssueReferenceAfter(text: string, end: number): string | null {
+function extractIssueReferenceAfter(text: string, end: number, mode: 'closing' | 'related' = 'closing'): string | null {
   let pos = end
   const len = text.length
 
@@ -340,9 +340,11 @@ function extractIssueReferenceAfter(text: string, end: number): string | null {
     if (ch === '[') {
       const linkLabel = /^\[([^\]\n]{0,200})\]\(/.exec(text.slice(pos, pos + 205))
       if (linkLabel) {
-        const innerRef = matchRef(linkLabel[1]!.trim())
-        if (innerRef !== null)
-          return innerRef
+        if (mode === 'closing') {
+          const innerRef = matchRef(linkLabel[1]!.trim())
+          if (innerRef !== null)
+            return innerRef
+        }
         pos += linkLabel[0].length
         wrapperSteps++
         continue
@@ -418,6 +420,18 @@ function findCodeRegionsForRefExtraction(text: string): Span[] {
  * (e.g. `#42`, `owner/repo#42`), skipping keywords inside URLs or paths.
  */
 export function extractClosingIssueRefs(text: string, repository?: string): Set<string> {
+  return extractRefsAfterKeywords(text, 'closing', repository)
+}
+
+// Review context may reference work without granting permission to close it.
+const RELATED_KEYWORD = new RegExp(`${CLOSING_KEYWORD.source}|(?:refs?|related to|relates to|stacked on|follow[- ]up to|reverts?|regression from)\\b`, 'giu')
+
+export function extractRelatedRefs(text: string, repository: string): Set<string> {
+  return extractRefsAfterKeywords(text, 'related', repository)
+}
+
+function extractRefsAfterKeywords(text: string, mode: 'closing' | 'related', repository?: string): Set<string> {
+  const keywords = mode === 'closing' ? CLOSING_KEYWORD : RELATED_KEYWORD
   const refs = new Set<string>()
   if (text.length === 0)
     return refs
@@ -430,8 +444,8 @@ export function extractClosingIssueRefs(text: string, repository?: string): Set<
   const fences = findCodeRegionsForRefExtraction(visible)
   const codeSpans: Span[] = [...fences, ...findInlineCodeSpans(visible, fences)]
   const urlSpans = collectPatternSpans(visible, URL_PATTERN)
-  CLOSING_KEYWORD.lastIndex = 0
-  let kwMatch = CLOSING_KEYWORD.exec(visible)
+  keywords.lastIndex = 0
+  let kwMatch = keywords.exec(visible)
   while (kwMatch !== null) {
     const start = kwMatch.index
     const keyword = kwMatch[0]
@@ -444,11 +458,11 @@ export function extractClosingIssueRefs(text: string, repository?: string): Set<
       && !inSpans(start, urlSpans)
       && !inSpans(start, codeSpans)
     ) {
-      const ref = extractIssueReferenceAfter(visible, end)
+      const ref = extractIssueReferenceAfter(visible, end, mode)
       if (ref !== null)
         refs.add(canonicalizeIssueRef(ref, repository))
     }
-    kwMatch = CLOSING_KEYWORD.exec(visible)
+    kwMatch = keywords.exec(visible)
   }
   return refs
 }

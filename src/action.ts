@@ -1,6 +1,6 @@
 import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
-import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
+import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
@@ -71,6 +71,7 @@ import {
   fetchOpenBotPriorFindings,
   fetchPullRequestDiffFromGitHub,
   fetchPullRequestFiles,
+  fetchRelatedWork,
   fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
@@ -881,7 +882,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   return runActionWithContext(options)
 }
 
-async function runActionWithContext(options: RunActionOptions, generatedDiff?: string): Promise<Result<ActionRunResult, TaskFailure>> {
+// Only the primary pass can supply these inputs. Never accept them from job metadata.
+interface PreparedReview {
+  repository: string
+  prNumber: number
+  baseSha: string
+  headSha: string
+  fileList: ReviewFileList
+  patch: CapturedPullRequestDiff
+}
+
+async function runActionWithContext(options: RunActionOptions, generated?: PullRequestDiffContext, prepared?: PreparedReview): Promise<Result<ActionRunResult, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const log = options.onLog ?? ((line: string) => {
     process.stdout.write(`${line}\n`)
@@ -2135,6 +2146,9 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
   // PR pre-flight deterministic merge risk floor and modelTier routing.
   let mergeRiskFloor: MergeRiskFloorResult | undefined
   let reviewFiles: PullRequestFile[] | undefined
+  let verifiedFileList: ReviewFileList | undefined
+  let preparedPatch: CapturedPullRequestDiff | undefined
+  let liveReviewPr: Record<string, unknown> | null = null
   let completeFileList = false
   let allPrChangedPaths: string[] | undefined
   let preFlightHasMergeConflicts = false
@@ -2189,6 +2203,9 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
       if (/^[0-9a-f]{40}$/i.test(fetchedHeadSha))
         livePrHeadSha = fetchedHeadSha
       livePrMetaVerified = livePrBaseSha !== undefined && livePrHeadSha !== undefined
+      liveReviewPr = livePrMetaVerified && livePrHeadSha?.toLowerCase() === options.headSha.toLowerCase()
+        ? fetchedPrObj
+        : null
       return livePrMetaVerified
     }
     if ((prBaseSha === undefined || preListHeadSha === undefined) && resolvedCheckRunPr) {
@@ -2217,10 +2234,17 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
       && preListHeadSha !== undefined
       && preListHeadSha.toLowerCase() === options.headSha.toLowerCase()
 
-    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, truncated?: boolean, allFilesHaveTextPatch?: boolean, hasAmbiguousZeroLineFiles?: boolean } | null = null
+    let collectedFiles: ReviewFileList | null = null
     let fileListMatchesReviewedCommits = true
     if (hasGitHubAuth && effectivePrNumber !== undefined) {
-      const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
+      const matchingReview = prepared && preListVerified && options.workspaceDir
+        && prepared.repository === options.repository && prepared.prNumber === effectivePrNumber
+        && prepared.baseSha === preListBaseSha && prepared.headSha === options.headSha
+        ? prepared
+        : undefined
+      const filesRes = matchingReview
+        ? ok(matchingReview.fileList)
+        : await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
       if (filesRes._tag === 'Ok') {
         collectedFiles = filesRes.value
         if (options.workspaceDir) {
@@ -2235,6 +2259,8 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
             && livePrBaseSha !== undefined
             && livePrBaseSha.toLowerCase() === preListBaseSha.toLowerCase()
           fileListMatchesReviewedCommits = headMatchesFileList && baseMatchesFileList
+          if (fileListMatchesReviewedCommits)
+            preparedPatch = matchingReview?.patch
         }
         if (!collectedFiles.hasBinaryFiles && collectedFiles.files.length > 0 && !collectedFiles.allFilesHaveTextPatch) {
           if (!livePrMetaVerified)
@@ -2378,6 +2404,8 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
     }
     verifiedReviewInputs = allPolicyLayersVerifiedOnBaseCommit && verifiedPolicyBaseSha !== undefined
       && collectedFiles !== null && collectedFiles.files.length > 0
+    if (verifiedReviewInputs && collectedFiles && hasGitHubAuth)
+      verifiedFileList = collectedFiles
     if (options.workspaceDir && repoConfig.classifierMode === 'enforce' && !allPolicyLayersVerifiedOnBaseCommit) {
       // Allow enforce mode to fail closed on missing floor when root was verified on prBaseSha and only file list failed.
       if (!(collectedFiles === null && verifiedPolicyBaseSha !== undefined && verifiedPolicyBaseSha === prBaseSha)) {
@@ -2855,6 +2883,12 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
     return ok(result)
   }
 
+  const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
     const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
     let existingOverview: { id: number, body: string } | null = null
@@ -2933,11 +2967,6 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
     const currentBaseSha = verifiedPrBaseSha ?? verifiedPolicyBaseSha
     const reviewBaseChanged = currentBaseSha && existingOverview
       && extractReviewedBaseSha(existingOverview.body) !== currentBaseSha
-    const isDedicatedSecurityPass = Boolean(
-      options.isSecurityPass
-      || options.metadata?.securityPass === true
-      || options.metadata?.passType === 'security',
-    )
     const needsFreshEvidence = reviewBaseChanged
       || (dismissedFingerprints.size > 0 && isBlockingReviewHeadline(previousHeadline))
       || isDedicatedSecurityPass
@@ -2990,18 +3019,14 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
               },
             }
           }
-          else {
+          else if (willUploadSnapshot) {
             incrementalDiffText = candidateIncrementalDiff
-            const contextDiffPreview = incrementalDiffText.length <= 4_000
-              ? incrementalDiffText
-              : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
             effectiveContextJson = {
               ...(effectiveContextJson ?? {}),
               incrementalDiffFile: '.pulld-incremental.patch',
               incrementalReview: {
                 sinceHeadSha: lastReviewedSha,
                 diffFile: '.pulld-incremental.patch',
-                diff: contextDiffPreview,
               },
               intentDelta: {
                 intentClass: intentDecision.intentClass,
@@ -3012,7 +3037,7 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
             const carryForwardNote = intentDecision._tag === 'IncrementalWithCarryForward' && repoConfig.reuseApprovalOnSameIntent !== false
               ? ' Verify whether this delta stays within prior review intent and scope so prior approval or auto-merge can carry forward without a new human round.'
               : ''
-            effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.${carryForwardNote}`
+            effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\`. Read \`.pulld-incremental.patch\` first and re-verify prior findings.${carryForwardNote}`
           }
         }
       }
@@ -3207,13 +3232,16 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
   const MAX_METADATA_PR_DIFF_CHARS = 64_000
   const effectiveDiffBaseSha = verifiedPolicyBaseSha ?? verifiedPrBaseSha ?? verifiedPayloadBaseSha
   const needsReviewDiff = trigger === 'pr_review' || allowedOutputs.includes('post_review')
-  let capturedDiff = options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff
-    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
-        ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
-        headSha: options.headSha,
-      })
-    : undefined
-  const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
+  let capturedDiff = preparedPatch
+  if (!capturedDiff && options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff) {
+    const pinned = generated?.pinned
+    capturedDiff = pinned && pinned.baseSha === effectiveDiffBaseSha && pinned.headSha === options.headSha
+      ? pinned.patch
+      : await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
+          ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+          headSha: options.headSha,
+        })
+  }
   if (!capturedDiff && !willUploadSnapshot && allowedOutputs.includes('post_review') && hasGitHubAuth) {
     capturedDiff = await fetchPullRequestDiffFromGitHub({
       repoPath,
@@ -3227,11 +3255,6 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
     })
   }
   const diffText = capturedDiff?.diff
-  const isDedicatedSecurityPass = Boolean(
-    options.isSecurityPass
-    || options.metadata?.securityPass === true
-    || options.metadata?.passType === 'security',
-  )
   const baseMetadata: JsonObject | undefined = options.metadata
     ? (isDedicatedSecurityPass && 'incremental' in options.metadata
         ? Object.fromEntries(Object.entries(options.metadata).filter(([key]) => key !== 'incremental'))
@@ -3282,6 +3305,25 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
     return err(failure)
   }
 
+  const reviewedPr = isPayloadPrComment && payloadIssueNumber === effectivePrNumber
+    ? payloadIssue
+    : payloadPr ?? resolvedCheckRunPr ?? liveReviewPr
+  const relatedWork = trigger === 'pr_review' && !isDedicatedSecurityPass && allowedOutputs.includes('post_review')
+    && effectivePrNumber !== undefined && hasGitHubAuth
+    && (willUploadSnapshot || (!effectivePrDiffTruncated && baseMetadata?.prContext === undefined))
+    ? await fetchRelatedWork({
+        repository: options.repository,
+        repoPath,
+        prNumber: effectivePrNumber,
+        text: [reviewedPr?.title ?? effectiveContextJson?.prTitle, reviewedPr?.body ?? effectiveContextJson?.prBody]
+          .filter(value => typeof value === 'string')
+          .join('\n'),
+        github: githubHelper,
+        privateDetails: actionPrivateDetails,
+        ...(options.signal ? { signal: options.signal } : {}),
+        log,
+      })
+    : []
   const snapshotExtraFiles: Record<string, string> = {}
   if (diffText) {
     snapshotExtraFiles['.pulld-diff.patch'] = diffText
@@ -3332,6 +3374,9 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
       : undefined
     // Git can clip the generated preview. Keep custom context and the repair input intact.
     let snapshotContext = effectiveContextJson
+    if (relatedWork.length)
+      snapshotContext = { ...snapshotContext, relatedWork }
+    const generatedDiff = generated?.diff
     if (trigger === 'pr_review' && generatedDiff && generatedDiff === snapshotContext?.diff
       && capturedDiff && !capturedDiff.truncated && capturedDiff.diff.startsWith(generatedDiff)) {
       snapshotContext = { ...snapshotContext }
@@ -3505,6 +3550,9 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
         ...(options.baseRef ? { baseRef: options.baseRef } : {}),
         ...(typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
         ...(typeof effectiveContextJson?.diffStat === 'string' ? { diffStat: effectiveContextJson.diffStat } : {}),
+        ...(!willUploadSnapshot && relatedWork.length
+          ? { relatedWork: relatedWork.map(({ number, kind, state }) => ({ number, kind, state })) }
+          : {}),
       }
     : undefined
   const mergedMetadata: JsonObject = {
@@ -4996,6 +5044,17 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
         log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
         progressProjector?.transition('security_pass')
         const securityExpectedBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
+        const securityInputs = verifiedFileList && verifiedPolicyBaseSha && effectivePrNumber !== undefined
+          && capturedDiff && !capturedDiff.truncated
+          ? {
+              repository: options.repository,
+              prNumber: effectivePrNumber,
+              headSha: options.headSha,
+              baseSha: verifiedPolicyBaseSha,
+              fileList: verifiedFileList,
+              patch: capturedDiff,
+            }
+          : undefined
         const securityRes = await runActionWithContext({
           relayUrl: options.relayUrl,
           ...(effectivePool ? { pool: effectivePool } : {}),
@@ -5049,7 +5108,7 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
           ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
           onLog: log,
           ...(options.signal ? { signal: options.signal } : {}),
-        }, generatedDiff)
+        }, generated?.diff ? { diff: generated.diff } : undefined, securityInputs)
         followUpUsage.security = reportedJobUsage(securityRes)
         if (securityRes._tag === 'Err') {
           securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
@@ -5410,6 +5469,7 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
           head: options.headSha,
           base: effectiveDiffBaseSha,
           files: reviewFiles,
+          relatedWork,
           rules: snapshotRules.filter(path => path !== '.pulld.yaml'),
           policies: repoConfig.sourcePolicyFiles,
           limitations: [
@@ -6612,7 +6672,7 @@ export async function runActionFromEnv(
   const mergedContextJson = overrides.contextJson
     ?? (Object.keys(eventContextJson).length > 0 ? eventContextJson : undefined)
 
-  const generatedDiff = !overrides.contextJson && !Object.hasOwn(fileContextJson ?? {}, 'diff') ? prDiffContext.diff : undefined
+  const generated = !overrides.contextJson && !Object.hasOwn(fileContextJson ?? {}, 'diff') ? prDiffContext : undefined
   return runActionWithContext({
     reportReview: Boolean(env.GITHUB_OUTPUT),
     ...overrides,
@@ -6676,5 +6736,5 @@ export async function runActionFromEnv(
     ...(stateKey !== undefined ? { stateKey } : {}),
     ...(mergedContextJson ? { contextJson: mergedContextJson } : {}),
     ...(metadata ? { metadata } : {}),
-  }, generatedDiff)
+  }, generated)
 }

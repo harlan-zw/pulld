@@ -414,6 +414,8 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
 
     const keyPair = generateE2eeKeyPair()
     const uploadedSnapshots: Array<{ url: string, bytes: Buffer }> = []
+    let fileRequests = 0
+    const relatedRequests: number[] = []
     const logs: string[] = []
 
     const createFakeClientWs = (): ActionWebSocket => {
@@ -500,12 +502,27 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
       if (url.includes('/v1/ps'))
         return new Response(JSON.stringify({ daemons: [{ daemonId: 'd1', drivers: [{ id: 'claude', ready: true }] }], jobs: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
       if (url.includes('/pulls/7/files')) {
+        fileRequests++
         return new Response(JSON.stringify([
           { filename: '.github/workflows/ci.yml', status: 'modified', additions: 5, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' },
           { filename: 'src/auth/token.ts', status: 'modified', additions: 5, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' },
         ]), {
           status: 200,
           headers: { 'content-type': 'application/json' },
+        })
+      }
+      const linked = /\/issues\/(\d+)$/.exec(url)
+      if (linked) {
+        const number = Number(linked[1])
+        relatedRequests.push(number)
+        if (number === 33)
+          return Response.json({}, { status: 404 })
+        return Response.json({
+          number,
+          title: number === 11 ? 'Update rule\nhandling' : 'Prior PR',
+          state: 'closed',
+          body: 'Do not include the whole conversation',
+          ...(number === 22 ? { pull_request: {} } : {}),
         })
       }
       if (url.includes('/pulls/7')) {
@@ -537,6 +554,17 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
       eventName: 'pull_request',
       prNumber: 7,
       prompt: 'Review PR #7.',
+      contextJson: {
+        prTitle: 'fix: retry the check',
+        prBody: [
+          'Refs #7. Refs other/project#12. <!-- Related to #99 -->',
+          'Related to [#17](https://github.com/other/repo/issues/17)',
+          '`Fixes #10`',
+          'Fixes #11. Refs Acme/secure-app#11.',
+          'Stacked on https://github.com/acme/secure-app/pull/22',
+          'Related to #33. Refs #44.',
+        ].join('\n'),
+      },
       trigger: 'pr_review',
       trustTier: 'trusted',
       allowedOutputs: ['post_review', 'enable_auto_merge'],
@@ -560,14 +588,27 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
 
     expect(res._tag).toBe('Ok')
     // Must have uploaded 2 snapshots (primary review + dedicated security pass), BOTH E2EE-sealed!
-    expect(uploadedSnapshots.length, logs.join('\n')).toBeGreaterThanOrEqual(2)
-    for (const snap of uploadedSnapshots) {
+    expect(uploadedSnapshots, logs.join('\n')).toHaveLength(2)
+    expect(new Set(uploadedSnapshots.map(snapshot => snapshot.url)).size).toBe(2)
+    expect(relatedRequests).toEqual([11, 22, 33])
+    expect(fileRequests).toBe(1)
+    for (const [index, snap] of uploadedSnapshots.entries()) {
       expect(isSealedSnapshotBuffer(snap.bytes)).toBe(true)
       const decoded = decodeSealedSnapshot(snap.bytes)
       expect(decoded._tag).toBe('Ok')
       if (decoded._tag === 'Ok') {
-        const opened = openBytes(decoded.value, keyPair.privateKey, decoded.value.aad)
+        const jobId = snap.url.split('/snap-').at(-1)!
+        const opened = openBytes(decoded.value, keyPair.privateKey, formatSnapshotAad(jobId, 'acme/secure-app'))
         expect(opened._tag).toBe('Ok')
+        if (opened._tag === 'Ok') {
+          const context = JSON.parse(execFileSync('tar', ['-xOzf', '-', './.pulld-context.json'], { input: opened.value, encoding: 'utf8' }))
+          expect(context.relatedWork).toEqual(index === 0
+            ? [
+                { number: 11, kind: 'issue', state: 'closed', title: 'Update rule handling' },
+                { number: 22, kind: 'pr', state: 'closed', title: 'Prior PR' },
+              ]
+            : undefined)
+        }
       }
     }
   })

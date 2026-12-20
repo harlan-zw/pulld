@@ -276,7 +276,15 @@ describe('pulld action v1', () => {
     const relay = makeRelayFetch()
     const headSha = 'a'.repeat(40)
     const head = { sha: headSha, repo: fullName ? { full_name: fullName } : null }
-    const pr = { number: 42, state: 'open', head, base: { ref: 'main', sha: 'b'.repeat(40) } }
+    const pr = {
+      number: 42,
+      state: 'open',
+      head,
+      base: { ref: 'main', sha: 'b'.repeat(40) },
+      body: scenario === 'same repository' || scenario === 'truncated diff' ? 'Follow-up to #81' : 'No references',
+    }
+    const lookups: string[] = []
+    let context: unknown
     let overview = ''
     const result = await runAction({
       repository: 'owner/repo',
@@ -296,8 +304,14 @@ describe('pulld action v1', () => {
       onLog: () => {},
       fetch: async (input, init) => {
         const url = new URL(String(input))
+        if (url.pathname.endsWith('/v1/jobs'))
+          context = JSON.parse(String(init?.body)).metadata.prContext
         if (url.hostname === 'relay.pulld.dev')
           return relay.fetchFn(input, init)
+        if (/\/issues\/\d+$/.test(url.pathname)) {
+          lookups.push(url.pathname)
+          return Response.json({ number: 81, state: 'closed', pull_request: {}, title: 'Private title' })
+        }
         if (url.pathname.endsWith('/pulls/42/files'))
           return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
         if (url.pathname.endsWith('/pulls/42'))
@@ -337,6 +351,16 @@ describe('pulld action v1', () => {
     else
       expect(reviewOutputs(result)).toMatchObject({ 'review-status': 'completed', 'reviewed-sha': headSha, 'review-verdict': 'review', 'blocking-count': '0' })
     expect(overview).toContain('Review context')
+    if (scenario === 'same repository') {
+      expect(lookups).toEqual(['/repos/owner/repo/issues/81'])
+      expect(context).toMatchObject({ relatedWork: [{ kind: 'pr', number: 81, state: 'closed' }] })
+      expect(JSON.stringify(context)).not.toContain('Private title')
+      expect(overview).toContain('PR #81')
+      expect(overview).not.toContain('Private title')
+    }
+    else {
+      expect(lookups).toEqual([])
+    }
     expect(overview).toContain('src/math.ts')
     expect(overview).toContain('**Review**')
     expect(/fork/i.test(overview)).toBe(isFork)
@@ -2581,19 +2605,37 @@ describe('pulld action v1', () => {
     const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as {
       diffFile?: string
       incrementalDiffFile?: string
-      incrementalReview?: { sinceHeadSha: string, diffFile?: string, diff: string }
+      incrementalReview?: { sinceHeadSha: string, diffFile?: string }
     }
     expect(contextJson.diffFile).toBe('.pulld-diff.patch')
     expect(contextJson.incrementalDiffFile).toBe('.pulld-incremental.patch')
     expect(contextJson.incrementalReview?.sinceHeadSha).toBe(reviewedSha)
     expect(contextJson.incrementalReview?.diffFile).toBe('.pulld-incremental.patch')
-    expect(contextJson.incrementalReview?.diff).toContain('-export const version = 2')
-    expect(contextJson.incrementalReview?.diff).toContain('+export const version = 3')
+    expect(JSON.stringify(contextJson)).not.toContain('-export const version = 2')
     const rawDiffPatch = await readFile(join(extractDir, '.pulld-diff.patch'), 'utf8')
     expect(rawDiffPatch).toContain('+export const version = 3')
     const rawIncrementalPatch = await readFile(join(extractDir, '.pulld-incremental.patch'), 'utf8')
     expect(rawIncrementalPatch).toContain('-export const version = 2')
     expect(rawIncrementalPatch).toContain('+export const version = 3')
+
+    await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 77,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      skipSnapshot: true,
+      onLog: () => {},
+    })
+    expect(submittedMetadata?.prDiff).toContain('-export const version = 1')
+    expect(submittedMetadata?.incremental).toBeUndefined()
+    expect(submittedPrompt).not.toContain('.pulld-incremental.patch')
   })
 
   it('omits metadata.incremental and .pulld-incremental.patch when FullReviewRequired triggers', async () => {
@@ -2863,6 +2905,7 @@ describe('pulld action v1', () => {
       baseRef: 'main',
       expectedBaseSha: baseSha,
       prNumber: 80,
+      eventPayload: { pull_request: { number: 80, head: { sha: headSha }, base: { ref: 'main', sha: baseSha } } },
       trigger: 'pr_review',
       eventName: 'pull_request',
       workspaceDir: repoDir,
@@ -2886,6 +2929,8 @@ describe('pulld action v1', () => {
     await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
     const diffPatch = await readFile(join(extractDir, '.pulld-diff.patch'), 'utf8')
     expect(diffPatch).toContain('VERIFIED_PR_CHANGE')
+    if (variant === 'long')
+      expect(diffPatch).toContain('x'.repeat(125_000))
     expect(diffPatch).not.toContain('STALE_CHECKOUT_CHANGE')
     const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as Record<string, unknown>
     expect(contextJson.baseSha).toBe(baseSha)
@@ -3538,6 +3583,40 @@ describe('pulld action v1', () => {
     }
 
     expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('uses the PR description and link destinations for manual review references', async () => {
+    const lookups: string[] = []
+    let context: unknown
+    await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      repository: 'owner/repo',
+      headSha: 'a'.repeat(40),
+      skipSnapshot: true,
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'created',
+        issue: { number: 42, pull_request: {}, body: 'Refs [#7](https://github.com/other/repo/issues/7). Related to [#8](https://github.com/owner/repo/issues/9).' },
+        comment: { id: 301, body: '@pulld review', author_association: 'OWNER' },
+      },
+      onLog: () => {},
+      fetch: async (input, init) => {
+        const path = new URL(String(input)).pathname
+        if (/\/issues\/\d+$/.test(path)) {
+          lookups.push(path)
+          return Response.json({ number: 9, title: 'Local', state: 'open' })
+        }
+        if (path.endsWith('/v1/jobs')) {
+          context = JSON.parse(String(init?.body)).metadata.prContext
+          return Response.json({ message: 'offline' }, { status: 503 })
+        }
+        return Response.json([])
+      },
+    })
+    expect(lookups).toEqual(['/repos/owner/repo/issues/9'])
+    expect(context).toMatchObject({ relatedWork: [{ number: 9, state: 'open', kind: 'issue' }] })
   })
 
   it('falls through empty GITHUB_BASE_REF to eventMeta.baseRef and honors PULLD_HEAD_SHA / PULLD_BASE_REF overrides', async () => {
