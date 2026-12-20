@@ -5486,7 +5486,7 @@ async function runActionWithContext(options: RunActionOptions, generatedDiff?: s
         }
         if (securityPassIncompleteReason || enforceIncompleteReason)
           await reviewLabels?.set(null)
-        return publishRes
+        return terminalUsage ? err({ ...publishRes.error, usage: terminalUsage }) : publishRes
       }
       published.push(...publishRes.value)
     }

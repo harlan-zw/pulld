@@ -517,7 +517,7 @@ describe('evaluateAutoRepairHandoff and evaluatePostReviewGovernance', () => {
 })
 
 describe('runAction automatic repair handoff integration', () => {
-  it('keeps review read-only, persists repair-round marker, verifies propose_patch, and pushes fix in a fresh Repair job', async () => {
+  it.each(['open', 'closed'])('reports repair usage when the PR is %s after verification', async (state) => {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-autorepair-ws-'))
     const bareRemoteDir = await mkdtemp(join(tmpdir(), 'pulld-autorepair-remote-'))
     try {
@@ -574,7 +574,7 @@ describe('runAction automatic repair handoff integration', () => {
         if (method === 'GET' && url.endsWith('/pulls/55')) {
           return new Response(JSON.stringify({
             number: 55,
-            state: 'open',
+            state: verifyCalls.length > 0 ? state : 'open',
             draft: false,
             html_url: 'https://github.com/harlan-zw/pulld/pull/55',
             head: { ref: 'feat/token-fix', sha: prHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
@@ -659,7 +659,8 @@ describe('runAction automatic repair handoff integration', () => {
                   },
                 },
               })
-              sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+              const usage = state === 'closed' ? { inputTokens: 100, outputTokens: 10, costUsd: null } : undefined
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded', usage } })
             }
             else {
               // Second job: fresh Repair job proposing a verified patch targeting PR #55
@@ -712,10 +713,16 @@ describe('runAction automatic repair handoff integration', () => {
         priorBlockingFingerprints: [fpA],
       })
 
-      // In-runner verify ran against PR branch and pushed verified commit to remote PR branch
+      // The PR can close between verification and publication.
       expect(verifyCalls).toEqual([
         { round: 1, verifyCommand: 'pnpm test', baseRef: 'feat/token-fix' },
       ])
+      if (state === 'closed') {
+        expect(res).toMatchObject({ value: { autoRepair: { status: 'error', pushedToPrBranch: false } } })
+        if (res._tag === 'Ok')
+          expect(formatActionSummaryMarkdown(res.value)).toContain('Reported total · 600 in / 90 out')
+        return
+      }
       const remoteLog = (await execFileAsync('git', ['log', '-1', '--pretty=%s', 'refs/heads/feat/token-fix'], { cwd: bareRemoteDir })).stdout.trim()
       expect(remoteLog).toBe('fix(token): guard null payload')
 
