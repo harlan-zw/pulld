@@ -1,5 +1,6 @@
 import type { InteractiveAction } from '../src/interactive-controls.ts'
 import { describe, expect, it } from 'vitest'
+import { extractEffectivePreviousHeadline } from '../src/action/router.ts'
 import {
   detectCheckedControls,
   formatActionCheckbox,
@@ -125,6 +126,18 @@ describe('detectCheckedControls', () => {
 })
 
 describe('renderWorkingStatusComment', () => {
+  it('preserves the last blocked review while the next revision is deferred', () => {
+    const rendered = renderWorkingStatusComment({
+      prNumber: 12,
+      lastReviewedSha: SHA,
+      previousHeadline: 'Blocked · V80',
+      statusText: '⚪ **Deferred** · Lane paused',
+      retry: { headSha: 'c'.repeat(40), baseSha: 'b'.repeat(40), baseRef: 'main', reason: 'deferred' },
+    })
+    expect(extractReviewedSha(rendered)).toBe(SHA)
+    expect(extractEffectivePreviousHeadline(rendered)).toBe('Blocked · V80')
+  })
+
   it('renders complete working comment without advancing reviewed-sha when lastReviewedSha is omitted', () => {
     const rendered = renderWorkingStatusComment({
       repository: REPO,

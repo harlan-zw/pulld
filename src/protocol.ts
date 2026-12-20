@@ -331,6 +331,7 @@ export type JobEventPayload
   | {
     type: 'job.completed'
     status: JobTerminalStatus
+    failureReason?: 'provider_capacity'
     message?: string
     usage?: Usage
   }
@@ -1632,6 +1633,8 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
     case 'job.completed': {
       if (raw.status !== 'succeeded' && raw.status !== 'failed' && raw.status !== 'cancelled')
         return err({ _tag: 'Configuration', message: 'Invalid job.completed status.' })
+      if (raw.failureReason !== undefined && (raw.status !== 'failed' || raw.failureReason !== 'provider_capacity'))
+        return err({ _tag: 'Configuration', message: 'Invalid job.completed failure reason.' })
       if (raw.message !== undefined && (typeof raw.message !== 'string' || raw.message.length > 4096))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed message.' })
       let usage: Usage | undefined
@@ -1652,6 +1655,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
       return ok({
         type: 'job.completed',
         status: raw.status,
+        ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
       })

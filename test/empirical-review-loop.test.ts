@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from '../src/action/baseline.ts'
+import { reviewOutputs } from '../src/action/review-outputs.ts'
 import { runCli } from '../src/cli.ts'
 import {
   collectEvalFixturesFromGitHub,
@@ -3208,7 +3209,16 @@ describe('incomplete required security pass fails closed', () => {
     expect(finalCheck?.title).toBe('Review incomplete')
   })
 
-  it('fails check run and preserves prior findings without resolving threads when the dedicated security pass fails', async () => {
+  it.each([
+    ['partial_review', 'status "failed"', 'security'],
+    ['daemon_offline', 'No daemon is online', 'security'],
+    ['daemon_busy', 'The daemon is busy', 'security'],
+    ['deferred', 'The daemon deferred the security pass', 'security'],
+    ['provider_capacity', 'The agent provider reached its usage limit', 'security'],
+    ['provider_capacity', 'The agent provider reached its usage limit', 'primary'],
+    ['daemon_offline', 'no daemon online', 'comment'],
+  ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
+    const primary = pass === 'primary'
     const repoDir = await makeStrictPulldRepo()
     const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let lastJobId = ''
@@ -3233,7 +3243,9 @@ describe('incomplete required security pass fails closed', () => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
         lastJobId = body.id
         jobCount += 1
-        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+        if ((jobCount === 2 || pass === 'comment') && reason === 'daemon_offline')
+          return new Response(null, { status: 503 })
+        return new Response(JSON.stringify({ id: body.id, connectedWorkers: 1 }), { status: 201 })
       }
       if (method === 'GET' && url.endsWith('/pulls/8')) {
         return new Response(JSON.stringify({
@@ -3295,7 +3307,7 @@ describe('incomplete required security pass fails closed', () => {
       trigger: 'pr_review',
       prNumber: 8,
       prompt: 'Review this PR.',
-      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      allowedOutputs: pass === 'comment' ? ['comment'] : ['post_review', 'comment', 'enable_auto_merge'],
       skipSnapshot: true,
       postWorkingComment: true,
       autoRepair: false,
@@ -3303,16 +3315,24 @@ describe('incomplete required security pass fails closed', () => {
       appAuth: makeMockAppAuth(),
       fetch: mockFetch,
       onLog: () => {},
+      reportReview: true,
+      queueWaitSec: 0.1,
       createWebSocket: (url) => {
         const sock = new MockReviewSocket(url)
         const currentJobNumber = jobCount
         queueMicrotask(() => {
           sock.open()
+          if (currentJobNumber === 2 && reason === 'daemon_busy')
+            return
           const jobId = lastJobId
           const emit = (seq: number, payload: JobEventPayload) => {
             sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
           }
           emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (reason === 'provider_capacity' && (primary || currentJobNumber === 2)) {
+            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', message: 'Unavailable' })
+            return
+          }
           if (currentJobNumber === 1) {
             emit(2, {
               type: 'job.proposal',
@@ -3336,32 +3356,60 @@ describe('incomplete required security pass fails closed', () => {
             })
             emit(4, { type: 'job.completed', status: 'succeeded', usage: { inputTokens: 80, outputTokens: 20, costUsd: 0.01 } })
           }
+          else if (reason === 'deferred') {
+            emit(2, { type: 'job.completed', status: 'cancelled', message: '[pulld:deferred:paused] Lane paused' })
+          }
           else {
-            emit(2, { type: 'job.completed', status: 'failed', message: 'security pass timed out' })
+            emit(2, { type: 'job.completed', status: 'failed', message: 'provider capacity unavailable' })
           }
         })
         return sock
       },
     })
 
+    if (pass === 'comment') {
+      expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
+      expect(patchedComments.at(-1)).not.toContain('pulld:retry:')
+      return
+    }
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
       expect(res.value.shouldFail).toBe(true)
       expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
     }
-    expect(jobCount).toBe(2)
+    expect(jobCount).toBe(primary ? 1 : 2)
     expect(autoMergeAttempted).toBe(false)
     expect(threadResolveAttempted).toBe(false)
     const finalStatusComment = patchedComments.at(-1) ?? ''
-    expect(finalStatusComment).toContain('Security pass incomplete')
+    const title = primary ? 'Review incomplete' : 'Security pass incomplete'
+    if (res._tag === 'Ok')
+      expect(res.value.followUpUsage?.security?.blockingOutcome).toBe(primary ? undefined : 'incomplete')
+    expect(finalStatusComment).toContain(title)
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(finalStatusComment).not.toContain('Ready')
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Security pass incomplete')
-    expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
+    expect(finalCheck?.title).toBe(title)
+    if (!primary)
+      expect(finalCheck?.summary).toContain('Security pass incomplete')
+    if (reason === 'partial_review')
+      expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
+    expect(finalCheck?.summary).toContain(message)
+    expect(finalStatusComment).toContain(message)
+    if (reason === 'partial_review')
+      expect(finalStatusComment).not.toContain('pulld:retry:')
+    else
+      expect(finalStatusComment).toContain(`<!-- pulld:retry:v1:${reason}:abcdef1234567890abcdef1234567890abcdef12:${baseSha}:main -->`)
+    expect(finalStatusComment).not.toContain('pulld:reviewed-sha:abcdef')
     expect(finalCheck?.summary).not.toContain('Reported total')
+    expect(reviewOutputs(res)).toMatchObject({
+      'review-status': 'incomplete',
+      'review-reason': reason,
+      'review-retryable': String(reason !== 'partial_review'),
+      'review-verdict': '',
+      'blocking-count': '',
+    })
   })
 
   it('treats a dedicated security pass that returns status succeeded with shouldFail true as incomplete', async () => {
@@ -3558,7 +3606,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.at(-1)?.title).toBe('Security pass incomplete')
   })
 
-  it('publishes only one canonical post_review with merged security findings when primary review emits duplicate reviews', async () => {
+  it.each(['blocker', 'veto', 'clean'] as const)('reports the security pass outcome after merging duplicate reviews (%s)', async (outcome) => {
     const repoDir = await makeStrictPulldRepo()
     let lastJobId = ''
     let jobCount = 0
@@ -3664,18 +3712,20 @@ describe('incomplete required security pass fails closed', () => {
               proposal: {
                 type: 'post_review',
                 prNumber: 9,
-                event: 'COMMENT',
+                event: outcome === 'veto' ? 'REQUEST_CHANGES' : 'COMMENT',
                 body: '',
                 comments: [],
-                findings: [{
-                  summary: 'JWT signature check skipped for alg none',
-                  proof: 'verifyToken accepts unsigned tokens when header.alg is none.',
-                  fix: 'Pin allowed asymmetric algorithms before verification.',
-                  severity: 'critical',
-                  confidence: 98,
-                  path: 'src/auth/verify.ts',
-                  line: 12,
-                }],
+                findings: outcome !== 'blocker'
+                  ? []
+                  : [{
+                      summary: 'JWT signature check skipped for alg none',
+                      proof: 'verifyToken accepts unsigned tokens when header.alg is none.',
+                      fix: 'Pin allowed asymmetric algorithms before verification.',
+                      severity: 'critical',
+                      confidence: 98,
+                      path: 'src/auth/verify.ts',
+                      line: 12,
+                    }],
               },
             })
             emit(3, { type: 'job.completed', status: 'succeeded', usage: { inputTokens: 300, cachedInputTokens: 200, outputTokens: 50, costUsd: null } })
@@ -3689,12 +3739,23 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCount).toBe(2)
     expect(reviewRuns[0]).toBe(reviewRuns[1])
     expect(postedComments).toHaveLength(1)
+    const summary = completedCheckRuns.at(-1)?.summary
+    expect(res).toMatchObject({ value: { followUpUsage: { security: { blockingOutcome: outcome === 'clean' ? 'unchanged' : 'introduced' } } } })
+    if (outcome === 'clean') {
+      expect(summary).toContain('Security pass added no review blocker')
+      return
+    }
+    expect(summary).toContain('Security pass introduced a review blocker')
+    if (outcome === 'veto') {
+      expect(res).toMatchObject({ value: { shouldFail: true } })
+      expect(completedCheckRuns.at(-1)?.conclusion).toBe('failure')
+      return
+    }
     expect(postedComments[0]).toContain('JWT signature check skipped for alg none')
     expect(postedComments[0]).not.toContain('Ready')
     expect(res).toMatchObject({ value: { shouldFail: false } })
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
     expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
-    const summary = completedCheckRuns.at(-1)?.summary
     expect(summary).toContain('Primary · claude · 100 in / 20 out')
     expect(summary).toContain('Security · claude · 300 in / 50 out')
     expect(summary).toContain('200 cached')

@@ -946,7 +946,7 @@ function selectBestDaemon(
 
   for (const candidate of candidates) {
     const { daemonId, maxConcurrency, connectedAt, draining, laneLimits } = candidate.attachment
-    if (draining)
+    if (draining || candidate.attachment.pausedLanes?.includes(jobLane))
       continue
     if (!daemonMatchesSpecRouting(candidate.attachment, spec))
       continue
@@ -3616,6 +3616,11 @@ export class BridgeRelay extends DurableObject<Env> {
         else
           updatedLaneAttachment.pauseReason = frame.pauseReason
         ws.serializeAttachment(updatedLaneAttachment)
+        if (attachment.pausedLanes?.some(lane => !frame.pausedLanes.includes(lane))) {
+          const deadline = this.dispatchQueuedJobs()
+          if (deadline !== null)
+            await this.scheduleCleanupAlarm(deadline)
+        }
         return
       }
       case 'DaemonJobRejected': {
@@ -3915,6 +3920,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (
       payload.type === 'job.completed'
       && payload.status === 'failed'
+      && payload.failureReason === undefined
       && payload.usage === undefined
       && isConcurrencyRejectionMessage(payload.message)
     ) {
@@ -5708,6 +5714,9 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const parsedQueue: Array<{ row: JobRow, spec: JobSpec }> = []
     for (const row of queuedJobs) {
+      // A lane can resume before the cleanup alarm processes expired jobs.
+      if (row.job_deadline_at !== null && row.job_deadline_at <= now)
+        continue
       let parsedJson: unknown
       try {
         parsedJson = JSON.parse(row.spec_json)

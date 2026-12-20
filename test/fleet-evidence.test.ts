@@ -45,7 +45,9 @@ async function scan(body: string, mode = '') {
         return Response.json([mode === 'pages' ? { ...file, filename: 'src/auth/keys.ts' } : file])
       }
       if (path.endsWith('/comments')) {
-        const comment = { id: 51, user: { login: 'github-actions[bot]' }, body }
+        const comment = { id: 51, user: { login: mode === 'untrusted' ? 'someone' : 'github-actions[bot]' }, body }
+        if (mode === 'replaced')
+          return Response.json([comment, { ...comment, id: 52, body: review }])
         if (mode === 'invalid link')
           return Response.json([comment], { headers: { link: '<https://other.example/page>; rel="next"' } })
         if (mode === 'invalid comment')
@@ -77,6 +79,35 @@ async function scan(body: string, mode = '') {
 }
 
 describe('fleet evidence', () => {
+  const retry = `${marker}\n<!-- pulld:retry:v1:provider_capacity:${head.sha}:${base.sha}:main -->\n🔴 **Review incomplete** · Capacity`
+  it('lists the matching retry without promoting the review to a verdict', async () => {
+    const result = await scan(retry)
+    expect(result.retryablePrs).toEqual([{
+      repo,
+      prNumber: 31,
+      headSha: head.sha,
+      baseSha: base.sha,
+      baseRef: base.ref,
+      reason: 'provider_capacity',
+    }])
+    expect(result.needsYouPrs).toEqual([])
+    expect(result.body).toContain('Retry')
+    expect(result.body).not.toContain('Queue clear')
+  })
+
+  it.each([
+    ['moved head', retry.replace(head.sha, merge)],
+    ['changed base', retry.replace(base.sha, merge)],
+    ['retargeted', retry.replace('main', 'release')],
+    ['unknown reason', retry.replace('provider_capacity', 'other')],
+    ['quoted', retry.replace('<!-- pulld:retry', '> <!-- pulld:retry')],
+    ['wrong status', retry.replace('Review incomplete', 'Ready')],
+    ['untrusted', retry],
+    ['replaced', retry],
+  ] as const)('ignores %s retry evidence', async (mode, body) => {
+    expect((await scan(body, mode)).retryablePrs).toEqual([])
+  })
+
   it.each([
     ['Skipped', `${marker}\n⚪ **Skipped**\nPrevious review · V0`, /retry/i],
     ['Waiting', `${marker}\n⚪ **Waiting**`, /daemon/i],
