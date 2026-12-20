@@ -18,6 +18,7 @@ import {
   parseGitHubLinkHeader,
   toSameOriginApiPath,
 } from '../github.ts'
+import { extractRelatedRefs } from '../markdown-neutralize.ts'
 import { isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import {
   extractPatchPaths,
@@ -36,7 +37,7 @@ import {
   formatOverviewMarker,
   formatTriageMarker,
 } from '../review-format.ts'
-import { truncateOutput } from '../scrubber.ts'
+import { redactSecrets, truncateOutput } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { computeHeadCiAssessment } from './router.ts'
 
@@ -370,6 +371,10 @@ export async function capturePullRequestDiffText(
     }
   }
 
+  return readPullRequestDiff(workspaceDir, ranges, 'review')
+}
+
+async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview'): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
     const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
       cwd: workspaceDir,
@@ -379,7 +384,7 @@ export async function capturePullRequestDiffText(
       r => ({ stdout: r.stdout, maxBufferExceeded: false }),
       (error: unknown) => {
         const errObj = error as { code?: unknown, stdout?: unknown } | null
-        if (errObj?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        if (purpose === 'review' && errObj?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
           return {
             stdout: typeof errObj.stdout === 'string' ? errObj.stdout : '',
             maxBufferExceeded: true,
@@ -487,11 +492,17 @@ export async function computeIncrementalReviewDiff(
   )
 }
 
+export interface PullRequestDiffContext {
+  diffStat?: string
+  diff?: string
+  pinned?: { baseSha: string, headSha: string, patch: CapturedPullRequestDiff }
+}
+
 export async function buildPullRequestDiffContext(
   workspaceDir: string,
   baseRef: string | undefined,
   options?: { baseSha?: string, headSha?: string },
-): Promise<{ diffStat?: string, diff?: string }> {
+): Promise<PullRequestDiffContext> {
   const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
     ? options.baseSha.trim()
     : undefined
@@ -527,14 +538,14 @@ export async function buildPullRequestDiffContext(
       maxBuffer: 2 * 1024 * 1024,
     }).then(r => r.stdout, () => null)
     if (stat && stat.trim().length > 0) {
-      const diff = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
-        cwd: workspaceDir,
-        encoding: 'utf8',
-        maxBuffer: 8 * 1024 * 1024,
-      }).then(r => r.stdout.slice(0, 120_000), () => undefined)
+      const patch = await readPullRequestDiff(workspaceDir, [range], 'preview')
+      const diff = patch?.diff.slice(0, 120_000)
       return {
         diffStat: stat.slice(0, 16_000),
         ...(diff ? { diff } : {}),
+        ...(verifiedBaseSha?.length === 40 && verifiedHeadSha?.length === 40 && patch && !patch.truncated
+          ? { pinned: { baseSha: verifiedBaseSha, headSha: verifiedHeadSha, patch } }
+          : {}),
       }
     }
   }
@@ -672,11 +683,61 @@ export async function fetchOpenBotPriorFindings(
   return ok(findings)
 }
 
+export async function fetchRelatedWork(input: {
+  repository: string
+  repoPath: string
+  prNumber: number
+  text: string
+  github: GitHubRestHelper
+  privateDetails: readonly string[]
+  signal?: AbortSignal
+  log: (line: string) => void
+}) {
+  const numbers = new Set<number>()
+  for (const ref of extractRelatedRefs(input.text, input.repository)) {
+    if (!ref.startsWith('#'))
+      continue
+    const number = Number(ref.slice(1))
+    if (Number.isSafeInteger(number) && number > 0 && number !== input.prNumber)
+      numbers.add(number)
+    if (numbers.size === 3)
+      break
+  }
+  if (!numbers.size)
+    return []
+
+  const timeout = AbortSignal.timeout(3000)
+  const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout
+  const items = await Promise.all([...numbers].map(async (number) => {
+    const result = await input.github.request('read', `${input.repoPath}/issues/${number}`, { signal })
+    const data = result._tag === 'Ok' ? githubObject(result.value.data) : undefined
+    if (data?.number !== number || typeof data.title !== 'string' || (data.state !== 'open' && data.state !== 'closed')) {
+      input.log(`[pulld] system: Skipped unavailable reference #${number}.`)
+      return undefined
+    }
+    return {
+      number,
+      kind: githubObject(data.pull_request) ? 'pr' : 'issue',
+      state: data.state,
+      title: redactSecrets(data.title, { privateDetails: input.privateDetails }).replaceAll(/\s+/g, ' ').trim().slice(0, 120),
+    } as const
+  }))
+  return items.filter(item => item !== undefined)
+}
+
+export interface ReviewFileList {
+  files: PullRequestFile[]
+  hasBinaryFiles: boolean
+  truncated?: boolean
+  allFilesHaveTextPatch?: boolean
+  hasAmbiguousZeroLineFiles?: boolean
+}
+
 export async function fetchPullRequestFiles(
   repoPath: string,
   prNumber: number,
   github: GitHubRestHelper,
-): Promise<Result<{ files: PullRequestFile[], hasBinaryFiles: boolean, truncated?: boolean, allFilesHaveTextPatch?: boolean, hasAmbiguousZeroLineFiles?: boolean }, TaskFailure>> {
+): Promise<Result<ReviewFileList, TaskFailure>> {
   const pageRes = await github.paginate(
     'read',
     `${repoPath}/pulls/${prNumber}/files?per_page=100`,

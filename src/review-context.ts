@@ -7,6 +7,7 @@ interface ContextInputs {
   files: readonly { path: string, previousFilename?: string | null }[] | undefined
   rules: readonly string[] | undefined
   policies: readonly string[] | undefined
+  relatedWork?: readonly { kind: 'pr' | 'issue', number: number }[]
   limitations: string[]
 }
 
@@ -31,6 +32,9 @@ export function reviewContext(input: ContextInputs): string[] {
     `Changed files (${input.files?.length ?? 'unknown'}) · ${paths(touched)}`,
     `Rule files · ${paths(input.rules)}`,
     `Policy files · ${paths(input.policies)}`,
+    ...(input.relatedWork?.length
+      ? [`Related work · ${input.relatedWork.map(item => `${item.kind === 'pr' ? 'PR' : 'Issue'} #${item.number}`).join(', ')}`]
+      : []),
     ...input.limitations,
   ]
 }

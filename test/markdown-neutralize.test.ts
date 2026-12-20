@@ -10,11 +10,15 @@ import {
   formatTriageMarker,
   renderInlineFindingComment,
 } from '../src/review-format.ts'
-import { neutralizeGitHubMarkdown, neutralizeGitHubTitle, scrubProposal } from '../src/scrubber.ts'
+import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, scrubProposal } from '../src/scrubber.ts'
 
 const ZWSP = '\u200B'
 
 describe('neutralizeGitHubMarkdown', () => {
+  it('keeps related work outside the closing permission list', () => {
+    expect([...extractClosingIssueRefs('Refs #12. Stacked on #42. Fixes #4.')]).toEqual(['#4'])
+  })
+
   it('defuses unintended @mentions while preserving emails, scoped npm packages, URLs, and package versions', () => {
     const input = [
       'Ping @alice and (@harlan-zw) and **@Bob_1**.',
