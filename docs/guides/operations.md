@@ -13,7 +13,19 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `review-verdict` | Only completed reviews report `ready`, `review`, `delicate`, `blocked` or `dismiss`. |
 | `blocking-count` | Active blocking findings after dismissals. Empty unless completed. Explicit change requests can block with zero findings. |
 | `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed` or `partial_review`. |
-| `review-retryable` | `true` for busy or offline workers, deferred jobs and unverified PR state. |
+| `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
+
+When a daemon pauses a lane, the relay can assign work to another matching daemon.
+If all matching daemons pause that lane, jobs wait until a lane resumes or the wait expires.
+If a required security pass loses capacity, the check fails and reports `incomplete`.
+Check `review-retryable` before requesting a new review on the latest commit.
+If either pass exhausts available agent provider capacity, the action reports `provider_capacity`.
+The check still fails. Wait for capacity before requesting a new review.
+
+When a security pass runs, the check and action summary show whether it introduced a review blocker.
+The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
+An explicit change request can introduce a blocker without a finding. An advisory finding alone cannot.
+Count completed passes separately from incomplete attempts. The repository's merge rules still apply.
 
 For a pull request workflow with a reusable job called `review`, use this condition on a downstream job.
 
@@ -234,6 +246,18 @@ Pulldemon ranks a PR when its trusted review matches the head commit, base branc
 The review must include a score, and CI must pass.
 Pulldemon lists missing reviews, retries, author changes and CI problems separately.
 If a review lacks base information, request a new review.
+
+To find reviews waiting for capacity after a GitHub Actions workflow ends, run the digest in read-only mode.
+
+```bash
+pulld digest --repos owner/repo-a,owner/repo-b --dry-run --json
+```
+
+The `retryablePrs` list uses the latest trusted overview for each open, non-draft pull request.
+The action records a retry only when it can verify the review inputs and update the working comment.
+The digest checks the head commit, base commit and base branch again.
+Check `warnings` for incomplete scans. Missing comments can also leave reviews out of this list.
+When capacity returns, request a fresh review on the current revision. The digest never starts a review.
 
 Pulldemon reads up to ten pages each for open PRs, changed files, comments and tracking issues.
 If a read fails or more pages remain, the digest shows **Partial scan**.
