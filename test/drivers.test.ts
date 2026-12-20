@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
+import { runTierReview } from '../scripts/review-benchmark.ts'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
@@ -184,6 +185,33 @@ const VERIFY_FEEDBACK: VerifyFeedback = {
   passed: false,
   outputTail: 'FAIL test/foo.test.ts: expected 2 to equal 3',
 }
+
+it('keeps the benchmark tier on retries and counts missing usage separately', async () => {
+  const run = vi.fn(async (ctx: DriverRunContext) => {
+    expect(ctx.job).toMatchObject({ model: 'fixed', modelTier: 'fast' })
+    return ok({ finalText: 'Complete', proposals: [], ...(ctx.round === 1
+      ? { usage: { inputTokens: 15, outputTokens: 4, costUsd: null } }
+      : {}) })
+  })
+  const { ctx } = makeContext({ job: makeJob({ model: 'fixed' }) })
+  const report = vi.fn()
+  const result = await runTierReview('fast', {
+    id: 'codex',
+    probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+    run,
+    resume: run,
+  }, async (driver) => {
+    await driver.run(ctx)
+    await driver.resume({ ...ctx, round: 2 }, 'id', VERIFY_FEEDBACK)
+    return err({ _tag: 'Capacity', message: 'Quota exhausted' })
+  }, report)
+  expect(result._tag).toBe('Err')
+  expect(ctx.job.modelTier).toBeUndefined()
+  expect(report).toHaveBeenCalledWith({
+    tier: 'fast',
+    attempts: { starts: 2, inputTokens: 15, outputTokens: 4, cachedInputTokens: 0, missingUsage: 1 },
+  })
+})
 
 it('counts late resumes of sampled reviews after the budget sample fills', async () => {
   const budget = createReviewBudget()

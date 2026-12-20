@@ -1,7 +1,18 @@
 # Check a review against known defects
 
-Run this from a Pulldemon source checkout with dependencies installed and an agent provider configured.
+Run these commands from a Pulldemon source checkout with dependencies installed.
 Use Node.js 24 or later.
+
+## Find regression checks before opening a pull request
+
+```sh
+node scripts/review-history.ts src/fleet.ts src/publisher/review.ts
+```
+
+Pass changed paths relative to the repository root. The command matches the three cases below.
+Each match gives a past failure, the fix commit and a test file.
+Run the relevant file with `pnpm exec vitest run test/fleet-evidence.test.ts`, for example.
+An empty list means no recorded match. This lookup uses no agent provider.
 
 ## Replay three Pulldemon regressions
 
@@ -21,10 +32,43 @@ Each pair shares rules and the local review budget. Pulldemon rejects changes to
 | [Threads](https://github.com/harlan-zw/pulld/pull/179) | A reworded finding closed its active thread. |
 | [Queue](https://github.com/harlan-zw/pulld/pull/186) | An incomplete scan reported a clear queue. |
 
-A catch requires the changed line and the concrete input, actual result and expected result.
+A catch requires exactly one finding with the changed line, concrete input, actual result and expected result.
 The totals count missed cases, false blockers on repairs and other noise on repairs separately.
 Inspect `unverified` findings for wording differences. They count as misses.
 Any miss, false blocker, noise or provider failure makes the command exit nonzero.
+
+## Compare Codex review effort
+
+Choose a configured Codex model that supports both effort levels.
+Each command starts six local reviews. Normal provider charges apply.
+
+```sh
+node scripts/review-benchmark.ts --suite history --driver codex --model "$MODEL" --tier standard > standard.json
+node scripts/review-benchmark.ts --suite history --driver codex --model "$MODEL" --tier fast > fast.json
+```
+
+The benchmark requests low effort for `fast`, medium for `standard` and high for `flagship`.
+The model stays fixed. These settings apply only to the benchmark.
+
+Compare missed defects and false blockers first. Then compare `trial.attempts` for the same cases.
+It counts provider starts, retries and reported tokens. If `missingUsage` exceeds zero, token totals are incomplete.
+Each tier review also writes its counts to standard error. These records survive a later provider failure.
+The `usage` field shows the local review report or `null` when unavailable. Do not add it to the attempt totals.
+
+Compare the two saved history reports offline. This command starts no reviews.
+
+```sh
+node scripts/compare-review-effort.ts standard.json fast.json
+```
+
+Use the same clean checkout and model for both runs. Each report records the Git revision before the first review.
+The comparison pairs cases by file and fix commit. It rejects missing fixtures and mixed revisions, models or tiers.
+A `blocking` catch blocked or dismissed the broken change. An `advisory` catch found the defect without blocking it.
+Check both repairs and defects. A tier can catch every defect and still lose a blocking verdict.
+The comparison sums only `trial.attempts`. If any usage report is missing, it returns `usage: null` for both tiers.
+Cached input is part of input. Token totals cannot establish cost or subscription savings.
+
+Repeat the comparison before drawing conclusions. Three examples cannot establish a safe default for all reviews.
 
 ## Check the delivery threshold
 
