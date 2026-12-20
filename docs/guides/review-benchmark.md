@@ -43,8 +43,8 @@ Choose a configured Codex model that supports both effort levels.
 Each command starts six local reviews. Normal provider charges apply.
 
 ```sh
-node scripts/review-benchmark.ts --suite history --driver codex --model "$MODEL" --tier standard
-node scripts/review-benchmark.ts --suite history --driver codex --model "$MODEL" --tier fast
+node scripts/review-benchmark.ts --suite history --driver codex --model "$MODEL" --tier standard > standard.json
+node scripts/review-benchmark.ts --suite history --driver codex --model "$MODEL" --tier fast > fast.json
 ```
 
 The benchmark requests low effort for `fast`, medium for `standard` and high for `flagship`.
@@ -54,6 +54,20 @@ Compare missed defects and false blockers first. Then compare `trial.attempts` f
 It counts provider starts, retries and reported tokens. If `missingUsage` exceeds zero, token totals are incomplete.
 Each tier review also writes its counts to standard error. These records survive a later provider failure.
 The `usage` field shows the local review report or `null` when unavailable. Do not add it to the attempt totals.
+
+Compare the two saved history reports offline. This command starts no reviews.
+
+```sh
+node scripts/compare-review-effort.ts standard.json fast.json
+```
+
+Use the same clean checkout and model for both runs. Each report records the Git revision before the first review.
+The comparison pairs cases by file and fix commit. It rejects missing fixtures and mixed revisions, models or tiers.
+A `blocking` catch blocked or dismissed the broken change. An `advisory` catch found the defect without blocking it.
+Check both repairs and defects. A tier can catch every defect and still lose a blocking verdict.
+The comparison sums only `trial.attempts`. If any usage report is missing, it returns `usage: null` for both tiers.
+Cached input is part of input. Token totals cannot establish cost or subscription savings.
+
 Repeat the comparison before drawing conclusions. Three examples cannot establish a safe default for all reviews.
 
 ## Check the delivery threshold

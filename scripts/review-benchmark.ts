@@ -179,8 +179,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (values.suite === 'history') {
     if (!values.model?.trim())
       throw new Error('Pin a model with --model for historical comparisons.')
+    const revision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: import.meta.dirname, encoding: 'utf8' }).trim()
     const result = await runHistoryBenchmark(reviewer)
-    console.log(JSON.stringify(result, null, 2))
+    console.log(JSON.stringify({ revision, ...result }, null, 2))
     if (result.totals.missed || result.totals.falseBlockers || result.totals.noise)
       process.exitCode = 1
   }
