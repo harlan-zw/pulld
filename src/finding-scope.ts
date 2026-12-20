@@ -24,7 +24,8 @@ const GITHUB_REVERT_TITLE_PATTERN = /^Revert\s+["'\u201C].+["'\u201D]/
 const CONVENTIONAL_REVERT_TITLE_PATTERN = /^revert(?:\([^)\r\n]+\))?!?:\s*/i
 const REVERTS_PR_REF_PATTERN = /\bReverts\s+([\w.-]+\/[\w.-]+)?#(\d+)\b/i
 const REVERTS_PR_URL_PATTERN = /\bReverts\s+https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/i
-const TITLE_PR_NUMBER_PATTERN = /\(#(\d+)\)|#(\d+)\b/
+const TITLE_PR_SUFFIX_PATTERN = /\(([\w.-]+\/[\w.-]+)?#(\d+)\)["'\u201D]?$/
+const TITLE_PR_NUMBER_PATTERN = /([\w.-]+\/[\w.-]+)?#(\d+)\b/
 const REVERTS_COMMIT_SHA_PATTERN = /\bThis reverts commit\s+([0-9a-f]{7,40})\b/i
 const FIX_TITLE_PATTERN = /^fix(?:\([^)\r\n]+\))?!?:\s*/i
 const FIX_FORWARD_REF_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug|breakage)\s+(?:from|in|introduced\s+(?:by|in))|fix[- ]forward(?:\s+(?:for|of|from))?|follow[- ]up\s+fix\s+(?:for|to|from)|regression\s+(?:from|in|after))\s+([\w.-]+\/[\w.-]+)?#(\d+)\b/i
@@ -202,9 +203,11 @@ export function detectRevertTarget(title: string, body?: string): RevertTarget |
     || CONVENTIONAL_REVERT_TITLE_PATTERN.test(trimmedTitle)
 
   const bodyPrMatch = REVERTS_PR_REF_PATTERN.exec(textBody) ?? REVERTS_PR_URL_PATTERN.exec(textBody)
-  const titlePrMatch = isRevertTitle ? TITLE_PR_NUMBER_PATTERN.exec(trimmedTitle) : null
-  const targetRepo = bodyPrMatch?.[1]?.toLowerCase()
-  const targetPrNumber = parsePositiveInt(bodyPrMatch?.[2] ?? titlePrMatch?.[1] ?? titlePrMatch?.[2])
+  const prMatch = bodyPrMatch ?? (isRevertTitle
+    ? TITLE_PR_SUFFIX_PATTERN.exec(trimmedTitle) ?? TITLE_PR_NUMBER_PATTERN.exec(trimmedTitle)
+    : null)
+  const targetRepo = prMatch?.[1]?.toLowerCase()
+  const targetPrNumber = parsePositiveInt(prMatch?.[2])
 
   const shaMatch = REVERTS_COMMIT_SHA_PATTERN.exec(textBody)
   const targetSha = shaMatch?.[1]?.toLowerCase()

@@ -6,9 +6,9 @@ import type { Result, TaskFailure } from './types.ts'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { githubObject, parseRepositoryName } from './github-auth.ts'
 import { createGitHubRestHelper, mapGitHubPullRequestFiles } from './github.ts'
+import { linkMergedChanges } from './outcomes.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isTrustedStateAuthor } from './publisher/types.ts'
 import { defaultRepoPulldConfig } from './repo-policy.ts'
@@ -72,8 +72,10 @@ export interface EvalSummary {
   zeroHumanPrecision: number | null
   baselineDiff?: {
     regressed: boolean
+    insufficient: Array<keyof EvalBaseline>
     recallDelta: number | null
     noiseDelta: number | null
+    precisionDelta: number | null
     reasons: string[]
   }
   results: EvalReplayCaseResult[]
@@ -110,7 +112,7 @@ export interface CollectEvalFixturesResult {
 export interface RunEvalReplayOptions {
   fixtures: readonly EvalFixture[]
   config?: RepoPulldConfig
-  baseline?: EvalBaseline
+  baseline?: Partial<EvalBaseline>
   /** Optional custom evaluator (for live LLM driver replay); defaults to deterministic policy/floor replay. */
   evaluateCase?: (fixture: EvalFixture, config: RepoPulldConfig) => Promise<EvalReplayCaseResult> | EvalReplayCaseResult
 }
@@ -212,8 +214,11 @@ export async function collectEvalFixturesFromGitHub(
     body: string
     baseSha: string
     headSha: string
+    mergeCommitSha: string
+    mergedMs: number
     mergedAt: string
   }> = []
+  const seen = new Set<number>()
 
   const perPage = Math.min(100, limit)
   const maxPages = Math.ceil(limit / perPage)
@@ -230,6 +235,10 @@ export async function collectEvalFixturesFromGitHub(
       const pr = githubObject(raw)
       if (!pr || typeof pr.merged_at !== 'string' || !pr.merged_at || typeof pr.number !== 'number' || typeof pr.title !== 'string')
         continue
+      const mergedMs = Date.parse(pr.merged_at)
+      if (!Number.isFinite(mergedMs) || seen.has(pr.number))
+        continue
+      seen.add(pr.number)
       const baseObj = githubObject(pr.base)
       const headObj = githubObject(pr.head)
       mergedPrs.push({
@@ -237,7 +246,9 @@ export async function collectEvalFixturesFromGitHub(
         title: pr.title,
         body: typeof pr.body === 'string' ? pr.body : '',
         baseSha: typeof baseObj?.sha === 'string' ? baseObj.sha : '',
-        headSha: typeof headObj?.sha === 'string' ? headObj.sha : '',
+        headSha: typeof headObj?.sha === 'string' ? headObj.sha.trim().toLowerCase() : '',
+        mergeCommitSha: typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha.trim().toLowerCase() : '',
+        mergedMs,
         mergedAt: pr.merged_at,
       })
       if (mergedPrs.length >= limit)
@@ -247,27 +258,7 @@ export async function collectEvalFixturesFromGitHub(
       break
   }
 
-  // First pass: map revert & fix-forward PRs back to the originating PR numbers they regressed.
-  const revertedTargets = new Map<number, number>()
-  const fixForwardTargets = new Map<number, number>()
-  const remedialPrNumbers = new Set<number>()
-
-  for (const pr of mergedPrs) {
-    const revertTarget = detectRevertTarget(pr.title, pr.body)
-    if (revertTarget !== null) {
-      remedialPrNumbers.add(pr.number)
-      if (revertTarget.targetPrNumber !== undefined)
-        revertedTargets.set(revertTarget.targetPrNumber, pr.number)
-      continue
-    }
-    const fixForward = detectFixForwardTarget(pr.title, pr.body)
-    if (fixForward !== null) {
-      remedialPrNumbers.add(pr.number)
-      if (fixForward.targetPrNumber !== undefined)
-        fixForwardTargets.set(fixForward.targetPrNumber, pr.number)
-    }
-  }
-
+  const { revertedTargets, fixForwardTargets, remedialPrNumbers } = linkMergedChanges(options.repo, mergedPrs)
   const byNumber = new Map(mergedPrs.map(pr => [pr.number, pr]))
   const selected: Array<{ pr: typeof mergedPrs[number], label: EvalFixtureLabel, linkedTargetPr?: number, notes?: string }> = []
   const selectedNumbers = new Set<number>()
@@ -315,13 +306,19 @@ export async function collectEvalFixturesFromGitHub(
   const incompleteDismissalPrs: number[] = []
 
   for (const entry of selected) {
-    const filesRes = await github.request('read', `${repoPath}/pulls/${entry.pr.number}/files?per_page=100`, {
-      signal: options.signal,
+    const filesRes = await github.paginate('read', `${repoPath}/pulls/${entry.pr.number}/files?per_page=100`, {
+      maxPages: 30,
+      requireArray: true,
+      ...(options.signal ? { signal: options.signal } : {}),
     })
     if (filesRes._tag === 'Err')
       return filesRes
-    const rawFiles = Array.isArray(filesRes.value.data) ? filesRes.value.data : []
-    const files = mapGitHubPullRequestFiles(rawFiles)
+    const { items, truncated } = filesRes.value
+    if (truncated || items.length >= 3000)
+      return err({ _tag: 'Capacity', message: `Cannot collect PR #${entry.pr.number}. GitHub may have omitted changed files.` })
+    const files = mapGitHubPullRequestFiles(items)
+    if (files.length !== items.length)
+      return err({ _tag: 'Permanent', message: `GitHub returned an invalid file list for PR #${entry.pr.number}.` })
 
     let dismissedFingerprints: string[] = []
     let prDismissalsIncomplete = false
@@ -401,7 +398,7 @@ export async function collectEvalFixturesFromGitHub(
 /** Pure scorer computing incident recall, clean-PR noise rate, zero-human precision, and baseline drift. */
 export function scoreEvalReplay(
   results: readonly EvalReplayCaseResult[],
-  baseline?: EvalBaseline,
+  baseline?: Partial<EvalBaseline>,
 ): EvalSummary {
   let bugCases = 0
   let cleanCases = 0
@@ -430,23 +427,42 @@ export function scoreEvalReplay(
     }
   }
 
-  const incidentRecall = bugCases > 0 ? round3(bugsCaught / bugCases) : null
-  const cleanNoiseRate = cleanCases > 0 ? round3(cleanFlagged / cleanCases) : null
-  const zeroHumanPrecision = zeroHumanTotal > 0 ? round3(zeroHumanClean / zeroHumanTotal) : null
+  const incidentRecall = bugCases > 0 ? bugsCaught / bugCases : null
+  const cleanNoiseRate = cleanCases > 0 ? cleanFlagged / cleanCases : null
+  const zeroHumanPrecision = zeroHumanTotal > 0 ? zeroHumanClean / zeroHumanTotal : null
 
   let baselineDiff: EvalSummary['baselineDiff']
   if (baseline) {
-    const recallDelta = incidentRecall !== null ? round3(incidentRecall - baseline.incidentRecall) : null
-    const noiseDelta = cleanNoiseRate !== null ? round3(cleanNoiseRate - baseline.cleanNoiseRate) : null
+    const insufficient: Array<keyof EvalBaseline> = []
+    function delta(metric: keyof EvalBaseline, value: number | null) {
+      const target = baseline?.[metric]
+      if (target === undefined)
+        return null
+      if (value === null) {
+        insufficient.push(metric)
+        return null
+      }
+      return value - target
+    }
+    const recallDelta = delta('incidentRecall', incidentRecall)
+    const noiseDelta = delta('cleanNoiseRate', cleanNoiseRate)
+    const precisionDelta = delta('zeroHumanPrecision', zeroHumanPrecision)
     const reasons: string[] = []
-    if (recallDelta !== null && recallDelta < -0.02)
-      reasons.push(`The incident flag rate fell ${Math.abs(round3(recallDelta * 100))} percentage points below baseline.`)
-    if (noiseDelta !== null && noiseDelta > 0.05)
+    // Binary subtraction can push an exact boundary past the tolerance (0.2 - 0.15 > 0.05).
+    if (recallDelta !== null && recallDelta < -0.02 - Number.EPSILON)
+      reasons.push(`The incident flag rate fell ${round3(-recallDelta * 100)} percentage points below baseline.`)
+    if (noiseDelta !== null && noiseDelta > 0.05 + Number.EPSILON)
       reasons.push(`The clean PR flag rate rose ${round3(noiseDelta * 100)} percentage points above baseline.`)
+    if (precisionDelta !== null && precisionDelta < 0) {
+      const points = round3(-precisionDelta * 100)
+      reasons.push(`The clean share of allowed cases fell ${points || 'less than 0.001'} percentage points below baseline.`)
+    }
     baselineDiff = {
       regressed: reasons.length > 0,
+      insufficient,
       recallDelta,
       noiseDelta,
+      precisionDelta,
       reasons,
     }
   }
