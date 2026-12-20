@@ -3319,7 +3319,7 @@ describe('incomplete required security pass fails closed', () => {
                 prNumber: 8,
               },
             })
-            emit(4, { type: 'job.completed', status: 'succeeded' })
+            emit(4, { type: 'job.completed', status: 'succeeded', usage: { inputTokens: 80, outputTokens: 20, costUsd: 0.01 } })
           }
           else {
             emit(2, { type: 'job.completed', status: 'failed', message: 'security pass timed out' })
@@ -3345,6 +3345,8 @@ describe('incomplete required security pass fails closed', () => {
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
     expect(finalCheck?.title).toBe('Security pass incomplete')
+    expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
+    expect(finalCheck?.summary).not.toContain('Reported total')
   })
 
   it('treats a dedicated security pass that returns status succeeded with shouldFail true as incomplete', async () => {
@@ -3636,7 +3638,7 @@ describe('incomplete required security pass fails closed', () => {
               round: 1,
               proposal: { type: 'post_review', prNumber: 9, event: 'COMMENT', body: '', comments: [], findings: [] },
             })
-            emit(4, { type: 'job.completed', status: 'succeeded' })
+            emit(4, { type: 'job.completed', status: 'succeeded', usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.01 } })
           }
           else {
             emit(2, {
@@ -3659,7 +3661,7 @@ describe('incomplete required security pass fails closed', () => {
                 }],
               },
             })
-            emit(3, { type: 'job.completed', status: 'succeeded' })
+            emit(3, { type: 'job.completed', status: 'succeeded', usage: { inputTokens: 300, cachedInputTokens: 200, outputTokens: 50, costUsd: null } })
           }
         })
         return sock
@@ -3675,6 +3677,10 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
     expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
     const summary = completedCheckRuns.at(-1)?.summary
+    expect(summary).toContain('Primary · claude · 100 in / 20 out')
+    expect(summary).toContain('Security · claude · 300 in / 50 out')
+    expect(summary).toContain('200 cached')
+    expect(summary).toContain('Reported total · 400 in / 70 out')
     expect(summary).toContain('This neutral check does not block merging.')
     expect(summary).toContain('Review the findings')
     expect(summary).toContain('allowPushToPrBranch')
