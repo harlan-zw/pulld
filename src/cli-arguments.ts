@@ -40,6 +40,7 @@ export type CliCommand
   }
   | {
     _tag: 'Status'
+    reviewBudget?: number
     socketPath?: string
     relayUrl?: string
     token?: string
@@ -518,7 +519,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     }
 
     case 'status': {
-      const tokens = tokenizeArgs(rest, new Set(['--socket', '--relay', '--token']), new Set(['--json']))
+      const tokens = tokenizeArgs(rest, new Set(['--socket', '--relay', '--token', '--review-budget']), new Set(['--json']))
       if (tokens._tag === 'Err')
         return tokens
       if (tokens.value.booleans.has('--help'))
@@ -528,8 +529,12 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const socketPath = tokens.value.values.get('--socket')
       const relayUrl = tokens.value.values.get('--relay')
       const token = tokens.value.values.get('--token')
+      const budget = parseIntFlag(tokens.value.values.get('--review-budget'), '--review-budget', 0, Number.MAX_SAFE_INTEGER)
+      if (budget._tag === 'Err')
+        return budget
       return ok({
         _tag: 'Status',
+        ...(budget.value !== undefined ? { reviewBudget: budget.value } : {}),
         ...(socketPath ? { socketPath } : {}),
         ...(relayUrl ? { relayUrl } : {}),
         ...(token ? { token } : {}),
@@ -1594,7 +1599,7 @@ Usage:
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
-  pulld status [--socket PATH] [--relay URL] [--token TOKEN] [--json]
+  pulld status [--review-budget STARTS] [--socket PATH] [--relay URL] [--token TOKEN] [--json]
   pulld pause [patch|review|all] [--socket PATH] [--json]
   pulld resume [patch|review|all] [--socket PATH] [--json]
   pulld ps [--relay URL] [--token TOKEN] [--json]

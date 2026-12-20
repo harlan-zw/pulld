@@ -120,6 +120,37 @@ pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sent
 
 `--local` runs tools through the same registry, secret scrubber, and output size cap used inside GitHub Actions.
 
+## Preview a shared review budget
+
+Run this on the daemon host after a batch of pull requests.
+
+```bash
+pulld status --review-budget 100
+pulld status --review-budget 100 --json
+```
+
+The number limits provider starts in a simulation. The command never delays or cancels work.
+One start means one call to run or resume an agent provider. A start can make several model requests.
+
+The daemon combines all repositories and providers in the sample.
+It counts retries, provider switches and verification resumes.
+It groups security reviews and automatic repairs with their primary job when they share a review run ID.
+Older actions can report separate reviews and omit unlinked repairs.
+
+The preview considers runs in the order they first started.
+If all observed starts for a run fit, it subtracts them from the budget.
+Otherwise, it counts the run in `wouldDefer` and considers the next run.
+For example, a budget of ten starts fits five reviews that each used two starts.
+
+The daemon samples the first 1,000 runs after startup. It keeps counting their follow-ups.
+When it excludes a new run, the preview sets `truncated` to `true`. Restarting clears the sample.
+The preview includes only starts already observed on this daemon. Active runs can still grow.
+It cannot predict remaining subscription capacity or account for work on another daemon.
+
+The JSON field `reviewBudget.providers` shows reported token counts across the entire sample.
+Check `missingUsage` before comparing providers. It includes pending starts and starts without a usage report.
+Cached input counts are part of input where providers report them.
+
 ## Manage the daemon service
 
 On Linux hosts running [examples/sandbox/pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service):

@@ -3557,6 +3557,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     : undefined
   const mergedMetadata: JsonObject = {
     ...(baseMetadata ?? {}),
+    ...(trigger === 'pr_review' && !isDedicatedSecurityPass ? { reviewRunId: jobId } : {}),
     ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
     ...(allowIncrementalCoverage ? { incremental: true } : {}),
     ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
@@ -5071,14 +5072,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
           ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
-          ...(hasExplicitMetadataPrDiff
-            ? {
-                metadata: {
-                  prDiff: baseMetadata!.prDiff!,
-                  ...(baseMetadata?.prDiffTruncated === true ? { prDiffTruncated: true } : {}),
-                },
-              }
-            : {}),
+          metadata: {
+            reviewRunId: jobId,
+            ...(hasExplicitMetadataPrDiff ? { prDiff: baseMetadata!.prDiff! } : {}),
+            ...(hasExplicitMetadataPrDiff && baseMetadata?.prDiffTruncated === true ? { prDiffTruncated: true } : {}),
+          },
           dryRun: true,
           isSecurityPass: true,
           dedicatedSecurityPass: false,
@@ -5678,6 +5676,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
         contextJson: repairContextJson,
+        metadata: { reviewRunId: jobId },
         ...(verifyForAutoRepair ? { verifyCommand: verifyForAutoRepair } : {}),
         ...(options.lazyVerifyDeps !== undefined ? { lazyVerifyDeps: options.lazyVerifyDeps } : {}),
         ...(options.requireBwrap !== undefined ? { requireBwrap: options.requireBwrap } : {}),

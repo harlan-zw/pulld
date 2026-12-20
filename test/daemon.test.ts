@@ -7,6 +7,7 @@ import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { runCli } from '../src/cli.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
@@ -96,6 +97,86 @@ function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
 }
 
 describe('startPulldDaemon', () => {
+  it('replays whole review runs across repositories without limiting dispatch', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-budget-'))
+    const socket = join(dir, 'control.sock')
+    const ws = new MockWebSocket('ws://localhost')
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'test',
+      env: {},
+      controlSocketPath: socket,
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async ctx => ok({
+          finalText: 'Complete',
+          proposals: [],
+          ...(ctx.job.trigger === 'repair' ? {} : { usage: { inputTokens: 9, cachedInputTokens: 4, outputTokens: 3, costUsd: null } }),
+        }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      await handle.controlReady
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      async function assign(id: string, name: string, run: string, trigger: JobSpec['trigger'] = 'pr_review') {
+        const job = makeJob({
+          id,
+          trigger,
+          repo: { ...makeJob().repo, name },
+          metadata: { reviewRunId: run },
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        })
+        ws.receiveFromRelay({ _tag: 'JobAssign', job })
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'))
+      }
+      await assign('primary-a', 'first', 'run-1')
+      await assign('primary-b', 'second', 'run-1')
+      await assign('security-a', 'first', 'run-1')
+      await assign('repair-a', 'first', 'run-1', 'repair')
+      const preview = async (limit: number) => {
+        let output = ''
+        const code = await runCli(['status', '--socket', socket, '--review-budget', String(limit), '--json'], {
+          env: {},
+          stdout: (text) => { output += text },
+          stderr: () => {},
+        })
+        expect(code).toBe(0)
+        return JSON.parse(output).reviewBudget
+      }
+      expect(await preview(2)).toMatchObject({
+        limit: 2,
+        starts: 4,
+        runs: 2,
+        wouldDefer: 1,
+        startsThatFit: 1,
+        providers: { claude: { starts: 4, missingUsage: 1, inputTokens: 27, cachedInputTokens: 12, outputTokens: 9 } },
+      })
+      await assign('new-run', 'first', 'run-2')
+      expect(await preview(0)).toMatchObject({ starts: 5, runs: 3, wouldDefer: 3, startsThatFit: 0 })
+      expect(await preview(5)).toMatchObject({ starts: 5, runs: 3, wouldDefer: 0, startsThatFit: 5 })
+      let text = ''
+      const relay = vi.fn(async () => Response.json({}))
+      expect(await runCli(['status', '--socket', socket, '--review-budget', '2'], {
+        env: { PULLD_RELAY_URL: 'https://relay.example.com' },
+        fetch: relay,
+        stdout: (chunk) => { text += chunk },
+      })).toBe(0)
+      expect(relay).not.toHaveBeenCalled()
+      expect(text).toContain('5 provider starts across 3 runs')
+      expect(text).toContain('Runs that would wait: 1')
+      expect(await requestControl({ path: socket, command: 'status', args: { reviewBudget: -1 } })).toMatchObject({ _tag: 'Err' })
+    }
+    finally {
+      await handle.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('completes DaemonHello handshake, responds to RelayPing, scrubs outputs, and runs multi-round verify loop', async () => {
     const sockets: MockWebSocket[] = []
     const resumeCalls: Array<{ sessionId: string, feedback: VerifyFeedback, round: number }> = []
@@ -153,7 +234,10 @@ describe('startPulldDaemon', () => {
       privateDetails: ['/home/harlan-secret'],
     }
 
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-resume-'))
+    const socket = join(dir, 'control.sock')
     const handle = startPulldDaemon({
+      controlSocketPath: socket,
       relayUrl: 'https://relay.example.com/',
       token: 'daemon-secret-token',
       daemonId: 'daemon-test-1',
@@ -287,9 +371,14 @@ describe('startPulldDaemon', () => {
         },
       })
       expect(handle.activeJobIds()).toEqual([])
+      await handle.controlReady
+      expect(await requestControl({ path: socket, command: 'status', args: { reviewBudget: 1 } })).toMatchObject({
+        value: { reviewBudget: { starts: 2, runs: 1, wouldDefer: 1 } },
+      })
     }
     finally {
       await handle.stop('test complete')
+      await rm(dir, { recursive: true, force: true })
     }
   })
 
@@ -1214,6 +1303,20 @@ describe('startPulldDaemon', () => {
       expect(eventsFor('job-failover-02').filter(e => e.type === 'job.claimed')).toEqual([
         { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'codex' },
       ])
+
+      expect(await requestControl({ path: socketPath, command: 'status', args: { reviewBudget: 1 } })).toMatchObject({
+        value: {
+          reviewBudget: {
+            starts: 3,
+            runs: 2,
+            wouldDefer: 1,
+            providers: {
+              claude: { starts: 1, inputTokens: 10, outputTokens: 0 },
+              codex: { starts: 2, inputTokens: 240, outputTokens: 120 },
+            },
+          },
+        },
+      })
 
       // 3. Explicit backend='claude' does NOT switch providers even when claude hits Capacity.
       ws.receiveFromRelay({

@@ -12,6 +12,7 @@ import type {
   SafeOutputType,
   ToolDescriptor,
 } from './protocol.ts'
+import type { ReviewBudgetPreview } from './review-budget.ts'
 import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
@@ -58,6 +59,7 @@ import {
   RELAY_CAPABILITY_ROUND_READY,
   requiresReviewVerdict,
 } from './protocol.ts'
+import { createReviewBudget } from './review-budget.ts'
 import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
@@ -143,6 +145,7 @@ export interface DaemonControlRecentJob {
 }
 
 export interface DaemonControlStatus {
+  reviewBudget?: ReviewBudgetPreview
   daemonId: string
   pool: string
   mode: DaemonMachineMode | null
@@ -1541,6 +1544,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     publishLanePauseState()
   }
 
+  const reviewBudget = createReviewBudget()
+  const drivers = options.controlSocketPath ? options.drivers.map(reviewBudget.track) : options.drivers
   const selectDriver = async (
     job: JobSpec,
     selectOptions: {
@@ -1554,7 +1559,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       await probeAllDrivers()
 
     const byId = new Map<ConcreteAgentBackend, AgentDriver>()
-    for (const driver of options.drivers)
+    for (const driver of drivers)
       byId.set(driver.id, driver)
 
     const excludeIds = selectOptions.excludeIds
@@ -2688,7 +2693,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   let controlServerOwnedPath: string | undefined
   const effectiveSandboxBackend: SandboxBackend = options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')
 
-  const buildControlStatus = (): JsonValue => {
+  const buildControlStatus = (limit?: number): JsonValue => {
     const currentTime = now()
     const reviewLane = resolveLaneProfile(effectiveProfile, 'review')
     const patchLane = resolveLaneProfile(effectiveProfile, 'patch')
@@ -2714,6 +2719,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       relayUrl: options.relayUrl,
       mode: effectiveProfile.mode ?? null,
       uptimeSec: Math.max(0, Math.floor((currentTime - startedAtMs) / 1000)),
+      ...(limit !== undefined ? { reviewBudget: { ...reviewBudget.preview(limit) } } : {}),
       connected: helloSent && currentWs !== null && currentWs.readyState === 1,
       draining,
       sandboxBackend: effectiveSandboxBackend,
@@ -2780,8 +2786,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     ? startControlServer({
         path: controlSocketPath,
         handle: async (command, args) => {
-          if (command === 'status')
-            return ok(buildControlStatus())
+          if (command === 'status') {
+            const limit = args.reviewBudget
+            if (limit !== undefined && (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0))
+              return err({ _tag: 'Configuration', message: 'The review budget must be a nonnegative integer.' })
+            return ok(buildControlStatus(limit))
+          }
           if (command === 'pause') {
             const laneRes = parseControlLaneArg(args.lane ?? 'patch')
             if (laneRes._tag === 'Err')
