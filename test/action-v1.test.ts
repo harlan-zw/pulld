@@ -2798,7 +2798,7 @@ describe('pulld action v1', () => {
     expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
   })
 
-  it('builds .pulld-diff.patch from verified baseSha...headSha on security passes even when checkout HEAD is stale', async () => {
+  it.each(['short', 'long', 'custom'])('pins the review patch on stale checkouts and removes only generated %s previews', async (variant) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-sha-diff-'))
     tempDirs.push(repoDir)
 
@@ -2811,7 +2811,7 @@ describe('pulld action v1', () => {
     const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
     await execFileAsync('git', ['checkout', '-b', 'feat/pr-head'], { cwd: repoDir })
-    await writeFile(join(repoDir, 'auth.ts'), 'export const safe = false // VERIFIED_PR_CHANGE\n', 'utf8')
+    await writeFile(join(repoDir, 'auth.ts'), `export const safe = false // VERIFIED_PR_CHANGE${variant === 'long' ? 'x'.repeat(125_000) : ''}\n`, 'utf8')
     await execFileAsync('git', ['commit', '-am', 'pr change'], { cwd: repoDir })
     const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
@@ -2852,7 +2852,11 @@ describe('pulld action v1', () => {
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
 
-    const res = await runAction({
+    const customDiff = variant === 'custom'
+      ? (await execFileAsync('git', ['diff', `${baseSha}...${headSha}`], { cwd: repoDir })).stdout
+      : undefined
+    const res = await runActionFromEnv({}, {
+      ...(customDiff ? { contextJson: { diff: customDiff } } : {}),
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha,
@@ -2862,7 +2866,7 @@ describe('pulld action v1', () => {
       trigger: 'pr_review',
       eventName: 'pull_request',
       workspaceDir: repoDir,
-      isSecurityPass: true,
+      isSecurityPass: variant !== 'short',
       dedicatedSecurityPass: false,
       dryRun: true,
       postWorkingComment: false,
@@ -2886,6 +2890,10 @@ describe('pulld action v1', () => {
     const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as Record<string, unknown>
     expect(contextJson.baseSha).toBe(baseSha)
     expect(contextJson.headSha).toBe(headSha)
+    expect(contextJson.diffFile).toBe('.pulld-diff.patch')
+    expect(contextJson.diff).toBe(customDiff)
+    if (variant !== 'custom')
+      expect(contextJson.diffStat).toContain('auth.ts')
 
     // buildPullRequestDiffContext also pins baseSha...headSha when supplied.
     const pinnedContext = await buildPullRequestDiffContext(repoDir, 'main', { baseSha, headSha })
