@@ -3,6 +3,27 @@
 Run these commands from a Pulldemon source checkout with dependencies installed.
 Use Node.js 24 or later.
 
+## Compare review input without a provider
+
+```sh
+node scripts/compare-review-cost.ts origin/main HEAD
+```
+
+The command runs the current benchmark against both committed source trees. It writes `.build/review-cost.json`.
+Both runs use the installed dependencies and the same 200-line TypeScript change.
+
+| Scenario | What counts as input |
+| --- | --- |
+| GitHub | The primary job prompts and one read each of the generated patch and context |
+| Local CLI | Both passes, including prompts and one read of each file per pass |
+| Local HTTP | The message contents sent to the simulated endpoint across both passes |
+
+For code PRs to `main`, Check compares the merge commit with its first parent.
+After a successful run, one GitHub comment tracks the estimated input change. Expand unchanged results to see the numbers.
+Each row models 100 repetitions at an illustrative $3 per million input tokens.
+The benchmark uses `o200k_base`. It excludes cache discounts, output, tool formatting and later exploration.
+The rows describe separate scenarios. Do not add them together or use them to predict a bill.
+
 ## Find regression checks before opening a pull request
 
 ```sh
