@@ -27,6 +27,7 @@ import {
   selectReadyDriver,
   summarizeVerifyFailure,
 } from '../src/drivers/index.ts'
+import { runReviewTurn } from '../src/drivers/review.ts'
 import {
   clampAllowedOutputsForTrustTier,
   parseJobSpec,
@@ -915,6 +916,22 @@ describe('claude driver', () => {
     expect(aborted._tag).toBe('Err')
     if (aborted._tag === 'Err')
       expect(aborted.error.message).toContain('cancelled')
+  })
+
+  it.each([
+    { feedback: false, expected: 'Capacity' },
+    { feedback: true, expected: 'Permanent' },
+  ])('handles a Claude quota notice after feedback=$feedback', async ({ feedback, expected }) => {
+    const text = 'You have hit your weekly limit'
+    const messages = [
+      ...(feedback ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+      { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text }] } },
+      { type: 'result', is_error: true, result: text, usage: { input_tokens: 12, output_tokens: 0 } },
+    ]
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: ['post_review'] }) })
+    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: expected, usage: { inputTokens: 12 } } })
   })
 
   it('classifies provider content-filter refusals as ContentPolicy without misclassifying network or flag errors', async () => {
