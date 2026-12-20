@@ -21,6 +21,7 @@ import {
 import { detectFixForwardTarget } from '../src/finding-scope.ts'
 import { runFleetDigest } from '../src/fleet.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
+import { detectRevertTarget } from '../src/index.ts'
 import { classifyDeterministicIntentDelta } from '../src/intent-delta.ts'
 import {
   collectGitHubOutcomeRecords,
@@ -617,6 +618,11 @@ describe('intent-delta reuse on follow-up pushes', () => {
 })
 
 describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and replay eval CLI', () => {
+  it('keeps the repository in revert titles and prefers the original PR suffix', () => {
+    expect(detectRevertTarget('revert: other/repo#1')).toEqual({ targetRepo: 'other/repo', targetPrNumber: 1 })
+    expect(detectRevertTarget('Revert "update other/repo#1 (#2)"')).toEqual({ targetPrNumber: 2 })
+  })
+
   it('detects fix-forward regressions while ignoring reverts', () => {
     const ff = detectFixForwardTarget('fix(relay): fix regression from #42', 'Follow-up fix for #42.')
     expect(ff?.targetPrNumber).toBe(42)
@@ -718,6 +724,103 @@ describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and
       expect(res.value.circuitBreaker?._tag).toBe('Ok')
       expect(res.value.body).toContain('Outer loop health & DX funnel')
     }
+  })
+
+  it.each([
+    ['clean', '--baseline-recall', 'incidentRecall'],
+    ['incident', '--baseline-noise', 'cleanNoiseRate'],
+    ['incident', '--baseline-precision', 'zeroHumanPrecision'],
+  ])('reports missing evidence for %s cases with %s', async (label, flag, metric) => {
+    const cwd = await makeTempDir('pulld-eval-')
+    const fixture = { id: 'app#1', repo: 'acme/app', title: 'Change', prNumber: 1, files: [makeFile('.github/workflows/check.yml')], label }
+    await writeFile(join(cwd, 'history.jsonl'), JSON.stringify(fixture))
+    let output = ''
+    const exit = await runCli(['eval', 'run', '--file', 'history.jsonl', flag, '0.5', '--json'], {
+      cwd,
+      stdout: (chunk) => { output += chunk },
+    })
+    expect(exit).toBe(1)
+    expect(JSON.parse(output).baselineDiff).toMatchObject({ insufficient: [metric], regressed: false })
+  })
+
+  it('can reuse reported precision on the same sample without a false regression', () => {
+    const cases = (['incident', 'clean', 'clean'] as const).map((label, i) => ({
+      fixtureId: `app#${i + 1}`,
+      repo: 'acme/app',
+      prNumber: i + 1,
+      label,
+      flagged: false,
+      allowedZeroHuman: true,
+      blockingFindings: 0,
+      reason: 'allowed',
+    }))
+    const { zeroHumanPrecision } = scoreEvalReplay(cases)
+    expect(scoreEvalReplay(cases, { zeroHumanPrecision: zeroHumanPrecision! }).baselineDiff?.regressed).toBe(false)
+  })
+
+  it('flags an allowed incident below the requested precision', () => {
+    const summary = scoreEvalReplay([
+      { fixtureId: 'a#1', repo: 'a/b', prNumber: 1, label: 'incident', flagged: false, allowedZeroHuman: true, blockingFindings: 0, reason: 'missed' },
+    ], { zeroHumanPrecision: 1 })
+    expect(summary.baselineDiff).toMatchObject({ regressed: true, precisionDelta: -1, insufficient: [] })
+  })
+
+  it.each([
+    ['0.9504', '0.04'],
+    ['0.950001', 'less than 0.001'],
+  ])('fails the CLI when 19 of 20 allowed cases fall short of %s precision', async (target, points) => {
+    const cwd = await makeTempDir('pulld-eval-')
+    const cases = Array.from({ length: 20 }, (_, i) => JSON.stringify({
+      id: `app#${i + 1}`,
+      repo: 'acme/app',
+      title: 'Change',
+      prNumber: i + 1,
+      files: [makeFile('README.md')],
+      label: i === 0 ? 'incident' : 'clean',
+    }))
+    await writeFile(join(cwd, 'history.jsonl'), cases.join('\n'))
+    let output = ''
+    const exit = await runCli(['eval', 'run', '--file', 'history.jsonl', '--baseline-precision', target], {
+      cwd,
+      stdout: (chunk) => { output += chunk },
+    })
+    expect(exit).toBe(1)
+    expect(output).toContain(`${points} percentage points below baseline`)
+  })
+
+  it.each([
+    ['incident', 47, 50, { incidentRecall: 0.96 }, false],
+    ['incident', 47, 50, { incidentRecall: 0.9604 }, true],
+    ['clean', 1, 5, { cleanNoiseRate: 0.15 }, false],
+    ['clean', 1, 5, { cleanNoiseRate: 0.1496 }, true],
+    ['incident', 2, 3, { incidentRecall: 0.687 }, true],
+    ['clean', 1, 3, { cleanNoiseRate: 0.283 }, true],
+  ] as const)('checks the unrounded %s rate for %i of %i cases against %j', (label, flagged, total, baseline, regressed) => {
+    const cases = Array.from({ length: total }, (_, i) => ({
+      fixtureId: `app#${i + 1}`,
+      repo: 'acme/app',
+      prNumber: i + 1,
+      label,
+      flagged: i < flagged,
+      allowedZeroHuman: i >= flagged,
+      blockingFindings: 0,
+      reason: 'policy',
+    }))
+    expect(scoreEvalReplay(cases, baseline).baselineDiff?.regressed).toBe(regressed)
+  })
+
+  it('does not impose a noise target when only recall was requested', async () => {
+    const cwd = await makeTempDir('pulld-eval-')
+    const cases = ['incident', 'clean'].map((label, i) => JSON.stringify({
+      id: `app#${i + 1}`,
+      repo: 'acme/app',
+      title: 'Change',
+      prNumber: i + 1,
+      files: [makeFile('.github/workflows/check.yml')],
+      label,
+    }))
+    await writeFile(join(cwd, 'history.jsonl'), cases.join('\n'))
+    expect(await runCli(['eval', 'run', '--file', 'history.jsonl', '--baseline-recall', '1'], { cwd, stdout: () => {} })).toBe(0)
   })
 
   it('collects historic reverted/fix-forward/clean fixtures and replays them via CLI', async () => {
@@ -4584,6 +4687,45 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     }
   })
 
+  it('counts later fixes only against observations for the merged head', async () => {
+    const head = 'a'.repeat(40)
+    const observed = (number: number, sha?: string) => ({
+      number,
+      title: 'Change',
+      headRefOid: head,
+      mergedAt: '2026-12-09T12:00:00Z',
+      comments: { nodes: [{
+        author: { __typename: 'Bot', login: 'github-actions' },
+        body: [
+          `<!-- pulld:overview:pr-${number} -->`,
+          ...(sha ? [`<!-- pulld:reviewed-sha:${sha} -->`] : []),
+          formatObserveShadowMarker({ mode: 'observe', floor: 'Reviewable', shadow: 'Contained', delta: 'would_relax' }),
+        ].join('\n'),
+      }] },
+    })
+    const nodes = [
+      observed(1, head),
+      observed(2, 'b'.repeat(40)),
+      observed(3),
+      observed(4, head),
+      { number: 5, title: 'Fix regression from #1', mergedAt: '2026-12-10T10:00:00Z' },
+      { number: 6, title: 'Revert "Change (#2)"', mergedAt: '2026-12-10T11:00:00Z' },
+    ]
+    const github = createGitHubRestHelper({
+      token: 'tok',
+      fetch: async () => Response.json({ data: { repository: { pullRequests: { nodes } } } }),
+    })
+    const result = await collectGitHubOutcomeRecords({ repo: 'acme/app', github, now: new Date('2026-12-11') })
+    if (result._tag === 'Err')
+      throw new Error(result.error.message)
+    const metrics = computeDxFunnelMetrics(result.value.records)
+    const breaker = evaluateOutcomeCircuitBreaker(result.value.records)
+    expect(metrics.observeReviewedCount).toBe(2)
+    expect(renderOutcomeHealthSection(metrics, breaker)).toContain('Would relax | 2 | 1 |')
+    expect(formatOutcomeSummaryMarker(metrics, breaker)).toContain('"would_relax":1')
+    expect(breaker.reverts).toBe(1)
+  })
+
   it('collects GraphQL review rounds, approval wait, blockers, and observe shadow telemetry with pagination dedup and fail-closed paging', async () => {
     const now = new Date('2026-12-11T00:00:00Z')
     let pageCalls = 0
@@ -4607,7 +4749,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                       createdAt: '2026-12-10T08:00:00Z',
                       mergedAt: '2026-12-10T12:00:00Z',
                       updatedAt: '2026-12-10T12:00:00Z',
-                      headRefOid: 'sha201',
+                      headRefOid: '1'.repeat(40),
                       mergeCommit: { oid: 'merge201' },
                       autoMergeRequest: null,
                       author: { login: 'dev-a' },
@@ -4645,6 +4787,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                             author: { __typename: 'Bot', login: 'harlan-github-agent' },
                             body: [
                               '<!-- pulld:overview:pr-201 -->',
+                              `<!-- pulld:reviewed-sha:${'1'.repeat(40)} -->`,
                               formatObserveShadowMarker({ mode: 'observe', floor: 'Sensitive', shadow: 'Sensitive', delta: 'agree' }),
                               '🟠 **Blocked** · 1 issue to fix before merge · V80',
                               '',
@@ -4664,7 +4807,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                       createdAt: '2026-12-10T10:00:00Z',
                       mergedAt: '2026-12-10T10:30:00Z',
                       updatedAt: '2026-12-10T10:30:00Z',
-                      headRefOid: 'sha202',
+                      headRefOid: '2'.repeat(40),
                       mergeCommit: { oid: 'merge202' },
                       autoMergeRequest: { enabledAt: '2026-12-10T10:20:00Z' },
                       author: { login: 'dev-a' },
@@ -4680,6 +4823,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                             author: { __typename: 'User', login: 'harlan-zw' },
                             body: [
                               '<!-- pulld:overview:pr-202 -->',
+                              `<!-- pulld:reviewed-sha:${'2'.repeat(40)} -->`,
                               formatRepairLineageMarker({ repairRound: 1, priorBlockingFingerprints: [] }),
                               '⚪ **Delicate** · critical change · V100',
                               '',
@@ -4727,7 +4871,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                     createdAt: '2026-12-09T10:00:00Z',
                     mergedAt: '2026-12-09T14:00:00Z',
                     updatedAt: '2026-12-09T14:00:00Z',
-                    headRefOid: 'sha203',
+                    headRefOid: '3'.repeat(40),
                     mergeCommit: { oid: 'merge203' },
                     autoMergeRequest: null,
                     author: { login: 'dev-a' },
@@ -4745,6 +4889,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                           author: { __typename: 'Bot', login: 'harlan-github-agent' },
                           body: [
                             '<!-- pulld:overview:pr-203 -->',
+                            `<!-- pulld:reviewed-sha:${'3'.repeat(40)} -->`,
                             formatObserveShadowMarker({ mode: 'observe', floor: 'Contained', shadow: 'Reviewable', delta: 'would_escalate' }),
                             '🔵 **Review** · V60',
                             '',
@@ -4868,7 +5013,8 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     expect(approvedReport).toContain('100%')
     expect(approvedReport).toContain('1 of 1 merged PR')
     expect(approvedReport).not.toMatch(/zero-human/i)
-    expect(rendered).toContain('**Classifier observe shadow:** `3` reviewed · `1` agreed · `1` would relax · `1` would escalate')
+    expect(rendered).toContain('3 of 4 merged PRs')
+    expect(rendered).toContain('| Would escalate | 1 | 0 |')
     expect(rendered).toContain('- `critical change` (1)')
     expect(rendered).toContain('- `diff size` (1)')
     expect(rendered).toContain('- `sensitive path` (1)')

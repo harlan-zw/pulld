@@ -4,7 +4,7 @@ import type { Result, TaskFailure } from './types.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
 import { isTrustedBotAuthor, isTrustedStateAuthor } from './publisher/types.ts'
-import { extractObserveShadowMarker, extractRepairLineage } from './review-format.ts'
+import { extractObserveShadowMarker, extractRepairLineage, formatOverviewMarker, formatReviewedShaMarker } from './review-format.ts'
 import { ok } from './types.ts'
 
 export type OutcomeKind = 'clean' | 'reverted' | 'fix_forward' | 'incident' | 'smoke_failed'
@@ -87,6 +87,8 @@ export interface DxFunnelMetrics {
   observeReviewedCount?: number
   observeWouldRelaxCount?: number
   observeWouldEscalateCount?: number
+  /** Count merged PRs with a recorded adverse outcome for each observed decision. */
+  observeEscapes?: Record<ObserveShadowDelta, number>
 }
 
 function round1(value: number): number {
@@ -264,10 +266,13 @@ export function computeDxFunnelMetrics(
   let observeReviewedCount = 0
   let observeWouldRelaxCount = 0
   let observeWouldEscalateCount = 0
+  const observeEscapes = { agree: 0, would_relax: 0, would_escalate: 0 }
   for (const record of records) {
     if (!record.observeShadow)
       continue
     observeReviewedCount++
+    if (record.outcome !== 'clean')
+      observeEscapes[record.observeShadow]++
     if (record.observeShadow === 'would_relax')
       observeWouldRelaxCount++
     else if (record.observeShadow === 'would_escalate')
@@ -285,7 +290,7 @@ export function computeDxFunnelMetrics(
     zeroHumanMergeShare: round2(autoMergedCount / mergedCount),
     topAutoMergeBlockers,
     ...(observeReviewedCount > 0
-      ? { observeReviewedCount, observeWouldRelaxCount, observeWouldEscalateCount }
+      ? { observeReviewedCount, observeWouldRelaxCount, observeWouldEscalateCount, observeEscapes }
       : {}),
   }
 }
@@ -329,9 +334,18 @@ export function renderOutcomeHealthSection(
     const relax = metrics.observeWouldRelaxCount ?? 0
     const escalate = metrics.observeWouldEscalateCount ?? 0
     const agree = Math.max(0, metrics.observeReviewedCount - relax - escalate)
+    const escapes = metrics.observeEscapes
     lines.push(
       '',
-      `**Classifier observe shadow:** \`${metrics.observeReviewedCount}\` reviewed · \`${agree}\` agreed · \`${relax}\` would relax · \`${escalate}\` would escalate`,
+      `**Classifier in observe mode** · ${metrics.observeReviewedCount} of ${metrics.mergedCount} merged PRs`,
+      '',
+      '| Decision | Merged PRs | PRs with later problems |',
+      '| --- | ---: | ---: |',
+      `| Agreed | ${agree} | ${escapes?.agree ?? '-'} |`,
+      `| Would relax | ${relax} | ${escapes?.would_relax ?? '-'} |`,
+      `| Would escalate | ${escalate} | ${escapes?.would_escalate ?? '-'} |`,
+      '',
+      'Problems include linked reverts, follow-up fixes, incidents and failed smoke checks in this window.',
     )
   }
 
@@ -342,6 +356,55 @@ export function renderOutcomeHealthSection(
   }
 
   return lines.join('\n')
+}
+
+interface MergedChange {
+  number: number
+  title: string
+  body: string
+  mergedMs: number
+  mergeCommitSha: string
+  headSha: string
+}
+
+/** Match a remedy only to an earlier PR in the same repository and sample. */
+export function linkMergedChanges(repo: string, changes: readonly MergedChange[]) {
+  const normalizedRepo = repo.trim().toLowerCase()
+  const byNumber = new Map(changes.map(pr => [pr.number, pr]))
+  const revertedTargets = new Map<number, number>()
+  const fixForwardTargets = new Map<number, number>()
+  const remedialPrNumbers = new Set<number>()
+
+  for (const source of changes) {
+    const revert = detectRevertTarget(source.title, source.body)
+    const target = revert ?? detectFixForwardTarget(source.title, source.body)
+    if (!target)
+      continue
+    remedialPrNumbers.add(source.number)
+    if (target.targetRepo && target.targetRepo !== normalizedRepo)
+      continue
+
+    const earlier = (pr: MergedChange) => pr.number !== source.number && pr.mergedMs < source.mergedMs
+    let match = target.targetPrNumber === undefined ? undefined : byNumber.get(target.targetPrNumber)
+    const sha = target.targetSha
+    if (sha) {
+      const candidates = changes.filter(pr => earlier(pr) && (pr.mergeCommitSha.startsWith(sha) || pr.headSha.startsWith(sha)))
+      if (candidates.length > 1) {
+        if (!match || !candidates.includes(match))
+          continue
+      }
+      else {
+        match = candidates[0] ?? match
+      }
+    }
+    if (!match || !earlier(match))
+      continue
+
+    const links = revert ? revertedTargets : fixForwardTargets
+    if (!links.has(match.number))
+      links.set(match.number, source.number)
+  }
+  return { revertedTargets, fixForwardTargets, remedialPrNumbers }
 }
 
 export interface CollectGitHubOutcomesOptions {
@@ -464,10 +527,13 @@ function graphqlItemToRestTrustItem(item: Record<string, unknown>): Record<strin
 function isTrustedPulldOverviewComment(
   comment: Record<string, unknown>,
   prNumber: number,
+  headSha: string,
   trustOptions?: TrustedStateAuthorOptions,
 ): boolean {
-  const body = typeof comment.body === 'string' ? comment.body : ''
-  if (!body.includes(`<!-- pulld:overview:pr-${prNumber} -->`))
+  if (typeof comment.body !== 'string' || !/^[a-f\d]{40}$/.test(headSha))
+    return false
+  const [overview, reviewed] = comment.body.trimStart().split(/\r?\n/, 2)
+  if (overview !== formatOverviewMarker(prNumber) || reviewed !== formatReviewedShaMarker(headSha))
     return false
   return isTrustedStateAuthor(graphqlItemToRestTrustItem(comment), trustOptions)
 }
@@ -605,15 +671,9 @@ export async function collectGitHubOutcomeRecords(
   const cutoffMs = nowMs - windowDays * 24 * 60 * 60 * 1000
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
 
-  interface RawMergedPr {
-    number: number
-    title: string
-    body: string
+  interface RawMergedPr extends MergedChange {
     createdAt?: string
     mergedAt: string
-    mergedMs: number
-    headSha: string
-    mergeCommitSha: string
     autoMerged: boolean
     reviewRounds?: number
     approvedAt?: string
@@ -741,7 +801,7 @@ export async function collectGitHubOutcomeRecords(
       let overviewTelemetry: ParsedPulldOverviewTelemetry | undefined
       for (const rawComment of [...commentNodes, ...tailCommentNodes]) {
         const comment = githubObject(rawComment)
-        if (!comment || !isTrustedPulldOverviewComment(comment, obj.number, options.trustOptions))
+        if (!comment || !isTrustedPulldOverviewComment(comment, obj.number, headSha, options.trustOptions))
           continue
         overviewTelemetry = parsePulldOverviewTelemetry(String(comment.body ?? ''))
       }
@@ -837,72 +897,10 @@ export async function collectGitHubOutcomeRecords(
     truncated = pageRes.value.truncated
   }
 
-  const normalizedRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
-  const byNumber = new Map<number, RawMergedPr>()
-  for (const pr of allMerged)
-    byNumber.set(pr.number, pr)
-
-  const resolveEarlierTarget = (
-    source: RawMergedPr,
-    targetRepo: string | undefined,
-    targetPrNumber: number | undefined,
-    targetSha: string | undefined,
-  ): number | undefined => {
-    if (targetRepo && targetRepo !== normalizedRepo)
-      return undefined
-    if (targetSha) {
-      const shaLower = targetSha.toLowerCase()
-      const mergeMatches = allMerged.filter(candidate =>
-        candidate.number !== source.number
-        && candidate.mergedMs < source.mergedMs
-        && candidate.mergeCommitSha.length > 0
-        && candidate.mergeCommitSha.startsWith(shaLower),
-      )
-      if (mergeMatches.length === 1)
-        return mergeMatches[0]!.number
-      if (mergeMatches.length > 1)
-        return undefined
-      const headMatches = allMerged.filter(candidate =>
-        candidate.number !== source.number
-        && candidate.mergedMs < source.mergedMs
-        && candidate.headSha.length > 0
-        && candidate.headSha.startsWith(shaLower),
-      )
-      if (headMatches.length === 1)
-        return headMatches[0]!.number
-      if (headMatches.length > 1)
-        return undefined
-    }
-    if (targetPrNumber !== undefined) {
-      const target = byNumber.get(targetPrNumber)
-      if (target && target.number !== source.number && target.mergedMs < source.mergedMs)
-        return target.number
-    }
-    return undefined
-  }
-
-  const revertedByPr = new Map<number, number>()
-  const fixForwardByPr = new Map<number, number>()
-  for (const pr of allMerged) {
-    const revertTarget = detectRevertTarget(pr.title, pr.body)
-    if (revertTarget) {
-      const resolved = resolveEarlierTarget(pr, revertTarget.targetRepo, revertTarget.targetPrNumber, revertTarget.targetSha)
-      if (resolved !== undefined && !revertedByPr.has(resolved)) {
-        revertedByPr.set(resolved, pr.number)
-        continue
-      }
-    }
-    const fixTarget = detectFixForwardTarget(pr.title, pr.body)
-    if (fixTarget) {
-      const resolved = resolveEarlierTarget(pr, fixTarget.targetRepo, fixTarget.targetPrNumber, fixTarget.targetSha)
-      if (resolved !== undefined && !fixForwardByPr.has(resolved))
-        fixForwardByPr.set(resolved, pr.number)
-    }
-  }
-
+  const { revertedTargets, fixForwardTargets } = linkMergedChanges(options.repo, allMerged)
   const records: OutcomeRecord[] = allMerged.map((pr) => {
-    const revertingPr = revertedByPr.get(pr.number)
-    const fixForwardPr = fixForwardByPr.get(pr.number)
+    const revertingPr = revertedTargets.get(pr.number)
+    const fixForwardPr = fixForwardTargets.get(pr.number)
     const outcome: OutcomeKind = revertingPr !== undefined
       ? 'reverted'
       : fixForwardPr !== undefined
@@ -965,6 +963,7 @@ export function formatOutcomeSummaryMarker(
           observeReviewedCount: metrics.observeReviewedCount,
           observeWouldRelaxCount: metrics.observeWouldRelaxCount ?? 0,
           observeWouldEscalateCount: metrics.observeWouldEscalateCount ?? 0,
+          observeEscapes: metrics.observeEscapes,
         }
       : {}),
   }

@@ -1213,6 +1213,7 @@ export interface ParsedEvalArgs {
   cleanSample?: number
   baselineRecall?: number
   baselineNoise?: number
+  baselinePrecision?: number
   json: boolean
   help: boolean
 }
@@ -1227,7 +1228,7 @@ export function parseEvalCliArgs(args: readonly string[]): Result<ParsedEvalArgs
 
   const tokens = tokenizeArgs(
     args.slice(1),
-    new Set(['--repo', '--file', '--out', '--preset', '--limit', '--clean-sample', '--baseline-recall', '--baseline-noise']),
+    new Set(['--repo', '--file', '--out', '--preset', '--limit', '--clean-sample', '--baseline-recall', '--baseline-noise', '--baseline-precision']),
     new Set(['--json']),
   )
   if (tokens._tag === 'Err')
@@ -1267,6 +1268,9 @@ export function parseEvalCliArgs(args: readonly string[]): Result<ParsedEvalArgs
   const baselineNoiseRes = parseOptionalUnitFloat('--baseline-noise')
   if (baselineNoiseRes._tag === 'Err')
     return baselineNoiseRes
+  const baselinePrecisionRes = parseOptionalUnitFloat('--baseline-precision')
+  if (baselinePrecisionRes._tag === 'Err')
+    return baselinePrecisionRes
 
   const repo = tokens.value.values.get('--repo')
   const file = tokens.value.values.get('--file')
@@ -1283,6 +1287,7 @@ export function parseEvalCliArgs(args: readonly string[]): Result<ParsedEvalArgs
     ...(cleanSampleRes.value !== undefined ? { cleanSample: cleanSampleRes.value } : {}),
     ...(baselineRecallRes.value !== undefined ? { baselineRecall: baselineRecallRes.value } : {}),
     ...(baselineNoiseRes.value !== undefined ? { baselineNoise: baselineNoiseRes.value } : {}),
+    ...(baselinePrecisionRes.value !== undefined ? { baselinePrecision: baselinePrecisionRes.value } : {}),
     json: tokens.value.booleans.has('--json'),
     help: tokens.value.booleans.has('--help'),
   })
@@ -1537,10 +1542,13 @@ export const EVAL_HELP_TEXT = `pulld eval: Collect historic PR outcome fixtures 
 
 Replay uses changed file metadata. It measures which changes the policy holds for review.
 It does not run an agent provider or check whether a reviewer found a specific defect.
+Only requested baselines apply. A regression or missing sample returns exit code 1.
+Recall needs an incident, revert or follow-up fix. Noise needs a clean case.
+Precision sets the minimum clean share of allowed cases. It needs at least one allowed case.
 
 Usage:
   pulld eval collect --repo <owner/repo> [--limit N] [--clean-sample N] [--out FILE] [--json]
-  pulld eval run --file <fixtures.jsonl> [--preset strict|balanced|frugal|rapid] [--baseline-recall 0.8] [--baseline-noise 0.2] [--json]
+  pulld eval run --file <fixtures.jsonl> [--preset strict|balanced|frugal|rapid] [--baseline-recall 0.8] [--baseline-noise 0.2] [--baseline-precision 0.95] [--json]
 `
 
 export const DIGEST_HELP_TEXT = `pulld digest: Update the pinned cross-repo Needs You fleet digest issue
