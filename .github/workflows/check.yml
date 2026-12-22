@@ -20,7 +20,7 @@ jobs:
           node-version: 24
       - id: changes
         run: node --experimental-strip-types scripts/ci-changes.ts >> "$GITHUB_OUTPUT"
-  check:
+  suites:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
@@ -68,3 +68,26 @@ jobs:
           path: ${{ runner.temp }}/review-cost.json
           if-no-files-found: error
           retention-days: 7
+
+  # GitHub accepts a skipped required job, including one skipped because
+  # `changes` failed. This job always runs, so only prose may skip the suites.
+  check:
+    needs: [changes, suites]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check suite result
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          SUITES: ${{ needs.suites.result }}
+        run: |
+          case "$CHANGES:$CODE:$SUITES" in
+            success:false:skipped) echo "Only prose changed." ;;
+            success:true:success) echo "Project checks passed." ;;
+            *)
+              echo "::error::Unexpected results. changes=$CHANGES code=$CODE suites=$SUITES"
+              exit 1
+              ;;
+          esac
