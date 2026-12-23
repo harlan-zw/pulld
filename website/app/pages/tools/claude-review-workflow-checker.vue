@@ -113,7 +113,7 @@ const MISTAKES = [
             Paste a file to see the answer.
           </p>
           <p v-else-if="report.status === 'invalid'" class="text-xl font-extrabold tracking-tight">
-            This file has a mistake{{ report.line ? ` on line ${report.line}` : '' }}, so GitHub cannot read it. {{ report.message }}
+            This file has a mistake{{ report.line ? ` on line ${report.line}` : '' }}, so GitHub cannot read it. <PlainText :text="report.message" />
           </p>
           <p v-else-if="report.status === 'elsewhere'" class="text-xl font-extrabold tracking-tight">
             This file calls <PlainText :text="`\`${report.file}\``" />. Paste that file to see what Claude does.

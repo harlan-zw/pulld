@@ -1,3 +1,5 @@
+import { homedir } from 'node:os'
+
 const CONTENT_POLICY_REFUSAL_RE = new RegExp(
   [
     // OpenAI / Codex Daybreak cybersecurity safeguard & moderation refusals
@@ -16,7 +18,21 @@ const CONTENT_POLICY_REFUSAL_RE = new RegExp(
   'i',
 )
 
+/** A daemon failure can reach a public log. Do not name the home folder there. */
+export function hideHomeFolder(text: string): string {
+  const home = homedir()
+  return home.length > 1 ? text.replaceAll(home, '~') : text
+}
+
 /** Returns true when a failed driver diagnostic indicates a provider content-policy or safety refusal. */
 export function isContentPolicyRefusal(diagnostic: string): boolean {
   return CONTENT_POLICY_REFUSAL_RE.test(diagnostic)
+}
+
+/**
+ * True when a provider says that one request is too large, or that too much was sent in one minute.
+ * A very large change can reach such a limit alone and fails again after any wait, so it is no proof of a used-up plan.
+ */
+export function isMinuteLimit(text: string): boolean {
+  return /too large|per[ _-]?min|input_token_count/i.test(text)
 }

@@ -1,0 +1,71 @@
+name: Mac
+# Pulldemon on a real Mac. The required `check` does not wait for this job.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/mac.yml
+      - bin/**
+      - package.json
+      - pnpm-lock.yaml
+      - src/**
+      - test/**
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install the Node.js of Homebrew, which many people have
+        run: brew list node >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet node
+      - name: Run a job inside Seatbelt
+        run: pnpm test:run test/seatbelt.test.ts
+      - name: Install Claude Code
+        if: success() || failure()
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Review with the real Claude Code and a fake login
+        if: success() || failure()
+        # No model runs. A local stand-in answers, and the login in the Keychain is made up.
+        run: claude --version && pnpm test:run test/claude-login.real.test.ts --testTimeout 120000
+        env:
+          PULLD_TEST_REAL_CLAUDE: '1'
+      - name: Run the other tests
+        if: success() || failure()
+        # The automation examples are shell steps for Linux runners.
+        run: pnpm test:run --exclude test/automations-examples.test.ts
+        env:
+          # The default folder on a Mac is a link, and many tests compare paths as text.
+          TMPDIR: ${{ runner.temp }}
+      - name: Show what the sandbox refused
+        if: failure()
+        run: |
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "deny("' 2>/dev/null \
+            | sed -E 's/^.*Sandbox: //; s/\([0-9]+\)//' | sort | uniq -c | sort -rn | head -80
+      - name: Install the package and run doctor
+        if: success() || failure()
+        run: |
+          pnpm build
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          npm install --global "$RUNNER_TEMP"/pulldemon-*.tgz
+          cd "$RUNNER_TEMP"
+          # doctor also fails here because no agent provider is set up.
+          pulldemon doctor || true
+          pulldemon doctor --json > doctor.json || true
+          jq -e '.checks[] | select(.id == "sandbox") | .status == "pass"' doctor.json

@@ -6,9 +6,10 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -23,6 +24,17 @@ export interface CodexDriverOptions {
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const PROBE_TIMEOUT_MS = 10_000
+
+/** An untrusted job uses only our instructions and settings. Newer versions of Codex stop at a setting that they do not know. */
+const UNTRUSTED_SETTINGS = [
+  'project_doc_max_bytes=0',
+  'skills.include_instructions=false',
+  'skills.bundled.enabled=false',
+  'features.hooks=false',
+  'features.plugins=false',
+  'features.apps=false',
+  'web_search="disabled"',
+]
 
 const CODEX_ENV_ALLOWLIST = new Set([
   'HOME',
@@ -137,8 +149,16 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined): Result<never, TaskFailure> {
+/** Reads only the error that Codex reports for the turn. A request that is too large fails again after any wait. */
+function isCodexLimit(message: string, code: unknown): boolean {
+  return /^You(?:['’]ve)? (?:hit|reached) your\b/.test(message)
+    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !isMinuteLimit(message))
+}
+
+function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limitConfirmed)
+    return err({ _tag: 'Capacity', message: 'Codex reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Codex refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
@@ -298,8 +318,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.sandbox.workspaceDir,
         ]
 
-    if (ctx.trustTier !== 'trusted')
-      args.push('--ignore-user-config')
+    if (ctx.trustTier !== 'trusted') {
+      args.push('--ignore-user-config', '--ignore-rules')
+      for (const setting of [...UNTRUSTED_SETTINGS, `projects.${JSON.stringify(ctx.sandbox.workspaceDir)}.trust_level="untrusted"`])
+        args.push('-c', setting)
+    }
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
@@ -352,11 +375,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     args.push('-')
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
       ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
-    }
+    })
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
       : { command: binary, args, env }
@@ -366,6 +389,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     const assistantMessages: string[] = []
     let usage: Usage | undefined
     let isError = false
+    let limitConfirmed = false
     const errorLines: string[] = []
 
     const handleJsonlLine = (rawLine: string): void => {
@@ -427,6 +451,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
       if (parsed.type === 'turn.failed' || parsed.type === 'error') {
         isError = true
+        const failure = isPlainObject(parsed.error) ? parsed.error : parsed
+        limitConfirmed ||= isCodexLimit(typeof failure.message === 'string' ? failure.message.trim() : '', failure.code)
         if (typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
           errorLines.push(parsed.message.trim())
         }
@@ -558,13 +584,13 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       return err({ _tag: 'Configuration', message: outcome.message })
     if (outcome._tag === 'Stopped') {
       return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'Codex turn timed out.' })
+        ? err({ _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
         : err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
     }
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyCodexFailure(diagnostic, usage, ctx.sandbox.wrapCommand ? keyName : undefined)
+      return classifyCodexFailure(diagnostic, usage, ctx.sandbox.wrapCommand ? keyName : undefined, limitConfirmed)
     }
 
     return finishAssistantTurn(ctx, {

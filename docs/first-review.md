@@ -5,8 +5,9 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- On Linux: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
-- On macOS: nothing more. Pulldemon uses the sandbox that macOS includes.
+- Linux, or Windows with WSL2. Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does.
+- Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
+  Ubuntu 24.04 needs [one more step](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - An AI model on your machine. The steps below use [Ollama](https://ollama.com).
 
 Start Ollama and name a model that you have installed.
@@ -17,8 +18,6 @@ export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
 Your code stays on your machine. The model reads the change and your rule files, such as `AGENTS.md`. It cannot open other files.
-
-Pulldemon can also use Codex or OpenCode with an API key. Run `doctor` to see what is ready.
 
 ## Check your setup
 
@@ -53,7 +52,23 @@ To review the last commit, use `--base`.
 npx pulldemon review --base HEAD~1
 ```
 
+With Claude Code, Pulldemon starts Claude's own `/code-review`. The review can read your files, but it cannot run commands.
+Every other AI model gets Pulldemon's own instructions. Claude gets them too when your `.pulld.yaml` sets `reviewPrompt` or `classifierMode: enforce`.
+
 ## Read the result
 
 A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.
+A **Partial review** has a part that Pulldemon could not read. It names that part, shows the rest, and is never Ready. Run it again to get a complete review.
 A review can miss a bug, and it does not run your tests.
+
+## Ask your coding agent
+
+Your coding agent can run the review for you. Install the skill in your project.
+
+```bash
+npx skills add harlan-zw/pulld --skill pulld-review
+```
+
+Then start a new chat in that project and ask.
+
+> Use pulld-review on my uncommitted edits with my configured provider. If setup is missing, preview the diff here.
