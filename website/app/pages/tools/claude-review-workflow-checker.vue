@@ -234,9 +234,7 @@ const MISTAKES = [
     </div>
 
     <p class="mt-9 max-w-2xl leading-normal text-ink-muted">
-      <NuxtLink to="/" class="font-semibold text-ink underline underline-offset-4">
-        Pulldemon
-      </NuxtLink>
+      <NuxtLink to="/" class="font-semibold text-ink underline underline-offset-4">Pulldemon</NuxtLink>
       is our own reviewer. It is open source, and you run it yourself. You do not need it for this page.
     </p>
   </div>

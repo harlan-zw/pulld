@@ -19,8 +19,8 @@ const MARKS: Record<Mark, { icon: string, label: string, color: string }> = {
 <template>
   <div class="border-b border-ink/15 py-4 pl-9">
     <dt class="relative font-extrabold tracking-tight">
-      <UIcon :name="MARKS[mark].icon" class="absolute top-0.5 -left-9 size-5" :class="MARKS[mark].color" :aria-label="MARKS[mark].label" role="img" />
-      {{ topic }}
+      <UIcon :name="MARKS[mark].icon" class="absolute top-0.5 -left-9 size-5" :class="MARKS[mark].color" aria-hidden="true" />
+      {{ topic }}<span class="sr-only">: {{ MARKS[mark].label }}</span>
     </dt>
     <dd class="mt-1 leading-normal text-ink/85">
       <PlainText :text="text" />
