@@ -22,7 +22,7 @@ Run this in your repository.
 npx pulldemon review
 ```
 
-If you used an older version before, write `npx pulldemon@latest review`.
+If you installed Pulldemon before, `npx` starts that older copy. Update it first with `npm install --global pulldemon@latest`.
 
 The result stays in your terminal. Pulldemon picks the change like this:
 
