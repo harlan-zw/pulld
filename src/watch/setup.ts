@@ -1,0 +1,84 @@
+import type { AgentDriver } from '../drivers/types.ts'
+import type { OnboardExecFn } from '../onboard.ts'
+import type { DaemonProfile } from '../profile.ts'
+import type { Result, TaskFailure } from '../types.ts'
+import type { WatchSettings } from './settings.ts'
+import { execFile } from 'node:child_process'
+import { detectLocalSandbox, ownEditsAccess, probeLocalReview } from '../local-readiness.ts'
+import { findProgram } from '../sandbox.ts'
+import { err, ok } from '../types.ts'
+import { DEFAULT_DAILY_LIMIT, readWatchSettings, watchPaths } from './settings.ts'
+
+const EXEC_TIMEOUT_MS = 30_000
+const EXEC_MAX_BYTES = 16 * 1024 * 1024
+
+export interface WatchCommandOptions {
+  /** Empty means "the same as last time". */
+  repositories: string[]
+  dailyLimit?: number
+  json: boolean
+  env: NodeJS.ProcessEnv
+  cwd: string
+  stdout: (chunk: string) => void
+  platform?: NodeJS.Platform
+  drivers?: readonly AgentDriver[]
+  probeSandbox?: (command: string, args: string[]) => boolean
+  exec?: OnboardExecFn
+  /** Stops the watcher. Without it, Ctrl+C and a closed terminal do. */
+  signal?: AbortSignal
+}
+
+/** Runs `gh`. The answer of a busy repo is larger than the limit of the other runners. */
+export const runProgram: OnboardExecFn = (command, args, options = {}) => {
+  return new Promise((resolve, reject) => {
+    const child = execFile(command, [...args], { cwd: options.cwd, timeout: EXEC_TIMEOUT_MS, maxBuffer: EXEC_MAX_BYTES }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== 'number')
+        reject(error)
+      else
+        resolve({ exitCode: error ? Number(error.code) : 0, stdout, stderr })
+    })
+    child.stdin?.on('error', () => {
+      // The program can exit before it reads its input. Its exit code tells the story.
+    })
+    child.stdin?.end(options.input ?? '')
+  })
+}
+
+/** The settings from the command line. Without repos, the settings of the last time. */
+export function readRequestedSettings({ repositories, dailyLimit, env }: WatchCommandOptions): Result<WatchSettings, TaskFailure> {
+  if (repositories.length > 0)
+    return ok({ repositories, dailyLimit: dailyLimit ?? DEFAULT_DAILY_LIMIT })
+  const saved = readWatchSettings(watchPaths(env).settings)
+  if (saved._tag === 'Err')
+    return saved
+  return saved.value
+    ? ok({ ...saved.value, ...(dailyLimit !== undefined ? { dailyLimit } : {}) })
+    : err({ _tag: 'Configuration', message: 'Name the repos to watch, for example: npx pulldemon watch owner/repo' })
+}
+
+/** Checks the sandbox and the AI login. It starts no review and spends nothing. */
+export function createReadyCheck(options: WatchCommandOptions, profile: DaemonProfile): () => Promise<Result<undefined, { detail: string, remedy: string }>> {
+  const { env, platform, drivers } = options
+  return async () => {
+    const sandbox = detectLocalSandbox(options)
+    if (sandbox._tag === 'Err')
+      return sandbox
+    // Nobody starts these reviews by hand, and the trust gate has a rule for that.
+    const access = ownEditsAccess(env, platform, true)
+    const { selection } = await probeLocalReview({
+      env,
+      profile,
+      access,
+      sandboxed: sandbox.value !== 'none',
+      requested: profile.defaultAgent,
+      ...(platform ? { platform } : {}),
+      ...(drivers ? { drivers } : {}),
+    })
+    if (selection._tag === 'Ok')
+      return ok(undefined)
+    const onlyCodex = profile.defaultAgent === 'codex' || (profile.defaultAgent === 'auto' && !findProgram('claude', env.PATH))
+    return onlyCodex && access.chatGptLogin._tag === 'Refused' && findProgram('codex', env.PATH) && !env.OPENAI_API_KEY?.trim() && !env.CODEX_API_KEY?.trim()
+      ? err({ detail: access.chatGptLogin.reason, remedy: 'Sign in to Claude Code with claude auth login, or set OPENAI_API_KEY for Codex.' })
+      : selection
+  }
+}
