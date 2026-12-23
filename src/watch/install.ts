@@ -10,7 +10,7 @@ import { createPullRequestPoller } from './github.ts'
 import { createKeyFile, keyFileLines } from './keys.ts'
 import { installWatchService, isWatchServiceInstalled, serviceEnvironment, uninstallWatchService, watchLogCommand } from './service.ts'
 import { watchPaths, writeWatchSettings } from './settings.ts'
-import { createReadyCheck, readRequestedSettings, runProgram } from './setup.ts'
+import { createReadyCheck, explainNotReady, readRequestedSettings, runProgram } from './setup.ts'
 import { AI_RULE } from './text.ts'
 import { formatDay, formatTrialEnd, trialEndsAt } from './trial.ts'
 
@@ -61,7 +61,7 @@ async function checkBackground(options: InstallWatchOptions, repositories: strin
     return background
   const here = await createReadyCheck(options, profile.value)()
   return here._tag === 'Err'
-    ? refuse(`Not installed. ${here.error.detail} ${here.error.remedy}`)
+    ? refuse(`Not installed. ${explainNotReady(here.error)}`)
     : refuse(explainKeyFile(watchPaths(options.env).keys, here.value))
 }
 

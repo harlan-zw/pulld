@@ -13,7 +13,7 @@ import { createPullRequestPoller } from './watch/github.ts'
 import { runWatch } from './watch/loop.ts'
 import { isWatchServiceInstalled } from './watch/service.ts'
 import { readWatchSettings, watchPaths, writeWatchSettings } from './watch/settings.ts'
-import { createReadyCheck, readRequestedSettings, runProgram } from './watch/setup.ts'
+import { createReadyCheck, explainNotReady, explainNotReadyBriefly, readRequestedSettings, runProgram } from './watch/setup.ts'
 import { createWatchState, readWatchState, resumeWatchState, writeWatchState } from './watch/state.ts'
 import { createOwnerReader, createReviewSteps } from './watch/steps.ts'
 import { AI_RULE, formatWatchEvent } from './watch/text.ts'
@@ -72,7 +72,7 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
   const ready = await checkReady()
   // Someone types the repos at setup, so say it now. A later start has nobody to tell, so it waits and shows the reason.
   if (ready._tag === 'Err' && options.repositories.length > 0)
-    return err({ _tag: 'Configuration', message: `Can't watch yet. ${ready.error.detail} ${ready.error.remedy}` })
+    return err({ _tag: 'Configuration', message: `Can't watch yet. ${explainNotReady(ready.error)}` })
 
   let state: WatchState | undefined
   const server = await startControlServer({
@@ -104,9 +104,9 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
     // A stop ends each `gh` call too. A half-sent comment is safe to send again at the next start.
     const exec: OnboardExecFn = options.exec ?? ((command, args, execOptions) => runProgram(command, args, { ...execOptions, signal: stop.signal }))
     if (ready._tag === 'Err') {
-      print(`Can't review yet. ${ready.error.detail} ${ready.error.remedy}\nPulldemon checks again before each review.\n\n`)
+      print(`Can't review yet. ${explainNotReady(ready.error)}\nPulldemon checks again before each review.\n\n`)
       // Nobody reads the log of a background service, so `status` must say it too.
-      watched.pause = { kind: 'login', reason: `${ready.error.detail} ${ready.error.remedy}`, until: Date.now() + LOGIN_RETRY_MS }
+      watched.pause = { kind: 'login', reason: explainNotReadyBriefly(ready.error), until: Date.now() + LOGIN_RETRY_MS }
     }
 
     const readOwner = createOwnerReader({
