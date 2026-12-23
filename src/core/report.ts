@@ -20,6 +20,7 @@ export interface FinishedReview {
   files: number
   /** The whole change, before any limit cut it. */
   diffText: string
+  built?: readonly string[]
   partial?: ReviewReport['partial']
   lostAnswer?: string
   linesOnly?: boolean
@@ -56,6 +57,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(change ? { change } : {}),
     files: input.files,
     ...(unreadable.length > 0 ? { unreadable } : {}),
+    ...(input.built?.length ? { built: input.built } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
     ...(input.lostAnswer ? { lostAnswer: input.lostAnswer } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),

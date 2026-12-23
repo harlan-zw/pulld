@@ -7,13 +7,14 @@ Choose a supported mode that matches your provider terms and repository trust bo
 
 | Mode | Configuration | Where credentials live | Best for |
 | --- | --- | --- | --- |
+| Your own Claude Code login | `npx pulldemon review` on Linux | Your machine (`~/.claude/.credentials.json`) | Your own changes, before or after you open a pull request |
 | Your own API key | `OPENAI_API_KEY` for Codex or OpenCode, or `PULLD_HTTP_API_KEY` with `--driver http` | Your machine | Teams and public repositories |
 | Local open-weight models | `--driver http` with `PULLD_HTTP_BASE_URL` and `PULLD_HTTP_MODEL` | Your machine (no cloud quota) | Offline or zero-cost local models |
 | Daemon and relay | `relay-url` in the workflow, and `pulld start` on your machine | Your machine | Pull request reviews from CI, with no provider key in GitHub |
 
 ## How Pulldemon handles provider credentials
 
-Pulldemon never reads, stores, extracts, or proxies provider OAuth tokens.
+Pulldemon never reads, copies, stores, prints or sends a provider login.
 You authenticate directly with each official CLI on your own machine:
 
 - Claude: `claude auth login`
@@ -23,6 +24,36 @@ You authenticate directly with each official CLI on your own machine:
 With a relay, GitHub Actions sends each review job to the relay, and your daemon picks it up.
 Your daemon runs the unmodified official CLI on your own machine and returns the review.
 Your credentials stay on that machine. Pulldemon never offers your subscription to other programs as an API.
+
+## Your own Claude login in a local review
+
+On Linux, `npx pulldemon review` runs the unmodified Claude Code program that you installed.
+Claude Code uses the login that you already have. The review counts toward the limits of your plan.
+
+**Whose changes.** Pulldemon uses your login only for your own edits, for pull requests that you opened, and for accounts that you list in your own profile.
+It never uses your login for a fork, in CI, or as root.
+A pull request from a teammate or a bot needs an API key or a local model.
+
+**When.** A model or an API key that you set up comes first. Pulldemon uses your Claude login only when you set up nothing else, or when you name it with `--driver claude`.
+If your model or key is not ready, the review stops. Your code does not go to Claude instead.
+A repository cannot choose your login. `agent: claude` in a `.pulld.yaml` does nothing here.
+
+**What enters the sandbox.** From your Claude folder, only the login file enters. Your settings and transcripts stay outside.
+The file is writable, because Claude Code saves a new login there when the old one expires.
+The folders on your `PATH` and the files of Claude Code itself enter too, read only. The rest of your home folder stays outside.
+
+**What the reviewer can do.** It has three tools: read a file, search text and find files. It has no shell and no web access.
+Two locks keep those tools away from the login: a path guard from Pulldemon, and a rule inside Claude Code.
+Pulldemon tests the guard before every review. If the guard does not refuse a test path, Claude does not start.
+A mention of a file in the prompt stays plain text.
+
+**What remains.** Claude Code must hold your login to work. A flaw in that program could still expose it.
+The same file can also hold logins for tools that you connected to Claude Code.
+If Claude Code on your machine saves a new login during a review, the two copies can clash. Pulldemon warns you, and `claude auth login` fixes it.
+If you prefer to keep your login out of reviews, use an API key with Codex or a local model.
+With `--unsafe-no-sandbox`, Claude Code runs with your full access. Pulldemon then uses your login for your own local edits only.
+
+`pulldemon start` and the background service do not use this path.
 
 ## Provider-specific guidance
 

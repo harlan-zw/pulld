@@ -70,6 +70,11 @@ The same setting covers the title and description of pull requests by bots and o
 By default, a review reads the changes but leaves that text out. The comment says so under **Review context**. A maintainer can include the text for one pull request by asking your GitHub App for a review in a comment.
 List your own agent here if it opens pull requests and you want the reviewer to read its descriptions.
 
+If you use the GitHub App route of a relay instead of a workflow, the same rules apply, with two additions:
+
+- A fork pull request by an outside author waits until a maintainer asks for a review in a comment. If `pulld / review` is a required check, the pull request cannot merge before that.
+- `outsideAuthors` opens that door too. With `true`, every push to every fork pull request starts a review, not only new issues.
+
 Workflows created before 0.28.1 filter labels themselves. Add `pulld:triage` beside `pulld:implement` in the `if:` line of your workflow, or copy the [example](../../examples/workflows/pulld.yml) again.
 
 ## Bot identity
