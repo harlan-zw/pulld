@@ -9,6 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { openCodeModelRemedy } from './model-tier.ts'
 import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -170,18 +171,23 @@ function findStoppedProvider(options: LocalDriverOptions, statuses: readonly Dae
 }
 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
-  const { env, sandboxed, access } = options
+  const { env, profile, model, sandboxed, access } = options
   const credential = providerCredential(kind, env, sandboxed)
+  // This check comes before every other rule. A rule that returns first would let a refused credential through.
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
-  if (kind === 'http' && !findHttpModel(options))
-    return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
+  if (kind === 'http')
+    return findHttpModel(options) ? undefined : 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
+  if (kind === 'opencode') {
+    if (sandboxed && credential === 'planLogin')
+      return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
+    // A local review never sees the OpenCode settings of the person, with or without a sandbox.
+    return openCodeModelRemedy(model ?? profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
+  }
   // Codex checks its own sandbox requirements in its probe.
-  if (!sandboxed || credential !== 'planLogin' || kind === 'codex')
+  if (!sandboxed || kind === 'codex')
     return
-  if (kind === 'opencode')
-    return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
   if (kind !== 'claude')
     return 'The local review sandbox cannot use Antigravity host logins.'
   if (!findProgram('claude', env.PATH))
@@ -228,11 +234,15 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
   // A person's code must not go to another company by surprise, so say where this command sends it.
   const useInstead = alternative && `To use ${alternative.kind === 'claude' ? 'your Claude login' : PROVIDER_LABELS[alternative.kind]} instead, run:\n  ${reviewCommand} --driver ${alternative.kind}${alternative.kind === 'claude' ? '\nYour code then goes to Anthropic, on your own plan.' : ''}`
 
+  // OpenCode has no model of its own here, so name the setting. Its status says this also when it is not installed.
+  const modelRemedy = openCodeModelRemedy(options.model ?? options.profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
+  const needsModel = modelRemedy !== undefined && findProgram('opencode', env.PATH) !== undefined && statuses.some(({ detail }) => detail === modelRemedy)
+
   const stopped = findStoppedProvider(options, statuses, requested)
   if (stopped) {
     return {
       detail: `You set up ${PROVIDER_LABELS[stopped.kind]}, but it is not ready. ${stopped.detail ?? ''}`.trim(),
-      remedy: `Fix that, or choose another provider with --driver.`,
+      remedy: needsModel && stopped.detail === modelRemedy ? `To use OpenCode: ${modelRemedy}` : 'Fix that, or choose another provider with --driver.',
       next: ['Fix that, then run the review again.', useInstead].filter(Boolean).join('\n\n'),
     }
   }
@@ -256,6 +266,9 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
     const { detail, command } = login._tag === 'Err' ? login.error : { detail: 'Claude did not accept your login.', command: 'claude auth login' }
     return { detail, remedy: `Run ${command}.`, next: runThis(command) }
   }
+
+  if (needsModel && decision._tag === 'Allowed' && (requested === 'auto' || requested === 'opencode'))
+    return { detail: 'OpenCode does not know which model to use.', remedy: `To use OpenCode: ${modelRemedy}`, next: `${modelRemedy} Then run the review again.` }
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
