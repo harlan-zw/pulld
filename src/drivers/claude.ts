@@ -295,11 +295,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       disallowedTools,
     ]
 
-    if (ctx.trustTier === 'trusted') {
-      const mcpNames = Object.keys(ctx.sandbox.mcps)
-      if (mcpNames.length > 0)
-        args.push('--allowedTools', mcpNames.map(name => `mcp__${name}__*`).join(','))
-    }
+    // `--tools` only offers a tool. With `--print` nobody can answer a question, so Claude refuses each use that nothing allows.
+    if (ctx.trustTier === 'trusted')
+      args.push('--allowedTools', ['Edit', 'Write', 'Bash', ...Object.keys(ctx.sandbox.mcps).map(name => `mcp__${name}__*`)].join(','))
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())

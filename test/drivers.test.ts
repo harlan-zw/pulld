@@ -1073,7 +1073,8 @@ describe('claude driver', () => {
     expect(call.args).toContain('/tmp/strict-mcp.json')
     const allowedToolsIdx = call.args.indexOf('--allowedTools')
     expect(allowedToolsIdx).toBeGreaterThan(-1)
-    expect(call.args[allowedToolsIdx + 1]).toBe('mcp__dev__*')
+    // Claude refuses a tool that it only offers. Nobody is there to answer its question.
+    expect(call.args[allowedToolsIdx + 1]).toBe('Edit,Write,Bash,mcp__dev__*')
     expect(call.options.env?.WRAPPED).toBe('1')
 
     const { ctx: abortCtx, controller } = makeContext({ job, trustTier: 'trusted' })
