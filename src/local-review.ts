@@ -1,4 +1,5 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
+import type { CommitSource } from './commit-download.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { ReviewBranding } from './license.ts'
@@ -29,6 +30,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
+import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
@@ -78,6 +80,7 @@ const CI_API_PAGE_SIZE = 100
 const GITHUB_COMPARE_MAX_FILES = 300
 const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
+const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
 const ROOT_TRUSTED_RULE_SET = new Set<string>(TRUSTED_RULE_FILES)
@@ -1062,9 +1065,9 @@ interface CommitFile {
 }
 
 // Read raw blobs in bounded batches. A checkout could run Git filters or change bytes.
-async function writeCommitFiles(cwd: string, stagingDir: string, files: CommitFile[]) {
+async function writeCommitFiles(source: CommitSource, stagingDir: string, files: CommitFile[]) {
   const batch = execFileAsync('git', ['cat-file', '--batch'], {
-    cwd,
+    ...source,
     encoding: 'buffer',
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 10 * 1024 * 1024,
@@ -1087,9 +1090,9 @@ async function writeCommitFiles(cwd: string, stagingDir: string, files: CommitFi
   }
 }
 
-async function stageCommit(cwd: string, stagingDir: string, sha: string) {
+async function stageCommit(source: CommitSource, stagingDir: string, sha: string) {
   const { stdout } = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', sha], {
-    cwd,
+    ...source,
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 32 * 1024 * 1024,
   })
@@ -1110,13 +1113,31 @@ async function stageCommit(cwd: string, stagingDir: string, sha: string) {
     files.push({ path, oid, size })
     bytes += size
     if (bytes >= 8 * 1024 * 1024 || files.length >= 1024) {
-      await writeCommitFiles(cwd, stagingDir, files)
+      await writeCommitFiles(source, stagingDir, files)
       files.length = 0
       bytes = 0
     }
   }
   if (files.length)
-    await writeCommitFiles(cwd, stagingDir, files)
+    await writeCommitFiles(source, stagingDir, files)
+}
+
+/** Stages the files of a pull request. Reads them from the checkout when they are there, and downloads them otherwise. */
+async function stagePullRequestCommit(input: {
+  cwd: string
+  url: string
+  sha: string
+  gitDir: string
+  stagingDir: string
+  signal: AbortSignal | undefined
+}): Promise<Result<void, TaskFailure>> {
+  const { cwd, url, sha, gitDir, stagingDir, signal } = input
+  const local = await findCommitInCheckout(cwd, sha)
+  const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, ...(signal ? { signal } : {}) })
+  if (source._tag === 'Err')
+    return source
+  return stageCommit(source.value, stagingDir, sha).then(ok, () =>
+    err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' }))
 }
 
 /**
@@ -1413,6 +1434,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
   let readBaseFile: BaseFileReader
+  let pullRequestUrl: string | undefined
 
   const fetchCompletePrFilesViaGh = async (
     repoSlug: string,
@@ -1583,6 +1605,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
+    pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
     ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
@@ -1930,15 +1953,18 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let snapshotArchive: Buffer | undefined
   let strippedEntries = 0
   let context: LocalReviewResult['context'] = 'diff_only'
-  if (isLocalBranchReview && options.exec === undefined && selectedDriver.id !== 'http') {
+  let missingFilesReason: string | undefined
+  if (options.exec === undefined && selectedDriver.id !== 'http') {
     const trackedTempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-'))
     const trackedStagingDir = join(trackedTempRoot, 'workspace')
     try {
       await mkdir(trackedStagingDir, { recursive: true })
-      const staged = workspaceCommit
-        ? await stageCommit(cwd, trackedStagingDir, workspaceCommit).then(ok, () =>
-            err<TaskFailure>({ _tag: 'Permanent', message: 'Cannot read the reviewed commit files. Using the diff and rules only.' }))
-        : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      const staged = pullRequestUrl && headSha
+        ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, signal: options.signal })
+        : workspaceCommit
+          ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit).then(ok, () =>
+              err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' }))
+          : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
       if (staged._tag === 'Ok') {
         for (const rule of safeRules)
           await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
@@ -1957,22 +1983,25 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           }
           strippedEntries = builtSnapshot.value.strippedFiles.length
           snapshotArchive = builtSnapshot.value.archive
-          context = workspaceCommit ? 'commit' : 'working_tree'
+          context = workspaceCommit || !isLocalBranchReview ? 'commit' : 'working_tree'
         }
         else {
-          options.onLog?.('Could not pack repository files. Using the diff and rules only.')
+          missingFilesReason = 'Could not pack the repository files.'
         }
       }
       else {
-        options.onLog?.(staged.error.message)
+        missingFilesReason = redactSecrets(staged.error.message, { privateDetails })
       }
     }
     finally {
-      await rm(trackedTempRoot, { recursive: true, force: true }).catch(() => {
-        // Best-effort cleanup of tracked workspace staging dir.
+      // A stopped download can still write for a moment.
+      await rm(trackedTempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
+        options.onLog?.(`Could not delete the temporary copy at ${trackedTempRoot}.`)
       })
     }
   }
+  if (missingFilesReason)
+    warnings.push(`${DIFF_ONLY_REASON} ${missingFilesReason}`)
   if (!snapshotArchive) {
     const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
     if (minimal._tag === 'Err')
@@ -2181,6 +2210,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || floor.hasSensitivePaths
     || Boolean(enforceIncompleteReason)
     || Boolean(changeDataIncompleteReason)
+    || Boolean(missingFilesReason)
     || Boolean(securityPassIncompleteReason)
     || hasBinaryFiles
     || effectiveRisk._tag === 'Reviewable'
@@ -2329,6 +2359,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         kind: 'review',
         label: 'incomplete diff',
         reason: changeDataIncompleteReason,
+      }
+    }
+    else if (missingFilesReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'diff only',
+        reason: DIFF_ONLY_REASON,
       }
     }
     else if (securityPassIncompleteReason) {
