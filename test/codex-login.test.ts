@@ -165,13 +165,18 @@ esac
   })
 
   it.skipIf(!canRunBwrap)('is the last choice when the person set up a model', async () => {
-    const { env, run } = await signedIn()
+    const { cwd, env, run } = await signedIn()
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/models')
       ? Response.json({ data: [{ id: 'local' }] })
       : Response.json({ choices: [{ message: { role: 'assistant', content: review() } }] }))
     cleanups.push(async () => vi.restoreAllMocks())
     const model = { PULLD_HTTP_BASE_URL: 'http://127.0.0.1:11434', PULLD_HTTP_MODEL: 'local' }
     expect(await run({ driver: undefined })).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
+    expect(await run({ driver: undefined, env: { ...env, ...model } })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
+    // A repository can name a provider, but it can never choose the person's own login.
+    await writeFile(join(cwd, '.pulld.yaml'), 'agent: codex\n')
+    execFileSync('git', ['-C', cwd, 'add', '.pulld.yaml'])
+    execFileSync('git', ['-C', cwd, '-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', 'commit', '-qm', 'config', '--', '.pulld.yaml'])
     expect(await run({ driver: undefined, env: { ...env, ...model } })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
   })
 

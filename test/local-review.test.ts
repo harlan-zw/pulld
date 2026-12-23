@@ -1331,7 +1331,7 @@ describe('local-first pulld review execution and security hardening', () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
-    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', 'utf8')
+    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', { mode: 0o600 })
     await writeFile(join(fakeHome, '.claude', 'settings.json'), '{"hooks":{"preToolUse":"evil"}}\n', 'utf8')
     await writeFile(join(fakeHome, '.claude.json'), '{"oauthAccount":{}}\n', 'utf8')
     await mkdir(join(fakeHome, '.codex'), { recursive: true })
