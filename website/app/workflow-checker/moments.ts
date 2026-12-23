@@ -153,7 +153,8 @@ function writePerhaps(moment: MomentId, reached: Reached): Written {
   if (reached.doubts.includes('plugin'))
     return { text: 'Perhaps. Anthropic’s review plugin is told to stop when Claude has already commented, but the rest of this file tells it to go on.', source: 'reviewPlugin', isGap: true }
   const reasons = [reached.doubts.length > 0 && explain(reached.doubts), ...reached.limits].filter(Boolean).join(' ')
-  return { text: `Perhaps. ${reasons}`, source: moment === 'comment' ? 'issueComment' : 'pullRequestEvent' }
+  const isApproval = reached.doubts.length > 0 && reached.doubts.every(doubt => doubt.startsWith('environment '))
+  return { text: `Perhaps. ${reasons}`, source: isApproval ? 'environments' : moment === 'comment' ? 'issueComment' : 'pullRequestEvent' }
 }
 
 type Outcomes = Record<MomentId, Outcome>

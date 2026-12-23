@@ -34,6 +34,7 @@ export const SOURCES = {
   issueComment: { title: 'GitHub: issue_comment', href: `${GITHUB}/reference/workflows-and-actions/events-that-trigger-workflows#issue_comment` },
   permissions: { title: 'GitHub: permissions', href: `${GITHUB}/reference/workflows-and-actions/workflow-syntax#permissions` },
   timeout: { title: 'GitHub: timeout-minutes', href: `${GITHUB}/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes` },
+  environments: { title: 'GitHub: environments', href: `${GITHUB}/reference/workflows-and-actions/deployments-and-environments#required-reviewers` },
   concurrency: { title: 'GitHub: concurrency', href: `${GITHUB}/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency` },
   secrets: { title: 'GitHub: secrets', href: `${GITHUB}/how-tos/write-workflows/choose-what-workflows-do/use-secrets` },
 } as const

@@ -300,7 +300,8 @@ describe('what holds a run back', () => {
   })
 
   it('says that an environment can wait for a person', () => {
-    expect(textAt({ job: '    environment: production\n' }, 'opened')).toBe('Perhaps. The job uses the environment `production`, which can ask a person to approve first.')
+    const { moments } = check({ job: '    environment: production\n' })
+    expect(moments?.find(({ id }) => id === 'opened')).toMatchObject({ outcome: 'maybe', source: 'environments', text: 'Perhaps. The job uses the environment `production`, which can ask a person to approve first.' })
   })
 
   it('puts a login that cannot work in the headline', () => {
