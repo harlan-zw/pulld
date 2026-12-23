@@ -2330,7 +2330,7 @@ describe('opencode driver', () => {
     ['a log line that holds the event', [{ type: 'error', message: 'crash' }], `${JSON.stringify(usedUp)}\n`, undefined],
   ])('reports limitConfirmed only for proof from the provider: %s', async (_name, events, stderr, confirmed) => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: events.map(event => `${JSON.stringify(event)}\n`), stderr }])
-    const result = await createOpenCodeDriver({ spawn }).run(makeContext({}).ctx)
+    const result = await createOpenCodeDriver({ spawn }).run(makeContext({ model: 'openai/gpt-5.5' }).ctx)
     expect(result._tag).toBe('Err')
     expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
   })
