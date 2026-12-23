@@ -35,6 +35,12 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Without these, the tests that a login stays out of reach skip themselves.
+      - name: Install Bubblewrap and Codex for the sandbox tests
+        run: |
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          npm install --global --ignore-scripts @openai/codex@0.180.0
       - run: pnpm check
       - name: Verify bundled action is up to date
         run: git diff --exit-code -- dist/action.mjs
