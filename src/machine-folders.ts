@@ -10,7 +10,7 @@ const NAMED_PROGRAMS = ['claude', 'codex', 'opencode', 'agy', 'gh', 'git', 'node
 
 const SYSTEM_PATH = '/usr/bin:/bin'
 
-function findHome(env: NodeJS.ProcessEnv): string {
+export function findHome(env: NodeJS.ProcessEnv): string {
   if (env.HOME)
     return env.HOME
   try {
@@ -26,7 +26,7 @@ function findHome(env: NodeJS.ProcessEnv): string {
 const findHomeIds = (env: NodeJS.ProcessEnv): Set<string> => folderIds(withParents(realPlace(findHome(env))))
 
 /** The folder itself and each folder above it. */
-function withParents(path: string): string[] {
+export function withParents(path: string): string[] {
   const parent = dirname(path)
   return parent === path ? [path] : [path, ...withParents(parent)]
 }

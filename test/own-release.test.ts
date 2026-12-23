@@ -1,12 +1,17 @@
+import type { CliDeps } from '../src/cli.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { markPartialReview, UNCONFIRMED } from '../src/partial-review.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
+const execFileAsync = promisify(execFile)
 const PROGRAM = 'node_modules/pulldemon/bin/pulld.mjs'
 const installed = `.npm-global/lib/${PROGRAM}`
 const through = { npx: { npm_command: 'exec', npm_lifecycle_event: 'npx' }, bunx: { npm_command: 'exec', npm_lifecycle_event: 'bunx' } }
@@ -26,6 +31,11 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
+const start: NonNullable<CliDeps['exec']> = (command, args, options) => execFileAsync(command, [...args], { cwd: options?.cwd }).then(
+  ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
+  (error: { code: number, stdout: string, stderr: string }) => ({ exitCode: error.code, stdout: error.stdout, stderr: error.stderr }),
+)
+
 const agent: AgentDriver = {
   id: 'claude',
   probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
@@ -33,13 +43,14 @@ const agent: AgentDriver = {
   resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
 }
 
-async function run(args: string[], { program = installed, days = 31, env = through.npx, isTerminal = true, releasedAt = released as string | null, driver = agent, repositories = [] as string[] }: {
+async function run(args: string[], { program = installed, days = 31, env = through.npx, isTerminal = true, releasedAt = released as string | null, driver = agent, exec, repositories = [] as string[] }: {
   program?: string
   days?: number
   env?: NodeJS.ProcessEnv
   isTerminal?: boolean
   releasedAt?: string | null
   driver?: AgentDriver
+  exec?: CliDeps['exec']
   repositories?: string[]
 } = {}) {
   await mkdir(dirname(join(root, program)), { recursive: true })
@@ -47,6 +58,8 @@ async function run(args: string[], { program = installed, days = 31, env = throu
   for (const repository of repositories) {
     await mkdir(join(root, repository, '.git'), { recursive: true })
     await writeFile(join(root, repository, '.git/HEAD'), '')
+    if (repository === '.nvm')
+      await writeFile(join(root, repository, 'nvm.sh'), '')
   }
   const written: string[] = []
   const code = await runCli(args, {
@@ -55,6 +68,7 @@ async function run(args: string[], { program = installed, days = 31, env = throu
     platform: 'linux',
     probeSandbox: () => true,
     drivers: [driver],
+    ...(exec ? { exec } : {}),
     pulldBin: join(root, program),
     release: { version: '0.29.1', ...(releasedAt ? { releasedAt } : {}) },
     isTerminal,
@@ -90,6 +104,47 @@ describe('an installed copy that npx starts', () => {
     ['the source, which has no date', { releasedAt: null }],
   ])('says nothing for %s', async (_name, options) => {
     expect((await run(review, options)).text).not.toContain('npx started')
+  })
+
+  it('is the last line, also when GitHub refused the comment', async () => {
+    const { written } = await run([...review, '--post'], {
+      exec: async (command, args, options) => args.includes('graphql') ? { exitCode: 1, stdout: '', stderr: 'gh: Forbidden (HTTP 403)' } : start(command, args, options),
+    })
+    expect(written.at(-2)).toContain('The review was not posted.')
+    expect(written.at(-1)).toBe(`err ${line}`)
+  })
+
+  it('says nothing when the result already names an update', async () => {
+    const unconfirmed: AgentDriver = {
+      ...agent,
+      run: async ({ job }) => ok({ finalText: '', proposals: [markPartialReview({ type: 'post_review' as const, prNumber: job.repo.prNumber!, event: 'COMMENT', body: 'Checked.', comments: [], findings: [] }, UNCONFIRMED)] }),
+    }
+    const { text } = await run(review, { driver: unconfirmed })
+    expect(text).toContain('write npx pulldemon@latest')
+    expect(text).not.toContain('npx started')
+  })
+
+  it('says nothing after a stop, even when the result still prints', async () => {
+    let isFinished = false
+    const driver: AgentDriver = {
+      ...agent,
+      run: async (input) => {
+        isFinished = true
+        return agent.run(input)
+      },
+    }
+    // The stop arrives after the agent has finished, while GitHub gets the comment.
+    const exec: CliDeps['exec'] = async (command, args, options) => {
+      if (isFinished && /comments|graphql/.test(args.join(' '))) {
+        process.emit('SIGINT', 'SIGINT')
+        return { exitCode: 1, stdout: '', stderr: 'stopped' }
+      }
+      return start(command, args, options)
+    }
+    const { text, code, written } = await run([...review, '--post'], { driver, exec })
+    expect(code).toBe(130)
+    expect(written.filter(part => part.startsWith('out '))).toHaveLength(1)
+    expect(text).not.toContain('npx started')
   })
 
   it('says nothing with --json, or without a result', async () => {

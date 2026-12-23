@@ -71,7 +71,10 @@ describe('a background service needs an installed copy', () => {
     ['pnpm 11, with ~/.local/share in Git', `.local/share/pnpm/global/v11/91316-1a2b-0/node_modules/.pnpm/pulldemon@1.0.0/${PROGRAM}`, ['.local/share/pnpm/global/v11/91316-1a2b-0/package.json'], ['.local/share']],
     ['pnpm, with ~/.local/share in Git', `.local/share/pnpm/global/5/${PROGRAM}`, ['.local/share/pnpm/global/5/package.json'], ['.local/share']],
     ['nvm, which is a Git clone', `.nvm/versions/node/v24.0.0/lib/${PROGRAM}`, ['.nvm/package.json'], ['.nvm']],
-    ['Homebrew, which is a Git clone', `opt/homebrew/lib/${PROGRAM}`, [], ['opt/homebrew']],
+    ['Homebrew, which is a Git clone', `opt/homebrew/lib/${PROGRAM}`, ['opt/homebrew/bin/brew'], ['opt/homebrew']],
+    ['nvm in a folder that the person chose', `tools/nvm/versions/node/v24.0.0/lib/${PROGRAM}`, ['tools/nvm/nvm.sh'], ['tools/nvm']],
+    ['asdf in a folder that the person chose', `tools/asdf/installs/nodejs/24.0.0/lib/${PROGRAM}`, ['tools/asdf/asdf.sh'], ['tools/asdf']],
+    ['nodenv in a folder that the person chose', `tools/nodenv/versions/24.0.0/lib/${PROGRAM}`, ['tools/nodenv/bin/nodenv'], ['tools/nodenv']],
     ['a folder of its own', `.local/share/pulldemon/${PROGRAM}`, ['.local/share/pulldemon/package.json'], []],
     ['a folder with an empty .git, which Git ignores', `tools/${PROGRAM}`, ['tools/package.json', 'tools/.git/note'], []],
   ])('accepts a copy from %s', async (_name, program, files, repositories) => {
@@ -98,6 +101,26 @@ describe('a package store outside the project', () => {
     await mkdir(join(root, '.local/share/pnpm/global/v11/1a2b/node_modules'), { recursive: true })
     expect(await started(`code/app/${PROGRAM}`)).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: inProject + install(command) } })
     expect(await started(`.local/share/pnpm/global/v11/1a2b/${PROGRAM}`)).toMatchObject({ _tag: 'Ok' })
+  })
+
+  // pnpm 10 and 11 can start a dev dependency directly from the store.
+  it('is refused when the person stands in the project that has it', async () => {
+    const root = await home([store, 'code/app/packages/web/note', 'code/other/note'], ['code/app', 'code/other', '.'])
+    await mkdir(join(root, 'code/app/node_modules'), { recursive: true })
+    await symlink(join(root, store, '../..'), join(root, 'code/app/node_modules/pulldemon'))
+    await mkdir(join(root, 'node_modules'), { recursive: true })
+    await symlink(join(root, store, '../..'), join(root, 'node_modules/pulldemon'))
+    const check = (cwd: string, startedFrom?: string) => checkInstalledCopy({ program: join(root, store), startedFrom: join(root, startedFrom ?? store), env: { HOME: root }, command, cwd: join(root, cwd) })
+    for (const cwd of ['code/app', 'code/app/packages/web'])
+      expect(check(cwd)).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: inProject + install(command) } })
+    for (const cwd of ['code/other', '.'])
+      expect(check(cwd)).toMatchObject({ _tag: 'Ok' })
+
+    // The global command shares the file with the project, but it starts through its own link.
+    const global = '.local/share/pnpm/global/v11/a00b1c54299c4095be68439757ca076439928580af003e7c19d383019a5549f7'
+    await mkdir(join(root, global, 'node_modules'), { recursive: true })
+    await symlink(join(root, store, '../..'), join(root, global, 'node_modules/pulldemon'))
+    expect(check('code/app', `${global}/${PROGRAM}`)).toMatchObject({ _tag: 'Ok' })
   })
 
   it('looks only at the file that it started', async () => {
@@ -170,12 +193,11 @@ describe('a global folder inside a repository', () => {
   it.each([
     ['nodeenv', `code/app/.venv/lib/${PROGRAM}`],
     ['an npm prefix', `code/app/.npm-global/lib/${PROGRAM}`],
-  ])('is refused while the person stands in that repository: %s', async (_name, program) => {
+  ])('is refused wherever the person stands: %s', async (_name, program) => {
     const root = await home([program, 'code/app/src/index.ts', 'code/app/libs/shared/src/index.ts', 'other/note'], ['code/app', 'code/app/libs/shared', '.'])
     const check = (cwd: string) => checkInstalledCopy({ program: join(root, program), env: { HOME: root }, command, fromSource: true, cwd: join(root, cwd) })
-    for (const cwd of ['code/app', 'code/app/src', 'code/app/libs/shared/src'])
+    for (const cwd of ['code/app', 'code/app/src', 'code/app/libs/shared/src', 'other', '.'])
       expect(check(cwd)).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: inProject + installElsewhere(command) } })
-    expect(check('other')).toMatchObject({ _tag: 'Ok' })
   })
 
   it('is refused for Node.js too', async () => {
@@ -187,7 +209,7 @@ describe('a global folder inside a repository', () => {
 
   it('stays accepted for nvm and Homebrew', async () => {
     const [program, node] = [`.nvm/versions/node/v24.0.0/lib/${PROGRAM}`, 'opt/homebrew/Cellar/node/24.0.0/bin/node']
-    const root = await home([program, node, 'code/app/note'], ['.nvm', 'opt/homebrew', 'code/app'])
+    const root = await home([program, node, 'code/app/note', 'opt/homebrew/bin/brew'], ['.nvm', 'opt/homebrew', 'code/app'])
     expect(checkInstalledCopy({ program: join(root, program), node: join(root, node), env: { HOME: root }, command, cwd: join(root, 'code/app') })).toMatchObject({ _tag: 'Ok' })
   })
 })
@@ -207,11 +229,11 @@ describe('node.js for the service', () => {
 
   it.each([
     ['nvm, which is a Git clone', '.nvm/versions/node/v24.0.0/bin/node', ['.nvm']],
-    ['Homebrew, which is a Git clone', 'opt/homebrew/Cellar/node/24.0.0/bin/node', ['opt/homebrew']],
+    ['Homebrew, which is a Git clone', 'opt/homebrew/Cellar/node/24.0.0/bin/node', ['opt/homebrew'], ['opt/homebrew/bin/brew']],
     ['pnpm', '.local/share/pnpm/nodejs/24.0.0/bin/node', []],
     ['a global package', '.npm-global/lib/node_modules/node/bin/node', []],
-  ])('is accepted from %s', async (_name, node, repositories) => {
-    const root = await home([program, node], repositories)
+  ] as [string, string, string[], string[]?][])('is accepted from %s', async (_name, node, repositories, files = []) => {
+    const root = await home([program, node, ...files], repositories)
     expect(checkInstalledCopy({ program: join(root, program), node: join(root, node), env: { HOME: root }, command })).toMatchObject({ _tag: 'Ok' })
   })
 })
@@ -226,7 +248,7 @@ describe('a Node.js that belongs to the system', () => {
     expect(message()).not.toContain('EACCES')
     await chmod(join(root, 'usr/lib'), 0o555)
     try {
-      expect(message()).toContain('  pulldemon service install\n\nIf npm says EACCES, use this for the first command:\n  npm install --global --prefix ~/.local pulldemon')
+      expect(message()).toContain('  pulldemon service install\n\nIf npm says EACCES, run these instead:\n  npm install --global --prefix ~/.local pulldemon\n  ~/.local/bin/pulldemon service install')
     }
     finally {
       await chmod(join(root, 'usr/lib'), 0o755)
@@ -262,7 +284,7 @@ describe('a clone of Pulldemon', () => {
 
 describe('the commands of the service', () => {
   /** Runs a command from a copy in a project. `files` are the only files that the service code can see. */
-  async function run(args: string[], options: { platform: NodeJS.Platform, env?: NodeJS.ProcessEnv, files?: Record<string, string>, program?: string, cwd?: string, active?: boolean }) {
+  async function run(args: string[], options: { platform: NodeJS.Platform, env?: NodeJS.ProcessEnv, files?: Record<string, string>, program?: string, node?: string, cwd?: string, active?: boolean }) {
     const { program = `code/app/${PROGRAM}` } = options
     const root = await home([program, 'code/app/package.json'], ['code/app', 'code/pulld'])
     // A service file names real files, except for the ones in the folder `old`.
@@ -294,6 +316,7 @@ describe('the commands of the service', () => {
       ...(options.cwd ? { cwd: join(root, options.cwd) } : {}),
       wait: async ms => void waits.push(ms),
       pulldBin: join(root, program),
+      ...(options.node ? { nodeBin: join(root, options.node) } : {}),
       serviceFs,
       exec: async (command) => {
         changes.push(command)
@@ -338,7 +361,11 @@ describe('the commands of the service', () => {
   it.each(['linux', 'darwin'] as const)('a service from a clone starts after the person chose it on %s', async (platform) => {
     const program = 'code/pulld/bin/pulld.mjs'
     const refused = await run(['service', 'install'], { platform, program })
-    expect(refused).toMatchObject({ code: 1, stderr: expect.stringContaining('service install --from-source'), changes: [] })
+    expect(refused).toMatchObject({ code: 1, stderr: expect.stringContaining('\n  node bin/pulld.mjs service install --from-source\n'), changes: [] })
+    // The step for a clone keeps the options too.
+    const step = '\n  node bin/pulld.mjs service install --force --with-catchup --from-source\n'
+    expect((await run(['service', 'install', '--with-catchup'], { platform, program, files: installedFiles(platform) })).stderr).toContain(step)
+    expect((await run(['service', 'install', '--from-source'], { platform, program: `.npm-global/lib/${PROGRAM}`, files: installedFiles(platform, { withCatchup: true }) })).stderr).toContain(step)
     const planned = await run(['service', 'install', '--from-source', '--with-catchup', '--dry-run', '--json'], { platform, program })
     const files = (JSON.parse(planned.stdout) as { plannedFiles: { content: string }[] }).plannedFiles.map(file => file.content)
     // Each file that starts Pulldemon carries the choice, so that the start does not refuse it.
@@ -349,7 +376,7 @@ describe('the commands of the service', () => {
 
     const service = platform === 'darwin' ? { XPC_SERVICE_NAME: 'dev.pulld.daemon' } : {}
     const seen = { ...cgroup('pulld-daemon.service'), ...installedFiles(platform, { program: `/HOME/${program}` }) }
-    expect((await run(['start'], { platform, program, files: seen, env: service })).stderr).toContain('service install --from-source')
+    expect((await run(['start'], { platform, program, files: seen, env: service })).stderr).toContain('service install --force --from-source')
     expect((await run(['start'], { platform, program, files: seen, env: { ...service, PULLD_SERVICE_FROM_SOURCE: '1' } })).stderr).not.toContain('npm install --global')
   })
 
@@ -367,7 +394,8 @@ describe('the commands of the service', () => {
     expect(await doctor({ program: installed })).toBeUndefined()
     expect(await doctor({ program: installed, node: '/HOME/a b/node' })).toBeUndefined()
     expect(await doctor({ program: installed, node: '/HOME/code/app/node_modules/node/bin/node' })).toMatchObject({ detail: expect.stringContaining('That Node.js belongs to a project') })
-    expect(await doctor({ program: `/HOME/code/app/.venv/lib/${PROGRAM}` }, 'code/app')).toMatchObject({ status: 'fail' })
+    for (const cwd of ['code/app', '.'])
+      expect(await doctor({ program: `/HOME/code/app/.venv/lib/${PROGRAM}` }, cwd)).toMatchObject({ status: 'warn', detail: expect.stringContaining('belongs to a project') })
     expect(await doctor({ program: '/HOME/code/pulld/bin/pulld.mjs' })).toMatchObject({ remedy: expect.stringContaining('--from-source') })
     expect(await doctor({ program: '/HOME/code/pulld/bin/pulld.mjs', fromSource: true })).toBeUndefined()
   })
@@ -415,6 +443,26 @@ describe('the commands of the service', () => {
     const doctor = JSON.parse((await run(['doctor', '--json'], { platform, files })).stdout) as { checks: { id: string, status: string, detail: string }[] }
     expect(doctor.checks.find(check => check.id === 'service')).toMatchObject({ status: 'warn', detail: expect.stringContaining('That copy of Pulldemon is temporary') })
     expect(await run(['service', 'restart'], { platform, files })).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Restarted/), stderr: expect.stringContaining('That copy of Pulldemon is temporary') })
+  })
+
+  it.each([
+    ['a global folder of the project', { program: `code/app/.venv/lib/${PROGRAM}` }, 'copy of Pulldemon'],
+    ['a Node.js of the project', { program: `.npm-global/lib/${PROGRAM}`, node: 'code/app/.tools/node/bin/node' }, 'Node.js'],
+  ] as [string, { program: string, node?: string }, string][])('a service from %s keeps running and says it once', async (_name, { program, node }, subject) => {
+    const files = { ...installedFiles('linux', { program: `/HOME/${program}`, ...(node ? { node: `/HOME/${node}` } : {}) }), ...cgroup('pulld-daemon.service') }
+    const reason = `${subject} belongs to a project`
+    const started = await run(['start'], { platform: 'linux', program, files, ...(node ? { node } : {}) })
+    expect(started.stderr.split(`This ${reason}`)).toHaveLength(2)
+    expect(started.waits).toEqual([])
+    expect(await run(['service', 'restart'], { platform: 'linux', files })).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Restarted/), stderr: expect.stringContaining(`That ${reason}`) })
+  })
+
+  it('stops a service with a safe copy and a package of the project as Node.js', async () => {
+    for (const program of [`.npm/_npx/1a2b/${PROGRAM}`, `code/app/.venv/lib/${PROGRAM}`]) {
+      const node = 'code/app/node_modules/node/bin/node'
+      const files = { ...installedFiles('linux', { program: `/HOME/${program}`, node: `/HOME/${node}` }), ...cgroup('pulld-daemon.service') }
+      expect(await run(['start'], { platform: 'linux', program, node, files })).toMatchObject({ code: 1, stderr: expect.stringContaining('This Node.js belongs to a project'), waits: [60_000] })
+    }
   })
 
   it('stops a service whose npx cache is inside a project', async () => {

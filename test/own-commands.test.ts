@@ -56,6 +56,18 @@ describe('hints name a command that this person has', () => {
     expect(await init(await installed())).toBe('Next step (optional): preview the background service.\n  pulldemon service install --dry-run\n')
   })
 
+  // npx takes an installed copy when there is one, so these work for every person.
+  it('in an error', async () => {
+    const { env, program } = await throughNpx()
+    const fail = async (args: string[], more: Parameters<typeof runCli>[1] = {}) => {
+      let text = ''
+      expect(await runCli(args, { env, pulldBin: program, stdout: chunk => void (text += chunk), stderr: chunk => void (text += chunk), ...more })).toBe(1)
+      return text
+    }
+    expect(await fail(['doctor'], { drivers: [] })).toContain('select a local model with "npx pulldemon review --driver http"')
+    expect(await fail(['app', 'create'])).toContain('for "npx pulldemon app create"')
+  })
+
   it('in the local page', async () => {
     const offline = async ({ env, program }: Awaited<ReturnType<typeof person>>) => {
       const backend = createControlSocketUiBackend({ env, program, socketPath: join(env.HOME, 'none.sock') })

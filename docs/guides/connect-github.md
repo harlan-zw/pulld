@@ -49,7 +49,12 @@ pulldemon service install
 pulldemon status
 ```
 
-If npm says `EACCES`, use `npm install --global --prefix ~/.local pulldemon` for the first command.
+If npm says `EACCES`, run these instead:
+
+```bash
+npm install --global --prefix ~/.local pulldemon
+~/.local/bin/pulldemon service install
+```
 
 Check that the daemon connects to the relay and your provider is ready.
 The service uses `systemd --user` on Linux.
