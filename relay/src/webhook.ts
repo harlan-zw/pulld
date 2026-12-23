@@ -2085,7 +2085,7 @@ async function findWhyRed({ repoPath, prNumber, labels, mergesItself, github, tr
     return 'The last review was only partial. This check stays red until a new review finishes.'
   if (labels === undefined || isUnreadable || !trustOptions.actorLogin || read._tag === 'Err' || read.value.truncated)
     return 'GitHub did not say what an earlier review found, so this check stays red. Run the review again.'
-  return mergesItself ? 'Auto-merge is on, so this check stays red. Turn it off before you merge.' : undefined
+  return mergesItself ? 'Auto-merge is on, so this check stays red. Turn it off, then run the review again.' : undefined
 }
 
 export async function publishWebhookJobOutputs(options: {

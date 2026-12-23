@@ -74,7 +74,7 @@ describe('webhook review publication', () => {
     ['has our comment, but without a result', outside, {}, 'action_required', 'Not reviewed. This change is from outside. GitHub did not say what an earlier review found, so this check stays red. Run the review again.', [{ user: { login: 'pulld-test[bot]' }, body: '<!-- pulld:overview:pr-12 -->\n' }]],
     ['has a comment that only looks like ours', outside, {}, 'neutral', 'Not reviewed. This change is from outside.', [{ ...earlier({ result: 'blocked', problems: [] }), user: { login: 'visitor' } }]],
     ['has unreadable comments', outside, {}, 'action_required', 'Not reviewed. This change is from outside. GitHub did not say what an earlier review found, so this check stays red. Run the review again.', 502],
-    ['merges itself', outside, { auto_merge: bot }, 'action_required', 'Not reviewed. This change is from outside. Auto-merge is on, so this check stays red. Turn it off before you merge.'],
+    ['merges itself', outside, { auto_merge: bot }, 'action_required', 'Not reviewed. This change is from outside. Auto-merge is on, so this check stays red. Turn it off, then run the review again.'],
     ['merges itself, because a person wants it', outside, { auto_merge: maintainer }, 'neutral', 'Not reviewed. This change is from outside.'],
     ['is unreadable', outside, 502, 'action_required', 'Not reviewed. This change is from outside. GitHub did not say what an earlier review found, so this check stays red. Run the review again.'],
     ['waits for a paused daemon', '[pulld:deferred:paused] The daemon is paused.', {}, 'cancelled', '[pulld:deferred:paused] The daemon is paused.'],

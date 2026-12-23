@@ -22,7 +22,7 @@ const BLOCK_REASON: Record<LimitBlock, string> = {
   unread_history: 'Could not read the earlier review, so the check stays red.',
   unread_policy: 'Could not read the review policy of this repository, so the check stays red.',
   policy: 'This repository requires a finished review (`classifierMode: enforce`), so the check stays red.',
-  auto_merge: 'Could not confirm that auto-merge is off. Turn it off before you merge.',
+  auto_merge: 'Could not confirm that auto-merge is off. Turn it off.',
 }
 
 export interface PlanLimit {
@@ -50,7 +50,7 @@ export function describePlanLimit(options: {
     ...(reset ? [`The limit resets on ${reset}.`] : []),
     block ? BLOCK_REASON[block] : `This ${options.cause ? 'check' : 'limit'} does not block your merge.`,
   ].join(' ')
-  const next = options.cause ? facts : `${facts} Request a new review after the ${reset ? 'reset' : 'limit resets'}.`
+  const next = options.cause ? `${facts}${block === 'auto_merge' ? ' Then run the review again.' : ''}` : `${facts} Request a new review after the ${reset ? 'reset' : 'limit resets'}.`
   return {
     block,
     comment: `${block ? '🔴' : '⚪'} **${options.result}** · ${cause}\n\n${next}`,

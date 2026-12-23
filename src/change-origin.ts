@@ -27,8 +27,8 @@ export interface ChangeQuestion {
   github: Pick<GitHubRestHelper, 'request'> | undefined
 }
 
-/** The owner's own runs. Only people and apps that can push to the repository start them. */
-const OWN_EVENTS = new Set(['schedule', 'push', 'workflow_dispatch', 'repository_dispatch', 'release', 'merge_group'])
+/** The owner's own runs. Only people and apps with write access to the repository start them. */
+const OWN_EVENTS = new Set(['schedule', 'push', 'create', 'delete', 'workflow_dispatch', 'repository_dispatch', 'release', 'deployment', 'deployment_status', 'merge_group'])
 /** For these events, the branch says enough about who started a run. */
 const BRANCH_EVENTS = new Set([...OWN_EVENTS, 'pull_request', 'pull_request_target'])
 
@@ -65,6 +65,7 @@ export function readOriginWithoutEvent({ prNumber, issueNumber, eventName, atTer
 export async function readChangeOrigin({ eventName, event, repository, owner, repoPath, prNumber, isOwnComment, github }: ChangeQuestion): Promise<ChangeOrigin> {
   const base = { fullName: repository, id: githubObject(event.repository)?.id }
   const [comment, review, issue, run] = [event.comment, event.review, event.issue, event.workflow_run].map(githubObject)
+  const suite = githubObject(event.check_suite ?? githubObject(event.check_run)?.check_suite)
   const authors = new Set<string>()
   const addAuthor = (user: unknown): void => {
     const login = githubObject(user)?.login
@@ -75,10 +76,17 @@ export async function readChangeOrigin({ eventName, event, repository, owner, re
     const inside = await isInsideAuthor(item, { owner, repoPath, github })
     return inside._tag === 'Ok' ? inside.value : null
   }
-  const readPullRequest = async (number: unknown): Promise<Record<string, unknown> | null> => {
-    const read = await github?.request('read', `${repoPath}/pulls/${number}`)
-    return read?._tag === 'Ok' ? githubObject(read.value.data) : null
+  const readGitHub = async (path: string): Promise<unknown> => {
+    const read = await github?.request('read', `${repoPath}${path}`)
+    return read?._tag === 'Ok' ? read.value.data : null
   }
+  const readPullRequest = async (number: unknown) => githubObject(await readGitHub(`/pulls/${number}`))
+  // GitHub also names pull requests from our branch to a fork. Their numbers belong to that fork.
+  const findOurs = (items: unknown) => (Array.isArray(items) ? items : []).map(githubObject).find((item) => {
+    const target = githubObject(item?.base)?.repo
+    return !target || isSameRepository(target, base)
+  })
+  const isFromOurBranch = (pullRequest: Record<string, unknown>) => isSameRepository(githubObject(pullRequest.head)?.repo, base)
   // One "no" is enough. Without one, one open question leaves the answer open.
   const answers: (boolean | null)[] = []
 
@@ -87,20 +95,16 @@ export async function readChangeOrigin({ eventName, event, repository, owner, re
     const known = githubObject(event.pull_request)
     const pullRequest = known?.number === prNumber && githubObject(githubObject(known.head)?.repo) ? known : await readPullRequest(prNumber)
     addAuthor(pullRequest?.user)
-    answers.push(pullRequest && isSameRepository(githubObject(pullRequest.head)?.repo, base))
+    answers.push(pullRequest ? isFromOurBranch(pullRequest) : null)
   }
   else if (run) {
     answers.push(isSameRepository(run.head_repository, base))
-    // GitHub also names pull requests from our branch to a fork. Their numbers belong to that fork.
-    const number = (Array.isArray(run.pull_requests) ? run.pull_requests : []).map(githubObject).find((item) => {
-      const target = githubObject(item?.base)?.repo
-      return !target || isSameRepository(target, base)
-    })?.number
-    // GitHub names no pull request after it is closed, and then nobody knows its author.
+    const number = findOurs(run.pull_requests)?.number
     if (number !== undefined || String(run.event).startsWith('pull_request')) {
-      const pullRequest = number === undefined ? null : await readPullRequest(number)
+      // The event names no pull request after it is closed, but GitHub still knows the one of the commit.
+      const pullRequest = number === undefined ? findOurs(await readGitHub(`/commits/${run.head_sha}/pulls`)) : await readPullRequest(number)
       addAuthor(pullRequest?.user)
-      answers.push(pullRequest ? true : null)
+      answers.push(pullRequest ? isFromOurBranch(pullRequest) : null)
     }
     // A comment of a visitor can start a run too, and then its log holds the words of that visitor.
     if (!BRANCH_EVENTS.has(String(run.event)))
@@ -111,6 +115,10 @@ export async function readChangeOrigin({ eventName, event, repository, owner, re
     const asked = comment !== null || (event.action === 'labeled' && await belongs({ user: event.sender }))
     const written = asked === true || await belongs(issue)
     answers.push(written || asked === null ? written || null : false)
+  }
+  else if (suite) {
+    // GitHub names no branch for a commit of a fork.
+    answers.push(typeof suite.head_branch === 'string')
   }
   else {
     answers.push(OWN_EVENTS.has(eventName ?? ''))
