@@ -14,7 +14,7 @@ const followUps = [
 
 <template>
   <section id="examples" class="pulld-band-chalk scroll-mt-4" aria-labelledby="examples-heading">
-    <div class="pulld-wrap grid items-center gap-9 lg:grid-cols-[minmax(0,5fr)_minmax(0,8fr)] lg:gap-16">
+    <div class="pulld-wrap grid grid-cols-[minmax(0,1fr)] items-center gap-9 lg:grid-cols-[minmax(0,5fr)_minmax(0,8fr)] lg:gap-16">
       <div class="space-y-4">
         <h2 id="examples-heading" class="pulld-section-h2">
           This is what your team sees.
@@ -66,6 +66,7 @@ const followUps = [
 /* The colors of a comment on GitHub, not of this site. */
 .github-comment {
   overflow: hidden;
+  overflow-wrap: anywhere;
   border: 1px solid #d1d9e0;
   border-radius: 6px;
   background: #fff;
