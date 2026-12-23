@@ -27,13 +27,7 @@ sudo apt install --yes nodejs
 curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-On Ubuntu 24.04, let Bubblewrap run. Newer versions do not need this step.
-
-```bash
-sudo apt install --yes apparmor-profiles
-sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
-sudo systemctl reload apparmor
-```
+On Ubuntu 24.04, also [let Bubblewrap run](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox). Newer versions do not need this step.
 
 Open a new session, so that your terminal finds `claude`. Then install Pulldemon.
 
