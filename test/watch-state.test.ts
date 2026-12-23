@@ -1,0 +1,72 @@
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { createWatchState, pruneClosed, readWatchState, resumeWatchState, writeWatchState } from '../src/watch/state.ts'
+
+const REPO = 'acme/app'
+const START = new Date(2026, 11, 24, 12, 0, 0).getTime()
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const sha = (name: string): string => name.padEnd(40, '0')
+
+let dir: string
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'pulld-watch-'))
+})
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true })
+})
+
+describe('the saved state of pulldemon watch', () => {
+  it('gives up on a commit whose review keeps killing the process', () => {
+    const state = createWatchState([REPO], 20, START)
+    state.pullRequests.push({ repository: REPO, number: 1, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 3, progress: { _tag: 'Reviewing', startedAt: START } })
+    const [entry] = resumeWatchState(state, [REPO], 20, START + MINUTE).pullRequests
+    expect(entry!.progress).toMatchObject({ _tag: 'NotReviewed', cause: 'interrupted' })
+    // Restarting does not hide the crash loop.
+    expect(resumeWatchState({ ...state, pullRequests: [entry!] }, [REPO], 20, START + HOUR).pullRequests[0]!.progress).toMatchObject({ _tag: 'NotReviewed' })
+  })
+
+  it('keeps the state file private, and reports a damaged one', () => {
+    const path = join(dir, 'watch.json')
+    writeWatchState(path, createWatchState([REPO], 20, START))
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    writeFileSync(path, '{"version":1')
+    expect(readWatchState(path)).toMatchObject({ _tag: 'Err' })
+  })
+
+  it('starts empty when no file exists', () => {
+    expect(readWatchState(join(dir, 'none.json'))).toEqual({ _tag: 'Ok', value: undefined })
+  })
+
+  it('continues from the last run, but drops repositories that the person removed', () => {
+    const state = createWatchState([REPO, 'acme/old'], 20, START)
+    const reviewed = { title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewed' as const, result: { _tag: 'Clear' as const }, at: START } }
+    state.pullRequests.push({ ...reviewed, repository: REPO, number: 1 }, { ...reviewed, repository: 'acme/old', number: 2 })
+    state.pause = { reason: 'limit', until: START + HOUR, resetKnown: true }
+    state.today.started = 4
+    writeWatchState(join(dir, 'deep', 'watch.json'), state)
+    const saved = readWatchState(join(dir, 'deep', 'watch.json'))
+    const resumed = resumeWatchState(saved._tag === 'Ok' ? saved.value! : state, [REPO, 'acme/new'], 5, START + MINUTE)
+    expect(resumed).toMatchObject({ dailyLimit: 5, today: { started: 4 }, pause: { until: START + HOUR }, pullRequests: [{ number: 1, progress: { _tag: 'Reviewed' } }] })
+    expect(resumed.repositories.map(repository => repository.name)).toEqual([REPO, 'acme/new'])
+  })
+
+  it('forgets an old plan limit and the count of an earlier day', () => {
+    const state = createWatchState([REPO], 20, START)
+    state.pause = { reason: 'limit', until: START + HOUR, resetKnown: true }
+    state.today.started = 20
+    const resumed = resumeWatchState(state, [REPO], 20, START + 24 * HOUR)
+    expect(resumed.pause).toBeUndefined()
+    expect(resumed.today).toEqual({ date: '2026-12-25', started: 0 })
+  })
+
+  it('keeps the ten newest closed pull requests, and every open one', () => {
+    const state = createWatchState([REPO], 20, START)
+    for (let number = 1; number <= 15; number++)
+      state.pullRequests.push({ repository: REPO, number, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewed', result: { _tag: 'Clear' }, at: START } })
+    pruneClosed(state, entry => entry.number === 1)
+    expect(state.pullRequests.map(entry => entry.number)).toEqual([1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+  })
+})
