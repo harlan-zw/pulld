@@ -119,6 +119,7 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
+import { readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
 import { takePartialMark } from './partial-review.ts'
@@ -4947,7 +4948,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         { privateDetails: actionPrivateDetails },
       )
       await cleanupPreFlightFailure(
-        '🟠 **Blocked** · no compatible worker for this trust tier',
+        [
+          '🟠 **Blocked** · No connected daemon can run this job.',
+          ...(effectiveAgent === 'auto' ? [] : ['Set "agent: auto" in the workflow.']),
+          trustTier === 'untrusted' ? 'Enable Claude Code, OpenCode or a local model on a daemon.' : 'Run "pulldemon status" on the daemon.',
+        ].join(' '),
         'Incompatible worker',
         incompatibleMessage,
         'failure',
@@ -6137,10 +6142,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
   else {
+    const refusal = readRefusal(terminalMessage)
     await cleanupPreFlightFailure(
       requiresReview && finalStatus === 'failed'
-        ? '🔴 **Review incomplete** · Check the job log. Re-run the workflow.'
-        : '⚪ **Error** · review job did not complete',
+        ? `🔴 **Review incomplete** · ${refusal ?? 'Check the job log. Re-run the workflow.'}`
+        : `⚪ **Error** · ${refusal ?? 'review job did not complete'}`,
       'Review incomplete',
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
       requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',

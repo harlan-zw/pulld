@@ -2546,6 +2546,7 @@ describe('startPulldDaemon', () => {
     ['a review', { trigger: 'pr_review', allowedOutputs: ['comment', 'post_review'] }, 'untrusted'],
     ['a review that may propose a patch', { trigger: 'pr_review', allowedOutputs: ['post_review', 'propose_patch'] }, 'untrusted'],
     ['a manual review of a pull request', { trigger: 'manual', allowedOutputs: ['comment', 'post_review'] }, 'untrusted'],
+    ['a manual review that names no pull request', { trigger: 'manual', allowedOutputs: ['comment', 'post_review'], repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) } }, 'untrusted'],
     ['an answer to a comment', { trigger: 'issue_comment', allowedOutputs: ['comment'] }, 'untrusted'],
     ['a repair', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a fix that a comment asks for', { trigger: 'issue_comment', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
@@ -2606,6 +2607,38 @@ describe('startPulldDaemon', () => {
     finally {
       await handle.stop()
       await rm(rules, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    [['codex'], -1],
+    [['codex', 'claude'], undefined],
+  ] as const)('lets another daemon take the reviews when only %s is ready', async (ids, priority) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const lines: string[] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-pool',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: ids.map(id => ({
+        id,
+        probe: async () => ({ kind: id, id, ready: true }),
+        run: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      })),
+      createWebSocket: () => ws as unknown as WebSocket,
+      onLog: line => lines.push(line),
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      expect(ws.sentFrames.find(f => f._tag === 'DaemonHello')).toMatchObject(priority === undefined ? { drivers: [{}, {}] } : { priority })
+      expect(ws.sentFrames.some(f => f._tag === 'DaemonHello' && f.priority !== undefined)).toBe(priority !== undefined)
+      expect(lines.some(line => line.includes('Reviews need Claude Code'))).toBe(priority !== undefined)
+    }
+    finally {
+      await handle.stop()
     }
   })
 

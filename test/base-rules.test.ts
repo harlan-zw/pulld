@@ -70,10 +70,16 @@ describe('readBaseRules', () => {
   it.each([
     ['the job does not say where the files come from', { metadata: {} }],
     ['the job says that they do not come from the base', { metadata: { instructionsFromBase: false } }],
-    ['the job is a trusted repair', { trustTier: 'trusted', allowedOutputs: ['propose_patch'] }],
-    ['the job has no pull request', { repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) } }],
+    ['the job is a trusted repair', { trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }],
   ] satisfies [string, Partial<JobSpec>][])('gives no rules when %s', async (_label, job) => {
     expect(await readRules({ 'AGENTS.md': 'Use tabs.', 'REVIEW.md': 'Check the sums.' }, job)).toBe('')
+  })
+
+  it.each([
+    ['an answer on a pull request', { trigger: 'issue_comment', trustTier: 'trusted', allowedOutputs: ['comment'] }],
+    ['the triage of an issue', { trigger: 'issue_opened', allowedOutputs: ['triage_issue'], repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), issueNumber: 2 }, metadata: { webhookOrigin: true, trustedOverlay: { 'AGENTS.md': 'Use tabs.' } } }],
+  ] satisfies [string, Partial<JobSpec>][])('gives the rules to %s too', async (_label, job) => {
+    expect(await readRules({ 'AGENTS.md': 'Use tabs.' }, job)).toContain('--- AGENTS.md ---\nUse tabs.')
   })
 
   it.each([

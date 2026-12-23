@@ -1857,12 +1857,12 @@ export function alwaysHasShell(id: AgentBackend): boolean {
  * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.
  */
 export function resolveAgentTrustTier(job: JobSpec): TrustTier {
-  const isReview = job.trigger === 'pr_review' || (isPullRequestReview(job) && !job.allowedOutputs.includes('propose_patch'))
+  const isReview = job.trigger === 'pr_review' || (job.allowedOutputs.includes('post_review') && !job.allowedOutputs.includes('propose_patch'))
   return !isReview && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
 }
 
 /** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
-export function isPullRequestReview(job: JobSpec): boolean {
+function isPullRequestReview(job: JobSpec): boolean {
   return job.repo.prNumber !== undefined && (job.trustTier === 'untrusted' || job.allowedOutputs.includes('post_review'))
 }
 

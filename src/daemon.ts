@@ -42,6 +42,7 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
+import { createRefusals } from './job-refusal.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { isPartialReview } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
@@ -654,6 +655,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   let currentWs: WebSocket | null = null
   let connectedPool: string | undefined
   let helloSent = false
+  let toldNoReviews = false
   let relaySupportsRoundReady = false
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null
@@ -1847,7 +1849,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
       if (!activeDriver) {
-        const jobKind = agentTrustTier === 'untrusted' ? 'read-only' : 'trusted'
+        const refusals = createRefusals(job, agentTrustTier)
         // A limit ends by itself, so it must not look like a daemon that lacks a program.
         const limited = job.backend === 'auto' && !job.model?.trim()
           ? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready && !isDriverBlockedForJob(id, job) && getCooldownUntil(id, now()) !== undefined)
@@ -1862,34 +1864,22 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
-          finishWithStatus(
-            'failed',
-            'Codex always has a shell, so this daemon does not use it for reviews. Use backend "auto" or "claude".',
-          )
+          finishWithStatus('failed', refusals.codex())
         }
         else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
-          finishWithStatus(
-            'failed',
-            `Driver "${job.backend}" does not support ${jobKind} jobs on this daemon${job.backend === 'agy' && inOuterSandbox ? ' inside PULLD_OUTER_SANDBOX=1' : ''}.`,
-          )
+          finishWithStatus('failed', refusals.program(job.backend, job.backend === 'agy' && inOuterSandbox))
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
           const target = inferBackendFromModel(job.model) ?? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready === true)
           if (target && isDriverBlockedForJob(target, job)) {
-            finishWithStatus(
-              'failed',
-              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${jobKind} jobs on this daemon${target === 'agy' && inOuterSandbox ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
-            )
+            finishWithStatus('failed', refusals.model(job.model.trim(), target))
           }
           else {
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
           }
         }
         else if (job.backend === 'auto' && agentTrustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && isForTrustedJobsOnly(status.kind))) {
-          finishWithStatus(
-            'failed',
-            `No ready driver can run a review or another read-only job. This daemon uses ${inOuterSandbox ? 'Codex and Antigravity' : 'Codex'} only for trusted jobs that change files. Enable claude or opencode.`,
-          )
+          finishWithStatus('failed', refusals.all())
         }
         else {
           finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
@@ -2646,6 +2636,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
               patch: resolveLaneProfile(effectiveProfile, 'patch').maxConcurrency,
             }
           : undefined
+        // Another daemon in the pool should get the reviews first. The relay does not know what a program may do.
+        const canReview = statuses.some(status => status.ready && !isForTrustedJobsOnly(status.kind))
+        if (!canReview && !toldNoReviews && statuses.some(status => status.ready)) {
+          toldNoReviews = true
+          log('Reviews need Claude Code, OpenCode or a local model. The programs that are ready can only do repairs.')
+        }
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -2655,6 +2651,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           hostname: host,
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
+          ...(canReview ? {} : { priority: -1 }),
           activeJobIds: reportedActiveJobIds,
           ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),
