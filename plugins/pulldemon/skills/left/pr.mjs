@@ -11,7 +11,7 @@
 //   pr.mjs diff <repo>@<commit> <older commit> <path>
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -27,6 +27,7 @@ const THREAD_TEXT = 3_000
 const REPLY_TEXT = 1_200
 const COMMENT_TEXT = 6_000
 const MATCHES = 60
+const LINE_TEXT = 400
 
 /** A problem that the person can fix. We print its text and nothing else. */
 class Stop extends Error {}
@@ -119,7 +120,7 @@ async function checks(pull) {
   // A check that ran again appears twice. The last run counts.
   const latest = new Map()
   for (const check of (answer.statusCheckRollup ?? []).toSorted((a, b) => String(a.startedAt).localeCompare(String(b.startedAt))))
-    latest.set(check.name ?? check.context, check)
+    latest.set([check.workflowName, check.name ?? check.context].filter(Boolean).join(' / '), check)
   const groups = { passed: [], failed: [], running: [] }
   for (const [name, check] of latest) {
     const result = check.conclusion || check.state || ''
@@ -164,7 +165,17 @@ async function codeStore(source) {
   if (!info.isDirectory() || (process.getuid && (info.uid !== process.getuid() || info.mode & 0o022)))
     throw new Stop(`Other people can write to ${base}. Delete that folder and try again.`)
   const dir = join(base, `${source.host}-${source.repo.replace('/', '-')}.git`)
-  await exec('git', ['init', '-q', '--bare', dir])
+  if (!existsSync(dir)) {
+    // Set it up aside, then move it in one step, because several reads can start at once.
+    const fresh = mkdtempSync(join(base, 'new-'))
+    await exec('git', ['init', '-q', '--bare', fresh])
+    try {
+      renameSync(fresh, dir)
+    }
+    catch {
+      rmSync(fresh, { recursive: true, force: true })
+    }
+  }
   return dir
 }
 
@@ -245,8 +256,10 @@ async function parseSource(text) {
 async function notPushed(pull) {
   const here = process.cwd()
   const branch = await gitText(here, 'branch', '--show-current').catch(() => '')
-  if (branch !== pull.branch || !await hasCommit(here, pull.commit))
+  if (branch !== pull.branch)
     return ''
+  if (!await hasCommit(here, pull.commit))
+    return `This checkout does not have the newest commit, so work on ${branch} that is not pushed may be missing from this check.`
   const commits = Number(await gitText(here, 'rev-list', '--count', `${pull.commit}..HEAD`))
   const edited = await gitText(here, 'status', '--porcelain', '--untracked-files=no')
   const parts = [commits && `${commits} commit${commits === 1 ? '' : 's'}`, edited && 'edited files'].filter(Boolean)
@@ -264,26 +277,67 @@ function oneLine(text) {
   return plain(text).replace(/\s+/g, ' ').trim()
 }
 
-const folded = /<details>\s*<summary>(?:(?!<\/summary>)[\s\S])*\bprompt\b(?:(?!<\/summary>)[\s\S])*<\/summary>(?:(?!<details>)[\s\S])*?<\/details>/gi
-const unseen = new RegExp([
-  '(^ *```[\\s\\S]+?^ *```|`[^`\\n]+`)', // code, which stays
-  '<!--[\\s\\S]*?(?:-->|(?![\\s\\S]))', // hidden comments
-  '^ {0,3}\\[[^\\]\\n]+\\]:[^\\n]*$', // link definitions
-  '!\\[[^\\]]*\\]\\([^)]*\\)', // images
-  '</?(?:details|summary|picture|source|img|sub|sup|br|p|div|span|strong|em|h\\d|dl|dd|dt|ul|ol|li)\\b[^>]*>',
-].join('|'), 'gim')
-
 /**
- * Drops what a reader on GitHub does not see, and folds, images and badges. Code stays as it is.
- * A folded prompt repeats the comment as orders for another agent, so it goes too, with a note.
+ * A folded prompt repeats the comment as orders for another agent, so it goes, with a note.
+ * Strangers write this text, so each step here reads it once and never searches it again and again.
  */
+function dropPrompts(text) {
+  const [before, ...folds] = text.split(/<details(?: open)?>/i)
+  return before + folds.map((fold) => {
+    const lower = fold.toLowerCase()
+    const title = lower.indexOf('</summary>')
+    const end = lower.indexOf('</details>')
+    return title >= 0 && end > title && /\bprompt\b/.test(lower.slice(0, title))
+      ? `\n[a folded prompt for another agent is left out]\n${fold.slice(end + '</details>'.length)}`
+      : fold
+  }).join('')
+}
+
+/** Turns images into words and drops tags that only change the look. */
+function tidy(text, hidden) {
+  return text
+    .replace(/^ {0,3}\[[^\]\n]{1,300}\]:[ \t]*\S{1,4000}(?:[ \t]+(?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|\([^)\n]{0,300}\)))?[ \t]*$/gm, () => {
+      hidden.links++
+      return ''
+    })
+    .replace(/!\[([^\]\n]{0,300})\]\([^)\n]{0,4000}\)/g, (_, alt) => alt ? `[image: ${alt}]` : '[image]')
+    .replace(/<img\b[^>]{0,4000}>/gi, (tag) => {
+      const alt = tag.match(/\balt="([^"]{1,300})"/i)?.[1]
+      return alt ? `[image: ${alt}]` : '[image]'
+    })
+    .replace(/<\/?(?:details|summary|picture|source|sub|sup|br|p|div|span|strong|em|h\d|dl|dd|dt|ul|ol|li)\b[^>]{0,4000}>/gi, '')
+}
+
+/** The text as a reader on GitHub sees it. Code stays as it is, and a note says what GitHub hides. */
 function readable(text) {
-  return plain(text)
-    .replace(folded, '\n[a folded prompt for another agent is left out]\n')
-    .replace(unseen, (_, code) => code ?? '')
-    .replace(/[ \t]+$/gm, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+  const source = dropPrompts(plain(text))
+  const hidden = { comments: 0, links: 0 }
+  const opener = /`+|<!--/g
+  const neverCloses = new Set()
+  const parts = []
+  let from = 0
+  for (let match = opener.exec(source); match; match = opener.exec(source)) {
+    const isComment = match[0] === '<!--'
+    const closer = isComment ? '-->' : match[0]
+    const found = neverCloses.has(closer) ? -1 : source.indexOf(closer, opener.lastIndex)
+    if (found < 0) {
+      neverCloses.add(closer)
+      continue
+    }
+    const end = found + closer.length
+    parts.push(tidy(source.slice(from, match.index), hidden), isComment ? '' : source.slice(match.index, end))
+    hidden.comments += Number(isComment)
+    from = opener.lastIndex = end
+  }
+  parts.push(tidy(source.slice(from), hidden))
+  const seen = parts.join('').split('\n').map(line => line.trimEnd()).join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  const left = [hidden.comments && count(hidden.comments, 'hidden comment'), hidden.links && count(hidden.links, 'link target')].filter(Boolean)
+  return left.length ? `${seen}\n[left out, because GitHub does not show it: ${left.join(', ')}]`.trim() : seen
+}
+
+/** A long line, cut in the open, with the way to read the rest. */
+function clip(line, place) {
+  return line.length > LINE_TEXT ? `${line.slice(0, LINE_TEXT)} [${line.length - LINE_TEXT} more characters. Ask for ${place} to read all of it]` : line
 }
 
 /** Every line of GitHub text starts with a bar, so it can never look like a line of ours. */
@@ -332,7 +386,8 @@ function said(comment) {
 function lastReads(reviews, threads, commits, pull) {
   const reads = new Map()
   const seen = [
-    ...reviews.map(review => ({ reviewer: review.user?.login, commit: review.commit_id, at: review.submitted_at, state: review.state })),
+    // A reply in a thread arrives as an empty review. It read nothing. A new thread counts below.
+    ...reviews.filter(review => review.state !== 'COMMENTED' || review.body?.trim()).map(review => ({ reviewer: review.user?.login, commit: review.commit_id, at: review.submitted_at, state: review.state })),
     ...threads.map(([root]) => ({ reviewer: root.user?.login, commit: root.original_commit_id, at: root.created_at, state: '' })),
   ].filter(item => item.reviewer && item.reviewer !== pull.author && item.commit).sort((a, b) => String(a.at).localeCompare(String(b.at)))
   for (const { reviewer, commit, state } of seen) {
@@ -522,8 +577,12 @@ async function readFiles(source, dir, requests) {
     const to = Math.min(lines.length, last ? Number(last) : first ? from : lines.length)
     const body = []
     for (let number = from; number <= to; number++) {
-      const line = `${String(number).padStart(5)}  ${lines[number - 1].slice(0, 400)}`
-      if (line.length > room)
+      const text = lines[number - 1]
+      const shown = first && from === to
+        ? text.length > room ? `${text.slice(0, room - 100)} [${text.length - room + 100} more characters are not printed]` : text
+        : clip(text, `${path}:${number}`)
+      const line = `${String(number).padStart(5)}  ${shown}`
+      if (line.length > room && !(first && from === to))
         break
       room -= line.length + 1
       body.push(line)
@@ -534,16 +593,31 @@ async function readFiles(source, dir, requests) {
   return parts.join('\n\n')
 }
 
-async function find(source, dir, text, path) {
+async function search(source, dir, text, path) {
   const found = await git(dir, ['grep', '-n', '-I', '-F', '--no-color', '-e', text, source.commit, '--', ...(path ? [path] : [])]).catch((error) => {
     if (error.code === 1)
       return Buffer.from('')
     throw error
   })
-  const lines = plain(found.toString('utf8')).split('\n').filter(Boolean).map(line => line.slice(source.commit.length + 1, source.commit.length + 400))
+  return plain(found.toString('utf8')).split('\n').filter(Boolean).map((line) => {
+    const [, file, number, code] = line.slice(source.commit.length + 1).match(/^(.+?):(\d+):(.*)$/s) ?? [undefined, line, '1', '']
+    return `${file}:${number}:${clip(code, `${file}:${number}`)}`
+  })
+}
+
+/** An empty search can become proof that code is gone, so the answer always says where it looked. */
+async function find(source, dir, text, path) {
+  const quoted = JSON.stringify(text)
+  let lines = await search(source, dir, text, path)
+  let note = ''
+  if (!lines.length && path) {
+    lines = await search(source, dir, text)
+    const exists = await git(dir, ['cat-file', '-e', `${source.commit}:${path}`]).then(() => true, () => false)
+    note = `${exists ? `No match for ${quoted} in ${path}` : `${path} is not in this commit`}. It is elsewhere in this commit:`
+  }
   if (!lines.length)
-    return `No match for ${JSON.stringify(text)} in this commit`
-  return [...lines.slice(0, MATCHES), lines.length > MATCHES ? `${lines.length - MATCHES} more matches. Give a path to narrow the search.` : ''].filter(Boolean).join('\n')
+    return `No match for ${quoted} anywhere in this commit. The search is exact, capitals included.`
+  return [note, ...lines.slice(0, MATCHES), lines.length > MATCHES ? `${lines.length - MATCHES} more matches. Give a path to narrow the search.` : ''].filter(Boolean).join('\n')
 }
 
 async function diff(source, dir, older, path) {

@@ -27,6 +27,8 @@ Someone will merge on your answer. One wrong "gone" does more harm than ten "can
 node "${CLAUDE_SKILL_DIR}/pr.mjs" problems <number or link, or nothing>
 ```
 
+Write the number without `#`. The shell would drop `#123`, and you would read the wrong pull request.
+
 Follow each `MORE TO READ` line until there are none. If the command fails, say what it said in one line and stop.
 
 ## 2. List the problems
@@ -53,7 +55,7 @@ node "${CLAUDE_SKILL_DIR}/pr.mjs" diff <repo>@<commit> <commit the comment read>
 
 Then choose one:
 
-- **Gone.** The code changed after the comment, and you read the lines that now stop the fault. If the faulty code was removed, search for it and find nothing.
+- **Gone.** The code changed after the comment, and you read the lines that now stop the fault. If the faulty code was removed, search the whole commit for it, without a path, and find nothing.
 - **Still there.** The fault can still happen at this commit. When only part was fixed, say which part is left.
 - **Cannot tell.** Everything else. It needs a run, a live service, a setting or another repository. Or the code is as it was, and you think the reviewer was wrong.
 
@@ -93,7 +95,7 @@ Print this and nothing else. No introduction, no table, no score, no percentage.
 - Use the words of the project and plain English. Give line numbers at the newest commit.
 - Put the most harmful first. Add "(optional)" when the reviewer called it a nitpick, or when it is only style.
 - Leave out a heading that has nothing under it, and a count that is zero. When every problem is gone, start with `**Nothing left, 5 gone**`.
-- Under the first line, add a line only when one of these is true: no review has read the newest commit, so say how many commits behind the last one is; or the person has work that is not pushed.
+- Under the first line, add a line only when one of these is true: no review has read the newest commit, so say how many commits behind the last one is; or the first command says that some work is not pushed or may be missing.
 - **Next** is one action: the fix that matters most, or what to check by hand. If nothing is left, name what still blocks a merge, such as a failing check, a conflict, or a newest commit that nobody reviewed. If the pull request has merged, say so, and suggest a follow-up only for a problem that is left.
 - Do not name reviewers. Do not list extra checks of your own as problems.
 

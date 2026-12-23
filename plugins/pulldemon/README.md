@@ -26,13 +26,13 @@ Someone had marked the second problem as fixed.
 
 ## Install
 
-In Claude Code:
+In Claude Code 2.1.275 or newer:
 
 ```text
 /plugin install pulldemon --marketplace harlan-zw/pulld
 ```
 
-Or in your shell:
+On an older version, or in your shell:
 
 ```sh
 claude plugin marketplace add harlan-zw/pulld
@@ -64,21 +64,27 @@ A resolved thread or a reply that says "fixed" never counts as proof.
 ## What it does with your code
 
 - It only reads. It posts nothing, changes no files and never runs your project.
-- It uses your own GitHub login and your own Claude Code. There is no Pulldemon server, account or key.
+- It uses your own GitHub login and your own Claude Code. It uses no Pulldemon server, account or key.
 - We collect no data.
-- It reads the newest commit on GitHub, not the files on your disk. If you have work that is not pushed, it says so.
+- It reads the newest commit on GitHub, not the files on your disk. If the branch of the pull request has commits or edits that you did not push, it says so. It does not see new files that you never added to Git.
 - If your checkout does not have that commit, it keeps a copy in your temporary folder.
 
 ## How far to trust it
 
 It is a careful reader, not a test run. It can be wrong.
 Read the line it names before you merge something that matters.
-We measure it on [real pull requests with known answers](https://github.com/harlan-zw/pulld/blob/main/test/fixtures/left/cases.json).
+
+We test it on [52 real problems with known answers](https://github.com/harlan-zw/pulld/blob/main/test/fixtures/left/cases.json), which is a small set.
+Early rules called one of them gone when it was still there, twice. We made the rules stricter for that case.
 
 ## Update or remove
 
 ```sh
+# update: get the new list first, then the plugin
+claude plugin marketplace update pulldemon
 claude plugin update pulldemon@pulldemon
+
+# remove
 claude plugin uninstall pulldemon@pulldemon
 ```
 
