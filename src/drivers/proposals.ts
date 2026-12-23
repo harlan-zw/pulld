@@ -179,6 +179,9 @@ export function buildDriverSystemPrompt(
     '## Job Context',
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+    ...(reviewPr !== undefined
+      ? ['- Agent instruction files, such as `AGENTS.md`, are the base versions or are left out. Read the diff for changes to them.']
+      : []),
   )
 
   if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
