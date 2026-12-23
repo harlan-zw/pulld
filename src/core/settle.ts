@@ -10,7 +10,7 @@ export type OpenFinding = ReviewFindingProposal & { id: string }
 
 export interface SettledReview {
   open: OpenFinding[]
-  /** `fixed` when a check said so. `not raised` when nobody can say. */
+  /** `fixed` when a check said so. `not raised` or `not checked` when nobody can say. */
   closed: StoredProblem[]
 }
 
@@ -74,7 +74,7 @@ export function settleProblems(input: {
     else if (answer === 'still there' || (answer !== undefined && isBlockingFinding(problem)))
       open.push(asFinding(problem, check?.line))
     else
-      closed.push({ ...problem, state: 'not raised' })
+      closed.push({ ...problem, state: answer === undefined ? 'not checked' : 'not raised' })
   }
   return { open, closed }
 }

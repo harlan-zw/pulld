@@ -30,6 +30,7 @@ export function detectLocalSandbox(options: {
   const detected = detectSandboxBackend({
     platform,
     ...(probe ? { probeExec: probe } : {}),
+    requested: options.unsafeNoSandbox === true ? 'none' : 'auto',
     unsafeNoSandbox: options.unsafeNoSandbox === true,
   })
   if (detected._tag === 'Ok')

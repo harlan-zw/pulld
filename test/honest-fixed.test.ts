@@ -47,7 +47,7 @@ function pullRequest() {
   const written: string[] = []
   let push = 0
 
-  async function review(findings: ReviewFindingProposal[], priorChecks?: PriorCheck[]) {
+  async function review(findings: ReviewFindingProposal[], priorChecks?: PriorCheck[], daemon: { checksEarlier?: true } = { checksEarlier: true }) {
     push++
     const head = { sha: String(push).repeat(40), ref: 'feat/x', repo: { full_name: repository } }
     const proposal: SafeOutputProposal = { type: 'post_review', prNumber: 5, event: 'COMMENT', body: '', comments: [], findings, value: 80, ...(priorChecks ? { priorChecks } : {}) }
@@ -70,7 +70,7 @@ function pullRequest() {
         const event = (seq: number, data: object) => socket.emit('message', { data: JSON.stringify({ _tag: 'RelayEvent', event: { seq, ts: seq, jobId, ...data } }) })
         queueMicrotask(() => {
           socket.emit('open', {})
-          event(1, { type: 'job.claimed', daemonId: 'one', backend: 'claude' })
+          event(1, { type: 'job.claimed', daemonId: 'one', backend: 'claude', ...daemon })
           event(2, { type: 'job.proposal', round: 1, proposal })
           event(3, { type: 'job.completed', status: 'succeeded' })
         })
@@ -135,11 +135,26 @@ describe('an earlier problem after a new push', () => {
     const pr = pullRequest()
     await pr.review([blocker, note])
     const { comment, threads } = await pr.review([])
-    expect(comment).toContain('- Not raised again · The token is written to the log\n- Not raised again · The retry has no test\n')
+    expect(comment).toContain('- Not checked on this commit · The token is written to the log\n- Not checked on this commit · The retry has no test\n')
+    // This daemon knows the question, so an update would change nothing.
+    expect(comment).not.toContain('Update Pulldemon')
     expect(threads).toMatchObject([{ isResolved: false }])
     // It stays on the list, so a later review can still check it.
     await pr.review([])
     expect(pr.prompts[2]).toContain('priorFindings')
+    expect(pr.written.join('\n')).not.toMatch(/\bfixed\b/i)
+  })
+
+  it('says once that an update brings the check back when the daemon is too old to know the question', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker], undefined, {})
+    expect(pr.written.join('\n')).not.toContain('Update Pulldemon')
+    const { comment, threads } = await pr.review([], undefined, {})
+    expect(comment).toContain('- Not checked on this commit · The token is written to the log\n\nUpdate Pulldemon where your reviews run. Then it checks earlier problems on each new commit.\n')
+    expect(threads).toMatchObject([{ isResolved: false }])
+    const later = await pr.review([], undefined, {})
+    expect(later.comment).toContain('- Not checked on this commit · The token is written to the log')
+    expect(later.comment).not.toContain('Update Pulldemon')
     expect(pr.written.join('\n')).not.toMatch(/\bfixed\b/i)
   })
 

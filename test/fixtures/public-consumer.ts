@@ -9,7 +9,7 @@ import type { PulldPlugin } from 'pulldemon/profile'
 import type { JobSpec } from 'pulldemon/protocol'
 import type { SafePublisherOptions } from 'pulldemon/publisher'
 import type { PulldToolRegistry } from 'pulldemon/tools'
-import { collectGitHubOutcomeRecords, computeDxFunnelMetrics, DEFAULT_CIRCUIT_BREAKER_POLICY, definePulldPlugin, evaluateOutcomeCircuitBreaker, ok } from 'pulldemon'
+import { collectGitHubOutcomeRecords, computeDxFunnelMetrics, DEFAULT_CIRCUIT_BREAKER_POLICY, definePulldPlugin, evaluateOutcomeCircuitBreaker, loadEffectiveRepoPulldConfig, ok } from 'pulldemon'
 import { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from 'pulldemon/automation'
 import { BUILTIN_AUTOMATION_ROUTINES, resolveBuiltinAutomation } from 'pulldemon/automations'
 import { startPulldDaemon } from 'pulldemon/daemon'
@@ -150,6 +150,12 @@ export function summarizeOutcomes(records: readonly OutcomeRecord[]) {
     breaker: evaluateOutcomeCircuitBreaker(records),
     minimum: DEFAULT_CIRCUIT_BREAKER_POLICY.minRevertsToTrip,
   }
+}
+
+/** The offline review of a pull request reads its policy this way. */
+export async function readBasePolicy(repoDir: string, paths: readonly string[], commitSha: string) {
+  const config = await loadEffectiveRepoPulldConfig(repoDir, undefined, paths, { commitSha })
+  return config._tag === 'Ok' ? { policy: config.value.policy, protectedPaths: config.value.protectedPaths } : null
 }
 
 void invalidPlugin
