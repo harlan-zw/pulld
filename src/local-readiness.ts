@@ -243,6 +243,11 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
       next: ['Fix that, then run the review again.', useInstead].filter(Boolean).join('\n\n'),
     }
   }
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
+  // A change of unknown origin has its own next step. Other advice would only hide it.
+  if (decision._tag === 'Refused' && decision.next)
+    return { detail: decision.reason, remedy: decision.next, next: decision.next }
   if (alternative) {
     return {
       detail: requested === 'auto'
@@ -252,9 +257,6 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
-  const { apiKey } = access
-  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
-
   // Fixing Claude Code is the shortest way to a review, so name only that when it is installed.
   const claude = requested === 'auto' || requested === 'claude' ? await options.claude : undefined
   if (claude?._tag === 'Err')

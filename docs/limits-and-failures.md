@@ -31,7 +31,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `Bubblewrap is not installed.`, or `AppArmor blocks it.` | Run the command in the message. For Ubuntu 24.04, see also [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `No AI provider is set up.` | [Set up an AI model](first-review.md#what-you-need) |
 | `You set up …, but it is not ready.` | Start that model, or add `--driver claude` to use your Claude login |
-| `it may be someone else's code` | If the work is all yours, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
+| `a commit that you may not have written` | If you trust that code, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
