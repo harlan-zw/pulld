@@ -8,7 +8,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- From 0.29.0, it can use your Claude login. It does that only for [your own changes](guides/whose-changes.md), never for a fork.
+- From 0.29.0, it can use your Claude or ChatGPT login. It does that only for [your own changes](guides/whose-changes.md), never for a fork.
 - A real Claude login on a real Mac is not tested yet. [On a Mac](first-review.md#on-a-mac) has the details. Codex and Antigravity do not work there.
 - On Windows, reviews need WSL2.
 
@@ -35,17 +35,24 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `Bubblewrap is not installed.` | Install it: `sudo apt install bubblewrap` |
 | `Bubblewrap, the sandbox for reviews, is installed, but AppArmor blocks it.` | Follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `The sandbox for reviews can't start inside this container.` | Run the review on the machine itself |
-| `No AI provider is set up.` | [Sign in to Claude Code](first-review.md#what-you-need), or [use a model on your machine](first-review.md#use-a-model-on-your-machine) |
+| `No AI provider is set up.` | [Sign in to Claude Code](first-review.md#what-you-need), [use your ChatGPT login](first-review.md#use-your-chatgpt-login), or [a model on your machine](first-review.md#use-a-model-on-your-machine) |
 | `Claude Code is not signed in.` | Run `claude auth login` |
 | `Your Keychain is locked` | On a Mac, run `security unlock-keychain` |
 | `Claude Code cannot open your login inside the sandbox.` | On a Mac, run `claude setup-token`. Set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints |
-| `Your Claude Code is too old` | Run `claude update` |
+| `Your Claude Code is too old to say` | Run `claude update` |
+| `Codex is not signed in.` | Run `codex login` |
+| `is too old for this review` | For Codex, run `codex update`. For Claude Code, run `claude update` |
+| `Your version of Codex does not know a setting` | Run `codex update` |
+| `With an API key, Codex cannot read files on this system` | Run the command in the message to use your ChatGPT login, or add `--driver claude` |
+| `Codex could not reach OpenAI.` | Check your network or proxy. Then run the review again |
 | `You set up …, but it is not ready.` | Start that model or fix that key. To use your Claude login instead, add `--driver claude` |
+| `opened this pull request` | It is not yours, so Pulldemon does not use your Claude or ChatGPT login. [Use a model on your machine](first-review.md#use-a-model-on-your-machine), or [turn on your API key](guides/whose-changes.md#your-settings) |
 | `that you may not have written` | Read that code. If you trust it, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
 | `Set PULLD_OPENCODE_MODEL to a provider and model` | OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
+| `does not say which server it is for` | Your token is for a company server. Name the server, for example: `export GH_HOST=github.example.com` |
 | `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
 | `The review was not posted` | The same line says why. If someone pushed during the review, run it again. The review itself is in your terminal |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
