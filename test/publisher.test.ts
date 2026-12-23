@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
+import { formatProblemMarker } from '../src/core/result.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -1488,7 +1489,7 @@ describe('createSafeOutputsPublisher', () => {
                         comments: {
                           nodes: [{
                             databaseId: 802,
-                            body: `${formatFindingMarker(alreadyMarkedFp)}\n🟢 **Fixed in [\`aaaaaaa\`](https://github.com/harlan-zw/pulld/commit/${oldSha})**\n\n~~Previously fixed thread~~`,
+                            body: `${formatFindingMarker(alreadyMarkedFp)}\n${formatProblemMarker({ id: alreadyMarkedFp, severity: 'high', confidence: 90, summary: 'Previously fixed thread', state: 'fixed', commit: oldSha })}\n🟢 **Fixed in [\`aaaaaaa\`](https://github.com/harlan-zw/pulld/commit/${oldSha})**\n\n~~Previously fixed thread~~`,
                             author: { __typename: 'Bot', login: 'harlan-github-agent' },
                           }],
                         },
