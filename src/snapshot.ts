@@ -1,11 +1,11 @@
 import type { JsonObject, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { AGENT_INSTRUCTION_NAMES, AGENT_SETTINGS_FILES, AGENT_SETTINGS_FOLDERS, ROOT_INSTRUCTION_NAME } from './agent-files.ts'
+import { findInstructionOwner, isAgentProgram, isAgentSettingsName } from './agent-files.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { err, ok } from './types.ts'
 
@@ -29,12 +29,9 @@ const TRUSTED_RULE_SET = new Set<string>(TRUSTED_REPO_RULE_FILES)
  * A pull request review uses the base version, or leaves the file out. The patch still shows the change.
  */
 export function isReviewInstructionPath(relativePath: string): boolean {
-  const segments = toPosixPath(relativePath).toLowerCase().split('/')
-  return segments.some(segment => AGENT_INSTRUCTION_NAMES.has(segment))
-    || (segments.length === 1 && [ROOT_INSTRUCTION_NAME, ...TRUSTED_REPO_RULE_FILES].some(name => name.toLowerCase() === segments[0]))
+  const path = toPosixPath(relativePath)
+  return findInstructionOwner(path) !== undefined || TRUSTED_REPO_RULE_FILES.some(name => name.toLowerCase() === path.toLowerCase())
 }
-
-const AGENT_CONFIG_DIR_NAMES = new Set<string>(AGENT_SETTINGS_FOLDERS)
 
 const BUILD_ARTIFACT_DIR_NAMES = new Set([
   'node_modules',
@@ -45,7 +42,6 @@ const BUILD_ARTIFACT_DIR_NAMES = new Set([
 ])
 
 const STRIPPED_EXACT_FILES = new Set<string>([
-  ...AGENT_SETTINGS_FILES,
   '.gitmodules',
   '.env',
   '.pulld-diff.patch',
@@ -139,12 +135,12 @@ function toPosixPath(filePath: string): string {
 
 function isStrippedDirectoryName(name: string): boolean {
   const lower = name.toLowerCase()
-  return lower === '.git' || AGENT_CONFIG_DIR_NAMES.has(lower) || BUILD_ARTIFACT_DIR_NAMES.has(lower)
+  return lower === '.git' || isAgentSettingsName(name) || BUILD_ARTIFACT_DIR_NAMES.has(lower)
 }
 
 function isStrippedFileName(name: string): boolean {
   const lower = name.toLowerCase()
-  if (STRIPPED_EXACT_FILES.has(lower) || lower.startsWith('.env.'))
+  if (STRIPPED_EXACT_FILES.has(lower) || isAgentSettingsName(name) || lower.startsWith('.env.'))
     return true
   const dot = lower.lastIndexOf('.')
   if (dot > 0 && STRIPPED_BINARY_EXTENSIONS.has(lower.slice(dot)))
@@ -244,24 +240,19 @@ async function readTrustedGitFile(workspaceDir: string, baseRef: string, repoPat
   }).then(result => Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout), () => null)
 }
 
-/** The project folder that an instruction file speaks for: `packages/a` for `packages/a/.agents/skills/x/SKILL.md`. */
-function instructionOwner(path: string): string {
-  const segments = path.split('/')
-  return segments.slice(0, segments.findIndex(segment => AGENT_INSTRUCTION_NAMES.has(segment.toLowerCase()))).join('/')
-}
-
 /** Lists the instruction files of the base commit, except the root rule files that have their own list. */
-async function listNestedInstructionFiles(workspaceDir: string, baseRef: string, maxFileBytes: number): Promise<string[]> {
+async function listNestedInstructionFiles(workspaceDir: string, baseRef: string, maxFileBytes: number): Promise<{ path: string, executable: boolean }[]> {
   const listed = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', baseRef], {
     cwd: workspaceDir,
     maxBuffer: 64 * 1024 * 1024,
   }).then(result => result.stdout, () => '')
   return listed.split('\0').flatMap((entry) => {
     // Regular files only. A link could point out of the repository.
-    const match = /^100(?:644|755) blob [\da-f]+ +(\d+)\t(.+)$/s.exec(entry)
-    const path = match?.[2]
-    return path && Number(match[1]) <= maxFileBytes && isReviewInstructionPath(path) && !TRUSTED_RULE_SET.has(path) && !isStrippedSnapshotPath(path)
-      ? [path]
+    const match = /^100(644|755) blob [\da-f]+ +(\d+)\t(.+)$/s.exec(entry)
+    const path = match?.[3]
+    return path && Number(match[2]) <= maxFileBytes && isReviewInstructionPath(path)
+      && !TRUSTED_RULE_SET.has(path) && !isStrippedSnapshotPath(path) && !isAgentProgram(path)
+      ? [{ path, executable: match[1] === '755' }]
       : []
   })
 }
@@ -334,7 +325,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
             }
             continue
           }
-          if (AGENT_CONFIG_DIR_NAMES.has(lowerName)) {
+          if (isAgentSettingsName(entry.name)) {
             await collectStrippedDirectoryPaths(
               workspaceRoot,
               fullPath,
@@ -355,7 +346,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         if (!info.isFile())
           continue
 
-        if (isStrippedFileName(entry.name) || DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(relPath) || info.size > maxFileBytes) {
+        if (isStrippedFileName(entry.name) || isAgentProgram(relPath) || DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(relPath) || info.size > maxFileBytes) {
           strippedFiles.push(relPath)
           continue
         }
@@ -392,15 +383,17 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         }
         seenUntrustedRules.delete(rulePath)
       }
-      for (const path of await listNestedInstructionFiles(workspaceRoot, baseRef, maxFileBytes)) {
+      for (const { path, executable } of await listNestedInstructionFiles(workspaceRoot, baseRef, maxFileBytes)) {
         // Its project folder must still exist. The change can remove that folder or put a file in its place.
-        const folder = await lstat(join(stagingDir, instructionOwner(path))).catch(() => null)
+        const folder = await lstat(join(stagingDir, findInstructionOwner(path) ?? '')).catch(() => null)
         const content = folder?.isDirectory() ? await readTrustedGitFile(workspaceRoot, baseRef, path) : null
         if (content === null)
           continue
         const destPath = join(stagingDir, path)
         await mkdir(dirname(destPath), { recursive: true })
         await writeFile(destPath, content)
+        if (executable)
+          await chmod(destPath, 0o755)
         includedFiles++
         seenUntrustedRules.delete(path)
       }

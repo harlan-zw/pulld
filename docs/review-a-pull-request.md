@@ -1,0 +1,57 @@
+# Review a pull request
+
+Review any pull request that you can open, on a public or private repository. Pulldemon posts nothing until you ask.
+
+## Before you start
+
+[Run your first review](first-review.md), so that you know your AI model works.
+Then sign in to the [GitHub CLI](https://cli.github.com).
+
+```bash
+gh auth status
+```
+
+## Review it in your terminal
+
+Run this in the repository. Replace `123` with the number of the pull request.
+
+```bash
+npx pulldemon review --pr 123
+```
+
+You can also paste the address of the pull request.
+
+```bash
+npx pulldemon review https://github.com/owner/repo/pull/123
+```
+
+Your AI agent can open whole files at the newest commit of the pull request, so it can check code that the diff does not show. A model that you connect through `PULLD_HTTP_BASE_URL` gets only the diff.
+
+Your checkout stays unchanged. If it does not hold the commit, Pulldemon downloads the commit to a private temporary folder. It deletes the folder after the review, and also when you press Ctrl+C.
+
+A very large repository gets a review of the diff alone. Pulldemon tells you so, and never calls the change Ready. The limits are:
+
+- 60 seconds or 500 MB for the download
+- 25,000 files and folders, or 256 MB of files
+- 25 MB after packing
+
+## Post the result
+
+```bash
+npx pulldemon review --pr 123 --post
+```
+
+Pulldemon posts one comment from your own GitHub account. The comment says that a machine wrote it.
+If someone pushes during the review, Pulldemon posts nothing and tells you to run it again.
+
+## Set your own rules
+
+Add a `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` file to the repository. Pulldemon gives it to the model with each review.
+It reads the rules from the branch you merge into. In a review from your terminal, a pull request cannot change its own rules.
+
+`.pulld.yaml` holds the other settings. See [Configure workflows](guides/workflows.md).
+
+## Review every pull request
+
+To get a review on each push, run Pulldemon as a background service and connect it through GitHub Actions.
+Follow [Connect GitHub](guides/connect-github.md). Your machine must be on.

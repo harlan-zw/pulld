@@ -2030,6 +2030,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     allowedOutputs: ['post_review'],
+    // The staged files hold only the rule files of the base commit.
+    metadata: { instructionsFromBase: true },
     limits: { timeoutSec: 300 },
   }
 
