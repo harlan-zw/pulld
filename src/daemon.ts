@@ -68,6 +68,7 @@ import {
 import { createReviewBudget } from './review-budget.ts'
 import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { hasOwnLogins, isInOuterSandbox } from './service-logins.ts'
 import { decideDaemonAccess, UNKNOWN_ORIGIN } from './trust.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -1479,8 +1480,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
-  const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
-  const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
+  const inOuterSandbox = isInOuterSandbox(env)
   // A job that only reads gets no shell. Antigravity needs a home folder for each of these jobs, which an outer
   // sandbox does not give. Also honor any trustTiers declared by drivers.
   const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
@@ -1515,7 +1515,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     if (id !== 'opencode')
       return false
     const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
-    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !hasOwnSandbox) !== undefined
+    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !hasOwnSandbox && !hasOwnLogins(env)) !== undefined
   }
 
   const orderedCandidateIds = (
