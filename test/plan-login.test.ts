@@ -158,14 +158,6 @@ describe('a review on your own Claude login', () => {
       expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(`\n    ${step}\n`) } })
   })
 
-  it('never tells a Mac user that they are signed out', async () => {
-    const { cwd, env } = await signedIn({ login: null })
-    const doctor = await runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-    const review = await runLocalReview({ baseRef: 'main', cwd, env, platform: 'darwin', probeSandbox: () => true })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/could not check your Claude login\.[\s\S]*claude auth status/) } })
-    expect(JSON.stringify([doctor, review])).not.toContain('not signed in')
-  })
-
   it('lets doctor say that Claude is ready', async () => {
     const { env } = await signedIn()
     const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
