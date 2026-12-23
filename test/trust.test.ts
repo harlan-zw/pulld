@@ -240,6 +240,14 @@ async function checkout() {
   return { ...model, cwd, git: inRepo, review }
 }
 
+it.each(['codex', 'http'] as const)('says once how to allow a key when you name %s', async (driver) => {
+  const { env, home, profilePath } = await paidModel(12)
+  const review = await runLocalReview({ prNumber: 12, driver, cwd: home, env: { ...env, OPENAI_API_KEY: 'test-key' }, profilePath, bwrapAvailable: true, exec: github({ author: maria }) })
+  const message = review._tag === 'Err' ? review.error.message : ''
+  expect(message.split('To use an API key anyway')).toHaveLength(2)
+  expect(message).toContain('maria opened this pull request.')
+})
+
 describe('a local review asks whose branch it is', () => {
   it('refuses a pull request that you checked out, until you say it is yours', async () => {
     const { git, review, calls } = await checkout()
@@ -280,10 +288,10 @@ describe('without the sandbox', () => {
     ['codex', 'OPENAI_API_KEY'],
     ['opencode', 'OPENAI_API_KEY'],
   ] as const)('counts %s with %s as a login, because it can prefer a stored login', async (driver, key) => {
-    const { env, home, profilePath } = await paidModel(12)
+    const { home, profilePath } = await paidModel(12)
     const own = { author: { id: ME, login: 'ana', type: 'User' } }
-    const review = await runLocalReview({ prNumber: 12, driver, cwd: home, env: { ...env, [key]: 'test-key' }, profilePath, unsafeNoSandbox: true, exec: github(own) })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('without --unsafe-no-sandbox') } })
+    const review = await runLocalReview({ prNumber: 12, driver, cwd: home, env: { HOME: home, PATH: home, [key]: 'test-key' }, profilePath, unsafeNoSandbox: true, exec: github(own) })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/without --unsafe-no-sandbox.*CODEX_API_KEY/s) } })
   })
 })
 

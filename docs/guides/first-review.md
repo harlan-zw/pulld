@@ -31,7 +31,8 @@ npx pulldemon review
 
 Skip the first command if you are signed in. The review counts toward the limits of your Claude plan.
 Pulldemon finds Claude Code from its own installer, npm, nvm or fnm.
-Only the login file enters the sandbox, and the reviewer's tools cannot read it.
+From your Claude folder, only the login file enters the sandbox. The reviewer's tools cannot read it.
+If you also set up a local model or an API key, Pulldemon uses that first. To choose Claude, add `--driver claude`.
 Read [how Pulldemon handles your login](../../COMPLIANCE.md#your-own-claude-login-in-a-local-review) before you use it.
 
 You can use your ChatGPT login instead. Install Codex, then sign in.
@@ -119,17 +120,25 @@ An agent that opens pull requests from your own account counts as you. Give it i
 A pull request from a fork counts as a fork, also when the fork is yours.
 
 For a local review, Pulldemon asks Git where each commit came from.
-A commit counts as yours when you made it on this machine, or when it is on a branch of your main remote.
+A commit counts as yours in these cases:
+
+- You made it on this machine.
+- It is on a branch of your main remote.
+- It is on the main branch of the parent repository that you chose in GitHub CLI.
+
 Your main remote is `origin`, or the only remote that you have.
 Everything else counts as a fork, such as a pull request that you fetched or a branch from another remote.
 Pulldemon then names the commit. If the work is all yours, run the command that it prints.
-If you start your branches from `upstream/main`, trust that branch once:
+Git can lose the history of a commit, for example when you pick it onto another branch. The same command fixes that.
+If you start your branches from another remote, such as `upstream/main`, trust that branch once:
 
 ```bash
 git config --add pulldemon.mine upstream/main
 ```
 
+If you clone a stranger's repository, its branches are on your main remote, so they count as yours.
 A change that you apply and commit yourself counts as yours, also when someone else wrote it.
+In both cases, use a local model if you do not trust the code.
 Without the sandbox, Pulldemon spends a login or a key only on your own changes.
 
 ## Connect GitHub
@@ -261,7 +270,8 @@ It runs without a checkout, relay or agent. It never posts a comment or requests
 
 ## Check a pull request without another review
 
-If the full workflow handles comments, a maintainer can post `@pulld status` on the pull request.
+If the full workflow handles comments and publishes with your own GitHub App, a maintainer can mention the App on the pull request.
+For an App named `your-app`, post `@your-app status`.
 Pulldemon checks the current commit, the base branch, the review and CI once.
 It replies with the commit, the verdict, the CI result and the next step.
 It leaves labels, checks and the original review unchanged. It makes no agent call.
@@ -270,7 +280,7 @@ If the review still says Reviewing, Pulldemon checks the linked workflow run for
 If GitHub limits read access, Pulldemon reports what it could verify.
 When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
 
-Use `@pulld configuration` for repository settings. On an issue, `@pulld status` still shows settings.
+Use `@your-app configuration` for repository settings. On an issue, `@your-app status` still shows settings.
 
 ## Next steps
 

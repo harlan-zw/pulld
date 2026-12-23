@@ -3,15 +3,14 @@
 Pulldemon runs reviews through your own agent provider.
 Choose a supported mode that matches your provider terms and repository trust boundary.
 
-## Supported zero-risk modes
+## Supported modes
 
 | Mode | Configuration | Where credentials live | Best for |
 | --- | --- | --- | --- |
 | Your own Claude Code login | `npx pulldemon review` on Linux | Your machine (`~/.claude/.credentials.json`) | Your own changes, before or after you open a pull request |
-| BYO API key | `provider: http` | GitHub Actions secret (`PULLD_API_KEY`) | Teams and public repositories |
-| Local open-weight models | `ollama` (direct or `relay-mode: chat`) | Local machine (no cloud quota) | Offline or zero-cost local models |
-| Job-Dispatch relay | `relay-url` + `relay-mode: job` | Local machine inside official CLIs | Personal subscriptions running reviews from CI |
-| Single-user Claude CLI in Actions | `provider: claude` + `CLAUDE_CODE_OAUTH_TOKEN` | GitHub Actions secret from `claude setup-token` | Single-user repositories using Anthropic's documented token flow |
+| Your own API key | `OPENAI_API_KEY` for Codex or OpenCode, or `PULLD_HTTP_API_KEY` with `--driver http` | Your machine | Teams and public repositories |
+| Local open-weight models | `--driver http` with `PULLD_HTTP_BASE_URL` and `PULLD_HTTP_MODEL` | Your machine (no cloud quota) | Offline or zero-cost local models |
+| Daemon and relay | `relay-url` in the workflow, and `pulld start` on your machine | Your machine | Pull request reviews from CI, with no provider key in GitHub |
 
 ## How Pulldemon handles provider credentials
 
@@ -22,11 +21,9 @@ You authenticate directly with each official CLI on your own machine:
 - Codex: `codex login`
 - Antigravity: `agy login`
 
-In `relay-mode: job` (the default when `relay-url` is set), GitHub Actions sends one review job payload to `/v1/jobs/review`.
-Your local bridge invokes the unmodified official CLI on your own machine and returns only the verified review report.
-Your credentials stay local, and Pulldemon never exposes an OpenAI-compatible proxy over consumer subscriptions.
-
-Reserve `relay-mode: chat` (`/v1/chat/completions`) for local open-weight servers such as Ollama or paid API endpoints.
+With a relay, GitHub Actions sends each review job to the relay, and your daemon picks it up.
+Your daemon runs the unmodified official CLI on your own machine and returns the review.
+Your credentials stay on that machine. Pulldemon never offers your subscription to other programs as an API.
 
 ## Your own Claude login in a local review
 
@@ -37,16 +34,22 @@ Claude Code uses the login that you already have. The review counts toward the l
 It never uses your login for a fork, in CI, or as root.
 A pull request from a teammate or a bot needs an API key or a local model.
 
-**What enters the sandbox.** The login file enters alone. Your settings, transcripts and other files stay outside.
+**When.** A model or an API key that you set up comes first. Pulldemon uses your Claude login when nothing else is ready, or when you name it with `--driver claude`.
+
+**What enters the sandbox.** From your Claude folder, only the login file enters. Your settings and transcripts stay outside.
 The file is writable, because Claude Code saves a new login there when the old one expires.
+The folders on your `PATH` and the files of Claude Code itself enter too, read only. The rest of your home folder stays outside.
 
 **What the reviewer can do.** It has three tools: read a file, search text and find files. It has no shell and no web access.
 Two locks keep those tools away from the login: a path guard from Pulldemon, and a rule inside Claude Code.
 Pulldemon tests the guard before every review. If the guard does not refuse a test path, Claude does not start.
+A mention of a file in the prompt stays plain text.
 
 **What remains.** Claude Code must hold your login to work. A flaw in that program could still expose it.
 The same file can also hold logins for tools that you connected to Claude Code.
+If Claude Code on your machine saves a new login during a review, the two copies can clash. Pulldemon warns you, and `claude auth login` fixes it.
 If you prefer to keep your login out of reviews, use an API key or a local model.
+With `--unsafe-no-sandbox`, Claude Code runs with your full access. Pulldemon then uses your login for your own local edits only.
 
 `pulldemon start` and the background service do not use this path.
 
@@ -63,7 +66,7 @@ OpenAI documents that `codex exec` [reuses your saved login](https://learn.chatg
 
 **What the reviewer can do.** Codex reads files with shell commands. Those commands run in the Codex sandbox.
 They can read the review files and system programs. They cannot change files, use the network, or see your home folder.
-Pulldemon turns off web search, apps, plugins, hooks, the browser and other agents. It ignores your saved command rules.
+Pulldemon turns off web search, apps, plugins, hooks, the browser and other agents. It ignores your saved command rules, and a pull request cannot pull in your Codex skills.
 
 **How we check.** Before every review, a test command runs in the Codex sandbox.
 If it can see your login, change files or use your network, Codex does not start.
@@ -77,22 +80,21 @@ Codex also adds your personal `~/.codex/AGENTS.md` to the review. It has no sett
 
 ### Claude and Claude Max
 
-- Run the unmodified `claude` CLI directly (through `npx pulldemon review` on Linux, via Job-Dispatch on your machine or single-user `CLAUDE_CODE_OAUTH_TOKEN` created with `claude setup-token`).
+- Run the unmodified `claude` CLI on your own machine.
 - Do not route Claude Max quota through `claude-agent-acp` or third-party harnesses; Anthropic excludes third-party harnesses from Max subscription quota.
-- Keep `CLAUDE_CODE_OAUTH_TOKEN` limited to your own single-user repositories.
 
 ### OpenAI Codex
 
 - OpenAI documents CI/CD authentication at [learn.chatgpt.com/docs/auth/ci-cd-auth](https://learn.chatgpt.com/docs/auth/ci-cd-auth) for private repositories only.
 - For your own changes on your own machine, `npx pulldemon review --driver codex` can use your ChatGPT login. See the section above.
-- When using a personal Codex login for other jobs, prefer Job-Dispatch (`relay-mode: job`) so `auth.json` stays on your own machine and jobs run serially.
-- For public repositories or shared team CI, use a standard API key (`provider: http`).
+- Keep a personal Codex login on your own machine. Never put `auth.json` in a repository or a GitHub secret.
+- For public repositories or shared team CI, use an API key (`OPENAI_API_KEY`).
 
 ### Google Antigravity (`agy`)
 
 - Review the terms at [antigravity.google/terms](https://antigravity.google/terms) before automating headless runs.
-- Run only the unmodified headless `agy` CLI through Job-Dispatch (`relay-mode: job`).
-- Never expose `agy` behind a raw `/v1/chat/completions` proxy (`relay-mode: chat`).
+- Run only the unmodified headless `agy` CLI, on your own machine.
+- Never put `agy` behind an API proxy.
 
 ## Public repositories and fork pull requests
 
