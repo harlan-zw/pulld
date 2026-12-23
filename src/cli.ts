@@ -24,6 +24,7 @@ import type { ServiceFs } from './service.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
 import type { AccessDecision } from './trust.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
+import type { WatchCommandOptions } from './watch/setup.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -102,6 +103,8 @@ import {
 import { err, isPlainObject, ok } from './types.ts'
 import { readWatch, runWatchCommand } from './watch.ts'
 import { parseWatchArguments } from './watch/arguments.ts'
+import { installWatch, uninstallWatch } from './watch/install.ts'
+import { isWatchServiceInstalled } from './watch/service.ts'
 import { formatWatchStatus } from './watch/text.ts'
 
 export { runFleetDigest }
@@ -139,6 +142,8 @@ export interface CliDeps {
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  /** Paths for the background service of `watch`. */
+  watchService?: { nodeBin: string, pulldemonBin: string, uid: number }
   prompt?: RelayDeployPromptFn
   now?: () => number
   /** Stops a command that runs until Ctrl+C. */
@@ -976,7 +981,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return emitError(watchRepos.error, args.includes('--json'))
   if (watchRepos) {
     const command = watchRepos.value
-    const watched = await runWatchCommand({
+    const options: WatchCommandOptions = {
       ...command,
       env,
       cwd,
@@ -986,8 +991,18 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(deps.drivers ? { drivers: deps.drivers } : {}),
       ...(deps.exec ? { exec: deps.exec } : {}),
       ...(deps.signal ? { signal: deps.signal } : {}),
-    })
-    return watched._tag === 'Err' ? emitError(watched.error, command.json) : 0
+    }
+    if (command.action === 'run') {
+      const watched = await runWatchCommand(options)
+      return watched._tag === 'Err' ? emitError(watched.error, command.json) : 0
+    }
+    const changed = command.action === 'install'
+      ? await installWatch({ ...options, dryRun: command.dryRun, ...(deps.watchService ? { service: deps.watchService } : {}) })
+      : await uninstallWatch(options)
+    if (changed._tag === 'Err')
+      return emitError(changed.error, command.json)
+    stdout(command.json ? `${JSON.stringify({ message: changed.value })}\n` : changed.value)
+    return 0
   }
 
   const parsed = parseCliArguments(args)
@@ -1431,6 +1446,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const watch = asksDaemon ? ok(undefined) : await readWatch(env)
       if (watch._tag === 'Err')
         return emitError(watch.error, command.json)
+      const watchView = { now: Date.now(), installed: isWatchServiceInstalled({ env, ...(deps.platform ? { platform: deps.platform } : {}) }) }
       const socketPath = command.socketPath ? resolve(cwd, command.socketPath) : resolveDefaultControlSocketPath(env)
       const localRes = await requestControl({
         path: socketPath,
@@ -1443,7 +1459,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       const localStatus = localRes !== null ? (localRes.value as unknown as DaemonControlStatus) : null
       if (watch.value && !localStatus) {
-        stdout(command.json ? `${JSON.stringify({ watch: watch.value })}\n` : formatWatchStatus(watch.value.state, { live: watch.value.live, now: Date.now() }))
+        stdout(command.json ? `${JSON.stringify({ watch: watch.value })}\n` : formatWatchStatus(watch.value.state, { ...watchView, live: watch.value.live }))
         return 0
       }
       if (command.reviewBudget !== undefined && !localStatus?.reviewBudget)
@@ -1512,7 +1528,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
 
       if (watch.value)
-        stdout(`${formatWatchStatus(watch.value.state, { live: watch.value.live, now: Date.now() })}\n`)
+        stdout(`${formatWatchStatus(watch.value.state, { ...watchView, live: watch.value.live })}\n`)
       stdout(formatDaemonStatusCard(localStatus, relayInfo))
       return 0
     }
