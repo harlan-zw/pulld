@@ -32,8 +32,8 @@ const followUps = [
         <PulldemonMark variant="color" :size="40" class="mt-1 max-sm:hidden" />
         <div class="github-comment min-w-0 grow">
           <div class="flex items-center gap-2 border-b border-[#d1d9e0] bg-[#f6f8fa] px-4 py-2.5 text-sm text-[#59636e]">
-            <strong class="text-[#1f2328]">pulld-review</strong>
-            <span class="rounded-full border border-[#d1d9e0] px-1.5 text-xs leading-5">Bot</span>
+            <strong class="whitespace-nowrap text-[#1f2328]">pulld-review</strong>
+            <span class="whitespace-nowrap rounded-full border border-[#d1d9e0] px-1.5 text-xs leading-5">Bot</span>
             <span class="truncate">commented on 15 December</span>
           </div>
           <div class="space-y-4 px-4 py-4 text-[15px] leading-relaxed">
