@@ -19,6 +19,7 @@ import type {
 import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { PartialReview, ReviewRiskFlag } from './review-format.ts'
+import type { ReviewTracker } from './review-progress.ts'
 import type { PreparedSandbox } from './sandbox.ts'
 import type { ReviewedChange } from './trust.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
@@ -36,6 +37,7 @@ import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { blocksMerge } from './core/result.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
+import { isEarlyEnd, LEFT_OUT_SENTENCE } from './drivers/claude-code-review.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
@@ -44,7 +46,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
-import { takePartialMark } from './partial-review.ts'
+import { takePartialMark, UNCONFIRMED } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -75,6 +77,7 @@ import {
   readFinishedReview,
   renderCanonicalReviewComment,
 } from './review-format.ts'
+import { PROVIDER_LABELS, reviewTimeLimit, trackReview } from './review-progress.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
@@ -265,6 +268,8 @@ export interface LocalReviewOptions {
   dedicatedSecurityPass?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
+  /** Receives a line for a person when the review starts, and then every few seconds. */
+  onProgress?: (line: string) => void
 }
 
 export interface LocalReviewResult extends ReviewBranding {
@@ -274,6 +279,8 @@ export interface LocalReviewResult extends ReviewBranding {
   licenseWarning?: string
   /** Problems that did not stop the review. The CLI prints them on stderr. */
   warnings?: string[]
+  /** Set when Claude finished, but its last words are new to this version. A newer version can know them. */
+  updateHint?: string
   status: 'reviewed' | 'no_changes'
   targetLabel: string
   repository?: string
@@ -297,6 +304,8 @@ export interface LocalReviewResult extends ReviewBranding {
   findings: ReviewFindingProposal[]
   blockingCount: number
   followUpCount: number
+  /** The agent provider ran its own review. It gives no confidence, so never show one. */
+  ownReview?: true
   floor?: MergeRiskFloorResult
   assessment?: PullRequestAssessment
   usage?: Usage
@@ -1415,7 +1424,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     metrics.push(`W/V=${result.value}`)
   else if (result.worth !== undefined)
     metrics.push(`W=${result.worth}/5`)
-  if (result.findings.length > 0) {
+  if (result.findings.length > 0 && !result.ownReview) {
     const topConfidence = Math.max(...result.findings.map(f => sanitizeConfidence(f.confidence)))
     metrics.push(`C=${topConfidence}%`)
   }
@@ -1429,6 +1438,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   const lines: string[] = [
     `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
     `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
+    ...(result.ownReview ? ['Reviewed with Claude Code\'s own /code-review.'] : []),
   ]
 
   if (result.reviewContext)
@@ -1444,11 +1454,14 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
   if (result.partial)
-    lines.push('', `Partial review. ${describePartialReview(result.partial)}`)
+    lines.push('', `${result.updateHint ? '' : 'Partial review. '}${describePartialReview(result.partial)}`)
+  if (result.updateHint)
+    lines.push(result.updateHint)
 
   if (result.summary)
     lines.push('', result.summary)
 
+  const label = (finding: ReviewFindingProposal): string => result.ownReview ? '' : `[${finding.severity} ${sanitizeConfidence(finding.confidence)}%] `
   const blocking = sortReviewFindings(
     result.findings.filter(isBlockingFinding).map(f => ({
       finding: f,
@@ -1474,7 +1487,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     for (let i = 0; i < blocking.length; i++) {
       const f = blocking[i]!
       const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  ${i + 1}. [${f.severity} ${sanitizeConfidence(f.confidence)}%] ${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
+      lines.push(`  ${i + 1}. ${label(f)}${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
       if (f.fix)
         lines.push(`     Fix: ${f.fix.trim()}`)
       else if (f.proof)
@@ -1489,7 +1502,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     lines.push('', `Follow-ups (${plural(followUps.length, 'note')}):`)
     for (const f of followUps) {
       const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  - [${f.severity} ${sanitizeConfidence(f.confidence)}%] ${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
+      lines.push(`  - ${label(f)}${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
     }
   }
 
@@ -1985,6 +1998,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const generatedFiles = prNumber === undefined && options.exec === undefined && policyBaseSha
     ? await readGeneratedMarks(cwd, policyBaseSha, files.map(file => file.path))
     : []
+  const isGenerated = (path: string): boolean => generatedFiles.includes(path) || isGeneratedPath(path, repoConfig.policy.mergeRisk.ignorePaths)
   const reviewDiff = readReviewDiff(wholeDiffText, MAX_PATCH_CHARS, { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths, generatedFiles })
   // A cut change ends inside its last file, and the files after that point are not in the diff at all.
   const isCut = diffText.length >= MAX_CHANGE_CHARS
@@ -1993,11 +2007,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const omittedFiles = readingOrder([
     ...files.map(file => file.path).filter(path => path === cutFile || (!inDiff.has(path) && !credentialTouchedPaths.has(path))),
     ...reviewDiff.omittedFiles,
-  ], path => generatedFiles.includes(path) || isGeneratedPath(path, repoConfig.policy.mergeRisk.ignorePaths))
+  ], isGenerated)
   // One file at a time, so that a pattern never reaches the next file.
   const safeDiffText = splitDiffFiles(reviewDiff.diff)
     .map(({ section }) => redactSecrets(section, { privateDetails }))
     .join('')
+  // Only what the reviewer gets takes time. Files that are left out, and generated files at the end, do not count.
+  const linesToRead = splitDiffFiles(safeDiffText)
+    .filter(({ path }) => path === undefined || !isGenerated(path))
+    .reduce((total, { section }) => total + (section.match(/^(?:\+(?!\+\+ )|-(?!-- ))/gm)?.length ?? 0), 0)
   const builtFilesLine = describeUnreadFiles(reviewDiff.skippedFiles, 'built file')
   const leftOutLine = reviewDiff.truncated || isCut
     ? describePartialReview({ reason: `The change is over ${MAX_PATCH_CHARS / 1024} KB`, omittedFiles })
@@ -2010,6 +2028,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const effectiveClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
     ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
+  // The provider's own review finds more than our prompt. It cannot follow the repository's own review
+  // instructions or fill in the risk classification that a repository can require.
+  const usesOwnReview = repoConfig.reviewPrompt === undefined && effectiveClassifierMode !== 'enforce'
   const classifierInstruction = effectiveClassifierMode !== undefined
     ? buildFourAxisClassifierPrompt(repoConfig.systemProfile, { mode: effectiveClassifierMode })
     : undefined
@@ -2052,6 +2073,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     platform,
     reviewCommand,
     sandboxed: sandbox.value !== 'none',
+    needsOwnReview: usesOwnReview,
     ...(options.driver ? { requested: options.driver } : {}),
     ...(repoConfig.agent ? { repositoryAgent: repoConfig.agent } : {}),
     ...(model !== undefined ? { model } : {}),
@@ -2100,7 +2122,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     allowedOutputs: ['post_review'],
     // The staged files hold only the rule files of the base commit.
     metadata: { instructionsFromBase: true },
-    limits: { timeoutSec: 300 },
+    limits: { timeoutSec: reviewTimeLimit(linesToRead) },
   }
 
   const contextJson: JsonObject = {
@@ -2202,7 +2224,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(options.post && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
     }))
 
+  const ownReview = usesOwnReview ? selectedDriver.review : undefined
+
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
+    let tracker: ReviewTracker | undefined
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
       if (signal?.aborted)
         return stopped
@@ -2236,17 +2261,25 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         signal: effectiveSignal,
         allowPartialReview: true,
         onEvent: (event) => {
-          if (event.type === 'agent.log')
-            options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+          if (event.type !== 'agent.log')
+            return
+          if (event.stream === 'tool')
+            tracker?.onLook()
+          options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
         },
       })
     }
+    const provider = PROVIDER_LABELS[selectedDriver.id]
+    const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
     const attempt = async (): Promise<Result<ReviewTurn>> => {
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
+      // The tracker starts here, so that a stopped review prints no line about a turn that never ran.
+      tracker ??= trackReview({ provider, changedFiles: files.length, limitSec: job.limits.timeoutSec, isSecurityTurn: round > 1, onProgress: options.onProgress })
+      effectiveSignal.addEventListener('abort', tracker.stop, { once: true })
       const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
-      return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(() => {
+      return runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(() => {
         const clash = findClash?.()
         if (clash)
           warnings.push(clash)
@@ -2254,7 +2287,22 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const first = await attempt()
     // Claude on the host can replace the login file during a review. A second mount picks up the new one.
-    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? attempt() : first
+    const result = loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? await attempt() : first
+    tracker?.stop()
+    if (result._tag === 'Ok')
+      return result
+    // This can hold text of the agent, which can repeat a key from the code.
+    const message = redactSecrets(result.error.message, { privateDetails })
+    if (!result.error.outOfTime)
+      return err({ ...result.error, message })
+    const notes = message.replace(/^\w+ turn timed out\./, '').trim()
+    const progress = tracker?.progress()
+    return err({ ...result.error, message: [
+      `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${progress ? ` It ${progress.toLowerCase()}.` : ''}`,
+      `Try again, or review a smaller change:\n  ${reviewCommand}`,
+      'No files changed.',
+      notes,
+    ].filter(Boolean).join('\n\n') })
   }
 
   // The two reviews are merged by title later, so take the mark from each of them first.
@@ -2277,12 +2325,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Transient' && turnResult.error.message.endsWith('turn timed out.')) {
-        return err({
-          ...turnResult.error,
-          message: `The review stopped, because it took longer than ${jobSpec.limits.timeoutSec / 60} minutes.\n\nReview fewer files at a time, or try again:\n  ${reviewCommand}\n\nNo files changed.`,
-        })
-      }
       if (turnResult.error._tag === 'Authorization' && loginFile) {
         return err({
           _tag: 'Authorization',
@@ -2309,7 +2351,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
       if (securityPassDecision._tag === 'Run') {
-        if (options.dedicatedSecurityPass === false) {
+        // A first turn that ended too early is partial already. A second one would meet the same limit.
+        const endedEarly = unreadReasons.some(isEarlyEnd)
+        if (endedEarly)
+          unreadReasons.push('The security review did not start.')
+        if (options.dedicatedSecurityPass === false || endedEarly) {
           securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
         }
         else {
@@ -2346,7 +2392,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   if (securityPassDecision?._tag === 'Run' && !securityPassIncompleteReason) {
     if (!securityPassResult || securityPassResult._tag === 'Err') {
-      securityPassIncompleteReason = `Dedicated security pass failed (${securityPassDecision.reasons.join(', ')}).`
+      const failure = securityPassResult?.error
+      const provider = PROVIDER_LABELS[selectedDriver.id]
+      const cause = failure?.outOfTime
+        ? 'Time ran out'
+        : failure?._tag === 'Capacity'
+          ? 'A usage limit was reached'
+          : failure?._tag === 'Authorization'
+            ? 'The login ended'
+            : failure?._tag === 'Transient' || /^API Error|too long/i.test(failure?.message ?? '') ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)} had an error` : 'The answer was not complete'
+      // Part of the review is missing, so say that before anything else, also for a file that is always sensitive.
+      unreadReasons.push(`The security review did not finish. ${cause}.`)
     }
     else {
       const scrubbedSec = readReview(securityPassResult.value.review)
@@ -2357,10 +2413,18 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
   const partial: PartialReview | undefined = unreadReasons.length > 0 ? { reason: [...new Set(unreadReasons)].join(' ') } : undefined
+  const isOnlyUnconfirmed = unreadReasons.length > 0 && unreadReasons.every(reason => reason.startsWith(UNCONFIRMED))
+  // npx keeps no installed program that a person could update.
+  const updateHint = !isOnlyUnconfirmed
+    ? undefined
+    : env.npm_command === 'exec'
+      ? 'To use the newest Pulldemon, write npx pulldemon@latest in place of npx pulldemon.'
+      : 'To update Pulldemon, run: npm install -g pulldemon@latest'
 
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
   const advisoryRisk = hasAdvisoryFindingRisk(findings)
+  const leftOutSmaller = !partial && findings.length === 0 && scrubbedProposal.body.trim() === LEFT_OUT_SENTENCE
   const summaryNote = scrubbedProposal.body.trim()
     ? neutralizeGitHubMarkdown(scrubbedProposal.body.trim(), { mode: 'pr-body', repository })
     : ''
@@ -2517,7 +2581,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let riskFlag: ReviewRiskFlag | undefined
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
     if (partial) {
-      riskFlag = { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' }
+      riskFlag = updateHint
+        ? { kind: 'review', label: 'result not confirmed', reason: 'Read what Claude said below.' }
+        : { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' }
     }
     else if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
       const release = !isFork && !prHasMergeConflicts && !changeDataIncompleteReason && !enforceIncompleteReason && !stalePrReason
@@ -2671,7 +2737,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(riskFlag ? { riskFlag } : {}),
     ...(notRead ? { notRead } : {}),
     ...(partialReview ? { partial: partialReview } : {}),
-    ...(movedNote || summaryNote ? { summaryNote: `${movedNote} ${summaryNote}`.trim() } : {}),
+    // The comment says this in its line about the result.
+    ...(leftOutSmaller ? { leftOutSmaller } : {}),
+    ...(movedNote || (summaryNote && !leftOutSmaller) ? { summaryNote: `${movedNote} ${leftOutSmaller ? '' : summaryNote}`.trim() } : {}),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     ...reviewBranding(resolvedLicense),
@@ -2756,6 +2824,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     findings,
     blockingCount,
     followUpCount,
+    ...(ownReview ? { ownReview: true as const } : {}),
     floor: effectiveFloor,
     assessment,
     ...(usage ? { usage } : {}),
@@ -2765,6 +2834,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(posted && keepsBlocker ? { keepsBlocker } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
+    ...(updateHint ? { updateHint } : {}),
     ...reviewBranding(resolvedLicense),
   })
 }

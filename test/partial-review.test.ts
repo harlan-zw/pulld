@@ -258,7 +258,7 @@ describe('a local review that is partial', () => {
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
     const output: string[] = []
-    const exitCode = await runCli(['review', '--unsafe-no-sandbox', ...args], { cwd, env: { HOME: cwd }, drivers: [driver], stdout: text => output.push(text), stderr: text => output.push(text) })
+    const exitCode = await runCli(['review', '--unsafe-no-sandbox', ...args], { cwd, env: { HOME: cwd }, drivers: [driver], stdout: text => output.push(text), stderr: () => {} })
     return { exitCode, output: output.join(''), left: left.length }
   }
 
