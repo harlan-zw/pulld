@@ -326,7 +326,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let own: Awaited<ReturnType<typeof prepareConfigFolder>> | undefined
     if (ctx.sandbox.closesFiles) {
       // The review can only read the login, so renew one that is too old before it starts.
-      await renewLogin({ command: binary, env: baseEnv })
+      await renewLogin({ command: binary, env: baseEnv, signal: ctx.signal })
+      if (ctx.signal.aborted)
+        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
       const auth = await checkAuth({ command: binary, env: baseEnv })
       if (auth._tag === 'Err' && auth.error._tag === 'Authorization')
         return err({ _tag: 'Authorization', message: 'Claude authentication failed. Run claude auth login, then retry.' })
