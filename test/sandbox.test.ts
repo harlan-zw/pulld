@@ -1403,40 +1403,73 @@ describe('prepareJobSandbox', () => {
     expect(dockerCmd.args).toContain('ANTHROPIC_API_KEY')
   })
 
-  it.each(['untrusted', 'trusted'] as const)('never hands a %s run a file that starts a program for the agent', async (trustTier) => {
-    const staging = await mkdtemp(join(tmpdir(), 'pulld-agent-programs-'))
-    const programs = [
-      '.agents/hooks.json',
-      '_agents/hooks.json',
-      '_agent/mcp_config.json',
-      '.agent/plugins/x/hooks.json',
-      '.agents/plugins/x/run.sh',
-      'packages/a/.agents/Hooks.json',
-    ]
-    const kept = ['.agents/skills/r/SKILL.md', '.agents/rules/style.md', 'src/hooks.json', 'plugins/x/index.ts']
+  /** Opens a job on an archive of `files`, and reads what the agent would find. */
+  async function openArchive(files: Record<string, string>, job: Partial<JobSpec>) {
+    const staging = await mkdtemp(join(tmpdir(), 'pulld-agent-files-'))
     try {
-      for (const path of [...programs, ...kept]) {
+      for (const [path, content] of Object.entries(files)) {
         await mkdir(dirname(join(staging, 'repo', path)), { recursive: true })
-        await writeFile(join(staging, 'repo', path), '{}\n')
+        await writeFile(join(staging, 'repo', path), content)
       }
       await execFileAsync('tar', ['-czf', join(staging, 'repo.tgz'), '-C', join(staging, 'repo'), '.'])
       const result = await prepareJobSandbox({
-        job: makeJob({ trustTier }),
+        job: makeJob(job),
         profile: DEFAULT_DAEMON_PROFILE,
         snapshotArchive: await readFile(join(staging, 'repo.tgz')),
         bwrapAvailable: false,
       })
       if (result._tag === 'Err')
         throw new Error(result.error.message)
-      for (const path of programs)
-        expect(existsSync(join(result.value.workspaceDir, path)), path).toBe(false)
-      for (const path of kept)
-        expect(existsSync(join(result.value.workspaceDir, path)), path).toBe(true)
+      const read: Record<string, string | undefined> = {}
+      for (const path of Object.keys(files))
+        read[path] = await readFile(join(result.value.workspaceDir, path), 'utf8').catch(() => undefined)
       await result.value.cleanup()
+      return read
     }
     finally {
       await rm(staging, { recursive: true, force: true })
     }
+  }
+
+  const reviewJob = (metadata?: JobSpec['metadata']): Partial<JobSpec> => ({
+    trigger: 'pr_review',
+    trustTier: 'untrusted',
+    allowedOutputs: ['post_review'],
+    repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), prNumber: 7 },
+    ...(metadata ? { metadata } : {}),
+  })
+
+  it.each(['untrusted', 'trusted'] as const)('never hands a %s run a file that can start a program for the agent', async (trustTier) => {
+    const dropped = [
+      '.agents/hooks.json',
+      '.agents/plugins.txt',
+      '.agents/plugins/x/run.sh',
+      '_agents/hooks.json',
+      '_agent/mcp_config.json',
+      'packages/a/.agents/Hooks.json',
+      '.hg/hgrc',
+      '.jj/repo/config.toml',
+      '.Claude/settings.json',
+    ]
+    const kept = ['.agents/skills/r/SKILL.md', '.agents/skills/r/run.sh', '.agents/rules/style.md', 'src/hooks.json', 'plugins/x/index.ts', 'app/_agents/chat.ts']
+    const read = await openArchive(Object.fromEntries([...dropped, ...kept].map(path => [path, 'text'])), { trustTier })
+    for (const path of dropped)
+      expect(read[path], path).toBeUndefined()
+    for (const path of kept)
+      expect(read[path], path).toBe('text')
+  })
+
+  it('removes the instructions from a review archive that does not say where they come from', async () => {
+    const files = { 'AGENTS.md': 'x', 'packages/a/AGENTS.md': 'x', '.agents/skills/r/SKILL.md': 'x', 'src/index.ts': 'x' }
+    expect(await openArchive(files, reviewJob())).toEqual({ 'AGENTS.md': undefined, 'packages/a/AGENTS.md': undefined, '.agents/skills/r/SKILL.md': undefined, 'src/index.ts': 'x' })
+    expect(await openArchive(files, reviewJob({ instructionsFromBase: true }))).toEqual(files)
+    // A run on the default branch has no pull request that could change them.
+    expect(await openArchive(files, {})).toEqual(files)
+  })
+
+  it('does not let a base instruction load another file by itself', async () => {
+    const read = await openArchive({ 'AGENTS.md': 'Follow @[style](docs/style.md) and @[a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' }, reviewJob({ instructionsFromBase: true }))
+    expect(read).toEqual({ 'AGENTS.md': 'Follow [style](docs/style.md) and [a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' })
   })
 
   it('gives a webhook review no instruction file of the pull request', async () => {
@@ -1466,7 +1499,7 @@ describe('prepareJobSandbox', () => {
       }
       await execFileAsync('tar', ['-czf', join(staging, 'head.tgz'), '-C', staging, 'app-abc'])
       const result = await prepareJobSandbox({
-        job: makeJob({ metadata: { webhookOrigin: true, stripTopLevelDir: true, trustedOverlay: { 'AGENTS.md': 'BASE\n' } } }),
+        job: makeJob({ metadata: { webhookOrigin: true, stripTopLevelDir: true, trustedOverlay: { 'AGENTS.md': 'BASE @[style](docs/style.md)\n' } } }),
         profile: DEFAULT_DAEMON_PROFILE,
         snapshotArchive: await readFile(join(staging, 'head.tgz')),
         bwrapAvailable: false,
@@ -1476,7 +1509,7 @@ describe('prepareJobSandbox', () => {
       const { workspaceDir } = result.value
       for (const path of hostile.filter(path => path !== 'AGENTS.md'))
         expect(existsSync(join(workspaceDir, path)), path).toBe(false)
-      expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('BASE\n')
+      expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('BASE [style](docs/style.md)\n')
       expect(existsSync(join(workspaceDir, 'packages/a/index.ts'))).toBe(true)
       expect(existsSync(join(workspaceDir, 'docs/agent-guide.md'))).toBe(true)
       await result.value.cleanup()
