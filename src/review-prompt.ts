@@ -26,6 +26,13 @@ const EXAMPLE = {
   comments: [],
 }
 
+/** Its shape for a repository that classifies each change. The gate reads it, so it must be complete. */
+const CLASSIFICATION = {
+  risk: { level: 'low, medium or high', reason: '<one sentence>' },
+  architecture: { status: 'preserved, concern or violated', reason: '<one sentence>' },
+  decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+}
+
 export interface LocalReviewPromptInput {
   prNumber: number
   prTitle?: string
@@ -54,7 +61,7 @@ export function buildLocalReviewPrompt(input: LocalReviewPromptInput): string {
       'End with exactly one block in this form. Use an empty findings list if you found nothing.',
       '',
       '```pulld-proposals',
-      JSON.stringify({ proposals: [{ ...EXAMPLE, prNumber: input.prNumber }] }),
+      JSON.stringify({ proposals: [{ ...EXAMPLE, prNumber: input.prNumber, ...(input.classifierInstruction ? { classification: CLASSIFICATION } : {}) }] }),
       '```',
       '',
       '`severity`: use high for a problem to fix before merging, and medium for a smaller one.',
