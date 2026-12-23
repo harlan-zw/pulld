@@ -86,7 +86,7 @@ export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] 
   for (const entry of rawFiles) {
     const obj = githubObject(entry)
     const filename = typeof obj?.filename === 'string' && obj.filename.trim().length > 0
-      ? obj.filename.trim()
+      ? obj.filename
       : undefined
     if (!filename)
       continue
@@ -101,7 +101,7 @@ export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] 
       ? Math.trunc(obj.deletions)
       : 0
     const previousFilename = typeof obj?.previous_filename === 'string' && obj.previous_filename.trim().length > 0
-      ? obj.previous_filename.trim()
+      ? obj.previous_filename
       : null
     const version = obj && packagePatchVersion(obj, filename)
     files.push({
