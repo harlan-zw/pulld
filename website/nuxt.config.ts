@@ -53,6 +53,9 @@ export default defineNuxtConfig({
 
   ui: { prose: false, content: false },
 
+  // Every icon ships with the site. The browser never asks another server for one.
+  icon: { fallbackToApi: false, clientBundle: { scan: true } },
+
   content: {
     experimental: { sqliteConnector: 'native' },
     renderer: { anchorLinks: false },
