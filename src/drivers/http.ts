@@ -374,7 +374,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         if (ctx.signal.aborted)
           return err<TaskFailure>({ _tag: 'Permanent', message: 'HTTP turn was cancelled.' })
         if (timeoutSignal.aborted)
-          return err<TaskFailure>({ _tag: 'Transient', message: 'HTTP turn timed out.' })
+          return err<TaskFailure>({ _tag: 'Transient', outOfTime: true, message: 'HTTP turn timed out.' })
         const message = error instanceof Error ? error.message : String(error)
         return err<TaskFailure>({ _tag: 'Transient', message: `HTTP provider request failed: ${redactHttpText(message, secretVariants)}` })
       })

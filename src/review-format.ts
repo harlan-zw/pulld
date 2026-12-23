@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
+import { UNCONFIRMED } from './partial-review.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -205,7 +206,10 @@ function partialReviewLines(partial: PartialReview | undefined, blocked: boolean
     ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
     : []
   const parts = listUnreadParts(partial)
-  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
+  const text = describePartialReview(partial)
+  // "Partial review. Claude finished" would contradict itself.
+  const headline = text.startsWith(UNCONFIRMED) ? `**${UNCONFIRMED}**${text.slice(UNCONFIRMED.length)}` : `${PARTIAL_REVIEW_LEAD} ${text}`
+  return [headline, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
@@ -273,6 +277,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   scoreBreakdown?: ReviewScoreBreakdown
   autoMergeEnabled?: boolean
   summaryNote?: string
+  /** Set when the reviewer found only small problems and left them out. */
+  leftOutSmaller?: boolean
   backend?: string
   model?: string
   runUrl?: string
@@ -1436,13 +1442,16 @@ export function canonicalReview(input: CanonicalReviewInput) {
     .map(summary => `- Previous blocker · ${summary}`)
 
   const commitRef = commitLink(input.repository, input.headSha)
-  const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
-    ? listedFollowUps.length === 0 && !riskFlag
-      ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
-      : input.partial
-        ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
-        : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
-    : ''
+  const place = commitRef ? ` in ${commitRef}` : ''
+  const cleanReviewLine = input.leftOutSmaller && listedFollowUps.length === 0 && blocking.length === 0 && !isHardReject && input.changesRequested !== true
+    ? `No important issues found${place}. Claude left out smaller ones.`
+    : !isHardReject && blocking.length === 0 && input.changesRequested !== true
+        ? listedFollowUps.length === 0 && !riskFlag
+          ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
+          : input.partial
+            ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
+            : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+        : ''
   const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
   const cleanSummaryNote = input.summaryNote ? cleanLine(input.summaryNote) : ''
