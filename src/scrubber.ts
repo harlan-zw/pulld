@@ -64,6 +64,25 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
+/**
+ * The login of each proxy in the environment, as `user:password`, for `privateDetails`.
+ * A general rule for such URLs would also change ordinary code, such as a database address in a test.
+ */
+export function proxyLogins(env: NodeJS.ProcessEnv): string[] {
+  const logins = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'].flatMap(name => [env[name], env[name.toLowerCase()]]).flatMap((url) => {
+    const login = /^(?:[a-z][\w+.-]*:\/\/)?([^\s/@:]+:[^\s/@]+)@/i.exec(url?.trim() ?? '')?.[1]
+    if (!login)
+      return []
+    try {
+      return [login, decodeURIComponent(login)]
+    }
+    catch {
+      return [login]
+    }
+  })
+  return [...new Set(logins)]
+}
+
 const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage):[^>]*-->/gi
 
 function stripStateMarkers(input: string): string {

@@ -36,8 +36,10 @@ const UNTRUSTED_SETTINGS = [
   'web_search="disabled"',
 ]
 
-/** Codex needs its key to reach the model. The commands that it runs do not. */
-const HIDE_KEYS_SETTING = 'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]'
+/** Codex needs these to reach the model. The commands that it runs do not. */
+const PRIVATE_VARIABLES = ['CODEX_API_KEY', 'OPENAI_API_KEY']
+/** The address of a proxy can hold a password. Only commands that may use the network need it. */
+const PROXY_VARIABLES = '*_PROXY'
 
 const CODEX_ENV_ALLOWLIST = new Set([
   'HOME',
@@ -321,7 +323,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.sandbox.workspaceDir,
         ]
 
-    args.push('-c', HIDE_KEYS_SETTING)
+    const hidden = sandboxMode === 'danger-full-access' ? PRIVATE_VARIABLES : [...PRIVATE_VARIABLES, PROXY_VARIABLES]
+    args.push('-c', `shell_environment_policy.exclude=${JSON.stringify(hidden)}`)
 
     if (ctx.trustTier !== 'trusted') {
       args.push('--ignore-user-config', '--ignore-rules')

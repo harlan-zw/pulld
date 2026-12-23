@@ -61,7 +61,7 @@ import {
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
 import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
-import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { proxyLogins, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
@@ -608,11 +608,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   }
   registerDaemonPrivateDetail(options.e2eePrivateKey)
   registerDaemonPrivateDetail(env.PULLD_E2EE_PRIVATE_KEY)
+  for (const login of proxyLogins(env))
+    registerDaemonPrivateDetail(login)
   const scrubberOpts: ScrubberOptions = { privateDetails: daemonPrivateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
   const driverCooldownUntil = new Map<ConcreteAgentBackend, number>()
+  /** What each provider said about its last limit. */
+  const driverLimits = new Map<ConcreteAgentBackend, Pick<TaskFailure, 'limitConfirmed' | 'retryAt'>>()
   const startedAtMs = now()
   const activeByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
   const unclaimedActiveByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
@@ -1827,7 +1831,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
       if (!activeDriver) {
-        if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
+        // A limit ends by itself, so it must not look like a daemon that lacks a program.
+        const limited = job.backend === 'auto' && !job.model?.trim()
+          ? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready && !isDriverBlockedForJob(id, job) && getCooldownUntil(id, now()) !== undefined)
+          : undefined
+        if (limited) {
+          completionState.event = {
+            type: 'job.completed',
+            status: 'failed',
+            message: `Provider ${limited} reached its usage limit, and no other ready provider can run this job.`,
+            failureReason: 'provider_capacity',
+            ...driverLimits.get(limited),
+          }
+        }
+        else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus(
             'failed',
             'This daemon uses Codex for trusted jobs only. Use backend "auto" or "claude".',
@@ -2139,6 +2156,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const failureTag = turnOutcome.error._tag
           if (failureTag === 'Capacity') {
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
+            const { limitConfirmed, retryAt } = turnOutcome.error
+            driverLimits.set(activeDriver.id, { ...(limitConfirmed ? { limitConfirmed } : {}), ...(retryAt ? { retryAt } : {}) })
             autoPauseLanesWhenAllProvidersExhausted()
           }
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {

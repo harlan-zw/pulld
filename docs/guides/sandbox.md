@@ -63,9 +63,10 @@ EOF
 ### Which agent programs run untrusted jobs
 
 Every review of a fork is an untrusted job, and so is every review from a `pull_request_target` workflow.
-The daemon runs untrusted jobs with Claude Code or OpenCode. It never gives them to Codex, because Codex always has a shell.
-It does not give them to Antigravity with `PULLD_OUTER_SANDBOX=1`, because all jobs share one home folder there.
-`pulldemon review` can still use Codex. In the sandbox, its shell can read files but cannot change them, and your API key is not in its environment.
+The daemon runs untrusted jobs with Claude Code, OpenCode or a local model. It never gives them to Codex, because Codex always has a shell.
+It does not give them to Antigravity with `PULLD_OUTER_SANDBOX=1`, because all jobs share one home folder there. In a sandbox for each job, Antigravity has no login.
+`pulldemon review` can still use Codex, but not on a Mac. In the sandbox, its shell can read files but cannot change them. Your API key and your proxy address are not in its environment.
+In a trusted job with `PULLD_OUTER_SANDBOX=1`, Codex commands keep the proxy address, because they can use the network. They can also find the API key in the running Codex program.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 

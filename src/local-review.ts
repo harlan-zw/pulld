@@ -61,7 +61,7 @@ import {
   renderCanonicalReviewComment,
 } from './review-format.ts'
 import { prepareJobSandbox } from './sandbox.ts'
-import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
+import { neutralizeGitHubMarkdown, proxyLogins, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -1822,6 +1822,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
     ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
     ...(profile.licenseKey ? [profile.licenseKey] : []),
+    ...proxyLogins(env),
   ]
 
   // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
