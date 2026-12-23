@@ -1,14 +1,15 @@
-import type { SafeOutputProposal } from '../src/protocol.ts'
-import { execFileSync } from 'node:child_process'
+import type { DriverRunContext } from '../src/drivers/types.ts'
+import type { JobSpec } from '../src/protocol.ts'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { runCli } from '../src/cli.ts'
 import { createHttpDriver } from '../src/drivers/http.ts'
+import { runReviewTurn } from '../src/drivers/review.ts'
 import { redactSecrets } from '../src/scrubber.ts'
 import { scrubToolText } from '../src/tools.ts'
+import { ok } from '../src/types.ts'
 
 const BEGIN = '-----BEGIN PRIVATE KEY-----'
 const END = '-----END PRIVATE KEY-----'
@@ -128,31 +129,21 @@ describe('text that is no key', () => {
     expect(redactSecrets(`${keys.RSA}const middle = 1\n${keys.EC}`)).toBe(`${MARK}\nconst middle = 1\n${MARK}\n`)
   })
 
-  it('stays in a review when two findings around it quote the markers', async () => {
-    const cwd = await mkdtemp(join(tmpdir(), 'pulld-key-'))
-    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
-    git('init', '-q', '-b', 'main')
-    await writeFile(join(cwd, 'fee.ts'), 'export const fee = 1\n')
-    await writeFile(join(cwd, '.pulld.yaml'), 'preset: balanced\n')
-    git('add', '.')
-    git('commit', '-qm', 'init')
-    await writeFile(join(cwd, 'fee.ts'), 'export const fee = 2\n')
-    const finding = (summary: string, proof: string) => ({ summary, proof, severity: 'high', confidence: 95, path: 'fee.ts', line: 1 }) as const
-    const review: SafeOutputProposal = {
-      type: 'post_review',
-      prNumber: 0,
-      event: 'COMMENT',
-      body: '',
-      comments: [],
-      findings: [finding('Marker in a comment', `The code has ${BEGIN}`), finding('Fee is charged twice', 'Two calls.'), finding('Marker in a string', `The code has ${END}`)],
-    }
-    const answer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [review] })}\n\`\`\``
-    const driver = createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', model: 'local', env: {}, fetch: async url => Response.json(String(url).endsWith('/models') ? { data: [{ id: 'local' }] } : { choices: [{ message: { content: answer } }] }) })
-    const output: string[] = []
-    await runCli(['review', '--unsafe-no-sandbox'], { cwd, env: { HOME: cwd }, drivers: [driver], stdout: text => output.push(text), stderr: text => output.push(text) })
-      .finally(() => rm(cwd, { recursive: true, force: true }))
-    for (const { summary } of review.findings!)
-      expect(output.join('')).toContain(summary)
+  it.each([
+    ['two findings around it quote the markers', { first: `The code has ${BEGIN}`, last: `The code has ${END}` }],
+    ['the API key is an ordinary word', { apiKey: 'ollama', first: 'Ollama is asked twice.', last: 'The Ollama client runs again.' }],
+    ['one finding holds a marker, a whole key and a digest', { first: `It looks for "${BEGIN}". The file holds\n${keys.RSA}with sha256 ${'9f86d081884c7d65'.repeat(4)}`, last: 'Two calls.' }],
+  ])('stays in a review when %s', async (_name, { apiKey, first, last }: { apiKey?: string, first: string, last: string }) => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-key-'))
+    await writeFile(join(workspaceDir, '.pulld-diff.patch'), 'diff --git a/fee.ts b/fee.ts\n--- a/fee.ts\n+++ b/fee.ts\n@@ -1 +1 @@\n-a\n+b\n')
+    const finding = (summary: string, proof: string) => ({ summary, proof, severity: 'high', confidence: 95, path: 'fee.ts', line: 1 })
+    const findings = [finding('First one', first), finding('Fee is charged twice', 'Two calls.'), finding('Last one', last)]
+    const answer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings }] })}\n\`\`\``
+    const job: JobSpec = { id: 'job-1', repo: { owner: 'acme', name: 'app', prNumber: 7, headSha: 'a'.repeat(40) }, trigger: 'pr_review', trustTier: 'untrusted', prompt: 'Review.', backend: 'http', allowedOutputs: ['post_review'], limits: { timeoutSec: 60 } }
+    const context: DriverRunContext = { job, trustTier: 'untrusted', round: 1, model: 'local', systemPrompt: 'Review.', userPrompt: 'Review.', sandbox: { workspaceDir, agentConfigDir: workspaceDir, mcps: {} }, signal: AbortSignal.timeout(20_000), onEvent: () => {} }
+    const driver = createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: apiKey ? { PULLD_HTTP_API_KEY: apiKey } : {}, fetch: async () => Response.json({ choices: [{ message: { content: answer } }] }) })
+    const result = await runReviewTurn(driver, context, 7, { freshContext: async () => ok(context) }).finally(() => rm(workspaceDir, { recursive: true, force: true }))
+    expect(result._tag === 'Ok' && result.value.review.findings?.map(({ summary }) => summary)).toEqual(['First one', 'Fee is charged twice', 'Last one'])
   })
 
   it('costs time in proportion to its length', () => {

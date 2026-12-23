@@ -2,7 +2,7 @@ import type { DaemonDriverStatus, SafeOutputType } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { randomUUID } from 'node:crypto'
-import { redactSecrets, scrubProposal } from '../scrubber.ts'
+import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt } from './proposals.ts'
@@ -409,7 +409,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     const messageObj = isPlainObject(firstChoice.message) ? firstChoice.message : null
     const rawFinalText = (messageObj ? extractMessageContent(messageObj) : '').trim()
-    // Only the key of this driver goes here. The review is read first, and then each of its texts is cleaned alone.
+    // Only the key of this driver goes here. The daemon and the local review clean each text of the review later.
     const finalText = hideVariants(rawFinalText, secretVariants)
 
     if (finalText.length > 0) {
@@ -422,8 +422,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     rememberSession(sessionId, [...messages, { role: 'assistant', content: finalText }])
 
-    const proposals = (await extractDriverTurnProposals(ctx, finalText))
-      .map(proposal => scrubProposal(proposal, { privateDetails: secretVariants }))
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
       sessionId,
