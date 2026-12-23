@@ -20,6 +20,8 @@ export interface WatchCommandOptions {
   dailyLimit?: number
   /** The last day of a trial. */
   until?: string
+  /** Also check the problems that other reviewers raised, on every push. */
+  follow?: boolean
   json: boolean
   env: NodeJS.ProcessEnv
   cwd: string
@@ -49,8 +51,8 @@ export function runProgram(command: string, args: readonly string[], options: On
 }
 
 /** The settings from the command line. Without repos, the settings of the last time. */
-export function readRequestedSettings({ repositories, dailyLimit, until, env }: WatchCommandOptions): Result<WatchSettings, TaskFailure> {
-  const changes = { ...(dailyLimit !== undefined ? { dailyLimit } : {}), ...(until !== undefined ? { until } : {}) }
+export function readRequestedSettings({ repositories, dailyLimit, until, follow, env }: WatchCommandOptions): Result<WatchSettings, TaskFailure> {
+  const changes = { ...(dailyLimit !== undefined ? { dailyLimit } : {}), ...(until !== undefined ? { until } : {}), ...(follow ? { follow } : {}) }
   if (repositories.length > 0)
     return ok({ repositories, dailyLimit: DEFAULT_DAILY_LIMIT, ...changes })
   const saved = readWatchSettings(watchPaths(env).settings)

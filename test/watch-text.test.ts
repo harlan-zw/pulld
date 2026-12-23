@@ -84,7 +84,7 @@ describe('pulldemon status while watching', () => {
     const state = stateWith(EVERY_PROGRESS.clear!, { finished: 31 })
     expect(formatWatchStatus(state, { live: true, now: NOW, until: '2026-12-24' })).toContain('The trial ends after 24 December 2026.')
     const ended = formatWatchStatus(state, { live: false, now: NOW, until: '2026-12-23' })
-    expect(ended).toMatch(/^The trial ended on 23 December 2026, so reviews have stopped\. To review each push again, run:\n {2}npx pulldemon watch acme\/app\n/)
+    expect(ended).toMatch(/^The trial ended on 23 December 2026, so reviews have stopped\. Pick one to go on:\n/)
     expect(ended).toContain('Finished in total: 31.')
     expect(ended).not.toContain('is not running')
   })

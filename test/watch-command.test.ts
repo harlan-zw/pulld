@@ -265,7 +265,7 @@ describe('the trial end', () => {
     await writeFile(join(github.root, 'pulld', 'watch.json'), JSON.stringify({ repositories: ['acme/app'], dailyLimit: 5, until }))
     const ended = cli(['watch'])
     expect(await ended.code).toBe(0)
-    expect(ended.output.out).toMatch(/^The trial ended on \d+ \w+ \d{4}, so reviews have stopped\. To review each push again, run:\n {2}npx pulldemon watch acme\/app\n$/)
+    expect(ended.output.out).toMatch(/^The trial ended on \d+ \w+ \d{4}, so reviews have stopped\. Pick one to go on:\n[\s\S]*\n {4}npx pulldemon watch acme\/app --follow\n$/)
     expect(reviews).toBe(0)
 
     const status = cli(['status'])
@@ -276,6 +276,20 @@ describe('the trial end', () => {
     const again = watch('acme/app')
     await eventually(() => again.output.out.includes('issuecomment'))
     expect(again.output.out).not.toContain('trial')
+  })
+
+  it('follows the problems of other reviewers only when the person chose it, also after a restart', async () => {
+    const watchWith = async (...args: string[]) => {
+      const controller = new AbortController()
+      const session = cli(['watch', ...args], controller.signal)
+      await eventually(() => session.output.out.includes('GitHub answers.'))
+      controller.abort()
+      await session.code
+      return session.output.out
+    }
+    expect(await watchWith('acme/app', '--follow')).toContain('It also follows the problems of other reviewers until they are gone.')
+    expect(await watchWith()).toContain('It also follows')
+    expect(await watchWith('acme/app')).not.toContain('It also follows')
   })
 
   it('shows the last day from the start', async () => {
@@ -498,8 +512,9 @@ describe('the arguments of watch', () => {
 
   it('reads repos, also from an address, and removes doubles', () => {
     expect(parseWatchArguments(['acme/app', 'https://github.com/acme/web.git', 'Acme/App', '--daily-limit', '10']))
-      .toEqual(ok({ repositories: ['Acme/App', 'acme/web'], dailyLimit: 10, json: false, action: 'run', dryRun: false }))
-    expect(parseWatchArguments([])).toEqual(ok({ repositories: [], json: false, action: 'run', dryRun: false }))
+      .toEqual(ok({ repositories: ['Acme/App', 'acme/web'], dailyLimit: 10, json: false, action: 'run', dryRun: false, follow: false }))
+    expect(parseWatchArguments(['acme/app', '--follow'])).toMatchObject(ok({ follow: true }))
+    expect(parseWatchArguments([])).toEqual(ok({ repositories: [], json: false, action: 'run', dryRun: false, follow: false }))
   })
 
   it.each([

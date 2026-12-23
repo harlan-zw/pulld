@@ -29,8 +29,17 @@ export function formatDay(day: string): string {
   return `${date} ${MONTHS[month - 1]} ${year}`
 }
 
-/** One line, then what the person can choose. Each command names the repos, so it also drops the end date. */
+/** One line, then two choices. Each command names the repos, so it also drops the end date. */
 export function formatTrialEnd({ until, repositories, installed }: { until: string, repositories: readonly string[], installed: boolean }): string {
-  const command = `${installed ? '' : 'npx '}pulldemon watch ${repositories.join(' ')}${installed ? ' --install' : ''}`
-  return `The trial ended on ${formatDay(until)}, so reviews have stopped. To review each push again, run:\n  ${command}\n`
+  const command = (choice = ''): string => `    ${installed ? '' : 'npx '}pulldemon watch ${repositories.join(' ')}${choice}${installed ? ' --install' : ''}`
+  return [
+    `The trial ended on ${formatDay(until)}, so reviews have stopped. Pick one to go on:`,
+    '',
+    '  Review each push:',
+    command(),
+    '',
+    '  Review each push, and follow every problem until it is gone:',
+    command(' --follow'),
+    '',
+  ].join('\n')
 }

@@ -14,12 +14,14 @@ export interface WatchArguments {
   json: boolean
   /** `install` and `uninstall` manage the background service. */
   action: 'run' | 'install' | 'uninstall'
+  /** Also check the problems that other reviewers raised, on every push. */
+  follow: boolean
   dryRun: boolean
 }
 
 const JOB_FLAGS = ['--after-seq', '--relay', '--token']
 const VALUE_FLAGS = ['--daily-limit', '--until']
-const SWITCHES = ['--install', '--uninstall', '--dry-run']
+const SWITCHES = ['--install', '--uninstall', '--dry-run', '--follow']
 
 const refuse = (message: string): Result<never, TaskFailure> => err({ _tag: 'Configuration', message })
 
@@ -58,5 +60,5 @@ export function parseWatchArguments(args: readonly string[]): Result<WatchArgume
   const dryRun = booleans.has('--dry-run')
   if (dryRun && action !== 'install')
     return refuse('--dry-run works with --install only.')
-  return ok({ repositories, ...(dailyLimit.value !== undefined ? { dailyLimit: dailyLimit.value } : {}), ...(until.value !== undefined ? { until: until.value } : {}), json: booleans.has('--json'), action, dryRun })
+  return ok({ repositories, ...(dailyLimit.value !== undefined ? { dailyLimit: dailyLimit.value } : {}), ...(until.value !== undefined ? { until: until.value } : {}), json: booleans.has('--json'), action, dryRun, follow: booleans.has('--follow') })
 }

@@ -55,7 +55,7 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
   const settings = readRequestedSettings(options)
   if (settings._tag === 'Err')
     return settings
-  const { repositories, dailyLimit, until } = settings.value
+  const { repositories, dailyLimit, until, follow } = settings.value
   const installed = isWatchServiceInstalled({ env, ...(options.platform ? { platform: options.platform } : {}) })
   const trialEnd = until === undefined ? undefined : { at: trialEndsAt(until), text: formatTrialEnd({ until, repositories, installed }) }
   if (trialEnd && Date.now() >= trialEnd.at) {
@@ -99,7 +99,7 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
     }
     if (opened.notice)
       print(`${opened.notice}\n\n`)
-    print(`Watching ${repositories.join(', ')} for your pull requests.\nReviews run on this machine, so they arrive only while it is on.\n${AI_RULE}\nAt most ${dailyLimit} reviews a day. They never block a merge. Press Ctrl+C to stop.\n${until === undefined ? '' : `The trial ends after ${formatDay(until)}.\n`}\n`)
+    print(`Watching ${repositories.join(', ')} for your pull requests.\nReviews run on this machine, so they arrive only while it is on.\n${AI_RULE}\n${follow ? 'It also follows the problems of other reviewers until they are gone.\n' : ''}At most ${dailyLimit} reviews a day. They never block a merge. Press Ctrl+C to stop.\n${until === undefined ? '' : `The trial ends after ${formatDay(until)}.\n`}\n`)
 
     // A stop ends each `gh` call too. A half-sent comment is safe to send again at the next start.
     const exec: OnboardExecFn = options.exec ?? ((command, args, execOptions) => runProgram(command, args, { ...execOptions, signal: stop.signal }))
@@ -123,6 +123,7 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
       save: next => writeWatchState(paths.state, next),
       poll: repository => pollers.get(repository)!(),
       steps: createReviewSteps({
+        ...(follow ? { follow } : {}),
         cwd,
         exec,
         checkReady,

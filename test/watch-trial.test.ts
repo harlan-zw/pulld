@@ -19,10 +19,17 @@ describe('the last day of a trial', () => {
     expect(parseTrialDay('2027-02-28', NOW)).toMatchObject({ _tag: 'Err', error: { message: '--until needs today or a later day.' } })
   })
 
-  it('gives the exact command that goes on', () => {
+  it('offers both choices with exact commands', () => {
     expect(formatTrialEnd({ until: '2027-03-15', repositories: ['acme/app', 'acme/web'], installed: false }))
-      .toBe('The trial ended on 15 March 2027, so reviews have stopped. To review each push again, run:\n  npx pulldemon watch acme/app acme/web\n')
+      .toBe(`The trial ended on 15 March 2027, so reviews have stopped. Pick one to go on:
+
+  Review each push:
+    npx pulldemon watch acme/app acme/web
+
+  Review each push, and follow every problem until it is gone:
+    npx pulldemon watch acme/app acme/web --follow
+`)
     expect(formatTrialEnd({ until: '2027-03-15', repositories: ['acme/app'], installed: true }))
-      .toContain('\n  pulldemon watch acme/app --install\n')
+      .toContain('\n    pulldemon watch acme/app --follow --install\n')
   })
 })

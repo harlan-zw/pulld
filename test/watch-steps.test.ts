@@ -130,6 +130,15 @@ describe('the review step of pulldemon watch', () => {
     expect(runReview).toHaveBeenCalledWith(expect.objectContaining({ target: request.url, post: false, unattended: true, newLines: true, signal: request.signal, env: { PULLD_HTTP_MODEL: 'from the check' } }))
   })
 
+  it('follows the problems of other reviewers only when the person chose it', async () => {
+    for (const follow of [true, false]) {
+      const runReview = vi.fn(async () => ok(result()))
+      const { review } = createReviewSteps({ cwd: '/', exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }), checkReady: async () => ok({ env: {} }), runReview, follow })
+      await review(request)
+      expect(runReview).toHaveBeenCalledWith(expect.objectContaining({ followProblems: follow }))
+    }
+  })
+
   it('uses the words of the comment, without its links', async () => {
     const report = { problems: [], possible: [], notes: [], files: 2, repository: 'acme/app', headSha: request.headSha, read: { path: 'release.yml', line: 3, reason: 'It can publish.' } }
     expect(await steps(ok(result({ outcome: 'look', report }))).steps.review(request)).toMatchObject(ok({ result: { outcome: 'look', headline: 'Please read release.yml yourself. No problems found.' } }))
