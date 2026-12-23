@@ -8,6 +8,7 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
+import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODE_REVIEW_COMMAND, readCodeReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
@@ -25,6 +26,9 @@ export interface ClaudeDriverOptions {
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const MAX_SHOWN_ANSWER_CHARS = 8000
+
+/** Text of the agent for a person. Keys go first, because a cut can leave a part of one that no pattern knows. */
+const toShownText = (text: string): string => redactSecrets(text).trim().slice(0, MAX_SHOWN_ANSWER_CHARS)
 
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -188,6 +192,8 @@ function parseLimitReset(resetsAt: unknown): string | undefined {
   return wait > 0 && wait < MAX_LIMIT_WINDOW_MS ? new Date(resetsAt * 1000).toISOString() : undefined
 }
 
+const isLimitNotice = (text: string): boolean => /(?:hit|reached) your .{0,60}limit/i.test(text) && !isMinuteLimit(text)
+
 function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retryAt?: string }): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
   if (limit)
@@ -315,6 +321,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let resultText: string | undefined
     let usage: Usage | undefined
     let limitReset: string | undefined
+    let limitRejected = false
     let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
@@ -343,7 +350,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       if (parsed.type === 'rate_limit_event') {
         // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
         const info = parsed.rate_limit_info
-        limitReset = isPlainObject(info) && info.status === 'rejected' ? parseLimitReset(info.resetsAt) : undefined
+        limitRejected = isPlainObject(info) && info.status === 'rejected'
+        limitReset = limitRejected && isPlainObject(info) ? parseLimitReset(info.resetsAt) : undefined
         return
       }
 
@@ -371,8 +379,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
         }
+        // Claude Code writes its own notices under this model name, also in place of the reviewer.
+        const fromReviewer = ownReview && Boolean(parsed.parent_tool_use_id) && parsed.message.model !== '<synthetic>'
         if (message.length)
-          (ownReview && parsed.parent_tool_use_id ? reviewerTexts : assistantTextParts).push(message.join(''))
+          (fromReviewer ? reviewerTexts : assistantTextParts).push(message.join(''))
         return
       }
 
@@ -544,7 +554,15 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       const printed = resultText ?? ''
       const answer = readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir)
       if (answer._tag === 'Unreadable') {
-        const text = (printed || reviewerTexts.at(-1) || 'No answer.').trim().slice(0, MAX_SHOWN_ANSWER_CHARS)
+        // The command runs apart from the main turn, so a limit or an ended login arrives here as plain text.
+        // Only Claude Code itself can have written it when its reviewer wrote nothing.
+        if (reviewerTexts.length === 0) {
+          const limit = limitRejected && isLimitNotice(printed) ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined
+          const failure = classifyClaudeFailure(printed, usage, limit)
+          if (failure._tag === 'Err' && failure.error._tag !== 'Permanent')
+            return failure
+        }
+        const text = toShownText(printed || reviewerTexts.at(-1) || 'No answer.')
         return err({ _tag: 'Permanent', message: `Claude Code finished, but Pulldemon could not read its list of problems. Its answer:\n\n${text}`, ...(usage ? { usage } : {}) })
       }
       return ok({
