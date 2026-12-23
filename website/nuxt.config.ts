@@ -1,6 +1,7 @@
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { defineNuxtConfig } from 'nuxt/config'
+import { docLinks } from './app/site'
 
 export default defineNuxtConfig({
   modules: [
@@ -67,13 +68,38 @@ export default defineNuxtConfig({
     '/not-found': { robots: false },
   },
 
+  aiReady: { sitemapMd: false },
+
   hooks: {
+    // An unknown docs address belongs to the not-found page.
+    'pages:extend': (pages) => {
+      const page = pages.find(page => page.name === 'docs-slug')
+      if (page)
+        page.path = `/docs/:slug(${docLinks.map(link => link.to.split('/')[2]).join('|')})`
+    },
+    // GitHub and the site read the same docs, so a link in them points at a file.
+    'content:file:beforeParse': ({ file, collection }) => {
+      if (collection.name !== 'docs')
+        return
+      file.body = file.body.replace(/\]\((?![a-z]+:|[#/])([^)#]+)/g, (_link: string, path: string) => {
+        const page = /^([\w-]+)\.md$/.exec(path)
+        return `](${page ? `/docs/${page[1]}/` : new URL(path, 'https://github.com/harlan-zw/pulld/blob/main/docs/').href}`
+      })
+    },
     // The host answers an unknown address with `404.html`.
     'nitro:init': (nitro) => {
       nitro.hooks.hook('prerender:done', async () => {
         const { publicDir } = nitro.options.output
         const html = await readFile(join(publicDir, 'not-found/index.html'), 'utf8')
-        await writeFile(join(publicDir, '404.html'), html.replace(/<link rel="canonical"[^>]*>/, ''))
+        await writeFile(join(publicDir, '404.html'), html
+          .replace(/<link rel="(?:canonical|alternate|preload)"[^>]*not-found[^>]*>/g, '')
+          // Without this path, the page keeps the address that the person typed.
+          .replace(/(<script[^>]*id="__NUXT_DATA__"[^>]*>)(.*?)(<\/script>)/s, (_script, open: string, data: string, close: string) => {
+            const payload = JSON.parse(data)
+            const state = payload.find((entry: unknown) => typeof entry === 'object' && entry !== null && 'path' in entry)
+            delete state.path
+            return `${open.replace(/ data-src="[^"]*"/, '')}${JSON.stringify(payload)}${close}`
+          }))
         await Promise.all(['not-found', 'not-found.md'].map(path => rm(join(publicDir, path), { recursive: true, force: true })))
       })
     },

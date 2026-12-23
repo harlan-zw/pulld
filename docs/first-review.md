@@ -5,8 +5,9 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- On Linux: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
-- On macOS: Pulldemon 0.28.0 or later. It uses the sandbox that macOS includes.
+- Linux, or Windows with WSL2. A Mac does not work yet.
+- Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
+  Ubuntu 24.04 needs [two more commands](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - An AI model on your machine. The steps below use [Ollama](https://ollama.com).
 
 Start Ollama and name a model that you have installed.
