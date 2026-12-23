@@ -150,10 +150,10 @@ describe('a long review', () => {
   })
 
   it.each([
-    [{ _tag: 'Capacity', message: 'Claude reached its usage limit.' }, 'a usage limit was reached'],
-    [{ _tag: 'Authorization', message: 'Claude authentication failed.' }, 'the login ended'],
-    [{ _tag: 'Transient', message: 'Claude turn timed out.', outOfTime: true }, 'time ran out'],
-    [{ _tag: 'Permanent', message: 'No proposal.' }, 'the answer was not complete'],
+    [{ _tag: 'Capacity', message: 'Claude reached its usage limit.' }, 'A usage limit was reached'],
+    [{ _tag: 'Authorization', message: 'Claude authentication failed.' }, 'The login ended'],
+    [{ _tag: 'Transient', message: 'Claude turn timed out.', outOfTime: true }, 'Time ran out'],
+    [{ _tag: 'Permanent', message: 'No proposal.' }, 'The answer was not complete'],
     [{ _tag: 'Transient', message: 'Claude could not complete the request. Retry the run.' }, 'Claude Code had an error'],
     [{ _tag: 'Permanent', message: 'API Error: 400 Something is wrong.' }, 'Claude Code had an error'],
   ] as const)('says on screen and in --json when the security turn failed: %j', async (error, cause) => {
@@ -170,7 +170,7 @@ describe('a long review', () => {
       const code = await runCli(['review', '--base', 'main', '--preset', 'strict', ...flags], { cwd, env, drivers: [{ ...driver, run }], stdout: text => out.push(text), stderr: () => {}, platform: 'linux', probeSandbox: () => true })
       return { code, turn, out: out.join('') }
     }
-    const sentence = `The extra look for security problems did not finish, because ${cause}.`
+    const sentence = `The security review did not finish. ${cause}.`
     expect(await show()).toMatchObject({ code: 1, turn: 2, out: expect.stringContaining(`Partial review. ${sentence}`) })
     const { partial, renderedMarkdown } = JSON.parse((await show('--json')).out) as { partial: unknown, renderedMarkdown: string }
     expect(partial).toMatchObject({ reason: sentence })

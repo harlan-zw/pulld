@@ -138,7 +138,7 @@ export interface PartialReview {
 const MAX_LISTED_OMITTED_FILES = 10
 
 const PARTIAL_REVIEW_LEAD = '**Partial review.**'
-const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
+export const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
