@@ -69,6 +69,7 @@ import {
   describeUnreadFiles,
   formatAttributionFooter,
   isListedFollowUpFinding,
+  NOT_CLEARED_LINE,
   patchReleaseReviewFlag,
   plural,
   readFinishedReview,
@@ -305,6 +306,8 @@ export interface LocalReviewResult extends ReviewBranding {
   postAction?: PublishedReviewComment['action']
   /** Why `--post` could not publish this finished review. */
   postError?: string
+  /** The posted comment still blocks for an earlier review, because this review did not cover the whole change. */
+  keepsBlocker?: boolean
 }
 
 const PR_PATH_PATTERN = /^\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100})\/pull\/(\d+)(?:\/.*)?$/i
@@ -2686,11 +2689,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     },
   }), { privateDetails })
   const renderedMarkdown = render(partial)
-  /** A partial review does not clear a problem that our comment still blocks for. */
-  const renderComment = (current: string | undefined): string => {
-    const previousReview = partial && current !== undefined ? readFinishedReview(current) : undefined
-    return partial && current !== undefined && previousReview && blocksMerge(previousReview)
-      ? render({ ...partial, previousBlocked: extractEffectivePreviousHeadline(current) ?? 'Blocked', previousReview })
+  /** A review that did not cover the whole change does not clear a problem that our comment still blocks for. */
+  const incomplete: PartialReview | undefined = partial
+    ?? (changeDataIncompleteReason
+      ? { reason: 'This review did not cover the whole change' }
+      : securityPassIncompleteReason ? { reason: 'The security review did not finish' } : undefined)
+  let keepsBlocker = false
+  const renderComment = (current = ''): string => {
+    const previousReview = verdict === 'review' ? readFinishedReview(current) : undefined
+    keepsBlocker = incomplete !== undefined && blocksMerge(previousReview)
+    return incomplete && previousReview && keepsBlocker
+      ? render({ ...incomplete, previousBlocked: extractEffectivePreviousHeadline(current) ?? 'Blocked', previousReview })
       : renderedMarkdown
   }
 
@@ -2713,6 +2722,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       published = await publishReviewComment(comment)
     if (published._tag === 'Ok') {
       posted = published.value
+      if (keepsBlocker)
+        warnings.push(NOT_CLEARED_LINE)
     }
     else {
       postError = signal?.aborted
@@ -2752,6 +2763,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     renderedMarkdown,
     ...(posted ? { postedUrl: posted.url, postAction: posted.action } : {}),
     ...(options.post && postError ? { postError } : {}),
+    ...(posted && keepsBlocker ? { keepsBlocker } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     ...reviewBranding(resolvedLicense),

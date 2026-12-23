@@ -43,7 +43,7 @@ npx pulldemon review --pr 123 --post
 
 Pulldemon keeps one comment on each pull request, from your own GitHub account. The comment says that a machine wrote it.
 The next review edits that comment. Every other comment stays as it is, also the one from the GitHub Action.
-A partial review never clears an earlier result that blocks the merge. The comment says so.
+A review that could not cover the whole change does not clear an earlier result that blocks the merge. The comment says so, and the command ends with an error code.
 
 If the pull request closes, gets a new commit or changes its base branch during the review, Pulldemon posts nothing. You still see the review in your terminal, with the reason.
 

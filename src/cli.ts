@@ -1057,7 +1057,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       // A review that finished before the stop still prints. The exit code still says that it was stopped.
       if (stoppedBy)
         return stopExitCode(stoppedBy)
-      if (reviewRes.value.postError)
+      if (reviewRes.value.postError || reviewRes.value.keepsBlocker)
         return 1
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
