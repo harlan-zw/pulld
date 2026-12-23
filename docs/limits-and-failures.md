@@ -8,7 +8,8 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- Macs are not supported yet. On Windows, it needs WSL2.
+- Reviews from the terminal do not work on a Mac yet. On Windows, they need WSL2.
+  The [Claude Code plugin](claude-code-plugin.md) works on a Mac.
 
 ## Size limits
 
