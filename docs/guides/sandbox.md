@@ -92,7 +92,8 @@ The new example keeps your own Claude and Codex folders out of the sandbox. If y
 
 ### What each job may do
 
-Jobs are not separate from each other in this setup. They share one home folder, and what a job leaves in the two login folders stays there after a restart.
+Jobs in this setup share one home folder, and what a job leaves in the two login folders stays there after a restart.
+**Use repairs only for repositories that you trust equally.**
 
 - **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
 - **An answer to a comment only reads too.**
