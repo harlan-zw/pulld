@@ -1171,7 +1171,8 @@ export class BridgeRelay extends DurableObject<Env> {
         next_retry_at INTEGER,
         delivery_seq INTEGER NOT NULL DEFAULT 0,
         received_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
+        expires_at INTEGER NOT NULL,
+        reason TEXT
       )
     `)
     const webhookDeliveryCols = sql.exec<{ name: string }>('PRAGMA table_info(webhook_deliveries)').toArray()
@@ -1189,6 +1190,8 @@ export class BridgeRelay extends DurableObject<Env> {
       sql.exec('ALTER TABLE webhook_deliveries ADD COLUMN next_retry_at INTEGER')
     if (!webhookDeliveryCols.some(col => col.name === 'delivery_seq'))
       sql.exec('ALTER TABLE webhook_deliveries ADD COLUMN delivery_seq INTEGER NOT NULL DEFAULT 0')
+    if (!webhookDeliveryCols.some(col => col.name === 'reason'))
+      sql.exec('ALTER TABLE webhook_deliveries ADD COLUMN reason TEXT')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS webhook_jobs (
         job_id TEXT PRIMARY KEY,
@@ -5328,13 +5331,16 @@ export class BridgeRelay extends DurableObject<Env> {
     attempt: number
   }): Promise<void> {
     const maxAttempts = 3
-    const markProcessed = (): void => {
+    // Many people can share one relay, so the log names no repository and no person. The stored reason does.
+    const log = (line: string): void => console.warn(`[pulld] Delivery ${options.deliveryId}: ${line}`)
+    const markProcessed = (reason: string | null = null): void => {
       this.ctx.storage.sql.exec(
-        'UPDATE webhook_deliveries SET state = \'processed\', payload_json = NULL, next_retry_at = NULL WHERE delivery_id = ?',
+        'UPDATE webhook_deliveries SET state = \'processed\', payload_json = NULL, next_retry_at = NULL, reason = ? WHERE delivery_id = ?',
+        reason,
         options.deliveryId,
       )
     }
-    const markFailure = async (retryable: boolean): Promise<void> => {
+    const markFailure = async (retryable: boolean, reason: string | null = null): Promise<void> => {
       if (retryable && options.attempt < maxAttempts) {
         const backoffMs = 5_000 * (3 ** Math.max(0, options.attempt - 1))
         const retryAt = Date.now() + backoffMs
@@ -5347,9 +5353,11 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
       this.ctx.storage.sql.exec(
-        'UPDATE webhook_deliveries SET state = \'failed\', payload_json = NULL, next_retry_at = NULL WHERE delivery_id = ?',
+        'UPDATE webhook_deliveries SET state = \'failed\', payload_json = NULL, next_retry_at = NULL, reason = ? WHERE delivery_id = ?',
+        reason,
         options.deliveryId,
       )
+      log(`failed after ${options.attempt} ${options.attempt === 1 ? 'try' : 'tries'}.`)
     }
 
     const appAuth = resolveGitHubAppAuth(this.env)
@@ -5445,12 +5453,15 @@ export class BridgeRelay extends DurableObject<Env> {
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
       })
       if (prepared._tag === 'Err') {
-        await markFailure(prepared.error._tag !== 'Configuration' && prepared.error._tag !== 'Authorization')
+        await markFailure(prepared.error._tag !== 'Configuration' && prepared.error._tag !== 'Authorization', prepared.error.message)
         return
       }
       const preparedValue = prepared.value
       if ('_tag' in preparedValue) {
-        markProcessed()
+        const reason = preparedValue._tag === 'OutsideAuthor' ? preparedValue.reason : null
+        if (reason)
+          log('started nothing, because it comes from outside the repository.')
+        markProcessed(reason)
         return
       }
 

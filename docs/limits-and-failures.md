@@ -28,7 +28,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 
 | Message | Do this |
 | --- | --- |
-| `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
+| `Local reviews require a working OS sandbox.` | Install Bubblewrap. Ubuntu 24.04 [blocks it by default](#ubuntu-2404-blocks-the-sandbox) |
 | `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
 | `Set PULLD_OPENCODE_MODEL to a provider and model` | From 0.28.1, OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `This folder is not a Git project` | Go to the folder of your project, then run it again |
@@ -46,15 +46,7 @@ Your AI provider sets its own usage limits. When you reach one, wait for the res
 
 ### Ubuntu 24.04 blocks the sandbox
 
-Ubuntu 24.04 installs Bubblewrap, but does not let it run. Turn on the rule that Ubuntu ships for it.
-
-```bash
-sudo apt install apparmor-profiles
-sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
-sudo systemctl reload apparmor
-```
-
-Then run `npx pulldemon doctor` again. The sandbox line says `[PASS]`.
+Ubuntu 24.04 blocks the sandbox by default. Exact steps are coming in the next release.
 
 ## Get help
 
