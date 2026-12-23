@@ -1,4 +1,4 @@
 Please read the rest yourself. No problems found in the part reviewed.
 
-Covers part of this change since main. It was too large to read in full. Not
-read: pnpm-lock.yaml. Your tests were not run.
+Read part of this change since main. It was too large to read in full. Not
+read: pnpm-lock.yaml. Tests not run.

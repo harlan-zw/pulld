@@ -22,8 +22,7 @@ Fix 3 problems before you merge.
   3. Two exports can write the same file.
   Both use one fixed name.
 
-Covers all 27 changed files in pull request #175 at 96dd35d. Your tests were
-not run.
+Read all 27 changed files in pull request #175 at 96dd35d. Tests not run.
 Next: fix them, then review again:
   npx pulldemon review --pr 175 --post
 Your comment on GitHub is up to date:

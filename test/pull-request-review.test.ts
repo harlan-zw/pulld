@@ -210,10 +210,10 @@ describe('review --pr reads whole files', () => {
     expect(files).not.toHaveProperty(['src/limits.ts'])
     expect(result).toMatchObject({ context: 'diff_only', verdict: 'review' })
     expect(result.warnings).toEqual([expect.stringContaining('only the diff')])
-    expect(result.renderedMarkdown).toContain('It read the changed lines, not the whole files.')
+    expect(result.renderedMarkdown).toContain('Read only the changed lines of ')
     expect(readReviewResult(result.renderedMarkdown)).toBeDefined()
     expect(readReviewResult(result.renderedMarkdown)?.result).not.toBe('ready')
-    expect(formatLocalReviewTerminalOutput(result).replaceAll(/\s+/g, ' ')).toContain('It read the changed lines, not the whole files.')
+    expect(formatLocalReviewTerminalOutput(result).replaceAll(/\s+/g, ' ')).toContain('Read only the changed lines of ')
   })
 
   it('leaves no copy of the code behind', async () => {

@@ -28,9 +28,17 @@ export interface ReviewReport {
   linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
   partial?: { reason: string, omittedFiles?: readonly string[] }
-  checksFailed?: boolean
+  /** The checks on this commit, as GitHub reported them. Missing when nobody read a result. */
+  checks?: ReportedChecks
   /** What changed on GitHub during the review. It belongs in every result. */
   moved?: string
+}
+
+export interface ReportedChecks {
+  state: 'passed' | 'failed' | 'running'
+  /** The check that failed, and its page. */
+  name?: string
+  url?: string
 }
 
 export type ReportedFinding = ReviewFindingProposal & {
@@ -39,7 +47,8 @@ export type ReportedFinding = ReviewFindingProposal & {
   /** The changed line itself. */
   quote?: string
 }
-export type ReviewOutcome = 'clear' | 'look' | 'problems' | 'partial'
+/** `running`: nothing found, and the checks have not finished. */
+export type ReviewOutcome = 'clear' | 'running' | 'look' | 'problems' | 'partial'
 
 export interface ReviewLabel {
   agent?: string | undefined
@@ -52,13 +61,21 @@ export interface ReviewLabel {
 }
 
 const MAX_NAMED_FILES = 2
+const CHECKS_RUNNING = 'Checks are still running.'
 
 export function reviewOutcome(report: ReviewReport): ReviewOutcome {
   if (report.problems.length > 0)
     return 'problems'
   if (report.partial)
     return 'partial'
-  return report.read || report.doubt || report.possible.length > 0 || uncheckedProblems(report).length > 0 ? 'look' : 'clear'
+  if (needsLook(report) || report.checks?.state === 'failed')
+    return 'look'
+  return report.checks?.state === 'running' ? 'running' : 'clear'
+}
+
+/** Something in the change itself, apart from its checks. */
+function needsLook(report: ReviewReport): boolean {
+  return Boolean(report.read || report.doubt) || report.possible.length > 0 || uncheckedProblems(report).length > 0
 }
 
 function uncheckedProblems(report: ReviewReport): StoredProblem[] {
@@ -76,9 +93,9 @@ function sentence(text: string): string {
 }
 
 /** Keeps the first sentences whole. A person reads two, and the rest is in the log. */
-function brief(text: string, words = 45): string {
+function brief(text: string, words = 45, sentences = 3): string {
   let kept = ''
-  for (const part of sentence(text).split(/(?<=[.!?])\s+(?=[\p{Lu}`[(])/u).slice(0, 3)) {
+  for (const part of sentence(text).split(/(?<=[.!?])\s+(?=[\p{Lu}`[(])/u).slice(0, sentences)) {
     if (kept && `${kept} ${part}`.split(' ').length > words)
       break
     kept = kept ? `${kept} ${part}` : part
@@ -107,6 +124,11 @@ export function reviewHeadline(report: ReviewReport): string {
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
+  const result = fixed ? 'No problems left' : 'No problems found'
+  if (report.checks?.state === 'failed')
+    return `${result}, but a check failed.`
+  if (report.checks?.state === 'running')
+    return `${result} so far. ${CHECKS_RUNNING}`
   return fixed ? 'Fixed. No problems left.' : 'No problems found.'
 }
 
@@ -123,22 +145,34 @@ function isNote(problem: StoredProblem): boolean {
   return problem.severity === 'medium' || problem.severity === 'low'
 }
 
+/** Names the check that failed. A person opens it next. */
+export function describeFailedCheck({ checks }: ReviewReport): string {
+  if (checks?.state !== 'failed')
+    return ''
+  // Whoever writes the workflow chooses the name. In a code span it cannot mention or link anything.
+  const clean = checks.name?.replaceAll(/[[\]()`<>@\p{Cc}]/gu, '').trim()
+  const name = clean ? `\`${clean.slice(0, 80)}\`` : 'A check'
+  return `${checks.url ? `[${name}](${checks.url})` : name} failed on this commit.`
+}
+
 /** `at` names the commit or the base. A person's own edits have neither. */
 export function describeCoverage(report: ReviewReport, at?: string): string {
-  const { files, partial, checksFailed, linesOnly, unreadable = [] } = report
+  const { files, partial, linesOnly, unreadable = [] } = report
   const read = partial
-    ? `Covers part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
-    : unreadable.length > 0
-      ? `Covers ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
-      : at === undefined ? 'Covers your uncommitted changes.' : `Covers ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
+    ? `Read part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
+    : linesOnly
+      ? `Read only the changed lines of ${plural(files, 'file')}${at ?? ''}.`
+      : unreadable.length > 0
+        ? `Read ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
+        : at === undefined ? 'Read your uncommitted changes.' : `Read ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
   const left = [...partial?.omittedFiles ?? [], ...unreadable]
   const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
-    linesOnly && 'It read the changed lines, not the whole files.',
-    checksFailed && 'A check failed on this commit.',
-    'Your tests were not run.',
+    report.checks === undefined && 'Tests not run.',
+    report.checks?.state === 'passed' && 'Checks passed.',
+    report.checks?.state === 'running' && reviewOutcome(report) !== 'running' && CHECKS_RUNNING,
   ].filter(Boolean).join(' ')
 }
 
@@ -161,7 +195,7 @@ export function renderReviewLabel({ agent, runUrl, policyUrl, brand, footer }: R
   ].filter(Boolean).join(' · ')}</sub>`
 }
 
-const DOTS: Record<ReviewOutcome, string> = { clear: '🟢', look: '🟡', partial: '🟡', problems: '🔴' }
+const DOTS: Record<ReviewOutcome, string> = { clear: '🟢', running: '🟡', look: '🟡', partial: '🟡', problems: '🔴' }
 
 /** Everything below the hidden lines. `room` is what they leave of GitHub's limit. */
 export function renderReview(report: ReviewReport, label: string, options: { labelFirst?: boolean, room?: number } = {}): string {
@@ -171,7 +205,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const earlier = report.earlier ?? []
   const fixedLine = (problem: StoredProblem) => `~~${sentence(problem.summary)}~~ Fixed${here}.`
   const oldNotes = earlier.filter(problem => isNote(problem) && (problem.state !== 'fixed' || problem.commit === report.headSha))
-  const change = report.change ? brief(report.change) : ''
+  const change = report.change ? brief(report.change, 35, 2) : ''
   // Next to a real problem, an uncertain one is only a note. It must still show.
   const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
   const fileFirst = outcome === 'look' && !report.doubt && report.possible.length === 0 && uncheckedProblems(report).length === 0
@@ -194,6 +228,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.suggestUpdate && UPDATE_HINT,
       readLine,
+      describeFailedCheck(report),
       report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
       [change && `**This change:** ${change}`, describeCoverage(report, here)].filter(Boolean).join('  \n'),

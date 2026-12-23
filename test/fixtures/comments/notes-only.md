@@ -1,7 +1,7 @@
 🟢 **No problems found.**
 
 **This change:** Reviews now come from one GitHub App with the Pulld name and logo.  
-Covers all 27 changed files at [`96dd35d`](https://github.com/harlan-zw/pulld/commit/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9). Your tests were not run.
+Read all 27 changed files at [`96dd35d`](https://github.com/harlan-zw/pulld/commit/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9). Tests not run.
 
 <details><summary>4 optional notes</summary>
 

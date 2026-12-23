@@ -203,7 +203,7 @@ describe('local-first pulld review execution and security hardening', () => {
 
     const text = stdout.join('')
     expect(text).toMatch(/^Fix 1 problem before you push\.\n/)
-    expect(text).toMatch(/changed files? since main at [a-f\d]{7}\./)
+    expect(text).toMatch(/files? since main at [a-f\d]{7}\./)
     expect(text).toContain('Token expiry is not checked')
   })
 
@@ -420,7 +420,7 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(localUnverified.value.usage).toEqual({ inputTokens: 22, outputTokens: 12, costUsd: 0.03 })
       expect(localUnverified.value.ciStatus).toBe('missing')
       expect(localUnverified.value.context).toBe('diff_only')
-      expect(formatLocalReviewTerminalOutput(localUnverified.value).replaceAll(/\s+/g, ' ')).toContain('It read the changed lines, not the whole files.')
+      expect(formatLocalReviewTerminalOutput(localUnverified.value).replaceAll(/\s+/g, ' ')).toContain('Read only the changed lines of ')
       expect(localUnverified.value.verdict).toBe('review')
       expect(readReviewResult(localUnverified.value.renderedMarkdown)?.result).toBe('review')
       expect(readReviewResult(localUnverified.value.renderedMarkdown)).toBeDefined()

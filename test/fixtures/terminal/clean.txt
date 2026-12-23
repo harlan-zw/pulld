@@ -1,4 +1,4 @@
 No problems found.
 
 You changed code but no test file.
-Covers your uncommitted changes. Your tests were not run.
+Read your uncommitted changes. Tests not run.

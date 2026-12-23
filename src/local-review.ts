@@ -1,6 +1,6 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
 import type { CommitSource } from './commit-download.ts'
-import type { ReviewOutcome, ReviewReport } from './core/render.ts'
+import type { ReportedChecks, ReviewOutcome, ReviewReport } from './core/render.ts'
 import type { TerminalReview } from './core/terminal.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
@@ -35,6 +35,7 @@ import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
+import { reportChecks } from './core/checks.ts'
 import { agentName, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
 import { openProblems, PRIOR_CHECK_INSTRUCTION, priorFindingContext, settleProblems } from './core/settle.ts'
@@ -928,10 +929,10 @@ async function fetchPrCiStatusViaGh(
   headSha: string,
   mergeCommitSha?: string,
   hostname?: string,
-): Promise<CiEvidenceStatus> {
-  const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
+): Promise<{ status: CiEvidenceStatus, checks: ReportedChecks | undefined }> {
+  const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: (HeadCheckRunInput & { url?: string })[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
-    const checkRuns: HeadCheckRunInput[] = []
+    const checkRuns: (HeadCheckRunInput & { url?: string })[] = []
     let complete = true
     let totalRawRuns = 0
     let expectedTotal: number | undefined
@@ -972,6 +973,7 @@ async function fetchPrCiStatusViaGh(
           status: typeof run.status === 'string' ? run.status : '',
           conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
           appId: parseRequiredAppId(appObj?.id) ?? null,
+          ...(typeof run.html_url === 'string' ? { url: run.html_url } : {}),
         })
       }
 
@@ -989,9 +991,9 @@ async function fetchPrCiStatusViaGh(
     return { checkRuns, complete }
   }
 
-  const readCommitStatuses = async (commitSha: string): Promise<{ commitStatuses: HeadCommitStatusInput[], complete: boolean }> => {
+  const readCommitStatuses = async (commitSha: string): Promise<{ commitStatuses: (HeadCommitStatusInput & { url?: string })[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
-    const commitStatuses: HeadCommitStatusInput[] = []
+    const commitStatuses: (HeadCommitStatusInput & { url?: string })[] = []
     let complete = true
     let totalRawStatuses = 0
     let expectedTotal: number | undefined
@@ -1026,7 +1028,7 @@ async function fetchPrCiStatusViaGh(
         const st = githubObject(rawStatus)
         if (!st || typeof st.context !== 'string' || typeof st.state !== 'string')
           continue
-        commitStatuses.push({ context: st.context, state: st.state })
+        commitStatuses.push({ context: st.context, state: st.state, ...(typeof st.target_url === 'string' ? { url: st.target_url } : {}) })
       }
 
       if (statuses.length < CI_API_PAGE_SIZE || (expectedTotal !== undefined && totalRawStatuses >= expectedTotal))
@@ -1044,8 +1046,8 @@ async function fetchPrCiStatusViaGh(
   }
 
   const readCommitEvidence = async (commitSha: string): Promise<{
-    checkRuns: HeadCheckRunInput[]
-    commitStatuses: HeadCommitStatusInput[]
+    checkRuns: (HeadCheckRunInput & { url?: string })[]
+    commitStatuses: (HeadCommitStatusInput & { url?: string })[]
     readComplete: boolean
   }> => {
     const [checkRunsRead, statusesRead] = await Promise.all([
@@ -1085,14 +1087,13 @@ async function fetchPrCiStatusViaGh(
     requiredContexts,
     excludePulld: false,
   })
+  const answer = (status: CiEvidenceStatus) => ({ status, checks: reportChecks(status, chosenEvidence) })
   if (assessment.status === 'failed')
-    return 'failing'
+    return answer('failing')
   // Without a valid GitHub test-merge commit, Ready cannot be proven even if head.sha passed.
   if (!validMergeSha || !readComplete || requiredContexts._tag === 'Unknown')
-    return 'missing'
-  if (assessment.status === 'passed')
-    return 'passing'
-  return 'pending'
+    return answer('missing')
+  return answer(assessment.status === 'passed' ? 'passing' : 'pending')
 }
 
 function isRepoPulldConfigPath(relPath: string): boolean {
@@ -1443,6 +1444,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
+  let checks: ReportedChecks | undefined
   let readBaseFile: BaseFileReader
   let pullRequestUrl: string | undefined
 
@@ -1616,7 +1618,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
     pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
-    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
+    const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
+    ciStatus = ci.status
+    checks = ci.checks
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
   }
@@ -2264,7 +2268,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || advisoryRisk
     || isFork
 
-  if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
+  if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker || checks?.state === 'running')) {
     const verifyPrRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     movedReason = `Could not check PR #${prNumber} again after the review.`
     if (verifyPrRes._tag === 'Ok' && verifyPrRes.value.exitCode === 0) {
@@ -2314,8 +2318,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             stalePrReason = `PR #${prNumber} is still a draft.`
           else if (liveHasMergeConflicts || prHasMergeConflicts)
             stalePrReason = `PR #${prNumber} has merge conflicts.`
-          if (!hasNonCiBlocker)
-            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+          if (!hasNonCiBlocker || checks?.state === 'running') {
+            const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+            checks = ci.checks
+            // With another reason to hold the merge, this second look is only for the text.
+            if (!hasNonCiBlocker)
+              ciStatus = ci.status
+          }
         }
       }
     }
@@ -2479,7 +2488,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       diffText: sanitizedDiff,
       ...(unread ? { partial: unread } : {}),
       ...(context === 'diff_only' ? { linesOnly: true } : {}),
-      checks: ciStatus,
+      ...(checks ? { checks } : {}),
+      ...(safePrTitle ? { title: safePrTitle } : {}),
       ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
     })
     const { header } = canonicalReview({

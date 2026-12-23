@@ -104,17 +104,68 @@ describe('review --pr --post', () => {
     expect(readReviewResult(posted!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: BUG.summary }] })
   })
 
-  it('says that it found nothing, and still never stores Ready while a check runs', async () => {
-    const checks = github.state.api[`repos/acme/app/commits/${github.headSha}/check-runs?per_page=100`] as { check_runs: object[] }
-    checks.check_runs = [{ name: 'CI / test', status: 'in_progress', conclusion: null }]
-    await github.save()
-    const { comments: [posted], out } = await post()
-    expect(posted!.body).toContain('🟢 **No problems found.**')
-    expect(posted!.body).toContain('Your tests were not run.')
-    expect(readReviewResult(posted!.body)?.result).toBe('review')
-    expect(out).toMatch(/^No problems found\.\n/)
-    const json = JSON.parse((await post([], { args: ['--pr', '7', '--json'] })).out)
-    expect(json).toMatchObject({ outcome: 'clear', verdict: 'review', report: { problems: [] } })
+  describe('the checks on the commit', () => {
+    const withChecks = async (runs: object[]) => {
+      (github.state.api[`repos/acme/app/commits/${github.headSha}/check-runs?per_page=100`] as { total_count: number, check_runs: object[] }) = { total_count: runs.length, check_runs: runs }
+      await github.save()
+      const { comments: [posted], out } = await post()
+      const json = JSON.parse((await post([], { args: ['--pr', '7', '--json'] })).out) as { outcome: string }
+      return { body: posted!.body, out, outcome: json.outcome, stored: readReviewResult(posted!.body)?.result }
+    }
+
+    it('claims a pass only after it read one', async () => {
+      const { body, out, outcome, stored } = await withChecks([{ name: 'CI / test', status: 'completed', conclusion: 'success' }])
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(body).toContain('Checks passed.')
+      expect(out).toMatch(/^No problems found\.\n/)
+      expect([outcome, stored]).toEqual(['clear', 'ready'])
+    })
+
+    it('names a failed check and links it', async () => {
+      const { body, out, outcome, stored } = await withChecks([
+        { name: 'lint', status: 'completed', conclusion: 'success' },
+        { name: 'CI / test', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/acme/app/actions/runs/1/job/2' },
+      ])
+      expect(body).toContain('🟡 **No problems found, but a check failed.**')
+      expect(body).toContain('[`CI / test`](https://github.com/acme/app/actions/runs/1/job/2) failed on this commit.')
+      expect(out).toContain('CI / test failed on this commit.\n  https://github.com/acme/app/actions/runs/1/job/2')
+      expect([outcome, stored]).toEqual(['look', 'review'])
+    })
+
+    it('says that a check still runs, and never stores Ready', async () => {
+      const { body, outcome, stored } = await withChecks([{ name: 'CI / test', status: 'in_progress', conclusion: null }])
+      expect(body).toContain('🟡 **No problems found so far. Checks are still running.**')
+      expect([outcome, stored]).toEqual(['running', 'review'])
+    })
+
+    it('looks again after the review, so that "still running" is not old news', async () => {
+      const path = `repos/acme/app/commits/${github.headSha}/check-runs?per_page=100`
+      github.state.api[path] = { total_count: 1, check_runs: [{ name: 'CI / test', status: 'in_progress', conclusion: null }] }
+      await github.save()
+      const { comments: [posted] } = await post([BUG], {
+        during: async () => {
+          github.state.api[path] = { total_count: 1, check_runs: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }] }
+          await github.save()
+        },
+      })
+      expect(posted!.body).toContain('Checks passed.')
+      expect(posted!.body).not.toContain('still running')
+      expect(readReviewResult(posted!.body)?.result).toBe('blocked')
+    })
+
+    it('does not wait for checks that do not exist', async () => {
+      const { body, outcome, stored } = await withChecks([])
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(body).toContain('Tests not run.')
+      expect(body).not.toMatch(/still running|Checks passed/)
+      expect([outcome, stored]).toEqual(['clear', 'review'])
+    })
+
+    it('keeps a hostile check name out of the link', async () => {
+      const { body } = await withChecks([{ name: 'x](https://evil.example) @team <b>', status: 'completed', conclusion: 'failure', html_url: 'javascript:alert(1)' }])
+      expect(body).not.toMatch(/javascript:|\]\(https:\/\/evil|<b>|@team/)
+      expect(body).toContain('failed on this commit.')
+    })
   })
 
   it('keeps one comment, edits it in place, and never touches the words of a person', async () => {
