@@ -16,6 +16,12 @@ export interface WorkspaceGitBaseline {
   readonly baseSha: string
 }
 
+/**
+ * - `keychain`: Claude Code asks Apple's `security` program for the login that it saved there.
+ * - `token`: the person made a token with `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN.
+ */
+export type MacLogin = 'keychain' | 'token'
+
 export interface DriverSandboxPaths {
   /** Writable workspace directory containing the unpacked stripped snapshot. */
   workspaceDir: string
@@ -27,6 +33,12 @@ export interface DriverSandboxPaths {
   gitBaseline?: WorkspaceGitBaseline
   /** Optional path to a generated PreToolUse / path-guard hook or settings JSON. */
   guardScriptPath?: string
+  /** Node.js program that runs the guard inside the sandbox. `node` means the one in a Docker image. */
+  guardNodePath?: string
+  /** The person's own login file, when it is mounted. The agent's tools must never read it. */
+  loginFile?: string
+  /** How Claude Code finds the person's own login on macOS. The agent's tools must never reach it. */
+  macLogin?: MacLogin
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */
@@ -58,6 +70,8 @@ export interface DriverRunContext {
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void
+  /** Set by a route that reads the mark of a partial review. Others refuse a review that we cannot read in full. */
+  allowPartialReview?: boolean
 }
 
 export interface DriverTurnResult {
@@ -86,6 +100,8 @@ export interface AgentDriver {
   readonly id: ConcreteAgentBackend
   probe: (signal?: AbortSignal) => Promise<DaemonDriverStatus>
   run: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
+  /** The provider's own code review, when it has one. It ignores our prompts and returns one `post_review`. */
+  review?: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
   resume: (
     ctx: DriverRunContext,
     sessionId: string,

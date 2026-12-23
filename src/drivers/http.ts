@@ -2,13 +2,11 @@ import type { DaemonDriverStatus, SafeOutputType } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { randomUUID } from 'node:crypto'
-import { lstat, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { validateGuardPath } from '../sandbox.ts'
-import { redactSecrets, scrubProposal } from '../scrubber.ts'
+import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt } from './proposals.ts'
+import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
 export interface HttpDriverOptions {
   baseUrl?: string
@@ -29,28 +27,6 @@ const PROBE_TIMEOUT_MS = 5_000
 const MAX_HTTP_WORKSPACE_CONTEXT_CHARS = 120_000
 const MAX_HTTP_CONTEXT_JSON_CHARS = 16_000
 const MAX_HTTP_PATCH_CHARS = 64_000
-
-async function readSafeWorkspaceTextFile(
-  workspaceDir: string,
-  relPath: string,
-  maxChars?: number,
-): Promise<string | null> {
-  if (!validateGuardPath(workspaceDir, relPath))
-    return null
-  const fullPath = join(workspaceDir, relPath)
-  const info = await lstat(fullPath).catch(() => null)
-  if (!info || info.isSymbolicLink() || !info.isFile())
-    return null
-  const buf = await readFile(fullPath).catch(() => null)
-  if (!buf || buf.includes(0))
-    return null
-  const text = buf.toString('utf8')
-  if (text.trim().length === 0)
-    return null
-  if (maxChars === undefined || text.length <= maxChars)
-    return text
-  return `${text.slice(0, maxChars)}\n...[truncated]`
-}
 
 async function buildHttpWorkspaceContext(
   workspaceDir: string,
@@ -175,13 +151,12 @@ function collectHttpSecretVariants(apiKey: string | undefined, baseUrl?: string)
   return [...variants].sort((a, b) => b.length - a.length)
 }
 
+function hideVariants(text: string, secretVariants: readonly string[]): string {
+  return secretVariants.reduce((out, variant) => variant ? out.replaceAll(variant, '[REDACTED_SECRET]') : out, text)
+}
+
 function redactHttpText(text: string, secretVariants: readonly string[]): string {
-  let out = redactSecrets(text, secretVariants.length > 0 ? { privateDetails: secretVariants } : {})
-  for (const variant of secretVariants) {
-    if (variant.length > 0 && out.includes(variant))
-      out = out.split(variant).join('[REDACTED_SECRET]')
-  }
-  return out
+  return hideVariants(redactSecrets(text, secretVariants.length > 0 ? { privateDetails: secretVariants } : {}), secretVariants)
 }
 
 function truncateSummary(text: string, secretVariants: readonly string[]): string {
@@ -304,16 +279,16 @@ function extractErrorMessage(bodyText: string, secretVariants: readonly string[]
 
 function classifyHttpErrorStatus(
   status: number,
-  diagnostic: string,
+  bodyText: string,
   secretVariants: readonly string[],
 ): Result<never, TaskFailure> {
-  const clean = redactHttpText(diagnostic, secretVariants).trim()
+  const clean = extractErrorMessage(bodyText, secretVariants)
   if (isContentPolicyRefusal(clean))
     return err({ _tag: 'ContentPolicy', message: 'HTTP agent provider refused the request under its content policy.' })
   if (status === 401 || status === 403)
     return err({ _tag: 'Authorization', message: `HTTP agent provider rejected credentials (HTTP ${status}). Check PULLD_HTTP_API_KEY.` })
   if (status === 429)
-    return err({ _tag: 'Capacity', message: 'HTTP agent provider hit a rate limit (HTTP 429). Retry later.' })
+    return err({ _tag: 'Capacity', message: 'HTTP agent provider hit a rate limit (HTTP 429). Retry later.', ...(isMinuteLimit(bodyText) ? {} : { limitConfirmed: true }) })
   if (status >= 500 || status === 408)
     return err({ _tag: 'Transient', message: `HTTP agent provider returned HTTP ${status}${clean ? `: ${clean}` : '.'}` })
   if (status === 400 || status === 404 || status === 422)
@@ -399,7 +374,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         if (ctx.signal.aborted)
           return err<TaskFailure>({ _tag: 'Permanent', message: 'HTTP turn was cancelled.' })
         if (timeoutSignal.aborted)
-          return err<TaskFailure>({ _tag: 'Transient', message: 'HTTP turn timed out.' })
+          return err<TaskFailure>({ _tag: 'Transient', outOfTime: true, message: 'HTTP turn timed out.' })
         const message = error instanceof Error ? error.message : String(error)
         return err<TaskFailure>({ _tag: 'Transient', message: `HTTP provider request failed: ${redactHttpText(message, secretVariants)}` })
       })
@@ -409,7 +384,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
     const response = responseRes.value
     const bodyText = await response.text().catch(() => '')
     if (!response.ok)
-      return classifyHttpErrorStatus(response.status, extractErrorMessage(bodyText, secretVariants), secretVariants)
+      return classifyHttpErrorStatus(response.status, bodyText, secretVariants)
 
     let parsed: unknown
     try {
@@ -434,7 +409,8 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     const messageObj = isPlainObject(firstChoice.message) ? firstChoice.message : null
     const rawFinalText = (messageObj ? extractMessageContent(messageObj) : '').trim()
-    const finalText = redactHttpText(rawFinalText, secretVariants)
+    // Only the key of this driver goes here. The daemon and the local review clean each text of the review later.
+    const finalText = hideVariants(rawFinalText, secretVariants)
 
     if (finalText.length > 0) {
       ctx.onEvent({
@@ -446,10 +422,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     rememberSession(sessionId, [...messages, { role: 'assistant', content: finalText }])
 
-    const extractedProposals = await extractDriverTurnProposals(ctx, finalText)
-    const proposals = secretVariants.length > 0
-      ? extractedProposals.map(proposal => scrubProposal(proposal, { privateDetails: secretVariants }))
-      : extractedProposals
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
       sessionId,

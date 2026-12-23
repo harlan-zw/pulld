@@ -1,0 +1,15 @@
+{
+  "name": "pulldemon",
+  "description": "Pull request tools from Pulldemon.",
+  "owner": {
+    "name": "Harlan Wilton",
+    "url": "https://github.com/harlan-zw"
+  },
+  "plugins": [
+    {
+      "name": "pulldemon",
+      "source": "./plugins/pulldemon",
+      "category": "code-review"
+    }
+  ]
+}

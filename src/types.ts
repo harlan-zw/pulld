@@ -65,6 +65,10 @@ export interface TaskFailure {
   _tag: 'Configuration' | 'Authorization' | 'Transient' | 'Capacity' | 'ContentPolicy' | 'Permanent'
   message: string
   retryAt?: string
+  /** The provider itself reported the limit in its own error data. Words in a log prove nothing. */
+  limitConfirmed?: true
+  /** The review used its whole time. A new try on the same change can use as much again. */
+  outOfTime?: true
   usage?: Usage
   unsafeState?: boolean
 }

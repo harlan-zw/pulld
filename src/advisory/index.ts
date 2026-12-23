@@ -162,6 +162,18 @@ export function evaluatePrForkTrust(options: {
 
 export type ExecutionPlane = 'plane1' | 'plane2'
 
+/** Who wrote an issue or pull request, in GitHub's own fields. */
+export interface Authored {
+  user?: Record<string, unknown>
+  author_association?: string
+}
+
+function authored(item: Record<string, unknown>): Authored {
+  const user = asObj(item.user)
+  const association = asNonEmptyString(item.author_association)
+  return { ...(user ? { user } : {}), ...(association ? { author_association: association } : {}) }
+}
+
 export type ClassifiedWebhookEvent
   = | { _tag: 'Ignore', reason: string }
     | {
@@ -178,6 +190,8 @@ export type ClassifiedWebhookEvent
       allowedOutputs: SafeOutputType[]
       fullReview: boolean
       actor?: string
+      /** The pull request as GitHub sent it. Set when a push or a new pull request starts the review. */
+      authored?: Authored
       installationId?: number
     }
     | {
@@ -235,6 +249,7 @@ export type ClassifiedWebhookEvent
       action: 'opened' | 'labeled'
       labelName?: string
       actor: string
+      authored: Authored
       plane: ExecutionPlane
       installationId?: number
     }
@@ -435,6 +450,7 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
         allowedOutputs: forkTrust.allowedOutputs,
         fullReview: action === 'opened' || action === 'reopened' || action === 'ready_for_review',
         ...(actor !== undefined ? { actor } : {}),
+        authored: authored(pr),
       }
     }
 
@@ -571,13 +587,14 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
           body,
           action: 'opened',
           actor,
+          authored: authored(issue),
           plane: 'plane1',
         }
       }
 
       if (action === 'labeled') {
         const labelName = asNonEmptyString(asObj(payload.label)?.name)
-        if (labelName !== 'pulld:implement' && labelName !== 'ready')
+        if (labelName !== 'pulld:triage' && labelName !== 'pulld:implement' && labelName !== 'ready')
           return { _tag: 'Ignore', reason: `Ignored issue label "${labelName ?? ''}".` }
         return {
           _tag: 'TriageIssue',
@@ -588,7 +605,8 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
           action: 'labeled',
           labelName,
           actor,
-          plane: 'plane2',
+          authored: authored(issue),
+          plane: labelName === 'pulld:triage' ? 'plane1' : 'plane2',
         }
       }
 
