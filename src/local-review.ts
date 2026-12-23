@@ -2275,9 +2275,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const sanitizeFindings = (rawFindings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] =>
     rawFindings.map(finding => ({
       ...finding,
-      summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
-      proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
-      ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
+      summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body', repository }),
+      proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body', repository }),
+      ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body', repository }) } : {}),
       // The posted comment also holds an encoded copy, which no later step can clean.
       ...(options.post && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
     }))
@@ -2342,7 +2342,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
     const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
     if (reason) {
-      unreadReasons.push(neutralizeGitHubMarkdown(reason, { mode: 'pr-body' }))
+      unreadReasons.push(neutralizeGitHubMarkdown(reason, { mode: 'pr-body', repository }))
       options.onLog?.(`[pulld] Partial review: ${reason}`)
     }
     return review
@@ -2442,7 +2442,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const followUpCount = findings.filter(isListedFollowUpFinding).length
   const advisoryRisk = hasAdvisoryFindingRisk(findings)
   const summaryNote = scrubbedProposal.body.trim()
-    ? neutralizeGitHubMarkdown(scrubbedProposal.body.trim(), { mode: 'pr-body' })
+    ? neutralizeGitHubMarkdown(scrubbedProposal.body.trim(), { mode: 'pr-body', repository })
     : ''
 
   // Evaluate repository classifier evidence gate (enforce requires structured classification).

@@ -24,7 +24,7 @@ export interface NeutralizeGitHubMarkdownOptions {
    * Optional `owner/repo` slug used to canonicalize local `#N` and qualified `owner/repo#N`
    * issue references when comparing against `allowedClosingRefs`.
    */
-  repository?: string
+  repository?: string | undefined
   /**
    * Optional strict HTML comment patterns (e.g. validated automation cooldown/cursor markers in
    * `upsert_issue`) that must remain intact while all other raw `<!--` openers are defused.
@@ -499,18 +499,17 @@ export function neutralizeGitHubMarkdown(
     return text
 
   const commentMode = options.mode === 'comment'
-  let protectedCodeSpans: Span[] = []
-  if (commentMode) {
-    const fences = findFencedBlocks(text, options.startsLine ?? true)
-    if (fences !== null) {
-      const inlineSpans = findInlineCodeSpans(text, fences)
-      protectedCodeSpans = [...fences, ...inlineSpans]
-    }
-  }
+  const fences = findFencedBlocks(text, options.startsLine ?? true)
+  const codeSpans: Span[] = fences === null ? [] : [...fences, ...findInlineCodeSpans(text, fences)]
+  const protectedCodeSpans = commentMode ? codeSpans : []
 
   const urlSpans = collectPatternSpans(text, URL_PATTERN)
   const emailSpans = collectPatternSpans(text, EMAIL_PATTERN)
+  // A team has the same shape as a package, and GitHub reaches a team only from its own organization.
+  // Inside code it is a package, and a person copies it.
+  const teams = options.repository ? `@${options.repository.split('/')[0]!.toLowerCase()}/` : undefined
   const scopedPackageSpans = collectPatternSpans(text, SCOPED_NPM_PATTERN)
+    .filter(([start]) => teams === undefined || inSpans(start, codeSpans) || !text.slice(start, start + teams.length).toLowerCase().startsWith(teams))
 
   const insertAt = new Set<number>()
 
