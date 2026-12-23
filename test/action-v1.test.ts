@@ -5289,6 +5289,10 @@ describe('pulld action v1', () => {
     const [cleanReview, ...rest] = cleanProposals
     const answeredRun = await runScenario({ files: containedFiles, gqlMode: 'ok', earlier, proposals: [{ ...cleanReview, priorChecks: [{ id: findingFingerprint(blocker), answer: 'gone' }] } as SafeOutputProposal, ...rest] })
     expect(answeredRun.gqlAutoMergeCalls).toBe(1)
+    // A second pass that still sees it stops the merge again.
+    const carefulRun = await runScenario({ files: containedFiles, gqlMode: 'ok', earlier, proposals: [cleanReview!, { ...cleanReview, priorChecks: [{ id: findingFingerprint(blocker), answer: 'still there' }] } as SafeOutputProposal, ...rest] })
+    expect(carefulRun.gqlAutoMergeCalls).toBe(0)
+    expect(readReviewResult(carefulRun.patchedComments.at(-1)!)?.result).toBe('blocked')
   })
 
   it('forces draft: true and prepends warning on propose_patch when issue-to-PR drift guard triggers DemoteToSpec', async () => {

@@ -39,9 +39,9 @@ function similarWords(problem: StoredProblem, finding: ReviewFindingProposal): b
   return shared >= 2 && shared / short.size >= 0.75
 }
 
-/** A new finding that may be the old problem. It makes a "gone" doubtful. A small remark beside a fix does not. */
+/** A new finding that may be the old problem makes a "gone" doubtful. A smaller remark beside a repaired line does not. */
 function castsDoubt(problem: StoredProblem, finding: ReviewFindingProposal): boolean {
-  return finding.severity !== 'low' && (isNearby(problem, finding) || similarWords(problem, finding))
+  return similarWords(problem, finding) || (isNearby(problem, finding) && (isBlockingFinding(finding) || !isBlockingFinding(problem)))
 }
 
 const CARE = ['still there', 'cannot tell', 'gone'] as const

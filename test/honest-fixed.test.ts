@@ -264,7 +264,7 @@ describe('an earlier problem after a new push', () => {
     ['a small finding is raised two lines away', [{ ...note, path: 'src/login.ts', line: 44, severity: 'low', confidence: 70, summary: 'Rename this variable' }], [{ id, answer: 'still there' }]],
     ['the reviewer cannot tell, beside a new finding', [{ ...note, path: 'src/login.ts', line: 44 }], [{ id, answer: 'cannot tell' }]],
     ['the answers disagree', [], [{ id, answer: 'gone' }, { id, answer: 'still there' }]],
-    ['a finding in the same place says it in other words', [{ ...note, path: 'src/login.ts', line: 44, summary: 'The log still holds a secret' }], [{ id, answer: 'gone' }]],
+    ['a finding in the same place says it in other words', [{ ...blocker, line: 44, summary: 'The log still holds a secret' }], [{ id, answer: 'gone' }]],
   ])('keeps the blocker when %s', async (_name, raised, checks) => {
     const pr = pullRequest()
     await pr.review([blocker])
@@ -318,6 +318,14 @@ describe('an earlier problem after a new push', () => {
     const { comment, result } = await pr.review([{ ...blocker, ...change }], [{ id, answer: 'gone' }])
     expect(result).toBe('blocked')
     expect(comment).not.toMatch(/\bfixed\b/i)
+  })
+
+  it('believes a "gone" when only a small note is raised beside the repaired line', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    const { result, comment } = await pr.review([{ ...note, path: 'src/login.ts', line: 44 }], [{ id, answer: 'gone' }])
+    expect(result).toBe('ready')
+    expect(comment).toContain('- Fixed · The token is written to the log')
   })
 
   it('gives a new problem beside a fixed one its own id and its own thread', async () => {
