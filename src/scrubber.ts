@@ -83,7 +83,7 @@ export function proxyLogins(env: NodeJS.ProcessEnv): string[] {
   return [...new Set(logins)]
 }
 
-const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage):[^>]*-->/gi
+const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):[^>]*-->/gi
 
 function stripStateMarkers(input: string): string {
   let out = input

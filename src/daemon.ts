@@ -40,7 +40,8 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
-import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
+import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
+import { isPartialReview } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -1475,6 +1476,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     return false
   }
 
+  /** OpenCode refuses a job without a usable model, so another program should get it. */
+  const lacksModel = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
+    if (id !== 'opencode')
+      return false
+    const inSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
+    const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
+    return openCodeModelRemedy(model, job.trustTier === 'trusted' && !inSandbox) !== undefined
+  }
+
   const orderedCandidateIds = (
     driverOrderOverride?: readonly ConcreteAgentBackend[],
     ignoreDefaultAgent = false,
@@ -1596,9 +1606,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       return byId.get(preferred)!
     }
 
-    const readyCandidates = candidates.filter(
+    const ready = candidates.filter(
       id => !excludeIds?.has(id) && !isDriverBlockedForJob(id, job) && byId.has(id) && isReady(id),
     )
+    const usable = ready.filter(id => !lacksModel(id, job))
+    // When only an OpenCode without a model is left, start it for a new job, because its message says what to set.
+    const readyCandidates = usable.length > 0 || excludeIds ? usable : ready
     if (readyCandidates.length === 0)
       return null
 
@@ -2297,8 +2310,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const workspaceDiff = await ensureWorkspaceDiff()
           if (workspaceDiff) {
             const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo })
-            if (reparsed._tag === 'Extracted' && reparsed.proposals.length > effectiveProposals.length) {
-              effectiveProposals = reparsed.proposals
+            // Only the patch was missing. The review was already checked, so never replace it with the raw one.
+            const patches = reparsed._tag === 'Extracted' ? reparsed.proposals.filter(p => p.type === 'propose_patch') : []
+            const isPartial = effectiveProposals.some(p => p.type === 'post_review' && isPartialReview(p.findings))
+            if (reparsed._tag === 'Extracted' && patches.length > 0 && !isPartial) {
+              effectiveProposals = [...effectiveProposals, ...patches]
               if (reparsed.rejectedReasons && reparsed.rejectedReasons.length > 0) {
                 const warning = `Dropped ${reparsed.rejectedReasons.length} invalid proposal(s): ${reparsed.rejectedReasons.join('; ')}`
                 log(warning)

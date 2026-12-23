@@ -168,6 +168,12 @@ describe('an OpenCode job that cannot see the settings of the person', () => {
     expect(await readdir(root)).not.toContain('start.json')
   })
 
+  it('does not start with a model that has no provider', async () => {
+    await install('opencode', 'Fine.')
+    await expect(run(driver(), 'trusted', 'gpt-5.5')).rejects.toThrow('several providers can offer the same model')
+    expect(await readdir(root)).not.toContain('start.json')
+  })
+
   it('uses PULLD_OPENCODE_MODEL', async () => {
     await install('opencode', 'Fine.')
     const { start } = await run(driver({ PULLD_OPENCODE_MODEL: 'anthropic/claude-opus-5-5' }), 'untrusted', noModel)

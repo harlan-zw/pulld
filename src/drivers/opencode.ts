@@ -6,6 +6,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
+import { openCodeModelRemedy } from '../model-tier.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
@@ -207,8 +208,10 @@ function mergeUsage(prev: Usage | undefined, next: Usage): Usage {
   }
 }
 
-function classifyOpenCodeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limitConfirmed)
+    return err({ _tag: 'Capacity', message: 'OpenCode reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'OpenCode refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
@@ -288,12 +291,10 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       return err({ _tag: 'Permanent', message: 'OpenCode turn was cancelled before starting.' })
 
     const model = (ctx.model ?? ctx.job.model ?? baseEnv.PULLD_OPENCODE_MODEL)?.trim()
-    // Without its settings, OpenCode would pick a provider that nobody chose, and send it the code.
-    if (!model && !seesOwnSettings(ctx)) {
-      return err({
-        _tag: 'Configuration',
-        message: 'OpenCode was not started, because this job does not use your OpenCode settings and names no model. Set PULLD_OPENCODE_MODEL to a provider and model, such as "anthropic/claude-opus-5-5", then try again.',
-      })
+    const remedy = openCodeModelRemedy(model, seesOwnSettings(ctx))
+    if (remedy) {
+      const cause = model ? '' : ', because this job does not use your OpenCode settings and names no model'
+      return err({ _tag: 'Configuration', message: `OpenCode was not started${cause}. ${remedy}` })
     }
     const args: string[] = ['run', '--standalone', '--format', 'json']
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
@@ -323,6 +324,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     let usage: Usage | undefined
     let isError = false
     const textChunks: string[] = []
+    let limitConfirmed = false
     const errorLines: string[] = []
 
     const handleNdjsonLine = (rawLine: string): void => {
@@ -401,6 +403,8 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
                 : ''
         if (message.trim().length > 0)
           errorLines.push(message.trim())
+        // OpenCode calls a used-up plan `provider.quota`. A request that is too large, or too many in one minute, has another type.
+        limitConfirmed = isPlainObject(parsed.error) && parsed.error.type === 'provider.quota' && parsed.error.status === 429
       }
     }
 
@@ -526,7 +530,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyOpenCodeFailure(diagnostic, usage)
+      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed)
     }
 
     const finalText = relativeToProject(ctx, textChunks.join('\n').trim())
