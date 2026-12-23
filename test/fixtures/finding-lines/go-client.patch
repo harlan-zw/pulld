@@ -1,0 +1,83 @@
+diff --git a/cmd/root.go b/cmd/root.go
+index 254302c..4fdf24c 100644
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -70,6 +70,15 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/internal/github/github.go b/internal/github/github.go
+index 84b10fc..42ee518 100644
+--- a/internal/github/github.go
++++ b/internal/github/github.go
+@@ -3,6 +3,7 @@
+ line
+ line
+ line
++line
+ line
+ line
+ line
+@@ -71,6 +72,50 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++	err := c.rest.Get(fmt.Sprintf("repos/%s/%s/pulls/%d/commits", c.owner, c.repo, prNumber), &commits)
++line
++line
++line
++line
++line
++line
++	lastCommitDate := commits[len(commits)-1].Commit.Committer.Date
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+ line
+ line
+ line

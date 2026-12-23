@@ -1,0 +1,467 @@
+diff --git a/apps/website/app/controllers/events_controller.ts b/apps/website/app/controllers/events_controller.ts
+index 6f969d5..f888ece 100644
+--- a/apps/website/app/controllers/events_controller.ts
++++ b/apps/website/app/controllers/events_controller.ts
+@@ -3,6 +3,7 @@
+ line
+ line
+ line
++line
+ line
+ line
+ line
+@@ -34,6 +35,7 @@
+ line
+ line
+ line
++line
+ line
+ line
+ line
+@@ -87,6 +89,35 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++    const user = await User.findBy("participantProfileId", profile?.id);
++line
++    if (!this.eventService.isRegistered(user!, event)) {
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/apps/website/app/middleware/staff_middleware.ts b/apps/website/app/middleware/staff_middleware.ts
+index e405728..5a216e0 100644
+--- a/apps/website/app/middleware/staff_middleware.ts
++++ b/apps/website/app/middleware/staff_middleware.ts
+@@ -6,7 +6,8 @@
+ line
+ line
+ line
+-line
++line
++line
+ line
+ line
+ line
+diff --git a/apps/website/app/models/event.ts b/apps/website/app/models/event.ts
+index 9d38589..83e846d 100644
+--- a/apps/website/app/models/event.ts
++++ b/apps/website/app/models/event.ts
+@@ -51,6 +51,11 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/apps/website/app/models/staff_profile.ts b/apps/website/app/models/staff_profile.ts
+index 150bec3..1d6ca75 100644
+--- a/apps/website/app/models/staff_profile.ts
++++ b/apps/website/app/models/staff_profile.ts
+@@ -10,6 +10,9 @@
+ line
+ line
+ line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/apps/website/app/models/user.ts b/apps/website/app/models/user.ts
+index 63a0936..2a215c4 100644
+--- a/apps/website/app/models/user.ts
++++ b/apps/website/app/models/user.ts
+@@ -50,6 +50,11 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+@@ -95,14 +100,14 @@
+ line
+ line
+ line
++line
+ line
+ line
+-line
+ line
+ line
+ line
+ line
+-line
++line
+ line
+ line
+ line
+diff --git a/apps/website/app/services/event_service.ts b/apps/website/app/services/event_service.ts
+index 5c6f54b..0b52b05 100644
+--- a/apps/website/app/services/event_service.ts
++++ b/apps/website/app/services/event_service.ts
+@@ -12,6 +12,16 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+@@ -19,4 +29,11 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
+ line
+diff --git a/apps/website/database/migrations/1743633554088_create_create_event_checkins_table.ts b/apps/website/database/migrations/1743633554088_create_create_event_checkins_table.ts
+new file mode 100644
+index 0000000..f387b5b
+--- /dev/null
++++ b/apps/website/database/migrations/1743633554088_create_create_event_checkins_table.ts
+@@ -0,0 +1,21 @@
++line
++line
++line
++line
++line
++line
++line
++line
++line
++      table.integer("event_id").references("id").inTable("events");
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+diff --git a/apps/website/database/seeders/8_staff_seeder.ts b/apps/website/database/seeders/8_staff_seeder.ts
+new file mode 100644
+index 0000000..cfb3912
+--- /dev/null
++++ b/apps/website/database/seeders/8_staff_seeder.ts
+@@ -0,0 +1,32 @@
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+diff --git a/apps/website/database/seeders/mock_staff_profile_seeder.ts b/apps/website/database/seeders/mock_staff_profile_seeder.ts
+new file mode 100644
+index 0000000..b4a6d50
+--- /dev/null
++++ b/apps/website/database/seeders/mock_staff_profile_seeder.ts
+@@ -0,0 +1,13 @@
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+diff --git a/apps/website/inertia/components/credentials/scanner.tsx b/apps/website/inertia/components/credentials/scanner.tsx
+index fe4a8cf..840c827 100644
+--- a/apps/website/inertia/components/credentials/scanner.tsx
++++ b/apps/website/inertia/components/credentials/scanner.tsx
+@@ -6,18 +6,20 @@
+ line
+ line
+ line
+-line
+-line
+-line
+-line
+-line
++line
++line
++line
++line
++line
++line
+ line
+-line
+-line
+-line
+-line
+-line
+-line
++line
++line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/apps/website/inertia/components/events/event_check_in_dialog.tsx b/apps/website/inertia/components/events/event_check_in_dialog.tsx
+new file mode 100644
+index 0000000..4470655
+--- /dev/null
++++ b/apps/website/inertia/components/events/event_check_in_dialog.tsx
+@@ -0,0 +1,60 @@
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++  const tuyau = useTuyau();
++line
++line
++line
++line
++line
++  const handleCheckIN = (slug: string) => {
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+diff --git a/apps/website/inertia/pages/events/show/page.tsx b/apps/website/inertia/pages/events/show/page.tsx
+index b052fb6..0ce153b 100644
+--- a/apps/website/inertia/pages/events/show/page.tsx
++++ b/apps/website/inertia/pages/events/show/page.tsx
+@@ -7,6 +7,7 @@
+ line
+ line
+ line
++line
+ line
+ line
+ line
+@@ -21,6 +22,8 @@
+ line
+ line
+ line
++line
++line
+ line
+ line
+ line
+@@ -68,8 +71,13 @@
+ line
+ line
+ line
++line
++line
++line
+ line
+ line
++line
++line
+ line
+ line
+ line
+@@ -280,7 +288,7 @@
+ line
+ line
+ line
+-line
++line
+ line
+ line
+ line
+@@ -301,6 +309,10 @@
+ line
+ line
+ line
++line
++line
++line
++line
+ line
+ line
+ line
+@@ -371,6 +383,13 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/apps/website/start/routes.ts b/apps/website/start/routes.ts
+index 22672d1..02b7e0d 100644
+--- a/apps/website/start/routes.ts
++++ b/apps/website/start/routes.ts
+@@ -197,6 +197,11 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 715e6a7..8cac1c1 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -8514,10 +8514,6 @@
+ line
+ line
+ line
+-line
+-line
+-line
+-line
+ line
+ line
+ line
+@@ -17823,8 +17819,6 @@
+ line
+ line
+ line
+-line
+-line
+ line
+ line
+ line
+@@ -18131,4 +18125,4 @@
+ line
+ line
+ line
+-line
++line
