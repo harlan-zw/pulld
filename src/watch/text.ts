@@ -1,6 +1,7 @@
 import type { WatchEvent } from './loop.ts'
 import type { ReviewResult, WatchedPullRequest, WatchState } from './state.ts'
-import { localDate, QUIET_MS } from './state.ts'
+import { localDate, MAX_ATTEMPTS } from './state.ts'
+import { compareTurns, dueAt } from './turns.ts'
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
@@ -64,41 +65,57 @@ function describeResult(result: ReviewResult, when?: string): string {
   }
 }
 
-function describeWait({ repository, progress }: WatchedPullRequest & { progress: { _tag: 'Waiting' } }, state: WatchState, now: number): string {
-  const left = progress.pushedAt + QUIET_MS - now
-  if (left > 0)
-    return `The review starts in ${formatSpan(left)} if you push nothing else.`
+/** What keeps every review of this repo from starting now, or undefined when nothing does. */
+function describeBlock(repository: string, state: WatchState, now: number): string | undefined {
   if (state.repositories.some(item => item.name === repository && item.problem))
     return 'Waiting for GitHub to answer.'
-  if (state.pause) {
-    const { reason } = state.pause
+  if (state.pause && state.pause.until > now) {
+    const { kind, reason } = state.pause
     const text = explainPause(state.pause, now, time => `Waiting until ${time}. ${firstSentence(reason)}`)
-    return state.pause.kind === 'limit' ? text : `Waiting. ${text}`
+    return kind === 'limit' ? text : `Waiting. ${text}`
   }
   if (state.today.started >= state.dailyLimit && state.today.date === localDate(now))
-    return `Waiting until tomorrow. Today's ${count(state.dailyLimit, 'review')} are used.`
-  const first = state.pullRequests.find(item => item.progress._tag === 'Reviewing')
-  if (first)
-    return `Waiting for the review of ${first.repository === repository ? '' : `${first.repository} `}#${first.number} to finish.`
-  return 'Waiting. The review starts within a minute.'
+    return `Waiting until tomorrow. The daily limit of ${count(state.dailyLimit, 'review')} is used.`
+}
+
+/**
+ * What must happen before this review starts. It follows the same rules as the loop.
+ * A line in the log stays on the screen, so it names no place in line that changes a minute later.
+ */
+function describeTurn(entry: WatchedPullRequest, state: WatchState, now: number, inLog = false): string {
+  const block = describeBlock(entry.repository, state, now)
+  if (block)
+    return block
+  const running = state.pullRequests.find(item => item.progress._tag === 'Reviewing')
+  if (running)
+    return `Waiting for the review of ${running.repository === entry.repository ? '' : `${running.repository} `}#${running.number} to finish.`
+  const left = (dueAt(entry) ?? now) - now
+  const ahead = state.pullRequests.filter(item => item !== entry && (dueAt(item) ?? Infinity) <= now && (left > 0 || compareTurns(item, entry) < 0)).length
+  if (inLog && (ahead > 0 || left <= 0))
+    return 'Its review is in line.'
+  if (ahead > 0)
+    return `Waiting. ${count(ahead, 'other review')} ${ahead === 1 ? 'starts' : 'start'} first.`
+  return `${inLog ? '' : 'Waiting. '}The review starts ${left > 0 ? `in ${formatSpan(left)} if you push nothing else` : 'within a minute'}.`
 }
 
 /** Answers "was it reviewed, and if not, why or until when?" */
 function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: { live: boolean, now: number }): string {
   const { progress } = entry
   switch (progress._tag) {
-    case 'Waiting': {
-      if (!live)
-        return 'Waiting until Pulldemon runs again.'
-      const text = describeWait({ ...entry, progress }, state, now)
-      return text.startsWith('Waiting') ? text : `Waiting. ${text}`
-    }
+    case 'Waiting':
+      return live ? describeTurn(entry, state, now) : 'Waiting until Pulldemon runs again.'
     case 'Reviewing':
-      return live ? `Reviewing now. It started ${ago(progress.startedAt, now)}.` : 'The review stopped halfway. It starts again when Pulldemon runs.'
-    case 'Retrying':
-      return `Not reviewed yet. ${sentence(progress.reason)}${live ? ` Next try at ${formatTime(progress.retryAt, now)}.` : ''}`
+      if (live)
+        return `Reviewing now. It started ${ago(progress.startedAt, now)}.`
+      return entry.attempts >= MAX_ATTEMPTS
+        ? describe({ ...entry, progress: { _tag: 'NotReviewed', cause: 'interrupted', at: now, reason: `Pulldemon stopped ${entry.attempts} times during this review.` } }, state, { live, now })
+        : 'The review stopped halfway. It starts again when Pulldemon runs.'
+    case 'Retrying': {
+      const next = progress.retryAt > now && !describeBlock(entry.repository, state, now) ? `Next try at ${formatTime(progress.retryAt, now)}.` : describeTurn(entry, state, now)
+      return `Not reviewed yet. ${sentence(progress.reason)}${live ? ` ${next}` : ''}`
+    }
     case 'Unposted':
-      return `Reviewed, but the comment is not on GitHub yet. ${sentence(progress.reason)}${live ? ` Next try at ${formatTime(progress.retryAt, now)}.` : ''}`
+      return `Reviewed, but the comment is not on GitHub yet. ${sentence(progress.reason)}${live ? ` Next try ${progress.retryAt > now ? `at ${formatTime(progress.retryAt, now)}` : 'within a minute'}.` : ''}`
     case 'Reviewed':
       return `${describeResult(progress.result, ago(progress.at, now))}${progress.commentUrl ? '' : ' It closed before the comment was posted.'}`
     case 'NotReviewed':
@@ -141,7 +158,7 @@ export function formatWatchStatus(state: WatchState, { live, now }: { live: bool
   }
   if (old.size > 0)
     lines.push('', `${count(old.size, 'older result')} are not shown. See them with npx pulldemon status --json.`)
-  if (pullRequests.length === 0 && live)
+  if (live && pullRequests.length === 0 && repositories.every(item => item.checkedAt !== undefined && !item.problem))
     lines.push('', 'You have no open pull requests here.')
 
   lines.push('', `Reviews today: ${today.date === localDate(now) ? today.started : 0} of ${dailyLimit}.`)
@@ -160,7 +177,7 @@ export function formatWatchEvent(event: WatchEvent, state: WatchState, now: numb
       const { repository, number, headSha, progress } = event.pullRequest
       const name = `${repository} #${number}`
       if (progress._tag === 'Waiting')
-        return line(`${name}  Found commit ${headSha.slice(0, 7)}. ${describeWait({ ...event.pullRequest, progress }, state, now).replace(/^Waiting\. /, '')}`)
+        return line(`${name}  Found commit ${headSha.slice(0, 7)}. ${describeTurn(event.pullRequest, state, now, true)}`)
       if (progress._tag === 'Reviewing')
         return line(`${name}  Reviewing ${headSha.slice(0, 7)}.`)
       if (progress._tag === 'Reviewed' && progress.commentUrl)
@@ -178,11 +195,12 @@ export function formatWatchEvent(event: WatchEvent, state: WatchState, now: numb
       return pause ? line(explainPause(pause, now, time => `${firstSentence(pause.reason)} Reviews go on at ${time}.`)) : ''
     }
     case 'DailyLimit':
-      return line(`Today's ${count(state.dailyLimit, 'review')} are used. Reviews go on tomorrow.`)
+      return line(`The daily limit of ${count(state.dailyLimit, 'review')} is used. Reviews go on tomorrow.`)
     case 'FirstCheck': {
-      if (state.repositories.every(item => item.problem))
+      const answered = state.repositories.filter(item => !item.problem).length
+      if (answered === 0)
         return ''
-      return line(`GitHub answers. You have ${event.open === 0 ? 'no open pull requests here. Waiting for one' : `${count(event.open, 'open pull request')} here`}.`)
+      return line(`${answered < state.repositories.length ? `GitHub answers for ${answered} of ${state.repositories.length} repos` : 'GitHub answers'}. You have ${event.open === 0 ? 'no open pull requests here. Waiting for one' : `${count(event.open, 'open pull request')} here`}.`)
     }
     case 'Woke':
       return line(`This machine slept for ${formatSpan(event.sleptMs)}. Looking for new commits.`)

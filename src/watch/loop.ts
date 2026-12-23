@@ -3,6 +3,7 @@ import type { OpenPullRequest, PollSnapshot } from './github.ts'
 import type { FinishedReview, Progress, WatchedPullRequest, WatchedRepository, WatchState } from './state.ts'
 import { err } from '../types.ts'
 import { localDate, MAX_ATTEMPTS, pruneClosed, QUIET_MS } from './state.ts'
+import { compareTurns, dueAt, keepsProgress, LIMIT_WITHOUT_RESET_MS, LOGIN_RETRY_MS, POST_RETRY_MS, RETRY_MS, shortenWaits } from './turns.ts'
 
 export interface ReviewRequest {
   repository: string
@@ -36,7 +37,8 @@ export interface RunWatchOptions {
   /** This loop owns and changes it. */
   state: WatchState
   save: (state: WatchState) => void
-  poll: (repository: string) => Promise<Result<PollSnapshot, TaskFailure>>
+  /** `signal` ends a question that GitHub does not answer. */
+  poll: (repository: string, signal: AbortSignal) => Promise<Result<PollSnapshot, TaskFailure>>
   steps: WatchSteps
   /** The trial end. No review starts after it. */
   until?: number
@@ -46,35 +48,19 @@ export interface RunWatchOptions {
 
 const MINUTE_MS = 60_000
 export const POLL_MS = MINUTE_MS
-const RETRY_MS = [MINUTE_MS, 10 * MINUTE_MS]
-const LIMIT_WITHOUT_RESET_MS = 30 * MINUTE_MS
-const LOGIN_RETRY_MS = 15 * MINUTE_MS
 /** A plan opens a little after its reset time. */
 const RESET_MARGIN_MS = MINUTE_MS
-const POST_RETRY_MS = [MINUTE_MS, 10 * MINUTE_MS, 60 * MINUTE_MS]
+/** One day of tries, for a provider that never says when its limit ends. */
+const MAX_LIMIT_HITS = 48
 const SLOW_DOWN_MS = 5 * MINUTE_MS
 const ASLEEP_MS = 5 * MINUTE_MS
+/** The first start finds every open pull request. Reviews of forgotten ones would use up the plan. */
+const OLD_DAYS = 7
+const OLD_REASON = `Its last push is more than ${OLD_DAYS} days old. Push a commit to get a review.`
 
 const keyOf = (pullRequest: { repository: string, number: number }): string => `${pullRequest.repository}#${pullRequest.number}`
 
 const toFailure = (error: unknown): Result<never, TaskFailure> => err({ _tag: 'Permanent', message: error instanceof Error ? error.message : String(error) })
-
-/** True when the same commit needs no new decision. `skipReason` says why it must not be reviewed now. */
-function keepsProgress(progress: Progress, skipReason: string | undefined): boolean {
-  switch (progress._tag) {
-    case 'Skipped':
-      return progress.reason === skipReason
-    case 'Waiting':
-    case 'Retrying':
-      return skipReason === undefined
-    case 'NotReviewed':
-      return progress.cause !== 'closed'
-    case 'Reviewing':
-    case 'Unposted':
-    case 'Reviewed':
-      return true
-  }
-}
 
 /**
  * Watches the listed repositories and reviews the person's own pull requests, one at a time.
@@ -103,13 +89,6 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     save(state)
   }
 
-  /** When this pull request may start its next step, or undefined when nothing is left to do. */
-  const dueAt = ({ progress }: WatchedPullRequest): number | undefined => {
-    if (progress._tag === 'Waiting')
-      return progress.pushedAt + QUIET_MS
-    return progress._tag === 'Retrying' || progress._tag === 'Unposted' ? progress.retryAt : undefined
-  }
-
   const pause = (next: NonNullable<WatchState['pause']>): void => {
     state.pause = next
     save(state)
@@ -124,16 +103,21 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     for (const item of yours) {
       const key = keyOf({ repository: repository.name, number: item.number })
       open.add(key)
-      const skipReason = item.owner._tag === 'Excluded' ? item.owner.reason : item.draft ? 'It is a draft. Mark it ready to get a review.' : undefined
       const known = state.pullRequests.find(entry => keyOf(entry) === key)
-      if (known?.headSha === item.headSha && known.baseRef === item.baseRef && keepsProgress(known.progress, skipReason)) {
+      const sameCommit = known?.headSha === item.headSha && known.baseRef === item.baseRef
+      const isOld = known ? sameCommit && known.progress._tag === 'Skipped' && known.progress.reason === OLD_REASON : now - item.pushedAt > OLD_DAYS * 24 * 60 * MINUTE_MS
+      const skipReason = item.owner._tag === 'Excluded' ? item.owner.reason : item.draft ? 'It is a draft. Mark it ready to get a review.' : isOld ? OLD_REASON : undefined
+      if (sameCommit && keepsProgress(known.progress, skipReason)) {
         known.title = item.title
+        if (known.progress._tag === 'Reviewed' && known.progress.unposted)
+          move(known, { _tag: 'Unposted', review: known.progress.unposted, reason: 'It just opened again.', retryAt: now, tries: 0 })
         continue
       }
       if (running?.key === key)
         running.controller.abort()
       const entry = known ?? { repository: repository.name, number: item.number } as WatchedPullRequest
       Object.assign(entry, { title: item.title, url: item.url, headSha: item.headSha, baseRef: item.baseRef, attempts: 0 })
+      delete entry.limit
       if (!known)
         state.pullRequests.push(entry)
       move(entry, skipReason === undefined ? { _tag: 'Waiting', pushedAt: Math.min(item.pushedAt, now) } : { _tag: 'Skipped', reason: skipReason })
@@ -147,7 +131,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         running.controller.abort()
       // The review is finished and paid for, so its result stays visible without a comment.
       move(entry, entry.progress._tag === 'Unposted'
-        ? { _tag: 'Reviewed', result: entry.progress.review.result, at: now }
+        ? { _tag: 'Reviewed', result: entry.progress.review.result, at: now, unposted: entry.progress.review }
         : { _tag: 'NotReviewed', cause: 'closed', at: now, reason: 'It closed before the review finished.' })
     }
     pruneClosed(state, entry => entry.repository !== repository.name || open.has(keyOf(entry)))
@@ -167,7 +151,9 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     if (slowDown && slowDown.retryAt > Date.now())
       return setProblem(repository, slowDown)
     slowDown = undefined
-    const answer = await poll(repository.name)
+    const answer = await Promise.race([poll(repository.name, signal), stopped])
+    if (!answer)
+      return
     const now = Date.now()
     if (answer._tag === 'Err') {
       const { _tag, message, retryAt } = answer.error
@@ -184,17 +170,25 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
   const handleReviewFailure = (entry: WatchedPullRequest, failure: TaskFailure): void => {
     const now = Date.now()
     if (failure._tag === 'Capacity' || failure._tag === 'Authorization') {
-      // Nothing is wrong with this pull request, so it keeps its attempts and its place for today.
-      requeue(entry, now)
-      state.today.started = Math.max(0, state.today.started - 1)
-      const resetsAt = Date.parse(failure.retryAt ?? '')
-      if (failure._tag === 'Authorization')
-        pause({ kind: 'login', reason: failure.message, until: now + LOGIN_RETRY_MS })
-      else if (resetsAt > now)
-        pause({ kind: 'limit', reason: failure.message, until: resetsAt + RESET_MARGIN_MS })
-      else
-        pause({ kind: 'limitWithoutReset', reason: failure.message, until: now + LIMIT_WITHOUT_RESET_MS })
-      return
+      const resetsAt = failure._tag === 'Capacity' ? Date.parse(failure.retryAt ?? '') : Number.NaN
+      const resetKnown = resetsAt > now
+      const { at = now, hits = 0, isCause = false } = entry.limit ?? {}
+      entry.limit = {
+        at: now,
+        hits: failure._tag === 'Capacity' && !resetKnown ? hits + 1 : hits,
+        // Some failures only look like a limit, such as a repo that is too large to read.
+        isCause: !resetKnown && (isCause || hits >= MAX_LIMIT_HITS || (state.workedAt ?? 0) > at),
+      }
+      if (!entry.limit.isCause) {
+        // The pull request keeps its attempts and its place for today. Others go first after the pause.
+        requeue(entry, now)
+        state.today.started = Math.max(0, state.today.started - 1)
+        if (failure._tag === 'Authorization')
+          return pause({ kind: 'login', reason: failure.message, until: now + LOGIN_RETRY_MS })
+        return pause(resetKnown
+          ? { kind: 'limit', reason: failure.message, until: resetsAt + RESET_MARGIN_MS }
+          : { kind: 'limitWithoutReset', reason: failure.message, until: now + LIMIT_WITHOUT_RESET_MS })
+      }
     }
     if (failure._tag === 'ContentPolicy' || entry.attempts >= MAX_ATTEMPTS)
       move(entry, { _tag: 'NotReviewed', cause: failure._tag === 'ContentPolicy' ? 'refused' : 'failed', at: now, reason: failure.message })
@@ -223,6 +217,8 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         return handleReviewFailure(entry, answer.error)
       review = answer.value
       state.finished++
+      state.workedAt = Date.now()
+      delete entry.limit
       // A push can land between the last check and the start. The review then covers that newer commit.
       entry.headSha = review.headSha
       // Save it before the post, so a crash or an outage cannot lose a finished review.
@@ -248,7 +244,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     const readable = new Set(state.repositories.filter(item => item.problem === undefined).map(item => item.name))
     const due = state.pullRequests
       .filter(entry => open.has(keyOf(entry)) && readable.has(entry.repository) && (dueAt(entry) ?? Infinity) <= now)
-      .sort((a, b) => dueAt(b)! - dueAt(a)!)
+      .sort(compareTurns)
     let next = due.find(entry => entry.progress._tag === 'Unposted')
     if (!next && !state.pause && !(until !== undefined && now >= until)) {
       if (state.today.started < state.dailyLimit) {
@@ -288,20 +284,30 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     wake = () => {}
   }
 
-  signal.addEventListener('abort', () => wake(), { once: true })
+  const stopped = new Promise<undefined>((resolve) => {
+    signal.addEventListener('abort', () => {
+      // The AI run costs money, so it ends first. Nothing here waits for GitHub.
+      running?.controller.abort()
+      wake()
+      resolve(undefined)
+    }, { once: true })
+  })
   try {
     while (!signal.aborted) {
       if (broken)
         throw broken.error
       // Ask GitHub before every start. A review must never begin on a commit that is already old.
-      for (const repository of state.repositories)
-        await check(repository)
+      for (const repository of state.repositories) {
+        if (!signal.aborted)
+          await check(repository)
+      }
       if (signal.aborted)
         break
       if (firstCheck)
         onEvent?.({ _tag: 'FirstCheck', open: open.size })
       firstCheck = false
       const checked = Date.now()
+      shortenWaits(state, checked)
       startNext(checked)
       save(state)
       if (!running && until !== undefined && checked >= until)

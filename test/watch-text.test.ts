@@ -68,7 +68,7 @@ describe('pulldemon status while watching', () => {
     expect(line(waiting, { pause: { kind: 'login', reason: 'Claude authentication failed. Run claude auth login, then retry.', until: NOW + 15 * MINUTE } }))
       .toBe('Waiting. Claude authentication failed. Run claude auth login, then retry. Next try at 14:15.')
     expect(line(waiting, { today: { date: '2026-12-24', started: 20 } }))
-      .toBe('Waiting until tomorrow. Today\'s 20 reviews are used.')
+      .toBe('Waiting until tomorrow. The daily limit of 20 reviews is used.')
     expect(line(waiting, { repositories: [{ name: 'acme/app', others: 0, problem: { reason: 'GitHub did not answer.' } }] }))
       .toBe('Waiting for GitHub to answer.')
   })
@@ -80,9 +80,47 @@ describe('pulldemon status while watching', () => {
     expect(top({ kind: 'limit', reason: 'Old.', until: NOW - HOUR })).toBe('You have no open pull requests here.')
   })
 
-  it('names the review that runs first', () => {
-    const text = formatWatchStatus(stateWith([EVERY_PROGRESS.due!, EVERY_PROGRESS.reviewing!]), { live: true, now: NOW })
-    expect(text).toContain('Waiting for the review of #2 to finish.')
+  it('names the review that runs now, and promises a start only to the next one', () => {
+    const running = formatWatchStatus(stateWith([EVERY_PROGRESS.due!, EVERY_PROGRESS.reviewing!, EVERY_PROGRESS.quiet!]), { live: true, now: NOW })
+    expect(running.match(/Waiting for the review of #2 to finish\./g)).toHaveLength(2)
+
+    const line = formatWatchStatus(stateWith([1, 2, 3].map(hours => ({ _tag: 'Waiting', pushedAt: NOW - hours * HOUR }))), { live: true, now: NOW })
+    expect(line.match(/within a minute/g)).toHaveLength(1)
+    expect(line).toContain('Waiting. 1 other review starts first.')
+    expect(line).toContain('Waiting. 2 other reviews start first.')
+  })
+
+  it.each([
+    ['a plan limit', { pause: { kind: 'limit', reason: 'Claude reached its usage limit.', until: NOW + 3 * HOUR } }, 'Waiting until 17:00. Claude reached its usage limit.'],
+    ['the daily limit', { today: { date: '2026-12-24', started: 20 } }, 'Waiting until tomorrow. The daily limit of 20 reviews is used.'],
+    ['a silent GitHub', { repositories: [{ name: 'acme/app', others: 0, problem: { reason: 'GitHub did not answer.' } }] }, 'Waiting for GitHub to answer.'],
+  ] as [string, Partial<WatchState>, string][])('counts down to no review that cannot start: %s', (_name, changes, text) => {
+    expect(line(EVERY_PROGRESS.quiet!, changes)).toBe(text)
+  })
+
+  it('never names a next try that is already over', () => {
+    const late: Progress = { _tag: 'Retrying', reason: 'The answer was cut off.', retryAt: NOW - HOUR }
+    expect(line(late, { pause: { kind: 'limit', reason: 'Claude reached its usage limit.', until: NOW + 3 * HOUR } })).toBe('Not reviewed yet. The answer was cut off. Waiting until 17:00. Claude reached its usage limit.')
+    expect(line(late)).toBe('Not reviewed yet. The answer was cut off. Waiting. The review starts within a minute.')
+    expect(line({ ...EVERY_PROGRESS.unposted, retryAt: NOW - HOUR } as Progress)).toBe('Reviewed, but the comment is not on GitHub yet. GitHub did not answer. Next try within a minute.')
+  })
+
+  it('does not count what it could not read', () => {
+    const silent = stateWith([], { repositories: [{ name: 'acme/app', others: 0, problem: { reason: 'GitHub did not answer.' } }] })
+    expect(formatWatchStatus(silent, { live: true, now: NOW })).not.toContain('You have no open pull requests')
+    expect(formatWatchStatus(createWatchState(['acme/app'], 20, NOW), { live: true, now: NOW })).not.toContain('You have no open pull requests')
+  })
+
+  it('uses the right word for one', () => {
+    expect(line(EVERY_PROGRESS.due!, { dailyLimit: 1, today: { date: '2026-12-24', started: 1 } })).toBe('Waiting until tomorrow. The daily limit of 1 review is used.')
+  })
+
+  it('promises no new start after the third crash', () => {
+    const state = stateWith(EVERY_PROGRESS.reviewing!)
+    state.pullRequests[0]!.attempts = 3
+    const text = formatWatchStatus(state, { live: false, now: NOW })
+    expect(text).not.toContain('It starts again')
+    expect(text).toContain('Not reviewed. Pulldemon stopped 3 times during this review.\n    Try again: npx pulldemon review https://github.com/acme/app/pull/1 --post')
   })
 
   it('never says that something runs when the watcher is off', () => {
@@ -118,7 +156,7 @@ Other people opened 4 pull requests. Pulldemon does not review those.
     const state = stateWith([], { repositories: [{ name: 'acme/app', others: 0, checkedAt: NOW }, { name: 'acme/web', others: 0, problem: { reason: 'GitHub asked for fewer requests.', retryAt: NOW + HOUR } }] })
     const text = formatWatchStatus(state, { live: true, now: NOW })
     expect(text).toContain('Watching 2 repos. Last check: just now.\n\nNot watched now:\n  acme/web  GitHub asked for fewer requests. Next try at 15:00.\n')
-    expect(text).toContain('You have no open pull requests here.')
+    expect(text).not.toContain('You have no open pull requests')
   })
 
   it('hides older results, and says how many', () => {
@@ -136,6 +174,13 @@ Other people opened 4 pull requests. Pulldemon does not review those.
 })
 
 describe('the running log of pulldemon watch', () => {
+  it('promises no start time to a pull request in line', () => {
+    const state = stateWith([EVERY_PROGRESS.due!])
+    expect(formatWatchEvent({ _tag: 'PullRequest', pullRequest: state.pullRequests[0]! }, state, NOW)).toBe('14:00  acme/app #1  Found commit aaaaaaa. Its review is in line.\n')
+    const paused = stateWith([EVERY_PROGRESS.due!], { pause: { kind: 'limit', reason: 'Claude reached its usage limit.', until: NOW + 3 * HOUR } })
+    expect(formatWatchEvent({ _tag: 'PullRequest', pullRequest: paused.pullRequests[0]! }, paused, NOW)).toBe('14:00  acme/app #1  Found commit aaaaaaa. Waiting until 17:00. Claude reached its usage limit.\n')
+  })
+
   it('prints one line for each change, with the time and the pull request', () => {
     const state = stateWith([EVERY_PROGRESS.clear!, EVERY_PROGRESS.quiet!])
     const [reviewed, waiting] = state.pullRequests
@@ -148,7 +193,7 @@ describe('the running log of pulldemon watch', () => {
     expect(paused({ kind: 'limit', reason: 'Claude reached its usage limit. Retry after capacity returns.', until: NOW + HOUR })).toBe('14:00  Claude reached its usage limit. Reviews go on at 15:00.\n')
     expect(paused({ kind: 'limitWithoutReset', reason: 'Codex reached its usage limit.', until: NOW + HOUR })).toBe('14:00  Codex reached its usage limit and gave no reset time. Next try at 15:00.\n')
     expect(paused({ kind: 'login', reason: 'Run claude auth login.', until: NOW + HOUR })).toBe('14:00  Run claude auth login. Next try at 15:00.\n')
-    expect(formatWatchEvent({ _tag: 'DailyLimit' }, stateWith([]), NOW)).toBe('14:00  Today\'s 20 reviews are used. Reviews go on tomorrow.\n')
+    expect(formatWatchEvent({ _tag: 'DailyLimit' }, stateWith([]), NOW)).toBe('14:00  The daily limit of 20 reviews is used. Reviews go on tomorrow.\n')
     expect(formatWatchEvent({ _tag: 'Woke', sleptMs: 3 * HOUR }, stateWith([]), NOW)).toBe('14:00  This machine slept for 3 h. Looking for new commits.\n')
   })
 
@@ -157,6 +202,8 @@ describe('the running log of pulldemon watch', () => {
     expect(formatWatchEvent({ _tag: 'FirstCheck', open: 1 }, stateWith([]), NOW)).toBe('14:00  GitHub answers. You have 1 open pull request here.\n')
     const offline = stateWith([], { repositories: [{ name: 'acme/app', others: 0, problem: { reason: 'GitHub did not answer.' } }] })
     expect(formatWatchEvent({ _tag: 'FirstCheck', open: 0 }, offline, NOW)).toBe('')
+    const half = stateWith([], { repositories: [{ name: 'acme/app', others: 0, checkedAt: NOW }, ...offline.repositories] })
+    expect(formatWatchEvent({ _tag: 'FirstCheck', open: 2 }, half, NOW)).toBe('14:00  GitHub answers for 1 of 2 repos. You have 2 open pull requests here.\n')
     expect(formatWatchEvent({ _tag: 'Repository', repository: offline.repositories[0]! }, offline, NOW)).toBe('14:00  acme/app  GitHub did not answer. Pulldemon keeps trying.\n')
     expect(formatWatchEvent({ _tag: 'Repository', repository: stateWith([]).repositories[0]! }, offline, NOW)).toBe('14:00  acme/app  GitHub answers again.\n')
   })
