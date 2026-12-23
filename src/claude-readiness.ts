@@ -1,6 +1,6 @@
 import type { JsonValue, Result } from './types.ts'
 import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { claudeEnvironment } from './claude-environment.ts'
 import { err, ok } from './types.ts'
@@ -62,6 +62,28 @@ export async function readClaudeLoginState(options: ClaudeAuthenticationOptions 
     if (readLoggedIn(cause.stdout) === false)
       return 'SignedOut'
     return /unknown (?:option|command)/i.test(String(cause.stderr)) ? 'TooOld' : 'Failed'
+  })
+}
+
+/** Claude Code waits up to 30 seconds for a new login, and then it still has to save it. */
+const RENEWAL_MS = 60_000
+
+/**
+ * Lets Claude Code renew its own login, where it can save the new one. `/cost` starts it without asking a model.
+ * Anthropic refuses the old login as soon as it made a new one. So nothing may stop this early, also not the end of a job.
+ */
+export function renewClaudeLogin({ command = 'claude', env = process.env }: Pick<ClaudeAuthenticationOptions, 'command' | 'env'> = {}): Promise<void> {
+  return new Promise((resolve) => {
+    const child = execFile(command, ['--print', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', ''], {
+      env: claudeEnvironment(env),
+      cwd: tmpdir(),
+      timeout: RENEWAL_MS,
+      // The answer to the next question, "is it signed in?", says if this worked.
+    }, () => resolve())
+    child.stdin?.on('error', () => {
+      // Claude Code can end before it reads its input.
+    })
+    child.stdin?.end('/cost')
   })
 }
 
