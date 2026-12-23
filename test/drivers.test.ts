@@ -2967,7 +2967,7 @@ describe('a limit for one minute', () => {
   const byDriver: [string, (error: { message: string, details?: unknown }) => Promise<Result<DriverTurnResult, TaskFailure>>][] = [
     ['http', error => createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch: async () => Response.json([{ error }], { status: 429 }) })
       .run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)],
-    ['opencode', error => createOpenCodeDriver({ spawn: failWith({ type: 'error', error: { type: 'provider.quota', message: error.message, status: 429, response: { body: JSON.stringify([{ error }]) } } }) }).run(makeContext({}).ctx)],
+    ['opencode', error => createOpenCodeDriver({ spawn: failWith({ type: 'error', error: { type: 'provider.quota', message: error.message, status: 429, response: { body: JSON.stringify([{ error }]) } } }) }).run(makeContext({ model: 'google/gemini-3-pro' }).ctx)],
     ['codex', error => createCodexDriver({ spawn: failWith({ type: 'turn.failed', error: { message: `unexpected status 429: ${JSON.stringify(error)}`, code: 'rate_limit_exceeded' } }) }).run(makeContext({}).ctx)],
     ['claude', error => createClaudeDriver({ spawn: failWith({ type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: JSON.stringify(error) }] } }) }).run(makeContext({}).ctx)],
   ]
