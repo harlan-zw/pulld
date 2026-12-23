@@ -197,6 +197,16 @@ describe('createPathGuardHookScript', () => {
       })
       expect(blockedTraversal.code).toBe(2)
       expect(blockedTraversal.stderr).toContain('Blocked path outside workspace')
+
+      // Grep's `pattern` is text to look for. Its `path` and `glob` choose files.
+      for (const [tool_input, code] of [
+        [{ pattern: '/api/users' }, 0],
+        [{ pattern: '~/config', path: 'src', glob: '**/*.ts' }, 0],
+        [{ pattern: 'root', path: '/etc' }, 2],
+        [{ pattern: 'root', glob: '/etc/**' }, 2],
+        [{ pattern: 'root', glob: '../../**' }, 2],
+      ] as const)
+        expect(await runGuardScript(scriptPath, { tool_name: 'Grep', tool_input })).toMatchObject({ code })
     }
     finally {
       await rm(tempDir, { recursive: true, force: true })
@@ -745,6 +755,8 @@ describe('prepareJobSandbox', () => {
       const wrapped = paths.wrapCommand!('claude', ['--version'], { PATH: '/usr/bin' })
       expect(wrapped.command).toBe('bwrap')
       expect(wrapped.args).toContain(workspaceDir)
+      // The guard's own Node.js is mounted, so it does not depend on `node` on PATH.
+      expect(wrapped.args).toContain(paths.guardNodePath)
 
       await cleanup()
       expect(existsSync(workspaceDir)).toBe(false)
