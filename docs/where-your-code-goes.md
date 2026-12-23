@@ -30,7 +30,8 @@ This is what our relay sees when you follow [Connect GitHub](guides/connect-gith
 | --- | --- | --- |
 | The files in your repository | No. GitHub Actions encrypts them for your machine | 15 minutes after upload |
 | The repository name, the pull request title and the names of changed files | Yes | 24 hours after the review ends |
-| The log lines and findings of the review. They can quote a few lines of your code | Yes | 24 hours after the review ends |
+| The instructions, log lines and findings of the review. They can quote your code | Yes | 24 hours after the review ends |
+| With the full setup: test output and proposed fixes, which are code | Yes | 24 hours after the job ends |
 | Your Claude, ChatGPT or other AI login | It is never sent | |
 
 If you do not want us to see those details, run your own relay or review from your terminal.
