@@ -54,23 +54,6 @@ const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const INLINE_FINDING_SUMMARY_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*/u
 const TRIAGE_EASE_REGEX = /\bease\s+([0-5])\/5\b/i
 
-const INCREMENTAL_DIFF_DEFAULT_EXCLUDES: readonly string[] = [
-  ':!dist/action.mjs',
-  ':(exclude,glob)dist/**',
-  ':(exclude,glob)**/dist/**',
-  ':(exclude,glob)**/pnpm-lock.yaml',
-  ':(exclude,glob)**/pnpm-lock.yml',
-  ':(exclude,glob)**/package-lock.json',
-  ':(exclude,glob)**/yarn.lock',
-  ':(exclude,glob)**/bun.lock',
-  ':(exclude,glob)**/bun.lockb',
-  ':(exclude,glob)**/Cargo.lock',
-  ':(exclude,glob)**/composer.lock',
-  ':(exclude,glob)**/Gemfile.lock',
-  ':(exclude,glob)**/poetry.lock',
-  ':(exclude,glob)**/uv.lock',
-]
-
 export interface LoadStateIssueOptions {
   repository: string
   stateKey: string
@@ -301,8 +284,9 @@ export function formatStatePromptInstructions(stateKey: string, stateIssue: Stat
   ].join('\n')
 }
 
+/** Only the repository decides what a new push may change without a review. A build folder or lockfile can hold real code. */
 export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]): string[] {
-  const specs = [...INCREMENTAL_DIFF_DEFAULT_EXCLUDES]
+  const specs: string[] = []
   if (ignorePaths) {
     for (const rawPattern of ignorePaths) {
       const pattern = rawPattern.trim()

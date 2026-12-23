@@ -6920,7 +6920,7 @@ describe('pulld action v1', () => {
     await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
     await mkdir(join(repoDir, 'dist'), { recursive: true })
     await mkdir(join(repoDir, 'generated'), { recursive: true })
-    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nignorePaths:\n  - "generated/**"\n', 'utf8')
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nignorePaths:\n  - "generated/**"\n  - "dist/**"\n', 'utf8')
     await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
     await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v1\n', 'utf8')
     await writeFile(join(repoDir, 'generated', 'schema.json'), '{"v":1}\n', 'utf8')
