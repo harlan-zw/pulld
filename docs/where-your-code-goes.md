@@ -22,7 +22,7 @@ It cannot spot every secret in ordinary code.
 ## When you connect GitHub
 
 Automatic reviews pass through a relay. This is a small server that hands each review to your machine.
-You can use ours at `relay.pulld.dev`, or [run your own](../relay/README.md).
+You can use ours at `relay.pulld.dev`, or [run your own](guides/self-host.md).
 
 This is what our relay sees when you follow [Connect GitHub](guides/connect-github.md):
 
