@@ -55,6 +55,18 @@ describe('watching pull requests on GitHub', () => {
     expect(calls[1]).toContain('If-None-Match: W/"one"')
   })
 
+  it('lets a stop end a question that GitHub never answers', async () => {
+    const controller = new AbortController()
+    const poll = createPullRequestPoller({
+      repository: 'acme/app',
+      readOwner: async () => ok({ _tag: 'Yours' }),
+      exec: (_command, _args, options) => new Promise((_resolve, reject) => options!.signal!.addEventListener('abort', () => reject(new Error('stopped')))),
+    })
+    const answer = poll(controller.signal)
+    controller.abort()
+    expect(await answer).toMatchObject({ _tag: 'Err' })
+  })
+
   it('never writes to GitHub', async () => {
     const { calls, poll } = setup([answer('200 OK', { Date: DATE }, '[]')])
     await poll()
@@ -98,6 +110,11 @@ describe('watching pull requests on GitHub', () => {
     ['no GitHub CLI', Object.assign(new Error('spawn gh ENOENT'), { code: 'ENOENT' }), { _tag: 'Configuration', message: 'GitHub CLI is not installed. Get it from https://cli.github.com, then run gh auth login.' }],
   ])('explains %s', async (_name, response, error) => {
     expect(await setup([response]).poll()).toMatchObject({ _tag: 'Err', error })
+  })
+
+  it('knows a secondary rate limit that gives no time', async () => {
+    const limited = answer('403 Forbidden', { 'X-Ratelimit-Remaining': '4870' }, '{}', 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)')
+    expect(await setup([limited]).poll()).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', message: 'GitHub asked for fewer requests.' } })
   })
 
   it('passes on the time when GitHub allows requests again', async () => {
