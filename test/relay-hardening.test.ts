@@ -5931,6 +5931,40 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     }
   })
 
+  describe('worker fallback answers with text around the review', () => {
+    const finding = { summary: 'Wrong fee', proof: 'Expected 600', severity: 'high', confidence: 95 }
+    const review = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [finding] }
+    const fence = (proposals: unknown[], header = 'json pulld-proposals') => `\`\`\`${header}\n${JSON.stringify({ proposals })}\n\`\`\``
+    const answer = (content: string) => executeFallbackJob({
+      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example' } }),
+      config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
+      fetch: async () => Response.json({ choices: [{ message: { content } }] }),
+    })
+
+    it.each([
+      ['our fence', `Checked \`run({ ctx })\`.\n${fence([review])}\nCI decides.`],
+      ['the fence of the other routes', `I read the diff.\n\n${fence([review], 'pulld-proposals')}`],
+      ['no fence', `Here is the review: ${JSON.stringify({ proposals: [review] })}`],
+      ['a small fault in a finding', `Done.\n${fence([{ ...review, findings: [{ ...finding, endLine: 3 }] }])}`],
+    ])('reads the review with %s', async (_name, content) => {
+      expect(await answer(content)).toMatchObject({ _tag: 'Ok', value: { proposals: [review] } })
+    })
+
+    it('keeps a comment that came with the review', async () => {
+      const comment = { type: 'comment', target: 'pr', number: 42, body: 'Thanks.' }
+      expect(await answer(`Done.\n${fence([review, comment])}`)).toMatchObject({ _tag: 'Ok', value: { proposals: [review, comment] } })
+    })
+
+    it.each([
+      ['a review that was cut off', `Done.\n${fence([review]).slice(0, -30)}`],
+      ['a second finding that was cut off', `${fence([review])}\n{"summary":"Auth is bypassed","path":"src/auth.ts",`],
+      ['a veto in the prose', `REQUEST_CHANGES: the fee is wrong.\n${fence([review])}`],
+      ['another pull request', `Done.\n${fence([{ ...review, prNumber: 7 }])}`],
+    ])('refuses %s', async (_name, content) => {
+      expect((await answer(content))._tag).toBe('Err')
+    })
+  })
+
   it.each([
     ['disabled reply', '{"event":"REQUEST_CHANGES"}'],
     ['truncated finding', '{"summary":"Wrong fee","proof":"Expected 600","severity":"high","confidence":97'],

@@ -4,9 +4,10 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts
 import { isDeepStrictEqual } from 'node:util'
 import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
+import { readReviewAnswer } from '../review-answer.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
+import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }
@@ -18,11 +19,11 @@ export async function finishAssistantTurn(
   messages: readonly string[],
 ): Promise<Result<DriverTurnResult>> {
   if (requiresReviewVerdict(context.job.trigger, context.job.allowedOutputs)) {
-    const final = reviewCandidates(turn.finalText)
+    const final = readReviewAnswer(turn.finalText)?.reviews ?? null
     for (const message of messages) {
       if (message.trim() === turn.finalText)
         continue
-      const earlier = reviewCandidates(message, true)
+      const earlier = readReviewAnswer(message, true)?.reviews ?? null
       if (earlier?.length === 0)
         continue
       if (earlier?.length !== 1 || !isDeepStrictEqual(earlier, final)) {
@@ -83,7 +84,7 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
 export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number): string | undefined {
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
-  const candidates = reviewCandidates(text)
+  const candidates = readReviewAnswer(text)?.reviews ?? null
   if (candidates === null)
     return 'The structured review was cut off or malformed. Inspect the review before continuing.'
   if (!review && !candidates.length)
