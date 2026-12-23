@@ -6,6 +6,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkInstalledCopy } from './installed-copy.ts'
 import { redactSecrets } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -922,6 +923,31 @@ async function detectBwrapPath(exec: ServiceExecFn, fs: ServiceFs): Promise<stri
   return undefined
 }
 
+/**
+ * True when the background service started this process, and not a person. On Linux, systemd names the
+ * group of the process after the unit. On a Mac, launchd puts the label in the environment.
+ */
+async function isServiceProcess(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: ServiceFs): Promise<boolean> {
+  const names = platform === 'darwin'
+    ? [env.XPC_SERVICE_NAME]
+    : (await fs.readFile('/proc/self/cgroup').catch(() => '')).split(/[/\n]/)
+  return [SERVICE_SYSTEMD_UNIT, SERVICE_SYSTEMD_CATCHUP_SERVICE, SERVICE_LAUNCHD_LABEL, SERVICE_LAUNCHD_CATCHUP_LABEL].some(name => names.includes(name))
+}
+
+/** An older version could install the service from a project. Such a service stops here, and says what to do. */
+export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string }): Promise<Result<undefined, TaskFailure>> {
+  const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
+  if (!await isServiceProcess(platform, env, fs))
+    return ok(undefined)
+  const paths = resolveDefaultPaths(env, options.homeDir)
+  const withCatchup = fs.exists(platform === 'darwin' ? paths.launchdCatchupPlistPath : paths.systemdCatchupServicePath)
+  return checkInstalledCopy({
+    program: options.pulldBin ?? resolveDefaultPulldBin(),
+    env,
+    command: `pulldemon service install --force${withCatchup ? ' --with-catchup' : ''}`,
+  })
+}
+
 export async function installDaemonService(options: InstallDaemonServiceOptions = {}): Promise<Result<ServiceInstallResult, TaskFailure>> {
   const platform = options.platform ?? process.platform
   const managerRes = resolveServiceManager(platform)
@@ -957,6 +983,9 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
   const profilePath = options.profilePath ? resolve(options.profilePath) : paths.profilePath
   const nodeBin = options.nodeBin ?? process.execPath
   const pulldBin = options.pulldBin ?? resolveDefaultPulldBin()
+  const copyRes = checkInstalledCopy({ program: pulldBin, env, command: 'pulldemon service install' })
+  if (copyRes._tag === 'Err')
+    return copyRes
   const uid = resolveUserUid(options.uid)
 
   const plannedFiles: PlannedServiceFile[] = []

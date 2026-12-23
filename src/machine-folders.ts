@@ -22,6 +22,9 @@ function findHome(env: NodeJS.ProcessEnv): string {
   }
 }
 
+/** The home folder and each folder above it. */
+const findHomeIds = (env: NodeJS.ProcessEnv): Set<string> => folderIds(withParents(realPlace(findHome(env))))
+
 /** The folder itself and each folder above it. */
 function withParents(path: string): string[] {
   const parent = dirname(path)
@@ -60,6 +63,13 @@ function findRepository(path: string): string | undefined {
   return withParents(path).find(folder => existsSync(join(folder, '.git')))
 }
 
+/** The repository around a path. A home folder that is a repository holds everything, so it is not a project. */
+export function findProject(path: string, env: NodeJS.ProcessEnv): string | undefined {
+  const repository = findRepository(realPlace(path))
+  const id = repository === undefined ? undefined : folderId(repository)
+  return id === undefined || findHomeIds(env).has(id) ? undefined : repository
+}
+
 /** The main checkout of a worktree. Both are the same repository. */
 function findMainCheckout(repository: string): string | undefined {
   try {
@@ -89,7 +99,7 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
   const checkouts = repository === undefined ? [] : [repository, findMainCheckout(repository)].filter(path => path !== undefined)
   const aboveIds = folderIds(here === undefined ? [] : withParents(here))
   // Some people keep their home folder in Git. It holds their programs, so it is never a project.
-  const homeIds = folderIds(withParents(realPlace(findHome(env))))
+  const homeIds = findHomeIds(env)
   const projectIds = [...folderIds(checkouts)].filter(id => !homeIds.has(id))
   // Yarn builds this folder from the dependencies of the project.
   const yarnId = env.BERRY_BIN_FOLDER ? folderId(env.BERRY_BIN_FOLDER) : undefined
@@ -102,10 +112,8 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
     const id = folderId(owner)
     if (id !== undefined && aboveIds.has(id))
       return true
-    // The same goes for the packages of any other repository, but a home folder that is a repository holds everything.
-    const around = findRepository(owner)
-    const aroundId = around === undefined ? undefined : folderId(around)
-    return aroundId !== undefined && !homeIds.has(aroundId)
+    // The same goes for the packages of any other repository.
+    return findProject(owner, env) !== undefined
   }
   const isMachineFolder = (entry: string): boolean => {
     if (!isAbsolute(entry))

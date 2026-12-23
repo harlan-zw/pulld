@@ -87,6 +87,7 @@ import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-depl
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
+  checkServiceCopy,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
@@ -139,6 +140,8 @@ export interface CliDeps {
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  /** The file of Pulldemon that a background service starts. */
+  pulldBin?: string
   prompt?: RelayDeployPromptFn
   now?: () => number
 }
@@ -598,6 +601,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return 1
   }
 
+  const serviceDeps = {
+    env,
+    ...(deps.platform ? { platform: deps.platform } : {}),
+    ...(deps.exec ? { exec: deps.exec } : {}),
+    ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+    ...(deps.pulldBin ? { pulldBin: deps.pulldBin } : {}),
+  }
+
   if (args[0] === 'service') {
     const parsedService = parseServiceCliArgs(args.slice(1))
     if (parsedService._tag === 'Err')
@@ -607,17 +618,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return 0
     }
 
-    const commonOpts = {
-      env,
-      ...(deps.platform ? { platform: deps.platform } : {}),
-      ...(deps.exec ? { exec: deps.exec } : {}),
-      ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
-    }
-
     switch (parsedService.value.action) {
       case 'install': {
         const res = await installDaemonService({
-          ...commonOpts,
+          ...serviceDeps,
           ...(parsedService.value.relayUrl ? { relayUrl: parsedService.value.relayUrl } : {}),
           ...(parsedService.value.tokenFile ? { tokenFile: resolve(cwd, parsedService.value.tokenFile) } : {}),
           mode: parsedService.value.mode,
@@ -636,7 +640,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       case 'uninstall': {
         const res = await uninstallDaemonService({
-          ...commonOpts,
+          ...serviceDeps,
           dryRun: parsedService.value.dryRun,
         })
         if (res._tag === 'Err')
@@ -653,7 +657,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
 
       case 'status': {
-        const res = await getDaemonServiceStatus(commonOpts)
+        const res = await getDaemonServiceStatus(serviceDeps)
         if (res._tag === 'Err')
           return emitError(res.error, parsedService.value.json)
         if (parsedService.value.json) {
@@ -667,7 +671,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       case 'restart': {
         const res = await restartDaemonService({
-          ...commonOpts,
+          ...serviceDeps,
           dryRun: parsedService.value.dryRun,
         })
         if (res._tag === 'Err')
@@ -681,7 +685,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       case 'logs': {
         const res = await readDaemonServiceLogs({
-          ...commonOpts,
+          ...serviceDeps,
           ...(parsedService.value.lines !== undefined ? { lines: parsedService.value.lines } : {}),
         })
         if (res._tag === 'Err')
@@ -735,6 +739,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return 0
     }
 
+    const copyRes = await checkServiceCopy(serviceDeps)
+    if (copyRes._tag === 'Err')
+      return emitError(copyRes.error, parsedMonitors.value.json)
     const res = await runMonitorsCatchup({
       ...(parsedMonitors.value.repos.length > 0 ? { repos: parsedMonitors.value.repos } : {}),
       ...(parsedMonitors.value.workflow ? { workflow: parsedMonitors.value.workflow } : {}),
@@ -1280,6 +1287,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Start': {
+      const copyRes = await checkServiceCopy(serviceDeps)
+      if (copyRes._tag === 'Err')
+        return emitError(copyRes.error, command.json)
       const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
       const profileRes = await loadDaemonProfile(profilePath)
       if (profileRes._tag === 'Err')
