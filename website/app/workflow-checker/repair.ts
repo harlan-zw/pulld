@@ -2,8 +2,10 @@ import type { Pair, Scalar, YAMLMap, YAMLSeq } from 'yaml'
 import type { MomentAnswer } from './moments.ts'
 import type { ClaudeStep, Workflow } from './workflow.ts'
 import { isMap, isScalar, isSeq } from 'yaml'
-import { isReview, promptOf, reviewCommand, tracksProgress } from './moments.ts'
-import { allowsInlineComments, cannotPost, hasConcurrency, hasHardCodedKey, hasTimeout, INLINE_TOOL, needsIdToken, oldInputs } from './setup.ts'
+import { isReview, promptOf, reviewCommand, tracksProgress } from './claude.ts'
+import { hasConcurrency } from './concurrency.ts'
+import { needsIdToken } from './permissions.ts'
+import { allowsInlineComments, cannotPost, hasHardCodedKey, hasTimeout, INLINE_TOOL, oldInputs } from './setup.ts'
 import { findClaudeSteps } from './workflow.ts'
 
 /** One small edit of the text that the person pasted. The rest of the file keeps its comments and layout. */

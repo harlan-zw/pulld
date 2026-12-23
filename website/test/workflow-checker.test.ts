@@ -83,7 +83,7 @@ describe('files that are not a Claude workflow', () => {
 
   it('points to the file that a job or a local action calls', () => {
     expect(checkWorkflow('on: pull_request\njobs:\n  review:\n    uses: acme/ci/.github/workflows/claude.yml@v1\n')).toEqual({ status: 'elsewhere', file: 'acme/ci/.github/workflows/claude.yml@v1' })
-    expect(checkWorkflow('on: pull_request\njobs:\n  review:\n    steps:\n      - uses: ./.github/actions/claude-review\n')).toEqual({ status: 'elsewhere', file: './.github/actions/claude-review' })
+    expect(checkWorkflow('on: pull_request\njobs:\n  review:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/claude-review\n')).toEqual({ status: 'elsewhere', file: './.github/actions/claude-review' })
   })
 
   it('reads a file inside a Markdown code fence', () => {
@@ -127,7 +127,7 @@ describe('conditions', () => {
   it.each([
     ['github.event.pull_request.head.repo.full_name == github.repository', { opened: 'runs', fork: 'no' }],
     ['${{ !github.event.pull_request.head.repo.fork }}', { opened: 'runs', fork: 'no' }],
-    ['github.actor != \'dependabot[bot]\'', { opened: 'runs', bot: 'no' }],
+    ['github.actor != \'dependabot[bot]\'', { opened: 'runs', bot: 'fails' }],
     ['github.event.pull_request.user.type != \'Bot\'', { opened: 'runs', bot: 'no' }],
     ['github.repository == \'acme/app\'', { opened: 'runs' }],
     ['contains(fromJSON(\'["OWNER","MEMBER","COLLABORATOR"]\'), github.event.pull_request.author_association)', { opened: 'runs', fork: 'no' }],
@@ -163,8 +163,211 @@ ${REVIEW_STEP}`
   })
 })
 
+/** What the page says about one moment. */
+function textAt(input: File | string, id: string) {
+  return check(input).moments?.find(moment => moment.id === id)?.text
+}
+
+const PUSH_STEP = '      - run: npx @anthropic-ai/claude-code -p "Review this change for bugs"\n        env:\n          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}\n'
+
+describe('filters', () => {
+  it('never runs when the filters leave out every branch', () => {
+    const report = check({ on: 'pull_request: { branches-ignore: ["**"] }' })
+    expect(report).toMatchObject({ moments: undefined, summary: expect.stringMatching(/^Claude never runs\. The filters/) })
+    expect(check({ on: 'pull_request: { branches: ["!release/**"] }' }).summary).toMatch(/^Claude never runs\./)
+  })
+
+  it.each([
+    ['branches-ignore: [main]', 'maybe', 'Not for pull requests into `main`.'],
+    ['branches: ["**", "!release/**"]', 'runs', 'Not for pull requests into `release/**`.'],
+    ['branches: [main]', 'runs', 'Only for pull requests into `main`.'],
+    ['branches: ["release/**"]', 'maybe', 'Only for pull requests into `release/**`.'],
+    ['paths: ["src/**"]', 'runs', 'Only when certain files change.'],
+  ])('names the limit of %s', (filter, outcome, text) => {
+    expect(outcomes({ on: `pull_request: { ${filter} }` })).toMatchObject({ opened: outcome })
+    expect(textAt({ on: `pull_request: { ${filter} }` }, 'opened')).toContain(text)
+  })
+
+  it('knows that a push starts Claude Code for some branches', () => {
+    const on = 'push: { branches: ["feature/**"] }\n  pull_request: { types: [opened] }'
+    expect(outcomes({ on, steps: PUSH_STEP })).toMatchObject({ opened: 'runs', pushed: 'maybe' })
+    expect(textAt({ on, steps: PUSH_STEP }, 'pushed')).toContain('`feature/**`')
+    expect(outcomes({ on: 'push: { tags: ["v*"] }\n  pull_request: { types: [opened] }', steps: PUSH_STEP })).toMatchObject({ pushed: 'no' })
+  })
+
+  it('knows that Claude’s action ends with an error on push', () => {
+    expect(outcomes({ on: 'push:' })).toMatchObject({ pushed: 'fails' })
+    expect(check({ on: 'push:' }).summary).toMatch(/^Every run fails\./)
+    expect(setup({ on: 'push:' }, 'event')).toMatchObject({ level: 'broken', text: expect.stringContaining('`push`') })
+  })
+})
+
+describe('who and where', () => {
+  it('cannot know whether the person is the owner', () => {
+    expect(outcomes({ condition: 'github.actor == github.repository_owner' })).toMatchObject({ opened: 'maybe', bot: 'no' })
+    expect(textAt({ condition: 'github.actor == github.repository_owner' }, 'opened')).toBe('Perhaps. It depends on who does it.')
+  })
+
+  it.each([
+    ['github.repository != \'acme/template\'', 'Yes. Claude runs. Not in the repository `acme/template`.'],
+    ['github.repository_owner != \'acme\'', 'Yes. Claude runs. Not in repositories of `acme`.'],
+    ['github.repository == \'acme/app\'', 'Yes. Claude runs. Only in the repository `acme/app`.'],
+    ['github.repository_owner == \'acme\'', 'Yes. Claude runs. Only in repositories of `acme`.'],
+  ])('names the repository in %s', (condition, text) => {
+    expect(textAt({ condition }, 'opened')).toBe(text)
+  })
+
+  it('does not say yes when a repository name is behind a `!`', () => {
+    expect(outcomes({ condition: '"!(github.repository_owner == \'acme\')"' })).toMatchObject({ opened: 'maybe' })
+  })
+
+  it('does not call every bot skipped when only one is', () => {
+    expect(textAt({ condition: 'github.actor != \'dependabot[bot]\'' }, 'bot')).toMatch(/^Dependabot is skipped\. For Renovate and other bots, the run fails\./)
+    expect(textAt({ condition: 'github.event.pull_request.user.type != \'Bot\'' }, 'bot')).toBe('No. Bots are skipped.')
+  })
+})
+
+describe('drafts', () => {
+  it.each([
+    ['opened, ready_for_review', 'Yes. A draft gets a run when it opens.', 'also when it has already looked at the draft'],
+    ['ready_for_review, synchronize', 'Yes, on a push to the draft. Opening it starts nothing.', 'also when it has already looked at the draft'],
+    ['opened, synchronize, ready_for_review', 'Yes. Drafts get a run too, also on every push.', 'also when it has already looked at the draft'],
+  ])('counts every run of a draft with types %s', (types, draft, ready) => {
+    const on = `pull_request: { types: [${types}] }`
+    expect(textAt({ on }, 'draft')).toBe(draft)
+    expect(textAt({ on }, 'ready')).toContain(ready)
+  })
+
+  it('has no draft row to answer when the file waits for ready_for_review only', () => {
+    expect(textAt({ on: 'pull_request: { types: [ready_for_review] }' }, 'draft')).toBe('No. Claude waits until the draft is ready.')
+  })
+})
+
+describe('steps that can never run', () => {
+  it.each([
+    ['a draft that is compared with a word', { condition: 'github.event.pull_request.draft == \'false\'' }],
+    ['a job that is switched off', { condition: 'false' }],
+    ['a step that is switched off', { steps: REVIEW_STEP.replace('- uses', '- if: false\n        uses') }],
+  ])('says so for %s', (_, input) => {
+    expect(check(input)).toMatchObject({ moments: undefined, summary: 'Claude never runs. An `if` line in this file is always false.' })
+  })
+
+  it('does not trust an `if` that YAML or GitHub reads in another way', () => {
+    expect(textAt({ condition: '!github.event.pull_request.draft' }, 'opened')).toMatch(/^Perhaps\. An `if` line starts with `!` without quotes\./)
+    expect(textAt({ condition: '${{ github.event.pull_request.draft }} && true' }, 'opened')).toMatch(/^Perhaps\. An `if` line has text/)
+  })
+})
+
+describe('files that GitHub refuses', () => {
+  it.each([
+    ['secrets in the condition of a job', { condition: 'secrets.TOKEN != \'\'' }, '`secrets`', 5],
+    ['env in the condition of a job', { root: 'env: { ON: "true" }\n', condition: 'env.ON == \'true\'' }, '`env`', 6],
+    ['a function that does not exist', { condition: 'startWith(github.head_ref, \'fix\')' }, '`startWith()`', 5],
+    ['double quotes in an expression', { condition: 'github.event.action == "opened"' }, 'github.event.action', 5],
+    ['a job that needs a missing job', { job: '    needs: [build]\n' }, '`build`', 7],
+    ['an event that does not exist', { on: 'pull_requests:' }, '`pull_requests`', 2],
+    ['a type that does not exist', { on: 'pull_request: { types: [open] }' }, '`open`', 2],
+    ['a filter for comments', { on: 'issue_comment: { paths: [src] }' }, '`paths`', 2],
+    ['an unknown key at the top', { root: 'settings: 1\n' }, '`settings`', 3],
+  ])('names %s', (_, input, message, line) => {
+    expect(checkWorkflow(file(input))).toMatchObject({ status: 'invalid', message: expect.stringContaining(message), line })
+  })
+
+  it('names an expression without an end', () => {
+    expect(checkWorkflow(file({ job: '    name: ${{ github.actor\n' }))).toMatchObject({ status: 'invalid' })
+  })
+
+  it('names two jobs that wait for each other', () => {
+    expect(checkWorkflow(`${file({ job: '    needs: build\n' })}  build:\n    needs: review\n    runs-on: ubuntu-latest\n    steps: [{ run: "true" }]\n`)).toMatchObject({ status: 'invalid' })
+  })
+
+  it('accepts braces inside the quotes of an expression', () => {
+    expect(outcomes({ condition: '${{ fromJSON(\'{"a":{"b":true}}\').a.b }}' })).toMatchObject({ opened: 'runs' })
+    const matrix = '  other:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix: ${{ fromJSON(\'{"include":[{"a":{"b":1}}]}\') }}\n    steps: [{ run: "true" }]\n'
+    expect(outcomes(`${file()}${matrix}`)).toMatchObject({ opened: 'runs' })
+  })
+
+  it('accepts secrets and env in the condition of a step', () => {
+    expect(outcomes({ root: 'env: { ON: "true" }\n', steps: REVIEW_STEP.replace('- uses', '- if: env.ON == \'true\'\n        uses') })).toMatchObject({ opened: 'runs' })
+  })
+})
+
+describe('what holds a run back', () => {
+  it('cannot know what another step writes into the prompt', () => {
+    const steps = REVIEW_STEP.replace(/prompt: \|[\s\S]*/, 'prompt: ${{ steps.prompt.outputs.text }}\n')
+    expect(outcomes({ steps })).toMatchObject({ opened: 'maybe', pushed: 'maybe' })
+    expect(textAt({ steps }, 'opened')).toContain('The prompt comes from another step')
+  })
+
+  it('says that an environment can wait for a person', () => {
+    const { moments } = check({ job: '    environment: production\n' })
+    expect(moments?.find(({ id }) => id === 'opened')).toMatchObject({ outcome: 'maybe', source: 'environments', text: 'Perhaps. The job uses the environment `production`, which can ask a person to approve first.' })
+  })
+
+  it('puts a login that cannot work in the headline', () => {
+    const permissions = '{ contents: read, pull-requests: write }'
+    expect(check({ permissions }).summary).toBe('Every run fails. Claude cannot log in to GitHub.')
+    expect(outcomes({ permissions })).toMatchObject({ opened: 'fails', pushed: 'fails', draft: 'fails' })
+  })
+})
+
+describe('runs that overlap', () => {
+  const group = (name: string, on?: string) => setup({ ...on && { on }, job: `    concurrency: { group: ${JSON.stringify(name)}, cancel-in-progress: true }\n` }, 'concurrency')
+
+  it.each([
+    ['one fixed name', 'claude', undefined],
+    ['the name of the workflow', '${{ github.workflow }}', undefined],
+    ['github.ref on pull_request_target', 'review-${{ github.ref }}', 'pull_request_target:'],
+  ])('warns that all pull requests share %s', (_, name, on) => {
+    expect(group(name, on)).toMatchObject({ level: 'change', text: expect.stringMatching(/^All pull requests share one group, so a run for one stops the review of another\./) })
+  })
+
+  it('says that nothing stops when each run has a name of its own', () => {
+    expect(group('${{ github.run_id }}')).toMatchObject({ level: 'change', text: expect.stringMatching(/^Every run gets a group of its own/) })
+    expect(group('${{ github.sha }}')).toMatchObject({ level: 'change', text: expect.stringMatching(/^Every run gets a group of its own/) })
+  })
+
+  it.each(['${{ github.head_ref }}', 'r-${{ github.ref }}', '${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}'])('accepts %s', (name) => {
+    expect(group(name)).toMatchObject({ level: 'good' })
+  })
+
+  it('knows which runs a new comment stops', () => {
+    const on = 'pull_request:\n  issue_comment: { types: [created] }'
+    const root = (group: string) => `concurrency: { group: ${JSON.stringify(group)}, cancel-in-progress: true }\n`
+    const number = '${{ github.event.pull_request.number || github.event.issue.number }}'
+    expect(setup({ on, root: root(number) }, 'concurrency')?.text).toMatch(/^Any new comment on the pull request stops a review/)
+    expect(setup({ on, root: root(`${number}-\${{ github.event_name }}`) }, 'concurrency')?.text).toMatch(/^When Claude works on a comment/)
+  })
+
+  it('says that a run waits when nothing cancels it', () => {
+    expect(setup({ job: '    concurrency: "${{ github.ref }}"\n' }, 'concurrency')).toMatchObject({ level: 'change', text: expect.stringMatching(/^The second run waits/) })
+  })
+})
+
 describe('comments', () => {
   const on = 'issue_comment: { types: [created] }'
+
+  it.each([
+    ['the whole comment', 'github.event.comment.body == \'/review\'', 'Yes, with the comment “/review”.'],
+    ['two words together', 'contains(github.event.comment.body, \'@bot\') && contains(github.event.comment.body, \'please\')', 'Yes, with the comment “@bot please”.'],
+    ['either word', 'contains(github.event.comment.body, \'/ask\') || contains(github.event.comment.body, \'/review\')', 'Yes, with the comment “'],
+  ])('finds a comment that starts Claude for %s', (_, condition, text) => {
+    expect(textAt({ on, condition }, 'comment')).toContain(text)
+  })
+
+  it('counts a comment on a line of the change', () => {
+    expect(textAt({ on: 'pull_request_review_comment: { types: [created] }' }, 'comment')).toMatch(/^Yes, with a comment on a line/)
+    expect(textAt({ on: 'pull_request_review: { types: [submitted] }' }, 'comment')).toMatch(/^Yes, with a review/)
+  })
+
+  it('has no answer about drafts and bots when only comments start the file', () => {
+    expect(check({ on }).moments?.map(({ id }) => id)).toEqual(['opened', 'pushed', 'fork', 'comment'])
+    expect(check({ on }).summary).toBe('Claude waits until someone asks in a comment.')
+  })
+
+  it('says perhaps when the words come from a setting', () => {
+    expect(outcomes({ on, condition: 'contains(github.event.comment.body, vars.TRIGGER)' })).toMatchObject({ comment: 'maybe' })
+  })
 
   it('tries the words that the file waits for', () => {
     const report = check({ on, condition: '"github.event.issue.pull_request && startsWith(github.event.comment.body, \'/ai-review\')"' })
@@ -182,6 +385,13 @@ describe('comments', () => {
 })
 
 describe('forks', () => {
+  it('says perhaps when another step decides about forks or bots', () => {
+    const withInputs = (inputs: string) => REVIEW_STEP.replace('          prompt:', `${inputs}          prompt:`)
+    const forks = withInputs('          github_token: ${{ github.token }}\n          allowed_non_write_users: "*"\n          allow_fork_prs: ${{ needs.gate.outputs.trusted }}\n')
+    expect(outcomes({ on: 'pull_request_target:', steps: forks })).toMatchObject({ fork: 'maybe' })
+    expect(outcomes({ steps: withInputs('          allowed_bots: ${{ vars.BOTS }}\n') })).toMatchObject({ bot: 'maybe' })
+  })
+
   it('fails for an outsider on pull_request_target', () => {
     expect(outcomes({ on: 'pull_request_target:' })).toMatchObject({ fork: 'fails' })
   })
@@ -212,6 +422,14 @@ describe('does it check a fix', () => {
     ['Be kind.', true],
   ])('reads “%s”', (line, isGap) => {
     expect(follow(line)).toMatchObject({ isGap })
+  })
+})
+
+describe('files that no pull request starts', () => {
+  it('names only the events that reach Claude', () => {
+    const on = 'issues: { types: [labeled] }\n  issue_comment: { types: [created] }\n  workflow_dispatch:'
+    const { summary } = check({ on, condition: 'github.event_name == \'issues\' || github.event_name == \'workflow_dispatch\'' })
+    expect(summary).toBe('A pull request does not start this file by itself. It can run when something happens to an issue, or when someone starts it by hand.')
   })
 })
 

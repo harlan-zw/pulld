@@ -1,7 +1,8 @@
 import type { Document, YAMLError } from 'yaml'
-import type { Scope, Truth, Value } from './expression.ts'
-import { parseDocument } from 'yaml'
-import { evaluate, evaluateCondition, readable, textOf, UNKNOWN } from './expression.ts'
+import type { Scope, StatusFunctions, Truth, Unknown, Value } from './expression.ts'
+import { isPair, isScalar, parseDocument, visit as visitYaml } from 'yaml'
+import { evaluateCondition, fillIn, LOST_CONDITION, parse, pathOf, readable, segmentsOf, UNKNOWN, visit } from './expression.ts'
+import { findRefusal } from './refusal.ts'
 
 export type Mapping = Record<string, unknown>
 
@@ -56,19 +57,19 @@ function readEvents(on: unknown): Record<string, Mapping> {
   return Object.fromEntries(Object.entries(asMapping(on)).map(([name, filter]) => [name, Array.isArray(filter) ? { list: filter } : asMapping(filter)]))
 }
 
-/** GitHub refuses the whole file when one expression has a typing mistake. */
-function brokenExpression(value: unknown, key = ''): string | undefined {
-  if (typeof value === 'string') {
-    const inner = [...value.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map(match => match[1]!)
-    return [...inner, ...key === 'if' && inner.length === 0 ? [value] : []].find(text => readable(() => evaluate(text, {}), undefined) === undefined)?.trim()
-  }
-  if (typeof value !== 'object' || value === null)
-    return undefined
-  for (const [name, entry] of Object.entries(value)) {
-    const broken = brokenExpression(entry, name)
-    if (broken !== undefined)
-      return broken
-  }
+/** Keeps the words of an unquoted `if: !x`, which `toJS` would drop. */
+function keepLostConditions(document: Document): void {
+  visitYaml(document, {
+    Pair(_, pair) {
+      if (isPair(pair) && isScalar(pair.key) && pair.key.value === 'if' && isScalar(pair.value) && pair.value.tag?.startsWith('!') && !pair.value.source)
+        pair.value.value = LOST_CONDITION
+    },
+  })
+}
+
+function lineOf(text: string, near: string): number | undefined {
+  const at = near ? text.indexOf(near.split('\n')[0]!) : -1
+  return at === -1 ? undefined : text.slice(0, at).split('\n').length
 }
 
 /** Fills in anchors. `yaml` throws a ReferenceError for one that does not exist. */
@@ -92,6 +93,7 @@ export function parseWorkflow(input: string): ParseResult {
   const error: YAMLError | undefined = document.errors[0]
   if (error)
     return { status: 'invalid', message: error.message.split('\n')[0]!.replace(/ at line \d+, column \d+:?$/, ''), line: error.linePos?.[0].line }
+  keepLostConditions(document)
   const read = toData(document)
   if ('problem' in read)
     return { status: 'invalid', message: read.problem, line: undefined }
@@ -100,11 +102,9 @@ export function parseWorkflow(input: string): ParseResult {
     return { status: 'commented-out' }
   if (!isMapping(root) || !isMapping(root.jobs))
     return { status: 'not-a-workflow' }
-  const broken = brokenExpression(root)
-  if (broken !== undefined) {
-    const at = text.indexOf(broken)
-    return { status: 'invalid', message: `This expression has a mistake: \`${broken}\``, line: at > 0 ? text.slice(0, at).split('\n').length : undefined }
-  }
+  const refusal = findRefusal(root)
+  if (refusal)
+    return { status: 'invalid', message: refusal.message, line: lineOf(text, refusal.near) }
   return {
     status: 'ok',
     workflow: {
@@ -155,12 +155,48 @@ export function calledFiles(workflow: Workflow): string[] {
   return [...local, ...jobs.flatMap(job => typeof job.uses === 'string' ? [job.uses] : [])]
 }
 
-/** The comments that the file waits for, such as `@claude review` or `/review`. */
+/** The conditions that decide about one Claude step: its own, its job's, and those of the jobs before it. */
+export function conditionsOf(workflow: Workflow, claude: ClaudeStep): string[] {
+  const seen = new Set<string>()
+  const add = (jobId: string) => {
+    if (seen.has(jobId))
+      return
+    seen.add(jobId)
+    needsOf(workflow.jobs[jobId]).forEach(add)
+  }
+  add(claude.jobId)
+  return [claude.step.if, ...[...seen].map(id => workflow.jobs[id]?.if)].filter(value => value !== undefined && value !== null).map(String)
+}
+
+const COMMENT_BODY = /^github\.event\.(?:comment|review)\.body$/i
+
+/**
+ * Comments to try, from the words that the file compares a comment with.
+ * One comment can need several of them, as in `contains(body, '@bot') && contains(body, 'please')`.
+ */
 export function commentsFor(workflow: Workflow, claude: ClaudeStep): string[] {
-  const conditions = [claude.step.if, ...Object.values(workflow.jobs).map(job => job.if)].map(String).join('\n')
-  const named = [...conditions.matchAll(/(?<!!\s*)(?:contains|startsWith)\(\s*github\.event\.comment\.body\s*,\s*'([^']+)'/gi)].map(match => match[1]!.trim())
+  const words: string[] = []
+  for (const condition of [...conditionsOf(workflow, claude), ...Object.values(environmentOf(workflow, claude))]) {
+    readable(() => {
+      const segments = segmentsOf(condition).flatMap(segment => segment.type === 'expression' ? [segment.source] : [])
+      for (const source of segments.length > 0 ? segments : [condition]) {
+        visit(parse(source), (node) => {
+          const parts = node.type === 'compare' ? [node.left, node.right] : node.type === 'call' ? node.args : []
+          if (!parts.some(part => COMMENT_BODY.test(pathOf(part) ?? '')))
+            return
+          for (const part of parts) {
+            // `contains(fromJSON('["/review", "/ask"]'), body)` lists several.
+            const [literal] = part.type === 'call' ? part.args : [part]
+            if (literal?.type === 'literal' && typeof literal.value === 'string' && literal.value.trim())
+              words.push(...part.type === 'call' ? readable(() => [JSON.parse(literal.value as string)].flat().map(String), []) : [literal.value])
+          }
+        })
+      }
+    }, undefined)
+  }
   const phrase = claude.inputs.trigger_phrase || '@claude'
-  return [...new Set([`${phrase} review`, ...named])]
+  const all = [...new Set(words)]
+  return [...new Set([`${phrase} review`, ...all, ...all.map(word => `${word} ${phrase}`), all.join(' '), [...all, phrase].join(' ')])]
 }
 
 /** The literal and expression values that a step can read as `env`. */
@@ -170,51 +206,81 @@ export function environmentOf(workflow: Workflow, claude: ClaudeStep): Record<st
 
 const STATUS_FUNCTION = /\b(?:always|failure|cancelled|success)\s*\(/i
 
-function conditionOf(value: unknown, scope: Scope): Truth {
+function conditionOf(value: unknown, scope: Scope, status: StatusFunctions, doubts: string[]): Truth {
   if (value === undefined || value === null)
-    return 'yes'
-  if (typeof value === 'boolean')
-    return value ? 'yes' : 'no'
-  return readable(() => evaluateCondition(String(value), scope), 'maybe')
+    return status.success ?? 'yes'
+  if (value === LOST_CONDITION) {
+    doubts.push(LOST_CONDITION)
+    return 'maybe'
+  }
+  return typeof value === 'boolean' ? value ? 'yes' : 'no' : evaluateCondition(String(value), scope, status, doubts)
+}
+
+export function needsOf(job: Mapping | undefined): string[] {
+  return [job?.needs ?? []].flat().map(String)
 }
 
 function both(first: Truth, second: Truth): Truth {
   return first === 'no' || second === 'no' ? 'no' : first === 'yes' && second === 'yes' ? 'yes' : 'maybe'
 }
 
-/** Whether a job starts for an event. A job that needs a skipped job is skipped too, unless its `if` says otherwise. */
-export function jobRuns(workflow: Workflow, jobId: string, scope: Scope, seen: string[] = []): Truth {
-  const job = workflow.jobs[jobId]
-  if (!job || seen.includes(jobId))
-    return 'no'
-  const needs = [job.needs ?? []].flat().map(String)
-  const upstream = needs.map((id): [string, Truth] => [id, jobRuns(workflow, id, scope, [...seen, jobId])])
-  const needed: Scope = Object.fromEntries(upstream.map(([id, runs]) => [id, {
-    result: runs === 'no' ? 'skipped' : runs === 'yes' ? 'success' : UNKNOWN,
-    outputs: runs === 'no' ? emptyOutputs(workflow.jobs[id]) : UNKNOWN,
-  }]))
-  const own = conditionOf(job.if, { ...scope, needs: needed })
-  const ignoresUpstream = typeof job.if === 'string' && STATUS_FUNCTION.test(job.if)
-  return ignoresUpstream ? own : upstream.reduce((answer, [, runs]) => both(answer, runs), own)
+/** The result of a job that ran. It usually passes, but it can fail. */
+const RESULT: Unknown = { kind: 'unknown', isFilled: true, equals: text => text === 'skipped' ? 'no' : 'maybe' }
+
+interface JobAnswer {
+  runs: Truth
+  doubts: string[]
 }
 
-/** An output of a skipped job is empty. */
-function emptyOutputs(job: Mapping | undefined): Scope {
-  return Object.fromEntries(Object.keys(asMapping(job?.outputs)).map(name => [name, '']))
+/** Whether a job starts for an event. A job that needs a skipped job is skipped too, unless its `if` says otherwise. */
+function readJob(workflow: Workflow, jobId: string, scope: Scope, known: Map<string, JobAnswer>): JobAnswer {
+  const cached = known.get(jobId)
+  if (cached)
+    return cached
+  const job = workflow.jobs[jobId]
+  const upstream = needsOf(job).map((id): [string, JobAnswer] => [id, readJob(workflow, id, scope, known)])
+  const before = upstream.reduce<Truth>((answer, [, { runs }]) => both(answer, runs), 'yes')
+  const needs: Scope = Object.fromEntries(upstream.map(([id, { runs }]) => [id, {
+    result: runs === 'no' ? 'skipped' : runs === 'yes' ? RESULT : UNKNOWN,
+    // An output of a skipped job is empty.
+    outputs: runs === 'no' ? '' : UNKNOWN,
+  }]))
+  const doubts: string[] = []
+  const own = conditionOf(job?.if, { ...scope, needs }, { success: before }, doubts)
+  // Without a status function, GitHub adds `success() &&` in front.
+  const isOwnDecision = typeof job?.if === 'string' && STATUS_FUNCTION.test(job.if)
+  const runs = isOwnDecision ? own : both(before, own)
+  const isInherited = !isOwnDecision && before === 'maybe'
+  const answer = { runs, doubts: runs === 'maybe' ? [...doubts, ...isInherited ? upstream.flatMap(([, { doubts }]) => doubts) : []] : [] }
+  known.set(jobId, answer)
+  return answer
 }
 
 /** The `env` values that a condition can read, such as a flag for a missing secret. */
 function withEnvironment(workflow: Workflow, claude: ClaudeStep, scope: Scope): Scope {
   const env = Object.entries(environmentOf(workflow, claude)).map(([name, value]): [string, Value] => {
-    const expression = /^\s*\$\{\{([\s\S]*?)\}\}\s*$/.exec(value)?.[1]
-    if (!expression)
-      return [name, value.includes('${{') ? UNKNOWN : value]
-    return [name, readable(() => textOf(evaluate(expression, scope)) ?? evaluate(expression, scope), UNKNOWN)]
+    const filled = readable(() => fillIn(value, scope), UNKNOWN)
+    // Every `env` value is a text.
+    return [name, filled === null ? '' : typeof filled === 'boolean' || typeof filled === 'number' ? String(filled) : filled]
   })
   return { ...scope, env: Object.fromEntries(env) }
 }
 
-export function stepRuns(workflow: Workflow, claude: ClaudeStep, scopes: Scope[]): Truth {
-  const answers = new Set(scopes.map(scope => both(jobRuns(workflow, claude.jobId, scope), conditionOf(claude.step.if, withEnvironment(workflow, claude, scope)))))
-  return answers.size === 1 ? [...answers][0]! : 'maybe'
+export interface StepAnswer {
+  starts: Truth
+  doubts: string[]
+}
+
+/** Whether a Claude step starts. The scopes are the people who may be behind one event. */
+export function readStep(workflow: Workflow, claude: ClaudeStep, scopes: Scope[]): StepAnswer {
+  const answers = scopes.map((scope) => {
+    const job = readJob(workflow, claude.jobId, scope, new Map())
+    const doubts: string[] = []
+    const own = conditionOf(claude.step.if, withEnvironment(workflow, claude, scope), {}, doubts)
+    const starts = both(job.runs, own)
+    return { starts, doubts: starts === 'maybe' ? [...job.doubts, ...doubts] : [] }
+  })
+  const [first] = answers
+  const isSame = answers.every(({ starts }) => starts === first?.starts)
+  return { starts: isSame ? first?.starts ?? 'no' : 'maybe', doubts: [...new Set([...isSame ? [] : ['github.actor'], ...answers.flatMap(({ doubts }) => doubts)])] }
 }

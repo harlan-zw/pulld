@@ -22,6 +22,7 @@ export const SOURCES = {
   runningCode: { title: 'Running code from pull requests', href: `${ACTION}/docs/security.md#running-code-from-pull-requests` },
   githubToken: { title: 'Action source: GitHub login', href: `${ACTION}/src/github/token.ts` },
   trigger: { title: 'Action source: trigger check', href: `${ACTION}/src/github/validation/trigger.ts` },
+  eventNames: { title: 'Action source: event names', href: `${ACTION}/src/github/context.ts` },
   inlineTool: { title: 'Action source: comment tools', href: `${ACTION}/src/mcp/install-mcp-server.ts` },
   stickyComment: { title: 'Action source: one comment', href: `${ACTION}/src/github/operations/comments/create-initial.ts` },
   migration: { title: 'Moving from v0 to v1', href: `${ACTION}/docs/migration-guide.md` },
@@ -33,6 +34,7 @@ export const SOURCES = {
   issueComment: { title: 'GitHub: issue_comment', href: `${GITHUB}/reference/workflows-and-actions/events-that-trigger-workflows#issue_comment` },
   permissions: { title: 'GitHub: permissions', href: `${GITHUB}/reference/workflows-and-actions/workflow-syntax#permissions` },
   timeout: { title: 'GitHub: timeout-minutes', href: `${GITHUB}/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes` },
+  environments: { title: 'GitHub: environments', href: `${GITHUB}/reference/workflows-and-actions/deployments-and-environments#required-reviewers` },
   concurrency: { title: 'GitHub: concurrency', href: `${GITHUB}/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency` },
   secrets: { title: 'GitHub: secrets', href: `${GITHUB}/how-tos/write-workflows/choose-what-workflows-do/use-secrets` },
 } as const

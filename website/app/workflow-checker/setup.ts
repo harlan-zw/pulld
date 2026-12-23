@@ -1,8 +1,13 @@
 import type { MomentAnswer } from './moments.ts'
 import type { SourceId } from './sources.ts'
-import type { ClaudeStep, Mapping, Workflow } from './workflow.ts'
-import { isReview, promptOf, reachedAt, reviewCommand, tracksProgress } from './moments.ts'
-import { environmentOf, isMapping, stepsOf } from './workflow.ts'
+import type { ClaudeStep, Workflow } from './workflow.ts'
+import { hasLogin, isReview, promptOf, reviewCommand, tracksProgress } from './claude.ts'
+import { answerConcurrency } from './concurrency.ts'
+import { joinWords } from './doubts.ts'
+import { COMMENT_EVENTS, PULL_REQUEST_EVENTS } from './events.ts'
+import { reachedAt } from './moments.ts'
+import { accessTo, needsIdToken, permissionsOf, usesClaudeApp } from './permissions.ts'
+import { environmentOf, isMapping, readStep, stepsOf } from './workflow.ts'
 
 /** `broken` stops the review or is unsafe. `change` is worth a look. `unknown` is outside this file. */
 export type Level = 'broken' | 'change' | 'unknown' | 'good'
@@ -23,7 +28,7 @@ const JOB_TOKEN = /secrets\.GITHUB_TOKEN\b|github\.token\b/i
 function anotherJobPosts(workflow: Workflow, claude: ClaudeStep): boolean {
   return Object.entries(workflow.jobs).some(([id, job]) => {
     const granted = permissionsOf(workflow, job)
-    return id !== claude.jobId && [job.needs ?? []].flat().includes(claude.jobId) && ['pull-requests', 'issues'].some(scope => access(granted, scope) === 'write')
+    return id !== claude.jobId && [job.needs ?? []].flat().includes(claude.jobId) && ['pull-requests', 'issues'].some(scope => accessTo(granted, scope) === 'write')
   })
 }
 
@@ -38,33 +43,7 @@ export function cannotPost(workflow: Workflow, claude: ClaudeStep): boolean {
     && !anotherJobPosts(workflow, claude)
     && !args.includes('--json-schema')
     && granted.kind !== 'unset'
-    && !['pull-requests', 'issues'].some(scope => access(granted, scope) === 'write')
-}
-
-export type Permissions = { kind: 'unset' } | { kind: 'all', access: 'write' | 'read' } | { kind: 'listed', scopes: Record<string, string> }
-
-export function permissionsOf(workflow: Workflow, job: Mapping): Permissions {
-  const value = job.permissions ?? workflow.root.permissions
-  if (value === undefined || value === null)
-    return { kind: 'unset' }
-  if (value === 'write-all' || value === 'read-all')
-    return { kind: 'all', access: value === 'write-all' ? 'write' : 'read' }
-  return { kind: 'listed', scopes: isMapping(value) ? Object.fromEntries(Object.entries(value).map(([scope, access]) => [scope, String(access)])) : {} }
-}
-
-function access(permissions: Permissions, scope: string): string {
-  if (permissions.kind === 'all')
-    return permissions.access
-  // GitHub never gives `id-token` unless the file asks for it.
-  return permissions.kind === 'unset' ? (scope === 'id-token' ? 'none' : 'default') : permissions.scopes[scope] ?? 'none'
-}
-
-export function usesClaudeApp(claude: ClaudeStep): boolean {
-  return claude.kind === 'action' && !claude.inputs.github_token?.trim()
-}
-
-export function needsIdToken(workflow: Workflow, claude: ClaudeStep): boolean {
-  return usesClaudeApp(claude) && access(permissionsOf(workflow, claude.job), 'id-token') !== 'write'
+    && !['pull-requests', 'issues'].some(scope => accessTo(granted, scope) === 'write')
 }
 
 const HARD_CODED_KEY = /\bsk-ant-[\w-]{8,}/
@@ -96,8 +75,8 @@ function login(workflow: Workflow, claude: ClaudeStep): SetupAnswer {
     return { ...base, level: 'good', text: 'A Claude plan. Each run uses the limits of the person who made the token. The token stops after one year.', source: 'longToken' }
   if (key)
     return { ...base, level: 'good', text: 'An API key. You pay for each run. A Claude plan token also works here.', source: 'setup' }
-  if (claude.kind === 'cli')
-    return { ...base, level: 'unknown', text: 'We found no login in this file. Claude needs an API key or a plan token, unless the machine already has one.', source: 'longToken' }
+  if (hasLogin(workflow, claude) !== 'no')
+    return { ...base, level: 'unknown', text: 'We found no login in this file. Claude needs an API key or a plan token, unless the machine or an earlier step has one.', source: 'longToken' }
   return { ...base, level: 'broken', text: 'We found no login. Claude needs an API key or a plan token. Without one, the run ends with an error.', source: 'loginCheck' }
 }
 
@@ -117,7 +96,7 @@ function permissions(workflow: Workflow, claude: ClaudeStep, runsOnItsOwn: boole
     return { ...base, level: 'change', text: 'The file does not say. The job gets whatever your repository gives by default, and that can be write access to everything.' }
   if (granted.kind === 'all' && granted.access === 'write')
     return { ...base, level: 'change', text: 'Everything. `write-all` gives this job write access to every part of the repository. A review needs far less.' }
-  if (access(granted, 'contents') === 'write' && runsOnItsOwn && promptOf(claude) && !hasOtherWork(claude))
+  if (accessTo(granted, 'contents') === 'write' && runsOnItsOwn && promptOf(claude) && !hasOtherWork(claude))
     return { ...base, level: 'change', text: 'This job can push code. A review only has to read it, so `contents: read` is enough.', source: 'reviewWorkflow' }
   if (usesClaudeApp(claude))
     return { ...base, level: 'good', text: 'The `permissions` block limits the job. Claude itself works as the Claude app, which can write to code, issues and pull requests.', source: 'setup' }
@@ -140,37 +119,6 @@ function timeout(claude: ClaudeStep): SetupAnswer {
       ? { level: 'good', text: typeof minutes === 'number' ? `GitHub stops it after ${minutes} minutes.` : 'This file sets a time limit.' }
       : { level: 'change', text: 'It can run for 6 hours before GitHub stops it. Set a time limit.' },
   }
-}
-
-export function hasConcurrency(workflow: Workflow, claude: ClaudeStep): boolean {
-  return workflow.root.concurrency !== undefined || claude.job.concurrency !== undefined
-}
-
-function concurrency(workflow: Workflow, claude: ClaudeStep, moments: MomentAnswer[]): SetupAnswer | undefined {
-  const base = { id: 'concurrency', topic: 'Two pushes close together', source: 'concurrency' as const }
-  const pushed = moments.find(({ id }) => id === 'pushed')!.outcome
-  if (!hasConcurrency(workflow, claude)) {
-    return pushed === 'no' || pushed === 'waits' || !isReview(workflow, claude)
-      ? undefined
-      : { ...base, level: 'change', text: 'Both runs go on at the same time. You pay for a run on code that is already old.' }
-  }
-  const setting = claude.job.concurrency ?? workflow.root.concurrency
-  const group = isMapping(setting) ? String(setting.group ?? '') : String(setting)
-  const cancels = isMapping(setting) ? String(setting['cancel-in-progress'] ?? 'false') : 'false'
-  const isWholeWorkflow = claude.job.concurrency === undefined
-  const listensToComments = ['issue_comment', 'pull_request_review_comment'].some(event => workflow.events[event])
-  if (isWholeWorkflow && listensToComments && cancels === 'true') {
-    // On a comment, `github.ref` is the default branch, and only `issue.number` names the pull request.
-    if (!/event\.issue\.number|run_id|comment\.id|event_name/.test(group))
-      return { ...base, level: 'change', text: 'All comments share one group, so a comment on one pull request can stop a run on another. Add `github.event.issue.number` to the group.', source: 'issueComment' }
-    if (!/run_id|comment\.id|event_name/.test(group))
-      return { ...base, level: 'change', text: 'The old run stops. But any new comment on the pull request also stops a review that is still going, because comments share the group.' }
-  }
-  if (pushed === 'no' || pushed === 'waits')
-    return undefined
-  return cancels === 'false'
-    ? { ...base, level: 'change', text: 'The second run waits until the first one ends. Set `cancel-in-progress: true` to stop the old one.' }
-    : { ...base, level: 'good', text: cancels === 'true' ? 'The old run stops and the new one starts.' : 'This file decides which old runs to stop.' }
 }
 
 export function allowsInlineComments(claude: ClaudeStep): boolean {
@@ -255,17 +203,26 @@ export function checksOutPullRequest(claude: ClaudeStep): boolean {
   })
 }
 
+/** Events that GitHub sends but Claude's action does not know. A called workflow gets the event of its caller. */
+function unknownEvents(workflow: Workflow, claude: ClaudeStep): string[] {
+  const known = [...PULL_REQUEST_EVENTS, ...COMMENT_EVENTS, 'issues', 'workflow_dispatch', 'repository_dispatch', 'schedule', 'workflow_run', 'workflow_call']
+  return claude.kind === 'action' ? Object.keys(workflow.events).filter(event => !known.includes(event) && readStep(workflow, claude, [{ github: { event_name: event, event: { pull_request: null, comment: null, issue: null } } }]).starts !== 'no') : []
+}
+
 function risks(workflow: Workflow, claude: ClaudeStep): SetupAnswer[] {
   const { inputs } = claude
   const answers: SetupAnswer[] = []
   const add = (id: string, topic: string, level: Level, text: string, source: SourceId) => answers.push({ id, topic, level, text, source })
   const fork = reachedAt(workflow, [claude], 'fork')
+  const events = unknownEvents(workflow, claude)
+  if (events.length > 0)
+    add('event', 'What starts it', 'broken', `Claude’s action does not accept ${joinWords(events.map(event => `\`${event}\``))}. Such a run ends with an error. For reviews, use \`pull_request\`.`, 'eventNames')
   if (workflow.events.pull_request_target && fork?.event.event === 'pull_request_target' && checksOutPullRequest(claude))
-    add('checkout', 'Code from strangers', fork.isCertain ? 'broken' : 'change', '`pull_request_target` runs with your secrets, and this job puts the pull request’s code in the main folder first. Check out the base branch there. Put the other code in a folder of its own.', 'unsafeCheckout')
+    add('checkout', 'Code from strangers', fork.starts === 'yes' ? 'broken' : 'change', '`pull_request_target` runs with your secrets, and this job puts the pull request’s code in the main folder first. Check out the base branch there. Put the other code in a folder of its own.', 'unsafeCheckout')
   const isOpenToAll = /\*|user\.login|github\.actor/.test(inputs.allowed_non_write_users ?? '')
   const isPullRequestOnly = reachedAt(workflow, [claude], 'opened') && !workflow.events.issues
   if (isOpenToAll && (!isPullRequestOnly || fork?.outcome === 'runs' || fork?.outcome === 'maybe'))
-    add('anyone', 'Who can start it', access(permissionsOf(workflow, claude.job), 'contents') === 'read' ? 'change' : 'broken', 'Anyone on GitHub. `allowed_non_write_users` turns off the check for write access here. Anthropic calls this a serious risk, and says to use it only in a job that may do very little.', 'accessControl')
+    add('anyone', 'Who can start it', accessTo(permissionsOf(workflow, claude.job), 'contents') === 'read' ? 'change' : 'broken', 'Anyone on GitHub. `allowed_non_write_users` turns off the check for write access here. Anthropic calls this a serious risk, and says to use it only in a job that may do very little.', 'accessControl')
   if (inputs.allowed_bots?.includes('*'))
     add('bots', 'Which bots can start it', 'change', 'Any bot, including one that a stranger made. Name the bots you trust.', 'accessControl')
   if (inputs.show_full_output?.toLowerCase() === 'true')
@@ -286,7 +243,7 @@ export function answerSetup(workflow: Workflow, steps: ClaudeStep[], moments: Mo
     login(workflow, claude),
     placeOfReview(workflow, claude, moments),
     permissions(workflow, claude, runsOnItsOwn),
-    concurrency(workflow, claude, moments),
+    answerConcurrency(workflow, claude),
     timeout(claude),
   ]).filter(answer => answer !== undefined)
   const worst = new Map<string, SetupAnswer>()

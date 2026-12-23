@@ -1,8 +1,8 @@
 # Choose whose changes you review
 
-Your Claude login and your API keys review your own changes. A local model reviews any change.
+Your Claude login, your ChatGPT login and your API keys review your own changes. A local model reviews any change.
 
-| Whose change | Claude login | API key | Local model |
+| Whose change | Claude or ChatGPT login | API key | Local model |
 | --- | --- | --- | --- |
 | Your own edits, or a pull request you opened from a branch of the same repository | Yes | Yes | Yes |
 | A pull request from an account in your `mine` list | Yes | Yes | Yes |
