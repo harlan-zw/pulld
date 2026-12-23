@@ -11,6 +11,7 @@ import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
+import { describeProjectFolder, prepareStart, privateFolders, relativeToProject } from './start-folder.ts'
 
 export interface AgyDriverOptions {
   binary?: string
@@ -21,6 +22,23 @@ export interface AgyDriverOptions {
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const PROBE_TIMEOUT_MS = 10_000
+
+/** An untrusted job runs as this agent, with our own list of tools. */
+const REVIEW_AGENT_NAME = 'pulldemon'
+const REVIEW_AGENT = {
+  [`.agents/agents/${REVIEW_AGENT_NAME}.md`]: [
+    '---',
+    `name: ${REVIEW_AGENT_NAME}`,
+    'description: Does the job that the message describes.',
+    'mainAgent: true',
+    'inheritCustomizations: false',
+    'inheritMcp: false',
+    'tools: [read_file]',
+    '---',
+    'Do the job that the message describes. You can read files, and you cannot run commands or change files.',
+    '',
+  ].join('\n'),
+}
 
 const AGY_ENV_ALLOWLIST = new Set([
   'HOME',
@@ -134,12 +152,19 @@ function parseAgyUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyAgyFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+function classifyAgyFailure(diagnostic: string, usage: Usage | undefined, inSandbox: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Antigravity refused the request under its content policy.', ...withUsage })
-  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
-    return err({ _tag: 'Authorization', message: 'Antigravity authentication failed. Re-authenticate agy, then retry.', ...withUsage })
+  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
+    return err({
+      _tag: 'Authorization',
+      message: inSandbox
+        ? 'Antigravity cannot use your login inside a job sandbox. Use Claude Code or OpenCode for this job.'
+        : 'Antigravity authentication failed. Re-authenticate agy, then retry.',
+      ...withUsage,
+    })
+  }
   if (/rate.?limit|usage.?limit|quota|too many requests|resource_exhausted|\b429\b/i.test(diagnostic))
     return err({ _tag: 'Capacity', message: 'Antigravity reached its usage limit. Retry after capacity returns.', ...withUsage })
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
@@ -290,18 +315,18 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     ]
 
     if (ctx.trustTier === 'untrusted')
-      args.push('--mode', 'plan')
+      args.push('--mode', 'plan', '--agent', REVIEW_AGENT_NAME)
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--conversation', resumeSessionId.trim())
 
     // `agy --settings` validates against settings.json keys (it does not accept `mcpServers`).
-    // On untrusted jobs, enforce a session-only permission deny rule for all MCP tools.
+    // On untrusted jobs, session-only rules deny all MCP tools and the home folder.
     if (ctx.trustTier === 'untrusted') {
       const settingsPayload = {
         permissions: {
-          deny: ['mcp(*)'],
+          deny: ['mcp(*)', ...privateFolders(ctx, baseEnv.HOME).map(folder => `read_file(${folder})`)],
         },
       }
       const settingsPath = join(ctx.sandbox.agentConfigDir, 'agy-settings.json')
@@ -331,15 +356,19 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       ...sanitizeAgyEnv(baseEnv),
       ...toolBrokerEnv(ctx),
     })
-    const wrapped = ctx.sandbox.wrapCommand
-      ? ctx.sandbox.wrapCommand(binary, args, env)
-      : { command: binary, args, env }
+    const start = await prepareStart(ctx, binary, args, env, REVIEW_AGENT)
+    if (start._tag === 'Err')
+      return start
+    const wrapped = start.value
 
     let sessionId: string | undefined = resumeSessionId
     let responseText: string | undefined
     let failedResultText: string | undefined
     let usage: Usage | undefined
     let sawTerminalResult = false
+    let sawInit = false
+    let startedAgent: string | undefined
+    let stopTurn: (() => void) | undefined
     let isError = false
     let pendingResponseStepText = ''
     const textParts: string[] = []
@@ -372,8 +401,13 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       if (topCid.length > 0)
         sessionId = topCid
 
-      if (eventKind === 'init')
+      if (eventKind === 'init') {
+        sawInit = true
+        startedAgent = isPlainObject(parsed.init) && typeof parsed.init.agent === 'string' ? parsed.init.agent : undefined
+        if (ctx.trustTier === 'untrusted' && startedAgent !== REVIEW_AGENT_NAME)
+          stopTurn?.()
         return
+      }
 
       if (eventKind === 'step_update') {
         if (!isPlainObject(parsed.step_update))
@@ -456,7 +490,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       let child: ChildProcess
       try {
         child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
+          cwd: wrapped.cwd,
           env: wrapped.env,
           detached: true,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -504,6 +538,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       }
 
       const onAbort = (): void => stop('cancelled')
+      stopTurn = onAbort
       const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
       const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
       timeoutTimer.unref()
@@ -561,16 +596,22 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
 
     if (outcome._tag === 'Unavailable')
       return err({ _tag: 'Configuration', message: outcome.message })
+    // Only the review agent has our list of tools, so an answer from another agent does not count.
+    const wrongAgent = ctx.trustTier === 'untrusted' && startedAgent !== REVIEW_AGENT_NAME
+      ? err<TaskFailure>({ _tag: 'Configuration', message: 'Antigravity did not start the review agent, so nothing was reviewed. Update agy, then try again.' })
+      : undefined
+    if (sawInit && wrongAgent)
+      return wrongAgent
     if (outcome._tag === 'Stopped') {
       return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'Antigravity turn timed out.' })
+        ? err({ _tag: 'Transient', outOfTime: true, message: 'Antigravity turn timed out.' })
         : err({ _tag: 'Permanent', message: 'Antigravity turn was cancelled.' })
     }
 
     if (outcome.exitCode !== 0 || isError) {
       const providerErrors = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
       const diagnostic = providerErrors || failedResultText || ''
-      return classifyAgyFailure(diagnostic, usage)
+      return classifyAgyFailure(diagnostic, usage, ctx.sandbox.wrapCommand !== undefined)
     }
 
     if (!sawTerminalResult) {
@@ -581,10 +622,13 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       })
     }
 
-    const streamedText = textParts.join('').trim()
+    if (wrongAgent)
+      return wrongAgent
+
+    const streamedText = relativeToProject(ctx, textParts.join('').trim())
     return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
-      finalText: responseText?.trim() || streamedText,
+      finalText: relativeToProject(ctx, responseText?.trim() ?? '') || streamedText,
       ...(usage !== undefined ? { usage } : {}),
     }, [streamedText])
   }
@@ -659,7 +703,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       })
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      return executeTurn(ctx, buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt))
+      return executeTurn(ctx, buildCombinedPrompt(`${ctx.systemPrompt}${describeProjectFolder(ctx)}`, ctx.userPrompt))
     },
     resume(
       ctx: DriverRunContext,

@@ -1,17 +1,17 @@
 import type { ChildProcess } from 'node:child_process'
-import type { DaemonDriverStatus } from '../protocol.ts'
+import type { DaemonDriverStatus, ReviewFindingProposal } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { claudeEnvironment } from '../claude-environment.ts'
+import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, readCodeReview, readUnfinishedReview, STILL_CHECKING, TIME_RAN_OUT } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, nameEarlyEnd, readFinishedReview, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -37,8 +37,13 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+/** Removes Base64 text that holds an Anthropic token, at each of its three alignments. Plain tokens are scrubbed later. */
+function hideEncodedTokens(text: string): string {
+  return text.replace(/[\w+/=-]{12,}/g, run => /c2stYW50L|NrLWFudC|zay1hbnQt/.test(run) ? '[redacted]' : run)
+}
+
 function truncateSummary(text: string): string {
-  const trimmed = text.trim()
+  const trimmed = hideEncodedTokens(text.trim())
   if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
     return trimmed
   return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
@@ -125,23 +130,23 @@ async function findGuardCommand(
   return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
 }
 
-function buildGuardSettingsJson(guardCommand: string): string {
+function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
   return JSON.stringify({
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: 'Read|Grep|Glob|Edit|Write',
-          hooks: [
-            {
-              type: 'command',
-              command: guardCommand,
-              // Without this, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
-              onFailure: 'block',
-            },
-          ],
-        },
-      ],
-    },
+    // A second lock on the login, inside Claude itself. The path is a pattern there, so "?" stands for its special characters.
+    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '?')})`] },
+    ...(guardCommand
+      ? {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: 'Read|Grep|Glob|Edit|Write',
+                // Without onFailure, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
+                hooks: [{ type: 'command', command: guardCommand, onFailure: 'block' }],
+              },
+            ],
+          },
+        }
+      : {}),
   })
 }
 
@@ -307,14 +312,14 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     })
 
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
-    if (guardScriptPath) {
-      const guard = await findGuardCommand(guardScriptPath, ctx, env, checkGuard)
-      if (guard._tag === 'Err')
-        return guard
-      args.push('--settings', buildGuardSettingsJson(guard.value))
-      if (ctx.signal.aborted)
-        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
-    }
+    if (ctx.sandbox.loginFile && !guardScriptPath)
+      return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
+    const guard = guardScriptPath ? await findGuardCommand(guardScriptPath, ctx, env, checkGuard) : undefined
+    if (guard?._tag === 'Err')
+      return guard
+    if (ctx.signal.aborted)
+      return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
+    args.push('--settings', buildSettingsJson(ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv), guard?.value))
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
@@ -328,9 +333,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
-    const reviewerTexts: string[] = []
-    /** Set while the last message about the review is not an answer. Holds the notice of Claude Code, such as a reached limit. */
-    let endedBy: string | undefined
+    const transcript = createReviewTranscript()
+    let resultKind: unknown
     const textDeltas: string[] = []
     const errorLines: string[] = []
 
@@ -368,14 +372,16 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         return
       }
 
+      const isAboutReview = ownReview && Boolean(parsed.parent_tool_use_id)
+      if (isAboutReview)
+        transcript.take(parsed)
+
       if (parsed.type === 'assistant' && isPlainObject(parsed.message) && Array.isArray(parsed.message.content)) {
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
           limitConfirmed = !isMinuteLimit(JSON.stringify(parsed.message.content))
           errorLines.push('Claude rate limit')
-          if (ownReview && parsed.parent_tool_use_id)
-            endedBy = parsed.message.content.map(block => isPlainObject(block) && typeof block.text === 'string' ? block.text : '').join('').trim()
           return
         }
         const message: string[] = []
@@ -385,22 +391,17 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'thought', summary: truncateSummary(block.thinking) })
           }
-          else if (block.type === 'tool_use' && !(ownReview && parsed.parent_tool_use_id) && typeof block.name === 'string' && block.name.trim().length > 0) {
+          else if (block.type === 'tool_use' && !isAboutReview && typeof block.name === 'string' && block.name.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
           else if (block.type === 'text' && typeof block.text === 'string') {
-            message.push(block.text)
+            message.push(hideEncodedTokens(block.text))
             if (block.text.trim())
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
         }
-        // Claude Code writes its own notices under this model name, also in place of the reviewer.
-        const isNotice = parsed.message.model === '<synthetic>'
-        const fromReviewer = ownReview && Boolean(parsed.parent_tool_use_id) && !isNotice
-        if (ownReview && parsed.parent_tool_use_id)
-          endedBy = isNotice ? message.join('').trim() : message.join('').trim() ? undefined : ''
-        if (message.length)
-          (fromReviewer ? reviewerTexts : assistantTextParts).push(message.join(''))
+        if (message.length && !isAboutReview)
+          assistantTextParts.push(message.join(''))
         return
       }
 
@@ -419,6 +420,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
       if (parsed.type === 'result') {
         onResult?.()
+        resultKind = parsed.subtype
         const parsedUsage = parseClaudeUsage(parsed)
         if (parsedUsage)
           usage = parsedUsage
@@ -430,7 +432,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           else {
             if (resultText)
               assistantTextParts.push(resultText)
-            resultText = parsed.result
+            resultText = hideEncodedTokens(parsed.result)
           }
         }
         if (parsed.is_error === true)
@@ -581,13 +583,14 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       }
     })
 
-    /** What the reviewer listed before the review ended too early. Undefined when it listed no problem. */
-    const readUnfinished = (reason: string): Result<DriverTurnResult, TaskFailure> | undefined => {
-      const findings = readUnfinishedReview(reviewerTexts, ctx.sandbox.workspaceDir)
-      if (findings.length === 0)
-        return undefined
-      const review = { type: 'post_review' as const, prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT' as const, body: '', findings, comments: [] }
-      return ok({ finalText: '', proposals: [markPartialReview(review, reason)], ...(usage ? { usage } : {}) })
+    const report = (findings: ReviewFindingProposal[], partialReason?: string, words = ''): Result<DriverTurnResult, TaskFailure> => {
+      const review = { type: 'post_review' as const, prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT' as const, body: toShownText(words), findings, comments: [] }
+      return ok({
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        finalText: '',
+        proposals: [partialReason ? markPartialReview(review, partialReason) : review],
+        ...(usage !== undefined ? { usage } : {}),
+      })
     }
 
     if (outcome._tag === 'Unavailable')
@@ -595,23 +598,28 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     if (outcome._tag === 'Stopped') {
       if (outcome.reason === 'cancelled')
         return err({ _tag: 'Permanent', message: 'Claude turn was cancelled.' })
-      const unfinished = readUnfinished(TIME_RAN_OUT)
-      if (unfinished)
-        return unfinished
-      const notes = toShownText(reviewerTexts.at(-1) ?? '')
-      return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes}` : ''}`, ...(usage ? { usage } : {}) })
+      const { findings } = readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, false)
+      if (findings.length > 0)
+        return report(findings, describeEarlyEnd('Time ran out', transcript.firstList !== undefined))
+      const notes = toShownText(transcript.texts.at(-1) ?? '')
+      return err({ _tag: 'Transient', outOfTime: true, message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes}` : ''}`, ...(usage ? { usage } : {}) })
     }
 
-    // Claude Code calls its own review a success also when a limit, an ended login or an error cut it short.
-    // The last list is then only a draft. An empty one does not mean that the change is clean.
-    if (ownReview && (outcome.exitCode !== 0 || isError || endedBy !== undefined)) {
-      const notice = classifyClaudeFailure(endedBy ?? '')
-      const kind = notice._tag === 'Err' ? notice.error._tag : undefined
-      // This can be posted on a pull request, so leave out Claude's own words. A limit notice holds the person's time zone.
-      const cause = kind === 'Capacity' ? 'A usage limit was reached' : kind === 'Authorization' ? 'The Claude login ended' : 'The review stopped'
-      const unfinished = readUnfinished(`${cause} ${STILL_CHECKING}`)
-      if (unfinished)
-        return unfinished
+    const isNormalEnd = outcome.exitCode === 0 && !isError && resultKind === 'success'
+    const { notice, lastReply, firstList, hasReadPatch } = transcript
+    if (ownReview) {
+      const finished = isNormalEnd ? readFinishedReview(resultText ?? '', transcript, ctx.sandbox.workspaceDir) : undefined
+      if (finished)
+        return report(finished.findings, undefined, finished.words)
+      const { findings, words } = readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, isNormalEnd)
+      if (findings.length > 0) {
+        const failure = notice === undefined ? undefined : classifyClaudeFailure(notice)
+        const cause = nameEarlyEnd(notice, failure?._tag === 'Err' ? failure.error._tag : undefined)
+        const isUnknownEnd = isNormalEnd && notice === undefined && firstList === undefined && lastReply !== undefined
+        return report(findings, isUnknownEnd
+          ? `${hasReadPatch ? 'Claude ended its review in a way that Pulldemon does not know' : 'Claude did not read the change itself'}, so some of these problems may be wrong and others may be missing.`
+          : describeEarlyEnd(cause, firstList !== undefined), words)
+      }
     }
 
     if (outcome.exitCode !== 0 || isError) {
@@ -620,33 +628,29 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     }
 
     if (ownReview) {
-      const printed = resultText ?? ''
-      const answer = endedBy === undefined ? readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir) : { _tag: 'Unreadable' as const }
-      if (answer._tag === 'Unreadable') {
-        // The command runs apart from the main turn, so a limit or an ended login arrives here as plain text.
-        // Only Claude Code itself can have written it when it had the last word, or when its reviewer wrote nothing.
-        if (endedBy || reviewerTexts.length === 0) {
-          const limit = limitRejected && isLimitNotice(printed) ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined
-          const failure = classifyClaudeFailure(printed, usage, limit)
-          if (failure._tag === 'Err' && failure.error._tag !== 'Permanent')
-            return failure
-        }
-        const text = toShownText(printed || reviewerTexts.at(-1) || 'No answer.')
-        return err({ _tag: 'Permanent', message: `${endedBy === undefined ? 'Claude Code finished, but Pulldemon could not read its list of problems. Its answer:' : 'Claude Code stopped before it finished the review. It said:'}\n\n${text}`, ...(usage ? { usage } : {}) })
+      // The command runs apart from the main turn, so a limit or an ended login arrives here as plain text.
+      // Only Claude Code itself can have written it when it gave a notice, or when its reviewer wrote nothing.
+      const said = notice ?? resultText ?? ''
+      if (notice !== undefined || transcript.texts.length === 0) {
+        const limit = limitRejected && isLimitNotice(said) ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined
+        const failure = classifyClaudeFailure(said, usage, limit)
+        if (failure._tag === 'Err' && failure.error._tag !== 'Permanent')
+          return failure
       }
-      return ok({
-        ...(sessionId !== undefined ? { sessionId } : {}),
-        finalText: '',
-        proposals: [{ type: 'post_review', prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT', body: '', findings: answer.findings, comments: [] }],
-        ...(usage !== undefined ? { usage } : {}),
-      })
+      const cause = firstList !== undefined
+        ? 'Claude Code found no problem at first, but its second look at the change did not finish.'
+        : notice !== undefined || lastReply === undefined
+          ? 'Claude Code stopped before it finished the review.'
+          : hasReadPatch ? 'Claude Code ended its review in a way that Pulldemon does not know, so this is not a finished review.' : 'Claude Code did not read the change, so this is not a review. Run it again.'
+      const shown = toShownText(notice ?? (firstList === undefined ? said || transcript.texts.at(-1) : readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, isNormalEnd).words) ?? '')
+      return err({ _tag: 'Permanent', message: `${cause}${shown && ` It said:\n\n${shown}`}`, ...(usage ? { usage } : {}) })
     }
 
     return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
       finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
       ...(usage !== undefined ? { usage } : {}),
-    }, textDeltas.length ? [...assistantTextParts, textDeltas.join('')] : assistantTextParts)
+    }, textDeltas.length ? [...assistantTextParts, hideEncodedTokens(textDeltas.join(''))] : assistantTextParts)
   }
 
   return {

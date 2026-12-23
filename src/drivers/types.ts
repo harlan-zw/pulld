@@ -29,6 +29,8 @@ export interface DriverSandboxPaths {
   guardScriptPath?: string
   /** Node.js program that runs the guard inside the sandbox. `node` means the one in a Docker image. */
   guardNodePath?: string
+  /** The person's own login file, when it is mounted. The agent's tools must never read it. */
+  loginFile?: string
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */
@@ -60,6 +62,8 @@ export interface DriverRunContext {
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void
+  /** Set by a route that reads the mark of a partial review. Others refuse a review that we cannot read in full. */
+  allowPartialReview?: boolean
 }
 
 export interface DriverTurnResult {

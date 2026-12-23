@@ -10,6 +10,7 @@ import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommi
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { readProblemMarker } from '../core/result.ts'
+import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, readGeneratedMarks } from '../git-diff.ts'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
 import {
   createGitHubRestHelper,
@@ -21,7 +22,7 @@ import {
   toSameOriginApiPath,
 } from '../github.ts'
 import { extractRelatedRefs } from '../markdown-neutralize.ts'
-import { isInsideAuthor } from '../outside-authors.ts'
+import { isKnownInsideAuthor } from '../outside-authors.ts'
 import { isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import {
   extractPatchPaths,
@@ -286,9 +287,6 @@ export function formatStatePromptInstructions(stateKey: string, stateIssue: Stat
   ].join('\n')
 }
 
-// Git settings on the machine, or a .gitmodules file, must not change what the reviewer reads.
-const GIT_DIFF = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '--submodule=short', '--ignore-submodules=none'] as const
-
 export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
 
 export async function isWorkspaceCheckedOutAtSha(
@@ -349,30 +347,9 @@ export async function capturePullRequestDiffText(
   return readPullRequestDiff(workspaceDir, ranges, 'review', options?.ignorePaths)
 }
 
-/** Reads `linguist-generated` marks at the base, because a pull request must not decide what its reviewer reads last. */
-async function readGeneratedMarks(workspaceDir: string, baseRef: string, paths: string[]): Promise<string[]> {
-  const read = execFileAsync('git', ['check-attr', '--source', baseRef, '--stdin', '-z', 'linguist-generated'], {
-    cwd: workspaceDir,
-    encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024,
-  })
-  read.child.stdin?.on('error', () => {
-    // An older Git can exit before it reads the paths. The result below decides.
-  })
-  read.child.stdin?.end(paths.join('\0'))
-  // The marks change only the order of files, so a failed read is safe.
-  const fields = await read.then(result => result.stdout.split('\0'), () => [])
-  const marked: string[] = []
-  for (let i = 0; i + 2 < fields.length; i += 3) {
-    if (fields[i + 2] === 'set' || fields[i + 2] === 'true')
-      marked.push(fields[i]!)
-  }
-  return marked
-}
-
 async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', ignorePaths?: readonly string[]): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
-    const diffOutcome = await execFileAsync('git', [...GIT_DIFF, range], {
+    const diffOutcome = await execFileAsync('git', [...GIT_DIFF_PATCH, range], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
@@ -400,7 +377,7 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
       const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks })
       if (!diffOutcome.maxBufferExceeded)
         return review
-      const names = await execFileAsync('git', ['diff', '--name-only', '--no-relative', '--ignore-submodules=none', '-z', range], {
+      const names = await execFileAsync('git', [...GIT_DIFF_NAMES, '--name-only', '-z', range], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
@@ -490,7 +467,7 @@ export async function computeIncrementalReviewDiff(
   if (!isAncestor)
     return { _tag: 'Unavailable' }
   const ignorePaths = options?.ignorePaths ?? []
-  return execFileAsync('git', [...GIT_DIFF, `${sinceHeadSha}..${targetRef}`], {
+  return execFileAsync('git', [...GIT_DIFF_PATCH, `${sinceHeadSha}..${targetRef}`], {
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
@@ -740,7 +717,7 @@ export async function fetchRelatedWork(input: {
       number,
       kind: githubObject(data.pull_request) ? 'pr' : 'issue',
       state: data.state,
-      ...(await isInsideAuthor(data, { owner: input.repository.split('/')[0]!, repoPath: input.repoPath, github: input.github })
+      ...(await isKnownInsideAuthor(data, { owner: input.repository.split('/')[0]!, repoPath: input.repoPath, github: input.github })
         ? { title: redactSecrets(data.title, { privateDetails: input.privateDetails }).replaceAll(/\s+/g, ' ').trim().slice(0, 120) }
         : {}),
     } as const

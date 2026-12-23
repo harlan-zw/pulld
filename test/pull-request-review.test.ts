@@ -268,7 +268,7 @@ describe('a review that the person stops', () => {
       cwd: github.checkout,
       detached,
       // A short PATH, so that no real agent on this machine starts.
-      env: { ...process.env, ...github.env, PATH: `${join(github.root, 'bin')}:/usr/bin:/bin`, TMPDIR: temp, OPENAI_API_KEY: 'fixture', CI: '' },
+      env: { ...process.env, ...github.env, PATH: `${join(github.root, 'bin')}:/usr/bin:/bin`, TMPDIR: temp, CODEX_API_KEY: 'fixture', CI: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let output = ''

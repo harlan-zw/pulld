@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
-import { TIME_RAN_OUT } from '../src/drivers/claude-code-review.ts'
+import { describeEarlyEnd } from '../src/drivers/claude-code-review.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { createProgressPrinter, reviewTimeLimit, trackReview } from '../src/review-progress.ts'
@@ -102,6 +102,7 @@ async function checkout() {
   return { cwd, env: { HOME: cwd, XDG_CONFIG_HOME: cwd } }
 }
 
+const TIME_RAN_OUT = describeEarlyEnd('Time ran out')
 const finding: ReviewFindingProposal = { summary: 'The session never ends.', proof: 'Nothing clears it.', severity: 'high', confidence: 60, path: 'src/auth/session.ts', line: 1 }
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
@@ -116,7 +117,7 @@ function reviewer(review: Review | string) {
       limits.push(job.limits.timeoutSec)
       onEvent({ type: 'agent.log', stream: 'tool', summary: 'Read: /w/src/auth/session.ts' })
       return typeof review === 'string'
-        ? { _tag: 'Err', error: { _tag: 'Transient', message: review } }
+        ? { _tag: 'Err', error: { _tag: 'Transient', message: review, ...(review.startsWith('Claude turn timed out.') ? { outOfTime: true } : {}) } }
         : { _tag: 'Ok', value: { finalText: '', proposals: [review] } }
     },
     resume: async () => ({ _tag: 'Err', error: { _tag: 'Permanent', message: 'unused' } }),
@@ -136,6 +137,41 @@ describe('a long review', () => {
     ])
   })
 
+  it('counts only the files that a reviewer reads', async () => {
+    const { cwd, env } = await checkout()
+    await writeFile(join(cwd, 'pnpm-lock.yaml'), Array.from({ length: 6000 }, (_, line) => `  dep-${line}: 1.0.${line}\n`).join(''))
+    execFileSync('git', ['-C', cwd, 'add', '-A'])
+    const { driver, limits } = reviewer(answer)
+    await runLocalReview({ cwd, env, baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
+    expect(limits[0]).toBe(480)
+  })
+
+  it.each([
+    [{ _tag: 'Capacity', message: 'Claude reached its usage limit.' }, 'a usage limit was reached'],
+    [{ _tag: 'Authorization', message: 'Claude authentication failed.' }, 'the login ended'],
+    [{ _tag: 'Transient', message: 'Claude turn timed out.', outOfTime: true }, 'time ran out'],
+    [{ _tag: 'Permanent', message: 'No proposal.' }, 'the answer was not complete'],
+  ] as const)('says on screen and in --json when the security turn failed: %j', async (error, cause) => {
+    const { cwd, env } = await checkout()
+    // This path always needs a person, which used to hide that the security turn failed.
+    await mkdir(join(cwd, '.github/workflows'), { recursive: true })
+    await writeFile(join(cwd, '.github/workflows/ci.yml'), 'on: push\n')
+    execFileSync('git', ['-C', cwd, 'add', '-A'])
+    const show = async (...flags: string[]) => {
+      const { driver } = reviewer(answer)
+      let turn = 0
+      const out: string[] = []
+      const run: AgentDriver['run'] = ctx => ++turn === 1 ? driver.run(ctx) : Promise.resolve({ _tag: 'Err', error })
+      const code = await runCli(['review', '--base', 'main', '--preset', 'strict', ...flags], { cwd, env, drivers: [{ ...driver, run }], stdout: text => out.push(text), stderr: () => {}, platform: 'linux', probeSandbox: () => true })
+      return { code, turn, out: out.join('') }
+    }
+    const sentence = `The extra look for security problems did not finish, because ${cause}.`
+    expect(await show()).toMatchObject({ code: 1, turn: 2, out: expect.stringContaining(`Partial review. ${sentence}`) })
+    const { partial, renderedMarkdown } = JSON.parse((await show('--json')).out) as { partial: unknown, renderedMarkdown: string }
+    expect(partial).toMatchObject({ reason: sentence })
+    expect(renderedMarkdown).toContain(sentence)
+  })
+
   it('shows what it found when time runs out, starts no other turn, and exits with 1', async () => {
     const { driver, limits } = reviewer(markPartialReview({ ...answer, findings: [finding] }, TIME_RAN_OUT))
     const { cwd, env } = await checkout()
@@ -152,7 +188,7 @@ describe('a long review', () => {
   it('says how far it got when it found nothing in time', async () => {
     const { driver } = reviewer('Claude turn timed out.')
     const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
-    expect(review).toMatchObject({ _tag: 'Err', error: { outOfTime: true, message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time. Run the review again, or review a smaller change.' } })
+    expect(review).toMatchObject({ _tag: 'Err', error: { outOfTime: true, message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time.\n\nTry again, or review a smaller change:\n  npx pulldemon review --base main\n\nNo files changed.' } })
   })
 
   it.each(['Claude turn timed out. Its notes so far:', 'Claude Code gave an answer that Pulldemon could not read:'])('never prints a key from the text after "%s"', async (cause) => {
@@ -161,6 +197,14 @@ describe('a long review', () => {
     const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
     expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('src/a.ts holds') } })
     expect(JSON.stringify(review)).not.toContain(key)
+  })
+
+  it('does not take the words of the agent for a time limit', async () => {
+    const words = 'Claude Code ended its review in a way that Pulldemon does not know. It said:\n\nThe test expects "Claude turn timed out." here.'
+    const { driver } = reviewer(words)
+    const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: words } })
+    expect(review).not.toMatchObject({ error: { outOfTime: true } })
   })
 
   it('says nothing more after the person stops it', async () => {

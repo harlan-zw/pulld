@@ -58,6 +58,7 @@ Every other AI model gets Pulldemon's own instructions. Claude gets them too whe
 ## Read the result
 
 A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.
+A **Partial review** has a part that Pulldemon could not read. It names that part, shows the rest, and is never Ready. Run it again to get a complete review.
 A review can miss a bug, and it does not run your tests.
 
 ## Ask your coding agent
