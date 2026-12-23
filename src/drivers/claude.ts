@@ -5,7 +5,8 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
-import { err, isPlainObject } from '../types.ts'
+import { err, isPlainObject, ok } from '../types.ts'
+import { CODE_REVIEW_COMMAND, readCodeReview } from './claude-code-review.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -19,6 +20,7 @@ export interface ClaudeDriverOptions {
 
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
+const MAX_SHOWN_ANSWER_CHARS = 8000
 
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -150,6 +152,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     ctx: DriverRunContext,
     prompt: string,
     resumeSessionId?: string,
+    /** Runs Claude Code's own review command. It has its own reviewer, whose text is forwarded to us. */
+    ownReview = false,
   ): Promise<Result<DriverTurnResult, TaskFailure>> => {
     if (ctx.signal.aborted)
       return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
@@ -170,7 +174,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       '--strict-mcp-config',
       '--mcp-config',
       resolveMcpConfigArg(ctx),
-      '--disable-slash-commands',
+      ownReview ? '--forward-subagent-text' : '--disable-slash-commands',
       '--setting-sources',
       '',
       '--tools',
@@ -196,7 +200,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       args.push('--resume', resumeSessionId.trim())
     if (ctx.sandbox.guardScriptPath && ctx.sandbox.guardScriptPath.trim().length > 0)
       args.push('--settings', buildGuardSettingsJson(ctx.sandbox.guardScriptPath.trim()))
-    if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
+    if (!resumeSessionId && !ownReview && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
     const env: Record<string, string> = {
@@ -218,6 +222,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let usage: Usage | undefined
     let isError = false
     const assistantTextParts: string[] = []
+    const reviewerTexts: string[] = []
     const textDeltas: string[] = []
     const errorLines: string[] = []
 
@@ -263,7 +268,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           }
         }
         if (message.length)
-          assistantTextParts.push(message.join(''))
+          (ownReview && parsed.parent_tool_use_id ? reviewerTexts : assistantTextParts).push(message.join(''))
         return
       }
 
@@ -431,6 +436,21 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       return classifyClaudeFailure(diagnostic, usage)
     }
 
+    if (ownReview) {
+      const printed = resultText ?? ''
+      const answer = readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir)
+      if (answer._tag === 'Unreadable') {
+        const text = (printed || reviewerTexts.at(-1) || 'No answer.').trim().slice(0, MAX_SHOWN_ANSWER_CHARS)
+        return err({ _tag: 'Permanent', message: `Claude Code finished, but Pulldemon could not read its list of problems. Its answer:\n\n${text}`, ...(usage ? { usage } : {}) })
+      }
+      return ok({
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        finalText: '',
+        proposals: [{ type: 'post_review', prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT', body: '', findings: answer.findings, comments: [] }],
+        ...(usage !== undefined ? { usage } : {}),
+      })
+    }
+
     return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
       finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
@@ -450,6 +470,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
       return executeTurn(ctx, ctx.userPrompt)
+    },
+    async review(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
+      return ctx.trustTier === 'trusted'
+        ? err({ _tag: 'Configuration', message: 'Claude Code\'s own review runs only without a shell.' })
+        : executeTurn(ctx, CODE_REVIEW_COMMAND, undefined, true)
     },
     resume(
       ctx: DriverRunContext,

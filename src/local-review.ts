@@ -281,6 +281,8 @@ export interface LocalReviewResult extends ReviewBranding {
   findings: ReviewFindingProposal[]
   blockingCount: number
   followUpCount: number
+  /** The agent provider ran its own review. It gives no confidence, so never show one. */
+  ownReview?: true
   floor?: MergeRiskFloorResult
   assessment?: PullRequestAssessment
   usage?: Usage
@@ -1355,7 +1357,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     metrics.push(`W/V=${result.value}`)
   else if (result.worth !== undefined)
     metrics.push(`W=${result.worth}/5`)
-  if (result.findings.length > 0) {
+  if (result.findings.length > 0 && !result.ownReview) {
     const topConfidence = Math.max(...result.findings.map(f => sanitizeConfidence(f.confidence)))
     metrics.push(`C=${topConfidence}%`)
   }
@@ -1369,6 +1371,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   const lines: string[] = [
     `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
     `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
+    ...(result.ownReview ? ['Reviewed with Claude Code\'s own /code-review.'] : []),
   ]
 
   if (result.reviewContext)
@@ -1386,6 +1389,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   if (result.summary)
     lines.push('', result.summary)
 
+  const label = (finding: ReviewFindingProposal): string => result.ownReview ? '' : `[${finding.severity} ${sanitizeConfidence(finding.confidence)}%] `
   const blocking = sortReviewFindings(
     result.findings.filter(isBlockingFinding).map(f => ({
       finding: f,
@@ -1411,7 +1415,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     for (let i = 0; i < blocking.length; i++) {
       const f = blocking[i]!
       const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  ${i + 1}. [${f.severity} ${sanitizeConfidence(f.confidence)}%] ${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
+      lines.push(`  ${i + 1}. ${label(f)}${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
       if (f.fix)
         lines.push(`     Fix: ${f.fix.trim()}`)
       else if (f.proof)
@@ -1426,7 +1430,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     lines.push('', `Follow-ups (${plural(followUps.length, 'note')}):`)
     for (const f of followUps) {
       const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  - [${f.severity} ${sanitizeConfidence(f.confidence)}%] ${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
+      lines.push(`  - ${label(f)}${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
     }
   }
 
@@ -2081,6 +2085,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
     }))
 
+  // The provider's own review finds more than our prompt. It cannot follow the repository's own review
+  // instructions or fill in the risk classification that a repository can require.
+  const ownReview = repoConfig.reviewPrompt === undefined && effectiveClassifierMode !== 'enforce'
+    ? selectedDriver.review
+    : undefined
+
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
       if (signal?.aborted)
@@ -2120,7 +2130,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const initial = await freshContext()
     if (initial._tag === 'Err')
       return initial
-    return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+    const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
+    return runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
   }
 
   let rawPostReview: ReviewTurn['review']
@@ -2600,6 +2611,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     findings,
     blockingCount,
     followUpCount,
+    ...(ownReview ? { ownReview: true as const } : {}),
     floor: effectiveFloor,
     assessment,
     ...(usage ? { usage } : {}),

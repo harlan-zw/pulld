@@ -66,6 +66,12 @@ If your checkout has no changes, review the latest commit in a repository with a
 npx pulldemon review --base HEAD~1
 ```
 
+### Which reviewer runs
+
+With Claude Code, Pulldemon starts its built-in `/code-review`. It gives the review your files and the diff, with no shell.
+Every other provider gets Pulldemon's own prompt.
+Claude Code also gets that prompt when your `.pulld.yaml` sets `reviewPrompt` or `classifierMode: enforce`.
+
 ## Review a pull request
 
 Sign in to the GitHub CLI with `gh auth login`. Then review a pull request by its number or URL.
