@@ -2849,6 +2849,7 @@ describe('pulld action v1', () => {
     expect(submittedMetadata?.incremental).toBeUndefined()
     expect(submittedMetadata?.passType).toBe('security')
     expect(submittedMetadata?.snapshotHeadVerified).toBe(true)
+    expect(submittedMetadata?.instructionsFromBase).toBe(true)
     expect(submittedPrompt).not.toContain('Incremental review:')
     expect(uploadedArchive).not.toBeNull()
 
