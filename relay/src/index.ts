@@ -376,6 +376,10 @@ const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
 const WEBHOOK_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000
+/** The name of a computer and the number of a GitHub account go this long after their last use. */
+const IDLE_RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000
+/** An order number stops a second key when the payment provider sends the same order again. It does that for weeks, not months. */
+const ORDER_TTL_MS = 90 * 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_TENANT_RATE_LIMIT_PER_MIN = 60
 const TENANT_RATE_WINDOW_MS = 60_000
@@ -1248,9 +1252,14 @@ export class BridgeRelay extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS do_identity (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         tenant_owner_id TEXT,
-        pool TEXT NOT NULL
+        pool TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0
       )
     `)
+    if (!sql.exec<{ name: string }>('PRAGMA table_info(do_identity)').toArray().some(col => col.name === 'updated_at')) {
+      sql.exec('ALTER TABLE do_identity ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
+      sql.exec('UPDATE do_identity SET updated_at = ?', Date.now())
+    }
     sql.exec(`
       CREATE TABLE IF NOT EXISTS repo_outcomes (
         repo TEXT NOT NULL,
@@ -1537,6 +1546,19 @@ export class BridgeRelay extends DurableObject<Env> {
     if (this.env.SNAPSHOTS)
       nextR2Snapshot = await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
 
+    // 2b. Forget who stopped using the relay. A daemon that comes back registers again, and a job records its account again.
+    const idleCutoff = now - IDLE_RECORD_TTL_MS
+    for (const { daemon_id } of this.ctx.storage.sql.exec<DaemonOwnerRow>('SELECT * FROM daemon_owners WHERE updated_at <= ?', idleCutoff).toArray()) {
+      if (this.findDaemonSocket(daemon_id))
+        this.ctx.storage.sql.exec('UPDATE daemon_owners SET updated_at = ? WHERE daemon_id = ?', now, daemon_id)
+      else
+        this.ctx.storage.sql.exec('DELETE FROM daemon_owners WHERE daemon_id = ?', daemon_id)
+    }
+    this.ctx.storage.sql.exec('DELETE FROM do_identity WHERE updated_at <= ?', idleCutoff)
+    this.ctx.storage.sql.exec('DELETE FROM license_deliveries WHERE delivered_at <= ?', now - ORDER_TTL_MS)
+    // This table counts in seconds.
+    this.ctx.storage.sql.exec('DELETE FROM license_delivery_attempts WHERE started_at * 1000 <= ?', now - ORDER_TTL_MS)
+
     // 3. Purge terminal jobs older than 24h and their orphaned events.
     const jobCutoff = now - COMPLETED_JOB_TTL_MS
     this.ctx.storage.sql.exec(
@@ -1665,7 +1687,20 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()[0]
       ?.min_ts ?? null
 
+    const nextIdleRecord = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(updated_at) AS min_ts FROM (SELECT updated_at FROM daemon_owners UNION ALL SELECT updated_at FROM do_identity)')
+      .toArray()[0]
+      ?.min_ts ?? null
+    const nextOrder = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(at) AS min_ts FROM (SELECT delivered_at AS at FROM license_deliveries UNION ALL SELECT started_at * 1000 FROM license_delivery_attempts)')
+      .toArray()[0]
+      ?.min_ts ?? null
+
     const candidates: number[] = []
+    if (nextIdleRecord !== null)
+      candidates.push(nextIdleRecord + IDLE_RECORD_TTL_MS)
+    if (nextOrder !== null)
+      candidates.push(nextOrder + ORDER_TTL_MS)
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
     if (nextLazySnapshot !== null)
@@ -1699,12 +1734,15 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
-  private recordDoIdentity(tenantOwnerId: string | null, pool: string): void {
+  private async recordDoIdentity(tenantOwnerId: string | null, pool: string): Promise<void> {
+    const now = Date.now()
     this.ctx.storage.sql.exec(
-      'INSERT OR REPLACE INTO do_identity (id, tenant_owner_id, pool) VALUES (1, ?, ?)',
+      'INSERT OR REPLACE INTO do_identity (id, tenant_owner_id, pool, updated_at) VALUES (1, ?, ?, ?)',
       tenantOwnerId,
       pool,
+      now,
     )
+    await this.scheduleCleanupAlarm(now + IDLE_RECORD_TTL_MS)
   }
 
   private getDoIdentity(): { tenantOwnerId: string | null, pool: string } {
@@ -2234,7 +2272,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
     if (isMultiTenantMode(this.env) && !tenantOwnerId)
       return errorResponse(403, 'authorization_error', 'Tenant identity is required to upload snapshots.')
-    this.recordDoIdentity(tenantOwnerId, requestPool)
+    await this.recordDoIdentity(tenantOwnerId, requestPool)
     const r2Key = this.r2SnapshotKey(tenantOwnerId, requestPool, snapshotId)
 
     const scopeParam = (request.headers.get('x-pulld-snapshot-scope') ?? requestUrl.searchParams.get('scope') ?? '').trim().toLowerCase()
@@ -2951,7 +2989,7 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     }
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
-    this.recordDoIdentity(tenantOwnerId, requestPool)
+    await this.recordDoIdentity(tenantOwnerId, requestPool)
     const callerOwnerRun = auth.value._tag === 'Oidc'
       ? this.oidcOwnerRun(auth.value.identity)
       : (request.headers.get('x-pulld-owner-run')?.trim()
@@ -3488,6 +3526,7 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       this.upsertDaemonOwner(hello.daemonId, hello.instanceId, nextAttachment.draining)
+      await this.scheduleCleanupAlarm(Date.now() + IDLE_RECORD_TTL_MS)
 
       const evictedDuplicate = this.evictDuplicateDaemonSockets(hello.daemonId, ws)
       await this.reconcileReconnectedDaemon(ws, nextAttachment, hello.activeJobIds, hello.activeJobTokens, evictedDuplicate)
@@ -4365,6 +4404,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private async scheduleDaemonDisconnectGrace(daemonId: string, closingWs: WebSocket): Promise<void> {
     if (this.findDaemonSocket(daemonId, closingWs))
       return
+    this.ctx.storage.sql.exec('UPDATE daemon_owners SET updated_at = ? WHERE daemon_id = ?', Date.now(), daemonId)
     const runningCount = this.ctx.storage.sql
       .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
       .toArray()[0]
@@ -5103,7 +5143,7 @@ export class BridgeRelay extends DurableObject<Env> {
             .toArray()
           return rows[0]?.tier
         },
-        reserve: async (dedupKey, channel, now) => {
+        reserve: async (dedupKey, channel, nowSec) => {
           const sql = this.ctx.storage.sql
           // Only the HTTPS receiver supports idempotent requests.
           const inserted = sql.exec(
@@ -5113,10 +5153,11 @@ export class BridgeRelay extends DurableObject<Env> {
              RETURNING dedup_key`,
             dedupKey,
             channel,
-            now,
+            nowSec,
           ).toArray()
           if (!inserted.length)
             return false
+          await this.scheduleCleanupAlarm(nowSec * 1000 + ORDER_TTL_MS)
           if (channel === 'Email')
             await this.ctx.storage.sync()
           return true

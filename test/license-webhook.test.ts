@@ -562,9 +562,11 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
   async function checkoutRelay(config: Record<string, unknown>, db = new DatabaseSync(':memory:')) {
     const path: string = '../relay/src/index.ts'
     const { default: worker, BridgeRelay } = await import(path)
-    const relay = new BridgeRelay({ storage: { sql: createFakeSql(db), sync: async () => {} } }, config)
+    const alarms: number[] = []
+    const relay = new BridgeRelay({ storage: { sql: createFakeSql(db), sync: async () => {}, getAlarm: async () => null, setAlarm: async (at: number) => void alarms.push(at) } }, config)
     const bindings = { ...config, BRIDGE_RELAY: { getByName: () => relay } }
     return {
+      alarms,
       request: (input: Request) => worker.fetch(input, bindings) as Promise<Response>,
       checkout: () => worker.fetch(new Request('https://relay.example/license/checkout'), bindings) as Promise<Response>,
       close: () => db.close(),
@@ -606,6 +608,8 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       expect(await (await relay.checkout()).json()).toMatchObject({ url: link.url })
       const response = await relay.request(paidEmailOrder(email))
       expect(await response.json()).toMatchObject({ delivered: true })
+      // The relay wakes up to forget the order.
+      expect(Math.round((relay.alarms[0]! - Date.now()) / 86_400_000)).toBe(90)
       const restarted = await checkoutRelay(settings, db)
       expect(await (await restarted.request(paidEmailOrder(email))).json()).toMatchObject({ duplicate: true })
       expect(send).toHaveBeenCalledTimes(1)

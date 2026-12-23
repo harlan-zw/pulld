@@ -161,6 +161,7 @@ Only the configured product ID determines the tier. Names and metadata cannot se
 The endpoint receives `{ email, orderId, tier, licenseKey }` with a non-expiring key.
 Honor `Idempotency-Key: pulld-license:<provider>:<orderId>` to prevent duplicate delivery during retries.
 The relay records successful deliveries in `license_deliveries` without storing keys. It acknowledges later duplicates without sending another request.
+It keeps the order number for 90 days, because the payment provider can send the same order again. After that, it deletes the record.
 Configuration errors return `503`. Failed Stripe lookups and failed deliveries return `502` so the provider can retry.
 
 ### Send Stripe Pro keys through Cloudflare Email
@@ -177,7 +178,7 @@ It allows only `keys@pulld.dev`. Email delivery stays off unless you select it.
 The relay reserves the order in `license_delivery_attempts` before sending the signed key to the buyer.
 Cloudflare must return a message ID before the relay records acceptance. Check delivery and bounces separately.
 A confirmed rate limit, daily quota or setup delay permits a retry.
-If acceptance is uncertain, the relay keeps the reservation across restarts. Later attempts return `503` without sending.
+If acceptance is uncertain, the relay keeps the reservation for 90 days, also across restarts. Later attempts return `503` without sending.
 Reconcile the order against Cloudflare delivery logs before manual fulfillment. Never assume a missing acknowledgement means delivery failed.
 
 ### Offer a one-time key on pulld.dev

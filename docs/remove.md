@@ -52,5 +52,5 @@ Old review comments stay on your pull requests. Delete them there if you want to
 ## On our relay
 
 We delete the details of a finished review after 24 hours. You do not need to ask.
-We do not delete the name of your computer and your GitHub account number yet.
+We delete the name of your computer and your GitHub account number 30 days after you last use it.
 See [where your code goes](where-your-code-goes.md).

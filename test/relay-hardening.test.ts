@@ -652,6 +652,71 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(daemon.frames()).toContainEqual({ _tag: 'RelayPong', ts: 123456 })
   })
 
+  it('forgets a computer and an account 30 days after their last use, and lets both come back', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const { db, getAlarm } = h.getDo('default')
+    // A relay from before this rule kept the account without a time.
+    db.exec('CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL)')
+    db.exec('INSERT INTO do_identity VALUES (1, \'123\', \'default\')')
+    const kept = () => ({
+      computers: db.prepare('SELECT daemon_id FROM daemon_owners').all().map(row => row.daemon_id),
+      accounts: db.prepare('SELECT id FROM do_identity').all().length,
+    })
+    const pass = async (days: number) => {
+      now += days * DAY
+      await h.getDo('default').relay.alarm()
+    }
+    const connect = () => h.connectDaemon({ daemonId: 'anas-laptop', drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const daemon = await connect()
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
+    // Nothing else may wake this relay again.
+    expect(getAlarm()).toBeLessThanOrEqual(now + 30 * DAY)
+
+    // A connected computer is in use, however long ago it connected.
+    await pass(31)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 0 })
+    expect(getAlarm()).toBe(now + 30 * DAY)
+
+    await pass(5)
+    await daemon.close()
+    await pass(29)
+    expect(kept().computers).toEqual(['anas-laptop'])
+    await pass(2)
+    expect(kept()).toEqual({ computers: [], accounts: 0 })
+
+    const back = await connect()
+    const job = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id: 'job_after_a_break' })),
+    })
+    expect(job.status).toBe(201)
+    expect(back.frames().some(frame => frame._tag === 'JobAssign' && frame.job.id === 'job_after_a_break')).toBe(true)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
+  })
+
+  it('forgets an order 90 days after its key was sent', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } })
+    const { db, relay, getAlarm } = h.getDo('default')
+    db.prepare('INSERT INTO license_deliveries VALUES (?, ?, ?, ?, ?)').run('stripe:cs_1', 'stripe', 'cs_1', 'pro', now)
+    db.prepare('INSERT INTO license_delivery_attempts VALUES (?, ?, ?)').run('stripe:cs_2', 'Email', now / 1000)
+    const orders = () => db.prepare('SELECT dedup_key FROM license_deliveries UNION SELECT dedup_key FROM license_delivery_attempts').all().length
+    now += 89 * DAY
+    await relay.alarm()
+    expect(orders()).toBe(2)
+    expect(getAlarm()).toBe(now + DAY)
+    now += DAY
+    await relay.alarm()
+    expect(orders()).toBe(0)
+  })
+
   it('persists daemon_backoffs across DO hibernation and enforces claim_deadline_at and job_deadline_at in alarm()', async () => {
     let fakeNow = 1_760_000_000_000
     vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
