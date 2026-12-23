@@ -43,6 +43,12 @@ const everything = { planLogin: true, apiKey: true, localModel: true }
 const localOnly = { planLogin: false, apiKey: false, localModel: true }
 
 describe('which login may review a change', () => {
+  it('refuses a ChatGPT login on a Mac, where a Claude login works', () => {
+    const mac = decideProviderAccess({ change: ownEdits, person, machine: { ...machine, sandbox: 'seatbelt', mac: true } })
+    expect(allowed(mac)).toEqual(everything)
+    expect(mac.chatGptLogin).toMatchObject({ _tag: 'Refused', reason: 'Pulldemon cannot use your ChatGPT login on a Mac yet. Use Claude Code or a local model.' })
+  })
+
   // OpenAI asks for an API key when a program runs Codex without a person.
   it('keeps a ChatGPT login for reviews that a person starts', () => {
     const alone = decideProviderAccess({ change: ownEdits, person, machine: { ...machine, unattended: true } })
@@ -98,8 +104,7 @@ describe('which login may review a change', () => {
   it.each<[string, Partial<ReviewMachine>, string]>([
     ['CI', { ci: true }, 'CI'],
     ['root', { root: true }, 'root'],
-    ['a Mac sandbox', { sandbox: 'seatbelt' }, 'Linux'],
-    ['Docker', { sandbox: 'docker' }, 'Linux'],
+    ['Docker', { sandbox: 'docker' }, 'Docker'],
   ])('keeps your login out of %s', (_name, override, reason) => {
     for (const change of [ownEdits, pullRequest(ME)]) {
       const access = decideProviderAccess({ change, person, machine: { ...machine, ...override } })
@@ -360,14 +365,14 @@ describe('the facts that the gate reads', () => {
     ['a CI value that means no', { CI: 'false' }, { ci: false }],
     ['your own machine', {}, { ci: false }],
   ])('notices %s', (_name, env, expected) => {
-    expect(readReviewMachine(env, 'bwrap')).toMatchObject(expected)
+    expect(readReviewMachine(env, 'bwrap', 'linux')).toMatchObject(expected)
   })
 
   it('notices root', () => {
     const getuid = vi.spyOn(process, 'getuid')
-    expect(readReviewMachine({}, 'bwrap').root).toBe(false)
+    expect(readReviewMachine({}, 'bwrap', 'linux').root).toBe(false)
     getuid.mockReturnValue(0)
-    expect(readReviewMachine({}, 'bwrap').root).toBe(true)
+    expect(readReviewMachine({}, 'bwrap', 'linux').root).toBe(true)
   })
 
   it('assumes a fork and a public repo when GitHub leaves out the facts', () => {

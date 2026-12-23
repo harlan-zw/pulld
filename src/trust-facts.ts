@@ -68,12 +68,13 @@ export async function readTrustedPerson(
   }
 }
 
-export function readReviewMachine(env: NodeJS.ProcessEnv, sandbox: ReviewMachine['sandbox'], unattended = false): ReviewMachine {
+export function readReviewMachine(env: NodeJS.ProcessEnv, sandbox: ReviewMachine['sandbox'], platform: NodeJS.Platform, unattended = false): ReviewMachine {
   const ci = env.CI?.trim().toLowerCase() ?? ''
   return {
     sandbox,
     ci: !['', '0', 'false'].includes(ci) || env.GITHUB_ACTIONS === 'true',
     root: process.getuid?.() === 0,
     unattended,
+    mac: platform === 'darwin',
   }
 }

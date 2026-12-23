@@ -15,10 +15,11 @@ import { codexHome } from './drivers/codex-login.ts'
 import { CODEX_KEY_READS_NOTHING, CODEX_SIGNED_OUT } from './drivers/codex.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
+import { checkMacLogin } from './mac-login.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { blocksNestedSandbox, explainMissingSandbox } from './sandbox-help.ts'
 import { buildBwrapCommand, detectSandboxBackend, findProgram, seatbeltTrustTiers } from './sandbox.ts'
-import { checkClaude } from './setup-help.ts'
+import { checkClaude, checkOwnReview } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -140,7 +141,7 @@ export function ownEditsAccess(env: NodeJS.ProcessEnv, platform: NodeJS.Platform
   return decideProviderAccess({
     change: { _tag: 'LocalChange' },
     person: { mineIds: [], mineOnPublicRepos: false, allowKeyFor: [], profilePath: localProfilePath(env) },
-    machine: readReviewMachine(env, platform === 'darwin' ? 'seatbelt' : 'bwrap', unattended),
+    machine: readReviewMachine(env, platform === 'darwin' ? 'seatbelt' : 'bwrap', platform, unattended),
   })
 }
 
@@ -380,7 +381,9 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
   // The caller's own drivers do not ask Claude Code, so nobody would wait for its answer.
   const claude = !options.drivers && access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
-    ? checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
+    ? onSeatbelt(options)
+      ? checkMacLogin(env).then(login => login._tag === 'Ok' && options.needsOwnReview ? checkOwnReview(env) : login)
+      : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
     : undefined
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => ['planLogin', 'chatGptLogin'].includes(providerCredential(kind, env, sandboxed))
