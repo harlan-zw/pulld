@@ -1,20 +1,21 @@
+import type { OutcomeRecord } from 'pulldemon'
 import type { AutomationContext, AutomationScriptReturn, RunAutomationScriptOptions, RunBuiltinAutomationOptions } from 'pulldemon/automation'
 import type { BuiltinAutomationModule } from 'pulldemon/automations'
 import type { PulldDaemonOptions } from 'pulldemon/daemon'
 import type { ClaudeAuthenticationOptions } from 'pulldemon/drivers'
 import type { GitHubClient } from 'pulldemon/github'
-import type { ReviewPolicy } from 'pulldemon/presets'
+import type { EaseTier, IssueScore, PresetBucket, PullRequestAssessment, PullRequestVerdict, ReviewPolicy, ScopeFit, VisionFit, WorthTier } from 'pulldemon/presets'
 import type { PulldPlugin } from 'pulldemon/profile'
 import type { JobSpec } from 'pulldemon/protocol'
 import type { SafePublisherOptions } from 'pulldemon/publisher'
 import type { PulldToolRegistry } from 'pulldemon/tools'
-import { definePulldPlugin, ok } from 'pulldemon'
+import { collectGitHubOutcomeRecords, computeDxFunnelMetrics, DEFAULT_CIRCUIT_BREAKER_POLICY, definePulldPlugin, evaluateOutcomeCircuitBreaker, ok } from 'pulldemon'
 import { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from 'pulldemon/automation'
 import { BUILTIN_AUTOMATION_ROUTINES, resolveBuiltinAutomation } from 'pulldemon/automations'
 import { startPulldDaemon } from 'pulldemon/daemon'
 import { checkClaudeAuthentication, createDefaultDrivers } from 'pulldemon/drivers'
-import { createGitHubClient } from 'pulldemon/github'
-import { assessPullRequest, evaluateMergeRiskFloor, parseReviewPolicyYaml, selectEffectiveModelTier } from 'pulldemon/presets'
+import { createGitHubClient, createGitHubRestHelper } from 'pulldemon/github'
+import { assessPullRequest, BUILTIN_REVIEW_POLICIES, evaluateIssueScore, evaluateMergeRiskFloor, isPresetBucket, parseReviewPolicyYaml, sanitizeConfidence, sanitizeValue, selectEffectiveModelTier } from 'pulldemon/presets'
 import { parseJobSpec } from 'pulldemon/protocol'
 import { createSafeOutputsPublisher } from 'pulldemon/publisher'
 import { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from 'pulldemon/tools'
@@ -110,6 +111,45 @@ export function loadToolsModule(workspaceDir: string, scriptPath: string) {
 
 export function checkAutomationHandler(ctx: AutomationContext): AutomationScriptReturn {
   return ctx.stateIssue ? null : { prompt: 'Inspect repository.' }
+}
+
+// A published dashboard imports the names below. Removing one breaks it on its next update.
+export interface DashboardTypes {
+  ease: EaseTier
+  worth: WorthTier
+  preset: PresetBucket
+  verdict: PullRequestVerdict
+  scopeFit: ScopeFit
+  visionFit: VisionFit
+  score: Pick<IssueScore, 'value' | 'worth' | 'ease' | 'confidence' | 'visionFit' | 'reason' | 'shortLabel' | 'face'>
+  assessment: Pick<PullRequestAssessment, 'value' | 'worth' | 'ease' | 'confidence' | 'visionFit' | 'reason' | 'verdict' | 'scopeFit'>
+}
+
+export function scoreIssue(confidence: number): DashboardTypes['score'] {
+  return evaluateIssueScore({
+    kind: 'bug',
+    worth: 4,
+    confidence: sanitizeConfidence(confidence),
+    ease: 4,
+    hasSufficientContext: true,
+  })
+}
+
+export function dashboardPolicy(preset: string, value: number) {
+  return { policy: isPresetBucket(preset) ? BUILTIN_REVIEW_POLICIES[preset] : null, value: sanitizeValue(value) }
+}
+
+export async function collectOutcomes(repo: string, token: string): Promise<OutcomeRecord[]> {
+  const collected = await collectGitHubOutcomeRecords({ repo, github: createGitHubRestHelper({ repository: repo, token }) })
+  return collected._tag === 'Ok' ? collected.value.records : []
+}
+
+export function summarizeOutcomes(records: readonly OutcomeRecord[]) {
+  return {
+    metrics: computeDxFunnelMetrics(records),
+    breaker: evaluateOutcomeCircuitBreaker(records),
+    minimum: DEFAULT_CIRCUIT_BREAKER_POLICY.minRevertsToTrip,
+  }
 }
 
 void invalidPlugin
