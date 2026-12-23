@@ -32,6 +32,8 @@ For the full workflow, use `init --with-workflow` instead.
 
 ## 2. Start the service
 
+**On Ubuntu 26.04, `pulldemon service install` does not start the service yet.** Use the [example unit in the sandbox guide](sandbox.md#option-1-linux-bubblewrap-bwrap-systemd-user-service) there. Reviews from your terminal work.
+
 The service needs an API key or a model on your machine. In its default sandbox, it cannot use your Claude or ChatGPT login.
 
 Add your provider settings to `~/.config/pulld/daemon.env` before installing the service.
