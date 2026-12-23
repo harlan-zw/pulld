@@ -37,6 +37,18 @@ const everything = { planLogin: true, apiKey: true, localModel: true }
 const localOnly = { planLogin: false, apiKey: false, localModel: true }
 
 describe('which login may review a change', () => {
+  // OpenAI asks for an API key when a program runs Codex without a person.
+  it('keeps a ChatGPT login for reviews that a person starts', () => {
+    const byHand = decideProviderAccess({ change: ownBranch, person, machine })
+    expect(byHand.chatGptLogin).toEqual({ _tag: 'Allowed' })
+    const alone = decideProviderAccess({ change: ownBranch, person, machine: { ...machine, unattended: true } })
+    expect(allowed(alone)).toEqual(everything)
+    expect(alone.chatGptLogin).toMatchObject({ _tag: 'Refused', reason: expect.stringContaining('OpenAI asks for a key when nobody starts the review.') })
+    // The reason that also covers Claude comes first.
+    const teammate = decideProviderAccess({ change: pullRequest(MARIA), person, machine: { ...machine, unattended: true } })
+    expect(teammate.chatGptLogin).toEqual(teammate.planLogin)
+  })
+
   it.each<[string, ReviewedChange, ReturnType<typeof allowed>]>([
     ['your own edits', ownBranch, everything],
     ['your own edits on a branch you never pushed', { _tag: 'LocalChange', branch: 'new', fetchedFromPullRequest: false }, everything],

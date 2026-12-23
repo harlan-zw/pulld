@@ -54,10 +54,13 @@ export interface ReviewMachine {
   sandbox: SandboxBackend
   ci: boolean
   root: boolean
+  /** True when a program started the review, such as `pulldemon watch`. */
+  unattended?: boolean
 }
 
 export type AccessDecision = { _tag: 'Allowed' } | { _tag: 'Refused', reason: string }
-export type ProviderCredential = 'planLogin' | 'apiKey' | 'localModel'
+/** `chatGptLogin` is a plan login with one more rule: a person must start the review. */
+export type ProviderCredential = 'planLogin' | 'chatGptLogin' | 'apiKey' | 'localModel'
 export type ProviderAccess = Record<ProviderCredential, AccessDecision>
 
 type Owner = { _tag: 'You' } | { _tag: 'Other', scope: KeyScope, reason: string }
@@ -117,11 +120,15 @@ export function decideProviderAccess({ change, person, machine }: {
 }): ProviderAccess {
   if (change._tag === 'PullRequest' && change.fork && machine.sandbox === 'none') {
     const never = refuse('This pull request comes from a fork, so it needs the sandbox. Run the review again without --unsafe-no-sandbox.')
-    return { planLogin: never, apiKey: never, localModel: never }
+    return { planLogin: never, chatGptLogin: never, apiKey: never, localModel: never }
   }
   const owner = findOwner(change, person)
+  const planLogin = decidePlanLogin(change, machine, owner)
   return {
-    planLogin: decidePlanLogin(change, machine, owner),
+    planLogin,
+    chatGptLogin: planLogin._tag === 'Allowed' && machine.unattended
+      ? refuse('Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.')
+      : planLogin,
     apiKey: owner._tag === 'You' || person.allowKeyFor.includes(owner.scope)
       ? ALLOWED
       : refuse(`An API key reviews changes from ${owner.scope} only after you turn it on. Add "allowKeyFor: [${owner.scope}]" to ${person.profilePath}.`),

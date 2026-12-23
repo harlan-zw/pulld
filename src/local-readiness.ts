@@ -90,18 +90,16 @@ interface LocalDriverOptions {
   sandboxed: boolean
   /** Which credentials may review this change. Comes from `decideProviderAccess`. */
   access: ProviderAccess
-  /** True when a program started the review and nobody waits for it. */
-  unattended?: boolean
   /** The command that a person typed, for messages that name the next one. */
   reviewCommand?: string
 }
 
 /** Access for a person's own edits. Setup commands ask before any change exists. */
-export function ownEditsAccess(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): ProviderAccess {
+export function ownEditsAccess(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, unattended = false): ProviderAccess {
   return decideProviderAccess({
     change: { _tag: 'LocalChange', branch: 'HEAD', fetchedFromPullRequest: false },
     person: { mineIds: [], mineOnPublicRepos: false, allowKeyFor: [], profilePath: localProfilePath(env) },
-    machine: readReviewMachine(env, platform === 'darwin' ? 'seatbelt' : 'bwrap'),
+    machine: readReviewMachine(env, platform === 'darwin' ? 'seatbelt' : 'bwrap', unattended),
   })
 }
 
@@ -118,7 +116,7 @@ export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.Proce
     case 'http':
       return hasKey('PULLD_HTTP_API_KEY', 'PULLD_API_KEY') && !hasLoopbackEndpoint(env) ? 'apiKey' : 'localModel'
     case 'codex':
-      return hasKey('OPENAI_API_KEY', 'CODEX_API_KEY') ? 'apiKey' : 'planLogin'
+      return hasKey('OPENAI_API_KEY', 'CODEX_API_KEY') ? 'apiKey' : 'chatGptLogin'
     case 'opencode':
       return hasKey(...OPENCODE_KEYS) ? 'apiKey' : 'planLogin'
     case 'claude':
@@ -139,10 +137,8 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
-  if (kind === 'codex' && credential === 'planLogin' && options.unattended)
-    return 'Codex needs an API key here. Pulldemon uses your ChatGPT login only for a review that you start.'
   // Codex keeps the login outside our sandbox. Its probe tests the sandbox for its commands.
-  if (kind === 'codex' && credential === 'planLogin' && !findProgram('codex', env.PATH))
+  if (credential === 'chatGptLogin' && !findProgram('codex', env.PATH))
     return 'Codex is not installed.'
   if (sandboxed && kind === 'agy')
     return 'The local review sandbox cannot use Antigravity host logins.'
@@ -156,7 +152,7 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
   // A provider that the access rules refuse never gets as far as its login.
-  const codexPlanLogin = options.access.planLogin._tag === 'Allowed' && providerCredential('codex', options.env) === 'planLogin'
+  const codexPlanLogin = options.access.chatGptLogin._tag === 'Allowed' && providerCredential('codex', options.env) === 'chatGptLogin'
   return createDefaultDrivers({ ...options, codexPlanLogin }).map((driver) => {
     const detail = providerRequirement(driver.id, options)
     if (!detail)
@@ -168,7 +164,7 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   })
 }
 
-function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string, codexInstalled: boolean): string {
+function otherWays({ planLogin, chatGptLogin, apiKey }: ProviderAccess, reviewCommand: string, codexInstalled: boolean): string {
   return [
     ...(planLogin._tag === 'Allowed'
       ? [
@@ -177,7 +173,7 @@ function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string,
           '  Your Claude plan',
           '    Install Claude Code from https://claude.com/claude-code. Then run:',
           '    claude auth login',
-          ...(codexInstalled ? [] : ['', '  Your ChatGPT plan', '    Install Codex from https://learn.chatgpt.com/docs/codex/cli. Then run:', '    codex login']),
+          ...(codexInstalled || chatGptLogin._tag === 'Refused' ? [] : ['', '  Your ChatGPT plan', '    Install Codex from https://learn.chatgpt.com/docs/codex/cli. Then run:', '    codex login']),
         ]
       : ['Use one of these instead:']),
     '',

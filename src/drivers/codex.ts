@@ -4,7 +4,7 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { CodexCommand } from './codex-login.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -249,6 +249,17 @@ function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' |
   return null
 }
 
+/**
+ * Codex reads files with commands, and it starts a sandbox for each one. Ubuntu refuses that sandbox inside ours,
+ * so Codex would answer without reading a file. Only that refusal counts here. An older Codex may not know this test.
+ */
+function findCommandRefusal(wrapped: CodexCommand & { args: string[] }, cwd: string, signal: AbortSignal): Promise<string | undefined> {
+  return new Promise((done) => {
+    execFile(wrapped.binary, wrapped.args, { cwd, env: wrapped.env, signal, timeout: PROBE_TIMEOUT_MS }, (error, _stdout, stderr) =>
+      done(error ? stderr.split('\n').find(line => line.startsWith('bwrap: ')) : undefined))
+  })
+}
+
 export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver {
   const binary = options.binary ?? 'codex'
   const baseEnv = options.env ?? process.env
@@ -376,6 +387,18 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     const wrapped = wrapCommand
       ? wrapCommand(binary, args, env)
       : { command: binary, args, env }
+
+    if (wrapCommand && sandboxMode !== 'danger-full-access') {
+      const test = wrapCommand(binary, ['sandbox', '-P', ':read-only', '--', 'true'], env)
+      const refusal = await findCommandRefusal({ binary: test.command, args: test.args, env: test.env }, ctx.sandbox.workspaceDir, ctx.signal)
+      if (refusal) {
+        ctx.onEvent({ type: 'agent.log', stream: 'system', summary: truncateSummary(refusal) })
+        return err({
+          _tag: 'Configuration',
+          message: 'Codex could not read any files, so nothing was reviewed. This system does not let Codex start its own sandbox inside the Pulldemon sandbox. Use Claude Code or a local model. For your own changes, you can also run "codex login" and review without an API key.',
+        })
+      }
+    }
 
     let sessionId: string | undefined = resumeSessionId
     let turnMessage: string | undefined

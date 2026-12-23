@@ -1879,7 +1879,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     profilePath,
     change,
   )
-  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value) })
+  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value, options.unattended) })
   if (access.localModel._tag === 'Refused')
     return err({ _tag: 'Configuration', message: access.localModel.reason })
 
@@ -1892,7 +1892,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     platform,
     reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
     sandboxed: sandbox.value !== 'none',
-    unattended: options.unattended === true,
     requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),
@@ -2080,7 +2079,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (turnResult._tag === 'Err') {
       const ownLogin = loginFile
         ? { name: 'Claude', command: 'claude auth login' }
-        : selectedDriver.id === 'codex' && providerCredential('codex', env) === 'planLogin'
+        : selectedDriver.id === 'codex' && providerCredential('codex', env) === 'chatGptLogin'
           ? { name: 'Codex', command: 'codex login' }
           : undefined
       if (turnResult.error._tag === 'Authorization' && ownLogin) {

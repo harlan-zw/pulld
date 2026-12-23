@@ -68,6 +68,18 @@ async function signedIn(options: { codex?: string, login?: boolean } = {}) {
   return { home, cwd, env, run: (extra = {}) => runLocalReview({ baseRef: 'main', driver: 'codex', cwd, env, bwrapAvailable: true, ...extra }) }
 }
 
+describe('a review with Codex and an API key', () => {
+  it.skipIf(!canRunBwrap)('never passes for a review when Codex could read no files', async () => {
+    const { cwd, env, run } = await signedIn({ codex: fakeCodex('cannot start', answer) })
+    const result = await run({ env: { ...env, OPENAI_API_KEY: 'fixture-only' } })
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringMatching(/^Codex could not read any files, so nothing was reviewed\./) } })
+    const lines: string[] = []
+    expect(await runCli(['review', '--driver', 'codex', '--base', 'main'], { cwd, env: { ...env, OPENAI_API_KEY: 'fixture-only' }, stdout: line => lines.push(line), stderr: line => lines.push(line) })).toBe(1)
+    expect(lines.join('\n')).toContain('nothing was reviewed')
+    expect(lines.join('\n')).not.toMatch(/Ready|looks good/)
+  })
+})
+
 describe('a review on your own ChatGPT login', () => {
   // Real Codex, a scripted model, a planted login. No plan is used and nothing leaves the machine.
   it.skipIf(!canRunBwrap || !realCodex)('never lets a Codex command read the login or reach the network', async () => {
@@ -160,7 +172,7 @@ esac
   // OpenAI asks for an API key when a program runs Codex without a person.
   it('needs an API key when nobody started the review', async () => {
     const { home, run } = await signedIn()
-    expect(await run({ unattended: true })).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Codex needs an API key here. Pulldemon uses your ChatGPT login only for a review that you start.') } })
+    expect(await run({ unattended: true })).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.') } })
     expect(existsSync(join(home, 'exec-args'))).toBe(false)
   })
 
