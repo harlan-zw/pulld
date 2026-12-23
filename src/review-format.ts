@@ -140,7 +140,7 @@ export function describePartialReview(partial: PartialReview): string {
   const files = [...new Set(partial.omittedFiles ?? [])].map(file => `\`${cleanLine(file).replaceAll('`', '')}\``)
   const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
   const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
-  return `${cleanLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+  return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
 }
 
 const UNREAD_FILE_LABEL = 'file not read'
@@ -297,7 +297,7 @@ export interface InlineFindingRenderOptions {
   disclosure?: string
 }
 
-function cleanLine(value: string): string {
+function cleanLongLine(value: string): string {
   return value
     // Normalize line endings (including lone \r) to spaces BEFORE stripping control characters
     // so rendering never deletes \r and reconstructs tokens that were separated during scrubbing.
@@ -307,7 +307,10 @@ function cleanLine(value: string): string {
     .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .replaceAll(/\s+/g, ' ')
     .trim()
-    .slice(0, MAX_LINE_CHARS)
+}
+
+function cleanLine(value: string): string {
+  return cleanLongLine(value).slice(0, MAX_LINE_CHARS)
 }
 
 function cleanText(value: string): string {
