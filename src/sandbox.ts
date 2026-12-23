@@ -467,6 +467,9 @@ export interface DetectSandboxBackendOptions {
   requiredBinaries?: readonly string[]
 }
 
+/** The smallest sandbox. A machine that starts it can start the real one. */
+export const BWRAP_PROBE_ARGS = ['--unshare-pid', '--ro-bind', '/', '/', 'true']
+
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
     execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
@@ -500,7 +503,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Bubblewrap runs only on Linux. On macOS, pass --sandbox seatbelt or --sandbox docker.',
       })
     }
-    if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+    if (probe('bwrap', BWRAP_PROBE_ARGS))
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
@@ -557,7 +560,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   }
 
   // requested === 'auto': prefer a working per-job OS sandbox before outer-sandbox fallback.
-  if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+  if (platform === 'linux' && probe('bwrap', BWRAP_PROBE_ARGS))
     return ok('bwrap')
 
   if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
@@ -568,7 +571,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
 
   return err({
     _tag: 'Configuration',
-    message: 'No OS sandbox is available. On Linux, install bubblewrap; on macOS, enable sandbox-exec; or pass --sandbox docker. For local testing only, pass --unsafe-no-sandbox.',
+    message: 'No OS sandbox is available. Run "pulldemon doctor" to see why, and how to fix it. You can also pass --sandbox docker.',
   })
 }
 
@@ -2375,7 +2378,7 @@ export async function prepareJobSandbox(
       await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
       const seatbeltProfilePath = join(agentConfigDir, 'seatbelt.sb')
       const hostStringEnv: Record<string, string> = {}
-      for (const [k, v] of Object.entries(process.env)) {
+      for (const [k, v] of Object.entries(options.hostEnv ?? process.env)) {
         if (v !== undefined)
           hostStringEnv[k] = v
       }

@@ -57,8 +57,9 @@ EOF
 - **Read-only binaries and profile:** `%h/.local/bin`, `%h/.local/share/pnpm`, `%h/.local/share/claude`, and `%h/.config/pulld/profile.yaml` mount read-only.
 - **Scoped auth mounts only:** Only `%h/.claude`, `%h/.claude.json`, and `%h/.codex` bind-mount read-write so vendor CLIs can refresh OAuth tokens.
 - **Hidden secrets and repos:** `~/.ssh`, `~/.config/gh`, `~/.config/pulld/daemon.env`, and local code repositories do not exist inside the sandbox.
-- **Environment injection:** systemd reads `EnvironmentFile=%h/.config/pulld/daemon.env` before launching `bwrap`.
-  Pulldemon strips `PULLD_DAEMON_TOKEN` before spawning `claude`, `codex`, `agy`, or `opencode`.
+- **Token of the daemon:** The unit opens `daemon.env` as file 3, and `pulld start --secrets-file /dev/fd/3` reads and closes it. No process in the sandbox has the token in its environment.
+  Do not add `EnvironmentFile=` to this unit, because Bubblewrap would keep the token in its own environment.
+  The daemon prints a warning at start when another process in the sandbox holds the token. If your copy of the unit is older, copy it again. This unit needs Pulldemon 0.29.0 or later. An older version does not know `--secrets-file` and restarts again and again.
 
 ### What each job may do
 
@@ -152,7 +153,7 @@ docker run --rm -it \
 ```
 
 If your container runtime blocks nested `bwrap` user namespaces, `pulld start` exits with an error.
-If you rely on the container itself for isolation, pass `-e PULLD_OUTER_SANDBOX=1`.
+If you rely on the container itself for isolation, pass `-e PULLD_OUTER_SANDBOX=1`, and do not pass `--init`. The first process that `--init` adds would keep the values of `--env-file`.
 To run per-job Docker isolation from a host daemon, pass `--sandbox docker --docker-image <image>`.
 The image must include your chosen agent provider CLI.
 For Claude, the image must also include `node` on its `PATH`. Pulldemon uses it to keep Claude inside the workspace, and stops the review without it.
@@ -162,7 +163,7 @@ Never mount host `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env` into th
 
 ## Troubleshooting
 
-- **`bwrap: setting up uid map: Permission denied`:** Confirm `NoNewPrivileges=yes` is omitted in the systemd unit and `/etc/apparmor.d/bwrap` is installed.
+- **`bwrap: setting up uid map: Permission denied`:** Confirm `NoNewPrivileges=yes` is omitted in the systemd unit. On Ubuntu 24.04, also [turn on the rule for Bubblewrap](../limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - **`pulld: not found` inside `bwrap`:** Add `--ro-bind` for the directory containing your `node` and `pulld` binaries and include it in `Environment=PATH=...`.
 - **Auth permission errors in Docker:** Match container UID and GID to your host user (`id -u` and `id -g`) so the container can refresh CLI auth files.
 - **DNS resolution failures inside `bwrap`:** Keep `--ro-bind-try /run/systemd/resolve /run/systemd/resolve` and `--ro-bind /etc /etc` so `/etc/resolv.conf` remains readable.

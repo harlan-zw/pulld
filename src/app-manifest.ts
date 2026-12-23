@@ -1070,7 +1070,7 @@ export function formatDoctorReport(report: DoctorReport): string {
   for (const check of report.checks) {
     lines.push(`[${badge[check.status]}] ${check.label}: ${check.detail}`)
     if (check.remedy && check.status !== 'pass')
-      lines.push(`       Fix: ${check.remedy}`)
+      lines.push(`       Fix: ${check.remedy}`.replaceAll(/\n(?=.)/g, '\n       '))
   }
   if (report.drivers.length > 0) {
     lines.push('')

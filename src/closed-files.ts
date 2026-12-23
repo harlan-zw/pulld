@@ -17,9 +17,10 @@ export interface OpenFiles {
   write?: readonly string[]
 }
 
-const SYSTEM_PROGRAMS = ['/usr', '/bin', '/sbin', '/lib', '/lib64']
+const SYSTEM_PROGRAMS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/nix/store']
 /** Under `/proc`, a program in here can open only its own files. */
-const SYSTEM_FILES = ['/etc', '/proc', '/sys', '/run/systemd/resolve']
+// The name server file and the certificates can be links to a folder outside /etc.
+const SYSTEM_FILES = ['/etc', '/etc/resolv.conf', '/var/lib/ca-certificates', '/proc', '/sys', '/run/systemd/resolve']
 const DEVICES = ['/dev/null', '/dev/zero', '/dev/full', '/dev/random', '/dev/urandom', '/dev/tty']
 
 const FOLDER_ACCESS = {
