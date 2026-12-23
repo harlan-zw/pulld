@@ -237,7 +237,7 @@ export function buildDriverSystemPrompt(
 export const MALFORMED_PROPOSALS_DIAGNOSTIC = 'Malformed pulld-proposals JSON; raw output suppressed from PR comments.'
 
 export type ProposalExtractionResult
-  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean, repairs?: string[], rejectedReasons?: string[] }
+  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean, rejectedReasons?: string[] }
     | { _tag: 'Empty', hadProposalsBlock: boolean, rejectedReasons?: string[] }
     | { _tag: 'Malformed', reason: string }
 
@@ -333,7 +333,6 @@ export function parseProposalsFromText(
     : undefined
   const validated: SafeOutputProposal[] = []
   const rejectedReasons: string[] = []
-  const repairs: string[] = []
 
   for (const item of extracted.proposals) {
     let candidate: unknown = item
@@ -343,9 +342,7 @@ export function parseProposalsFromText(
       candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const { proposal, notes } = repairReviewFindings(candidate)
-    repairs.push(...notes)
-    const parsed = parseSafeOutputProposal(proposal)
+    const parsed = parseSafeOutputProposal(repairReviewFindings(candidate))
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -369,7 +366,6 @@ export function parseProposalsFromText(
     _tag: 'Extracted',
     proposals: validated,
     recovered: extracted.recovered,
-    ...(repairs.length > 0 ? { repairs } : {}),
     ...(rejectedReasons.length > 0 ? { rejectedReasons } : {}),
   }
 }
@@ -411,8 +407,6 @@ export async function extractDriverTurnProposals(
         summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
       })
     }
-    if (extracted.repairs)
-      ctx.onEvent({ type: 'agent.log', stream: 'system', summary: `Read the review with small changes. ${extracted.repairs.join('. ')}.` })
     if (extracted.rejectedReasons && extracted.rejectedReasons.length > 0) {
       ctx.onEvent({
         type: 'agent.log',

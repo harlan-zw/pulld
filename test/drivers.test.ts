@@ -1268,13 +1268,10 @@ describe('a finished review beside other text', () => {
     `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
   const clean = block([])
 
-  async function read(finalText: string, earlier: string[] = [], logs: string[] = []) {
+  async function read(finalText: string, earlier: string[] = []) {
     const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
     const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({
-      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }),
-      onEvent: event => event.type === 'agent.log' && logs.push(event.summary),
-    })
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }) })
     return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
   }
 
@@ -1338,17 +1335,42 @@ describe('a finished review beside other text', () => {
   })
 
   // Each fault comes from a real answer, or from a field that our prompt does not name.
-  it.each<[string, unknown[], unknown[], string]>([
-    ['a title over the limit', [{ ...finding, summary: 'x'.repeat(230) }], [{ ...finding, summary: `${'x'.repeat(199)}…` }], 'Shortened "summary"'],
-    ['a field that nobody asked for', [{ ...finding, endLine: 12, category: 'bug' }], [finding], 'Ignored "endLine". Ignored "category"'],
-    ['empty optional fields', [{ ...finding, path: '', line: null, fix: ' ', suggestion: null, scope: '' }], [finding], ''],
-    ['a file finding on line 0', [{ ...finding, path: 'src/fee.ts', line: 0 }], [{ ...finding, path: 'src/fee.ts' }], ''],
-    ['a suggestion that we cannot show', [{ ...finding, suggestion: '```ts\nfee()\n```' }], [finding], 'Ignored "suggestion"'],
-    ['a blocking mark that agrees', [{ ...finding, blocking: true }, { ...finding, severity: 'low', blocking: false }], [finding, { ...finding, severity: 'low' }], 'Ignored "blocking"'],
-  ])('keeps every finding with %s', async (_name, sent, shown, note) => {
-    const events: string[] = []
-    expect(await read(block(sent), [], events)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: shown } } })
-    expect(events.filter(event => event.startsWith('Read the review'))).toEqual(note ? [`Read the review with small changes. ${note}.`] : [])
+  const place = { path: 'src/fee.ts', line: 9 }
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ['empty optional fields', { path: '', line: null, fix: ' ', suggestion: null, scope: '', side: '', tags: [] }, {}],
+    ['a file finding on line 0', { path: 'src/fee.ts', line: 0 }, { path: 'src/fee.ts' }],
+    ['another name for the path', { path: null, filename: 'src/fee.ts', line: 9 }, place],
+    ['a second path', { ...place, file: 'src/db.ts' }, { ...place, proof: 'Two calls. (file: src/db.ts)' }],
+    ['a side in lower case', { ...place, side: 'left' }, { ...place, side: 'LEFT' }],
+    ['an unknown side without a line', { path: 'src/fee.ts', side: 'both' }, { path: 'src/fee.ts' }],
+    ['fields that repeat the place', { ...place, endLine: 12, column: 3 }, place],
+    ['a blocking mark that agrees', { blocking: true }, {}],
+    // The proof keeps text that has no place of its own.
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, { proof: 'Two calls. (also: src/db.ts:9 has an SQL injection too.)' }],
+    ['a title over the limit', { summary: `  ${'x'.repeat(230)}` }, { summary: `${'x'.repeat(199)}…`, proof: `${'x'.repeat(230)} Two calls.` }],
+    ['an emoji at the limit', { summary: `${'x'.repeat(195)}👩‍👩‍👧‍👦${'x'.repeat(9)}` }, { summary: `${'x'.repeat(195)}…`, proof: `${'x'.repeat(195)}👩‍👩‍👧‍👦${'x'.repeat(9)} Two calls.` }],
+  ])('keeps a finding with %s, and says nothing', async (_name, fault, shown) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', body: '', findings: [{ ...finding, ...shown }] } } })
+  })
+
+  it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
+    ['a long proof', { proof: 'x'.repeat(2_100) }, { proof: `${'x'.repeat(1_999)}…` }, 'a long proof'],
+    ['a long fix', { fix: 'x'.repeat(1_100) }, { fix: `${'x'.repeat(999)}…` }, 'a long fix'],
+    ['a suggestion that we cannot show', { suggestion: '```ts\nfee()\n```' }, {}, 'a code suggestion'],
+    ['two of these', { proof: 'x'.repeat(2_100), suggestion: 5 }, { proof: `${'x'.repeat(1_999)}…` }, 'a long proof and a code suggestion'],
+  ])('tells the reader about %s', async (_name, fault, shown, lost) => {
+    const result = await read(block([{ ...finding, ...fault }]))
+    expect(result).toMatchObject({ _tag: 'Ok', value: { review: { body: `Pulldemon could not show all of this review. It cut or left out ${lost}.` } } })
+    if (result._tag === 'Ok')
+      expect(result.value.review.findings).toEqual([{ ...finding, ...shown }])
+  })
+
+  // Two findings with one title in one file share one thread.
+  it('keeps two long titles apart when they are equal after the cut', async () => {
+    const long = (end: string) => ({ ...finding, summary: `${'x'.repeat(210)} ${end}` })
+    const result = await read(block([long('one'), long('two')]))
+    const titles = result._tag === 'Ok' ? result.value.review.findings!.map(({ summary }) => summary) : []
+    expect(titles).toEqual([`${'x'.repeat(199)}…`, `${'x'.repeat(193)}… (2)`])
   })
 
   it('reads a raw tab in a string, and an empty list beside the review', async () => {
@@ -1369,6 +1391,13 @@ describe('a finished review beside other text', () => {
     ['no title', { summary: '' }],
     ['a blocking mark that disagrees', { severity: 'low', blocking: true }],
     ['a verdict in an unknown field', { extra: { event: 'REQUEST_CHANGES' } }],
+    ['a status that requests changes', { status: 'REQUEST_CHANGES' }],
+    ['a second spelling of a known field', { severity: 'low', Severity: 'critical' }],
+    ['an unknown flag', { mustFix: true }],
+    ['a flag that says no', { approved: false }],
+    ['a list of other problems', { related: [{ title: 'Auth is bypassed' }] }],
+    ['a high priority', { severity: 'low', priority: 'P0' }],
+    ['an unknown side on a line', { path: 'src/fee.ts', line: 9, side: 'old' }],
   ])('refuses a finding with %s', async (_name, fault) => {
     expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
   })

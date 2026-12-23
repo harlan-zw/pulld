@@ -83,7 +83,7 @@ Keep provider credentials off GitHub and the relay.
 
 ## Automate pull request reviews
 
-[Connect a personal public repository](./docs/guides/first-review.md#connect-github) to the default pool on `https://relay.pulld.dev`.
+[Connect a personal public repository](./docs/guides/connect-github.md) to the default pool on `https://relay.pulld.dev`.
 Your daemon reviews encrypted snapshots from the same repository.
 GitHub Actions posts the review. This setup skips drafts, forks, commands, patches and scheduled work.
 
@@ -365,7 +365,8 @@ Pulldemon verifies the signature offline. Never commit a key.
 
 | Guide | Covers |
 | --- | --- |
-| [Run your first review](./docs/guides/first-review.md) | Review a local change, then connect GitHub if you want automatic reviews. |
+| [Run your first review](./docs/first-review.md) | Review a local change. |
+| [Connect GitHub](./docs/guides/connect-github.md) | Get a review on every pull request. |
 | [Run Pulldemon in GitHub Actions](./docs/guides/github-ci-bridge.md) | OIDC trust flow and fork-safe reviews. |
 | [Configure workflows](./docs/guides/workflows.md) | `.pulld.yaml` policy, state keys, and codemode scripts. |
 | [Sandbox the Pulldemon daemon](./docs/guides/sandbox.md) | Threat model and Bubblewrap (`bwrap`) isolation. |

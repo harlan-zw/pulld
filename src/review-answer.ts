@@ -218,7 +218,7 @@ export function readReviewAnswer(text: string, progress = false): ReviewAnswer |
             others.push(other.value)
           continue
         }
-        const { proposal: repaired } = repairReviewFindings(proposal)
+        const repaired = repairReviewFindings(proposal)
         const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
