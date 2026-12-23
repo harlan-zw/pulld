@@ -138,6 +138,8 @@ export interface RunDoctorOptions {
   fs?: ServiceFs
   /** Our own file, to name a command that works. */
   program?: string
+  /** The path that the person started. */
+  startedFrom?: string
   release?: OwnRelease
   cwd?: string
   fetch?: typeof globalThis.fetch
@@ -923,7 +925,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   const checks: DoctorCheck[] = []
   const program = options.program ?? resolveDefaultPulldBin()
   if (options.release)
-    checks.push({ id: 'version', label: 'Pulldemon', status: 'pass', detail: describeOwnCopy(options.release, describePlace(program, env)) })
+    checks.push({ id: 'version', label: 'Pulldemon', status: 'pass', detail: describeOwnCopy(options.release, describePlace(program, env, options.startedFrom)) })
 
   // 1. Node.js version check
   const major = parseNodeMajor(nodeVersion)
@@ -988,13 +990,13 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     ...(sandboxResult.remedy ? { remedy: sandboxResult.remedy } : {}),
   })
 
-  const service = await findServiceProblem({ platform, env, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.fs ? { fs: options.fs } : {}) })
+  const service = await findServiceProblem({ platform, env, pulldBin: program, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.fs ? { fs: options.fs } : {}) })
   if (service) {
     checks.push({
       id: 'service',
       label: 'Background service',
-      // A temporary copy still works.
-      status: service.kind === 'project' ? 'fail' : 'warn',
+      // The other problems leave a service that still works.
+      status: service.kind === 'project' || service.kind === 'gone' ? 'fail' : 'warn',
       detail: service.detail,
       remedy: service.remedy,
     })

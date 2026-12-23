@@ -1042,6 +1042,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.checkSandbox ? { checkSandbox: deps.checkSandbox } : {}),
         ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
         ...(deps.pulldBin ? { program: deps.pulldBin } : {}),
+        ...(deps.startedFrom ? { startedFrom: deps.startedFrom } : {}),
         release: await ownRelease(),
         cwd,
         fetch: fetchFn,
@@ -1096,7 +1097,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         // The result can already say how to update. One line about it is enough.
         const isWatched = (deps.isTerminal ?? process.stdout.isTTY === true) && !readReviewMachine(env, 'none').ci
         const hint = isWatched && !stoppedBy && !reviewRes.value.updateHint
-          ? explainInstalledCopy(await ownRelease(), describePlace(ownProgram, env), env, (deps.now ?? Date.now)())
+          ? explainInstalledCopy(await ownRelease(), describePlace(ownProgram, env, deps.startedFrom), env, (deps.now ?? Date.now)())
           : undefined
         if (hint)
           stderr(`${hint}\n`)

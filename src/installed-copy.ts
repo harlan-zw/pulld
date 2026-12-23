@@ -10,7 +10,9 @@ import { err, ok } from './types.ts'
 const TEMPORARY = /[\\/](?:_npx[\\/]|dlx[\\/]|dlx-|bunx-)/
 export const TEMPORARY_NPX = /[\\/]_npx[\\/]/
 /** The folders in which Yarn, pnpm and Bun keep global packages. They have a package.json, like a project. */
-const GLOBAL_FOLDER = /[\\/](?:yarn[\\/]global|pnpm[\\/]global(?:[\\/][^\\/]+){1,2}|\.bun[\\/]install[\\/]global)$/
+const GLOBAL_FOLDER = /[\\/](?:yarn[\\/]global$|\.bun[\\/]install[\\/]global$|pnpm[\\/](?:global|store)[\\/])/
+/** pnpm gives each version its own folder. An update makes a new one, and the old one stays for a while. */
+const ONE_VERSION = /[\\/](?:[^\\/]*store[\\/]v\d+[\\/]links|global[\\/]\d+[\\/]\.pnpm|global[\\/]v\d+[\\/][0-9a-f]+-[0-9a-f]+-[0-9a-f]+)[\\/]/
 
 export interface InstalledCopyOptions {
   /** The file of Pulldemon that the service would start. */
@@ -99,11 +101,64 @@ export function findCopyProblem({ program, startedFrom, node, command, env = pro
     problem: `copy of Pulldemon ${inProject ? IN_PROJECT : 'is temporary, so a background service would lose it.'}`,
     remedy: [
       // In the same terminal, `npm install --global` would use the folder of the project again.
-      `${inProject && place.isGlobal ? 'Open a new terminal in your home folder, then run:' : 'Install it, then try again:'}\n  npm install --global pulldemon\n  ${command}`,
+      `${place.inProject && place.isGlobal ? 'Open a new terminal in your home folder, then run:' : 'Install it, then try again:'}\n  npm install --global pulldemon\n  ${command}`,
       ...(isGlobalFolderClosed(node) ? ['If npm says EACCES, use this for the first command:\n  npm install --global --prefix ~/.local pulldemon'] : []),
       ...(canChoose ? [FROM_SOURCE_HINT] : []),
     ].join('\n\n'),
   }
+}
+
+/**
+ * The paths that always lead to the current version, each with the folder that holds the link. They come from
+ * the package managers: pnpm 11 starts a program through its own link, pnpm 10 keeps one beside the versions,
+ * and Homebrew documents `opt`.
+ */
+function listCurrentLinks(file: string, startedFrom: string | undefined): { link: string, holder: string }[] {
+  const pnpm11 = /^(.*[\\/]global[\\/]v\d+)[\\/][0-9a-f]{64}[\\/]node_modules[\\/]pulldemon[\\/]/.exec(startedFrom ?? '')
+  const pnpm10 = /^(.*[\\/]global[\\/]\d+)[\\/]\.pnpm[\\/]/.exec(file)
+  const homebrew = /^(.*)[\\/]Cellar[\\/](node(?:@\d+)?)[\\/][^\\/]+[\\/]bin[\\/]node$/.exec(file)
+  return [
+    ...(pnpm11 && startedFrom !== undefined ? [{ link: startedFrom, holder: pnpm11[1]! }] : []),
+    ...(pnpm10 ? [{ link: join(pnpm10[1]!, 'node_modules/pulldemon/bin/pulld.mjs'), holder: join(pnpm10[1]!, 'node_modules') }] : []),
+    ...(homebrew ? [{ link: join(homebrew[1]!, 'opt', homebrew[2]!, 'bin/node'), holder: join(homebrew[1]!, 'opt') }] : []),
+  ]
+}
+
+function findCurrentLink(path: string, startedFrom: string | undefined, env: NodeJS.ProcessEnv): string {
+  const file = realPlace(path)
+  const known = findProjects(dirname(file), env)
+  // A link in a repository that does not hold the file would let that repository choose what starts.
+  return listCurrentLinks(file, startedFrom)
+    .find(({ link, holder }) => existsSync(link) && realPlace(link) === file && findProjects(holder, env).every(project => known.includes(project)))
+    ?.link ?? path
+}
+
+/** The files for a service, so that it follows an update. Ask `checkInstalledCopy` first, because this makes no decision. */
+export function chooseServiceFiles({ program, node, startedFrom, env = process.env }: { program: string, node: string, startedFrom?: string, env?: NodeJS.ProcessEnv }): { program: string, node: string } {
+  return { program: findCurrentLink(program, startedFrom, env), node: findCurrentLink(node, undefined, env) }
+}
+
+export interface ServiceFileProblem {
+  /** `gone` and `project` do not start. The others still work. */
+  kind: CopyProblem['kind'] | 'gone' | 'one-version'
+  detail: string
+  remedy: string
+}
+
+/** Looks at the two files of a service that is installed now. `repair` holds the commands that set it up again. */
+export function findServiceFileProblem(options: InstalledCopyOptions & { node: string, repair: readonly string[], exists?: (path: string) => boolean }): ServiceFileProblem | undefined {
+  const { program, node, repair, exists = existsSync } = options
+  const starts = (file: string): string => `The background service starts ${file}.`
+  const again = `Set up the service again:\n${repair.map(line => `  ${line}`).join('\n')}`
+  const gone = [program, node].find(file => !exists(file))
+  if (gone !== undefined)
+    return { kind: 'gone', detail: `${starts(gone)} That file is gone.`, remedy: again }
+  const found = findCopyProblem(options)
+  if (found)
+    return { kind: found.kind, detail: `${starts(found.file)} That ${found.problem}`, remedy: found.remedy }
+  return ONE_VERSION.test(program)
+    ? { kind: 'one-version', detail: `${starts(program)} That file belongs to one version, so an update of Pulldemon does not reach the service.`, remedy: again }
+    : undefined
 }
 
 /** The text for a command that runs from this copy. */
@@ -121,16 +176,17 @@ export interface CopyPlace {
   folder: string
 }
 
-/** Where a copy of Pulldemon lives. `program` is its file `bin/pulld.mjs`. */
-export function describePlace(program: string, env: NodeJS.ProcessEnv): CopyPlace {
+/** Where a copy of Pulldemon lives. `program` is its file `bin/pulld.mjs`, and `startedFrom` is the path that the person started. */
+export function describePlace(program: string, env: NodeJS.ProcessEnv, startedFrom?: string): CopyPlace {
   const file = realPlace(program)
-  const { inProject, isPackage, isGlobal } = locate(file, env, undefined)
+  const started = startedFrom !== undefined && realPlace(startedFrom) === file ? locate(startedFrom, env, undefined) : undefined
+  const { inProject, isPackage, isGlobal } = started?.inProject && started.isPackage ? started : locate(file, env, undefined)
   const kind = TEMPORARY.test(file)
     ? 'temporary'
     : inProject
       ? isPackage ? 'project' : 'clone'
       : isGlobal ? 'global' : 'folder'
-  return { kind, folder: dirname(dirname(file)) }
+  return { kind, folder: dirname(dirname(findCurrentLink(program, startedFrom, env))) }
 }
 
 export interface OwnCommands {

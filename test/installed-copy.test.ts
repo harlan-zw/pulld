@@ -1,11 +1,12 @@
 import type { ServiceFs } from '../src/service.ts'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
-import { checkInstalledCopy } from '../src/installed-copy.ts'
+import { checkInstalledCopy, chooseServiceFiles } from '../src/installed-copy.ts'
 import { renderLaunchdCatchupPlist, renderLaunchdLauncherScript, renderSystemdCatchupService, renderSystemdService, SERVICE_LAUNCHD_LABEL, SERVICE_SYSTEMD_UNIT } from '../src/service.ts'
 
 const roots: string[] = []
@@ -103,6 +104,63 @@ describe('a package store outside the project', () => {
     const root = await home([`.npm-global/lib/${PROGRAM}`, `code/app/${PROGRAM}`, '.nvm/versions/node/v24/bin/pulldemon'], ['code/app', '.nvm'])
     for (const other of [`code/app/${PROGRAM}`, '.nvm/versions/node/v24/bin/pulldemon'])
       expect(checkInstalledCopy({ program: join(root, `.npm-global/lib/${PROGRAM}`), startedFrom: join(root, other), env: { HOME: root }, command })).toMatchObject({ _tag: 'Ok' })
+  })
+})
+
+describe('the files that a service starts', () => {
+  const KEY = 'a00b1c54299c4095be68439757ca076439928580af003e7c19d383019a5549f7'
+  /** pnpm gives each version its own folder, and keeps one link to the current one. */
+  async function pnpmHome(version: 10 | 11, folder = '.local/share/pnpm', repositories: string[] = []) {
+    const [file, link, target] = version === 10
+      ? [`${folder}/global/5/.pnpm/pulldemon@1.0.0/${PROGRAM}`, `${folder}/global/5/node_modules/pulldemon`, `${folder}/global/5/.pnpm/pulldemon@1.0.0/node_modules/pulldemon`]
+      : [`${folder}/store/v11/links/@/pulldemon/1.0.0/1a2b/${PROGRAM}`, `${folder}/global/v11/${KEY}`, `${folder}/global/v11/29fd21-1a2a4e926ae-c0987b21a0cf3881`]
+    const root = await home([file, 'code/app/note'], repositories)
+    await mkdir(dirname(join(root, link)), { recursive: true })
+    if (version === 11) {
+      await mkdir(join(root, target, 'node_modules'), { recursive: true })
+      await symlink(join(root, dirname(dirname(file))), join(root, target, 'node_modules/pulldemon'))
+    }
+    await symlink(join(root, target), join(root, link))
+    const stable = version === 10 ? `${link}/bin/pulld.mjs` : `${link}/${PROGRAM}`
+    return { root, program: join(root, file), stable: join(root, stable), startedFrom: join(root, version === 10 ? file : stable) }
+  }
+
+  it.each([10, 11] as const)('follow an update of pnpm %i', async (version) => {
+    const { root, program, stable, startedFrom } = await pnpmHome(version)
+    expect(chooseServiceFiles({ program, startedFrom, node: process.execPath, env: { HOME: root } })).toEqual({ program: stable, node: process.execPath })
+  })
+
+  it('stay as they are when a project holds the link', async () => {
+    const { root, program, stable } = await pnpmHome(11)
+    const link = join(root, 'code/app/pnpm/global/v11', KEY)
+    await mkdir(dirname(link), { recursive: true })
+    await symlink(dirname(dirname(dirname(dirname(stable)))), link)
+    const startedFrom = join(link, PROGRAM)
+    const choose = () => chooseServiceFiles({ program, startedFrom, node: process.execPath, env: { HOME: root } }).program
+    expect(choose()).toBe(startedFrom)
+    await mkdir(join(root, 'code/app/.git'), { recursive: true })
+    await writeFile(join(root, 'code/app/.git/HEAD'), '')
+    expect(choose()).toBe(program)
+  })
+
+  it('stay as they are when the link leads to another copy, or there is none', async () => {
+    const [own, other] = [await pnpmHome(11), await pnpmHome(11)]
+    expect(chooseServiceFiles({ program: own.program, startedFrom: other.startedFrom, node: process.execPath, env: { HOME: own.root } }).program).toBe(own.program)
+    const root = await home([`.npm-global/lib/${PROGRAM}`], [])
+    const program = join(root, `.npm-global/lib/${PROGRAM}`)
+    expect(chooseServiceFiles({ program, startedFrom: program, node: process.execPath, env: { HOME: root } }).program).toBe(program)
+  })
+
+  it('follow an upgrade of Node.js in Homebrew', async () => {
+    for (const formula of ['node', 'node@24']) {
+      const root = await home([`opt/homebrew/Cellar/${formula}/24.1.0/bin/node`, `.npm-global/lib/${PROGRAM}`], ['opt/homebrew'])
+      const node = join(root, `opt/homebrew/Cellar/${formula}/24.1.0/bin/node`)
+      const choose = () => chooseServiceFiles({ program: join(root, `.npm-global/lib/${PROGRAM}`), node, env: { HOME: root } }).node
+      expect(choose()).toBe(node)
+      await mkdir(join(root, 'opt/homebrew/opt'))
+      await symlink(join(root, `opt/homebrew/Cellar/${formula}/24.1.0`), join(root, `opt/homebrew/opt/${formula}`))
+      expect(choose()).toBe(join(root, `opt/homebrew/opt/${formula}/bin/node`))
+    }
   })
 })
 
@@ -207,12 +265,17 @@ describe('the commands of the service', () => {
   async function run(args: string[], options: { platform: NodeJS.Platform, env?: NodeJS.ProcessEnv, files?: Record<string, string>, program?: string, cwd?: string, active?: boolean }) {
     const { program = `code/app/${PROGRAM}` } = options
     const root = await home([program, 'code/app/package.json'], ['code/app', 'code/pulld'])
+    // A service file names real files, except for the ones in the folder `old`.
+    for (const [, file] of Object.values(options.files ?? {}).join('\n').matchAll(/\/HOME\/((?!old\/)[^"'<\n]*?\/(?:pulld\.mjs|node))(?=["'<\s])/g)) {
+      await mkdir(dirname(join(root, file!)), { recursive: true })
+      await writeFile(join(root, file!), '', { flag: 'a' })
+    }
     const changes: string[] = []
     const waits: number[] = []
     const files = Object.fromEntries(Object.entries(options.files ?? {}).map(([path, text]) => [path.replace('~', root), text.replaceAll('/HOME', root)]))
     const change = async (path: string) => void changes.push(path)
     const serviceFs = {
-      exists: path => path in files,
+      exists: path => path in files || existsSync(path),
       readFile: async (path) => {
         if (path in files)
           return files[path]!
@@ -250,7 +313,7 @@ describe('the commands of the service', () => {
   const cgroup = (unit: string) => ({ '/proc/self/cgroup': `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n` })
 
   /** The files that `service install` writes, as every version since 0.24 wrote them. /HOME is the home folder. */
-  function installedFiles(platform: 'linux' | 'darwin', { program = `/HOME/code/app/${PROGRAM}` as string, node = '/usr/bin/node', fromSource = false, withCatchup = false, relayUrl = '', mode = 'laptop' as 'laptop' | 'server', catchupProgram = undefined as string | undefined } = {}): Record<string, string> {
+  function installedFiles(platform: 'linux' | 'darwin', { program = `/HOME/code/app/${PROGRAM}` as string, node = process.execPath, fromSource = false, withCatchup = false, relayUrl = '', mode = 'laptop' as 'laptop' | 'server', catchupProgram = undefined as string | undefined } = {}): Record<string, string> {
     const options = { homeDir: '/HOME', nodeBin: node, pulldBin: program, profilePath: '/HOME/.config/pulld/profile.yaml', envFilePath: '/HOME/.config/pulld/daemon.env', fromSource, mode, ...(relayUrl ? { relayUrl } : {}) }
     const [service, catchup] = platform === 'darwin'
       ? [renderLaunchdLauncherScript(options), renderLaunchdCatchupPlist({ ...options, pulldBin: catchupProgram ?? program })]
@@ -368,15 +431,45 @@ describe('the commands of the service', () => {
     for (const more of [[], ['--dry-run']])
       expect(await run(['service', 'restart', ...more], { platform, files })).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(reason), changes: [] })
 
-    const good = installedFiles(platform, { program: `/HOME/.npm-global/lib/${PROGRAM}` })
-    expect(await run(['service', 'restart'], { platform, files: good })).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Restarted/), stderr: '' })
-    expect((await run(['service', 'status'], { platform, files: good })).stdout).not.toContain('Problem')
+    const good = installedFiles(platform, { program: `/HOME/${global}` })
+    expect(await run(['service', 'restart'], { platform, files: good, program: global })).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Restarted/), stderr: '' })
+    expect((await run(['service', 'status'], { platform, files: good, program: global })).stdout).not.toContain('Problem')
   })
 
   it.each(['linux', 'darwin'] as const)('doctor reads the check after sleep too on %s', async (platform) => {
     const files = installedFiles(platform, { program: `/HOME/.npm-global/lib/${PROGRAM}`, catchupProgram: `/HOME/code/app/${PROGRAM}`, withCatchup: true })
     const { stdout } = await run(['doctor', '--json'], { platform, files })
     expect((JSON.parse(stdout) as { checks: { id: string }[] }).checks.find(check => check.id === 'service')).toMatchObject({ status: 'fail', remedy: expect.stringContaining('--force --with-catchup') })
+  })
+
+  const global = `.npm-global/lib/${PROGRAM}`
+
+  it.each(['linux', 'darwin'] as const)('names a file that is gone, and the one command for it, on %s', async (platform) => {
+    const gone = [
+      [installedFiles(platform, { program: '/HOME/old/pulld.mjs', withCatchup: true }), '/old/pulld.mjs', '--force --with-catchup'],
+      [installedFiles(platform, { program: `/HOME/${global}`, node: '/HOME/old/node' }), '/old/node', '--force'],
+    ] as const
+    for (const [files, file, options] of gone) {
+      const reason = new RegExp(`The background service starts .*${file}\\. That file is gone\\.\\n\\nSet up the service again:\\n(?: {2}npm install --global pulldemon\\n)? {2}pulldemon service install ${options}`)
+      expect((await run(['service', 'status'], { platform, files, program: global, active: false })).stdout).toMatch(reason)
+      expect(await run(['service', 'restart'], { platform, files, program: global })).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(reason), changes: [] })
+      const doctor = JSON.parse((await run(['doctor', '--json'], { platform, files, program: global })).stdout) as { checks: { id: string }[] }
+      expect(doctor.checks.find(check => check.id === 'service')).toMatchObject({ status: 'fail', detail: expect.stringContaining('That file is gone.') })
+    }
+  })
+
+  it.each([
+    `.local/share/pnpm/store/v11/links/@/pulldemon/1.0.0/1a2b/${PROGRAM}`,
+    `.local/share/pnpm/global/5/.pnpm/pulldemon@1.0.0/${PROGRAM}`,
+  ])('names a service that an update does not reach: %s', async (program) => {
+    const files = installedFiles('linux', { program: `/HOME/${program}` })
+    const doctor = JSON.parse((await run(['doctor', '--json'], { platform: 'linux', files, program })).stdout) as { checks: { id: string }[] }
+    expect(doctor.checks.find(check => check.id === 'service')).toMatchObject({
+      status: 'warn',
+      detail: expect.stringMatching(/That file belongs to one version, so an update of Pulldemon does not reach the service\.$/),
+      remedy: expect.stringContaining('pulldemon service install --force'),
+    })
+    expect(await run(['service', 'restart'], { platform: 'linux', files, program })).toMatchObject({ code: 0, stderr: expect.stringContaining('belongs to one version') })
   })
 
   it('explains the choice of a clone in the help', async () => {

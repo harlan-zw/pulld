@@ -17,6 +17,7 @@ on:
       - test/fixtures/fake-anthropic.ts
       - test/machine-folders.test.ts
       - test/installed-copy.test.ts
+      - test/service-update.real.test.ts
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths: *paths
@@ -54,6 +55,10 @@ jobs:
           npm install --global "$RUNNER_TEMP"/pulldemon-*.tgz
       - name: Follow the printed commands
         run: pnpm test:run test/sandbox-help.real.test.ts
+        env:
+          PULLD_TEST_SANDBOX_HELP: throwaway-machine
+      - name: Update Pulldemon below a running service
+        run: pnpm test:run test/service-update.real.test.ts
         env:
           PULLD_TEST_SANDBOX_HELP: throwaway-machine
       - name: Review a pull request inside the sandbox, and start a service
