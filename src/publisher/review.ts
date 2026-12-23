@@ -19,6 +19,7 @@ import {
   hasRepairLineage,
   isFixedThread,
   isListedFollowUpFinding,
+  keepEarlierBlocker,
   normalizeBranchRefName,
   renderInlineFindingComment,
   renderLegacyReviewComment,
@@ -177,15 +178,15 @@ export async function publishPostReview(
   const addedLines = options.diffText ? parseAddedDiffLines(options.diffText) : undefined
   const safeLegacyComments = proposal.comments.map(comment => ({
     ...comment,
-    body: neutralizeGitHubMarkdown(comment.body, { mode: 'comment' }),
+    body: neutralizeGitHubMarkdown(comment.body, { mode: 'comment', repository: options.repository }),
   }))
   const neutralizedFindings = proposal.findings?.map(finding => ({
     ...finding,
-    summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
+    summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body', repository: options.repository }),
     // When `fix` is present, `proof` is rendered only inside multi-line inline review comments
     // where comment mode preserves copyable code blocks; without `fix`, `proof` is flattened in overview.
-    proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
-    ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
+    proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body', repository: options.repository }),
+    ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body', repository: options.repository }) } : {}),
   }))
   const scopedFindings = neutralizedFindings !== undefined
     ? (addedLines
@@ -241,6 +242,10 @@ export async function publishPostReview(
     }
   }
 
+  const partial = options.partial && options.keepEarlierBlocker
+    ? keepEarlierBlocker(options.partial, typeof existingOverview?.body === 'string' ? existingOverview.body : undefined)
+    : options.partial
+
   const effectiveRepairLineage = options.repairLineage !== undefined
     ? options.repairLineage
     : (existingOverview && typeof existingOverview.body === 'string'
@@ -269,7 +274,7 @@ export async function publishPostReview(
         ...(proposal.event === 'REQUEST_CHANGES' ? { changesRequested: true } : {}),
         ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
         ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
-        ...(proposal.body.trim() ? { summaryNote: neutralizeGitHubMarkdown(proposal.body.trim(), { mode: 'pr-body' }) } : {}),
+        ...(proposal.body.trim() ? { summaryNote: neutralizeGitHubMarkdown(proposal.body.trim(), { mode: 'pr-body', repository: options.repository }) } : {}),
         ...(options.backend ? { backend: options.backend } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
@@ -285,7 +290,7 @@ export async function publishPostReview(
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
         ...(options.observeShadow ? { observeShadow: options.observeShadow } : {}),
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
-        ...(options.partial ? { partial: options.partial } : {}),
+        ...(partial ? { partial } : {}),
         ...(options.notRead ? { notRead: options.notRead } : {}),
       })
     : undefined
@@ -297,16 +302,16 @@ export async function publishPostReview(
     ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
     prNumber: proposal.prNumber,
     event: proposal.event,
-    body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' }),
+    body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body', repository: options.repository }),
     comments: proposal.comments.map(comment => ({
       ...comment,
-      body: neutralizeGitHubMarkdown(comment.body, { mode: 'pr-body' }),
+      body: neutralizeGitHubMarkdown(comment.body, { mode: 'pr-body', repository: options.repository }),
     })),
     ...(options.backend ? { backend: options.backend } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
     ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
-    ...(options.partial ? { partial: options.partial } : {}),
+    ...(partial ? { partial } : {}),
     ...(options.notRead ? { notRead: options.notRead } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
@@ -651,7 +656,7 @@ export async function publishReplyReviewComment(
   proposal: Extract<SafeOutputProposal, { type: 'reply_review_comment' }>,
   signal?: AbortSignal,
 ): Promise<Result<PublishedOutput, TaskFailure>> {
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment', repository: ctx.options.repository })
   const body = decorateBody(safeBody, [ctx.marker], ctx.options.identity?.disclosure)
   const created = await ctx.github.request(
     'review',

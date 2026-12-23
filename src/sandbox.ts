@@ -2220,7 +2220,8 @@ export async function prepareJobSandbox(
 
   const baseTemp = options.baseTempDir ? resolve(options.baseTempDir) : tmpdir()
   await mkdir(baseTemp, { recursive: true })
-  const rootDir = await mkdtemp(join(baseTemp, 'pulld-job-'))
+  // The temporary folder of a Mac is a link. Claude Code names each file by its real place, and the path guard compares names.
+  const rootDir = await realpath(await mkdtemp(join(baseTemp, 'pulld-job-')))
   const workspaceDir = join(rootDir, 'workspace')
   const agentConfigDir = join(rootDir, 'agent-config')
   const sessionDir = join(rootDir, 'session')

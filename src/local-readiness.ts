@@ -16,7 +16,7 @@ import { checkMacLogin } from './mac-login.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { explainMissingSandbox } from './sandbox-help.ts'
 import { detectSandboxBackend, findProgram, seatbeltTrustTiers } from './sandbox.ts'
-import { checkClaude } from './setup-help.ts'
+import { checkClaude, checkOwnReview } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -311,11 +311,16 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   requested?: AgentBackend
   /** The provider that the repository names. It never overrules the person's own choice, and never chooses their login. */
   repositoryAgent?: AgentBackend
+  /** Set when a review on Claude would use Claude Code's own review command. */
+  needsOwnReview?: boolean
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
   const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
-  const claude = access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
-    ? onSeatbelt(options) ? checkMacLogin(env) : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined)
+  // The caller's own drivers do not ask Claude Code, so nobody would wait for its answer.
+  const claude = !options.drivers && access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
+    ? onSeatbelt(options)
+      ? checkMacLogin(env).then(login => login._tag === 'Ok' && options.needsOwnReview ? checkOwnReview(env) : login)
+      : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
     : undefined
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const statuses = await probeAllDrivers(drivers, signal)

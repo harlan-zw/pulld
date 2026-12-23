@@ -3,7 +3,7 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -292,6 +292,26 @@ describe('createPathGuardHookScript', () => {
     }
     finally {
       await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('lets Claude read the change when the temporary folder is a link, as on every Mac', async () => {
+    const root = await mkdtemp(join(realpathSync(tmpdir()), 'pulld-guard-link-'))
+    await mkdir(join(root, 'real'))
+    await symlink(join(root, 'real'), join(root, 'link'))
+    const prepared = await prepareJobSandbox({ job: makeJob(), profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'none', baseTempDir: join(root, 'link') })
+    if (prepared._tag === 'Err')
+      throw new Error(prepared.error.message)
+    try {
+      const { workspaceDir, guardScriptPath } = prepared.value.paths
+      // Claude Code names each file by its real place.
+      const read = (path: string) => runGuardScript(guardScriptPath!, { tool_name: 'Read', tool_input: { file_path: path } })
+      expect(await read(join(await realpath(workspaceDir), 'code.ts'))).toMatchObject({ code: 0 })
+      expect(await read(join(root, 'real/other.ts'))).toMatchObject({ code: 2 })
+    }
+    finally {
+      await prepared.value.cleanup()
+      await rm(root, { recursive: true, force: true })
     }
   })
 })

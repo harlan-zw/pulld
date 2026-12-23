@@ -21,8 +21,13 @@ afterEach(async () => {
     await rm(dir, { recursive: true, force: true })
 })
 
-const review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'checked', comments: [], findings: [] }
-const answer = JSON.stringify({ type: 'result', is_error: false, result: `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [review] })}\n\`\`\`` })
+/** What Claude Code's own review prints: its reviewer reads the patch and finds nothing. */
+const answer = [
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-5', content: [{ type: 'tool_use', id: 'look_1', name: 'Read', input: { file_path: '.pulld-diff.patch' } }] } },
+  { type: 'user', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'tool_result', tool_use_id: 'look_1', content: 'diff --git a/app.ts b/app.ts' }] } },
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-5', content: [{ type: 'text', text: '[]' }] } },
+  { type: 'result', subtype: 'success', is_error: false, result: 'Code review found no issues.' },
+].map(event => JSON.stringify(event)).join('\n')
 
 /** Runs the program without a sandbox, and tells it that it is inside one. */
 const FAKE_SEATBELT = '#!/bin/sh\nshift 4\nSANDBOXED=1 exec "$@"\n'
@@ -41,12 +46,13 @@ if [ "$1" = auth ]; then
   [ "$state" = yes ] || [ "$state" = expired ] || [ "$state" = endless ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"loggedIn":true}'; exit 0; }
   echo '{"loggedIn":false}'; exit 1
 fi
-input=$(cat)
+if [ "$1" = --help ]; then cat "$folder/help"; exit 0; fi
 if [ "$place" = outside ]; then
-  echo "outside $input" >> "$folder/calls"
+  echo "outside $(cat)" >> "$folder/calls"
   echo yes > "$folder/inside"
   exit 0
 fi
+read -r request
 echo "inside review token=$CLAUDE_CODE_OAUTH_TOKEN settings=\${CLAUDE_CONFIG_DIR##*/}" >> "$folder/calls"
 [ "$state" = endless ] && { echo $$ > "$folder/pid"; sleep 300; }
 [ "$state" = expired ] && { echo 'OAuth token has expired (401)' >&2; exit 1; }
@@ -71,6 +77,7 @@ async function onMac(options: { inside?: State, outside?: State, token?: string 
   await writeFile(join(bin, 'claude'), FAKE_CLAUDE, { mode: 0o755 })
   await writeFile(join(bin, 'inside'), options.inside ?? 'yes')
   await writeFile(join(bin, 'outside'), options.outside ?? 'yes')
+  await writeFile(join(bin, 'help'), '--forward-subagent-text --include-hook-events')
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
   git('init', '-q', '-b', 'main')
   await writeFile(join(cwd, 'app.ts'), 'export const a = 1\n')
@@ -132,6 +139,15 @@ describe('your own Claude login on a Mac', () => {
     const report = await doctor()
     expect(report.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail, remedy: expect.stringContaining(command) })
     expect(JSON.stringify([result, report])).not.toMatch(/not signed in|signed out/)
+  })
+
+  it('says that Claude Code is too old for its own review, before a review starts', async () => {
+    const { start, doctor, bin } = await onMac()
+    await writeFile(join(bin, 'help'), '--print')
+    const { result, calls } = await start()
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Claude Code is too old for this review\.[\s\S]*\n {2}claude update\n/) } })
+    expect(calls).toEqual(['inside auth'])
+    expect((await doctor()).checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Claude Code is too old for this review.' })
   })
 
   it('says that the Keychain is locked, and never makes macOS ask for a password', async () => {

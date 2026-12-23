@@ -1,0 +1,42 @@
+import { expect, it } from 'vitest'
+import { parseProposalsFromText } from '../src/drivers/proposals.ts'
+import { withoutActions } from '../src/partial-review.ts'
+import { extractReviewedSha } from '../src/review-format.ts'
+import { finding, reviewPullRequest } from './fixtures/pull-request.ts'
+
+const slow = { ...finding('Slow query'), severity: 'medium', confidence: 70 }
+
+/** From the text that an agent writes to the comment and check that a person sees. */
+async function publish(review: Record<string, unknown>) {
+  const proposal = { type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [slow], ...review }
+  const answer = `Done.\n\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal, { type: 'enable_auto_merge', prNumber: 7 }] })}\n\`\`\``
+  const read = parseProposalsFromText(answer, ['post_review', 'enable_auto_merge'], { allowPartialReview: true })
+  if (read._tag !== 'Extracted')
+    throw new Error(`The answer was refused: ${JSON.stringify(read)}`)
+  const seen = await reviewPullRequest({ jobs: [[...withoutActions(read.proposals).map(proposal => ({ type: 'job.proposal' as const, round: 1, proposal })), { type: 'job.completed', status: 'succeeded' }]] })
+  // Without this in the job, the daemon refuses the answer.
+  expect(seen.readsPartialReview).toBe(true)
+  return seen
+}
+
+it.each<[string, Record<string, unknown>, string]>([
+  ['a broken finding', { findings: [slow, { ...finding('Auth is bypassed'), severity: 'urgent' }] }, '1 finding could not be read: "Auth is bypassed".'],
+  ['an unknown field', { findings: [{ ...slow, blocking: true }] }, 'In "Slow query", this could not be read: blocking: true.'],
+  ['a classification that we cannot read', { classification: { risk: 'low' } }, 'could not be read: classification: {"risk":"low"}.'],
+])('shows the good findings beside %s, and is never Ready', async (_name, review, reason) => {
+  const seen = await publish(review)
+  expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'], autoMerge: false })
+  expect(seen.comment).toContain(reason)
+  expect(seen.comment).toContain('Slow query')
+  // The next run on this commit reviews it again.
+  expect(extractReviewedSha(seen.comment)).toBeUndefined()
+})
+
+it('is Ready when the same review has no fault', async () => {
+  expect(await publish({})).toMatchObject({ check: 'success', jobFails: false })
+})
+
+it('says that a text was cut, also after a long summary', async () => {
+  const seen = await publish({ body: 'The change is small. '.repeat(20), findings: [{ ...slow, proof: 'word '.repeat(420) }] })
+  expect(seen.comment).toContain('Pulldemon could not show all of this review. It cut or left out a long proof.')
+})

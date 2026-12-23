@@ -335,6 +335,8 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const { home, paths, run } = await startJob()
     const guard = (path: string) => run(node, [paths.guardScriptPath!], { input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path: path } }) }).status
     expect(guard(join(paths.workspaceDir, 'code.ts'))).toBe(0)
+    // Claude Code names each file by its real place, and the temporary folder of a Mac is a link.
+    expect(guard(join(realpathSync(paths.workspaceDir), 'code.ts'))).toBe(0)
     expect(guard(join(home, 'notes.txt'))).toBe(2)
   })
 

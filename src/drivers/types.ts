@@ -100,6 +100,8 @@ export interface AgentDriver {
   readonly id: ConcreteAgentBackend
   probe: (signal?: AbortSignal) => Promise<DaemonDriverStatus>
   run: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
+  /** The provider's own code review, when it has one. It ignores our prompts and returns one `post_review`. */
+  review?: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
   resume: (
     ctx: DriverRunContext,
     sessionId: string,

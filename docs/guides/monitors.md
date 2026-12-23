@@ -76,7 +76,7 @@ pulld monitors run --repo owner/repo --workflow pulld-monitors.yml --interval-ho
 ```
 
 `pulld monitors run` dispatches only due workflows and records timestamps in `~/.local/state/pulld/monitors-catchup.json`.
-To install automatic wake catch-up alongside your daemon service, pass `--with-catchup` to `pulld service install`.
+To install automatic wake catch-up alongside your daemon service, [install Pulldemon first](connect-github.md#2-start-the-service). Then pass `--with-catchup` to `pulldemon service install`.
 
 Existing callers on `harlan-zw/pulld/.github/workflows/automations.yml@v0` continue to work without changes.
 Use `monitors.yml@v0` for all new setups.
