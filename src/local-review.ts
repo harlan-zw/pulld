@@ -77,7 +77,6 @@ import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSE
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { plainText } from './terminal-text.ts'
-import { scrubToolText } from './tools.ts'
 import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -1993,9 +1992,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...files.map(file => file.path).filter(path => path === cutFile || (!inDiff.has(path) && !credentialTouchedPaths.has(path))),
     ...reviewDiff.omittedFiles,
   ], isGenerated)
-  // One file at a time, so that a pattern never reaches the next file. A file that is cut can hold the start of a key.
+  // One file at a time, so that a pattern never reaches the next file.
   const safeDiffText = splitDiffFiles(reviewDiff.diff)
-    .map(({ path, section }) => (path !== undefined && omittedFiles.includes(path) ? scrubToolText : redactSecrets)(section, { privateDetails }))
+    .map(({ section }) => redactSecrets(section, { privateDetails }))
     .join('')
   // Only what the reviewer gets takes time. Files that are left out, and generated files at the end, do not count.
   const linesToRead = splitDiffFiles(safeDiffText)
