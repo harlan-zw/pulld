@@ -733,6 +733,25 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(readReviewResult(postedBody)?.problems.length).toBeGreaterThanOrEqual(0)
     expect(JSON.stringify(readReviewResult(postedBody))).not.toMatch(/ghp_1234567890|deadbeef/)
 
+    // The hidden result is encoded, so private text must be gone before that.
+    const located = await runLocalReview({
+      prNumber: 42,
+      post: true,
+      driver: 'codex',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      unsafeNoSandbox: true,
+      drivers: [{
+        ...leakyDriver,
+        run: async () => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'Wrong word', proof: 'It says fixed.', severity: 'high', confidence: 95, path: `${dir}/README.md`, line: 1 }] }] }),
+      }],
+      exec: makeGhExec(),
+    })
+    expect(located._tag).toBe('Ok')
+    const stored = readReviewResult(postedBody)
+    expect(stored?.problems).toMatchObject([{ summary: 'Wrong word', path: expect.stringMatching(/README\.md$/) }])
+    expect(JSON.stringify(stored)).not.toContain(dir)
+
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'
     const missingRequiredRes = await runLocalReview({

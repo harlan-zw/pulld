@@ -10,6 +10,7 @@ import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
 import { updateChecks } from '../src/core/update-checks.ts'
 import { runLocalReview } from '../src/local-review.ts'
+import { markPartialReview } from '../src/partial-review.ts'
 import { findingFingerprint, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
@@ -252,6 +253,20 @@ describe('review --pr --post', () => {
       expect(result.comments[0]!.body).toContain(`Fixed at [\`${sha.slice(0, 7)}\`]`)
       expect(result.out).toMatch(/^Fixed\. No problems left\.\n/)
       expect(result.code).toBe(0)
+    })
+
+    it('stays open on a "gone" from an answer that we could not read in full', async () => {
+      await post([BUG])
+      await push()
+      const { findings } = markPartialReview({ event: 'COMMENT', findings: [] }, 'One finding could not be read: "The limit is still wrong".')
+      const { code, comments: [posted] } = await post(findings!, { priorChecks: [{ id, answer: 'gone' }] })
+      expect(posted!.body).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(posted!.body).toContain('Part of the answer was lost, so run the review again. One finding could not be read: "The limit is still wrong".')
+      expect(posted!.body).not.toMatch(/\bfixed\b/i)
+      expect(readReviewResult(posted!.body)?.problems).toMatchObject([{ id, state: 'open' }])
+      // A later review of only the new lines must not build on this one.
+      expect(readReviewResult(posted!.body)?.full).toBeUndefined()
+      expect(code).toBe(1)
     })
 
     it('keeps its id when it comes back in other words', async () => {

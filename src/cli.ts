@@ -1090,7 +1090,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return stopExitCode(stoppedBy)
       if (reviewRes.value.postError)
         return 1
-      return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
+      return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
 
     case 'AppCreate': {
