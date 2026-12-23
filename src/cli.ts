@@ -74,6 +74,7 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
+import { describeOwnCommands } from './installed-copy.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
@@ -604,6 +605,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return 1
   }
 
+  const ownCommands = () => describeOwnCommands(deps.pulldBin ?? resolveDefaultPulldBin(), env)
   const serviceDeps = {
     env,
     ...(deps.platform ? { platform: deps.platform } : {}),
@@ -730,7 +732,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     if (parsedRelay.value.json)
       stdout(`${JSON.stringify(res.value)}\n`)
     else
-      stdout(formatRelayDeployTextOutput(res.value))
+      stdout(formatRelayDeployTextOutput(res.value, ownCommands()))
     return 0
   }
 
@@ -1019,6 +1021,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.checkSandbox ? { checkSandbox: deps.checkSandbox } : {}),
         ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+        ...(deps.pulldBin ? { program: deps.pulldBin } : {}),
         fetch: fetchFn,
       })
       if (command.json)
@@ -1135,6 +1138,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Ui': {
       const backend = createControlSocketUiBackend({
         env,
+        ...(deps.pulldBin ? { program: deps.pulldBin } : {}),
         ...(command.socketPath ? { socketPath: command.socketPath } : {}),
       })
       const envAllowedOrigins = env.PULLD_UI_ALLOWED_ORIGIN?.trim()
@@ -1290,7 +1294,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           if (!command.includeSkills)
             stdout('Skills default to off (skills: []). Re-run with --include-skills --force to opt in.\n')
         }
-        stdout('\nNext step (optional): preview OS background service with "pulld service install --dry-run".\n')
+        stdout(`\nNext step (optional): preview the background service.\n${ownCommands().installService(' --dry-run').map(line => `  ${line}\n`).join('')}`)
       }
       return 0
     }

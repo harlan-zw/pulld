@@ -14,10 +14,11 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
+import { describeOwnCommands } from './installed-copy.ts'
 import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { alwaysHasShell } from './sandbox.ts'
-import { findServiceProblem } from './service.ts'
+import { findServiceProblem, resolveDefaultPulldBin } from './service.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_APP_NAME_CHARS = 34
@@ -133,6 +134,8 @@ export interface RunDoctorOptions {
   drivers?: readonly AgentDriver[]
   checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
   fs?: ServiceFs
+  /** Our own file, to name a command that works. */
+  program?: string
   fetch?: typeof globalThis.fetch
 }
 
@@ -875,7 +878,7 @@ function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv):
   return { status: 'pass', detail: `${name} is ready.` }
 }
 
-function describeRelayHealth(url: string, health: Record<string, unknown>): DoctorCheck {
+function describeRelayHealth(url: string, health: Record<string, unknown>, pulldemon: string): DoctorCheck {
   const info = { id: 'relay', label: 'Relay health' } as const
   const { connectedWorkers, activeJobs } = health
   if (typeof connectedWorkers !== 'number' || !Number.isSafeInteger(connectedWorkers) || connectedWorkers < 0) {
@@ -883,7 +886,7 @@ function describeRelayHealth(url: string, health: Record<string, unknown>): Doct
       ...info,
       status: 'warn',
       detail: `${url} is healthy. Daemon status is unknown.`,
-      remedy: 'Run "pulld status" on the machine that runs your daemon.',
+      remedy: `Run "${pulldemon} status" on the machine that runs your daemon.`,
     }
   }
   if (connectedWorkers === 0) {
@@ -891,7 +894,7 @@ function describeRelayHealth(url: string, health: Record<string, unknown>): Doct
       ...info,
       status: 'warn',
       detail: `${url} is healthy, with 0 daemons connected.`,
-      remedy: `Start your local daemon: pulld start --relay ${url}`,
+      remedy: `Start your local daemon: ${pulldemon} start --relay ${url}`,
     }
   }
   const daemonCount = `${connectedWorkers} ${connectedWorkers === 1 ? 'daemon' : 'daemons'}`
@@ -1060,7 +1063,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           })
         }
         else {
-          checks.push(describeRelayHealth(rawRelay, json))
+          checks.push(describeRelayHealth(rawRelay, json, describeOwnCommands(options.program ?? resolveDefaultPulldBin(), env).pulldemon))
         }
       }
     }

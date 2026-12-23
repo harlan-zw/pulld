@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import process from 'node:process'
 import { findProject, realPlace } from './machine-folders.ts'
+import { findProgram } from './sandbox.ts'
 import { err, ok } from './types.ts'
 
 /** The folders in which npx, pnpm dlx, bunx and yarn dlx keep a copy for one run. */
@@ -69,4 +70,25 @@ export function checkInstalledCopy(options: InstalledCopyOptions): Result<undefi
   return found === undefined
     ? ok(undefined)
     : err({ _tag: 'Configuration', message: `This ${found.problem}\n\n${found.remedy}` })
+}
+
+export interface OwnCommands {
+  /** What a person types to start Pulldemon again. */
+  pulldemon: string
+  /** The commands that set up the background service, one per line. */
+  installService: (options?: string) => string[]
+}
+
+/** npx leaves no `pulldemon` command behind, so a hint asks here which one works. `program` is our own file. */
+export function describeOwnCommands(program: string, env: NodeJS.ProcessEnv): OwnCommands {
+  const service = 'pulldemon service install'
+  const found = findProgram('pulldemon', env.PATH)
+  // A package manager adds its own folder to PATH only while it runs.
+  const isInstalled = found !== undefined
+    && !/[\\/]node_modules[\\/]\.bin[\\/]/.test(found)
+    && findCopyProblem({ program, command: service, env }) === undefined
+  return {
+    pulldemon: isInstalled ? 'pulldemon' : 'npx pulldemon',
+    installService: (options = '') => [...(isInstalled ? [] : ['npm install --global pulldemon']), `${service}${options}`],
+  }
 }

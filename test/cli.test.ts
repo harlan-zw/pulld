@@ -1186,7 +1186,7 @@ describe('cli onboard command', () => {
           uiStatusCode = res.status
           const body = await res.json() as { online: boolean, message: string }
           expect(body.online).toBe(false)
-          expect(body.message).toContain('pulld start')
+          expect(body.message).toContain('pulldemon start')
         },
       })
       expect(exitCode).toBe(0)

@@ -283,7 +283,7 @@ describe('first local review', () => {
     })
     expect(report.checks.find(check => check.id === 'relay')).toMatchObject({
       detail: expect.stringContaining('unknown'),
-      remedy: expect.stringContaining('pulld status'),
+      remedy: expect.stringContaining('pulldemon status'),
     })
   })
 })
