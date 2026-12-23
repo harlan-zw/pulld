@@ -114,7 +114,7 @@ const MISTAKES = [
             Paste a file to see the answer.
           </p>
           <p v-else-if="report.status === 'invalid'" class="text-xl font-extrabold tracking-tight">
-            This file has a mistake{{ report.line ? ` on line ${report.line}` : '' }}, so GitHub cannot read it. <PlainText :text="report.message" />
+            This file has a mistake{{ report.line ? ` on line ${report.line}` : '' }}, so GitHub does not run it. <PlainText :text="report.message" />
           </p>
           <p v-else-if="report.status === 'elsewhere'" class="text-xl font-extrabold tracking-tight">
             This file calls <PlainText :text="`\`${report.file}\``" />. Paste that file to see what Claude does.
@@ -223,7 +223,7 @@ const MISTAKES = [
           <UIcon name="i-lucide-chevron-down" class="size-5 shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
         </summary>
         <p class="leading-normal text-ink/85">
-          We read these pages on {{ CHECKED_ON }}. Then we ran the checker on 162 public workflow files, read them by hand, and fixed what it got wrong.
+          We read these pages on {{ CHECKED_ON }}. Then we ran the checker on 352 public workflow files and compared it with the code that GitHub publishes for <a href="https://github.com/actions/languageservices" class="font-semibold underline decoration-ink/30 underline-offset-4 hover:text-vermilion-aa">reading workflow files</a>. When a file leaves something open, the answer is “Perhaps”, with the reason.
         </p>
         <ul class="columns-1 gap-8 pt-3 pb-6 sm:columns-2">
           <li v-for="source in SOURCES" :key="source.href">
