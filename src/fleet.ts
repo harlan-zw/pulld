@@ -39,7 +39,7 @@ import {
   parseRepoPulldConfigYaml,
   renderFleetNeedsYouDigest,
 } from './repo-policy.ts'
-import { extractStatusHeadline, formatOverviewMarker, reviewRetryForRevision } from './review-format.ts'
+import { formatOverviewMarker, readReviewResult, reviewRetryForRevision } from './review-format.ts'
 import { err, ok } from './types.ts'
 
 const LEGACY_FLEET_DIGEST_MARKER = '<!-- pulld:state:fleet-digest -->'
@@ -156,14 +156,14 @@ function isSafeHttpUrl(value: string): boolean {
 function fleetReview(body: string | undefined, revision: Parameters<typeof reviewForRevision>[1]) {
   if (!body)
     return 'No trusted review. Request a review.'
-  const headline = extractStatusHeadline(body)
-  if (headline?.startsWith('Waiting'))
+  const review = readReviewResult(body)
+  if (review?.result === 'waiting')
     return 'Waiting. Retry when the Pulld daemon is available.'
-  if (headline?.startsWith('Reviewing'))
+  if (review?.result === 'reviewing')
     return 'Reviewing. Wait for the review run to finish.'
-  if (headline?.startsWith('Skipped'))
+  if (review?.result === 'skipped')
     return 'Skipped. Check the run and retry the review.'
-  if (headline?.startsWith('Error'))
+  if (review?.result === 'error')
     return 'Review failed. Check the run and retry the review.'
 
   const verdict = reviewForRevision(body, revision)
@@ -171,11 +171,9 @@ function fleetReview(body: string | undefined, revision: Parameters<typeof revie
     return 'Stale review. Request a review of the current change.'
   if (verdict === 'Blocked')
     return 'Blocked. Address the findings before merging.'
-  // The canonical score is the final headline field. Previous verdicts can appear below it.
-  const score = / · V(100|[1-9]?\d)$/.exec(headline ?? '')
-  if (verdict === 'incomplete' || !score)
+  if (verdict === 'incomplete' || review?.value === undefined)
     return 'Unverified review. Request a new review.'
-  return { verdict, value: verdict === 'Dismissal recommended' ? 0 : Number(score[1]) }
+  return { verdict, value: verdict === 'Dismissal recommended' ? 0 : review.value }
 }
 
 const ciFollowUp = {
