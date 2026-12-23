@@ -1,4 +1,4 @@
-import type { ReviewResult, StoredProblem } from './core/result.ts'
+import type { ReviewResult, ReviewResultName, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
 import type {
@@ -117,6 +117,32 @@ export interface ReviewRiskFlag {
   reason?: string
 }
 
+/** A review that did not cover the whole change. It shows its findings, but it is never Ready and its commit is never reused. */
+export interface PartialReview {
+  reason: string
+  /** Changed files that did not fit in the review. */
+  omittedFiles?: readonly string[]
+  /** Set when a later run can finish the review. */
+  retry?: ReviewRetry
+}
+
+const MAX_LISTED_OMITTED_FILES = 10
+
+/** Says why a review is partial, and names the files that a person still has to read. */
+export function describePartialReview(partial: PartialReview): string {
+  const files = [...new Set(partial.omittedFiles ?? [])].map(file => `\`${cleanLine(file).replaceAll('`', '')}\``)
+  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
+  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
+  return `${cleanLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+}
+
+/** A partial review always asks for a person, so no renderer can call it Ready. */
+function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview }): ReviewRiskFlag | undefined {
+  if (!input.partial || input.riskFlag?.kind === 'delicate')
+    return input.riskFlag
+  return { ...input.riskFlag, kind: 'review', label: 'partial review' }
+}
+
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
 export function patchReleaseReviewFlag(
   floor: MergeRiskFloorResult,
@@ -195,6 +221,7 @@ export interface CanonicalReviewInput extends ReviewBranding {
   observeShadow?: ObserveShadowMarkerState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
+  partial?: PartialReview
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
@@ -217,6 +244,7 @@ export interface LegacyReviewInput extends ReviewBranding {
   repairLineage?: RepairLineageState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
+  partial?: PartialReview
 }
 
 export interface InlineFindingRenderOptions {
@@ -370,6 +398,9 @@ export function formatReviewedShaMarker(headSha: string): string {
 }
 
 function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput): string[] {
+  // A retry reads its marker from the second line, so it must come first.
+  if (input.partial)
+    return input.partial.retry ? [formatReviewRetryMarker(input.partial.retry)] : []
   if (input.omitReviewedShaMarker || !input.headSha?.trim())
     return []
   const markers = [formatReviewedShaMarker(input.headSha.trim())]
@@ -1150,14 +1181,17 @@ function formatReviewRetryMarker(retry: ReviewRetry): string {
   return `<!-- pulld:retry:v1:${retry.reason}:${retry.headSha}:${retry.baseSha}:${ref} -->`
 }
 
+const RETRYABLE_RESULTS: ReadonlySet<ReviewResultName> = new Set(['waiting', 'deferred', 'incomplete', 'review', 'delicate'])
+
 export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry, 'reason'>): ReviewRetry | undefined {
   const marker = body.trimStart().split(/\r?\n/, 2)[1]
   if (!marker?.startsWith('<!-- pulld:retry:v1:') || !revision.baseRef
     || !/^[a-f0-9]{40}$/i.test(revision.headSha) || !/^[a-f0-9]{40}$/i.test(revision.baseSha)) {
     return
   }
+  // A partial review can carry a retry, so its results count too.
   const result = readReviewResult(body)?.result
-  if (result !== 'waiting' && result !== 'deferred' && result !== 'incomplete')
+  if (!result || !RETRYABLE_RESULTS.has(result))
     return
   for (const reason of REVIEW_CAPACITY_REASONS) {
     const retry = { ...revision, reason }
@@ -1257,18 +1291,19 @@ export function canonicalReview(input: CanonicalReviewInput) {
 
   const valueBadge = effectiveValue !== undefined ? `V${effectiveValue}` : undefined
 
-  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
-  const riskReason = !isHardReject && blocking.length === 0 && input.riskFlag?.reason
-    ? cleanLine(input.riskFlag.reason)
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const riskReason = !isHardReject && blocking.length === 0 && riskFlag?.reason
+    ? cleanLine(riskFlag.reason)
     : ''
 
   const verdict: ReviewVerdict = isHardReject
     ? 'dismiss'
     : blocking.length || input.changesRequested
       ? 'blocked'
-      : input.riskFlag?.kind === 'delicate'
+      : riskFlag?.kind === 'delicate'
         ? 'delicate'
-        : input.riskFlag || advisoryRisk ? 'review' : 'ready'
+        : riskFlag || advisoryRisk ? 'review' : 'ready'
 
   const status = verdict === 'dismiss'
     ? statusLine('act', 'Dismissal recommended', valueBadge)
@@ -1276,10 +1311,10 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
       : input.changesRequested === true
         ? statusLine('act', 'Blocked', joinDetail('changes requested', valueBadge))
-        : input.riskFlag
+        : riskFlag
           ? statusLine(
               'work',
-              input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+              riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
               joinDetail(
                 riskLabel || undefined,
                 listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
@@ -1306,6 +1341,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     ...(input.observeShadow ? [formatObserveShadowMarker(input.observeShadow)] : []),
     formatResultMarker({
       result: verdict,
+      ...(input.partial ? { partial: true } : {}),
       ...(riskLabel && (verdict === 'review' || verdict === 'delicate') ? { flag: riskLabel } : {}),
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
@@ -1321,9 +1357,11 @@ export function canonicalReview(input: CanonicalReviewInput) {
 
   const commitRef = commitLink(input.repository, input.headSha)
   const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
-    ? listedFollowUps.length === 0 && !input.riskFlag
+    ? listedFollowUps.length === 0 && !riskFlag
       ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
-      : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+      : input.partial
+        ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
+        : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
     : ''
   const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
@@ -1348,6 +1386,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
+    ...(input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1416,16 +1455,17 @@ function storedProblem(finding: ReviewFindingProposal): StoredProblem {
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
 export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const commitRef = commitLink(input.repository, input.headSha)
-  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
-  const riskReason = input.event !== 'REQUEST_CHANGES' && input.riskFlag?.reason
-    ? cleanLine(input.riskFlag.reason)
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const riskReason = input.event !== 'REQUEST_CHANGES' && riskFlag?.reason
+    ? cleanLine(riskFlag.reason)
     : ''
   const status = input.event === 'REQUEST_CHANGES'
     ? statusLine('act', 'Changes needed', commitRef || undefined)
-    : input.riskFlag
+    : riskFlag
       ? statusLine(
           'work',
-          input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+          riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
           joinDetail(riskLabel || undefined, commitRef || undefined),
         )
       : input.event === 'APPROVE'
@@ -1433,14 +1473,14 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
         : statusLine('work', 'Review', commitRef || undefined)
   const result = input.event === 'REQUEST_CHANGES'
     ? 'blocked'
-    : input.riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
+    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(riskLabel ? { flag: riskLabel } : {}), problems: [] }),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [] }),
   ]
 
   const footer = formatSummaryFooter(input)
@@ -1452,7 +1492,8 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const headerLines = [...markers, status, '']
+  const partialLines = input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []
+  const headerLines = [...markers, status, '', ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0
     ? [

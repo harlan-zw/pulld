@@ -7,6 +7,8 @@ import { Buffer } from 'node:buffer'
  */
 export interface ReviewResult {
   result: ReviewResultName
+  /** The review did not read the whole change. It is never `ready`. */
+  partial?: true
   /** Why a person must look, when the result is `review` or `delicate`. */
   flag?: string
   value?: number
@@ -122,6 +124,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
   const previous = isRecord(value.previous) ? parseResult({ ...value.previous, previous: undefined }) : undefined
   return {
     result: value.result as ReviewResultName,
+    ...(value.partial === true ? { partial: true } : {}),
     ...(typeof value.flag === 'string' ? { flag: value.flag } : {}),
     ...(Number.isSafeInteger(value.value) ? { value: value.value as number } : {}),
     ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),

@@ -166,6 +166,19 @@ describe('the stored review result', () => {
     expect(readReviewResult(body.replace(/^<!-- pulld:result:.*\n/m, ''))?.result).toBe(result)
   })
 
+  it('never stores a partial review as ready, and can still retry it', () => {
+    const retry = { headSha: revision.headSha, baseSha: revision.baseSha, baseRef: 'main', reason: 'provider_capacity' as const }
+    const partial = { reason: 'The change is too large', omittedFiles: ['src/big.ts'], retry }
+    for (const body of [
+      comment({ partial }),
+      renderLegacyReviewComment({ prNumber: 7, event: 'APPROVE', body: 'Fine.', partial }),
+    ]) {
+      expect(readReviewResult(body)).toMatchObject({ result: 'review', partial: true })
+      expect(reviewRetryForRevision(rewordVisibleText(body), retry)).toEqual(retry)
+    }
+    expect(readReviewResult(comment())?.partial).toBeUndefined()
+  })
+
   it('ignores a marker that is quoted, copied into text or damaged', () => {
     const ready = comment()
     const marker = ready.split('\n').find(line => line.startsWith('<!-- pulld:result:'))!

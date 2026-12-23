@@ -919,19 +919,42 @@ describe('claude driver', () => {
   })
 
   it.each([
-    { feedback: false, expected: 'Capacity' },
-    { feedback: true, expected: 'Permanent' },
-  ])('handles a Claude quota notice after feedback=$feedback', async ({ feedback, expected }) => {
+    { after: 'nothing', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'feedback', allowedOutputs: ['post_review', 'comment'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    // A job that can write may have changed something. Never start it again.
+    { after: 'a tool call', allowedOutputs: ['post_review', 'propose_patch'], expected: 'Permanent' },
+  ] as const)('reports a Claude limit as $expected after $after with $allowedOutputs', async ({ after, allowedOutputs, expected }) => {
     const text = 'You have hit your weekly limit'
     const messages = [
-      ...(feedback ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1_798_000_000, rateLimitType: 'five_hour' } },
+      ...(after === 'feedback' ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+      ...(after === 'a tool call' ? [{ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/index.ts' } }] } }] : []),
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_798_462_800, rateLimitType: 'seven_day' } },
       { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text }] } },
       { type: 'result', is_error: true, result: text, usage: { input_tokens: 12, output_tokens: 0 } },
     ]
     const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: ['post_review'] }) })
+    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: [...allowedOutputs] }) })
     const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: expected, usage: { inputTokens: 12 } } })
+    expect(result._tag === 'Err' && result.error.retryAt).toBe(expected === 'Capacity' ? '2026-12-28T13:00:00.000Z' : undefined)
+  })
+
+  it.each([
+    ['a warning', { status: 'allowed_warning', resetsAt: 1_798_462_800 }],
+    ['no time', { status: 'rejected' }],
+    ['a time that is not a date', { status: 'rejected', resetsAt: 1e300 }],
+  ])('reports no reset time for %s', async (_name, info) => {
+    const messages = [
+      { type: 'rate_limit_event', rate_limit_info: info },
+      { type: 'result', is_error: true, result: 'You have hit your weekly limit' },
+    ]
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({})
+    const result = await createClaudeDriver({ spawn }).run(ctx)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
+    expect(result._tag === 'Err' && result.error.retryAt).toBeUndefined()
   })
 
   it('classifies provider content-filter refusals as ContentPolicy without misclassifying network or flag errors', async () => {

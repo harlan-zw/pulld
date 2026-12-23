@@ -332,6 +332,8 @@ export type JobEventPayload
     type: 'job.completed'
     status: JobTerminalStatus
     failureReason?: 'provider_capacity'
+    /** ISO time when the provider limit resets, when the provider reports one. */
+    retryAt?: string
     message?: string
     usage?: Usage
   }
@@ -598,6 +600,7 @@ const OWNER_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
 const REPO_NAME_PATTERN = /^[\w.-]{1,100}$/
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const JOB_ID_PATTERN = /^[\w-]{4,128}$/
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 export function clampAllowedOutputsForTrustTier(
   outputs: readonly SafeOutputType[],
@@ -1635,6 +1638,8 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         return err({ _tag: 'Configuration', message: 'Invalid job.completed status.' })
       if (raw.failureReason !== undefined && (raw.status !== 'failed' || raw.failureReason !== 'provider_capacity'))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed failure reason.' })
+      if (raw.retryAt !== undefined && (raw.failureReason === undefined || typeof raw.retryAt !== 'string' || !ISO_TIME.test(raw.retryAt)))
+        return err({ _tag: 'Configuration', message: 'Invalid job.completed retry time.' })
       if (raw.message !== undefined && (typeof raw.message !== 'string' || raw.message.length > 4096))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed message.' })
       let usage: Usage | undefined
@@ -1656,6 +1661,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
+        ...(raw.retryAt !== undefined ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
       })
