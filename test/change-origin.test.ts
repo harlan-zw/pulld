@@ -19,6 +19,7 @@ function read(eventName: string, event: JsonObject, prNumber: number | undefined
     owner: 'acme',
     repoPath: '/repos/acme/app',
     prNumber,
+    isOwnComment: comment => (comment.user as JsonObject).login === 'github-actions[bot]',
     github: {
       request: async (_access, path) => {
         if (path.endsWith('/permission'))
@@ -46,12 +47,17 @@ describe('readChangeOrigin', () => {
     ['a command of a member on a branch', 'issue_comment', { action: 'created', ...issue('ana'), ...comment('ben') }, 7, pull(inside), true, ['ana', 'ben']],
     ['a question of a visitor on a branch', 'issue_comment', { action: 'created', ...issue('ana'), ...comment('visitor') }, 7, pull(inside), false, ['ana', 'visitor']],
     ['a box in our own comment that a member ticks', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('github-actions[bot]') }, 7, pull(inside), true, ['ana', 'github-actions[bot]']],
+    ['a comment of a visitor that a member corrects', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('visitor') }, 7, pull(inside), false, ['ana', 'visitor']],
+    ['a comment of another bot that a member corrects', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('helper[bot]') }, 7, pull(inside), false, ['ana', 'helper[bot]']],
+    ['a comment of a member that the member corrects', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('ana') }, 7, pull(inside), true, ['ana']],
     ['a review of a visitor on a branch', 'pull_request_review', { action: 'submitted', review: { user: user('visitor'), author_association: 'NONE' }, pull_request: pull(inside) }, 7, undefined, false, ['ana', 'visitor']],
     // Failed runs
     ['a failed run of a branch', 'workflow_run', failed({ actor: user('renovate[bot]') }), undefined, pull(inside, 'renovate[bot]'), true, ['renovate[bot]', 'ana']],
     ['a failed run of a branch of a bot that a person opened again', 'workflow_run', failed({}), undefined, pull(inside, 'renovate[bot]'), true, ['renovate[bot]', 'ana']],
     ['a failed run when GitHub does not answer', 'workflow_run', failed({}), undefined, undefined, null, ['ana']],
     ['a failed run of a branch whose pull request is closed', 'workflow_run', failed({ pull_requests: [] }), undefined, undefined, null, ['ana']],
+    ['a failed run of a branch with a pull request in a fork too', 'workflow_run', failed({ pull_requests: [{ number: 3, base: { repo: { id: 99 } } }, { number: 7, base: { repo: { id: 1 } } }] }), undefined, pull(inside, 'renovate[bot]'), true, ['renovate[bot]', 'ana']],
+    ['a failed run with a pull request only in a fork', 'workflow_run', failed({ pull_requests: [{ number: 7, base: { repo: { id: 99 } } }] }), undefined, pull(inside, 'renovate[bot]'), null, ['ana']],
     ['a failed run after a push', 'workflow_run', failed({ event: 'push', pull_requests: [], actor: user('renovate[bot]'), triggering_actor: user('renovate[bot]') }), undefined, undefined, true, ['renovate[bot]']],
     ['a failed run of a fork', 'workflow_run', failed({ head_repository: fork, pull_requests: [], actor: user('visitor') }), undefined, undefined, false, ['visitor', 'ana']],
     ['a failed run that a comment of a visitor started', 'workflow_run', failed({ event: 'issue_comment', pull_requests: [], actor: user('visitor') }), undefined, undefined, false, ['visitor', 'ana']],

@@ -70,6 +70,8 @@ Only people and apps that can push to the repository have a branch in it. That i
 When someone asks in a comment, that person counts too. A visitor's question on your pull request counts as one from outside.
 Owners, members and collaborators are inside, and so is everyone who can push.
 A label is an order too: when you label the issue of a visitor, that issue counts as inside.
+A job that you start at a terminal with `pulldemon submit` counts as inside.
+In CI it counts only in a run after a push, a schedule, a dispatch or a release, and only without `--pr` or `--issue`.
 
 ### Take an account off
 

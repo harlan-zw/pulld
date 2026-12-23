@@ -1,5 +1,4 @@
 import type { GitHubRestHelper } from './github.ts'
-import type { JobTrigger } from './protocol.ts'
 import type { JsonObject } from './types.ts'
 import { githubObject } from './github-auth.ts'
 import { isInsideAuthor } from './outside-authors.ts'
@@ -22,6 +21,8 @@ export interface ChangeQuestion {
   owner: string
   repoPath: string
   prNumber: number | undefined
+  /** True when the account of this Action wrote the comment. */
+  isOwnComment: (comment: Record<string, unknown>) => boolean
   /** Leave out when no token is available. */
   github: Pick<GitHubRestHelper, 'request'> | undefined
 }
@@ -41,22 +42,27 @@ function isSameRepository(head: unknown, base: { fullName: string, id?: unknown 
   return typeof repository.full_name === 'string' && repository.full_name.toLowerCase() === base.fullName.toLowerCase()
 }
 
+/** True in GitHub Actions and in any other CI. A step can empty one of these, so each of them counts. */
+export function runsInCi(env: NodeJS.ProcessEnv): boolean {
+  return [env.CI, env.GITHUB_ACTIONS, env.GITHUB_RUN_ID].some(value => !['', '0', 'false'].includes(value?.trim().toLowerCase() ?? ''))
+}
+
 /**
  * For a job without an event of GitHub. A person at a terminal asks for the owner's own work.
- * In a workflow, a job for a pull request or an issue can hold the words of anybody, and nobody can tell.
+ * In CI, the words of anybody can be in the job, except in a run of the owner that names no pull request and no issue.
  */
-export function readOriginWithoutEvent({ prNumber, issueNumber, trigger, atTerminal }: {
+export function readOriginWithoutEvent({ prNumber, issueNumber, eventName, atTerminal }: {
   prNumber: number | undefined
   issueNumber: number | undefined
-  trigger: JobTrigger | undefined
+  eventName: string | undefined
   atTerminal: boolean
 }): ChangeOrigin {
-  return atTerminal || (prNumber === undefined && issueNumber === undefined && trigger !== 'ci_failure')
+  return atTerminal || (prNumber === undefined && issueNumber === undefined && OWN_EVENTS.has(eventName ?? ''))
     ? { changeFromInside: true, changeAuthors: [] }
     : { changeFromInside: null, changeAuthors: null }
 }
 
-export async function readChangeOrigin({ eventName, event, repository, owner, repoPath, prNumber, github }: ChangeQuestion): Promise<ChangeOrigin> {
+export async function readChangeOrigin({ eventName, event, repository, owner, repoPath, prNumber, isOwnComment, github }: ChangeQuestion): Promise<ChangeOrigin> {
   const base = { fullName: repository, id: githubObject(event.repository)?.id }
   const [comment, review, issue, run] = [event.comment, event.review, event.issue, event.workflow_run].map(githubObject)
   const authors = new Set<string>()
@@ -85,7 +91,11 @@ export async function readChangeOrigin({ eventName, event, repository, owner, re
   }
   else if (run) {
     answers.push(isSameRepository(run.head_repository, base))
-    const number = githubObject((Array.isArray(run.pull_requests) ? run.pull_requests : [])[0])?.number
+    // GitHub also names pull requests from our branch to a fork. Their numbers belong to that fork.
+    const number = (Array.isArray(run.pull_requests) ? run.pull_requests : []).map(githubObject).find((item) => {
+      const target = githubObject(item?.base)?.repo
+      return !target || isSameRepository(target, base)
+    })?.number
     // GitHub names no pull request after it is closed, and then nobody knows its author.
     if (number !== undefined || String(run.event).startsWith('pull_request')) {
       const pullRequest = number === undefined ? null : await readPullRequest(number)
@@ -106,10 +116,12 @@ export async function readChangeOrigin({ eventName, event, repository, owner, re
     answers.push(OWN_EVENTS.has(eventName ?? ''))
   }
 
-  // An edited comment can be our own, with a box that a person ticks.
   const words = comment ?? review
-  if (words)
-    answers.push(await belongs(event.action === 'edited' ? { user: event.sender } : words))
+  // A person ticks a box in our own comment. In any other comment, the words of its author are still there.
+  if (words && !(event.action === 'edited' && isOwnComment(words)))
+    answers.push(await belongs(words))
+  if (words && event.action === 'edited')
+    answers.push(await belongs({ user: event.sender }))
 
   for (const user of [issue?.user, words?.user, event.sender, run?.actor, run?.triggering_actor])
     addAuthor(user)
