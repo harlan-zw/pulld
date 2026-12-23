@@ -27,6 +27,8 @@ You can also paste the address of the pull request.
 npx pulldemon review https://github.com/owner/repo/pull/123
 ```
 
+If your company has its own GitHub server and you use `GH_ENTERPRISE_TOKEN`, paste the address, or set `GH_HOST` to the name of the server.
+
 If you have already checked out another person's branch, install Pulldemon once, and start it without `npx`:
 
 ```bash

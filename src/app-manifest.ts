@@ -955,6 +955,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       needsOwnReview: true,
       access: ownEditsAccess(env, platform),
       platform,
+      probeAll: true,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
