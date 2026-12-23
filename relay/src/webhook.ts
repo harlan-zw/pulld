@@ -5,6 +5,7 @@ import type {
   AdvisoryRequiredContextsRead,
   ClassifiedWebhookEvent,
 } from '../../src/advisory/index.ts'
+import type { ReviewResult } from '../../src/core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
 import type { PullRequestFile } from '../../src/presets/merge-risk.ts'
@@ -20,6 +21,7 @@ import {
   fetchTrustedDefaultBranchRules,
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
+import { blocksMerge } from '../../src/core/result.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
@@ -49,8 +51,8 @@ import {
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
-  extractStatusHeadline,
   formatOverviewMarker,
+  readReviewResult,
 } from '../../src/review-format.ts'
 import { scrubProposal } from '../../src/scrubber.ts'
 import { err, ok } from '../../src/types.ts'
@@ -2882,7 +2884,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       github.request('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`),
     ])
 
-    let verdict: string | undefined
+    let review: ReviewResult | undefined
     if (commentsRes._tag === 'Ok' && Array.isArray(commentsRes.value.data)) {
       const marker = formatOverviewMarker(prNumber)
       const overview = commentsRes.value.data
@@ -2905,7 +2907,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
           && liveBaseSha !== undefined
           && reviewedBaseSha.toLowerCase() === liveBaseSha.toLowerCase()
         if (headMatches && baseRefMatches && baseShaMatches)
-          verdict = extractStatusHeadline(overviewBody)?.split(' · ')[0]
+          review = readReviewResult(overviewBody)
       }
     }
 
@@ -2925,10 +2927,10 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       : []
 
     let nextLabel: PulldStatusLabel | null = null
-    if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended' || ci.status === 'failed') {
+    if (blocksMerge(review) || ci.status === 'failed') {
       nextLabel = 'pulld:blocked'
     }
-    else if (verdict === undefined) {
+    else if (review === undefined) {
       // Clear stale `pulld:ready` when the live PR revision lacks current review evidence
       // (e.g., new push, retargeted base branch, or advanced base SHA).
       // Propagate non-404 failures so the webhook delivery retries via alarm().
@@ -2943,12 +2945,12 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       nextLabel = 'pulld:needs-review'
     }
     else if (ci.status === 'pending' || !ci.hasExternalCi) {
-      nextLabel = verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review'
+      nextLabel = review.result === 'ready' ? 'pulld:working' : 'pulld:needs-review'
     }
     else if (ci.status === 'passed') {
-      if (verdict === 'Ready')
+      if (review.result === 'ready')
         nextLabel = 'pulld:ready'
-      else if (verdict === 'Review' || verdict === 'Delicate')
+      else if (review.result === 'review' || review.result === 'delicate')
         nextLabel = 'pulld:needs-review'
     }
 

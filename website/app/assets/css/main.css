@@ -200,7 +200,7 @@ pre {
     margin-top: 1.1em;
   }
 
-  .pulld-prose :is(h1, h2, h3) {
+  .pulld-prose :is(h1, h2, h3, h4) {
     font-weight: 800;
     letter-spacing: -0.03em;
     line-height: 1.12;
@@ -222,7 +222,12 @@ pre {
     margin-top: 1.7em;
   }
 
-  .pulld-prose a:not(h2 a, h3 a) {
+  .pulld-prose h4 {
+    font-size: 1.05rem;
+    margin-top: 1.6em;
+  }
+
+  .pulld-prose a:not(h2 a, h3 a, h4 a) {
     font-weight: 600;
     text-decoration: underline;
     text-underline-offset: 3px;
