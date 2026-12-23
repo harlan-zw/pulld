@@ -29,6 +29,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
+import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
@@ -68,8 +69,6 @@ import { err, isPlainObject, ok } from './types.ts'
 const execFileAsync = promisify(execFile)
 
 const MAX_DIFF_CHARS = 120_000
-const MAX_RULE_FILE_CHARS = 4_000
-const MAX_TOTAL_RULE_CHARS = 16_000
 const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
@@ -80,7 +79,6 @@ const GITHUB_COMPARE_MAX_FILES = 300
 const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
-const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -782,7 +780,7 @@ async function loadTrustedRuleContextFromReader(
   const warnings: string[] = []
   const seen = new Set<string>()
   let totalChars = 0
-  for (const fileName of TRUSTED_RULE_FILES) {
+  for (const fileName of PROMPT_RULE_FILES) {
     if (totalChars >= MAX_TOTAL_RULE_CHARS)
       break
     const fileRes = await readFileAtBase(fileName)

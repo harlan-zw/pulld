@@ -1,0 +1,76 @@
+import type { JobSpec } from '../src/protocol.ts'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { readBaseRules } from '../src/base-rules.ts'
+import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
+import { prepareJobSandbox } from '../src/sandbox.ts'
+
+const folders: string[] = []
+afterEach(() => Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true }))))
+
+async function readRules(files: Record<string, string>, job: Partial<JobSpec> = {}): Promise<string> {
+  const folder = await mkdtemp(join(tmpdir(), 'pulld-base-rules-'))
+  folders.push(folder)
+  for (const [name, content] of Object.entries(files))
+    await writeFile(join(folder, name), content)
+  const spec: JobSpec = {
+    id: 'job',
+    repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), prNumber: 1 },
+    trigger: 'pr_review',
+    trustTier: 'untrusted',
+    backend: 'auto',
+    prompt: 'Review.',
+    allowedOutputs: ['post_review'],
+    limits: { timeoutSec: 5 },
+    metadata: { instructionsFromBase: true },
+    ...job,
+  }
+  const sandbox = await prepareJobSandbox({ job: spec, profile: DEFAULT_DAEMON_PROFILE, snapshotArchive: execFileSync('tar', ['-czf', '-', '-C', folder, '.']) })
+  if (sandbox._tag === 'Err')
+    throw new Error(sandbox.error.message)
+  folders.push(sandbox.value.rootDir)
+  return readBaseRules(spec, sandbox.value.workspaceDir)
+}
+
+describe('readBaseRules', () => {
+  it('gives a review the rules of the base, the review rules first and each text once', async () => {
+    const rules = await readRules({ 'AGENTS.md': 'Use tabs.\n', 'CLAUDE.md': 'Use tabs.\n', 'REVIEW.md': 'Check the sums.\n', 'README.md': 'Hello.' })
+    expect(rules).toContain('--- REVIEW.md ---\nCheck the sums.\n--- AGENTS.md ---\nUse tabs.')
+    expect(rules).toContain('come from the base branch')
+    expect(rules).not.toContain('CLAUDE.md')
+    expect(rules).not.toContain('Hello.')
+  })
+
+  it('gives a review the rules that the relay read from the base', async () => {
+    const metadata = { webhookOrigin: true, trustedOverlay: { 'AGENTS.md': 'Base rule.' } }
+    const rules = await readRules({ 'AGENTS.md': 'Rule of the change.', 'REVIEW.md': 'Rule of the change.' }, { metadata })
+    expect(rules).toContain('Base rule.')
+    expect(rules).not.toContain('Rule of the change.')
+  })
+
+  it.each([
+    ['the job does not say where the files come from', { metadata: {} }],
+    ['the job says that they do not come from the base', { metadata: { instructionsFromBase: false } }],
+    ['the job is a trusted repair', { trustTier: 'trusted', allowedOutputs: ['propose_patch'] }],
+    ['the job has no pull request', { repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) } }],
+  ] satisfies [string, Partial<JobSpec>][])('gives no rules when %s', async (_label, job) => {
+    expect(await readRules({ 'AGENTS.md': 'Use tabs.', 'REVIEW.md': 'Check the sums.' }, job)).toBe('')
+  })
+
+  it('shortens long rules', async () => {
+    const rules = await readRules(Object.fromEntries(['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'].map(name => [name, name.padEnd(9_000, '.')])))
+    expect(rules.length).toBeLessThan(16_500)
+  })
+
+  it('reads the files that a review keeps, not the file system behind them', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'pulld-base-rules-'))
+    folders.push(folder)
+    execFileSync('ln', ['-s', '/etc/hostname', join(folder, 'AGENTS.md')])
+    const job = { repo: { prNumber: 1 }, trustTier: 'untrusted', allowedOutputs: ['post_review'], metadata: { instructionsFromBase: true } } as unknown as JobSpec
+    expect(await readBaseRules(job, folder)).toBe('')
+    expect((await readFile('/etc/hostname', 'utf8')).length).toBeGreaterThan(0)
+  })
+})
