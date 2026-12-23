@@ -2056,6 +2056,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         userPrompt: job.prompt,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
+        allowPartialReview: true,
         onEvent: (event) => {
           if (event.type === 'agent.log')
             options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
@@ -2072,8 +2073,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const unreadReasons: string[] = []
   const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
     const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
-    if (reason)
+    if (reason) {
       unreadReasons.push(reason)
+      options.onLog?.(`[pulld] Partial review: ${reason}`)
+    }
     return review
   }
 
