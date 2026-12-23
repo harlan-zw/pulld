@@ -8,7 +8,7 @@ let workspaceDir = ''
 beforeEach(async () => {
   workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-upload-'))
   await writeFile(join(workspaceDir, 'index.ts'), 'export const ok = true\n', 'utf8')
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
 })
 afterEach(async () => {
   vi.useRealTimers()
@@ -16,7 +16,7 @@ afterEach(async () => {
 })
 
 /** Answers each upload in turn. The relay refuses a second upload to the same address, as the real one does. */
-async function review(answers: Array<number | 'network error'>, cancelAfterFirst = false) {
+async function review(answers: Array<number | 'network error' | 'no answer'>, cancelAfterFirst = false) {
   const uploads: string[] = []
   let snapshotUrl: string | undefined
   const run = { settled: false }
@@ -37,7 +37,9 @@ async function review(answers: Array<number | 'network error'>, cancelAfterFirst
         uploads.push(url)
         if (cancelAfterFirst)
           controller.abort()
-        if (answer === 'network error')
+        if (answer === 'no answer')
+          await new Promise(resolve => setTimeout(resolve, 300_000))
+        if (typeof answer === 'string')
           throw new TypeError('fetch failed')
         return new Response('{}', { status: answer })
       }
@@ -73,6 +75,12 @@ it('stops after three tries and reports the last answer', async () => {
 
 it.each([400, 401, 403, 409, 413, 500])('does not repeat a refused upload (HTTP %i)', async (status) => {
   const { result, uploads } = await review([status, 201])
+  expect(uploads).toHaveLength(1)
+  expect(result._tag).toBe('Err')
+})
+
+it('does not send again when the first try used up the time', async () => {
+  const { result, uploads } = await review(['no answer', 201])
   expect(uploads).toHaveLength(1)
   expect(result._tag).toBe('Err')
 })

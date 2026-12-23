@@ -846,6 +846,8 @@ async function uploadSnapshot(options: {
   log: (message: string) => void
 }): Promise<Result<{ endpoint: string, response: Response }>> {
   const signal = options.signal ?? new AbortController().signal
+  // A gateway that never answers can hold each try for minutes. Leave time to post a finished review.
+  const retryUntil = Date.now() + 120_000
   for (let attempt = 0; ; attempt++) {
     const endpoint = options.endpoint(attempt === 0 ? options.snapshotId : `${options.snapshotId}-${attempt + 1}`)
     const sent = await Promise.resolve().then(() => options.send(endpoint)).then(ok, () => err<TaskFailure>({
@@ -854,7 +856,7 @@ async function uploadSnapshot(options: {
     }))
     const status = sent._tag === 'Ok' ? sent.value.status : undefined
     const delayMs = SNAPSHOT_UPLOAD_RETRY_DELAYS_MS[attempt]
-    if (delayMs !== undefined && !signal.aborted && (status === undefined || [502, 503, 504].includes(status))) {
+    if (delayMs !== undefined && Date.now() < retryUntil && !signal.aborted && (status === undefined || [502, 503, 504].includes(status))) {
       options.log(`[pulld] system: Snapshot upload failed (${status === undefined ? 'network error' : `HTTP ${status}`}). Trying again in ${delayMs / 1000}s.`)
       await waitForRetry(delayMs, signal)
       if (!signal.aborted)
