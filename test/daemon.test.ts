@@ -2553,6 +2553,9 @@ describe('startPulldDaemon', () => {
     ['a repair', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a fix that a comment asks for', { trigger: 'issue_comment', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a scheduled run', { trigger: 'schedule', allowedOutputs: ['upsert_issue'] }, 'trusted'],
+    ['a manual run with a brokered tool', { trigger: 'manual', allowedOutputs: ['upsert_issue'] }, 'trusted'],
+    ['a comment on a failed CI run', { trigger: 'ci_failure', allowedOutputs: ['comment'], allowedTools: [] }, 'untrusted'],
+    ['a comment after a release', { trigger: 'post_release', allowedOutputs: ['comment'], allowedTools: [] }, 'untrusted'],
   ] as const)('gives write tools to work that writes, never to a review: %s', async (_name, job, tools) => {
     const ws = new MockWebSocket('ws://localhost')
     const rules = await mkdtemp(join(tmpdir(), 'pulld-review-tools-'))
@@ -2586,7 +2589,7 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       ws.receiveFromRelay({
         _tag: 'JobAssign',
-        job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], backend: 'auto', trustTier: 'trusted', allowedTools: ['pr-list'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+        job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], allowedTools: 'allowedTools' in job ? [] : ['pr-list'], backend: 'auto', trustTier: 'trusted', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       const isTrusted = tools === 'trusted'

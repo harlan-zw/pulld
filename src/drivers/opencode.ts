@@ -313,7 +313,8 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true' }),
     })
 
-    const start = await prepareStart(ctx, binary, args, env)
+    // OpenCode keeps its login in the first folder. A job that may not use one has that folder in its own home.
+    const start = await prepareStart(ctx, binary, args, env, {}, [env.XDG_DATA_HOME, env.XDG_STATE_HOME, env.XDG_CACHE_HOME].filter(folder => folder !== undefined).map(folder => join(folder, 'opencode')))
     if (start._tag === 'Err')
       return start
     const wrapped = start.value

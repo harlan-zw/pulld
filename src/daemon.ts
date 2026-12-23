@@ -97,6 +97,8 @@ export interface PulldDaemonOptions {
   sandboxBackend?: SandboxBackend
   dockerImage?: string
   requireSandbox?: boolean
+  /** The result of `canCloseFiles`. It counts only for jobs without a sandbox of their own. */
+  closesFiles?: boolean
   removeContainer?: (containerName: string) => Promise<boolean | void>
   containerCleanupRetryDelayMs?: number
   stateDir?: string
@@ -163,6 +165,8 @@ export interface DaemonControlStatus {
   connected: boolean
   draining: boolean
   sandboxBackend: SandboxBackend
+  /** For jobs without a sandbox of their own: whether a review starts with all other files closed. */
+  closesFiles?: boolean
   activeJobs: number
   maxConcurrency: number
   allowedLanes: ExecutionLane[]
@@ -2022,6 +2026,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
         ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
         ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
+        ...(options.closesFiles ? { closesFiles: true } : {}),
         ...(options.env !== undefined ? { hostEnv: options.env } : {}),
         ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
         onContainerScheduled: recordScheduledContainer,
@@ -2800,6 +2805,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       connected: helloSent && currentWs !== null && currentWs.readyState === 1,
       draining,
       sandboxBackend: effectiveSandboxBackend,
+      ...(effectiveSandboxBackend === 'none' ? { closesFiles: options.closesFiles === true } : {}),
       activeJobs: activeJobs.size,
       maxConcurrency: effectiveProfile.concurrency,
       allowedLanes: effectiveProfile.allowedLanes ? [...effectiveProfile.allowedLanes] : ['review', 'patch'],

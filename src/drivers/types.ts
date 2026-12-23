@@ -35,6 +35,8 @@ export interface DriverSandboxPaths {
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */
   mcps: Record<string, McpServerConfig>
+  /** True when a program that only reads can start with all files closed, except the ones that it needs. */
+  closesFiles?: boolean
   /** Optional wrapper function that wraps [binary, ...args] inside an OS sandbox (bwrap, seatbelt, or docker). */
   wrapCommand?: (command: string, args: string[], env: Record<string, string>) => {
     command: string
