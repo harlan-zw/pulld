@@ -1308,6 +1308,85 @@ describe('completed review messages', () => {
   })
 })
 
+describe('a finished review beside other text', () => {
+  const finding = { summary: 'Fee is charged twice', proof: 'Two calls.', severity: 'high', confidence: 90 }
+  const block = (findings: unknown[], event = 'APPROVE') =>
+    `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
+  const clean = block([])
+
+  async function read(finalText: string, earlier: string[] = []) {
+    const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
+    const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }) })
+    return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+  }
+
+  it.each([
+    'Checked `run({ ctx })`.',
+    // eslint-disable-next-line no-template-curly-in-string
+    'The mount uses `${loginFile}`.',
+    'No REQUEST_CHANGES needed.',
+    'There is no need to REQUEST_CHANGES.',
+    'It calls `emit({ value, event })`, then `if (a) { return }`.',
+    'The template shows {{ title }} and `open({ retries: 3 })`.',
+    'An open brace { never ends, and a 5" gap.',
+    'The API returns {"title":"New plans"}.',
+  ])('shows the review: %s', async (text) => {
+    expect(await read(`${text}\n${block([finding])}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(`${block([finding])}\n${text}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
+  })
+
+  it('shows a blocked review that explains its verdict in prose', async () => {
+    expect(await read(`I set REQUEST_CHANGES because the fee is wrong.\n${block([finding], 'REQUEST_CHANGES')}`))
+      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES', findings: [finding] } } })
+  })
+
+  // Each text can be a problem that the agent did not finish writing, or a second verdict.
+  it.each([
+    ['a finding that ends inside its title', '{"summary":"Auth is bypassed when the token'],
+    ['a finding that ends before its severity', '{"summary":"Auth is bypassed when the token is empty","path":"src/auth.ts",'],
+    ['a list of findings that ends early', '[{"summary":"Auth is bypassed","path":"src/auth.ts",'],
+    ['a review that ends after its type', '{"type":"post_review","prNumber":42,'],
+    ['a finding with unquoted keys', '{summary: "Auth is bypassed", severity: "high"}'],
+    ['a finding with unquoted keys that ends early', '{summary: "Auth is bypassed", path: "src/auth.ts",'],
+    ['a verdict with unquoted keys', '{type: "post_review", body: "Auth is bypassed"}'],
+    ['a finding with keys in backticks', '{`severity`: "high"}'],
+    ['escaped keys', '{"\\u0073everity":"high","x":'],
+    ['a review inside a JSON string', '"{\\"event\\":\\"REQUEST_CHANGES\\"}"'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a review that closes but does not parse', '{"type":"post_review","prNumber":42,"body":"Auth is bypassed",}'],
+    ['a review with a real line break in its text', '{"type":"post_review","prNumber":42,"body":"Auth is\nbypassed"}'],
+    ['a comment with a real line break in its text', '{"type":"comment","target":"pr","number":42,"body":"Do not merge.\nAuth is bypassed."}'],
+    ['a finding with capital keys', '{Summary: "Auth is bypassed", Severity: "high", Confidence: 95}'],
+    ['a finding with curly quotes', '{“summary”: “Auth is bypassed”}'],
+    ['a verdict in backticks', 'My verdict is `REQUEST_CHANGES`.'],
+    ['a verdict that sounds denied', 'Do not merge without REQUEST_CHANGES being resolved: auth is bypassed.'],
+    ['a verdict after "no"', 'No REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a verdict after a denied check', 'No auth check, so REQUEST_CHANGES.'],
+    ['a second block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+    ['a second finished review', block([finding], 'REQUEST_CHANGES')],
+    ['a finished finding', JSON.stringify(finding)],
+  ])('refuses a clean review beside %s', async (_name, text) => {
+    for (const answer of [`${clean}\n${text}`, `${text}\n${clean}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err' })
+  })
+
+  it.each([
+    ['a review that ends early', '{"type":"post_review","prNumber":42,'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+  ])('refuses a clean review after a message with %s', async (_name, text) => {
+    expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
+  })
+
+  it('refuses a review that was cut off, also after prose with braces', async () => {
+    const cutOff = block([finding]).slice(0, -30)
+    for (const answer of [cutOff, `Checked \`run({ ctx })\`.\n${cutOff}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review was cut off') } })
+  })
+})
+
 describe('codex driver', () => {
   it.each([
     ['the usage limit', { message: 'You’ve hit your usage limit. Upgrade to Pro, or try again in 3 hours.' }, '', true],
@@ -2298,7 +2377,7 @@ describe('http driver', () => {
     ['Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', undefined],
   ])('confirms a limit for HTTP 429 only when waiting can help: %s', async (message, confirmed) => {
     const fetch = async () => Response.json({ error: { message } }, { status: 429 })
-    const result = await createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch }).run(makeContext({ model: 'local' }).ctx)
+    const result = await createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch }).run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
     expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
   })

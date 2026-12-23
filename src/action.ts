@@ -119,6 +119,7 @@ import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
+import { allowsOutsideAuthor, isInsideAuthor } from './outside-authors.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -177,6 +178,7 @@ import {
   loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
   resolveZeroTouchDefaults,
+  TRIAGE_TRIGGER_LABEL,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
@@ -391,6 +393,8 @@ export interface ActionRunResult {
   /** ISO time when the provider limit resets, when the provider reports one. */
   retryAt?: string
   deferredReason?: string
+  /** Says which text the review did not get, and why. */
+  textLeftOut?: string
   backend?: ConcreteAgentBackend
   model?: string
   message?: string
@@ -676,6 +680,8 @@ export function formatActionSummaryMarkdown(
   ]
   if (result.backend)
     lines.push(`| Backend | \`${result.backend}\`${result.model ? ` (\`${result.model}\`)` : ''} |`)
+  if (result.textLeftOut)
+    lines.push(`| Review context | ${result.textLeftOut} |`)
   if (result.verifyRounds.length > 0) {
     const passed = result.verifyRounds.filter(r => r.passed).length
     lines.push(`| Verify rounds | ${result.verifyRounds.length} (${passed} passed) |`)
@@ -1203,6 +1209,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ? false
     : (options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
   let verifyForAutoRepair = options.verifyCommand?.trim() || (repoPolicyTrusted ? repoConfig.verify : undefined) || undefined
+  // Only the root policy on the base branch can let outside text in.
+  const outsideAuthors = repoPolicyTrusted ? repoConfig.outsideAuthors : undefined
   let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
     : (repoConfig.agent ?? options.agent ?? 'auto')
@@ -1285,6 +1293,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let effectivePriority = options.priority
   let effectiveContextJson: JsonObject | undefined = options.contextJson ? { ...options.contextJson } : undefined
   let forceFullReview = false
+  let outsideIssue = false
+  let textLeftOut: string | undefined
+  const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
   // Zero-LLM `@pulld` command router & 1-click checkbox router on `issue_comment` when prompt is empty.
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
@@ -1658,10 +1669,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (isBotGitHubActor(payloadSender))
         return returnNeutralNoOp('Ignoring issues event triggered by bot actor. Exiting neutrally.')
 
-      if (eventAction === 'opened') {
-        const issueUser = githubObject(payloadIssue?.user)
-        if (isBotGitHubActor(issueUser))
-          return returnNeutralNoOp('Ignoring issue opened by bot actor. Exiting neutrally.')
+      const issueUser = githubObject(payloadIssue?.user)
+      if (eventAction === 'opened' && isBotGitHubActor(issueUser))
+        return returnNeutralNoOp('Ignoring issue opened by bot actor. Exiting neutrally.')
+
+      const triageRequested = eventAction === 'labeled' && String(githubObject(eventPayload?.label)?.name).trim().toLowerCase() === TRIAGE_TRIGGER_LABEL
+      if (eventAction === 'opened' || triageRequested) {
+        outsideIssue = !await isInsideAuthor(payloadIssue ?? {}, authorSource)
+        if (outsideIssue && !triageRequested && !allowsOutsideAuthor(outsideAuthors, issueUser?.login))
+          return returnNeutralNoOp(`The author is outside the repository. A maintainer can add the \`${TRIAGE_TRIGGER_LABEL}\` label to start triage.`)
       }
     }
     if (normalizedEventName === 'pull_request_review_comment' && effectivePrompt.length === 0) {
@@ -1840,8 +1856,26 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
+  if (
+    payloadPr && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target')
+    && (effectiveContextJson?.prTitle !== undefined || effectiveContextJson?.prBody !== undefined)
+    && !allowsOutsideAuthor(outsideAuthors, githubObject(payloadPr.user)?.login)
+    && !await isInsideAuthor(payloadPr, authorSource)
+    // A label from a maintainer asks for this pull request, so its text comes with it.
+    && !(eventAction === 'labeled' && await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper))
+  ) {
+    const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson
+    effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
+    const login = String(githubObject(payloadPr.user)?.login ?? 'the author').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    textLeftOut = `Title and description left out · ${login} is not in outsideAuthors`
+    log(`[pulld] system: ${textLeftOut}.`)
+    if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
+      log(`[pulld] system: Warning: outsideAuthors lists this account without [bot]. Write ${login}.`)
+  }
+
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
-  let trustTier: TrustTier = isExternalFork ? 'untrusted' : (options.trustTier ?? 'trusted')
+  // Outside text never reaches an agent that can write.
+  let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
     payloadPr?.labels ?? resolvedCheckRunPr?.labels ?? (isPayloadPrComment ? payloadIssue?.labels : undefined),
   )
@@ -5626,6 +5660,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           rules: snapshotRules.filter(path => path !== '.pulld.yaml'),
           policies: repoConfig.sourcePolicyFiles,
           limitations: [
+            ...(textLeftOut ? [textLeftOut] : []),
             ...(!completeFileList ? ['File list unverified'] : []),
             ...(securityDiffIncompleteReason ? [securityDiffTruncated ? 'Partial diff' : 'Pinned diff unavailable'] : []),
             ...(snapshotHeadVerified === false ? ['Workspace does not match the head commit'] : []),
@@ -6043,6 +6078,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...limit,
     ...(backend ? { backend } : {}),
     ...(model ? { model } : {}),
+    ...(textLeftOut ? { textLeftOut } : {}),
     ...(terminalMessage ? { message: terminalMessage } : {}),
     ...(terminalUsage ? { usage: terminalUsage } : {}),
     ...(followUpUsage.security || followUpUsage.repair ? { followUpUsage } : {}),
