@@ -115,6 +115,10 @@ export function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Us
   }
 }
 
+function isReadOnly(allowed: readonly SafeOutputType[]): boolean {
+  return allowed.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
+}
+
 /** Validate every review before publication. Only retry empty, read-only turns. */
 export async function runReviewTurn(
   driver: AgentDriver,
@@ -147,7 +151,9 @@ export async function runReviewTurn(
     })
     if (result._tag === 'Err') {
       const total = mergeUsage(usage, result.error.usage)
-      if ((streamedFeedback || usedTool) && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
+      // Nothing is published yet. A read-only review can start again after a limit, here or with another provider.
+      const limited = result.error._tag === 'Capacity' && isReadOnly(context.job.allowedOutputs)
+      if ((streamedFeedback || usedTool) && !limited && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
         return err({ _tag: 'Permanent', message: `Review interrupted for PR #${prNumber}. Inspect the partial answer before retrying.`, ...(total ? { usage: total } : {}) })
       return total ? err({ ...result.error, usage: total }) : result
     }
@@ -164,8 +170,7 @@ export async function runReviewTurn(
       if (discarded._tag === 'Err')
         return err({ ...discarded.error, ...(usage ? { usage } : {}) })
     }
-    const readOnly = allowed.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
-    if (!readOnly || usedTool || response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
+    if (!isReadOnly(allowed) || usedTool || response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
       || Object.keys(context.sandbox.mcps).length > 0 || context.job.limits.maxTurns !== undefined) {
       return err({
         _tag: 'Permanent',

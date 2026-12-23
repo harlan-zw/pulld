@@ -4,6 +4,7 @@ import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { PolicyFileReader } from '../repo-policy.ts'
+import type { ReviewDiff } from '../review-diff.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
 import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './router.ts'
 import { execFile } from 'node:child_process'
@@ -31,6 +32,7 @@ import {
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
+import { fitReviewDiff, isGeneratedPath, splitDiffFiles } from '../review-diff.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
@@ -329,15 +331,12 @@ export async function isWorkspaceCheckedOutAtSha(
   return checkedOut !== null && checkedOut.toLowerCase() === headSha.trim().toLowerCase()
 }
 
-export interface CapturedPullRequestDiff {
-  diff: string
-  truncated: boolean
-}
+export type CapturedPullRequestDiff = ReviewDiff
 
 export async function capturePullRequestDiffText(
   workspaceDir: string,
   baseRef: string | undefined,
-  options?: { baseSha?: string, headSha?: string },
+  options?: { baseSha?: string, headSha?: string, ignorePaths?: readonly string[] },
 ): Promise<CapturedPullRequestDiff | undefined> {
   const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
     ? options.baseSha.trim()
@@ -373,15 +372,36 @@ export async function capturePullRequestDiffText(
     }
   }
 
-  return readPullRequestDiff(workspaceDir, ranges, 'review')
+  return readPullRequestDiff(workspaceDir, ranges, 'review', options?.ignorePaths)
 }
 
-async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview'): Promise<CapturedPullRequestDiff | undefined> {
+/** Reads `linguist-generated` marks at the base, because a pull request must not decide what its reviewer reads last. */
+async function readGeneratedMarks(workspaceDir: string, baseRef: string, paths: string[]): Promise<Set<string>> {
+  const read = execFileAsync('git', ['check-attr', '--source', baseRef, '--stdin', '-z', 'linguist-generated'], {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    maxBuffer: 8 * 1024 * 1024,
+  })
+  read.child.stdin?.on('error', () => {
+    // An older Git can exit before it reads the paths. The result below decides.
+  })
+  read.child.stdin?.end(paths.join('\0'))
+  // The marks change only the order of files, so a failed read is safe.
+  const fields = await read.then(result => result.stdout.split('\0'), () => [])
+  const marked = new Set<string>()
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    if (fields[i + 2] === 'set' || fields[i + 2] === 'true')
+      marked.add(fields[i]!)
+  }
+  return marked
+}
+
+async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', ignorePaths?: readonly string[]): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
     const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
       cwd: workspaceDir,
       encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
+      maxBuffer: 64 * 1024 * 1024,
     }).then(
       r => ({ stdout: r.stdout, maxBufferExceeded: false }),
       (error: unknown) => {
@@ -398,10 +418,11 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
     if (diffOutcome !== null) {
       if (!diffOutcome.maxBufferExceeded && diffOutcome.stdout.length === 0)
         return undefined
-      return {
-        diff: diffOutcome.stdout.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
-        truncated: diffOutcome.maxBufferExceeded || diffOutcome.stdout.length > MAX_CAPTURED_PR_DIFF_CHARS,
-      }
+      if (diffOutcome.stdout.length <= MAX_CAPTURED_PR_DIFF_CHARS)
+        return { diff: diffOutcome.stdout, truncated: false, omittedFiles: [] }
+      const paths = splitDiffFiles(diffOutcome.stdout).flatMap(file => file.path ?? [])
+      const marked = await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), paths)
+      return fitReviewDiff(diffOutcome.stdout, MAX_CAPTURED_PR_DIFF_CHARS, path => marked.has(path) || isGeneratedPath(path, ignorePaths))
     }
   }
   return undefined
@@ -412,6 +433,7 @@ export async function fetchPullRequestDiffFromGitHub(options: {
   prNumber?: number
   baseSha?: string
   headSha?: string
+  ignorePaths?: readonly string[]
   github: GitHubRestHelper
   apiUrl?: string
   fetch?: typeof globalThis.fetch
@@ -459,10 +481,7 @@ export async function fetchPullRequestDiffFromGitHub(options: {
   const text = await response.text().catch(() => '')
   if (text.trim().length === 0)
     return undefined
-  return {
-    diff: text.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
-    truncated: text.length > MAX_CAPTURED_PR_DIFF_CHARS,
-  }
+  return fitReviewDiff(text, MAX_CAPTURED_PR_DIFF_CHARS, path => isGeneratedPath(path, options.ignorePaths))
 }
 
 export async function computeIncrementalReviewDiff(

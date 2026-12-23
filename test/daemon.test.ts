@@ -892,7 +892,8 @@ describe('startPulldDaemon', () => {
         job: makeJob({ backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      expect(attempts).toHaveLength(interrupted || usedTool ? 1 : 2)
+      // A limit after feedback moves a read-only review to the next provider.
+      expect(attempts).toHaveLength(usedTool ? 1 : 2)
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
       const proposals = events.filter(e => e.type === 'job.proposal')
       expect(proposals.map(e => e.proposal)).toMatchObject(recover
@@ -900,7 +901,7 @@ describe('startPulldDaemon', () => {
         : [])
       expect(events.find(e => e.type === 'job.completed')).toMatchObject({
         status: recover ? 'succeeded' : 'failed',
-        usage: interrupted || usedTool ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
+        usage: usedTool ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
       })
     }
     finally {
@@ -1181,6 +1182,7 @@ describe('startPulldDaemon', () => {
         return err({
           _tag: 'Capacity' as const,
           message: 'Claude reached its usage limit. Retry after capacity returns.',
+          retryAt: '2026-12-28T13:00:00.000Z',
           usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
         })
       }
@@ -1354,6 +1356,7 @@ describe('startPulldDaemon', () => {
         type: 'job.completed',
         status: 'failed',
         failureReason: 'provider_capacity',
+        retryAt: '2026-12-28T13:00:00.000Z',
         message: 'Claude reached its usage limit. Retry after capacity returns.',
         usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
       })
