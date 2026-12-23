@@ -8,7 +8,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- It does not run on Windows without WSL2.
+- Macs are not supported yet. On Windows, it needs WSL2.
 
 ## Size limits
 
@@ -17,7 +17,7 @@ What Pulldemon does not do, and what to try when a review fails.
 | A diff over 120,000 characters | Pulldemon marks the review incomplete |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
-| A review over 5 minutes | Pulldemon stops it |
+| A pass over 5 minutes | Pulldemon stops the review. A review has one or two passes |
 
 An incomplete review never says **Ready**.
 
@@ -27,14 +27,29 @@ Run `npx pulldemon doctor` first. It checks most of these.
 
 | Message | Do this |
 | --- | --- |
-| `Local reviews require a working OS sandbox.` | Install Bubblewrap on Linux. On Ubuntu, install the package from `apt`, because Ubuntu blocks other copies |
+| `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
 | `Refusing to post stale review` | Someone pushed during the review. Run it again |
+| `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
+| `HTTP turn timed out` | The model took over 5 minutes. Try a smaller change or a faster model |
+| `The structured review was cut off or malformed` | The model did not finish its answer. Run it again, or try a larger model |
 
 Your AI provider sets its own usage limits. When you reach one, wait for the reset or choose another model with `--driver`.
+
+### Ubuntu 24.04 blocks the sandbox
+
+Ubuntu 24.04 installs Bubblewrap, but does not let it run. Turn on the rule that Ubuntu ships for it.
+
+```bash
+sudo apt install apparmor-profiles
+sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
+sudo systemctl reload apparmor
+```
+
+Then run `npx pulldemon doctor` again. The sandbox line says `[PASS]`.
 
 ## Get help
 

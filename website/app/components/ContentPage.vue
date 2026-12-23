@@ -1,8 +1,8 @@
 <script setup lang="ts">
-const path = `/${useRoute('page').params.page}`
+const { path } = defineProps<{ path: string }>()
 const { data: page } = await useAsyncData(path, () => queryCollection('pages').path(path).first())
 if (!page.value)
-  throw createError({ status: 404, message: 'Page not found' })
+  throw createError({ status: 404, message: `Add website/content${path}.md or remove this page.` })
 
 useSeoMeta({ title: page.value.title, description: page.value.description })
 defineOgImage('Page', { title: page.value.title })

@@ -47,7 +47,7 @@ const selected = ref<(typeof ways)[number]>(ways[0])
         </h3>
         <ul class="list-disc space-y-2 pl-5 text-chalk/80 marker:text-hazard">
           <li>Node.js 24 or later</li>
-          <li>Linux with Bubblewrap, or macOS</li>
+          <li>Linux with Bubblewrap, or Windows with WSL2</li>
           <li>An AI model on your machine, such as one in Ollama</li>
         </ul>
         <NuxtLink to="/docs/first-review/" class="inline-flex min-h-11 items-center gap-1.5 font-bold underline underline-offset-4 hover:text-hazard">
