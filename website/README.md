@@ -1,6 +1,6 @@
 # First review feedback
 
-After a visitor chooses a result, the page requests a matching tip from `/first-review/`.
+After a visitor chooses a result on `/docs/first-review/`, the page requests a matching tip from `/first-review/`.
 The request omits cookies and the referring URL. The CLI and skill send no feedback.
 Cloudflare sees normal request metadata, including the connecting IP address.
 

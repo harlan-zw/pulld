@@ -45,7 +45,32 @@ This single caller handles four event groups:
 | `pull_request` | `pr_review` | Reviews same-repo non-draft pull requests and posts a live `Reviewing` placeholder. |
 | `issue_comment` | `issue_comment` | Responds to commands that mention your GitHub App, and to checkbox edits, from authorized users. |
 | `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
-| `issues` | `issue_opened` | Runs issue triage or implementation when configured. |
+| `issues` | `issue_opened` | Triages a new issue when its author is an owner, member or collaborator. Other issues wait for the `pulld:triage` label. `ready` or `pulld:implement` from a maintainer starts an implementation. |
+
+### Issues and text by people outside the repository
+
+Outside issues are opt-in. A new issue starts no agent unless GitHub says that its author is an owner, member or collaborator, or can push to the repository.
+There are two ways to let one in:
+
+1. **One issue:** a maintainer adds the `pulld:triage` label. Create the label once with `gh label create pulld:triage`.
+2. **Always:** set `outsideAuthors` in `.pulld.yaml` on the default branch.
+
+```yaml
+outsideAuthors: true # everybody
+```
+
+```yaml
+outsideAuthors: # only these logins
+  - acme-agent[bot]
+```
+
+Triage of an outside issue has no write tools. It can post one triage comment and set the matching label.
+
+The same setting covers the title and description of pull requests by bots and outside authors.
+By default, a review reads the changes but leaves that text out. The comment says so under **Review context**. A maintainer can include the text for one pull request by asking your GitHub App for a review in a comment.
+List your own agent here if it opens pull requests and you want the reviewer to read its descriptions.
+
+Workflows created before 0.28.1 filter labels themselves. Add `pulld:triage` beside `pulld:implement` in the `if:` line of your workflow, or copy the [example](../../examples/workflows/pulld.yml) again.
 
 ## Bot identity
 
@@ -97,9 +122,10 @@ Supported `.pulld.yaml` fields:
 | `prConformance` | Auto-fix non-conforming pull request titles and descriptions for the repository owner (`true`) or an explicit `{ authors: [...] }` list. |
 | `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
 | `mergeRisk.sensitivePaths` | Glob patterns that elevate merge risk and require flagship review. |
-| `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. |
+| `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. The reviewer still reads these files when they fit, after the other files. |
 | `protectedPaths` | Glob patterns that block agent patch proposals. |
 | `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
+| `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
 
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
 
