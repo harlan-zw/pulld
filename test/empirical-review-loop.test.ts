@@ -1175,6 +1175,8 @@ describe('structured post_review classification in observe mode', () => {
       nestedBaseYaml?: { dir: string, content: string }
       nestedWorkingTreeYaml?: { dir: string, content: string }
       prLabels?: string[]
+      /** Who set the last of these labels, as GitHub tells it. */
+      labeledBy?: { login: string, type: string }
       omitPrompt?: boolean
       inheritAutoRepairFromPolicy?: boolean
       truncateFiles?: boolean
@@ -1251,6 +1253,10 @@ describe('structured post_review classification in observe mode', () => {
         const diff = diffResponse(url, init, ...(options.files ?? []).map(file => file.filename))
         if (diff)
           return diff
+        if (options.labeledBy && url.includes('/issues/29/events'))
+          return Response.json((options.prLabels ?? []).map(name => ({ event: 'labeled', label: { name }, actor: options.labeledBy })))
+        if (options.labeledBy && url.endsWith('/permission'))
+          return Response.json({ permission: 'write' })
         if (url.includes('/pulls/29/files')) {
           if (options.files === null)
             return new Response('Internal Server Error', { status: 500 })
@@ -2379,6 +2385,25 @@ describe('structured post_review classification in observe mode', () => {
     expect(retiredAutoMergeLabel.res._tag).toBe('Ok')
     expect(retiredAutoMergeLabel.autoMergeGraphqlCalls).toBe(0)
     expect(retiredAutoMergeLabel.lastSubmittedPrompt).not.toContain('enable_auto_merge')
+
+    // A label asks for an automatic merge only when a person set it. A bot can label its own pull request.
+    for (const [labeledBy, merges] of [[{ login: 'ana', type: 'User' }, 1], [{ login: 'renovate[bot]', type: 'Bot' }, 0], [undefined, 0]] as const) {
+      const byLabel = await runEnforceCase({
+        rootYamlOnFirstBaseCommit: 'preset: balanced\nautoMerge: false\nautoMergeLabel: ship-it\nclassifierMode: observe\n',
+        prLabels: ['ship-it'],
+        ...(labeledBy ? { labeledBy } : {}),
+        files: [
+          { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+          { filename: 'test/util.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+        ],
+        proposals: [
+          { type: 'post_review', prNumber: 29, event: 'COMMENT', body: '', comments: [], findings: [], value: 80, visionFit: 'Aligned', scopeFit: 'Focused' },
+          { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+        ],
+      })
+      expect(byLabel.res._tag).toBe('Ok')
+      expect(byLabel.autoMergeGraphqlCalls, labeledBy?.login).toBe(merges)
+    }
 
     // 26. Comment-only workflow on security-sensitive path completes without failing on missing security pass post_review.
     const commentOnlySecurityPath = await runEnforceCase({

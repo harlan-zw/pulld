@@ -167,41 +167,47 @@ export function decideProviderAccess({ change, person, machine }: {
   }
 }
 
-type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'prNumber' | 'headSha'> }
+type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'> & Partial<Pick<JobSpec, 'repo' | 'trigger'>>
+
+const normalizeLogin = (login: string): string => login.trim().toLowerCase().replace(/\[bot\]$/, '')
+
+/** Why the daemon may not spend the plan login of its owner on this job. Undefined when it may. */
+function refusePlanLogin({ trustTier, metadata, repo, trigger }: DaemonJob, notFor: readonly string[]): string | undefined {
+  const { changeFromInside, changeAuthors } = metadata ?? {}
+  if (changeFromInside === undefined) {
+    // Nobody else's text is in such a run. An older Action does not say where any other job comes from.
+    const isOwnRun = trustTier === 'trusted' && repo?.prNumber === undefined && repo?.issueNumber === undefined && trigger !== 'ci_failure'
+    return isOwnRun ? undefined : 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.'
+  }
+  if (changeFromInside === null)
+    return 'GitHub did not say where this change comes from. Run the workflow again.'
+  if (changeFromInside !== true)
+    return 'This change is from outside, and this machine reviews outside changes only with an API key or a local model.'
+  if (notFor.length === 0)
+    return undefined
+  if (!Array.isArray(changeAuthors))
+    return 'GitHub did not say who wrote this change, and this machine does not review the changes of everybody. Run the workflow again.'
+  // A list without the "[bot]" of an app counts too, because the owner means that account.
+  const listed = new Set(notFor.map(normalizeLogin))
+  const author = changeAuthors.find(login => typeof login === 'string' && listed.has(normalizeLogin(login)))
+  return typeof author === 'string'
+    ? `This machine reviews changes from ${author.replace(/[^\w[\]-]/g, '')} only with an API key or a local model.`
+    : undefined
+}
 
 /** The owner's own settings, from the profile on the machine. No repository can change them. */
 export interface DaemonLoginSettings {
   /** Accounts whose changes count as ones from outside. */
   planLoginNotFor?: readonly string[]
-  /** True when a label from a maintainer lets the plan login review that one commit from outside. */
+  /** True when a label from a maintainer lets the plan login review that one commit. */
   planLoginForLabeledChanges?: boolean
-}
-
-/**
- * True when only people and apps that can push to the repository wrote this. A trusted job never comes from a fork.
- * A workflow on `pull_request_target` marks all its jobs as untrusted, so the Action also says where the head branch is.
- */
-function isFromInside({ trustTier, metadata, repo }: DaemonJob, notFor: readonly string[]): boolean {
-  if (trustTier !== 'trusted' && metadata?.headInRepository !== true)
-    return false
-  if (notFor.length === 0 || (trustTier === 'trusted' && repo?.prNumber === undefined))
-    return true
-  const author = metadata?.changeAuthor
-  // Without a name, nobody can say that the owner allows this account.
-  return typeof author === 'string' && !notFor.some(login => login.toLowerCase() === author.toLowerCase())
 }
 
 /** Which credentials of its owner the daemon may spend on this job. */
 export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [], planLoginForLabeledChanges = false }: DaemonLoginSettings): ProviderAccess {
-  // The label counts for the commit that had it, and for no other one.
-  const isLabeled = planLoginForLabeledChanges && job.repo?.headSha !== undefined && job.metadata?.labeledHeadSha === job.repo.headSha
-  return {
-    planLogin: isLabeled || isFromInside(job, planLoginNotFor)
-      ? ALLOWED
-      : refuse(planLoginForLabeledChanges
-          ? 'This change is from outside. A maintainer can add the label pulld:review again to have this commit reviewed.'
-          : 'This change is from outside, and this machine reviews outside changes only with an API key or a local model.'),
-    apiKey: ALLOWED,
-    localModel: ALLOWED,
-  }
+  // The label counts for a review of the commit that had it, and for nothing else.
+  const isLabeled = planLoginForLabeledChanges && job.trigger === 'pr_review' && job.repo !== undefined && job.metadata?.labeledCommit === job.repo.headSha
+  const reason = isLabeled ? undefined : refusePlanLogin(job, planLoginNotFor)
+  const next = reason !== undefined && planLoginForLabeledChanges && job.trigger === 'pr_review' && job.metadata?.labeledCommit !== undefined ? ' A maintainer can allow it for this commit: add the label pulld:review, or take it off and add it again.' : ''
+  return { planLogin: reason === undefined ? ALLOWED : refuse(`${reason}${next}`), apiKey: ALLOWED, localModel: ALLOWED }
 }

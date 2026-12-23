@@ -15,6 +15,7 @@ import type {
 import type { ReviewBudgetPreview } from './review-budget.ts'
 import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
+import type { DaemonLoginSettings } from './trust.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -142,7 +143,7 @@ export interface DaemonControlDriverStatus {
   /** False when this daemon uses the program only for trusted jobs that change files. */
   reviews: boolean
   /** False when the program can only use the plan login of the owner, which is not for changes from outside the repository. */
-  outsideChanges: boolean
+  outsideChanges: boolean | 'labeled'
 }
 
 export interface DaemonControlRecentJob {
@@ -1479,9 +1480,22 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   // A job that only reads gets no shell. Antigravity needs a home folder for each of these jobs, which an outer
   // sandbox does not give. Also honor any trustTiers declared by drivers.
   const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
-  /** True when the program would spend a login that this job may not use. The programs find no login in such a job, so only a key counts. */
-  const lacksPermission = (id: ConcreteAgentBackend, job: Parameters<typeof decideDaemonAccess>[0]): boolean =>
-    decideDaemonAccess(job, effectiveProfile)[providerCredential(id, env, true)]._tag === 'Refused'
+  const hasOwnSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
+  /** For a change from outside, only the one login in use may be open. That needs one of these two. */
+  const showsOneLogin = options.sandboxBackend === 'bwrap' || options.closesFiles === true
+  const loginSettings: DaemonLoginSettings = {
+    ...(effectiveProfile.planLoginNotFor ? { planLoginNotFor: effectiveProfile.planLoginNotFor } : {}),
+    planLoginForLabeledChanges: effectiveProfile.planLoginForLabeledChanges === true && showsOneLogin,
+  }
+  if (effectiveProfile.planLoginForLabeledChanges && !showsOneLogin)
+    log('planLoginForLabeledChanges is off here. It needs a Bubblewrap sandbox for each job, or util-linux 2.40 or later.')
+  /** A program with a shell finds every login in a shared home folder, so a key does not help there. */
+  const hidesLogins = (job: JobSpec): boolean => hasOwnSandbox || resolveAgentTrustTier(job) === 'untrusted'
+  /** True when the program could spend a login that this job may not use. */
+  const lacksPermission = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
+    const access = decideDaemonAccess(job, loginSettings)
+    return id !== 'http' && access.planLogin._tag === 'Refused' && (!hidesLogins(job) || access[providerCredential(id, env, true)]._tag === 'Refused')
+  }
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
@@ -1494,9 +1508,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const lacksModel = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     if (id !== 'opencode')
       return false
-    const inSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
     const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
-    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !inSandbox) !== undefined
+    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !hasOwnSandbox) !== undefined
   }
 
   const orderedCandidateIds = (
@@ -1865,7 +1878,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
-      const { planLogin } = decideDaemonAccess(job, effectiveProfile)
+      const { planLogin } = decideDaemonAccess(job, loginSettings)
       if (!activeDriver) {
         const refusals = createRefusals(job, agentTrustTier)
         // A limit ends by itself, so it must not look like a daemon that lacks a program.
@@ -1888,9 +1901,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             ...driverLimits.get(limited),
           }
         }
-        else if (planLogin._tag === 'Refused' && [...driverStatuses.values()].some(({ kind, ready }) => ready && (job.backend === 'auto' || job.backend === kind) && lacksPermission(kind, job))) {
+        else if (planLogin._tag === 'Refused' && candidates.some(({ kind }) => lacksPermission(kind, job))) {
           // Not a failure and not a clean review. The Action shows it as a neutral check.
-          finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}`)
+          const shell = hidesLogins(job) ? '' : ' A repair also needs a sandbox for each job, because its shell could open the login.'
+          finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}${shell}`)
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus('failed', refusals.codex())
@@ -2802,7 +2816,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ...(st?.detail !== undefined ? { detail: st.detail } : {}),
           cooldownRemainingSec,
           reviews: st?.trustTiers?.includes('untrusted') ?? true,
-          outsideChanges: !lacksPermission(id, { trustTier: 'untrusted' }),
+          outsideChanges: id === 'http' || providerCredential(id, env, true) !== 'planLogin' || (loginSettings.planLoginForLabeledChanges === true && 'labeled'),
         }
       })
     return {

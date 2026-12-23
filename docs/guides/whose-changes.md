@@ -67,6 +67,7 @@ The service works for everyone in your repositories, so it asks only where a cha
 | A fork, or someone outside the repository | No | Yes | Yes |
 
 Only people and apps that can push to the repository have a branch in it. That includes a bot such as Renovate.
+A comment counts for the person who wrote it, so a visitor's question on your pull request counts as one from outside.
 To take an account off, add it to your own profile:
 
 ```yaml
@@ -76,8 +77,22 @@ planLoginNotFor: ['renovate[bot]']
 
 In the service, Claude Code and Antigravity always use your plan login, so they never work on changes from outside.
 For those, the service needs OpenCode with an API key, or a local model.
-Without one, the pull request says **Not reviewed** and why. The check is neutral: it does not block the merge, and it does not count as a review.
+Without one, the pull request says **Not reviewed** and why. The check is grey: it does not block the merge, and it does not count as a review.
+The check stays red when an earlier review found a problem, when `classifierMode` is `enforce`, or when auto-merge may still be on.
 `pulldemon status` then shows `claude (ready, not for changes from outside)`.
 
-The Pulldemon Action says where a change comes from, from version 0.29.1.
-With an older one, a review that runs on `pull_request_target` counts as a change from outside.
+### Let a maintainer allow one commit from outside
+
+This is off by default. Turn it on in your own profile. No repository can turn it on.
+
+```yaml
+planLoginForLabeledChanges: true
+```
+
+Your plan login then also reviews a change from outside, after a maintainer adds the label `pulld:review` to it.
+The label counts for one commit. After a new push, take the label off and add it again.
+Pulldemon asks GitHub who set the label. It must be a person with write access. A label from an app does not count.
+The repository needs [pulld-commands.yml](../../examples/workflows/pulld-commands.yml), because GitHub's own event says which commit the label was for.
+The review only reads, and only the one login is open to it. So this needs a Bubblewrap sandbox for each job, or util-linux 2.40 or later in an outer sandbox. Else it stays off, and the log of the service says so.
+
+The Pulldemon Action says where a change comes from, from version 0.29.1. The service does not review with a plan login for an older one.
