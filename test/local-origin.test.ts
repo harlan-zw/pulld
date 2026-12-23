@@ -39,7 +39,8 @@ async function clone() {
     maria('push', '-q', join(root, 'origin'), 'main')
     maria('switch', '-q', 'x')
   }
-  const check = (folder = 'app', head = 'HEAD') => findUnknownCommit(async (command, args) => {
+  const check = (folder = 'app', head = 'HEAD', onCall = () => {}) => findUnknownCommit(async (command, args) => {
+    onCall()
     const result = spawnSync(command, args, { cwd: join(root, folder), env, encoding: 'utf8' })
     return result.status === 0 ? result.stdout.trim() : undefined
   }, head)
@@ -197,6 +198,26 @@ describe('code that may be someone else\'s', () => {
     repo.git('fetch', '-q', join(repo.root, 'maria'), 'x')
     repo.git('reset', '-q', '--hard', 'FETCH_HEAD')
     expect(await repo.check()).toBeDefined()
+  })
+
+  // Git writes "<command>: <text>" in its log. For some commands the text is the commit subject.
+  it.each([
+    ['a rebase', (old: string) => `fix: typo (finish): a onto ${old}`, ['rebase', '-q', 'origin/main']],
+    ['a pull', () => 'fix: typo: Merge made by hand', ['pull', '-q', '--rebase=true', 'origin', 'main']],
+  ])('does not read the subject of a stranger\'s commit as the text of %s', async (_name, subject, command) => {
+    const { git, maria, root, advanceMain, check } = await clone()
+    advanceMain()
+    advanceMain()
+    git('fetch', '-q')
+    // Everything that Maria copies here is public on main.
+    const [old, date] = [git('rev-parse', 'origin/main~1'), git('log', '-1', '--format=%at', 'origin/main')]
+    maria('switch', '-q', '-C', 'x', old)
+    maria('commit', '-q', '--allow-empty', '--date', `${date} +0000`, '-m', subject(old))
+    maria('push', '-q', '-f', join(root, 'origin'), 'x:refs/pull/12/head')
+    git('fetch', '-q', 'origin', 'pull/12/head')
+    git('switch', '-q', '--detach', 'FETCH_HEAD')
+    git(...command)
+    expect(await check()).toBeDefined()
   })
 
   it('notices a pull request at the end of a range', async () => {
@@ -370,6 +391,21 @@ describe('your own work', () => {
     at('laptop')('switch', '-q', 'mine')
     expect(await check('laptop')).toBeUndefined()
     expect(await check('laptop', 'origin/mine')).toBeUndefined()
+  })
+
+  it('finds a teammate\'s commit below many local branches without a long search', async () => {
+    const repo = await clone()
+    pushTeammate(repo, 'next')
+    repo.git('fetch', '-q')
+    for (let index = 0; index < 12; index++) {
+      repo.git('switch', '-q', '--no-track', '-c', `aa-${index}`, 'origin/next')
+      for (let step = 0; step < 4; step++)
+        repo.git('commit', '-q', '--amend', '--allow-empty', '-m', `step ${step}`)
+      repo.git('reset', '-q', '--hard', 'origin/next')
+    }
+    let calls = 0
+    expect(await repo.check('app', 'HEAD', () => calls++)).toBeUndefined()
+    expect(calls).toBeLessThan(40)
   })
 
   it('allows a new worktree', async () => {
