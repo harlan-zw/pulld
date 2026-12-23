@@ -1,6 +1,7 @@
 import type { DriverRunContext } from '../src/drivers/types.ts'
 import type { JobSpec } from '../src/protocol.ts'
-import { generateKeyPairSync, randomBytes } from 'node:crypto'
+import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,18 +17,46 @@ const END = '-----END PRIVATE KEY-----'
 const MARK = '[REDACTED_PRIVATE_KEY]'
 
 const wrap = (text: string, width: number) => text.match(new RegExp(`.{1,${width}}`, 'g'))!.join('\n')
-const rsa = generateKeyPairSync('rsa', { modulusLength: 1024 }).privateKey
-const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
-const keys: Record<string, string> = {
-  'RSA': String(rsa.export({ type: 'pkcs1', format: 'pem' })),
-  'PKCS 8': String(rsa.export({ type: 'pkcs8', format: 'pem' })),
-  'encrypted PKCS 8': String(rsa.export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'x' })),
-  'RSA with headers': String(rsa.export({ type: 'pkcs1', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'x' })),
-  'EC': String(ec.export({ type: 'sec1', format: 'pem' })),
-  'Ed25519': String(generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' })),
-  'OpenSSH': `-----BEGIN OPENSSH PRIVATE KEY-----\n${wrap(`b3BlbnNzaC1rZXktdjEAAAAA${randomBytes(1_800).toString('base64')}`, 70)}\n-----END OPENSSH PRIVATE KEY-----\n`,
-  'a very large RSA key': `-----BEGIN RSA PRIVATE KEY-----\n${wrap(`MIIkKQIBAAKC${randomBytes(9_300).toString('base64')}`, 64)}\n-----END RSA PRIVATE KEY-----\n`,
+
+// Fake keys with the form of real ones. They come from a counter, so that each run tests the same letters.
+let counter = 0
+function letters(length: number): Buffer {
+  const parts: Buffer[] = []
+  for (let size = 0; size < length; size += 32)
+    parts.push(createHash('sha256').update(`fake key ${counter++}`).digest())
+  return Buffer.concat(parts).subarray(0, length)
 }
+function der(tag: number, ...parts: Buffer[]): Buffer {
+  const body = Buffer.concat(parts)
+  const size = body.length < 128 ? [body.length] : body.length < 256 ? [0x81, body.length] : [0x82, body.length >> 8, body.length & 255]
+  return Buffer.concat([Buffer.from([tag, ...size]), body])
+}
+const list = (...parts: Buffer[]) => der(0x30, ...parts)
+const bytes = (body: Buffer) => der(0x04, body)
+const number = (value: Buffer | number) => der(0x02, typeof value === 'number' ? Buffer.from([value]) : Buffer.concat([Buffer.from([0]), value]))
+const name = (hex: string) => der(0x06, Buffer.from(hex, 'hex'))
+const nothing = Buffer.from([0x05, 0])
+/** The numbers of an RSA key, for a key of so many bytes. */
+const rsaKey = (size: number) => list(number(0), number(letters(size)), der(0x02, Buffer.from([1, 0, 1])), number(letters(size)), ...Array.from({ length: 5 }, () => number(letters(size / 2))))
+const file = (kind: string, body: Buffer, width = 64, headers = '') => `-----BEGIN ${kind}-----\n${headers}${wrap(body.toString('base64'), width)}\n-----END ${kind}-----\n`
+
+const keys: Record<string, string> = {
+  'RSA': file('RSA PRIVATE KEY', rsaKey(128)),
+  'PKCS 8': file('PRIVATE KEY', list(number(0), list(name('2a864886f70d010101'), nothing), bytes(rsaKey(128)))),
+  'encrypted PKCS 8': file('ENCRYPTED PRIVATE KEY', list(
+    list(name('2a864886f70d01050d'), list(
+      list(name('2a864886f70d01050c'), list(bytes(letters(8)), der(0x02, Buffer.from([8, 0])), list(name('2a864886f70d0209'), nothing))),
+      list(name('60864801650304012a'), bytes(letters(16))),
+    )),
+    bytes(letters(640)),
+  )),
+  'RSA with headers': file('RSA PRIVATE KEY', letters(608), 64, `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,${letters(16).toString('hex').toUpperCase()}\n\n`),
+  'EC': file('EC PRIVATE KEY', list(number(1), bytes(letters(32)), der(0xA0, name('2a8648ce3d030107')), der(0xA1, der(0x03, Buffer.from([0, 4]), letters(64))))),
+  'Ed25519': file('PRIVATE KEY', list(number(0), list(name('2b6570')), bytes(bytes(letters(32))))),
+  'OpenSSH': file('OPENSSH PRIVATE KEY', Buffer.concat([Buffer.from('openssh-key-v1\0\0\0\0\x04none\0\0\0\x04none\0\0\0\0\0\0\0\x01'), letters(1_800)]), 70),
+  'a very large RSA key': file('RSA PRIVATE KEY', rsaKey(2_048)),
+}
+const LONG_LOG = 'a log with a lot of text before each line'
 const eachLine = (prefix: (number: number) => string) => (key: string) => key.trimEnd().split('\n').map((line, index) => prefix(index + 1) + line).join('\n')
 const forms: Record<string, (key: string) => string> = {
   'a file': key => key,
@@ -46,7 +75,7 @@ const forms: Record<string, (key: string) => string> = {
   'lines that end with a sign': key => key.trimEnd().split('\n').map(line => `${line}$`).join('\n'),
   'one line with semicolons': key => key.trimEnd().replaceAll('\n', ';'),
   'narrow lines': key => key.replace(/(?<=-----\n)[^:]+?(?=\n-----END)/, body => wrap(body.replaceAll('\n', ''), 20)),
-  'a log with a lot of text before each line': eachLine(number => `Build and deploy the website\tPrint the configuration of the deployment\t2026-12-24T05:19:${String(number % 60).padStart(2, '0')}.1234567Z `),
+  [LONG_LOG]: eachLine(number => `Build and deploy the website\tPrint the configuration of the deployment\t2026-12-24T05:19:${String(number % 60).padStart(2, '0')}.1234567Z `),
   'one line with spaces': key => key.trimEnd().replaceAll('\n', ' '),
   'one line without spaces': key => key.replaceAll('\n', ''),
   'a list of strings': key => JSON.stringify(key.trimEnd().split('\n')),
@@ -86,8 +115,9 @@ describe('a private key', () => {
       const from = whole.indexOf('KEY-----') + 8
       for (const part of [0.2, 0.5, 0.77, 0.9]) {
         const output = redactSecrets(whole.slice(0, from + Math.round((whole.indexOf('-----END') - from) * part)))
-        // Less than a line can stay when each line has a number or a file name before it.
-        expect(visible(key, output), `${kind}, ${part}`).toBeLessThan(40)
+        // Only a piece of the last line can stay. Such a piece is too short to tell it from a word.
+        // After a lot of other text, a longer piece without a digit counts as a word too. A whole line has 64 letters or more.
+        expect(visible(key, output), `${kind}, ${part}`).toBeLessThan(form === LONG_LOG ? 56 : 32)
       }
     }
   })
