@@ -162,8 +162,10 @@ else process.stdin.on('data', text => String(text) === '/cost' && setTimeout(() 
     })
     setTimeout(() => controller.abort(), 200)
     expect(await running).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('cancelled') } })
-    expect(await readFile(join(home, '.claude/.credentials.json'), 'utf8')).toBe('new')
-    expect(await readFile(join(folder, 'calls'), 'utf8')).toBe('start status ')
+    const login = () => readFile(join(home, '.claude/.credentials.json'), 'utf8')
+    expect(await login()).toBe('old')
+    await vi.waitFor(async () => expect(await login()).toBe('new'), 5000)
+    expect(await readFile(join(folder, 'calls'), 'utf8')).toBe('start ')
   })
 
   it('shows Antigravity the project and its own folder, without which it does not start', async () => {
