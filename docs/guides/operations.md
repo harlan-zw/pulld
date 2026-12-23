@@ -21,6 +21,7 @@ If no daemon can run a required security pass, the check fails and reports `inco
 Check `review-retryable` before requesting a new review on the latest commit.
 
 A **partial review** did not cover the whole change. It happens when the diff is too large, lacks a changed file or cannot be read, or when the security pass cannot finish.
+It also happens when part of the reviewer's answer cannot be read. The comment then says which part, and you can run the review again.
 The comment shows the findings and names each file that did not fit in the diff.
 Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
 A partial review never reads as Ready and never adds `pulld:ready`. Its check fails, unless a [plan limit](#when-the-plan-limit-is-reached) is the only cause.
