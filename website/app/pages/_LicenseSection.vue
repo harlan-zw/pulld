@@ -3,7 +3,7 @@ import { liveCheckoutUrl } from '../../../relay/src/license-offer'
 
 const section = useTemplateRef<HTMLElement>('section')
 const visible = useElementVisibility(section)
-const { data, status, execute } = useFetch('https://relay.pulld.dev/license/checkout', {
+const { data, execute } = useFetch('https://relay.pulld.dev/license/checkout', {
   server: false,
   immediate: false,
   retry: 0,
@@ -57,8 +57,7 @@ whenever(visible, () => execute(), { once: true })
             >
               Buy for US$49 plus applicable tax
             </a>
-            <span v-else-if="status === 'success' || status === 'error'" class="font-mono text-sm font-bold text-hazard">Checkout is unavailable. Try again later.</span>
-            <span v-else class="font-mono text-sm font-bold text-chalk/75">US$49 plus applicable tax</span>
+            <span v-else class="font-mono text-sm font-bold text-hazard">Coming soon</span>
           </div>
           <div class="rounded-xl bg-terminal p-4 font-mono text-sm text-chalk/80">
             <p>Automated review · <code>http</code> · a person merges</p>

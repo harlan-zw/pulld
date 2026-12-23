@@ -3,7 +3,7 @@
 Pulldemon runs reviews through your own agent provider.
 Choose a supported mode that matches your provider terms and repository trust boundary.
 
-## Supported modes
+## Supported zero-risk modes
 
 | Mode | Configuration | Where credentials live | Best for |
 | --- | --- | --- | --- |

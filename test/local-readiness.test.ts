@@ -151,6 +151,36 @@ describe('first local review', () => {
     expect(command).toBe('sandbox-exec')
   })
 
+  it.each([
+    { flag: true, wrapped: false },
+    { flag: false, wrapped: true },
+  ])('wraps the agent when a sandbox works, unless --unsafe-no-sandbox is set (flag: $flag)', async ({ flag, wrapped }) => {
+    const options = await fixture()
+    let hasWrapper: boolean | undefined
+    const review = await runLocalReview({
+      ...options,
+      platform: 'linux',
+      probeSandbox: binary => binary === 'bwrap',
+      unsafeNoSandbox: flag,
+      drivers: [{
+        ...readyDriver,
+        run: async (ctx) => {
+          hasWrapper = ctx.sandbox.wrapCommand !== undefined
+          return { _tag: 'Ok', value: { finalText: '', proposals: [{
+            type: 'post_review',
+            prNumber: 1,
+            event: 'COMMENT',
+            body: '',
+            comments: [],
+            findings: [],
+          }] } }
+        },
+      }],
+    })
+    expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(hasWrapper).toBe(wrapped)
+  })
+
   it('fails doctor when the platform has no supported local sandbox', async () => {
     const doctor = await runDoctor({ platform: 'win32', env: { PULLD_OUTER_SANDBOX: '1' }, drivers: [readyDriver] })
     expect(doctor.checks.find(c => c.id === 'sandbox')?.status).toBe('fail')
