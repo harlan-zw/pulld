@@ -313,7 +313,7 @@ describe('pulldemon watch: catching up', () => {
 
 describe('pulldemon watch: when a review cannot run', () => {
   it('waits for a plan limit to reset, posts no failure, then delivers the review', async () => {
-    const resetsAt = START + 3 * HOUR
+    const resetsAt = START + 3 * HOUR + 17 * SECOND
     world.push(1, 'aa')
     world.push(2, 'bb')
     world.onReview = () => Date.now() < resetsAt ? { _tag: 'Capacity', message: 'Claude reached its usage limit.', retryAt: new Date(resetsAt).toISOString() } : undefined
@@ -331,6 +331,7 @@ describe('pulldemon watch: when a review cannot run', () => {
 
     await pass(75 * MINUTE)
     expect(world.reviews[1]!.at).toBeGreaterThanOrEqual(resetsAt)
+    expect(world.reviews[1]!.at).toBeLessThanOrEqual(resetsAt + MINUTE)
     expect(world.posts).toHaveLength(2)
     expect(session.state.pause).toBeUndefined()
   })
