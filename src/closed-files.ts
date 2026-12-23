@@ -18,8 +18,10 @@ export interface OpenFiles {
 }
 
 const SYSTEM_PROGRAMS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/nix/store']
-/** Under `/proc`, a program in here can open only its own files. */
-// The name server file and the certificates can be links to a folder outside /etc.
+/**
+ * Under `/proc`, a program in here can open only its own files.
+ * The name server file and the certificates can be links to a folder outside `/etc`.
+ */
 const SYSTEM_FILES = ['/etc', '/etc/resolv.conf', '/var/lib/ca-certificates', '/proc', '/sys', '/run/systemd/resolve']
 const DEVICES = ['/dev/null', '/dev/zero', '/dev/full', '/dev/random', '/dev/urandom', '/dev/tty']
 

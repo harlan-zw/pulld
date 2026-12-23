@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { describeClosedFiles } from '../src/closed-files.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { createRefusals, readRefusal, refuseOpenCode } from '../src/job-refusal.ts'
@@ -2751,6 +2752,7 @@ describe('startPulldDaemon', () => {
       profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
       drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
       controlSocketPath: socket,
+      closesFiles: outerSandbox === '1',
       env: { ...process.env, PULLD_OUTER_SANDBOX: outerSandbox },
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
@@ -2829,6 +2831,7 @@ describe('startPulldDaemon', () => {
       let status = ''
       expect(await runCli(['status', '--socket', socket], { env: { HOME: dir }, stdout: text => status += text })).toBe(0)
       expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready, not for changes from outside)`)
+      expect(status).toContain(describeClosedFiles(outerSandbox === '1'))
 
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })
