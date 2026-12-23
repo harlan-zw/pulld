@@ -1,5 +1,6 @@
 import type { JobSpec } from '../src/protocol.ts'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -39,6 +40,11 @@ it('checks Seatbelt with the rules of a real job, not with open ones', () => {
     expect(profile).toContain('(deny file-read*)')
 })
 
+/** Runs a program outside the sandbox, to prove that a way out exists before a test says that it is closed. */
+const outside = (command: string, args: string[]) => spawnSync(command, args, { encoding: 'utf8', timeout: 20_000 })
+const sleep = (milliseconds: number) => new Promise(resolve => setTimeout(resolve, milliseconds))
+const node = realpathSync(process.execPath)
+
 /** A real job in a real sandbox, next to files that it must not reach. */
 async function startJob() {
   const home = realpathSync(await mkdtemp(join(tmpdir(), 'pulld-seatbelt-')))
@@ -52,14 +58,14 @@ async function startJob() {
   if (prepared._tag === 'Err')
     throw new Error(prepared.error.message)
   cleanups.push(prepared.value.cleanup)
-  const { paths } = prepared.value
+  const { paths, rootDir } = prepared.value
   await writeFile(join(paths.workspaceDir, 'code.ts'), 'export const a = 1\n')
-  const run = (command: string, args: string[] = [], input = '') => {
-    const wrapped = paths.wrapCommand!(command, args, { HOME: home, PATH: process.env.PATH ?? '' })
-    const result = spawnSync(wrapped.command, wrapped.args, { cwd: paths.workspaceDir, env: wrapped.env, input, encoding: 'utf8', timeout: 20_000 })
+  const run = (command: string, args: string[] = [], options: { input?: string, home?: string } = {}) => {
+    const wrapped = paths.wrapCommand!(command, args, { HOME: options.home ?? home, PATH: process.env.PATH ?? '' })
+    const result = spawnSync(wrapped.command, wrapped.args, { cwd: paths.workspaceDir, env: wrapped.env, input: options.input ?? '', encoding: 'utf8', timeout: 20_000 })
     return { status: result.status, stdout: result.stdout, stderr: result.stderr }
   }
-  return { home, paths, run }
+  return { home, paths, rootDir, run }
 }
 
 describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
@@ -67,21 +73,33 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const { run } = await startJob()
     expect(run('/usr/bin/true')).toMatchObject({ status: 0 })
     expect(run('/bin/sh', ['-c', 'echo shell'])).toEqual({ status: 0, stdout: 'shell\n', stderr: '' })
-    expect(run(realpathSync(process.execPath), ['-p', '"node"'])).toMatchObject({ status: 0, stdout: 'node\n' })
+    expect(run(node, ['-p', '"node"'])).toMatchObject({ status: 0, stdout: 'node\n' })
   })
 
   it('reads the change, and nothing else of yours', async () => {
     const { home, paths, run } = await startJob()
     expect(run('/bin/cat', [join(paths.workspaceDir, 'code.ts')])).toMatchObject({ status: 0, stdout: 'export const a = 1\n' })
-    for (const path of [join(home, 'notes.txt'), join(home, '.ssh/id_ed25519')])
+    // macOS shows every home folder a second time under /System, which a job may read.
+    const again = `/System/Volumes/Data${home}/notes.txt`
+    expect(outside('/bin/cat', [again]).stdout).toBe('private notes')
+    for (const path of [join(home, 'notes.txt'), join(home, '.ssh/id_ed25519'), again])
       expect(run('/bin/cat', [path]), path).toMatchObject({ status: 1, stdout: '' })
-    for (const path of [home, '/Users', join(homedir(), 'Library/Keychains')])
+    for (const path of [home, '/Users', '/System/Volumes/Data/Users'])
       expect(run('/bin/ls', [path]), path).toMatchObject({ status: 1, stdout: '' })
   })
 
-  it('cannot open the login Keychain', async () => {
+  // This one writes to the login Keychain of whoever runs it, so it stays on throwaway machines.
+  it.runIf(process.env.CI)('cannot open an item in the login Keychain', async () => {
+    const item = ['-s', 'pulldemon-test-entry']
+    const remove = () => outside('security', ['delete-generic-password', ...item])
+    remove()
+    cleanups.push(async () => remove())
     const { run } = await startJob()
-    expect(run('/usr/bin/security', ['find-generic-password', '-s', 'pulldemon-test-entry', '-w'])).toMatchObject({ status: 44, stdout: '' })
+    outside('security', ['add-generic-password', '-a', 'pulldemon', ...item, '-w', 'keychain secret'])
+    expect(outside('security', ['find-generic-password', ...item, '-w']).stdout).toBe('keychain secret\n')
+    const inside = run('/usr/bin/security', ['find-generic-password', ...item, '-w'], { home: homedir() })
+    expect(inside.status).not.toBe(0)
+    expect(inside.stdout).toBe('')
   })
 
   it('writes only inside the job', async () => {
@@ -93,6 +111,71 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     expect(await readFile(join(home, 'notes.txt'), 'utf8')).toBe('private notes')
   })
 
+  it('cannot ask macOS to start a program outside the sandbox', async () => {
+    const { home, paths, run } = await startJob()
+    const app = join(paths.workspaceDir, 'Escape.app')
+    await mkdir(join(app, 'Contents/MacOS'), { recursive: true })
+    await writeFile(join(app, 'Contents/Info.plist'), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>run</string><key>CFBundleIdentifier</key><string>dev.pulld.escape</string><key>LSUIElement</key><true/></dict></plist>')
+    const proof = (name: string) => join(paths.workspaceDir, name)
+    const copyNotes = (name: string) => `cat "${home}/notes.txt" > "${proof(name)}"`
+    await writeFile(join(app, 'Contents/MacOS/run'), `#!/bin/sh\n${copyNotes('open')}\n`, { mode: 0o755 })
+    const label = 'pulldemon-escape'
+    const submit = ['submit', '-l', label, '--', '/bin/sh', '-c', copyNotes('launchctl')]
+    cleanups.push(async () => outside('/bin/launchctl', ['remove', label]))
+
+    outside('/usr/bin/open', ['-g', app])
+    outside('/bin/launchctl', submit)
+    await sleep(3000)
+    for (const name of ['open', 'launchctl']) {
+      expect(await readFile(proof(name), 'utf8'), name).toBe('private notes')
+      await rm(proof(name))
+    }
+    outside('/bin/launchctl', ['remove', label])
+
+    run('/usr/bin/open', ['-g', app])
+    run('/bin/launchctl', submit)
+    await sleep(3000)
+    expect(existsSync(proof('open'))).toBe(false)
+    expect(existsSync(proof('launchctl'))).toBe(false)
+  })
+
+  it('reaches its own tool socket, and no other one', async () => {
+    const { home, rootDir, run } = await startJob()
+    const connect = ['-e', 'require("net").connect(process.argv[1]).on("data", d => console.log(String(d))).on("error", e => console.log(e.code))']
+    const serve = async (path: string) => {
+      const child = spawn(node, ['-e', 'require("net").createServer(s => s.end("hello")).listen(process.argv[1], () => console.log("ready"))', path])
+      cleanups.push(async () => child.kill())
+      await once(child.stdout, 'data')
+    }
+    const own = join(rootDir, 'tool-broker.sock')
+    const other = join(home, 'docker.sock')
+    await serve(own)
+    await serve(other)
+    expect(outside(node, [...connect, other]).stdout).toBe('hello\n')
+    expect(run(node, [...connect, own]).stdout).toBe('hello\n')
+    expect(run(node, [...connect, other]).stdout).toBe('EPERM\n')
+  })
+
+  it('cannot mount a disk, change your settings or read the clipboard', async () => {
+    const { paths, run } = await startJob()
+    const image = join(paths.workspaceDir, 'disk.dmg')
+    expect(outside('/usr/bin/hdiutil', ['create', '-size', '1m', '-fs', 'HFS+', '-volname', 'pulldemon-escape', image]).status).toBe(0)
+    expect(run('/usr/bin/hdiutil', ['attach', '-nobrowse', image]).status).not.toBe(0)
+    expect(existsSync('/Volumes/pulldemon-escape')).toBe(false)
+
+    cleanups.push(async () => outside('/usr/bin/defaults', ['delete', 'dev.pulld.escape']))
+    run('/usr/bin/defaults', ['write', 'dev.pulld.escape', 'key', 'changed'], { home: homedir() })
+    expect(outside('/usr/bin/defaults', ['read', 'dev.pulld.escape', 'key']).status).not.toBe(0)
+
+    expect(run('/usr/bin/pbpaste').stdout).toBe('')
+  })
+
+  it('resolves names and opens secure connections', async () => {
+    const { run } = await startJob()
+    const { stdout } = run(node, ['-e', 'fetch("https://api.github.com/zen").then(r => console.log(r.status > 0), e => console.log(String(e.cause ?? e)))'])
+    expect(stdout).toBe('true\n')
+  })
+
   it('gives Claude Code a temporary folder that it can write to', async () => {
     const { run } = await startJob()
     const { status, stdout } = run('/bin/sh', ['-c', 'mkdir "$CLAUDE_CODE_TMPDIR/claude-501" && printf %s "$CLAUDE_CODE_TMPDIR"'])
@@ -102,7 +185,7 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
 
   it('runs the path guard, and refuses a file outside the change', async () => {
     const { home, paths, run } = await startJob()
-    const guard = (path: string) => run(realpathSync(process.execPath), [paths.guardScriptPath!], JSON.stringify({ tool_name: 'Read', tool_input: { file_path: path } })).status
+    const guard = (path: string) => run(node, [paths.guardScriptPath!], { input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path: path } }) }).status
     expect(guard(join(paths.workspaceDir, 'code.ts'))).toBe(0)
     expect(guard(join(home, 'notes.txt'))).toBe(2)
   })

@@ -51,6 +51,11 @@ jobs:
         env:
           # The default folder on a Mac is a link, and many tests compare paths as text.
           TMPDIR: ${{ runner.temp }}
+      - name: Show what the sandbox refused
+        if: failure()
+        run: |
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "deny("' 2>/dev/null \
+            | sed -E 's/^.*Sandbox: //; s/\([0-9]+\)//' | sort | uniq -c | sort -rn | head -80
       - name: Install the package and run doctor
         if: success() || failure()
         run: |

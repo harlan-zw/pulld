@@ -993,10 +993,10 @@ describe('prepareJobSandbox', () => {
       homeDir: hostHome,
     })
     expect(profile).toContain('(version 1)')
-    // Must restrict signals to same-sandbox/self so jobs cannot signal the daemon or sibling jobs
-    expect(profile).toContain('(deny signal)')
+    // Closed unless named, so a new macOS service starts closed. Jobs cannot signal the daemon or sibling jobs.
+    expect(profile).toContain('(deny default)')
+    expect(profile).not.toContain('(allow default)')
     expect(profile).toContain('(allow signal (target same-sandbox))')
-    expect(profile).toContain('(allow signal (target self))')
     // Must deny ALL file reads globally first before selectively allowing only scoped paths
     const globalDenyReadIdx = profile.indexOf('(deny file-read*)')
     const allowReadIdx = profile.indexOf('(allow file-read*')
