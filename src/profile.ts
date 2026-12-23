@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { isAgentFile } from './agent-files.ts'
+import { parseLogins } from './outside-authors.ts'
 import { resolveJobLane, VALID_BACKENDS, VALID_CONCRETE_BACKENDS, VALID_EXECUTION_LANES } from './protocol.ts'
 import { KEY_SCOPES } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -485,9 +486,10 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     return err({ _tag: 'Configuration', message: 'mineOnPublicRepos must be true or false.' })
   if (raw.planLoginForLabeledChanges !== undefined && typeof raw.planLoginForLabeledChanges !== 'boolean')
     return err({ _tag: 'Configuration', message: 'planLoginForLabeledChanges must be true or false.' })
-  const planLoginNotFor = readStringArrayField(raw.planLoginNotFor, 'planLoginNotFor')
-  if (planLoginNotFor._tag === 'Err')
-    return planLoginNotFor
+  const planLoginNotFor = raw.planLoginNotFor === undefined ? [] : parseLogins(raw.planLoginNotFor)
+  // A login that never matches would leave the plan login open for that account.
+  if (planLoginNotFor === undefined)
+    return err({ _tag: 'Configuration', message: 'planLoginNotFor must be a list of up to 100 GitHub logins, without "@". An app account ends with [bot].' })
   const allowKeyFor = readStringArrayField(raw.allowKeyFor, 'allowKeyFor')
   if (allowKeyFor._tag === 'Err')
     return allowKeyFor
@@ -642,7 +644,7 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     ...(raw.mine !== undefined ? { mine: mine.value } : {}),
     ...(raw.mineOnPublicRepos !== undefined ? { mineOnPublicRepos: raw.mineOnPublicRepos } : {}),
     ...(raw.allowKeyFor !== undefined ? { allowKeyFor: allowKeyFor.value as KeyScope[] } : {}),
-    ...(raw.planLoginNotFor !== undefined ? { planLoginNotFor: planLoginNotFor.value } : {}),
+    ...(raw.planLoginNotFor !== undefined ? { planLoginNotFor } : {}),
     ...(raw.planLoginForLabeledChanges !== undefined ? { planLoginForLabeledChanges: raw.planLoginForLabeledChanges } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
     ...(mode !== undefined ? { mode } : {}),

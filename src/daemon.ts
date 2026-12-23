@@ -42,11 +42,11 @@ import {
   parseProposalsFromText,
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
-import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
-import { createRefusals } from './job-refusal.ts'
+import { keepLostText, mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
+import { chooseAnotherProgram, createRefusals } from './job-refusal.ts'
 import { findClaudeLogin, providerCredential } from './local-readiness.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
-import { isPartialReview } from './partial-review.ts'
+import { isPartialReview, takePartialMark, withoutActions } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -68,7 +68,7 @@ import {
 import { createReviewBudget } from './review-budget.ts'
 import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
-import { decideDaemonAccess } from './trust.ts'
+import { decideDaemonAccess, UNKNOWN_ORIGIN } from './trust.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
@@ -176,6 +176,8 @@ export interface DaemonControlStatus {
     patch: DaemonControlLaneStatus
   }
   drivers: DaemonControlDriverStatus[]
+  /** Accounts that the owner took off. Their changes never use the plan login. */
+  planLoginNotFor: string[]
   recentJobs: DaemonControlRecentJob[]
 }
 
@@ -1902,9 +1904,21 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
         }
         else if (planLogin._tag === 'Refused' && candidates.some(({ kind }) => lacksPermission(kind, job))) {
-          // Not a failure and not a clean review. The Action shows it as a neutral check.
-          const shell = hidesLogins(job) ? '' : ' A repair also needs a sandbox for each job, because its shell could open the login.'
-          finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}${shell}`)
+          // A change from outside is not a failure and not a clean review, so the Action shows a grey check for it.
+          if (Object.values<string>(UNKNOWN_ORIGIN).includes(planLogin.reason)) {
+            finishWithStatus('failed', planLogin.reason)
+          }
+          else {
+            const isReview = job.trigger === 'pr_review' || job.allowedOutputs.includes('post_review')
+            const namesProgram = job.backend !== 'auto' || job.model?.trim()
+            const otherIsReady = namesProgram && [...driverStatuses.values()].some(({ kind, ready }) => ready && !isDriverBlockedForJob(kind, job) && !lacksModel(kind, job))
+            const steps = [
+              hidesLogins(job) ? '' : 'A repair also needs a sandbox for each job, because its shell could open the login.',
+              // This job names a program that needs the login, and another one could do the work.
+              otherIsReady ? chooseAnotherProgram(job) : '',
+            ].filter(Boolean)
+            finishWithStatus('cancelled', `[pulld:deferred:outside_change] ${[isReview ? 'Not reviewed.' : 'Not started.', planLogin.reason, ...steps].join(' ')}`)
+          }
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus('failed', refusals.codex())
@@ -2105,6 +2119,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         resolveAllPendingToolCalls(entry, `Job timed out after ${job.limits.timeoutSec}s.`)
       }, job.limits.timeoutSec * 1000)
 
+      const requiresReview = requiresReviewVerdict(job.trigger, clampedOutputs)
+      // Another job, such as a repair, still publishes its patch when a review beside it is broken.
+      const allowPartialReview = requiresReview && job.readsPartialReview === true
       const makeContext = (round: number, model: string | undefined): DriverRunContext => ({
         job,
         trustTier: agentTrustTier,
@@ -2113,6 +2130,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         systemPrompt,
         userPrompt: job.prompt,
         sandbox: sandbox!.paths,
+        allowPartialReview,
         ...(localToolBroker ? { toolBroker: localToolBroker.config } : {}),
         ...(planLogin._tag === 'Refused' ? { withoutLogin: true } : {}),
         signal: entry.abortController.signal,
@@ -2174,7 +2192,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
       let reviewRetried = false
-      const requiresReview = requiresReviewVerdict(job.trigger, clampedOutputs)
       const runFirstTurn = (driver: AgentDriver) => {
         const context = makeContext(round, activeModel)
         if (requiresReview && job.repo.prNumber !== undefined) {
@@ -2362,7 +2379,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ) {
           const workspaceDiff = await ensureWorkspaceDiff()
           if (workspaceDiff) {
-            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo })
+            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo, allowPartialReview })
             // Only the patch was missing. The review was already checked, so never replace it with the raw one.
             const patches = reparsed._tag === 'Extracted' ? reparsed.proposals.filter(p => p.type === 'propose_patch') : []
             const isPartial = effectiveProposals.some(p => p.type === 'post_review' && isPartialReview(p.findings))
@@ -2383,7 +2400,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             const extraction = parseProposalsFromText(
               trimmedFinalText,
               clampedOutputs,
-              { repo: job.repo, ...(workspaceDiff ? { workspaceDiff } : {}) },
+              { repo: job.repo, allowPartialReview, ...(workspaceDiff ? { workspaceDiff } : {}) },
             )
             if (extraction._tag === 'Extracted') {
               effectiveProposals = extraction.proposals
@@ -2443,10 +2460,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
 
         if (requiresReview && round > 1 && job.repo.prNumber !== undefined) {
-          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber)
+          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber, allowPartialReview)
           if (conflict) {
             finishWithStatus('failed', conflict, totalUsage)
             return
+          }
+          if (allowPartialReview)
+            effectiveProposals = keepLostText(effectiveProposals, trimmedFinalText, clampedOutputs)
+        }
+        effectiveProposals = withoutActions(effectiveProposals)
+        for (const proposal of effectiveProposals) {
+          const reason = proposal.type === 'post_review' ? takePartialMark(proposal).reason : undefined
+          if (reason) {
+            log(`Partial review: ${reason}`)
+            emitJobEvent(job.id, { type: 'agent.log', stream: 'system', summary: `Partial review: ${reason}` })
           }
         }
         const proposalResult = await processAndEmitProposals(effectiveProposals, round)
@@ -2824,6 +2851,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       pool: connectedPool ?? effectivePool ?? 'default',
       relayUrl: options.relayUrl,
       mode: effectiveProfile.mode ?? null,
+      planLoginNotFor: effectiveProfile.planLoginNotFor ?? [],
       uptimeSec: Math.max(0, Math.floor((currentTime - startedAtMs) / 1000)),
       ...(limit !== undefined ? { reviewBudget: { ...reviewBudget.preview(limit) } } : {}),
       connected: helloSent && currentWs !== null && currentWs.readyState === 1,

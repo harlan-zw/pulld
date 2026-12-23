@@ -67,19 +67,33 @@ The service works for everyone in your repositories, so it asks only where a cha
 | A fork, or someone outside the repository | No | Yes | Yes |
 
 Only people and apps that can push to the repository have a branch in it. That includes a bot such as Renovate.
-A comment counts for the person who wrote it, so a visitor's question on your pull request counts as one from outside.
-To take an account off, add it to your own profile:
+When someone asks in a comment, that person counts too. A visitor's question on your pull request counts as one from outside.
+Owners, members and collaborators are inside, and so is everyone who can push.
+A label is an order too: when you label the issue of a visitor, that issue counts as inside.
+
+### Take an account off
+
+To keep your plan login away from an account, add its GitHub login to your own profile:
 
 ```yaml
-# The service never uses your plan login for changes from these accounts.
 planLoginNotFor: ['renovate[bot]']
 ```
 
+This counts for each change that the account writes, pushes, or asks for. `pulldemon status` shows the list.
+Without an API key or a local model, such a pull request gets no review.
+
+### Review changes from outside
+
 In the service, Claude Code and Antigravity always use your plan login, so they never work on changes from outside.
-For those, the service needs OpenCode with an API key, or a local model.
-Without one, the pull request says **Not reviewed** and why. The check is grey: it does not block the merge, and it does not count as a review.
-The check stays red when an earlier review found a problem, when `classifierMode` is `enforce`, or when auto-merge may still be on.
-`pulldemon status` then shows `claude (ready, not for changes from outside)`.
+For those, install OpenCode, and add an API key and a model to `~/.config/pulld/daemon.env`:
+
+```bash
+OPENAI_API_KEY=<your key>
+PULLD_OPENCODE_MODEL=openai/gpt-5.5
+```
+
+A local model works too. Then start the service again.
+A repair also needs a sandbox for each job, because its shell could open your login.
 
 ### Let a maintainer allow one commit from outside
 
@@ -95,4 +109,20 @@ Pulldemon asks GitHub who set the label. It must be a person with write access. 
 The repository needs [pulld-commands.yml](../../examples/workflows/pulld-commands.yml), because GitHub's own event says which commit the label was for.
 The review only reads, and only the one login is open to it. So this needs a Bubblewrap sandbox for each job, or util-linux 2.40 or later in an outer sandbox. Else it stays off, and the log of the service says so.
 
-The Pulldemon Action says where a change comes from, from version 0.29.1. The service does not review with a plan login for an older one.
+### Without a key or a local model
+
+The pull request says **Not reviewed** and why. The check is grey: it does not block the merge, and it does not count as a review.
+For a repair or a question, the answer is one sentence in the pull request.
+After a failed CI run, nobody asked, so the sentence is only in the log.
+`pulldemon status` shows `claude (ready, not for changes from outside)`.
+
+The check stays red in these cases, because GitHub can merge after a grey check:
+
+- An earlier review found a problem, or GitHub did not say what it found.
+- Auto-merge may be on, and no person turned it on.
+- You use the Action, and `classifierMode` is `enforce`.
+
+When GitHub does not say where a change comes from, the check is red too. Run the review again.
+
+The Pulldemon Action says where a change comes from, from version 0.29.1.
+With an older one, the service does not use your plan login. Without a key or a local model, the check is then red and asks you to update the Action.

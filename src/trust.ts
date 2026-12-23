@@ -171,27 +171,34 @@ type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'> & Partial<Pick<JobSpec,
 
 const normalizeLogin = (login: string): string => login.trim().toLowerCase().replace(/\[bot\]$/, '')
 
+/** Nobody could say where a change comes from. A person can fix each of these, so the check is red, and not grey. */
+export const UNKNOWN_ORIGIN = {
+  oldAction: 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.',
+  noAnswer: 'GitHub did not say where this change comes from. Try again.',
+  noAuthor: 'GitHub did not say who wrote this change, and this machine does not work on the changes of everybody. Try again.',
+} as const
+
 /** Why the daemon may not spend the plan login of its owner on this job. Undefined when it may. */
 function refusePlanLogin({ trustTier, metadata, repo, trigger }: DaemonJob, notFor: readonly string[]): string | undefined {
   const { changeFromInside, changeAuthors } = metadata ?? {}
   if (changeFromInside === undefined) {
     // Nobody else's text is in such a run. An older Action does not say where any other job comes from.
     const isOwnRun = trustTier === 'trusted' && repo?.prNumber === undefined && repo?.issueNumber === undefined && trigger !== 'ci_failure'
-    return isOwnRun ? undefined : 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.'
+    return isOwnRun ? undefined : UNKNOWN_ORIGIN.oldAction
   }
   if (changeFromInside === null)
-    return 'GitHub did not say where this change comes from. Run the workflow again.'
+    return UNKNOWN_ORIGIN.noAnswer
   if (changeFromInside !== true)
-    return 'This change is from outside, and this machine reviews outside changes only with an API key or a local model.'
+    return 'This change is from outside. This machine works on such a change only with an API key or a local model.'
   if (notFor.length === 0)
     return undefined
   if (!Array.isArray(changeAuthors))
-    return 'GitHub did not say who wrote this change, and this machine does not review the changes of everybody. Run the workflow again.'
+    return UNKNOWN_ORIGIN.noAuthor
   // A list without the "[bot]" of an app counts too, because the owner means that account.
   const listed = new Set(notFor.map(normalizeLogin))
   const author = changeAuthors.find(login => typeof login === 'string' && listed.has(normalizeLogin(login)))
   return typeof author === 'string'
-    ? `This machine reviews changes from ${author.replace(/[^\w[\]-]/g, '')} only with an API key or a local model.`
+    ? `This machine works on changes from ${author.replace(/[^\w[\]-]/g, '')} only with an API key or a local model.`
     : undefined
 }
 
@@ -208,6 +215,7 @@ export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [], planL
   // The label counts for a review of the commit that had it, and for nothing else.
   const isLabeled = planLoginForLabeledChanges && job.trigger === 'pr_review' && job.repo !== undefined && job.metadata?.labeledCommit === job.repo.headSha
   const reason = isLabeled ? undefined : refusePlanLogin(job, planLoginNotFor)
-  const next = reason !== undefined && planLoginForLabeledChanges && job.trigger === 'pr_review' && job.metadata?.labeledCommit !== undefined ? ' A maintainer can allow it for this commit: add the label pulld:review, or take it off and add it again.' : ''
+  const isFromOutside = reason !== undefined && !Object.values<string>(UNKNOWN_ORIGIN).includes(reason)
+  const next = isFromOutside && planLoginForLabeledChanges && job.trigger === 'pr_review' && job.metadata?.labeledCommit !== undefined ? ' A maintainer can allow it for this commit: add the label pulld:review, or take it off and add it again.' : ''
   return { planLogin: reason === undefined ? ALLOWED : refuse(`${reason}${next}`), apiKey: ALLOWED, localModel: ALLOWED }
 }
