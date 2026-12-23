@@ -868,6 +868,8 @@ export function filterVisibleDriverStatuses(
   return statuses.filter(driver => driver.kind !== 'agy' || driver.ready || showAgy)
 }
 
+const MAC_LOGIN_NOTE = 'On a Mac, we have tested this with a test login only. If a real review works, or fails, please tell us: https://github.com/harlan-zw/pulld/issues'
+
 function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
   const sandbox = detectLocalSandbox({ platform, env })
   if (sandbox._tag === 'Err')
@@ -966,7 +968,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'drivers',
       label: 'Agent providers',
       ...(selection._tag === 'Ok'
-        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.` }
+        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.${selection.value.id === 'claude' && platform === 'darwin' ? ` ${MAC_LOGIN_NOTE}` : ''}` }
         : { status: 'fail', detail: selection.error.detail, remedy: selection.error.remedy }),
     })
   }
