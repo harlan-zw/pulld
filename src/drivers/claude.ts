@@ -25,6 +25,7 @@ export interface ClaudeDriverOptions {
   spawn?: typeof spawn
   checkAuth?: typeof checkClaudeAuthentication
   renewLogin?: typeof renewClaudeLogin
+  renewalIntervalMs?: number
   checkGuard?: typeof checkPathGuard
 }
 
@@ -579,7 +580,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       timeoutTimer.unref()
       // Claude renews a login only in its last minutes, and this one cannot save it. It takes the one that we renew, through its link.
       const renewalTimer = own && !ctx.sandbox.wrapCommand
-        ? setInterval(() => void renewLogin({ command: binary, env: baseEnv }), RENEWAL_INTERVAL_MS)
+        ? setInterval(() => void renewLogin({ command: binary, env: baseEnv }), options.renewalIntervalMs ?? RENEWAL_INTERVAL_MS)
         : undefined
       renewalTimer?.unref()
       ctx.signal.addEventListener('abort', onAbort, { once: true })
