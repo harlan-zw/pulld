@@ -6,7 +6,8 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_DAEMON_PROFILE, runDoctor } from '../src/index.ts'
+import { runDoctor } from '../src/index.ts'
+import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { detectSandboxBackend, prepareJobSandbox } from '../src/sandbox.ts'
 
 const job: JobSpec = {
