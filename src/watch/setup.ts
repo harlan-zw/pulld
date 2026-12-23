@@ -59,11 +59,12 @@ export function readRequestedSettings({ repositories, dailyLimit, until, env }: 
     : err({ _tag: 'Configuration', message: 'Name the repos to watch, for example: npx pulldemon watch owner/repo' })
 }
 
-interface NotReady { detail: string, remedy: string }
+/** `next` holds the exact steps, when a check has them. */
+interface NotReady { detail: string, remedy: string, next?: string }
 
-/** The whole help, for a person at a terminal. Some problems need more than one line. */
-export function explainNotReady({ detail, remedy }: NotReady): string {
-  return `${detail}${remedy.includes('\n') ? '\n\n' : ' '}${remedy}`
+/** The whole help, for a person at a terminal. */
+export function explainNotReady({ detail, remedy, next }: NotReady): string {
+  return next ? `${detail}\n\n${next}` : `${detail} ${remedy}`
 }
 
 /** The log and `status` have room for one line. */
