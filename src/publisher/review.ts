@@ -2,7 +2,6 @@ import type { StoredProblem } from '../core/result.ts'
 import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
-import { readProblemMarker } from '../core/result.ts'
 import { isUncheckedBlocker, settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
@@ -29,6 +28,7 @@ import {
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
+import { readOwnOpenThread, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
 import {
   decorateBody,
@@ -38,34 +38,7 @@ import {
   normalizeBaseBranch,
 } from './types.ts'
 
-/** Out of sight in a thread that we closed. Without it, an open thread can also mean that GitHub refused to close it. */
-const THREAD_CLOSED_MARKER = '<!-- pulld:thread-closed -->'
 const AI_DISCLOSURE_LINE_REGEX = /^\s*>\s*🤖\s*AI disclosure:/i
-
-const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100) {
-        nodes {
-          id
-          isResolved
-          comments(first: 1) {
-            nodes {
-              databaseId
-              body
-              path
-              line
-              author {
-                __typename
-                login
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}`
 
 const RESOLVE_REVIEW_THREAD_MUTATION = `mutation($threadId: ID!) {
   resolveReviewThread(input: { threadId: $threadId }) {
@@ -150,32 +123,6 @@ function deduplicateAiDisclosureLines(body: string): string {
   return kept.join('\n')
 }
 
-function normalizeGraphqlAuthorLogin(author: Record<string, unknown> | null): string | undefined {
-  if (!author || typeof author.login !== 'string')
-    return undefined
-  const trimmed = author.login.trim()
-  if (!trimmed)
-    return undefined
-  const typename = typeof author.__typename === 'string' ? author.__typename.trim() : ''
-  if (typename === 'Bot' && !trimmed.toLowerCase().endsWith('[bot]'))
-    return `${trimmed}[bot]`
-  return trimmed
-}
-
-/** The problem that one of our threads is about. Older threads carry only its fingerprint. */
-function readThreadProblem(comment: Record<string, unknown>): StoredProblem | undefined {
-  const body = String(comment.body)
-  const id = extractFindingFingerprints(body)[0]
-  if (!id)
-    return
-  return {
-    ...(readProblemMarker(body) ?? { severity: 'high', confidence: 100, summary: '', state: isFixedThread(body) ? 'fixed' : 'open' }),
-    id,
-    ...(typeof comment.path === 'string' ? { path: normalizeInlinePath(comment.path) } : {}),
-    ...(typeof comment.line === 'number' ? { line: comment.line } : {}),
-  }
-}
-
 function normalizeInlinePath(rawPath: string): string {
   let normalized = rawPath.trim().replaceAll('\\', '/')
   while (normalized.startsWith('./'))
@@ -246,41 +193,14 @@ export async function publishPostReview(
   if (overviewSearch._tag === 'Err')
     return overviewSearch
 
-  let threadNodes: unknown[] | undefined
-  /** Reads the threads once. An error never blocks the verdict, for example when the token may not read them. */
-  const readThreads = async (): Promise<unknown[] | undefined> => {
-    if (threadNodes)
-      return threadNodes
-    const threadsRes = await githubGraphql('review', PR_REVIEW_THREADS_QUERY, { owner: ctx.owner, name: ctx.name, number: proposal.prNumber }, signal)
-    if (threadsRes._tag === 'Err')
-      return
-    const threads = githubObject(githubObject(githubObject(threadsRes.value?.repository)?.pullRequest)?.reviewThreads)
-    threadNodes = Array.isArray(threads?.nodes) ? threads.nodes : []
-    return threadNodes
-  }
-  /** One of our own threads that is open, and the problem in it. */
-  const readOpenThread = (rawThread: unknown) => {
-    const thread = githubObject(rawThread)
-    if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
-      return
-    const comments = githubObject(thread.comments)
-    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
-    if (!comment || typeof comment.body !== 'string')
-      return
-    const author = normalizeGraphqlAuthorLogin(githubObject(comment.author))
-    const problem = author && isReviewAuthor({ user: { login: author } }, trustOptions) ? readThreadProblem(comment) : undefined
-    return problem ? { id: thread.id, comment: { id: comment.databaseId, body: comment.body }, problem } : undefined
-  }
-
-  const earlier = readFinishedReview(String(existingOverview?.body ?? ''))
-  const before = (earlier?.problems ?? []).filter(problem => !dismissed?.has(problem.id))
-  let lostBlockers = earlier?.lostBlockers ?? 0
-  if (lostBlockers > 0) {
-    // The comment could not hold them, but each one has its own thread.
-    const found = (await readThreads() ?? []).flatMap(node => readOpenThread(node)?.problem ?? []).filter(problem => problem.state !== 'fixed' && !dismissed?.has(problem.id) && !before.some(known => known.id === problem.id))
-    before.push(...found)
-    lostBlockers = Math.max(0, lostBlockers - found.length)
-  }
+  const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
+  const { problems: before, lostBlockers } = recallProblems({
+    review: readFinishedReview(String(existingOverview?.body ?? '')),
+    threads,
+    trustOptions,
+    dismissed,
+    diffText: options.diffText,
+  })
   // The mark can be dismissed like a finding, so look for it in everything that arrived.
   const partial = Boolean(options.partial) || isPartialReview(proposal.findings)
   const settle = (before: readonly StoredProblem[], raised: readonly ReviewFindingProposal[]) => settleProblems({
@@ -477,8 +397,7 @@ export async function publishPostReview(
   }
 
   const resolvedRootCommentIds = new Set<number>()
-  const reviewThreadNodes = candidates.length > 0 || (scopedFindings !== undefined && options.headSha) ? await readThreads() : undefined
-  for (const rawThread of reviewThreadNodes ?? []) {
+  for (const rawThread of threads ?? []) {
     const thread = githubObject(rawThread)
     const comments = githubObject(thread?.comments)
     const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
@@ -592,10 +511,10 @@ export async function publishPostReview(
   // for review-only installations that lack contents:write.
   let resolvedThreads = 0
   // A partial review did not check every earlier finding, so silence proves nothing.
-  if (!partial && activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
+  if (!partial && activeScopedFindings !== undefined && options.headSha && threads !== undefined) {
     let resolveAccess: 'contents_write' | 'review' = 'contents_write'
-    for (const rawThread of reviewThreadNodes) {
-      const thread = readOpenThread(rawThread)
+    for (const node of threads) {
+      const thread = readOwnOpenThread(node, trustOptions)
       if (!thread)
         continue
       const { problem, comment } = thread

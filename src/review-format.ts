@@ -270,7 +270,7 @@ export interface CanonicalReviewInput extends ReviewBranding {
   commands?: readonly string[]
   /** Earlier problems that are no longer open, with the reason. */
   closedProblems?: readonly StoredProblem[]
-  /** Blocking problems of an earlier review that its comment could not hold, and that nobody found again. */
+  /** Blocking problems of an earlier review that our comment lost, and that nobody found again. */
   lostBlockers?: number
   /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
   suggestUpdate?: boolean
@@ -454,6 +454,17 @@ function readVisibleProblems(overviewBody: string): StoredProblem[] {
     problems.push({ id: findingFingerprint(finding), severity: severity as StoredProblem['severity'], confidence: Number(confidence), ...finding, state: 'open' })
   }
   return problems
+}
+
+/** What an inline comment without a hidden result says in its first line. Doubt counts as a blocker. */
+export function readVisibleFindingStatus(body: string): Pick<StoredProblem, 'summary' | 'severity' | 'confidence'> {
+  const [, summary = '', rest = ''] = body.split(/\r?\n/).map(line => FINDING_STATUS_LINE_REGEX.exec(line.trim())).find(match => match !== null) ?? []
+  const rating = /\b(critical|high|medium|low) · (\d{1,3})%/.exec(rest)
+  return {
+    summary: cleanFindingSummary(summary),
+    severity: rating ? rating[1] as StoredProblem['severity'] : 'high',
+    confidence: rating ? Number(rating[2]) : 100,
+  }
 }
 
 /** Stable 64-char sha256 fingerprint across line-number shifts. */
@@ -786,6 +797,12 @@ export function extractStatusHeadline(overviewBody: string): string | undefined 
   return undefined
 }
 
+function withVisibleProblems({ lostBlockers = 0, ...review }: ReviewResult, overviewBody: string): ReviewResult {
+  const problems = readVisibleProblems(overviewBody)
+  const lost = lostBlockers - problems.filter(isBlockingFinding).length
+  return { ...review, problems, ...(lost > 0 ? { lostBlockers: lost } : {}) }
+}
+
 /**
  * The stored result, or what the visible words meant when an older release wrote the comment.
  * A person can edit those words. Known words that block win over a softer result, and never the other way.
@@ -798,7 +815,7 @@ export function readReviewResult(overviewBody: string): ReviewResult | undefined
   if (!review)
     return
   const finished = isFinished(review)
-  const read = finished ? { ...review, problems: readVisibleProblems(overviewBody) } : review
+  const read = finished ? withVisibleProblems(review, overviewBody) : review
   const previous = resultFromWords(finished ? extractUnclearedHeadline(overviewBody) : PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim())
   return previous && isFinished(previous) ? { ...read, ...(finished ? { partial: true } : {}), previous } : read
 }
@@ -1484,7 +1501,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
-    ...(input.lostBlockers ? [`${plural(input.lostBlockers, 'problem')} of an earlier review did not fit in its comment, so nobody checked ${input.lostBlockers === 1 ? 'it' : 'them'} again.`, ''] : []),
+    ...(input.lostBlockers ? [`${plural(input.lostBlockers, 'problem')} of an earlier review ${input.lostBlockers === 1 ? 'is no longer in this comment, so nobody checked it' : 'are no longer in this comment, so nobody checked them'} again.`, ''] : []),
     ...(input.suggestUpdate ? ['Update Pulldemon where your reviews run. Then it checks earlier problems on each new commit.', ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),

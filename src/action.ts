@@ -3,7 +3,7 @@ import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
-import type { ReviewResult } from './core/result.ts'
+import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -137,7 +137,7 @@ import {
 import { BREAK_GLASS_INSTRUCTION, buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
-import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
+import { detectImplementationDrift, isBlockingFinding, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import { POOL_NAME_PATTERN } from './profile.ts'
@@ -172,6 +172,7 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
+import { readReviewThreads, recallProblems } from './publisher/earlier.ts'
 import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
@@ -2931,6 +2932,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let previousHeadline: string | undefined
   let previousReview: ReviewResult | undefined
   let checksEarlier = false
+  let earlierProblems: StoredProblem[] = []
+  let lostBlockers = 0
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
@@ -3035,8 +3038,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     let priorOpenFindingsCount = 0
     previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
+    if (existingOverview || (priorFindingsRes._tag === 'Ok' && priorFindingsRes.value.length > 0)) {
+      const threads = await readReviewThreads(async (query, variables) => {
+        const read = await githubRest('review', '/graphql', { method: 'POST', body: { query, variables } })
+        return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
+      }, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number: effectivePrNumber })
+      const recalled = recallProblems({ review: previousReview, threads, trustOptions, dismissed: dismissedFingerprints })
+      earlierProblems = openProblems(recalled.problems)
+      lostBlockers = recalled.lostBlockers
+    }
     const priorFindings = new Map<string, JsonObject>()
-    for (const problem of openProblems(previousReview, dismissedFingerprints)) {
+    for (const problem of earlierProblems) {
       priorFindings.set(problem.id, {
         fingerprint: problem.id,
         ...(problem.path ? { path: problem.path } : {}),
@@ -5125,7 +5137,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
       || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
     // The label was set by the last finished review, so it still counts when the comments cannot be read.
-    const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+    const blocked = blocksMerge(previousReview) || lostBlockers > 0 || earlierProblems.some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
       ['earlier_problem', blocked],
       ['unread_history', priorOverviewLookupFailed],
@@ -5199,9 +5211,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
       }
     }
-    const earlierProblems = openProblems(previousReview, dismissedFingerprints)
-    if (postReviewProposal !== undefined) {
-      const scrubbedPrimary = withOpenProblems(scrubActionPostReview(postReviewProposal), earlierProblems, capturedDiff?.skippedFiles)
+    // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
+    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, earlierProblems, capturedDiff?.skippedFiles)
+    const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
+    if (postReviewProposal !== undefined && primaryReview !== undefined) {
+      const scrubbedPrimary = addOpenProblems(primaryReview)
       const primaryIdx = finalProposals.indexOf(postReviewProposal)
       if (primaryIdx >= 0)
         finalProposals[primaryIdx] = scrubbedPrimary
@@ -5353,9 +5367,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
           }
           else {
-            const merged = scrubActionPostReview(
-              consolidatePrPostReviews([postReviewProposal, matchingSecReview], { allowLegacyProseClassification }).proposal,
-            )
+            const merged = addOpenProblems(scrubActionPostReview(
+              consolidatePrPostReviews([primaryReview ?? postReviewProposal, matchingSecReview], { allowLegacyProseClassification }).proposal,
+            ))
             const idx = finalProposals.indexOf(postReviewProposal)
             if (idx >= 0)
               finalProposals[idx] = merged
@@ -5481,7 +5495,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
-    const uncheckedBlocker = (previousReview?.lostBlockers ?? 0) > 0
+    const uncheckedBlocker = lostBlockers > 0
       || settleProblems({ before: earlierProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks }).closed.some(isUncheckedBlocker)
     // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
     const hold = notRead
@@ -6290,8 +6304,7 @@ function consolidatePrPostReviews(
   const comments: typeof first.comments = []
   let hasStructured = false
   let hasUnstructured = false
-  // Only the first pass is asked about earlier problems.
-  const priorChecks = reviews.find(review => review.priorChecks)?.priorChecks
+  const priorChecks = reviews.some(review => review.priorChecks) ? reviews.flatMap(review => review.priorChecks ?? []) : undefined
   let hasUnstructuredRequestChanges = false
   let unstructuredRequestChangesBody = ''
   let mergedFindings: NonNullable<typeof first.findings> = []

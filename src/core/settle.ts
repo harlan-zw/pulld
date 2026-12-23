@@ -1,5 +1,5 @@
 import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
-import type { ReviewResult, StoredProblem } from './result.ts'
+import type { StoredProblem } from './result.ts'
 import { isPartialReview } from '../partial-review.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { findingFingerprint } from '../review-format.ts'
@@ -44,12 +44,21 @@ function castsDoubt(problem: StoredProblem, finding: ReviewFindingProposal): boo
   return finding.severity !== 'low' && (isNearby(problem, finding) || similarWords(problem, finding))
 }
 
-/** One clear answer about a problem. Two different ones mean that the reviewer does not know. */
+const CARE = ['still there', 'cannot tell', 'gone'] as const
+
+/** Several passes can answer about one problem, or one pass twice. The most careful answer wins. */
 function readAnswer(problem: StoredProblem, checks: readonly PriorCheck[] | undefined): Omit<PriorCheck, 'id'> | undefined {
   if (!checks)
     return
   const answers = checks.filter(({ id }) => id === problem.id)
-  return answers.length > 0 && answers.every(({ answer }) => answer === answers[0]!.answer) ? answers[0] : { answer: 'cannot tell' }
+  return CARE.flatMap(answer => answers.find(check => check.answer === answer) ?? [])[0] ?? { answer: 'cannot tell' }
+}
+
+/** A blocker keeps its rating until somebody finds it gone. A reviewer who only rates it lower now does not clear it. */
+function withFirstRating(finding: ReviewFindingProposal, problem: StoredProblem | undefined): ReviewFindingProposal {
+  return problem && problem.state !== 'fixed' && isBlockingFinding(problem) && !isBlockingFinding(finding)
+    ? { ...finding, severity: problem.severity, confidence: problem.confidence }
+    : finding
 }
 
 /**
@@ -78,7 +87,7 @@ export function settleProblems(input: {
       left.delete(problem)
     else
       unknown.push(finding)
-    return { ...finding, id: problem?.id ?? findingFingerprint(finding) }
+    return { ...withFirstRating(finding, problem), id: problem?.id ?? findingFingerprint(finding) }
   })
   const closed: StoredProblem[] = []
   for (const problem of left) {
@@ -118,13 +127,13 @@ function asFinding(problem: StoredProblem, line = problem.line): OpenFinding {
 }
 
 /** What the next review must look at again. */
-export function openProblems(review: ReviewResult | undefined, dismissed: ReadonlySet<string> = new Set()): StoredProblem[] {
-  return (review?.problems ?? []).filter(problem => problem.state !== 'fixed' && !dismissed.has(problem.id))
+export function openProblems(problems: readonly StoredProblem[]): StoredProblem[] {
+  return problems.filter(problem => problem.state !== 'fixed')
 }
 
 /** Adds the earlier problems that are still open, so the merge rules see them too. */
 export function withOpenProblems(review: Review, before: readonly StoredProblem[], unread?: readonly string[]): Review {
-  if (!review.findings || !review.priorChecks)
+  if (!review.findings)
     return review
   const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(unread ? { unread } : {}) })
   return { ...review, findings: open.map(({ id: _id, ...finding }) => finding) }

@@ -210,5 +210,7 @@ export function resultFromWords(headline: string | undefined): ReviewResult | un
     return
   // The score is the last field.
   const value = / · V(100|[1-9]?\d)$/.exec(headline)?.[1]
-  return { result, ...(value ? { value: Number(value) } : {}), problems: [] }
+  // An older release can say how many there were without naming them.
+  const blockers = / · (\d+) issues? to fix before merge\b/.exec(headline)?.[1]
+  return { result, ...(value ? { value: Number(value) } : {}), problems: [], ...(blockers ? { lostBlockers: Number(blockers) } : {}) }
 }
