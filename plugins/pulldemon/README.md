@@ -78,6 +78,7 @@ Read the line it names before you merge something that matters.
 
 We test it on [52 real problems with known answers](https://github.com/harlan-zw/pulld/blob/main/test/fixtures/left/cases.json).
 In 16 of them the problem was still there, and it called none of those gone.
+In 34 the problem was fixed, and it missed 2 of those.
 That is a small set. Earlier rules got one wrong, and we made them stricter for that case.
 
 ## Update or remove
