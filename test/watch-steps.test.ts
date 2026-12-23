@@ -117,7 +117,7 @@ describe('the review step of pulldemon watch', () => {
   it('reviews the pull request without posting, and passes the stop signal on', async () => {
     const { runReview, steps: { review } } = steps(ok(result()))
     expect(await review(request)).toEqual(ok({ result: { _tag: 'Clear' }, headSha: request.headSha, baseSha: 'b'.repeat(40), body: 'body' }))
-    expect(runReview).toHaveBeenCalledWith(expect.objectContaining({ target: request.url, post: false, unattended: true, signal: request.signal, env: { PULLD_HTTP_MODEL: 'from the check' } }))
+    expect(runReview).toHaveBeenCalledWith(expect.objectContaining({ target: request.url, post: false, unattended: true, newLines: true, signal: request.signal, env: { PULLD_HTTP_MODEL: 'from the check' } }))
   })
 
   it.each([

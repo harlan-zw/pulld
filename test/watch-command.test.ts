@@ -128,6 +128,52 @@ describe('pulldemon watch', () => {
     expect(reviews).toBe(2)
   })
 
+  it('reads only the new lines after a small push', async () => {
+    const patches: string[] = []
+    const reader: AgentDriver = {
+      ...driver,
+      run: async (context) => {
+        patches.push(await readFile(join(context.sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8'))
+        return driver.run(context)
+      },
+    }
+    const list = (name: string) => Array.from({ length: 40 }, (_, index) => `export const ${name}${index} = ${index}\n`).join('')
+    const push = async (files: Record<string, string>) => {
+      github.state.comments = await github.comments()
+      const sha = await github.commit(files, 'feat: more')
+      github.git(github.author, 'push', '-q', github.server, 'HEAD:feature')
+      await github.openPullRequest(sha)
+      await pushedAnHourAgo()
+      return sha
+    }
+    const review = async () => {
+      const count = patches.length
+      const controller = new AbortController()
+      const session = cli(['watch', 'acme/app'], controller.signal, { drivers: [reader] })
+      running.push({ stop: async () => {
+        controller.abort()
+        return session.code
+      } })
+      await eventually(() => session.output.out.includes('issuecomment'))
+      await running.pop()!.stop()
+      expect(patches).toHaveLength(count + 1)
+    }
+
+    const first = await push({ 'src/list.ts': list('old') })
+    await review()
+    const second = await push({ 'src/more.ts': 'export const fresh = 1\n' })
+    const path = `repos/acme/app/compare/${first}...${second}`
+    github.state.api[path] = { status: 'ahead', behind_by: 0, total_commits: 1, commits: [{ parents: [{ sha: first }] }], files: [{ filename: 'src/more.ts' }] }
+    github.state.diff[path] = `${github.git(github.author, 'diff', first, second)}\n`
+    await github.save()
+    await review()
+
+    expect(patches[0]).toContain('old0')
+    expect(patches[1]).toContain('fresh')
+    expect(patches[1]).not.toContain('old0')
+    expect((await github.comments())[0]!.body).toContain(`Read the new lines from [\`${first.slice(0, 7)}\`]`)
+  })
+
   it('posts nothing at a plan limit, and says until when it waits', async () => {
     failure = { _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', retryAt: new Date(Date.now() + 3_600_000).toISOString() }
     const session = watch('acme/app')
