@@ -312,6 +312,20 @@ describe('the folders that stay', () => {
     expect(fromWorktree.PATH).toBe('/usr/bin')
   })
 
+  it('leaves out the folders of every repository above the current folder', async () => {
+    const { home, repo, git } = await machine()
+    const submodule = join(repo, 'libs/shared')
+    const worktree = join(home, 'code/app.change')
+    await git('worktree', 'add', '-q', '-b', 'change', worktree)
+    for (const inner of [submodule, join(worktree, 'libs/shared')]) {
+      await mkdir(join(inner, 'src'), { recursive: true })
+      await writeFile(join(inner, '.git'), 'gitdir: ../../.git/modules/shared\n')
+      const env = { HOME: home, PATH: [join(inner, 'tools'), join(repo, 'tools'), join(worktree, 'tools'), '/usr/bin'].join(delimiter) }
+      keepMachineFolders(env, join(inner, 'src'))
+      expect(env.PATH).toBe(inner === submodule ? [join(worktree, 'tools'), '/usr/bin'].join(delimiter) : '/usr/bin')
+    }
+  })
+
   it('never leaves PATH empty', async () => {
     const { home, repo } = await machine()
     for (const PATH of ['', '.', join(repo, 'node_modules/.bin')]) {

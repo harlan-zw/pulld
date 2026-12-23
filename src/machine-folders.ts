@@ -55,9 +55,9 @@ function realPlace(path: string): string {
   }
 }
 
-/** The repository around a folder. Git never tracks a `.git` entry, so this border is stable. */
-function findRepository(path: string): string | undefined {
-  return withParents(path).find(folder => existsSync(join(folder, '.git')))
+/** The repositories around a folder, the nearest first. Git never tracks a `.git` entry, so this border is stable. */
+function findRepositories(path: string): string[] {
+  return withParents(path).filter(folder => existsSync(join(folder, '.git')))
 }
 
 /** The main checkout of a worktree. Both are the same repository. */
@@ -85,8 +85,9 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
   if (env.PATH === undefined)
     return []
   const here = cwd === undefined ? undefined : realPlace(cwd)
-  const repository = here === undefined ? undefined : findRepository(here)
-  const checkouts = repository === undefined ? [] : [repository, findMainCheckout(repository)].filter(path => path !== undefined)
+  // A submodule is part of the repository above it, so both are the project.
+  const repositories = here === undefined ? [] : findRepositories(here)
+  const checkouts = [...repositories, ...repositories.map(findMainCheckout).filter(path => path !== undefined)]
   const aboveIds = folderIds(here === undefined ? [] : withParents(here))
   // Some people keep their home folder in Git. It holds their programs, so it is never a project.
   const homeIds = folderIds(withParents(realPlace(findHome(env))))
@@ -103,7 +104,7 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
     if (id !== undefined && aboveIds.has(id))
       return true
     // The same goes for the packages of any other repository, but a home folder that is a repository holds everything.
-    const around = findRepository(owner)
+    const [around] = findRepositories(owner)
     const aroundId = around === undefined ? undefined : folderId(around)
     return aroundId !== undefined && !homeIds.has(aroundId)
   }
