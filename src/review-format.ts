@@ -1,4 +1,5 @@
 import type { FollowedProblem } from './core/follow.ts'
+import type { NotReviewed } from './core/render.ts'
 import type { ReviewResult, ReviewResultName, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
@@ -12,6 +13,7 @@ import type {
   SafeOutputProposal,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
+import { renderNotReviewed, renderReviewLabel } from './core/render.ts'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
@@ -1295,46 +1297,49 @@ export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry,
   }
 }
 
+/** Why there is no result yet. `result` is what our own code reads. */
+export type WorkingStatus = Omit<NotReviewed, 'repository' | 'headSha' | 'runUrl' | 'last'> & {
+  result: Exclude<ReviewResultName, 'ready' | 'review' | 'delicate' | 'blocked' | 'dismiss'>
+}
+
 type WorkingReviewComment = AttributionFooterOptions & {
   prNumber: number
+  repository?: string
+  headSha?: string
   lastReviewedSha?: string
   repairLineage?: RepairLineageState
-  previousHeadline?: string
   /** The last finished review. It stays in the comment until this run has its own result. */
   previousReview?: ReviewResult
   runUrl?: string
   policyUrl?: string
-} & ({ headSha: string, repository?: string } | { statusText: string, retry?: ReviewRetry })
+  /** Missing while the review runs. */
+  status?: WorkingStatus
+  retry?: ReviewRetry
+}
 
 /** Keep the last completed review markers until a new verdict replaces the temporary status. */
 export function renderWorkingStatusComment(input: WorkingReviewComment): string {
-  const runUrl = sanitizeHttpsUrl(input.runUrl)
-  const previous = cleanLine(input.previousHeadline ?? '')
-  const headline = 'statusText' in input
-    ? input.statusText
-    : [
-        ['⚪ **Reviewing**', commitLink(input.repository, input.headSha)].filter(Boolean).join(' '),
-        ...(runUrl ? [`[view run](${runUrl})`] : []),
-      ].join(' · ')
-  const current = resultFromWords(extractStatusHeadline(headline))
+  const runUrl = sanitizeHttpsUrl(input.runUrl) ?? undefined
+  const policyUrl = sanitizeHttpsUrl(input.policyUrl)
+  const { result, ...status }: WorkingStatus = input.status ?? { result: 'reviewing', state: 'reviewing' }
   return [
     formatOverviewMarker(input.prNumber),
-    ...('retry' in input && input.retry ? [formatReviewRetryMarker(input.retry)] : []),
+    ...(input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    ...(current ? [formatResultMarker({ ...current, ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) })] : []),
-    headline,
-    ...(previous ? ['', `<sub>Previous: ${previous}</sub>`] : []),
-    '',
-    formatSummaryFooter({
-      ...(input.hideBranding ? { hideBranding: true } : {}),
-      ...(input.customFooter ? { customFooter: input.customFooter } : {}),
-      ...(input.reviewBrand ? { reviewBrand: input.reviewBrand } : {}),
-      ...('statusText' in input && runUrl ? { runUrl } : {}),
-      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-      includeMergeNote: false,
-    }),
+    formatResultMarker({ result, problems: [], ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
+    renderNotReviewed({
+      ...status,
+      ...(input.repository ? { repository: input.repository } : {}),
+      ...(input.headSha ? { headSha: input.headSha } : {}),
+      ...(runUrl ? { runUrl } : {}),
+      ...(input.previousReview ? { last: input.previousReview } : {}),
+    }, renderReviewLabel({
+      ...(runUrl ? { runUrl } : {}),
+      ...(policyUrl ? { policyUrl } : {}),
+      brand: labelBrand(input),
+      footer: [cleanDisclosureText(input.disclosure).replace(/^Automated by .*/i, ''), labelFooter(input)].filter(Boolean).join(' · '),
+    })),
   ].join('\n')
 }
 

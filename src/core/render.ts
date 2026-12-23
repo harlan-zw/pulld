@@ -1,9 +1,11 @@
 import type { ReviewFindingProposal } from '../protocol.ts'
 import type { FollowedProblem } from './follow.ts'
-import type { StoredProblem } from './result.ts'
+import type { ReviewResult, StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
+import { isBlockingFinding } from '../presets/scoring.ts'
 import { formatActionCheckbox } from '../interactive-controls.ts'
 import { commitLink, escapeBlockStart, findingLocation, GITHUB_BODY_LIMIT, plural, UPDATE_HINT } from '../review-format.ts'
+import { blocksMerge } from './result.ts'
 
 /** What a person needs to know. No score, no setting and no inside word goes in here. */
 export interface ReviewReport {
@@ -376,7 +378,13 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
 }
 
 export interface NotReviewed {
-  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'limit' | 'failed'
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'limit' | 'skipped' | 'failed'
+  /** What went wrong, in one sentence. */
+  cause?: string
+  /** Replaces the usual sentence about the merge, when there is a special reason. */
+  effect?: string
+  /** The last finished review. While no newer one exists, its problems still count. */
+  last?: ReviewResult
   repository?: string
   headSha?: string
   runUrl?: string
@@ -391,6 +399,18 @@ export interface NotReviewed {
   autoMergeMayBeOn?: boolean
 }
 
+function describeLast(last: ReviewResult | undefined): string {
+  if (!last || !blocksMerge(last))
+    return ''
+  const open = last.problems.filter(problem => problem.state !== 'fixed' && isBlockingFinding(problem)).length
+  return `The last review found ${open > 1 ? `${open} problems` : 'a problem'} to fix. ${open > 1 ? 'They count' : 'It counts'} until a new review checks ${open > 1 ? 'them' : 'it'}.`
+}
+
+/** The first line without the dot, for the title of a check. */
+export function notReviewedHeadline(input: NotReviewed): string {
+  return /\*\*(.+)\*\*/.exec(renderNotReviewed(input, ''))![1]!
+}
+
 /** Grey is about us, never about the code. It always names the cause, the effect and one action. */
 export function renderNotReviewed(input: NotReviewed, label: string): string {
   const { state, files, plan, resets, runUrl } = input
@@ -398,7 +418,7 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
   const again = (text: string) => runUrl ? `[${text}](${runUrl})` : text
   const forCommit = commit ? `To get a review of ${commit}, ` : 'To get a review, '
   const effect = [
-    input.blocks ? 'The review check fails until a review finishes.' : 'This review will not block your merge.',
+    input.effect ?? (input.blocks ? 'The review check fails until a review finishes.' : 'This review will not block your merge.'),
     input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
   ].filter(Boolean).join(' ')
   const lines = {
@@ -418,13 +438,14 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
       `${resets ? `The limit resets on ${resets}.` : 'Pulldemon does not know when it resets.'} ${effect}`,
       `${forCommit}${again('run it again')} after the reset.`,
     ],
+    skipped: ['Not reviewed. Nobody needs this review any more.', input.cause ? sentence(input.cause) : ''],
     failed: [
       'Not reviewed. The review stopped before it finished.',
-      `This is a fault in the review, not in your code. ${effect}`,
+      `${input.cause ? `${sentence(input.cause)} This is not a fault in your code.` : 'This is a fault in the review, not in your code.'} ${effect}`,
       `${again('Run it again')}.${runUrl ? ` If it stops again, the [logs](${runUrl}) show the cause.` : ''}`,
     ],
   }[state]
-  return [`⚪ **${lines[0]}**`, ...lines.slice(1), label].join('\n\n')
+  return [`⚪ **${lines[0]}**`, ...lines.slice(1), describeLast(input.last), label].filter(Boolean).join('\n\n')
 }
 
 const AGENTS: Record<string, string> = { agy: 'Antigravity', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' }
