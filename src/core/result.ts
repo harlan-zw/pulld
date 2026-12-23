@@ -34,7 +34,8 @@ export interface StoredProblem {
   /** Why it matters, in one line. */
   why?: string
   fix?: string
-  state: 'open' | 'fixed' | 'not raised'
+  /** `not raised`: the reviewer could not tell. `not checked`: nobody looked. */
+  state: 'open' | 'fixed' | 'not raised' | 'not checked'
   /** The commit on which a check found that it was gone. */
   commit?: string
 }
@@ -61,6 +62,7 @@ export type ReviewResultName = typeof WORDS[keyof typeof WORDS]
 const NAMES: ReadonlySet<unknown> = new Set(Object.values(WORDS))
 const FINISHED: ReadonlySet<ReviewResultName> = new Set(['ready', 'review', 'delicate', 'blocked', 'dismiss'])
 const SEVERITIES: ReadonlySet<unknown> = new Set(['critical', 'high', 'medium', 'low'])
+const STATES: ReadonlySet<unknown> = new Set(['open', 'fixed', 'not raised', 'not checked'])
 const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensitive'])
 /** Room for the marker beside the visible text, in encoded characters. */
 const MAX_MARKER_CHARS = 16_000
@@ -116,7 +118,7 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
     ...(typeof value.why === 'string' ? { why: value.why } : {}),
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
-    state: value.state === 'fixed' || value.state === 'not raised' ? value.state : 'open',
+    state: STATES.has(value.state) ? value.state as StoredProblem['state'] : 'open',
     ...(typeof value.commit === 'string' ? { commit: value.commit } : {}),
   }
 }

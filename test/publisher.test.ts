@@ -1050,7 +1050,7 @@ describe('createSafeOutputsPublisher', () => {
     if (second._tag === 'Ok')
       expect(second.value).toMatchObject({ type: 'post_review', id: 9100, updated: true })
 
-    expect(store.trustedOverview?.body).toContain('- Not raised again · Out-of-diff issue still shown in overview')
+    expect(store.trustedOverview?.body).toContain('- Not checked on this commit · Out-of-diff issue still shown in overview')
     expect(store.trustedOverview?.body).not.toMatch(/\bfixed\b/i)
     expect(store.trustedOverview?.body).not.toContain('~~ fixed')
 

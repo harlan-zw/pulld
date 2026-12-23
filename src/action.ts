@@ -2841,6 +2841,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let lastReviewedBaseRef: string | undefined
   let previousHeadline: string | undefined
   let previousReview: ReviewResult | undefined
+  let checksEarlier = false
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
@@ -4457,6 +4458,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         claimed = true
         backend = event.backend
         model = event.model
+        checksEarlier = event.checksEarlier === true
         progressProjector?.ingestEvent(event)
         log(`[pulld] system: Claimed by daemon ${event.daemonId} using ${event.backend}${event.model ? ` (${event.model})` : ''}.`)
         break
@@ -5610,6 +5612,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(extra.hasBinaryFiles === true ? { hasBinaryFiles: true } : {}),
         ...(basePolicyUnverifiedReason ? { omitReviewedShaMarker: true } : {}),
         ...(partialReview ? { partial: partialReview } : {}),
+        ...(checksEarlier ? {} : { outdatedReviewer: true }),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,

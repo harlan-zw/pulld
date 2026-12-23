@@ -314,6 +314,8 @@ export type JobEventPayload
     daemonId: string
     backend: ConcreteAgentBackend
     model?: string
+    /** This release passes on `priorChecks`. Older ones drop it without a word. */
+    checksEarlier?: true
   }
   | {
     type: 'agent.log'
@@ -1611,6 +1613,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         daemonId: raw.daemonId,
         backend: raw.backend as ConcreteAgentBackend,
         ...(raw.model !== undefined ? { model: raw.model } : {}),
+        ...(raw.checksEarlier === true ? { checksEarlier: true } : {}),
       })
     }
     case 'agent.log': {

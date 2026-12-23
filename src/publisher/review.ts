@@ -243,10 +243,11 @@ export async function publishPostReview(
   if (overviewSearch._tag === 'Err')
     return overviewSearch
 
+  const before = (readFinishedReview(String(existingOverview?.body ?? ''))?.problems ?? [])
+    .filter(problem => !dismissed?.has(problem.id))
   const settled = activeScopedFindings !== undefined
     ? settleProblems({
-        before: (readFinishedReview(String(existingOverview?.body ?? ''))?.problems ?? [])
-          .filter(problem => !dismissed?.has(problem.id)),
+        before,
         raised: activeScopedFindings,
         checks: proposal.priorChecks,
         ...(options.partial ? { partial: true } : {}),
@@ -274,6 +275,9 @@ export async function publishPostReview(
         prNumber: proposal.prNumber,
         findings: settled.open,
         closedProblems: settled.closed,
+        suggestUpdate: options.outdatedReviewer === true
+          && settled.closed.some(problem => problem.state === 'not checked')
+          && !before.some(problem => problem.state === 'not checked'),
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
         ...(proposal.value !== undefined ? { value: proposal.value } : {}),
         ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),

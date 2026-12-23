@@ -80,6 +80,7 @@ export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
 const MAX_CLOSED_LINES = 10
+const CLOSED_LABELS = { 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' } as const
 const SECTION_OVERHEAD = 400
 const FIT_NOTES_RESERVE = 200
 const BODY_SAFETY_MARGIN = 64
@@ -223,6 +224,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   commands?: readonly string[]
   /** Earlier problems that are no longer open, with the reason. */
   closedProblems?: readonly StoredProblem[]
+  /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
+  suggestUpdate?: boolean
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
@@ -1368,7 +1371,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   const closed = (input.closedProblems ?? []).filter(problem => problem.state !== 'fixed' || problem.commit === input.headSha)
   const previousLines = closed
     .slice(0, MAX_CLOSED_LINES)
-    .map(problem => `- ${problem.state === 'fixed' ? 'Fixed' : 'Not raised again'} · ${cleanFindingSummary(problem.summary)}`)
+    .map(problem => `- ${CLOSED_LABELS[problem.state]} · ${cleanFindingSummary(problem.summary)}`)
   if (closed.length > MAX_CLOSED_LINES)
     previousLines.push(`- ${closed.length - MAX_CLOSED_LINES} more from earlier reviews`)
 
@@ -1402,6 +1405,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
+    ...(input.suggestUpdate ? ['Update Pulldemon where your reviews run. Then it checks earlier problems on each new commit.', ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...(input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
