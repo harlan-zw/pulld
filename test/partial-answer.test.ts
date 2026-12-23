@@ -74,7 +74,7 @@ it('stays red when the next review of the same commit reaches a plan limit', asy
   for (const jobs of [[[...limit]], [[...limit]], [reviewed([]), [...limit]], [[...limit]]]) {
     const seen = await reviewPullRequest({ jobs, policy: jobs.length > 1 ? TWO_PASSES : 'preset: balanced\n', earlier: { commit: HEAD, blocks: false }, edit: () => comment })
     expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'] })
-    expect(seen.comment).toContain('The last review of this commit was only partial, so the review check fails until a review finishes.')
+    expect(seen.comment).toContain('review check fails until a review finishes.')
     expect(seen.comment).toMatch(jobs.length > 1 ? /The security check did not finish\./ : /Part of its answer was lost\.|The security check did not finish\./)
     comment = seen.comment
   }

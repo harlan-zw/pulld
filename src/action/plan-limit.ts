@@ -68,12 +68,18 @@ const OLD_NOTE_START = '<sub>The newest review stopped. '
 
 /** Shows the earlier review again, with its problems, and says under the result why there is no newer one. */
 export function noteOnEarlierReview(body: string, limit: PlanLimit): string {
-  const lines = body.split(/\r?\n/).filter(line => !line.startsWith(NOTE_MARKER) && !line.startsWith(OLD_NOTE_START))
+  const lines = body.split(/\r?\n/).filter(line => !line.endsWith(NOTE_MARKER) && !line.startsWith(OLD_NOTE_START))
   const found = lines.findIndex(line => STATUS_LINE.test(line))
   // Our hidden lines stay first, because the next run finds the comment by them.
   const status = found >= 0 ? found : lines.findLastIndex(line => line.startsWith('<!--'))
+  const note = [
+    'The newest review stopped, because the plan that runs reviews here reached its limit.',
+    'This is the last finished one.',
+    'The review check fails until a review finishes.',
+    `Run it again after ${limit.status.resets ?? 'the limit resets'}.`,
+  ].join(' ')
   const rest = lines.slice(status + 1)
-  return [...lines.slice(0, status + 1), '', `${NOTE_MARKER}This is the last finished review. The newest one stopped. ${limit.summary}`, ...(rest[0]?.trim() ? [''] : []), ...rest].join('\n').replaceAll(/\n{3,}/g, '\n\n')
+  return [...lines.slice(0, status + 1), '', `${note} ${NOTE_MARKER}`, '', ...rest].join('\n').replaceAll(/\n{3,}/g, '\n\n')
 }
 
 const DISABLE_AUTO_MERGE = `mutation($pullRequestId: ID!) {

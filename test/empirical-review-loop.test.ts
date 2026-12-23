@@ -3442,7 +3442,7 @@ describe('incomplete required security pass fails closed', () => {
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
     // The comment is for everyone, so it gives the reason in plain words. The check keeps the detail.
-    expect(finalStatusComment).toContain({ daemon_offline: 'because the machine that runs reviews here is offline', daemon_busy: 'because the machine that runs reviews here is busy', deferred: 'because the machine that runs reviews here put it off' }[reason as string] ?? (reason === 'provider_capacity' ? message : 'The security check did not finish.'))
+    expect(finalStatusComment).toContain({ daemon_offline: 'because the machine that runs reviews here is offline', daemon_busy: 'because the machine that runs reviews here is busy', deferred: 'because the machine that runs reviews here put it off' }[reason as string] ?? (reason === 'provider_capacity' ? 'review check fails until a review finishes.' : 'The security check did not finish.'))
     if (reason === 'partial_review' || primary)
       expect(finalStatusComment).not.toContain('pulld:retry:')
     else

@@ -62,7 +62,9 @@ describe('plan limit text', () => {
     expect(extractStatusHeadline(second)).toBe(extractStatusHeadline(body))
     expect(extractReviewedSha(second)).toBe('a'.repeat(40))
     expect(second).toContain('Login check is skipped')
-    expect(second.match(/The newest one stopped\./g)).toHaveLength(1)
+    expect(second.match(/The newest review stopped, because/g)).toHaveLength(1)
+    // It is a paragraph of its own. A line that starts with a hidden mark is not.
+    expect(second).toMatch(/\n\nThe newest review stopped.*\n\n/)
     expect(second).toContain('23:00 UTC')
   })
 })

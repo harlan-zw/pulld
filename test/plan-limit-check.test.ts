@@ -108,5 +108,5 @@ it.each([HEAD, '1'.repeat(40)])('keeps an earlier blocker, its problem and its l
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
   expect(resultOf(seen.comment)).toMatchObject({ result: 'blocked' })
   expect(seen.comment).toContain('Login check is skipped')
-  expect(seen.comment).toContain('This is the last finished review. The newest one stopped. The plan that runs reviews here reached its limit.')
+  expect(seen.comment).toContain('The newest review stopped, because the plan that runs reviews here reached its limit. This is the last finished one.')
 })
