@@ -3,11 +3,12 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
-import { homedir } from 'node:os'
-import { claudeEnvironment } from '../claude-environment.ts'
+import { existsSync } from 'node:fs'
+import { delimiter, isAbsolute, join } from 'node:path'
+import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -26,8 +27,13 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+/** Removes Base64 text that holds an Anthropic token, at each of its three alignments. Plain tokens are scrubbed later. */
+function hideEncodedTokens(text: string): string {
+  return text.replace(/[\w+/=-]{12,}/g, run => /c2stYW50L|NrLWFudC|zay1hbnQt/.test(run) ? '[redacted]' : run)
+}
+
 function truncateSummary(text: string): string {
-  const trimmed = text.trim()
+  const trimmed = hideEncodedTokens(text.trim())
   if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
     return trimmed
   return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
@@ -43,19 +49,19 @@ function toStringEnv(source: NodeJS.ProcessEnv): Record<string, string> {
 }
 
 function quoteGuardPath(path: string): string {
-  return /[\s"'`$\\]/.test(path) ? JSON.stringify(path) : path
+  return /^[\w./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
 }
 
-function formatGuardCommand(guardScriptPath: string, guardNodePath = 'node'): string {
+function formatGuardCommand(guardScriptPath: string, guardNodePath: string): string {
   return `${quoteGuardPath(guardNodePath)} ${quoteGuardPath(guardScriptPath)}`
 }
 
 const GUARD_CHECK_TIMEOUT_MS = 10_000
-const GUARD_CHECK_INPUT = JSON.stringify({ tool_name: 'Read', tool_input: { file_path: '/pulld-guard-check' } })
+const GUARD_CHECK_PATH = '/pulld-guard-check'
 
 /**
  * Runs the guard the way Claude does, against a path that it must refuse.
- * Claude blocks a tool only when its hook exits with 2, so every other result means there is no guard.
+ * The exit code is not enough, because a shell also exits with 2 when it cannot read the command.
  */
 export async function checkPathGuard(
   guardCommand: string,
@@ -64,44 +70,73 @@ export async function checkPathGuard(
 ): Promise<Result<void, TaskFailure>> {
   const shell = { command: 'sh', args: ['-c', guardCommand], env }
   const wrapped = sandbox.wrapCommand?.(shell.command, shell.args, env) ?? shell
-  const outcome = await new Promise<{ exitCode: number | null, detail: string }>((resolveOutcome) => {
+  const outcome = await new Promise<{ exitCode: number | null, stderr: string, failure: string }>((resolveOutcome) => {
     const child = execFile(wrapped.command, wrapped.args, {
       cwd: sandbox.workspaceDir,
       env: wrapped.env,
       timeout: GUARD_CHECK_TIMEOUT_MS,
       killSignal: 'SIGKILL',
     }, (error, _stdout, stderr) => {
-      resolveOutcome({ exitCode: child.exitCode, detail: stderr.trim() || (child.exitCode === null ? error?.message ?? '' : '') })
+      const failure = error?.killed ? 'It timed out.' : child.exitCode === null ? error?.message ?? '' : ''
+      resolveOutcome({ exitCode: child.exitCode, stderr: stderr.trim(), failure })
     })
     child.stdin?.on('error', () => {
-      // The guard can exit before it reads its input. The exit code decides.
+      // The guard can exit before it reads its input. The result decides.
     })
-    child.stdin?.end(GUARD_CHECK_INPUT)
+    child.stdin?.end(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: GUARD_CHECK_PATH } }))
   })
-  if (outcome.exitCode === 2)
+  if (outcome.exitCode === 2 && outcome.stderr.includes(`Blocked path outside workspace: ${GUARD_CHECK_PATH}`))
     return ok(undefined)
-  const message = `The path guard did not refuse a forbidden path, so Claude was not started. Command: ${guardCommand}. Exit code: ${outcome.exitCode ?? 'none'}.${outcome.detail ? ` ${truncateSummary(outcome.detail)}` : ''}`
-  // A daemon failure can reach a public log. Do not name the home folder there.
-  return err({ _tag: 'Configuration', message: message.replaceAll(homedir(), '~') })
+  const detail = truncateSummary([outcome.failure, outcome.stderr].filter(Boolean).join(' '))
+  return err({
+    _tag: 'Configuration',
+    message: hideHomeFolder(`Command: ${guardCommand} Exit code: ${outcome.exitCode ?? 'none'}.${detail ? ` ${detail}` : ''}`),
+  })
 }
 
-function buildGuardSettingsJson(guardCommand: string, loginFile: string | undefined): string {
+/** The hook runs in the reviewed repository, so a relative PATH entry could pick a program from it. */
+function findNodeOnPath(path = ''): string | undefined {
+  return path.split(delimiter).filter(isAbsolute).map(folder => join(folder, 'node')).find(existsSync)
+}
+
+/** Picks a command that runs the guard. Some installs of Node.js work only through `node` on PATH. */
+async function findGuardCommand(
+  guardScriptPath: string,
+  ctx: DriverRunContext,
+  env: Record<string, string>,
+  check: typeof checkPathGuard,
+): Promise<Result<string, TaskFailure>> {
+  const failures: string[] = []
+  const { guardNodePath } = ctx.sandbox
+  // A Docker image names its own `node`. The PATH of this machine says nothing about it.
+  const nodes = guardNodePath === 'node' ? [guardNodePath] : [guardNodePath, findNodeOnPath(env.PATH)].filter(node => node !== undefined)
+  for (const node of new Set(nodes)) {
+    const command = formatGuardCommand(guardScriptPath, node)
+    const checked = await check(command, ctx.sandbox, env)
+    if (checked._tag === 'Ok')
+      return ok(command)
+    failures.push(checked.error.message)
+  }
+  return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
+}
+
+function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
   return JSON.stringify({
-    // A second lock on the login, inside Claude itself. It holds even if the guard process cannot start.
-    ...(loginFile ? { permissions: { deny: [`Read(/${loginFile})`] } } : {}),
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: 'Read|Grep|Glob|Edit|Write',
-          hooks: [
-            {
-              type: 'command',
-              command: guardCommand,
-            },
-          ],
-        },
-      ],
-    },
+    // A second lock on the login, inside Claude itself. The path is a pattern there, so "?" stands for its special characters.
+    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '?')})`] },
+    ...(guardCommand
+      ? {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: 'Read|Grep|Glob|Edit|Write',
+                // Without onFailure, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
+                hooks: [{ type: 'command', command: guardCommand, onFailure: 'block' }],
+              },
+            ],
+          },
+        }
+      : {}),
   })
 }
 
@@ -236,12 +271,6 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       args.push('--max-turns', String(ctx.job.limits.maxTurns))
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--resume', resumeSessionId.trim())
-    const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
-    const guardCommand = guardScriptPath ? formatGuardCommand(guardScriptPath, ctx.sandbox.guardNodePath) : undefined
-    if (ctx.sandbox.loginFile && !guardCommand)
-      return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
-    if (guardCommand)
-      args.push('--settings', buildGuardSettingsJson(guardCommand, ctx.sandbox.loginFile))
     if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
@@ -250,15 +279,20 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
+      CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
     }
 
-    if (guardCommand) {
-      const guarded = await checkGuard(guardCommand, ctx.sandbox, env)
-      if (guarded._tag === 'Err')
-        return guarded
-      if (ctx.signal.aborted)
-        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
-    }
+    const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
+    if (ctx.sandbox.loginFile && !guardScriptPath)
+      return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
+    const guard = guardScriptPath ? await findGuardCommand(guardScriptPath, ctx, env, checkGuard) : undefined
+    if (guard?._tag === 'Err')
+      return guard
+    if (ctx.signal.aborted)
+      return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
+    args.push('--settings', buildSettingsJson(ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv), guard?.value))
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
@@ -308,7 +342,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
           else if (block.type === 'text' && typeof block.text === 'string') {
-            message.push(block.text)
+            message.push(hideEncodedTokens(block.text))
             if (block.text.trim())
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
@@ -343,7 +377,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           else {
             if (resultText)
               assistantTextParts.push(resultText)
-            resultText = parsed.result
+            resultText = hideEncodedTokens(parsed.result)
           }
         }
         if (parsed.is_error === true)
@@ -486,7 +520,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...(sessionId !== undefined ? { sessionId } : {}),
       finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
       ...(usage !== undefined ? { usage } : {}),
-    }, textDeltas.length ? [...assistantTextParts, textDeltas.join('')] : assistantTextParts)
+    }, textDeltas.length ? [...assistantTextParts, hideEncodedTokens(textDeltas.join(''))] : assistantTextParts)
   }
 
   return {

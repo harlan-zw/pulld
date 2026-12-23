@@ -1,3 +1,4 @@
+import type { UnknownCommit } from './local-origin.ts'
 import type { SandboxBackend } from './sandbox.ts'
 
 /**
@@ -12,8 +13,10 @@ import type { SandboxBackend } from './sandbox.ts'
  * | A bot's                         | no         | if you turn it on | yes         |
  * | A fork                          | never      | if you turn it on | yes         |
  *
- * The caller must keep one more promise that this file cannot see. A login enters the sandbox only
- * for a reviewer with no shell, and only after its path guard refused a test path.
+ * The caller must keep one more promise that this file cannot see. An agent provider may use a login
+ * only when the reviewer's own tools cannot read it, and a test proves that before each review.
+ * A login enters the sandbox only for a reviewer with no shell.
+ * Without a sandbox, a review spends a login or a key only on the person's own changes.
  */
 
 /** Whose changes an API key may review, besides your own. */
@@ -23,13 +26,8 @@ export type KeyScope = (typeof KEY_SCOPES)[number]
 export type ReviewedChange
   = | {
     _tag: 'LocalChange'
-    /** Local branch under review. Absent when the commit is not on one. */
-    branch?: string
-    /** `branch.<name>.remote` and `branch.<name>.merge`. Absent when Git has none. */
-    remote?: string
-    mergeRef?: string
-    /** Git's own log says that this branch received a GitHub pull request ref. */
-    fetchedFromPullRequest: boolean
+    /** Present when Git cannot show that every commit is the person's own, or is on the main remote. */
+    unknownCommit?: UnknownCommit
   }
   | {
     _tag: 'PullRequest'
@@ -56,7 +54,10 @@ export interface ReviewMachine {
   root: boolean
 }
 
-export type AccessDecision = { _tag: 'Allowed' } | { _tag: 'Refused', reason: string }
+export type AccessDecision
+  = | { _tag: 'Allowed' }
+    /** `setting` is how the person can turn this on in their own profile. */
+    | { _tag: 'Refused', reason: string, setting?: string }
 export type ProviderCredential = 'planLogin' | 'apiKey' | 'localModel'
 export type ProviderAccess = Record<ProviderCredential, AccessDecision>
 
@@ -67,14 +68,12 @@ const refuse = (reason: string): AccessDecision => ({ _tag: 'Refused', reason })
 
 function findOwner(change: ReviewedChange, person: TrustedPerson): Owner {
   if (change._tag === 'LocalChange') {
-    const fromPullRequest = change.fetchedFromPullRequest || change.mergeRef?.startsWith('refs/pull/')
-    const fromOtherRemote = change.remote !== undefined && change.remote !== 'origin' && change.remote !== '.'
-    if (change.branch && !fromPullRequest && !fromOtherRemote)
+    if (!change.unknownCommit)
       return { _tag: 'You' }
-    const origin = change.branch
-      ? `The branch ${change.branch} came from ${fromPullRequest ? 'a pull request' : 'another remote'}`
-      : 'This commit is not on a local branch'
-    return { _tag: 'Other', scope: 'forks', reason: `${origin}, so it may hold someone else's code. If it is all yours, run git switch -c my-change, then try again.` }
+    const { sha, tip, foundOn } = change.unknownCommit
+    return { _tag: 'Other', scope: 'forks', reason: foundOn
+      ? `Commit ${sha.slice(0, 7)} comes from ${foundOn}, which is not your main remote. If you trust everyone who can push there, run git config --add pulldemon.mine ${foundOn}, then try again.`
+      : `Pulldemon can't tell where commit ${sha.slice(0, 7)} came from, so it may be someone else's code. If it is all yours, run git config --add pulldemon.mine ${tip}, then try again.` }
   }
 
   const { author } = change
@@ -115,16 +114,17 @@ export function decideProviderAccess({ change, person, machine }: {
   person: TrustedPerson
   machine: ReviewMachine
 }): ProviderAccess {
-  if (change._tag === 'PullRequest' && change.fork && machine.sandbox === 'none') {
-    const never = refuse('This pull request comes from a fork, so it needs the sandbox. Run the review again without --unsafe-no-sandbox.')
-    return { planLogin: never, apiKey: never, localModel: never }
-  }
   const owner = findOwner(change, person)
+  if (owner._tag === 'Other' && machine.sandbox === 'none') {
+    const isPullRequest = change._tag === 'PullRequest'
+    const never = refuse(`Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason}${isPullRequest ? ' Run the review again without --unsafe-no-sandbox.' : ''}`)
+    return { planLogin: never, apiKey: never, localModel: isPullRequest && change.fork ? never : ALLOWED }
+  }
   return {
     planLogin: decidePlanLogin(change, machine, owner),
     apiKey: owner._tag === 'You' || person.allowKeyFor.includes(owner.scope)
       ? ALLOWED
-      : refuse(`An API key reviews changes from ${owner.scope} only after you turn it on. Add "allowKeyFor: [${owner.scope}]" to ${person.profilePath}.`),
+      : { _tag: 'Refused', reason: owner.reason, setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
     localModel: ALLOWED,
   }
 }

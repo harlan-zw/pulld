@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { docLinks, repositoryUrl } from '~/site'
-import ReviewFeedback from './_ReviewFeedback.vue'
 
 const slug = useRoute('docs-slug').params.slug
 const path = `/docs/${slug}`
@@ -37,7 +36,6 @@ const next = docLinks[index + 1]
       <article class="pulld-prose">
         <ContentRenderer v-if="page" :value="page" />
       </article>
-      <ReviewFeedback v-if="slug === 'first-review'" class="mt-8" />
       <div class="mt-12 flex flex-wrap items-center justify-between gap-4 border-t border-ink/15 pt-5">
         <NuxtLink v-if="next" :to="next.to" class="pulld-pill-ink">
           {{ next.label }}

@@ -1,19 +1,95 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+import ReviewCommand from './_ReviewCommand.vue'
+
+const openFaq = ref<number | null>(0)
+
+const faqItems = [
+  {
+    q: 'What can my provider and the relay see?',
+    a: 'Local reviews send your diff and review context to your provider without using a relay. In GitHub Actions, PULLD_PUBLIC_KEY encrypts the repository snapshot, and the relay cannot read it. The relay can read the rest of the job: the prompt, log lines, findings and proposed patches, which contain code. A GitHub App relay can also read webhook diffs.',
+  },
+  {
+    q: 'Are external fork pull requests safe to review?',
+    a: 'Review-only setup skips fork pull requests. The separate fork review workflow uses untrusted mode and reads policy from the base branch.',
+  },
+  {
+    q: 'What happens when a provider hits a rate limit or my laptop sleeps?',
+    a: 'Pulldemon can switch to another configured provider after a rate limit. If your machine sleeps, a review may time out. Check the daemon and retry when it reconnects.',
+  },
+  {
+    q: 'How do I run Pulldemon as a background service?',
+    a: 'After login and setup, run npx pulldemon service install. It sets up a systemd user service on Linux. Macs are not supported yet, and Windows has no native installer.',
+  },
+]
+</script>
+
 <template>
-  <section class="pulld-band-chalk !pb-0">
-    <div class="pulld-wrap flex flex-col items-center gap-8 text-center">
-      <h2 class="pulld-poster-word text-[clamp(2.7rem,8.4vw,6.8rem)] text-ink">
-        Own your PR reviewer.
-      </h2>
-      <CommandLine />
-      <img
-        src="/brand/state-verified-blend.webp"
-        alt=""
-        width="428"
-        height="358"
-        loading="lazy"
-        decoding="async"
-        class="pulld-mascot-melt -mb-3 w-64 select-none sm:w-76"
-      >
-    </div>
-  </section>
+  <div>
+    <section class="pulld-band-chalk !pb-0">
+      <div class="pulld-wrap space-y-16">
+        <div class="max-w-3xl mx-auto divide-y divide-ink/12 border-y border-ink/12">
+          <div v-for="(item, idx) in faqItems" :key="item.q">
+            <button
+              type="button"
+              class="w-full min-h-14 flex items-center justify-between gap-4 py-4.5 text-left text-base font-bold text-ink cursor-pointer hover:text-vermilion-aa transition-colors"
+              :aria-expanded="openFaq === idx"
+              :aria-controls="`faq-panel-${idx}`"
+              @click="openFaq = openFaq === idx ? null : idx"
+            >
+              <span>{{ item.q }}</span>
+              <span
+                class="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-ink/20 font-mono text-sm text-ink/75"
+                aria-hidden="true"
+              >
+                {{ openFaq === idx ? '−' : '+' }}
+              </span>
+            </button>
+            <p
+              v-if="openFaq === idx"
+              :id="`faq-panel-${idx}`"
+              class="pb-5 pr-10 text-[15px] leading-relaxed text-ink/75"
+            >
+              {{ item.a }}
+            </p>
+          </div>
+        </div>
+
+        <div class="pt-4 text-center flex flex-col items-center gap-6">
+          <h2 class="pulld-poster-word text-[clamp(2.9rem,7.6vw,6.1rem)] text-ink">
+            PULL CLEAN. SHIP SAFE.
+          </h2>
+
+          <div class="flex flex-wrap items-center justify-center gap-3">
+            <a
+              href="https://github.com/harlan-zw/pulld"
+              target="_blank"
+              rel="noopener"
+              class="pulld-pill-ink"
+            >
+              <UIcon name="i-simple-icons-github" class="size-4" aria-hidden="true" />
+              View on GitHub
+            </a>
+
+            <ReviewCommand />
+          </div>
+
+          <!-- Unboxed mascot studio photo melted seamlessly into Warm Chalk -->
+          <div class="mt-2 w-64 sm:w-76 -mb-3 select-none pointer-events-none" aria-hidden="true">
+            <img
+              src="/brand/state-verified-blend.webp"
+              alt=""
+              width="428"
+              height="358"
+              loading="lazy"
+              decoding="async"
+              class="w-full h-auto block pulld-mascot-melt"
+            >
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <SiteFooter />
+  </div>
 </template>
