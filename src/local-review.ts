@@ -2043,7 +2043,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         trustTier: 'untrusted',
         round,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        systemPrompt: buildDriverSystemPrompt(job),
+        // The first prompt can ask for a classification, so it must also show its shape. The security turn asks for none.
+        systemPrompt: buildDriverSystemPrompt(job, undefined, round === 1 && effectiveClassifierMode ? { classifierMode: effectiveClassifierMode } : {}),
         userPrompt: job.prompt,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
