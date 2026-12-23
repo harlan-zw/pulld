@@ -6,7 +6,7 @@ const root = join(import.meta.dirname, '..')
 const publicText = [
   'README.md',
   'COMPLIANCE.md',
-  ...['docs', 'website/app'].flatMap(folder => readdirSync(join(root, folder), { recursive: true, encoding: 'utf8' })
+  ...['docs', 'website/app', 'website/content'].flatMap(folder => readdirSync(join(root, folder), { recursive: true, encoding: 'utf8' })
     .filter(file => /\.(?:md|vue|ts)$/.test(file))
     .map(file => join(folder, file))),
 ]
