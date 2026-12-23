@@ -1129,8 +1129,8 @@ describe('cli onboard command', () => {
       },
     )
     expect(failCode).toBe(1)
-    expect(errOut).toContain('No OS sandbox is available')
-    expect(errOut).toContain('--unsafe-no-sandbox')
+    expect(errOut).toContain('No OS sandbox is available. Run "pulldemon doctor"')
+    expect(errOut).not.toContain('unsafe')
 
     let dockerErr = ''
     const dockerNoImageCode = await runCli(

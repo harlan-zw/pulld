@@ -37,6 +37,7 @@ import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
+import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
@@ -466,6 +467,9 @@ export interface DetectSandboxBackendOptions {
   requiredBinaries?: readonly string[]
 }
 
+/** The smallest sandbox. A machine that starts it can start the real one. */
+export const BWRAP_PROBE_ARGS = ['--unshare-pid', '--ro-bind', '/', '/', 'true']
+
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
     execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
@@ -499,7 +503,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Bubblewrap runs only on Linux. On macOS, pass --sandbox seatbelt or --sandbox docker.',
       })
     }
-    if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+    if (probe('bwrap', BWRAP_PROBE_ARGS))
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
@@ -556,7 +560,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   }
 
   // requested === 'auto': prefer a working per-job OS sandbox before outer-sandbox fallback.
-  if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+  if (platform === 'linux' && probe('bwrap', BWRAP_PROBE_ARGS))
     return ok('bwrap')
 
   if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
@@ -567,7 +571,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
 
   return err({
     _tag: 'Configuration',
-    message: 'No OS sandbox is available. On Linux, install bubblewrap; on macOS, enable sandbox-exec; or pass --sandbox docker. For local testing only, pass --unsafe-no-sandbox.',
+    message: 'No OS sandbox is available. Run "pulldemon doctor" to see why, and how to fix it. You can also pass --sandbox docker.',
   })
 }
 
@@ -999,8 +1003,6 @@ export function seatbeltTrustTiers(agent: AgentBackend): TrustTier[] {
       return []
   }
 }
-
-export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
 
 /**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.
@@ -1987,8 +1989,22 @@ async function removeInstructionImports(workspaceDir: string, folder = ''): Prom
   }
 }
 
+/** Codex reads files with shell commands, so it cannot run without a shell. */
+export function alwaysHasShell(id: AgentBackend): boolean {
+  return id === 'codex'
+}
+
+/**
+ * How far to trust the agent, which is not the same as the change. A review only reads, so its agent gets no shell,
+ * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.
+ */
+export function resolveAgentTrustTier(job: JobSpec): TrustTier {
+  const isReview = job.trigger === 'pr_review' || (job.allowedOutputs.includes('post_review') && !job.allowedOutputs.includes('propose_patch'))
+  return !isReview && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
+}
+
 /** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
-export function isPullRequestReview(job: JobSpec): boolean {
+function isPullRequestReview(job: JobSpec): boolean {
   return job.repo.prNumber !== undefined && (job.trustTier === 'untrusted' || job.allowedOutputs.includes('post_review'))
 }
 
@@ -2153,7 +2169,7 @@ export async function prepareJobSandbox(
       message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
     })
   }
-  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(options.job.trustTier)) {
+  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(resolveAgentTrustTier(options.job))) {
     return err({
       _tag: 'Configuration',
       message: `On a Mac, Pulldemon starts only agents that have no shell in this job, because ${SEATBELT_SHELL_REASON} For this job, pass --sandbox docker.`,
@@ -2327,7 +2343,7 @@ export async function prepareJobSandbox(
     await chmod(guardScriptPath, 0o755)
 
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`
-    const mcps = resolveRepoMcps(options.profile, repoFullName, options.job.trustTier, laneProfile.allowMcps)
+    const mcps = resolveRepoMcps(options.profile, repoFullName, resolveAgentTrustTier(options.job), laneProfile.allowMcps)
     const mcpConfigPath = join(agentConfigDir, 'mcp.json')
     await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
     await chmod(mcpConfigPath, 0o600)
@@ -2354,7 +2370,7 @@ export async function prepareJobSandbox(
       await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
       const seatbeltProfilePath = join(agentConfigDir, 'seatbelt.sb')
       const hostStringEnv: Record<string, string> = {}
-      for (const [k, v] of Object.entries(process.env)) {
+      for (const [k, v] of Object.entries(options.hostEnv ?? process.env)) {
         if (v !== undefined)
           hostStringEnv[k] = v
       }
