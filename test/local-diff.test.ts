@@ -65,7 +65,7 @@ describe('the diff of a local review', () => {
   it.each(['committed', 'uncommitted'])('is the same with any Git settings of the machine (%s change)', async (state) => {
     const { root, cwd, git, write } = await repository()
     const lines = Array.from({ length: 40 }, (_, index) => `export const value${index} = ${index}\n`)
-    await write({ 'src/money.ts': lines.join(''), 'src/old-name.ts': lines.join('// kept\n'), 'docs/größe.md': 'old\n', '.gitattributes': '*.ts diff=code\n' })
+    await write({ 'src/money.ts': lines.join(''), 'src/old-name.ts': lines.join('// kept\n'), 'docs/größe.md': 'old\n', 'src/order.ts': 'b\nd\nd\na\nc\nb\n', 'src/list.ts': '// note\nfoo() {\n  1\n}\n', '.gitattributes': '*.ts diff=code\n' })
     // An empty folder stands for a submodule that is not checked out.
     await mkdir(join(cwd, 'vendor/library'), { recursive: true })
     git('add', '-A')
@@ -73,7 +73,7 @@ describe('the diff of a local review', () => {
     git('commit', '-qm', 'chore: start')
     git('switch', '-qc', 'feature')
     git('mv', 'src/old-name.ts', 'src/new-name.ts')
-    await write({ 'src/money.ts': lines.join('').replace('value20 = 20', 'value20 = 0').replace('value30 = 30', 'value30 = 0'), 'docs/größe.md': 'new\n' })
+    await write({ 'src/money.ts': lines.join('').replace('value20 = 20', 'value20 = 0').replace('value30 = 30', 'value30 = 0'), 'docs/größe.md': 'new\n', 'src/order.ts': 'a\na\nb\na\nb\nc\n', 'src/list.ts': '// note\nbar() {\n  1\n}\n\n// note\nfoo() {\n  1\n}\n' })
     git('add', '-A')
     git('update-index', '--add', '--cacheinfo', `160000,${'2'.repeat(40)},vendor/library`)
     if (state === 'committed')
@@ -96,6 +96,9 @@ describe('the diff of a local review', () => {
   renames = false
   context = 0
   interHunkContext = 9
+  algorithm = patience
+  indentHeuristic = false
+  suppressBlankEmpty = true
   orderFile = ${join(root, 'order')}
   external = false
 [diff "code"]

@@ -16,6 +16,8 @@ export const GIT_DIFF_NAMES = [
   'core.abbrev=auto',
   '-c',
   'core.attributesFile=/dev/null',
+  '-c',
+  'diff.suppressBlankEmpty=false',
   'diff',
   '--no-color',
   '--no-ext-diff',
@@ -26,6 +28,8 @@ export const GIT_DIFF_NAMES = [
   '--submodule=short',
   '--ignore-submodules=none',
   '--find-renames',
+  '--diff-algorithm=default',
+  '--indent-heuristic',
   '-O/dev/null',
 ] as const
 
