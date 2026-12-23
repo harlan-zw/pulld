@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { createCodexDriver } from '../src/drivers/codex.ts'
 import { runDoctor, runLocalReview } from '../src/index.ts'
+import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 
 const canRunBwrap = spawnSync('bwrap', ['--unshare-net', '--ro-bind', '/', '/', 'true']).status === 0
 const realCodex = process.env.PULLD_TEST_CODEX ?? spawnSync('sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim()
@@ -188,6 +189,56 @@ esac
     execFileSync('git', ['-C', cwd, 'add', '.pulld.yaml'])
     execFileSync('git', ['-C', cwd, '-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', 'commit', '-qm', 'config', '--', '.pulld.yaml'])
     expect(await run({ driver: undefined, env: { ...env, ...model } })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
+  })
+
+  // Both logins cost nothing more, but each sends the code to another company.
+  it.skipIf(!canRunBwrap).each([
+    ['is signed out', undefined, 'exit 0', 'Claude Code is not signed in.', 'claude auth login'],
+    ['is too old', 'fixture', '[ "$1" = --version ] && echo "2.0.1 (Claude Code)" || { echo "error: unknown command" >&2; exit 1; }', 'Your Claude Code is too old to say if you are signed in.', 'claude update'],
+    ['cannot start', 'fixture', 'exit 126', 'Claude Code cannot start. Install it again.', 'curl -fsSL https://claude.ai/install.sh | bash'],
+  ])('stops when Claude Code is installed but %s, and starts only when you name Codex', async (_name, login, program, cause, fix) => {
+    const { home, cwd, env, run } = await signedIn()
+    await writeFile(join(home, 'bin/claude'), `#!/bin/sh\n${program}\n`, { mode: 0o755 })
+    if (login) {
+      await mkdir(join(home, '.claude'))
+      await writeFile(join(home, '.claude/.credentials.json'), login, { mode: 0o600 })
+    }
+    const message = [
+      `Can't review yet. ${cause}`,
+      `Run this, then try again:\n  ${fix}`,
+      'To use your ChatGPT login instead, run:\n  npx pulldemon review --base main --driver codex\nYour code then goes to OpenAI, on your own plan.',
+      'No code was sent. No files changed.',
+    ].join('\n\n')
+    for (const driver of [undefined, 'claude'])
+      expect(await run({ driver })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message } })
+    // A script cannot choose either, so it stops with the same words.
+    const printed: string[] = []
+    const print = (text: string) => printed.push(text)
+    expect(await runCli(['review', '--base', 'main', '--json'], { cwd, env, stdout: print, stderr: print })).toBe(1)
+    expect(printed.map(text => JSON.parse(text))).toEqual([{ _tag: 'Err', error: { _tag: 'Configuration', message } }])
+    expect(existsSync(join(home, 'exec-args'))).toBe(false)
+    const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: cause, remedy: expect.stringContaining(`\n  ${fix}\n\nTo use your ChatGPT login instead, run:\n  npx pulldemon review --driver codex\n`) })
+    // The person's own order puts Codex first, so this is their choice.
+    for (const choice of [{ driver: 'codex' }, { driver: undefined, profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex', 'claude'] } }])
+      expect(await run(choice)).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
+  })
+
+  it.skipIf(!canRunBwrap)('says that your code goes to OpenAI before it starts, when Claude Code is not installed', async () => {
+    const { home, cwd, env } = await signedIn()
+    const notice = 'Claude Code is not installed, so Codex does the review. Your code then goes to OpenAI, on your own plan.'
+    const readStderr = async (...args: string[]) => {
+      await rm(join(home, 'exec-args'), { force: true })
+      const lines: string[] = []
+      const stderr = (line: string) => lines.push(existsSync(join(home, 'exec-args')) ? `after the start: ${line}` : line)
+      expect(await runCli(['review', '--base', 'main', ...args], { cwd, env, stdout: () => {}, stderr })).toBe(0)
+      return lines
+    }
+    expect(await readStderr()).toEqual([`${notice}\n`, expect.stringMatching(/^Reviewing 1 changed file with Codex\./)])
+    expect(await readStderr('--json')).toEqual([`${notice}\n`])
+    expect(await readStderr('--driver', 'codex')).toEqual([expect.stringMatching(/^Reviewing/)])
+    const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'pass', detail: `Local review will use codex. ${notice}` })
   })
 
   it('names the sign-in command when nobody is signed in', async () => {
