@@ -38,11 +38,14 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     const quote = finding.path && finding.line ? lines.get(finding.path)?.lines.find(line => line.kind !== 'removed' && line.newLine === finding.line)?.text.trim() : undefined
     return quote ? { ...finding, quote } : finding
   }
-  const listed = open.filter(isListedFollowUpFinding)
+  const listed = open.filter(finding => !isBlockingFinding(finding)).toSorted((a, b) => Number(isListedFollowUpFinding(b)) - Number(isListedFollowUpFinding(a)))
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
   const doubt = doubtAbout(review, open.some(isBlockingFinding))
-  const change = describesChange(review.body) && !repeatsTitle(review.body, input.title ?? '') ? review.body.trim() : undefined
+  const said = review.body.trim()
+  const listsNothing = !open.some(finding => isBlockingFinding(finding) || serious(finding))
+  const words = SAYS_OTHERWISE.test(said) || (listsNothing && NAMES_RESULT.test(said) && !IS_CLEAN.test(said)) ? said : undefined
+  const change = said && !words && !NAMES_RESULT.test(said) && !repeatsTitle(said, input.title ?? '') ? said : undefined
   const read = fileToRead(diffText)
   return {
     ...(input.repository ? { repository: input.repository } : {}),
@@ -55,6 +58,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(read ? { read } : {}),
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
+    ...(words ? { words } : {}),
     files: input.files,
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.built?.length ? { built: input.built } : {}),
@@ -78,10 +82,11 @@ function doubtAbout(review: Review, hasProblems: boolean): string | undefined {
 }
 
 /** Some reviewers put their result here instead. The first line of the comment says that already. */
-function describesChange(body: string): boolean {
-  const result = /^(?:no|one|two|three|several|\d+) (?:.+ )?(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before merg(?:e|ing)|looks (?:good|clean|fine))\b/i
-  return body.trim() !== '' && !result.test(body.trim())
-}
+const NAMES_RESULT = /^(?:no|one|two|three|several|\d+) (?:.+ )?(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before (?:you |the )?merg(?:e|ing)|looks (?:good|clean|fine))\b/i
+/** One sentence that only says that nothing was found. */
+const IS_CLEAN = /^(?:no (?:\w+ ){0,2}(?:findings?|issues?|problems?|blockers?|defects?)\b|lgtm\b|looks (?:good|clean|fine)\b)(?!.+\b(?:but|except|however|not|cannot)\b)[^.!]*[.!]?$/i
+/** A part that nobody read, or a fault that is missing in the list. A person must see these words under every result. */
+const SAYS_OTHERWISE = /\b(?:I|we|it) (?:could not|couldn't|did not|didn't|cannot|can't|was not able|were not able|was unable|were unable)\b|\bnot (?:reviewed|checked|read|opened)\b|\bfix (?:it|this|them)\b|\bopen to\b.+\b(?:injection|attacks?)\b|\b(?:is|are) (?:vulnerable|unsafe|insecure)\b/i
 
 /** Words that carry meaning, without endings, so that "runs exports" and "run export" are the same. */
 function stems(text: string): Set<string> {

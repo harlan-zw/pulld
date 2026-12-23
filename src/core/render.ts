@@ -1,7 +1,7 @@
 import type { ReviewFindingProposal } from '../protocol.ts'
 import type { StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
-import { commitLink, describeLostBlockers, escapeBlockStart, findingLocation, GITHUB_BODY_LIMIT, plural, UPDATE_HINT } from '../review-format.ts'
+import { commitLink, describeLostBlockers, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, plural, UPDATE_HINT } from '../review-format.ts'
 
 /** What a person needs to know. No score, no setting and no inside word goes in here. */
 export interface ReviewReport {
@@ -23,6 +23,8 @@ export interface ReviewReport {
   doubt?: string
   /** What the pull request does, in the words of the reviewer. */
   change?: string
+  /** Words of the reviewer that say more than its list. Nothing may claim a clean result over them. */
+  words?: string
   files: number
   /** Changed files that nobody can read as text, such as an image. */
   unreadable?: readonly string[]
@@ -81,7 +83,14 @@ export function reviewOutcome(report: ReviewReport): ReviewOutcome {
 
 /** Something in the change itself, apart from its checks. */
 function needsLook(report: ReviewReport): boolean {
-  return Boolean(report.read || report.doubt || report.lostAnswer) || report.possible.length > 0 || uncheckedCount(report) > 0 || Boolean(report.built?.length)
+  return Boolean(report.read || report.doubt || report.lostAnswer || report.words) || needsEyes(report).length > 0 || report.possible.length > 0 || uncheckedCount(report) > 0 || Boolean(report.built?.length)
+}
+
+const MEDIA = /\.(?:avif|bmp|eot|gif|ico|jpe?g|mp3|mp4|otf|pdf|png|svgz?|ttf|webm|webp|woff2?)$/i
+
+/** Files that only a person can judge. A picture beside code is fine, a program is not. */
+function needsEyes({ files, unreadable = [], built = [] }: ReviewReport): readonly string[] {
+  return files > 0 && unreadable.length + built.length >= files ? unreadable : unreadable.filter(path => !MEDIA.test(path))
 }
 
 function uncheckedCount(report: ReviewReport): number {
@@ -113,6 +122,11 @@ function brief(text: string, words = 45, sentences = 3): string {
   return kept
 }
 
+/** A small finding. An unsure one stays in the list, so the count is true. */
+export function noteText({ summary, confidence }: Pick<ReviewFindingProposal, 'summary' | 'confidence'>): string {
+  return `${sentence(summary)}${confidence < FOLLOW_UP_CONFIDENCE_FLOOR ? ' The reviewer is not sure.' : ''}`
+}
+
 function location(report: ReviewReport, finding: Pick<ReviewFindingProposal, 'path' | 'line' | 'side'>): string {
   const link = findingLocation(report.repository, report.headSha, finding.path, finding.line, finding.side)
   return link ? ` See ${link}.` : ''
@@ -130,14 +144,21 @@ export function reviewHeadline(report: ReviewReport): string {
     return 'Please check that you want this change.'
   if (report.possible.length > 0)
     return `Please check ${plural(report.possible.length, 'possible problem')}.`
+  if (report.words)
+    return 'Please read what the reviewer wrote. It listed no problem.'
   const unchecked = uncheckedCount(report)
   if (unchecked > 0)
     return `Please check ${(report.lostBlockers ?? 0) > 1 ? 'the earlier problems' : plural(unchecked, 'earlier problem')}.`
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
+  const eyes = needsEyes(report)
+  if (eyes.length > 0) {
+    const nothingElse = eyes.length + (report.built?.length ?? 0) >= report.files
+    return `Please check ${eyes.length === 1 ? `\`${eyes[0]!.replaceAll('`', '')}\`` : plural(eyes.length, 'file')} yourself. ${nothingElse ? 'There was no text to read.' : fixed ? 'The earlier problem is fixed.' : 'No problems found in the rest.'}`
+  }
   if (report.built?.length)
-    return `Please check that ${report.built.length === 1 ? `\`${report.built[0]!.replaceAll('`', '')}\` matches` : `the ${report.built.length} built files match`} the code. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
+    return `Please check that ${report.built.length === 1 ? `\`${report.built[0]!.replaceAll('`', '')}\` matches` : `the ${report.built.length} built files match`} the code. ${fixed ? 'The earlier problem is fixed.' : 'No problems found in the rest.'}`
   const result = fixed ? 'No problems left' : 'No problems found'
   if (report.checks?.state === 'failed')
     return `${result}, but a check failed.`
@@ -186,7 +207,7 @@ export function describeCoverage(report: ReviewReport, at?: string): string {
       ? `Read only the changed lines of ${plural(files, 'file')}${at ?? ''}.`
       : unreadable.length > 0
         ? `Read ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
-        : at === undefined ? 'Read your uncommitted changes.' : `Read ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
+        : at === undefined ? 'Read your uncommitted changes.' : `${report.words ? 'The reviewer got' : 'Read'} ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
   const left = [...partial?.omittedFiles ?? [], ...unreadable]
   const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
   return [
@@ -231,14 +252,14 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const change = report.change ? brief(report.change, 35, 2) : ''
   // Next to a real problem, an uncertain one is only a note. It must still show.
   const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
-  const fileFirst = outcome === 'look' && !report.lostAnswer && !report.doubt && report.possible.length === 0 && uncheckedCount(report) === 0
+  const fileFirst = outcome === 'look' && !report.lostAnswer && !report.doubt && !report.words && report.possible.length === 0 && uncheckedCount(report) === 0
   const readLine = !report.read || outcome === 'problems'
     ? ''
     : fileFirst ? report.read.reason : `Please also read ${readLink(report)}. ${report.read.reason}`
 
   const render = (problems: number, notes: number): string => {
     const noteLines = [
-      ...listed.slice(0, notes).map(note => `- ${sentence(note.summary)}${location(report, note)}`),
+      ...listed.slice(0, notes).map(note => `- ${noteText(note)}${location(report, note)}`),
       ...oldNotes.slice(0, notes).map(note => `- ${note.state === 'fixed' ? fixedLine(note) : `${note.state === 'not raised' ? 'Not raised again' : 'Not checked on this commit'}: ${sentence(note.summary)}`}`),
     ]
     const left = report.problems.length - Math.min(problems, report.problems.length)
@@ -248,6 +269,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
       describeLostAnswer(report),
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
+      report.words && `**The reviewer wrote:** ${brief(report.words, 80, 5)}`,
       ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.lostBlockers && describeLostBlockers(report.lostBlockers),

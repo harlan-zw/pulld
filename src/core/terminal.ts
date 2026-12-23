@@ -1,7 +1,7 @@
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { plural } from '../review-format.ts'
 import { plainText } from '../terminal-text.ts'
-import { describeCoverage, describeFailedCheck, describeLostAnswer, reviewHeadline, reviewOutcome } from './render.ts'
+import { describeCoverage, describeFailedCheck, describeLostAnswer, noteText, reviewHeadline, reviewOutcome } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -96,12 +96,13 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
     report.lostAnswer && wrap(describeLostAnswer(report)),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
+    report.words && wrap(`The reviewer wrote: ${sentence(report.words)}`),
     ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
-    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.lostAnswer && !report.doubt && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
+    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.lostAnswer && !report.doubt && !report.words && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
     report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
     report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
-    optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),
+    optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${noteText(finding)}`, '    ', '  '))].join('\n'),
     [
       noTest && 'You changed code but no test file.',
       wrap(describeCoverage(report, where)),

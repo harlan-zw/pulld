@@ -179,7 +179,7 @@ describe('the diff of review --pr', () => {
     const { patch, review: result } = await reviewPullRequest({ 'dist/action.mjs': '+minified()\n', 'src/money.ts': money })
     expect(patch).not.toContain('minified()')
     expect(result.outcome).toBe('look')
-    expect(result.renderedMarkdown).toContain('**Please check that `dist/action.mjs` matches the code. No problems found.**')
+    expect(result.renderedMarkdown).toContain('**Please check that `dist/action.mjs` matches the code. No problems found in the rest.**')
     expect(result.renderedMarkdown).toContain('Not read: `dist/action.mjs`. Pulldemon does not read built files.')
   })
 
