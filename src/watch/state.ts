@@ -66,6 +66,8 @@ export interface WatchState {
 
 const MAX_CLOSED_RECORDS = 10
 export const MAX_ATTEMPTS = 3
+/** Agents push many times in a row. One review for the last push saves the person's plan. */
+export const QUIET_MS = 90_000
 
 export function localDate(at: number): string {
   const day = new Date(at)
@@ -83,7 +85,7 @@ export function createWatchState(repositories: readonly string[], dailyLimit: nu
   }
 }
 
-/** Continues from the last run. A review that was running when the process died starts again. */
+/** Continues from the last run. A review that was running when the process died starts again at once. */
 export function resumeWatchState(saved: WatchState, repositories: readonly string[], dailyLimit: number, now: number): WatchState {
   const { pause, today } = saved
   return {
@@ -98,11 +100,11 @@ export function resumeWatchState(saved: WatchState, repositories: readonly strin
         if (progress._tag === 'Reviewing') {
           return attempts >= MAX_ATTEMPTS
             ? { ...pullRequest, progress: { _tag: 'NotReviewed', cause: 'interrupted', at: now, reason: `Pulldemon stopped ${attempts} times during this review.` } }
-            : { ...pullRequest, progress: { _tag: 'Waiting', pushedAt: progress.startedAt } }
+            : { ...pullRequest, progress: { _tag: 'Waiting', pushedAt: now - QUIET_MS } }
         }
         // The person may have fixed the cause, so a restart tries a failed review again.
         if (progress._tag === 'NotReviewed' && progress.cause === 'failed')
-          return { ...pullRequest, attempts: 0, progress: { _tag: 'Waiting', pushedAt: progress.at } }
+          return { ...pullRequest, attempts: 0, progress: { _tag: 'Waiting', pushedAt: now - QUIET_MS } }
         return pullRequest
       }),
   }
