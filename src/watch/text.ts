@@ -66,9 +66,11 @@ function describeResult(result: ReviewResult, when?: string): string {
   }
 }
 
+const isSilent = (repository: string, state: WatchState): boolean => state.repositories.some(item => item.name === repository && item.problem)
+
 /** What keeps every review of this repo from starting now, or undefined when nothing does. */
 function describeBlock(repository: string, state: WatchState, now: number): string | undefined {
-  if (state.repositories.some(item => item.name === repository && item.problem))
+  if (isSilent(repository, state))
     return 'Waiting for GitHub to answer.'
   if (state.pause && state.pause.until > now) {
     const { kind, reason } = state.pause
@@ -91,7 +93,7 @@ function describeTurn(entry: WatchedPullRequest, state: WatchState, now: number,
   if (running)
     return `Waiting for the review of ${running.repository === entry.repository ? '' : `${running.repository} `}#${running.number} to finish.`
   const left = (dueAt(entry) ?? now) - now
-  const ahead = state.pullRequests.filter(item => item !== entry && (dueAt(item) ?? Infinity) <= now && (left > 0 || compareTurns(item, entry) < 0)).length
+  const ahead = state.pullRequests.filter(item => item !== entry && !isSilent(item.repository, state) && (dueAt(item) ?? Infinity) <= now && (left > 0 || compareTurns(item, entry) < 0)).length
   if (inLog && (ahead > 0 || left <= 0))
     return 'Its review is in line.'
   if (ahead > 0)
@@ -116,6 +118,8 @@ function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: {
       return `Not reviewed yet. ${sentence(progress.reason)}${live ? ` ${next}` : ''}`
     }
     case 'Unposted':
+      if (live && isSilent(entry.repository, state))
+        return 'Reviewed, but the comment is not on GitHub yet. Waiting for GitHub to answer.'
       return `Reviewed, but the comment is not on GitHub yet. ${sentence(progress.reason)}${live ? ` Next try ${progress.retryAt > now ? `at ${formatTime(progress.retryAt, now)}` : 'within a minute'}.` : ''}`
     case 'Reviewed':
       return `${describeResult(progress.result, ago(progress.at, now))}${progress.commentUrl ? '' : ' It closed before the comment was posted.'}`
