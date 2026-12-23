@@ -17,6 +17,8 @@ import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitS
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
+import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { rewordVisibleText } from './fixtures/reworded.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -1371,7 +1373,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         return new Response(JSON.stringify([{
           id: 9001,
           user: { login: 'pulld-app[bot]' },
-          body: `<!-- pulld:overview:pr-88 -->\n<!-- pulld:reviewed-sha:${'d'.repeat(40)} -->\n<!-- pulld:reviewed-base-sha:${'b'.repeat(40)} -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready**`,
+          // The label must follow the stored result, not the words. PR 55 below covers an older comment.
+          body: rewordVisibleText(renderCanonicalReviewComment({ prNumber: 88, headSha: 'd'.repeat(40), reviewedBaseSha: 'b'.repeat(40), baseRef: 'main', findings: [] })),
         }]), { status: 200 })
       }
       if (method === 'DELETE' && url.pathname.includes('/issues/88/labels/')) {

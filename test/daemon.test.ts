@@ -3299,6 +3299,48 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it('adds a missing patch without going back to the raw review', async () => {
+    const sockets: MockWebSocket[] = []
+    const review = { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'Wrong greeting', proof: 'It says bye.', severity: 'low', confidence: 70, path: 'hello.ts', line: 1, quote: 'export' }] }
+    const patch = { type: 'propose_patch', title: 'Fix greeting', body: 'Says hello.' }
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        await writeFile(join(ctx.sandbox.workspaceDir, 'hello.ts'), 'export const greeting = "hello"\n', 'utf8')
+        return ok({ proposals: [], finalText: ['```pulld-proposals', JSON.stringify({ proposals: [review, patch] }), '```'].join('\n') })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-reparse',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      sandboxBackend: 'bwrap',
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ allowedOutputs: ['post_review', 'propose_patch'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      const proposals = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === 'job.proposal' ? [f.event.proposal] : [])
+      expect(proposals).toMatchObject([{ type: 'post_review' }, { type: 'propose_patch', title: 'Fix greeting', diff: expect.stringContaining('+export const greeting') }])
+      // The quote is gone after the first check of the review. The raw answer still has it.
+      expect(JSON.stringify(proposals[0])).not.toContain('quote')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('auto-captures workspaceDiff from external sealed baseline git edits, logs rejectedReasons on partial rejection, and gates job.round_ready on relay capability', async () => {
     const sockets: MockWebSocket[] = []
 
