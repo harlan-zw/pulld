@@ -2,10 +2,11 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
+import { asksForClassification, outputFormat } from '../output-format.ts'
 import { extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
-import { asksForClassification, parseProposalsJsonWithRecovery, reviewFormat, splitProposalFences } from '../review-answer.ts'
+import { parseProposalsJsonWithRecovery, splitProposalFences } from '../review-answer.ts'
 import { repairReviewFindings } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
@@ -36,22 +37,6 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
     PULLD_TOOL_TOKEN: ctx.toolBroker.token,
     PULLD_ALLOWED_TOOLS: allowedTools.join(','),
   }
-}
-
-const OUTPUT_SCHEMAS: Record<Exclude<SafeOutputType, 'post_review'>, string> = {
-  comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
-  reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
-  set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
-  propose_patch: [
-    'To update an open pull request, name it and no base: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","targetPrNumber":<int>}',
-    '  To open a new pull request, use this form instead: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional branch>","baseBranch":"<parent-branch>","draft":false}',
-  ].join('\n'),
-  create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
-  upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',
-  enable_auto_merge: '{"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}',
-  triage_issue: '{"type":"triage_issue","issueNumber":<int>,"outcome":"ready"|"needs_info"|"needs_spec"|"duplicate","duplicateOf":<optional int>,"worth":<0-5>,"ease":<0-5>,"summary":"<optional summary>","questions":["<optional question>"],"plan":"<optional markdown plan>","labels":["<optional label>"],"showImplementCheckbox":false}',
-  update_pr: '{"type":"update_pr","prNumber":<int>,"title":"<optional single-line title>","body":"<optional markdown body>"}',
-  report_harness_issue: '{"type":"report_harness_issue","category":"missing_file"|"tool_failure"|"credential"|"sandbox"|"config"|"other","summary":"<name what is broken>","details":"<optional diagnostic details; never include secret values or raw credentials>"}',
 }
 
 function formatToolArgTypePlaceholder(spec: ToolArgSpec): string {
@@ -105,7 +90,7 @@ export function buildDriverSystemPrompt(
   const schemaTypes: SafeOutputType[] = allowed.includes('report_harness_issue')
     ? allowed
     : [...allowed, 'report_harness_issue']
-  const schemaLines = schemaTypes.map(type => `- ${type}: ${type === 'post_review' ? reviewFormat(classifierActive) : OUTPUT_SCHEMAS[type]}`)
+  const schemaLines = schemaTypes.map(type => outputFormat(type, classifierActive))
 
   const sections: string[] = [
     'You are running inside an isolated Pulld job sandbox.',
