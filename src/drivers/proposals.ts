@@ -2,10 +2,11 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
-import { takePartialMark } from '../partial-review.ts'
-import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from '../proposal-payload.ts'
-import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
+import { asksForClassification, outputFormat } from '../output-format.ts'
+import { extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX } from '../proposal-payload.ts'
+import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
+import { parseProposalsJsonWithRecovery, splitProposalFences } from '../review-answer.ts'
 import { repairReview } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
@@ -38,33 +39,6 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
   }
 }
 
-const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
-  comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
-  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
-  reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
-  set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
-  propose_patch: [
-    'To update an open pull request, name it and no base: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","targetPrNumber":<int>}',
-    '  To open a new pull request, use this form instead: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional branch>","baseBranch":"<parent-branch>","draft":false}',
-  ].join('\n'),
-  create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
-  upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',
-  enable_auto_merge: '{"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}',
-  triage_issue: '{"type":"triage_issue","issueNumber":<int>,"outcome":"ready"|"needs_info"|"needs_spec"|"duplicate","duplicateOf":<optional int>,"worth":<0-5>,"ease":<0-5>,"summary":"<optional summary>","questions":["<optional question>"],"plan":"<optional markdown plan>","labels":["<optional label>"],"showImplementCheckbox":false}',
-  update_pr: '{"type":"update_pr","prNumber":<int>,"title":"<optional single-line title>","body":"<optional markdown body>"}',
-  report_harness_issue: '{"type":"report_harness_issue","category":"missing_file"|"tool_failure"|"credential"|"sandbox"|"config"|"other","summary":"<name what is broken>","details":"<optional diagnostic details; never include secret values or raw credentials>"}',
-}
-
-const POST_REVIEW_SCHEMA_WITH_CLASSIFICATION = '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}'
-
-function isClassifierModeActive(
-  job: JobSpec,
-  options?: { maxToolCalls?: number, classifierMode?: ClassifierMode },
-): boolean {
-  const mode = options?.classifierMode ?? job.metadata?.classifierMode
-  return mode === 'observe' || mode === 'enforce'
-}
-
 function formatToolArgTypePlaceholder(spec: ToolArgSpec): string {
   if (spec.type === 'enum' && spec.values && spec.values.length > 0)
     return `<${spec.values.join('|')}>`
@@ -91,7 +65,7 @@ export function buildDriverSystemPrompt(
   const allowedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
   const toolDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, allowedTools, job.trustTier)
   const effectiveMaxToolCalls = options?.maxToolCalls ?? job.limits.maxToolCalls
-  const classifierActive = isClassifierModeActive(job, options)
+  const classifierActive = asksForClassification(options?.classifierMode ?? job.metadata?.classifierMode)
   const reviewPr = job.trigger === 'pr_review' && allowed.includes('post_review') ? job.repo.prNumber : undefined
   const repoFullName = `${job.repo.owner}/${job.repo.name}`
 
@@ -116,7 +90,7 @@ export function buildDriverSystemPrompt(
   const schemaTypes: SafeOutputType[] = allowed.includes('report_harness_issue')
     ? allowed
     : [...allowed, 'report_harness_issue']
-  const schemaLines = schemaTypes.map(type => `- ${type}: ${type === 'post_review' && classifierActive ? POST_REVIEW_SCHEMA_WITH_CLASSIFICATION : OUTPUT_SCHEMAS[type]}`)
+  const schemaLines = schemaTypes.map(type => outputFormat(type, classifierActive))
 
   const sections: string[] = [
     'You are running inside an isolated Pulld job sandbox.',
@@ -245,7 +219,6 @@ export type ProposalExtractionResult
     | { _tag: 'Empty', hadProposalsBlock: boolean, rejectedReasons?: string[] }
     | { _tag: 'Malformed', reason: string }
 
-const MAX_RECOVERABLE_STRAY_CLOSERS = 2
 const RAW_PROPOSALS_LINE_REGEX = /^[ \t]*\{\s*"proposals"\s*:\s*\[/m
 const WHOLE_GENERIC_FENCE_REGEX = /^(`{3,}|~{3,})(?:pulld-proposals|json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n\1[ \t]*)?$/i
 
@@ -261,228 +234,6 @@ export function containsRawProposalsPayload(text: string): boolean {
   if (fenceMatch?.[2] !== undefined && RAW_PROPOSALS_LINE_REGEX.test(fenceMatch[2].trim()))
     return true
   return false
-}
-
-/** Agents copy code with real tabs into JSON strings. JSON allows only escaped ones. */
-function escapeRawControls(raw: string): string {
-  const escapes: Record<string, string> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' }
-  return raw.replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, string => string.replace(/[\t\n\r]/g, control => escapes[control]!))
-}
-
-function stripTrailingJsonCommas(raw: string): string {
-  let out = ''
-  let inString = false
-  let escaped = false
-
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!
-    if (inString) {
-      out += ch
-      if (escaped) {
-        escaped = false
-      }
-      else if (ch === '\\') {
-        escaped = true
-      }
-      else if (ch === '"') {
-        inString = false
-      }
-      continue
-    }
-
-    if (ch === '"') {
-      inString = true
-      out += ch
-      continue
-    }
-
-    if (ch === ',') {
-      let j = i + 1
-      while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\n' || raw[j] === '\r'))
-        j++
-      if (raw[j] === '}' || raw[j] === ']')
-        continue
-    }
-
-    out += ch
-  }
-
-  return out
-}
-
-function dropStrayClosingDelimiters(raw: string, maxDrops = MAX_RECOVERABLE_STRAY_CLOSERS): string | null {
-  const stack: Array<'{' | '['> = []
-  let out = ''
-  let inString = false
-  let escaped = false
-  let drops = 0
-
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!
-    if (inString) {
-      out += ch
-      if (escaped) {
-        escaped = false
-      }
-      else if (ch === '\\') {
-        escaped = true
-      }
-      else if (ch === '"') {
-        inString = false
-      }
-      continue
-    }
-
-    if (ch === '"') {
-      inString = true
-      out += ch
-      continue
-    }
-
-    if (ch === '{' || ch === '[') {
-      stack.push(ch)
-      out += ch
-      continue
-    }
-
-    if (ch === '}' || ch === ']') {
-      const expected = ch === '}' ? '{' : '['
-      if (stack.length > 0 && stack[stack.length - 1] === expected) {
-        stack.pop()
-        out += ch
-      }
-      else {
-        drops++
-        if (drops > maxDrops)
-          return null
-      }
-      continue
-    }
-
-    out += ch
-  }
-
-  if (inString || stack.length > 0 || drops === 0)
-    return null
-
-  return out
-}
-
-function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean, extraFields: boolean } | null {
-  const trimmed = rawJson.trim()
-  if (!trimmed)
-    return null
-
-  const escaped = escapeRawControls(trimmed)
-  const withoutTrailingCommas = stripTrailingJsonCommas(escaped)
-  for (const json of [trimmed, escaped, withoutTrailingCommas, dropStrayClosingDelimiters(withoutTrailingCommas)]) {
-    const value = json === null ? null : parseJsonSafely(json)
-    if (isPlainObject(value) && Array.isArray(value.proposals)) {
-      const { proposals, ...extra } = value
-      return { proposals: value.proposals, recovered: json !== trimmed, extraFields: droppedReviewFields(extra, {}) }
-    }
-  }
-  return null
-}
-
-function splitProposalFences(text: string): { fencedBlocks: string[], outside: string } {
-  const fencedPattern = /^[ \t]*(`{3,}|~{3,})[ \t]*pulld-proposals[ \t]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim
-  const fencedBlocks: string[] = []
-  const outside = text.replace(fencedPattern, (_match, _fence, body: string) => {
-    fencedBlocks.push(body)
-    return '\n'
-  })
-  return { fencedBlocks, outside }
-}
-
-const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
-const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
-
-// Reviews of code quote code, so a brace alone proves nothing. These are the traces of review data that did not parse.
-const unquotedReviewField = /[{,\s]`?(?:proposals|findings|severity|confidence|classification|valueSignals|visionFit|scopeFit|worth|needsHuman)`?\s*:/i
-const unquotedFindingField = /[{,\s]`?(?:summary|proof|fix|path|line|event|value|type|body)`?\s*:\s*["'`]/i
-// The start of a JSON object or of a finding. An escaped quote means JSON inside a string.
-const objectStart = /\{\s*(?:\\?["'`“”‘’]|\\u|(?:summary|severity|confidence|proof)\b)/i
-
-function looksLikeReviewData(text: string): boolean {
-  return reviewField.test(text) || objectStart.test(text)
-    || (text.includes('{') && (text.includes('post_review') || unquotedReviewField.test(text) || unquotedFindingField.test(text)))
-}
-
-/** "No REQUEST_CHANGES needed" denies a veto. Any other mention can be one. */
-function statesVeto(text: string): boolean {
-  return /\bREQUEST_CHANGES\b/i.test(text.replace(/\b(?:no|not)(?: (?:a|any|need to|need for|reason to))? `?REQUEST_CHANGES\b(?!`?\s*:)/gi, ''))
-}
-
-// Review callers must see rejected proposals too. The normal publication parser
-// intentionally keeps only valid proposals from the last usable envelope.
-export function reviewCandidates(text: string, progress = false, allowPartial = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
-  // Progress can quote ordinary code. Only parse it when it resembles a verdict.
-  if (progress && !reviewSignal.test(text) && !reviewField.test(text) && !text.includes('\\u'))
-    return []
-  const reviews: Extract<SafeOutputProposal, { type: 'post_review' }>[] = []
-  const { fencedBlocks, outside } = splitProposalFences(text)
-  // Only prose may contain embedded JSON. A declared output block must parse
-  // as one complete envelope, never as a selection of its nested objects.
-  if (fencedBlocks.length > 1 || FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
-    return null
-  let sawEnvelope = false
-  let vetoed = false
-  for (const [index, block] of [...fencedBlocks, outside].entries()) {
-    const whole = parseProposalsJsonWithRecovery(block)
-    if (index < fencedBlocks.length && !whole)
-      return null
-    let cursor = 0
-    const unparsed: string[] = []
-    for (const candidate of whole ? [block] : extractBalancedJsonObjects(block)) {
-      const envelope = whole ?? parseProposalsJsonWithRecovery(candidate)
-      const start = block.indexOf(candidate, cursor)
-      unparsed.push(block.slice(cursor, start))
-      cursor = start + candidate.length
-      if (!envelope) {
-        // Keep plain JSON and code examples separate from the surrounding prose.
-        const object = parseJsonSafely(candidate)
-        if (isPlainObject(object) ? containsReviewData(object) : looksLikeReviewData(candidate))
-          return null
-        vetoed ||= !isPlainObject(object) && statesVeto(candidate)
-        continue
-      }
-      // Never infer a clean verdict from only the entries the output parser kept.
-      if (sawEnvelope || envelope.extraFields)
-        return null
-      sawEnvelope = true
-      for (const proposal of envelope.proposals) {
-        if (containsNestedProposals(proposal))
-          return null
-        if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
-          return null
-        if (proposal.type !== 'post_review') {
-          // Some other proposals have their own worth or value fields. Permit
-          // only fields their schema consumes. Patch diffs may come from disk.
-          const other = parseSafeOutputProposal(proposal)
-          if (other._tag === 'Ok' ? droppedReviewFields(proposal, other.value) : containsReviewData(proposal))
-            return null
-          continue
-        }
-        const repaired = repairReview(proposal, allowPartial)
-        const parsed = parseSafeOutputProposal(repaired)
-        if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
-          return null
-        if (droppedReviewFields(repaired, parsed.value))
-          return null
-        reviews.push(parsed.value)
-      }
-    }
-    // Finished objects were read above. What remains is prose, or data that was cut off.
-    unparsed.push(block.slice(cursor))
-    if (unparsed.some(looksLikeReviewData))
-      return null
-    vetoed ||= unparsed.some(statesVeto)
-  }
-  // Prose may explain a veto that the review states. It must not contradict the review.
-  if (vetoed && (reviews.length === 0 || reviews.some(review => (allowPartial ? takePartialMark(review).review : review).event !== 'REQUEST_CHANGES')))
-    return null
-  return reviews
 }
 
 export interface ProposalParseOptions {

@@ -2774,6 +2774,55 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it('tells the relay which jobs a Mac can run, and says why it refuses the others', async () => {
+    const sockets: MockWebSocket[] = []
+    const kinds = ['claude', 'codex', 'opencode', 'agy', 'http'] as const
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-mac',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 1 },
+      sandboxBackend: 'seatbelt',
+      drivers: kinds.map((id): AgentDriver => ({
+        id,
+        probe: async () => ({ kind: id, id, ready: true }),
+        run: async () => ok({ finalText: 'should not run', proposals: [] }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      })),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const tiers = hello?._tag === 'DaemonHello' ? Object.fromEntries(hello.drivers.map(driver => [driver.kind, driver.trustTiers])) : {}
+      expect(tiers).toEqual({ claude: [], opencode: ['untrusted'], http: ['trusted', 'untrusted'], codex: [], agy: [] })
+
+      const refused = [
+        { id: 'claude-trusted', backend: 'claude', trustTier: 'trusted' },
+        { id: 'claude-untrusted', backend: 'claude', trustTier: 'untrusted', reason: 'this service cannot use a Claude login in the macOS sandbox.' },
+        { id: 'codex-untrusted', backend: 'codex', trustTier: 'untrusted' },
+        { id: 'pinned-model', backend: 'auto', model: 'gpt-6.2-sol', trustTier: 'untrusted' },
+        { id: 'pinned-claude', backend: 'auto', model: 'claude-opus-5-5', trustTier: 'trusted' },
+      ] as const
+      for (const job of refused) {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: job.id, backend: job.backend, trustTier: job.trustTier, ...('model' in job ? { model: job.model } : {}), allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+        const finished = () => ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === job.id && f.event.type === 'job.completed')
+        await waitFor(() => finished() !== undefined)
+        expect(finished(), job.id).toMatchObject({ event: { status: 'failed', message: `This Mac cannot run this ${job.trustTier} job, because ${'reason' in job ? job.reason : 'macOS lets an agent with a shell read secrets from your other programs.'} ${job.trustTier === 'untrusted' ? 'Use OpenCode with an API key, or a local model.' : 'Use a local model.'}` } })
+      }
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it.each([
     ['trusted', undefined, 'claude'],
     ['untrusted', undefined, 'claude'],

@@ -23,5 +23,5 @@ export function createRefusals(job: JobSpec, agentTier: TrustTier): {
 
 /** The sentence for a comment on GitHub, when the daemon refused the job. A rerun would not help. */
 export function readRefusal(message: string | undefined): string | undefined {
-  return message?.startsWith(START) ? message.replace(/[\r\n<>`@|]+/g, ' ').slice(0, 400) : undefined
+  return message && /^This (?:daemon|Mac) cannot /.test(message) ? message.replace(/[\r\n<>`@|]+/g, ' ').slice(0, 400) : undefined
 }
