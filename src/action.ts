@@ -3,6 +3,7 @@ import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
+import type { ReviewResult } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -51,7 +52,6 @@ import {
   hasBlockingReviewOutcome,
   hasPulldStateMarker,
   inferTriggerFromEvent,
-  isBlockingReviewHeadline,
   isBotGitHubActor,
   isTrustedCheckboxEditor,
   isTrustedCommentAuthor,
@@ -104,6 +104,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
+import { blocksMerge } from './core/result.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -132,7 +133,7 @@ import {
   PR_CONFORMANCE_DEFAULT_TEMPLATE,
   resolvePrConformanceAuthors,
 } from './pr-conformance.ts'
-import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
+import { BREAK_GLASS_INSTRUCTION, buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
@@ -191,12 +192,13 @@ import {
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
-  extractStatusHeadline,
   findingFingerprint,
   formatDismissedMarker,
   formatReviewFooter,
   hasRepairLineage,
   normalizeBranchRefName,
+  readFinishedReview,
+  readReviewResult,
   renderWorkingStatusComment,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
@@ -1356,7 +1358,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
       }
       else if (control.kind === 'file-issue') {
-        const findingDetails = extractFindingSummaryByFingerprint(commentBody, control.fingerprint)
+        const findingDetails = extractFindingSummaryByFingerprint(commentBody, control.fingerprint, options.repository)
         const issueTitle = findingDetails
           ? `Follow-up: ${findingDetails.summary}`.slice(0, 256)
           : `Follow-up finding (${control.fingerprint.slice(0, 12)})`
@@ -2262,6 +2264,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let allowImplicitOwnedPatchPrConformance = false
   const agentTrace: AgentTraceEntry[] = []
   let agentTraceBytes = 0
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
+  /** The mode that the job carries. Without one, the daemon does not show the format of a classification. */
+  const jobClassifierMode = (): ClassifierMode | undefined => trigger === 'pr_review'
+    && !isDedicatedSecurityPass
+    && allowedOutputs.includes('post_review')
+    && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
+    ? (repoConfig.classifierMode ?? 'observe')
+    : undefined
   const isPrPreFlight = trigger === 'pr_review'
     || (trigger === 'repair' && effectivePrNumber !== undefined)
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
@@ -2655,8 +2669,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           : {}),
       }
 
-      if (trigger === 'pr_review' && classifierDecision.breakGlassActive) {
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode: classifierDecision.mode })}`
+      if (trigger === 'pr_review' && classifierDecision.breakGlassActive && !isDedicatedSecurityPass) {
+        const mode = jobClassifierMode()
+        const instruction = mode
+          ? buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode })
+          : BREAK_GLASS_INSTRUCTION
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${instruction}`
       }
       if (trigger === 'pr_review' && securityDecision._tag === 'Run' && !options.isSecurityPass) {
         pendingSecurityPass = securityDecision
@@ -2912,6 +2930,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let lastReviewedSha: string | undefined
   let lastReviewedBaseRef: string | undefined
   let previousHeadline: string | undefined
+  let previousReview: ReviewResult | undefined
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
@@ -2954,7 +2973,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string, skippedFiles: readonly string[] = []): Promise<Result<ActionRunResult>> => {
     if (sinceSha !== options.headSha)
       await reviewLabels?.set(null)
-    const blocked = isBlockingReviewHeadline(previousHeadline)
+    const blocked = blocksMerge(previousReview)
     const verdict = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
     const message = [verdict, describeUnreadFiles(skippedFiles, 'ignored by this repository')].filter(Boolean).join(' ')
     if (derivedAppAuth && !options.dryRun) {
@@ -2986,11 +3005,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
-  const isDedicatedSecurityPass = Boolean(
-    options.isSecurityPass
-    || options.metadata?.securityPass === true
-    || options.metadata?.passType === 'security',
-  )
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
     const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
     let existingOverview: { id: number, body: string } | null = null
@@ -3043,8 +3057,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       lastReviewedSha = extractReviewedSha(existingOverview.body)
       lastReviewedBaseRef = extractReviewedBaseRef(existingOverview.body)
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
-      if (isBlockingReviewHeadline(extractStatusHeadline(existingOverview.body)))
+      if (blocksMerge(readReviewResult(existingOverview.body)))
         earlierBlockedReview = existingOverview.body
+      previousReview = readFinishedReview(existingOverview.body)
       priorRepairLineage = extractRepairLineage(existingOverview.body)
       if (hasRepairLineage(priorRepairLineage)) {
         effectiveContextJson = {
@@ -3072,7 +3087,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const reviewBaseChanged = currentBaseSha && existingOverview
       && extractReviewedBaseSha(existingOverview.body) !== currentBaseSha
     const needsFreshEvidence = reviewBaseChanged
-      || (dismissedFingerprints.size > 0 && isBlockingReviewHeadline(previousHeadline))
+      || (dismissedFingerprints.size > 0 && blocksMerge(previousReview))
       || isDedicatedSecurityPass
       || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
       || repoConfig.classifierMode === 'enforce'
@@ -3099,7 +3114,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
         if (incrementalResult._tag === 'Diff') {
           const candidateIncrementalDiff = incrementalResult.diff
-          const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
+          const priorVerdictReady = previousReview?.result === 'ready'
           const intentDecision = classifyDeterministicIntentDelta({
             incrementalDiff: candidateIncrementalDiff,
             diffTruncated: incrementalResult.truncated,
@@ -3159,6 +3174,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(previousHeadline ? { previousHeadline } : {}),
+        ...(previousReview ? { previousReview } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
       })
       const [overviewMarker, ...overviewLines] = workingReview.split('\n')
@@ -3242,6 +3258,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
       ...(hasRepairLineage(priorRepairLineage) ? { repairLineage: priorRepairLineage } : {}),
       ...(previousHeadline ? { previousHeadline } : {}),
+      ...(previousReview ? { previousReview } : {}),
       ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
       ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
       ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
@@ -3673,12 +3690,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     })
   }
 
-  const effectiveClassifierMode = trigger === 'pr_review'
-    && !isDedicatedSecurityPass
-    && allowedOutputs.includes('post_review')
-    && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
-    ? (repoConfig.classifierMode ?? 'observe')
-    : undefined
+  const effectiveClassifierMode = jobClassifierMode()
   const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
   const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
     ? {
@@ -5098,7 +5110,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
       || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
     // The label was set by the last finished review, so it still counts when the comments cannot be read.
-    const blocked = isBlockingReviewHeadline(previousHeadline) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+    const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
       ['earlier_problem', blocked],
       ['unread_history', priorOverviewLookupFailed],
@@ -5348,7 +5360,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             ? planLimit.partialReason
             : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails }),
         omittedFiles: omittedDiffFiles,
-        ...(previousHeadline && isBlockingReviewHeadline(previousHeadline) ? { previousBlocked: previousHeadline } : {}),
+        ...(previousReview && blocksMerge(previousReview) ? { previousBlocked: previousHeadline ?? 'Blocked', previousReview } : {}),
         ...reviewRetryFor(securityCapacityReason),
       }
     }

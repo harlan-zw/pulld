@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { runFleetDigest } from '../src/fleet.ts'
+import { renderCanonicalReviewComment, renderWorkingStatusComment } from '../src/review-format.ts'
+import { rewordVisibleText } from './fixtures/reworded.ts'
 
 const repo = 'owner/repo'
 const head = { sha: 'a'.repeat(40), repo: { full_name: repo } }
@@ -127,6 +129,26 @@ describe('fleet evidence', () => {
     expect(result.body).toContain('owner/repo#31')
     expect(result.body).toMatch(action)
     expect(result.body).not.toMatch(/Queue clear|proven|dismissal|V0/i)
+  })
+
+  it.each([
+    ['ready', {}],
+    ['a person must look', { riskFlag: { kind: 'delicate' as const, label: 'protected path' } }],
+    ['blocked', { changesRequested: true }],
+    ['dismissed', { visionFit: 'Misaligned' as const }],
+  ])('writes the same digest when every visible word changes: %s', async (_, input) => {
+    const body = renderCanonicalReviewComment({ prNumber: 31, headSha: head.sha, reviewedBaseSha: base.sha, baseRef: 'main', value: 82, findings: [], ...input })
+    const digest = async (comment: string) => (await scan(comment)).body.replace(/updated \S+Z/, '')
+    expect(await digest(rewordVisibleText(body))).toBe(await digest(body))
+  })
+
+  it('keeps a retry when every visible word changes', async () => {
+    const body = renderWorkingStatusComment({
+      prNumber: 31,
+      statusText: '⚪ **Waiting** · no daemon online.',
+      retry: { headSha: head.sha, baseSha: base.sha, baseRef: base.ref, reason: 'daemon_offline' },
+    })
+    expect((await scan(rewordVisibleText(body))).retryablePrs).toMatchObject([{ prNumber: 31, reason: 'daemon_offline' }])
   })
 
   it('checks test merge CI even when head CI passed', async () => {

@@ -9,6 +9,7 @@ import type { JsonObject, Result, TaskFailure } from '../types.ts'
 import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './router.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { readProblemMarker } from '../core/result.ts'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
 import {
   createGitHubRestHelper,
@@ -39,6 +40,7 @@ import {
   extractStatusHeadline,
   formatOverviewMarker,
   formatTriageMarker,
+  isFixedThread,
 } from '../review-format.ts'
 import { redactSecrets, truncateOutput } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
@@ -569,6 +571,9 @@ export async function buildPullRequestDiffContext(
 }
 
 function extractInlineFindingSummary(body: string): string | undefined {
+  const stored = readProblemMarker(body)
+  if (stored)
+    return stored.summary
   let inFence = false
   for (const rawLine of body.replaceAll('\r\n', '\n').split('\n')) {
     const trimmed = rawLine.trim()
@@ -670,7 +675,7 @@ export async function fetchOpenBotPriorFindings(
           const item = githubObject(rawItem)
           if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
             continue
-          if (extractStatusHeadline(item.body)?.startsWith('Fixed in '))
+          if (isFixedThread(item.body))
             continue
           const fps = extractFindingFingerprints(item.body)
           const fingerprint = fps[0]
