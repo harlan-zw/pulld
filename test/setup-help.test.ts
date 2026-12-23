@@ -52,7 +52,7 @@ describe('why Claude Code is not ready', () => {
   it.each<[string, string, string, string]>([
     ['signed out', script('echo \'{"loggedIn":false}\'; exit 1'), 'Claude Code is not signed in.', 'claude auth login'],
     ['too old', script('echo "error: unknown option \'--json\'" >&2; exit 1'), 'Your Claude Code is too old to say if you are signed in.', 'claude update'],
-    ['too old for its own review', script('case "$1" in auth) echo \'{"loggedIn":true}\' ;; --help) echo "  --print  Print the answer" ;; *) echo "error: unknown option" >&2; exit 1 ;; esac'), 'Your Claude Code is too old for this review.', 'claude update'],
+    ['too old for its own review', script('case "$*" in *" auth "*) echo \'{"loggedIn":true}\' ;; --help) echo "  --print  Print the answer" ;; *) echo "error: unknown option" >&2; exit 1 ;; esac'), 'Your Claude Code is too old for this review.', 'claude update'],
     ['much older', script('[ "$1" = --version ] && echo "1.0.100 (Claude Code)" && exit 0; exit 1'), 'Your Claude Code is too old to say if you are signed in.', 'claude update'],
     ['confused', script('[ "$1" = --version ] && echo "2.1.352 (Claude Code)" && exit 0; echo hello'), 'Claude Code could not say if you are signed in.', 'claude auth status'],
     ['broken', script('echo "Segmentation fault" >&2; exit 139'), 'Claude Code cannot start. Install it again.', 'curl -fsSL https://claude.ai/install.sh | bash'],
@@ -63,7 +63,7 @@ describe('why Claude Code is not ready', () => {
   })
 
   it('tells doctor too that it is too old for its own review, but lets it run a prompt of the repository', async () => {
-    const { cwd, env, refusal } = await machine(script('case "$1" in auth) echo \'{"loggedIn":true}\' ;; --help) echo "  --print  Print the answer" ;; *) echo "error: unknown option" >&2; exit 1 ;; esac'))
+    const { cwd, env, refusal } = await machine(script('case "$*" in *" auth "*) echo \'{"loggedIn":true}\' ;; --help) echo "  --print  Print the answer" ;; *) echo "error: unknown option" >&2; exit 1 ;; esac'))
     const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Claude Code is too old for this review.', remedy: expect.stringContaining('claude update') })
     await writeFile(join(cwd, '.pulld.yaml'), 'reviewPrompt: Look for slow queries.\n')

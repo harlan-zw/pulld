@@ -96,7 +96,7 @@ export async function checkMacLogin(env: NodeJS.ProcessEnv, isLocked = isKeychai
   const { paths, cleanup } = prepared.value
   try {
     const claudeEnv = { ...claudeEnvironment(env), ...(macLogin === 'token' ? macTokenEnv(env, paths) : {}) } as Record<string, string>
-    const wrapped = paths.wrapCommand?.('claude', ['auth', 'status', '--json'], withoutNetwork(claudeEnv))
+    const wrapped = paths.wrapCommand?.('claude', ['--setting-sources', '', 'auth', 'status', '--json'], withoutNetwork(claudeEnv))
     const loggedIn = wrapped && readLoggedIn(await runProgram({ ...wrapped, cwd: paths.workspaceDir }))
     if (loggedIn === true)
       return ok(undefined)

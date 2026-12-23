@@ -1,5 +1,5 @@
 import type { ClaudeAuthenticationOptions } from '../src/drivers/index.ts'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { renewClaudeLogin } from '../src/claude-readiness.ts'
 import { checkClaudeAuthentication, withClaudeReadiness } from '../src/drivers/index.ts'
 import { runDoctor } from '../src/index.ts'
+import { checkOwnReview } from '../src/setup-help.ts'
 
 const cleanups: (() => unknown)[] = []
 afterEach(async () => {
@@ -43,6 +44,7 @@ async function claudeWithOldLogin() {
   await writeFile(join(root, 'claude'), `#!${process.execPath}
 if (process.argv.includes('auth')) console.log('{"loggedIn":true}')
 const { env } = process
+require('node:fs').appendFileSync(process.env.HOME + '/starts', JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n')
 const proxies = [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy]
 for (const proxy of proxies) {
   if (proxy) fetch(proxy + '/renew').catch(() => {})
@@ -59,6 +61,21 @@ it('only asks for the saved login, and never starts to renew it', async () => {
   await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
   await new Promise(resolve => setTimeout(resolve, 300))
   expect(renewals).toEqual([])
+})
+
+it('starts Claude Code with no settings, in a private folder of its own', async () => {
+  const { env } = await claudeWithOldLogin()
+  await checkClaudeAuthentication({ command: join(env.HOME, 'claude'), env })
+  await renewClaudeLogin({ command: join(env.HOME, 'claude'), env })
+  await checkOwnReview(env)
+  const starts = (await readFile(join(env.HOME, 'starts'), 'utf8')).trim().split('\n').map(line => JSON.parse(line) as { args: string[], cwd: string })
+  const folder = join(await realpath(env.HOME), '.cache/pulldemon/start')
+  expect(starts.map(({ cwd }) => cwd)).toEqual([folder, folder, folder])
+  expect((await stat(folder)).mode & 0o777).toBe(0o700)
+  // Settings can hold programs, and they can give the first question a network again.
+  for (const { args } of starts.slice(0, 2))
+    expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
+  expect(starts[0]!.args).toEqual(['--setting-sources', '', 'auth', 'status', '--json'])
 })
 
 /** Stands in for a Claude Code that needs a moment for the new login, and saves it at the very end. */

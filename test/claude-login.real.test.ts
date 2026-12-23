@@ -146,6 +146,9 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
 
   it('leaves an expired login alone when it only asks for it', async () => {
     const { api, env, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 } })
+    // The settings of the person must not change this question.
+    if (!isMac)
+      await writeFile(join(env.HOME, '.claude/settings.json'), JSON.stringify({ env: { https_proxy: api.proxy, NO_PROXY: '' } }))
     const doctor = await runDoctor({ env })
     expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: true })
     // Claude Code can still be busy with the login after it answered.

@@ -40,7 +40,7 @@ const FAKE_CLAUDE = `#!/bin/sh
 folder=$(dirname "$0")
 place=outside; [ -n "$SANDBOXED" ] && place=inside
 state=$(cat "$folder/$place")
-if [ "$1" = auth ]; then
+if [ "$3" = auth ]; then
   echo "$place auth" >> "$folder/calls"
   # With a network, this question starts to renew an old login and does not wait for the new one.
   [ "$HTTPS_PROXY" = http://127.0.0.1:9 ] || echo "auth with a network" >> "$folder/calls"

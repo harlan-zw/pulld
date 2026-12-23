@@ -2385,10 +2385,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const provider = PROVIDER_LABELS[selectedDriver.id]
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
+    const renewLogin = async (): Promise<void> => {
+      const slow = setTimeout(() => options.onProgress?.('Renewing your Claude login. This can take up to a minute.'), 2000)
+      await renewClaudeLogin({ env, signal: effectiveSignal })
+      clearTimeout(slow)
+    }
     const attempt = async (): Promise<Result<ReviewTurn>> => {
       // A stop during a renewal would sign the person out, so do it before the review and not inside it.
       if (renewsLogin)
-        await renewClaudeLogin({ env, signal: effectiveSignal })
+        await renewLogin()
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
@@ -2408,7 +2413,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     let result = first
     if (canHaveNewLogin && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted) {
       if (macLogin === 'keychain')
-        await renewClaudeLogin({ env, signal: effectiveSignal })
+        await renewLogin()
       // Claude on the host can replace the login during a review. A second sandbox picks up the new one.
       result = await attempt()
     }
