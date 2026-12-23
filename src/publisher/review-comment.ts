@@ -15,8 +15,6 @@ export interface ReviewFacts {
   title?: string
   /** Text by outside people that the reviewer did not get. */
   leftOut?: string
-  /** Built files that a rule left out of the review. */
-  skipped?: readonly string[]
   /** The reviewer saw the changed lines and not the files around them. */
   linesOnly?: boolean
   /** Why the review itself has a gap. It is not an opinion about the change, so the text must never hide it. */
@@ -33,11 +31,12 @@ function describeCaution(reason = ''): string {
 }
 
 /** The words under the hidden lines of our comment on a pull request. */
-export function renderReviewComment(options: SafePublisherOptions, proposal: Review, settled: SettledReview, input: { header: string, suggestUpdate: boolean }): string {
+export function renderReviewComment(options: SafePublisherOptions, proposal: Review, settled: Pick<SettledReview, 'open' | 'closed'> & { lostBlockers: number }, input: { header: string, suggestUpdate: boolean }): string {
   const { facts = {}, riskFlag, partial, diffText } = options
   const clean = (text: string) => neutralizeGitHubMarkdown(text, { mode: 'pr-body' })
   const files = facts.files ?? splitDiffFiles(diffText ?? '').length
-  const unread = partial ?? (facts.gap ? { reason: clean(facts.gap) } : undefined)
+  const lost = partial?.unreadParts ?? []
+  const gap = partial && lost.length > 0 ? partial.gap : partial?.reason ?? (facts.gap && clean(facts.gap))
   const report = buildReviewReport({
     repository: options.repository,
     ...(options.headSha ? { headSha: options.headSha } : {}),
@@ -48,13 +47,15 @@ export function renderReviewComment(options: SafePublisherOptions, proposal: Rev
     ...(proposal.findings ? {} : { prose: [clean(proposal.body), proposal.comments.map(note => `- \`${note.path}:${note.line}\` ${clean(note.body)}`).join('\n')].filter(Boolean).join('\n\n') }),
     ...(facts.leftOut ? { leftOut: facts.leftOut } : {}),
     suggestUpdate: input.suggestUpdate,
+    ...(settled.lostBlockers > 0 ? { lostBlockers: settled.lostBlockers } : {}),
     ...(files > 0 ? { files } : {}),
     diffText: diffText ?? '',
     ...(facts.title ? { title: facts.title } : {}),
-    ...(facts.skipped?.length ? { skipped: facts.skipped } : {}),
+    ...(options.unreadFiles?.length ? { built: options.unreadFiles } : {}),
     ...(facts.linesOnly ? { linesOnly: true } : {}),
     ...(facts.checks ? { checks: facts.checks } : {}),
-    ...(unread ? { partial: unread } : {}),
+    ...(gap ? { partial: { reason: gap, ...(partial?.omittedFiles ? { omittedFiles: partial.omittedFiles } : {}) } } : {}),
+    ...(lost.length > 0 ? { lostAnswer: lost } : {}),
     // Without the diff, only the paths can tell that a person must look.
     ...(diffText === undefined && riskFlag?.kind === 'delicate' ? { caution: describeCaution(riskFlag.reason) } : {}),
     ...(partial?.previousBlocked ? { uncleared: true } : {}),

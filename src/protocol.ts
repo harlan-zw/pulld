@@ -190,6 +190,8 @@ export interface ThreadCheck {
 }
 
 export interface ReviewFindingProposal {
+  /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
+  id?: string
   summary: string
   proof: string
   fix?: string
@@ -625,6 +627,16 @@ function parseThreadCheck(raw: unknown): ThreadCheck | undefined {
     ...(isNonEmptyString(raw.problem, 300) ? { problem: raw.problem.trim() } : {}),
     ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
   }
+}
+
+/** An odd answer counts as no answer. It must not cost the review. */
+export function parseThreadChecks(raw: unknown): ThreadCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parseThreadCheck).filter(check => check !== undefined).slice(0, 100) : undefined
+}
+
+/** An odd answer counts as no answer, and no answer never says "fixed". It must not cost the review. */
+export function parsePriorChecks(raw: unknown): PriorCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) : undefined
 }
 
 function parsePriorCheck(raw: unknown): PriorCheck | undefined {
@@ -1252,6 +1264,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         }
       }
 
+      const priorChecks = parsePriorChecks(raw.priorChecks)
+      const threadChecks = parseThreadChecks(raw.threadChecks)
       return ok({
         type: 'post_review',
         prNumber: raw.prNumber,
@@ -1265,9 +1279,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
-        // A malformed answer counts as no answer. It must not cost the review.
-        ...(Array.isArray(raw.priorChecks) ? { priorChecks: raw.priorChecks.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
-        ...(Array.isArray(raw.threadChecks) ? { threadChecks: raw.threadChecks.map(parseThreadCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
+        ...(priorChecks !== undefined ? { priorChecks } : {}),
+        ...(threadChecks !== undefined ? { threadChecks } : {}),
       })
     }
     case 'set_labels': {

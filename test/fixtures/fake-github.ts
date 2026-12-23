@@ -178,7 +178,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const headSha = await commit(change, 'feat: change')
   git(author, 'push', '-q', server, 'feature')
 
-  const state: FakeGitHubState = { api: {}, diff: {}, credential: '', comments: [] }
+  const state: FakeGitHubState = { api: { user: { id: 1 } }, diff: {}, credential: '', comments: [] }
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
   /** Commits many paths that share one content. They go straight into the index, so no file is written. */
   const commitTree = async (content: string, paths: string[]) => {
@@ -193,6 +193,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const openPullRequest = async (sha: string, baseSha = firstBase) => {
     const compare = `repos/acme/app/compare/${baseSha}...${sha}`
     const names = git(author, 'diff', '--name-only', baseSha, sha).split('\n')
+    state.api.user = { id: 1, login: 'octo' }
     state.api['repos/acme/app/pulls/7'] = {
       number: 7,
       node_id: 'PR_7',

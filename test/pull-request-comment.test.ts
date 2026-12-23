@@ -8,10 +8,11 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
+import { formatResultMarker } from '../src/core/result.ts'
 import { updateChecks } from '../src/core/update-checks.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
-import { findingFingerprint, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
@@ -269,12 +270,45 @@ describe('review --pr --post', () => {
       expect(code).toBe(1)
     })
 
-    it('keeps its id when it comes back in other words', async () => {
+    it('stays open through two answers with a gap, and closes after a complete one', async () => {
       await post([BUG])
       await push()
-      const result = await post([{ ...BUG, summary: 'Another way to say it' }], { priorChecks: [{ id, answer: 'gone' }] })
-      expect(readReviewResult(result.comments[0]!.body)?.problems).toMatchObject([{ id, state: 'open', summary: 'Another way to say it' }])
-      expect(result.comments[0]!.body).not.toMatch(/fixed/i)
+      const { findings } = markPartialReview({ event: 'COMMENT', findings: [] }, 'The answer was cut off.')
+      // The second one reads the problem from the first one.
+      for (let run = 0; run < 2; run++) {
+        const { code, comments: [partial] } = await post(findings!)
+        expect(code).toBe(1)
+        expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
+        github.state.comments = await github.comments()
+        await github.save()
+      }
+      expect((await post([], { priorChecks: [{ id, answer: 'gone' }] })).comments[0]!.body).toContain('🟢 **Fixed. No problems left.**')
+    })
+
+    it('keeps its id for ever, so a finding in other words beside it is a second problem', async () => {
+      await post([BUG])
+      await push()
+      const reworded = { ...BUG, summary: 'Another way to say it' }
+      const result = await post([reworded], { priorChecks: [{ id, answer: 'gone' }] })
+      const { problems } = readReviewResult(result.comments[0]!.body)!
+      expect(problems.map(problem => [problem.id, problem.state]).sort()).toEqual([[id, 'open'], [findingFingerprint(reworded), 'open']].sort())
+      expect(result.comments[0]!.body).toContain('🔴 **Fix 2 problems before you merge.**')
+      expect(result.comments[0]!.body).not.toMatch(/\bfixed\b/i)
+    })
+
+    it('is never ready while nobody checked it', async () => {
+      await post([BUG])
+      await push()
+      const first = (await github.comments())[0]!
+      github.state.comments = [{ ...first, body: first.body.replace(/pulld:result:v1:\S+/, () => {
+        const stored = readReviewResult(first.body)!
+        return formatResultMarker({ ...stored, problems: [], lostBlockers: 2 }).slice('<!-- '.length, -' -->'.length)
+      }) }]
+      await github.save()
+      const { comments: [posted], out } = await post()
+      expect(readReviewResult(posted!.body)?.result).toBe('review')
+      expect(posted!.body).toContain('🟡 **Please check the earlier problems.**')
+      expect(out.replaceAll(/\s+/g, ' ')).toContain('We lost some problems of an earlier review and cannot tell if they were checked again.')
     })
 
     it('is not lost when nobody could read the comment before the review', async () => {

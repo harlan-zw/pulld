@@ -13,11 +13,12 @@ export function formatResetTime(retryAt: string | undefined, now: number = Date.
 }
 
 /** Why a limit still blocks the merge. Without a reason, the check is grey. */
-export type LimitBlock = 'unconfirmed' | 'earlier_problem' | 'unread_history' | 'unread_policy' | 'policy' | 'auto_merge'
+export type LimitBlock = 'unconfirmed' | 'earlier_problem' | 'partial_review' | 'unread_history' | 'unread_policy' | 'policy' | 'auto_merge'
 
 const BLOCK_REASON: Record<LimitBlock, string> = {
   unconfirmed: 'The provider did not confirm the limit, so the check stays red.',
   earlier_problem: 'An earlier review found a problem. The check stays red until a new review finishes.',
+  partial_review: 'The last review of this commit was only partial, so the check stays red.',
   unread_history: 'Could not read the earlier review, so the check stays red.',
   unread_policy: 'Could not read the review policy of this repository, so the check stays red.',
   policy: 'This repository requires a finished review (`classifierMode: enforce`), so the check stays red.',
@@ -52,13 +53,15 @@ export function describePlanLimit(options: { result: string, retryAt?: string | 
   }
 }
 
-const STATUS_LINE = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
+const STATUS_LINE = /^[⚪🟡🟢🟠🟣🔴]\s+\*\*/u
 const NOTE_START = '<sub>The newest review stopped. '
 
 /** Shows the earlier review again, with its problems, and says under the result why there is no newer one. */
 export function noteOnEarlierReview(body: string, limit: PlanLimit): string {
   const lines = body.split(/\r?\n/).filter(line => !line.startsWith(NOTE_START))
-  const status = lines.findIndex(line => STATUS_LINE.test(line))
+  const found = lines.findIndex(line => STATUS_LINE.test(line))
+  // Our hidden lines stay first, because the next run finds the comment by them.
+  const status = found >= 0 ? found : lines.findLastIndex(line => line.startsWith('<!--'))
   return [...lines.slice(0, status + 1), `${NOTE_START}${limit.summary}</sub>`, ...lines.slice(status + 1)].join('\n')
 }
 
