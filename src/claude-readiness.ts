@@ -58,9 +58,11 @@ export function renewClaudeLogin({ command = 'claude', env, signal }: { command?
   if (signal?.aborted)
     return Promise.resolve()
   return new Promise((resolve) => {
+    // Without `--no-session-persistence`, the person would find a `/cost` session for each review in their own list.
+    const args = ['--print', '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '']
     // A process group of its own, so that Ctrl-C and a closed terminal do not reach it.
-    const child = spawn(command, ['--print', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', ''], {
-      env: claudeEnvironment(env),
+    const child = spawn(command, args, {
+      env: { ...claudeEnvironment(env), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
       cwd: tmpdir(),
       detached: true,
       stdio: ['pipe', 'ignore', 'ignore'],
