@@ -59,6 +59,13 @@ it('shows each missing part on its own line, and none of it as a mention or a li
     expect(line).not.toMatch(/@octocat|fixes #1/)
 })
 
+it('keeps a key out of the list of missing parts', async () => {
+  const text = 'A part could not be read: -----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nAnother part could not be read.'
+  const { comment } = await reviewPullRequest({ jobs: [reviewed([], { unread: text })] })
+  expect(comment).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQEFAASC')
+  expect(comment).toContain('\n- A part could not be read: [REDACTED_PRIVATE_KEY]\n- Another part could not be read.\n')
+})
+
 it('stays red when the next review of the same commit reaches a plan limit', async () => {
   const limit = [{ type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true }] as const
   let { comment } = await reviewPullRequest({ jobs: [reviewed([{ ...finding('Slow query'), severity: 'low' }], { unread })] })

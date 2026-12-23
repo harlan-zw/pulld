@@ -5105,8 +5105,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const takeUnreadParts = (marked: Extract<SafeOutputProposal, { type: 'post_review' }>): typeof marked => {
     const { review, reason } = takePartialMark(marked)
     // The agent wrote these words, so they must not ping a person or close an issue.
-    for (const part of reason?.split('\n').filter(line => line.trim()) ?? [])
-      unreadParts.push(neutralizeGitHubMarkdown(redactSecrets(part, { privateDetails: actionPrivateDetails }), { mode: 'pr-body' }))
+    const safe = redactSecrets(reason ?? '', { privateDetails: actionPrivateDetails })
+    unreadParts.push(...safe.split('\n').filter(line => line.trim()).map(line => neutralizeGitHubMarkdown(line, { mode: 'pr-body' })))
     return review
   }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
