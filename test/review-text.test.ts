@@ -1,6 +1,6 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
-import { agentName, renderReview, reviewOutcome } from '../src/core/render.ts'
+import { agentName, renderNotReviewed, renderReview, reviewOutcome } from '../src/core/render.ts'
 import { renderTerminalReview } from '../src/core/terminal.ts'
 import { GITHUB_BODY_LIMIT } from '../src/review-format.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
@@ -57,6 +57,22 @@ describe('the review comment', () => {
     const moved = 'The base branch got new commits during this review'
     expect(renderReview({ ...empty, ...extra, moved }, '')).toContain(`${moved}.`)
     expect(renderTerminalReview({ report: { ...empty, ...extra, moved }, target: { kind: 'pull request', number: 4 } })).toContain('The base branch got new commits during this review.')
+  })
+
+  it.each(['waiting', 'busy', 'paused', 'limit', 'failed'] as const)('says the truth about the merge when the review is %s', (state) => {
+    const free = renderNotReviewed({ state }, 'label')
+    const held = renderNotReviewed({ state, blocks: true }, 'label')
+    expect(free).toContain('This review will not block your merge.')
+    expect(held).not.toContain('will not block')
+    expect(held).toContain('The review check fails until a review finishes.')
+    expect(lintReviewText(free, 'comment')).toEqual([])
+    expect(lintReviewText(held, 'comment')).toEqual([])
+  })
+
+  it('warns when a commit without a review could merge by itself', () => {
+    const text = renderNotReviewed({ state: 'limit', blocks: true, autoMergeMayBeOn: true }, 'label')
+    expect(text).toContain('Auto-merge may still be on. Turn it off before you merge.')
+    expect(lintReviewText(text, 'comment')).toEqual([])
   })
 
   it('fits GitHub\'s limit and says what it left out', () => {

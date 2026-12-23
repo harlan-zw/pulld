@@ -82,12 +82,15 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
 }
 
 const waiting = { repository, headSha: 'c980e870db9953862ad3bd75720bdd0770dadb0e', runUrl: run(50630363665) }
-const pending: Record<string, NotReviewed & { repository?: string, headSha?: string, runUrl?: string }> = {
+const pending: Record<string, NotReviewed> = {
   'reviewing': { state: 'reviewing', files: 2, repository, headSha: gate.headSha, runUrl: run(50933044036) },
   'waiting': { state: 'waiting', ...waiting },
   'limit': { state: 'limit', plan: 'Claude', resets: '24 December at 23:00 UTC', ...waiting },
   'limit-unknown': { state: 'limit', ...waiting },
+  'busy': { state: 'busy', ...waiting },
+  'paused': { state: 'paused', ...waiting },
   'failed': { state: 'failed', ...waiting },
+  'failed-check': { state: 'failed', blocks: true, ...waiting },
 }
 
 const edits: ReviewReport = { problems: [], possible: [], notes: [], files: 1 }
