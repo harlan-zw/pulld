@@ -105,21 +105,22 @@ Pulldemon separates fast reviews from sandboxed patch verification across two pl
 
 | Plane | Setup | What it runs |
 | --- | --- | --- |
-| **Plane 1: Zero-YAML reviews** | Private GitHub App + Cloudflare Relay (`relay.pulld.dev` or self-hosted) | Pull request reviews, `@pulld` commands, thread replies, and live status updates. Needs no workflow files in target repos. |
+| **Plane 1: Zero-YAML reviews** | Private GitHub App + Cloudflare Relay (`relay.pulld.dev` or self-hosted) | Pull request reviews, comment commands, thread replies, and live status updates. Needs no workflow files in target repos. |
 | **Plane 2: GitHub Actions** | Review action or reusable workflow (`@v0`) | Reviews with encrypted snapshots when configured. Full workflows also support verified patches, monitors and runner-only `tool-secrets`. |
 
 For GitHub Actions reviews, live progress appears in `pulld / review` when a GitHub App creates the check run. The PR comment shows the initial status and final result.
 
-## Zero-Knowledge E2EE and Self-Hosted Relay
+## Encrypted Snapshots and Self-Hosted Relay
 
-### Zero-knowledge snapshots on `https://relay.pulld.dev` (Plane 2)
+### Encrypted snapshots on `https://relay.pulld.dev` (Plane 2)
 
 X25519 snapshot E2EE applies to GitHub Actions (Plane 2) runs (`pulld.yml@v0`, `monitors.yml@v0`, `run.yml@v0`, `verify-release.yml@v0`, and standalone `action.yml`).
 When `PULLD_PUBLIC_KEY` (`pulld_pk_v1.<key>`) is set as a repository or organization variable (or passed via the `encryption-public-key` workflow input), the GitHub Actions runner seals repository snapshots before upload using ephemeral X25519 key agreement, HKDF-SHA256, and AES-256-GCM authenticated encryption bound to job context (AAD).
 
 - Your private key (`~/.config/pulld/e2ee.key`, `0600`) stays on your local machine and is blocked from agent sandboxes.
-- `https://relay.pulld.dev` routes opaque ciphertext for Plane 2 snapshots and cannot decrypt them or access your local agent provider logins.
-- Plane 1 GitHub App webhook reviews inspect the pull request diff on the relay and GitHub side without snapshot E2EE. Use Plane 2 with `PULLD_PUBLIC_KEY` or a self-hosted relay when you want end-to-end encrypted snapshots or zero third-party diff visibility.
+- `https://relay.pulld.dev` cannot decrypt Plane 2 snapshots or access your local agent provider logins.
+- The relay can read the rest of each job. That includes the prompt, the pull request title, the changed file names, log lines, test output, review findings and any proposed patch, which contains code. It deletes a finished job after 24 hours.
+- Plane 1 GitHub App webhook reviews inspect the pull request diff on the relay and GitHub side without snapshot E2EE. Use Plane 2 with `PULLD_PUBLIC_KEY` to encrypt snapshots. Host the relay yourself to keep every job off our relay.
 
 ### Self-host your own relay (1 command)
 
@@ -337,7 +338,7 @@ reviewers: [correctness, security]
 
 ## Features
 
-- 🔐 **Zero credential upload and Plane 2 snapshot E2EE:** Local agent provider logins stay on your machine. On Plane 2 GitHub Actions runs, `PULLD_PUBLIC_KEY` seals snapshots with X25519 + AES-256-GCM so `relay.pulld.dev` routes ciphertext only.
+- 🔐 **Zero credential upload and Plane 2 snapshot E2EE:** Local agent provider logins stay on your machine. On Plane 2 GitHub Actions runs, `PULLD_PUBLIC_KEY` seals snapshots with X25519 + AES-256-GCM. The relay cannot decrypt a sealed snapshot. It can read the rest of the job, including proposed patches.
 - 🚀 Use the **public relay** for personal public repositories or [deploy your own](./relay/README.md) on Cloudflare.
 - 🖥️ **Loopback local web UI:** Run `npx pulldemon ui` (`127.0.0.1:4319`) to inspect lanes, agent providers, recent jobs, and pause or resume work live.
 - 🚦 **Execution lanes and capacity caps:** Separate `lanes.review` from `lanes.patch` with `maxConcurrency`, `maxJobsPerDay`, and `minPriorityWhenDegraded`, controlled via `pulld status`, `pause`, and `resume`.
@@ -354,15 +355,11 @@ Your agent provider may charge for usage.
 Each review summary links to [Pulldemon](https://pulld.dev) once. Inline findings stay free of promotional links.
 
 An optional one-time key removes the promotional link. The automated review disclosure stays visible.
-[Purchase is coming soon](https://pulld.dev/#license).
+[Buy the key for US$49](https://pulld.dev/#license) plus applicable tax.
 
 If you have a key, set `PULLD_LICENSE_KEY` where you publish reviews.
 Use a GitHub Actions secret for workflows or a local environment variable for `review --post`.
 Pulldemon verifies the signature offline. Never commit a key.
-
-A signed key can replace the summary link with your own name, logo and destination.
-Set `reviewBrand` with a plain `name`, an HTTPS `logoUrl` and an HTTPS `url` when signing the key.
-Use either `reviewBrand` or `customFooter`. The GitHub App that publishes the review controls its avatar.
 
 ## Guides
 
@@ -379,7 +376,7 @@ Use either `reviewBrand` or `customFooter`. The GitHub App that publishes the re
 
 | Workflow | Purpose | Example |
 | --- | --- | --- |
-| `harlan-zw/pulld/.github/workflows/pulld.yml@v0` | Reviews, `@pulld` commands, threads, and issues. | [pulld.yml](./examples/workflows/pulld.yml) |
+| `harlan-zw/pulld/.github/workflows/pulld.yml@v0` | Reviews, comment commands, threads, and issues. | [pulld.yml](./examples/workflows/pulld.yml) |
 | `harlan-zw/pulld/.github/workflows/run.yml@v0` | Same-repo jobs with queue priority and branch repair. | [pulld-review.yml](./examples/workflows/pulld-review.yml) |
 | `harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0` | Zero-checkout fork review (`untrusted`, read-only outputs). | [pulld-commands.yml](./examples/workflows/pulld-commands.yml) |
 | `harlan-zw/pulld/.github/workflows/monitors.yml@v0` | Scheduled GitHub-native monitors and `script:` external monitors with `verify` and `state-key`. | [pulld-monitors.yml](./examples/workflows/pulld-monitors.yml) |
