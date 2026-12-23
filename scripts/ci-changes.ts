@@ -19,6 +19,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     throw new Error('GitHub did not provide a valid head commit.')
   const files = !/^[a-f0-9]{40,64}$/.test(base) || /^0+$/.test(base)
     ? execFileSync('git', ['ls-tree', '-r', '--name-only', head], { encoding: 'utf8' })
-    : execFileSync('git', ['diff', '--name-only', base, head, '--'], { encoding: 'utf8' })
+    : execFileSync('git', ['diff', '--no-renames', '--name-only', base, head, '--'], { encoding: 'utf8' })
   process.stdout.write(`code=${shouldCheckChanges(files.split('\n'))}\n`)
 }

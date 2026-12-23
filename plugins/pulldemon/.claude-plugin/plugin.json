@@ -1,0 +1,13 @@
+{
+  "name": "pulldemon",
+  "displayName": "Pulldemon",
+  "description": "See what is left before you merge. Checks every problem that reviewers raised against the newest commit of a GitHub pull request.",
+  "author": {
+    "name": "Harlan Wilton",
+    "url": "https://github.com/harlan-zw"
+  },
+  "homepage": "https://github.com/harlan-zw/pulld/tree/main/plugins/pulldemon",
+  "repository": "https://github.com/harlan-zw/pulld",
+  "license": "MIT",
+  "keywords": ["pull-request", "code-review", "github"]
+}
