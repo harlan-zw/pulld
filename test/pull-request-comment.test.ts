@@ -1,9 +1,10 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import type { FakeComment, FakeGitHub } from './fixtures/fake-github.ts'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
+import { runLocalReview } from '../src/local-review.ts'
 import { renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
@@ -245,6 +246,36 @@ describe('review --pr --post', () => {
     expect(result.out).toContain('counts bytes')
     expect(result.errOut).toContain('now targets next')
     expect(result.code).toBe(1)
+  })
+
+  it('keeps the finished review and never posts again when the person stops it during the post', async () => {
+    github.state.writeDelayMs = 5_000
+    await github.save()
+    const person = new AbortController()
+    const graphqlCalls = async () => (await github.calls()).filter(call => call.includes('graphql')).length
+    const running = runLocalReview({
+      prNumber: 7,
+      post: true,
+      cwd: github.checkout,
+      env: github.env,
+      bwrapAvailable: true,
+      signal: person.signal,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+        run: async () => ok({
+          finalText: '',
+          proposals: [{ type: 'post_review', prNumber: 7, event: 'REQUEST_CHANGES', body: 'Checked.', comments: [], findings: [BUG] }],
+        }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+    })
+    // One call finds the comment. The second call writes it.
+    await vi.waitFor(async () => expect(await graphqlCalls()).toBe(2), { timeout: 10_000, interval: 20 })
+    person.abort()
+    const result = await running
+    expect(result).toMatchObject({ _tag: 'Ok', value: { verdict: 'blocked', postError: expect.stringContaining('stopped') } })
+    expect(await graphqlCalls()).toBe(2)
   })
 
   it('asks for a pull request before it runs an agent', async () => {

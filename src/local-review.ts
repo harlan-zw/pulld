@@ -20,6 +20,7 @@ import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
+import type { TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
@@ -52,6 +53,7 @@ import {
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { publishReviewComment } from './pull-request-comment.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
@@ -63,9 +65,9 @@ import {
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
-import { prepareJobSandbox } from './sandbox.ts'
+import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
-import { buildStrippedSnapshot, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -84,8 +86,8 @@ const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
-const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
-const ROOT_TRUSTED_RULE_SET = new Set<string>(TRUSTED_RULE_FILES)
+/** Rules that the review reads from the base commit, most useful first. Every other instruction file is left out. */
+const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const satisfies readonly (typeof TRUSTED_REPO_RULE_FILES)[number][]
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -488,11 +490,12 @@ interface LocalExecResult {
 async function defaultLocalExec(
   command: string,
   args: readonly string[],
-  options: { input?: string, cwd?: string } = {},
+  options: { input?: string, cwd?: string, signal?: AbortSignal } = {},
 ): Promise<LocalExecResult> {
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -1070,9 +1073,10 @@ interface CommitFile {
 }
 
 // Read raw blobs in bounded batches. A checkout could run Git filters or change bytes.
-async function writeCommitFiles(source: CommitSource, stagingDir: string, files: CommitFile[]) {
+async function writeCommitFiles(source: CommitSource, stagingDir: string, files: CommitFile[], signal?: AbortSignal) {
   const batch = execFileAsync('git', ['cat-file', '--batch'], {
     ...source,
+    ...(signal ? { signal } : {}),
     encoding: 'buffer',
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 10 * 1024 * 1024,
@@ -1095,14 +1099,14 @@ async function writeCommitFiles(source: CommitSource, stagingDir: string, files:
   }
 }
 
-async function stageCommit(source: CommitSource, stagingDir: string, sha: string) {
+async function listCommitFiles(source: CommitSource, sha: string, signal?: AbortSignal): Promise<CommitFile[]> {
   const { stdout } = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', sha], {
     ...source,
+    ...(signal ? { signal } : {}),
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 32 * 1024 * 1024,
   })
   const files: CommitFile[] = []
-  let bytes = 0
   for (const entry of stdout.split('\0')) {
     const match = /^100(?:644|755) blob ([\da-f]{40}) +(\d+)\t(.+)$/s.exec(entry)
     if (!match)
@@ -1112,19 +1116,57 @@ async function stageCommit(source: CommitSource, stagingDir: string, sha: string
     if (!oid || !path || size > MAX_SNAPSHOT_FILE_BYTES || path.includes('\\') || path.includes('\uFFFD')
       || path.split('/').some(part => !part || part === '.' || part === '..')
       || isStrippedSnapshotPath(path) || isSensitiveCredentialPath(path)
-      || isRepoPulldConfigPath(path) || ROOT_TRUSTED_RULE_SET.has(path)) {
+      || isRepoPulldConfigPath(path) || isReviewInstructionPath(path)) {
       continue
     }
     files.push({ path, oid, size })
-    bytes += size
-    if (bytes >= 8 * 1024 * 1024 || files.length >= 1024) {
-      await writeCommitFiles(source, stagingDir, files)
-      files.length = 0
-      bytes = 0
-    }
   }
-  if (files.length)
-    await writeCommitFiles(source, stagingDir, files)
+  return files
+}
+
+/** Says why the sandbox would refuse these files. Many small paths can share one large content, so it counts each path. */
+function findSizeProblem(files: readonly CommitFile[]): string | undefined {
+  const folders = new Set<string>()
+  let bytes = 0
+  for (const { path, size } of files) {
+    bytes += size
+    if (bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES)
+      return `The files of the repository are over ${MAX_SNAPSHOT_UNCOMPRESSED_BYTES / 1024 / 1024} MB.`
+    // Stops at the limit, because deep paths could hold millions of folders.
+    for (let folder = posix.dirname(path); folder !== '.' && !folders.has(folder); folder = posix.dirname(folder)) {
+      if (folders.add(folder).size + files.length > MAX_SNAPSHOT_ENTRIES)
+        break
+    }
+    if (folders.size + files.length > MAX_SNAPSHOT_ENTRIES)
+      return `The repository has over ${MAX_SNAPSHOT_ENTRIES.toLocaleString('en-US')} files and folders.`
+  }
+  return undefined
+}
+
+/** Writes the files of one commit. It checks their number and size first, so a hostile commit cannot fill the disk. */
+async function stageCommit(source: CommitSource, stagingDir: string, sha: string, signal?: AbortSignal): Promise<Result<void, TaskFailure>> {
+  const unreadable = err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' })
+  const files = await listCommitFiles(source, sha, signal).catch(() => undefined)
+  if (!files)
+    return unreadable
+  const problem = findSizeProblem(files)
+  if (problem)
+    return err({ _tag: 'Capacity', message: problem })
+
+  let batch: CommitFile[] = []
+  let bytes = 0
+  for (const [index, file] of files.entries()) {
+    batch.push(file)
+    bytes += file.size
+    if (bytes < 8 * 1024 * 1024 && batch.length < 1024 && index < files.length - 1)
+      continue
+    const written = await writeCommitFiles(source, stagingDir, batch, signal).then(() => true, () => false)
+    if (!written)
+      return unreadable
+    batch = []
+    bytes = 0
+  }
+  return ok(undefined)
 }
 
 /** Stages the files of a pull request. Reads them from the checkout when they are there, and downloads them otherwise. */
@@ -1141,8 +1183,7 @@ async function stagePullRequestCommit(input: {
   const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, ...(signal ? { signal } : {}) })
   if (source._tag === 'Err')
     return source
-  return stageCommit(source.value, stagingDir, sha).then(ok, () =>
-    err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' }))
+  return stageCommit(source.value, stagingDir, sha, signal)
 }
 
 /**
@@ -1176,7 +1217,7 @@ async function stageTrackedLocalWorkspace(options: {
     if (segments.some(seg => seg === '' || seg === '.' || seg === '..' || seg === '.git'))
       continue
     // Never stage working-tree copies of repo policy or root rule files; base-pinned copies are written below.
-    if (isRepoPulldConfigPath(relPath) || ROOT_TRUSTED_RULE_SET.has(relPath))
+    if (isRepoPulldConfigPath(relPath) || isReviewInstructionPath(relPath))
       continue
     if (isSensitiveCredentialPath(relPath) || isStrippedSnapshotPath(relPath))
       continue
@@ -1195,6 +1236,12 @@ async function stageTrackedLocalWorkspace(options: {
     await copyFile(realFilePath, destPath)
   }
   return ok(undefined)
+}
+
+async function isArchiveRefused(folder: string, archive: Buffer): Promise<boolean> {
+  const path = join(folder, 'check.tar.gz')
+  await writeFile(path, archive)
+  return (await inspectTarArchiveSafety(path))._tag === 'Err'
 }
 
 async function packMinimalStrippedArchive(input: {
@@ -1414,7 +1461,10 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
 export async function runLocalReview(options: LocalReviewOptions = {}): Promise<Result<LocalReviewResult, TaskFailure>> {
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
-  const execFn = options.exec ?? defaultLocalExec
+  const { signal } = options
+  const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
+    defaultLocalExec(command, args, { ...execOptions, ...(signal ? { signal } : {}) }))
+  const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
   const cwd = await resolveGitRepoRoot(execFn, initialCwd) ?? initialCwd
 
   const parsedTarget = parseReviewTarget(options.target)
@@ -1973,9 +2023,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const staged = pullRequestUrl && headSha
         ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, signal: options.signal })
         : workspaceCommit
-          ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit).then(ok, () =>
-              err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' }))
+          ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit, options.signal)
           : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      if (signal?.aborted)
+        return stopped
       if (staged._tag === 'Ok') {
         for (const rule of safeRules)
           await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
@@ -1984,7 +2035,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           contextJson,
           extraFiles: { '.pulld-diff.patch': safeDiffText },
         })
-        if (builtSnapshot._tag === 'Ok') {
+        // The sandbox checks each archive. Ask it now, because a refusal there would end the review.
+        const refused = builtSnapshot._tag === 'Ok' && await isArchiveRefused(trackedTempRoot, builtSnapshot.value.archive)
+        if (builtSnapshot._tag === 'Ok' && !refused) {
           const touchedSet = new Set(touchedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
           const strippedChangedCreds = builtSnapshot.value.strippedFiles.filter(
             p => touchedSet.has(p) && isSensitiveCredentialPath(p),
@@ -1997,7 +2050,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           context = workspaceCommit || !isLocalBranchReview ? 'commit' : 'working_tree'
         }
         else {
-          missingFilesReason = 'Could not pack the repository files.'
+          missingFilesReason = builtSnapshot._tag === 'Err' && builtSnapshot.error._tag === 'Capacity'
+            ? `The files of the repository are over ${MAX_SNAPSHOT_BYTES / 1024 / 1024} MB when packed.`
+            : 'The files of the repository do not fit in the sandbox.'
         }
       }
       else {
@@ -2007,10 +2062,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     finally {
       // A stopped download can still write for a moment.
       await rm(trackedTempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
-        options.onLog?.(`Could not delete the temporary copy at ${trackedTempRoot}.`)
+        warnings.push(`Could not delete the temporary copy of the repository at ${trackedTempRoot}.`)
       })
     }
   }
+  if (signal?.aborted)
+    return stopped
   if (missingFilesReason)
     warnings.push(`${DIFF_ONLY_REASON} ${missingFilesReason}`)
   if (!snapshotArchive) {
@@ -2037,6 +2094,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
+      if (signal?.aborted)
+        return stopped
       const prepared = await prepareJobSandbox({
         job,
         profile: { ...profile, mcps: {}, repoMcps: {} },
@@ -2131,6 +2190,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     }
   }
+
+  // A person who stopped the review does not want its comment.
+  if (signal?.aborted)
+    return stopped
 
   const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
@@ -2477,12 +2540,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       body: renderedMarkdown,
     }
     let published = await publishReviewComment(comment)
-    if (published._tag === 'Err' && published.error._tag === 'Transient')
+    if (published._tag === 'Err' && published.error._tag === 'Transient' && !signal?.aborted)
       published = await publishReviewComment(comment)
-    if (published._tag === 'Ok')
+    if (published._tag === 'Ok') {
       posted = published.value
-    else
-      postError = redactSecrets(published.error.message, { privateDetails })
+    }
+    else {
+      postError = signal?.aborted
+        ? 'It was stopped before GitHub confirmed the comment.'
+        : redactSecrets(published.error.message, { privateDetails })
+    }
   }
 
   return ok({

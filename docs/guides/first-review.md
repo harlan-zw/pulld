@@ -77,7 +77,15 @@ npx pulldemon review --pr 123
 Pulldemon reads whole files at the pull request's newest commit, so it can check code that the diff doesn't show.
 It uses your checkout if the commit is there. Otherwise it downloads the commit to a private temporary folder and deletes it after the review.
 Your checkout stays unchanged. Private repositories work through your GitHub CLI login.
-If the download takes over 60 seconds or 500 MB, Pulldemon reviews the diff alone, says so, and never marks the change Ready.
+Stop a review with Ctrl+C, and Pulldemon deletes the folder before it ends.
+
+A very large repository gets a review of the diff alone. Pulldemon says so, and never marks the change Ready. The limits are:
+
+- 60 seconds or 500 MB for the download
+- 25,000 files and folders, or 256 MB of files
+- 25 MB after packing
+
+Rule files, such as `AGENTS.md`, come from the base commit. If the pull request changes one, your agent sees that change only in the diff.
 
 Without `--post`, nothing goes to GitHub. To put the review on the pull request, add `--post`.
 
@@ -218,7 +226,8 @@ It runs without a checkout, relay or agent. It never posts a comment or requests
 
 ## Check a pull request without another review
 
-If the full workflow handles comments, a maintainer can post `@pulld status` on the pull request.
+If the full workflow handles comments and publishes with your own GitHub App, a maintainer can mention the App on the pull request.
+For an App named `your-app`, post `@your-app status`.
 Pulldemon checks the current commit, the base branch, the review and CI once.
 It replies with the commit, the verdict, the CI result and the next step.
 It leaves labels, checks and the original review unchanged. It makes no agent call.
@@ -227,7 +236,7 @@ If the review still says Reviewing, Pulldemon checks the linked workflow run for
 If GitHub limits read access, Pulldemon reports what it could verify.
 When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
 
-Use `@pulld configuration` for repository settings. On an issue, `@pulld status` still shows settings.
+Use `@your-app configuration` for repository settings. On an issue, `@your-app status` still shows settings.
 
 ## Next steps
 
