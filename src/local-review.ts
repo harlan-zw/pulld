@@ -1,4 +1,5 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
+import type { CommitSource } from './commit-download.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { ReviewBranding } from './license.ts'
@@ -18,6 +19,7 @@ import type {
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { PartialReview, ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
+import type { TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
 import type { ReviewedChange } from './trust.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -30,6 +32,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
+import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
@@ -54,6 +57,7 @@ import {
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
@@ -67,9 +71,10 @@ import {
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
-import { prepareJobSandbox } from './sandbox.ts'
+import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { plainText } from './terminal-text.ts'
 import { scrubToolText } from './tools.ts'
 import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -92,8 +97,10 @@ const CI_API_PAGE_SIZE = 100
 const GITHUB_COMPARE_MAX_FILES = 300
 const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
+const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
-const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
+/** Rules that the review reads from the base commit, most useful first. Every other instruction file is left out. */
+const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const satisfies readonly (typeof TRUSTED_REPO_RULE_FILES)[number][]
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -495,12 +502,13 @@ interface LocalExecResult {
 async function defaultLocalExec(
   command: string,
   args: readonly string[],
-  options: OnboardExecOptions = {},
+  options: OnboardExecOptions & { signal?: AbortSignal } = {},
 ): Promise<LocalExecResult> {
   const maxOutputChars = options.maxOutputChars ?? MAX_EXEC_OUTPUT_CHARS
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
       ...(command === 'git' ? { env: withExplicitGitFolders(gitDiffEnvironment(process.env)) } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -596,6 +604,19 @@ async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+/**
+ * Reads a patch. New versions of GitHub CLI refuse one with terminal codes, because they expect a terminal.
+ * This text goes to the agent, and `plainText` cleans everything that we print. Old versions do not know the option.
+ */
+async function readPatchViaGh(execFn: OnboardExecFn, cwd: string, path: string, hostname?: string): Promise<Result<LocalExecResult, TaskFailure>> {
+  const accept = ['-H', 'Accept: application/vnd.github.v3.diff']
+  const execOptions = { cwd, maxOutputChars: MAX_CHANGE_CHARS }
+  const first = await safeExec(execFn, 'gh', ghApiArgs(path, hostname, accept), execOptions)
+  return first._tag === 'Ok' && first.value.exitCode !== 0 && first.value.stderr.includes('--allow-escape-sequences')
+    ? safeExec(execFn, 'gh', ghApiArgs(path, hostname, [...accept, '--allow-escape-sequences']), execOptions)
+    : first
 }
 
 async function detectOriginRepository(
@@ -1103,9 +1124,10 @@ interface CommitFile {
 }
 
 // Read raw blobs in bounded batches. A checkout could run Git filters or change bytes.
-async function writeCommitFiles(cwd: string, stagingDir: string, files: CommitFile[]) {
+async function writeCommitFiles(source: CommitSource, stagingDir: string, files: CommitFile[], signal?: AbortSignal) {
   const batch = execFileAsync('git', ['cat-file', '--batch'], {
-    cwd,
+    ...source,
+    ...(signal ? { signal } : {}),
     encoding: 'buffer',
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 10 * 1024 * 1024,
@@ -1128,14 +1150,14 @@ async function writeCommitFiles(cwd: string, stagingDir: string, files: CommitFi
   }
 }
 
-async function stageCommit(cwd: string, stagingDir: string, sha: string) {
+async function listCommitFiles(source: CommitSource, sha: string, signal?: AbortSignal): Promise<CommitFile[]> {
   const { stdout } = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', sha], {
-    cwd,
+    ...source,
+    ...(signal ? { signal } : {}),
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 32 * 1024 * 1024,
   })
   const files: CommitFile[] = []
-  let bytes = 0
   for (const entry of stdout.split('\0')) {
     const match = /^100(?:644|755) blob ([\da-f]{40}) +(\d+)\t(.+)$/s.exec(entry)
     if (!match)
@@ -1149,15 +1171,70 @@ async function stageCommit(cwd: string, stagingDir: string, sha: string) {
       continue
     }
     files.push({ path, oid, size })
-    bytes += size
-    if (bytes >= 8 * 1024 * 1024 || files.length >= 1024) {
-      await writeCommitFiles(cwd, stagingDir, files)
-      files.length = 0
-      bytes = 0
-    }
   }
-  if (files.length)
-    await writeCommitFiles(cwd, stagingDir, files)
+  return files
+}
+
+/** Says why the sandbox would refuse these files. Many small paths can share one large content, so it counts each path. */
+function findSizeProblem(files: readonly CommitFile[]): string | undefined {
+  const folders = new Set<string>()
+  let bytes = 0
+  for (const { path, size } of files) {
+    bytes += size
+    if (bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES)
+      return `The files of the repository are over ${MAX_SNAPSHOT_UNCOMPRESSED_BYTES / 1024 / 1024} MB.`
+    // Stops at the limit, because deep paths could hold millions of folders.
+    for (let folder = posix.dirname(path); folder !== '.' && !folders.has(folder); folder = posix.dirname(folder)) {
+      if (folders.add(folder).size + files.length > MAX_SNAPSHOT_ENTRIES)
+        break
+    }
+    if (folders.size + files.length > MAX_SNAPSHOT_ENTRIES)
+      return `The repository has over ${MAX_SNAPSHOT_ENTRIES.toLocaleString('en-US')} files and folders.`
+  }
+  return undefined
+}
+
+/** Writes the files of one commit. It checks their number and size first, so a hostile commit cannot fill the disk. */
+async function stageCommit(source: CommitSource, stagingDir: string, sha: string, signal?: AbortSignal): Promise<Result<void, TaskFailure>> {
+  const unreadable = err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' })
+  const files = await listCommitFiles(source, sha, signal).catch(() => undefined)
+  if (!files)
+    return unreadable
+  const problem = findSizeProblem(files)
+  if (problem)
+    return err({ _tag: 'Capacity', message: problem })
+
+  let batch: CommitFile[] = []
+  let bytes = 0
+  for (const [index, file] of files.entries()) {
+    batch.push(file)
+    bytes += file.size
+    if (bytes < 8 * 1024 * 1024 && batch.length < 1024 && index < files.length - 1)
+      continue
+    const written = await writeCommitFiles(source, stagingDir, batch, signal).then(() => true, () => false)
+    if (!written)
+      return unreadable
+    batch = []
+    bytes = 0
+  }
+  return ok(undefined)
+}
+
+/** Stages the files of a pull request. Reads them from the checkout when they are there, and downloads them otherwise. */
+async function stagePullRequestCommit(input: {
+  cwd: string
+  url: string
+  sha: string
+  gitDir: string
+  stagingDir: string
+  signal: AbortSignal | undefined
+}): Promise<Result<void, TaskFailure>> {
+  const { cwd, url, sha, gitDir, stagingDir, signal } = input
+  const local = await findCommitInCheckout(cwd, sha)
+  const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, ...(signal ? { signal } : {}) })
+  if (source._tag === 'Err')
+    return source
+  return stageCommit(source.value, stagingDir, sha, signal)
 }
 
 /**
@@ -1210,6 +1287,12 @@ async function stageTrackedLocalWorkspace(options: {
     await copyFile(realFilePath, destPath)
   }
   return ok(undefined)
+}
+
+async function isArchiveRefused(folder: string, archive: Buffer): Promise<boolean> {
+  const path = join(folder, 'check.tar.gz')
+  await writeFile(path, archive)
+  return (await inspectTarArchiveSafety(path))._tag === 'Err'
 }
 
 async function packMinimalStrippedArchive(input: {
@@ -1420,7 +1503,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
       lines.push('', plainAttribution)
   }
 
-  return `${lines.join('\n')}\n`
+  return `${plainText(lines.join('\n'))}\n`
 }
 
 /**
@@ -1432,7 +1515,10 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
 export async function runLocalReview(options: LocalReviewOptions = {}): Promise<Result<LocalReviewResult, TaskFailure>> {
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
-  const execFn = options.exec ?? defaultLocalExec
+  const { signal } = options
+  const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
+    defaultLocalExec(command, args, { ...execOptions, ...(signal ? { signal } : {}) }))
+  const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
   const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
   const cwd = root ?? initialCwd
 
@@ -1465,6 +1551,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
   let readBaseFile: BaseFileReader
+  let pullRequestUrl: string | undefined
   let change: ReviewedChange
 
   const readCommand: ReadCommand = async (command, args) => {
@@ -1596,7 +1683,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const comparePath = `repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
     const [compareJsonRes, compareDiffRes] = await Promise.all([
       safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname), { cwd, maxOutputChars: MAX_CHANGE_CHARS }),
-      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname, ['-H', 'Accept: application/vnd.github.v3.diff']), { cwd, maxOutputChars: MAX_CHANGE_CHARS }),
+      readPatchViaGh(execFn, cwd, comparePath, githubHostname),
     ])
     if (compareJsonRes._tag === 'Err')
       return compareJsonRes
@@ -1642,6 +1729,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
+    pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
     ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
@@ -2024,15 +2112,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let snapshotArchive: Buffer | undefined
   let strippedEntries = 0
   let context: LocalReviewResult['context'] = 'diff_only'
-  if (isLocalBranchReview && options.exec === undefined && selectedDriver.id !== 'http') {
+  let missingFilesReason: string | undefined
+  if (options.exec === undefined && selectedDriver.id !== 'http') {
     const trackedTempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-'))
     const trackedStagingDir = join(trackedTempRoot, 'workspace')
     try {
       await mkdir(trackedStagingDir, { recursive: true })
-      const staged = workspaceCommit
-        ? await stageCommit(cwd, trackedStagingDir, workspaceCommit).then(ok, () =>
-            err<TaskFailure>({ _tag: 'Permanent', message: 'Cannot read the reviewed commit files. Using the diff and rules only.' }))
-        : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      const staged = pullRequestUrl && headSha
+        ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, signal: options.signal })
+        : workspaceCommit
+          ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit, options.signal)
+          : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      if (signal?.aborted)
+        return stopped
       if (staged._tag === 'Ok') {
         for (const rule of safeRules)
           await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
@@ -2041,7 +2133,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           contextJson,
           extraFiles: { '.pulld-diff.patch': safeDiffText },
         })
-        if (builtSnapshot._tag === 'Ok') {
+        // The sandbox checks each archive. Ask it now, because a refusal there would end the review.
+        const refused = builtSnapshot._tag === 'Ok' && await isArchiveRefused(trackedTempRoot, builtSnapshot.value.archive)
+        if (builtSnapshot._tag === 'Ok' && !refused) {
           const touchedSet = new Set(touchedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
           const strippedChangedCreds = builtSnapshot.value.strippedFiles.filter(
             p => touchedSet.has(p) && isSensitiveCredentialPath(p),
@@ -2051,22 +2145,29 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           }
           strippedEntries = builtSnapshot.value.strippedFiles.length
           snapshotArchive = builtSnapshot.value.archive
-          context = workspaceCommit ? 'commit' : 'working_tree'
+          context = workspaceCommit || !isLocalBranchReview ? 'commit' : 'working_tree'
         }
         else {
-          options.onLog?.('Could not pack repository files. Using the diff and rules only.')
+          missingFilesReason = builtSnapshot._tag === 'Err' && builtSnapshot.error._tag === 'Capacity'
+            ? `The files of the repository are over ${MAX_SNAPSHOT_BYTES / 1024 / 1024} MB when packed.`
+            : 'The files of the repository do not fit in the sandbox.'
         }
       }
       else {
-        options.onLog?.(staged.error.message)
+        missingFilesReason = redactSecrets(staged.error.message, { privateDetails })
       }
     }
     finally {
-      await rm(trackedTempRoot, { recursive: true, force: true }).catch(() => {
-        // Best-effort cleanup of tracked workspace staging dir.
+      // A stopped download can still write for a moment.
+      await rm(trackedTempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
+        warnings.push(`Could not delete the temporary copy of the repository at ${trackedTempRoot}.`)
       })
     }
   }
+  if (signal?.aborted)
+    return stopped
+  if (missingFilesReason)
+    warnings.push(`${DIFF_ONLY_REASON} ${missingFilesReason}`)
   if (!snapshotArchive) {
     const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
     if (minimal._tag === 'Err')
@@ -2093,6 +2194,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
+      if (signal?.aborted)
+        return stopped
       const prepared = await prepareJobSandbox({
         job,
         profile: { ...profile, mcps: {}, repoMcps: {} },
@@ -2232,6 +2335,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
 
+  // A person who stopped the review does not want its comment.
+  if (signal?.aborted)
+    return stopped
+
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
 
@@ -2322,6 +2429,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || Boolean(partial)
     || Boolean(enforceIncompleteReason)
     || Boolean(changeDataIncompleteReason)
+    || Boolean(missingFilesReason)
     || Boolean(builtFilesLine)
     || Boolean(securityPassIncompleteReason)
     || hasBinaryFiles
@@ -2474,6 +2582,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         kind: 'review',
         label: 'incomplete diff',
         reason: changeDataIncompleteReason,
+      }
+    }
+    else if (missingFilesReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'diff only',
+        reason: DIFF_ONLY_REASON,
       }
     }
     else if (builtFilesLine) {
