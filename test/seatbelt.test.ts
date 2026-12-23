@@ -42,10 +42,18 @@ it('checks Seatbelt with the rules of a real job, not with open ones', () => {
 
 // Each job gets a home folder of its own, so keep the real one. The Keychain and the settings live there.
 const realHome = homedir()
+it('refuses an agent that has a shell', async () => {
+  const prepared = await prepareJobSandbox({ job: { ...job, trustTier: 'trusted' }, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt' })
+  expect(prepared).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('--sandbox docker') } })
+})
+
 /** Runs a program outside the sandbox, to prove that a way out exists before a test says that it is closed. */
 const outside = (command: string, args: string[]) => spawnSync(command, args, { env: { ...process.env, HOME: realHome }, encoding: 'utf8', timeout: 20_000 })
 const sleep = (milliseconds: number) => new Promise(resolve => setTimeout(resolve, milliseconds))
 const node = realpathSync(process.execPath)
+
+/** These tests change the Keychain, the settings or the clipboard of whoever runs them. */
+const onThrowawayMac = it.runIf(process.env.CI)
 
 /** A real job in a real sandbox, next to files that it must not reach. */
 async function startJob() {
@@ -64,7 +72,7 @@ async function startJob() {
   await writeFile(join(paths.workspaceDir, 'code.ts'), 'export const a = 1\n')
   const run = (command: string, args: string[] = [], options: { input?: string, home?: string } = {}) => {
     const wrapped = paths.wrapCommand!(command, args, { HOME: options.home ?? home, PATH: process.env.PATH ?? '' })
-    const result = spawnSync(wrapped.command, wrapped.args, { cwd: paths.workspaceDir, env: wrapped.env, input: options.input ?? '', encoding: 'utf8', timeout: 20_000 })
+    const result = spawnSync(wrapped.command, wrapped.args, { cwd: paths.workspaceDir, env: wrapped.env, encoding: 'utf8', timeout: 20_000, ...(options.input === undefined ? { stdio: ['ignore', 'pipe', 'pipe'] } : { input: options.input }) })
     return { status: result.status, stdout: result.stdout, stderr: result.stderr }
   }
   return { home, paths, rootDir, run }
@@ -90,8 +98,7 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
       expect(run('/bin/ls', [path]), path).toMatchObject({ status: 1, stdout: '' })
   })
 
-  // This one writes to the login Keychain of whoever runs it, so it stays on throwaway machines.
-  it.runIf(process.env.CI)('cannot open an item in the login Keychain', async () => {
+  onThrowawayMac('cannot open an item in the login Keychain', async () => {
     const item = ['-s', 'pulldemon-test-entry']
     const remove = () => outside('security', ['delete-generic-password', ...item])
     remove()
@@ -122,20 +129,22 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const copyNotes = (name: string) => `cat "${home}/notes.txt" > "${proof(name)}"`
     await writeFile(join(app, 'Contents/MacOS/run'), `#!/bin/sh\n${copyNotes('open')}\n`, { mode: 0o755 })
     const label = 'pulldemon-escape'
-    const submit = ['submit', '-l', label, '--', '/bin/sh', '-c', copyNotes('launchctl')]
-    cleanups.push(async () => outside('/bin/launchctl', ['remove', label]))
+    // macOS refuses a name that it still knows, so each try has its own.
+    const submit = (place: string) => ['submit', '-l', `${label}-${place}`, '--', '/bin/sh', '-c', copyNotes('launchctl')]
+    const remove = () => ['outside', 'inside'].forEach(place => outside('/bin/launchctl', ['remove', `${label}-${place}`]))
+    cleanups.push(async () => remove())
 
     outside('/usr/bin/open', ['-g', app])
-    outside('/bin/launchctl', submit)
+    outside('/bin/launchctl', submit('outside'))
     await sleep(3000)
     for (const name of ['open', 'launchctl']) {
       expect(await readFile(proof(name), 'utf8'), name).toBe('private notes')
       await rm(proof(name))
     }
-    outside('/bin/launchctl', ['remove', label])
+    remove()
 
     run('/usr/bin/open', ['-g', app])
-    run('/bin/launchctl', submit)
+    run('/bin/launchctl', submit('inside'))
     await sleep(3000)
     expect(existsSync(proof('open'))).toBe(false)
     expect(existsSync(proof('launchctl'))).toBe(false)
@@ -158,18 +167,85 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     expect(run(node, [...connect, other]).stdout).toBe('EPERM\n')
   })
 
-  it('cannot mount a disk, change your settings or read the clipboard', async () => {
+  onThrowawayMac('cannot give orders to another app', async () => {
+    const { run } = await startJob()
+    const ask = ['-e', 'tell application "Finder" to get name of startup disk']
+    expect(outside('/usr/bin/osascript', ask)).toMatchObject({ status: 0, stdout: expect.stringMatching(/\w/) })
+    expect(run('/usr/bin/osascript', ask).stdout).toBe('')
+  })
+
+  onThrowawayMac('cannot mount a disk', async () => {
     const { paths, run } = await startJob()
     const image = join(paths.workspaceDir, 'disk.dmg')
+    const volume = '/Volumes/pulldemon-escape'
+    const detach = () => outside('/usr/bin/hdiutil', ['detach', volume])
+    cleanups.push(async () => detach())
     expect(outside('/usr/bin/hdiutil', ['create', '-size', '1m', '-fs', 'HFS+', '-volname', 'pulldemon-escape', image]).status).toBe(0)
+    outside('/usr/bin/hdiutil', ['attach', '-nobrowse', image])
+    expect(existsSync(volume)).toBe(true)
+    detach()
     expect(run('/usr/bin/hdiutil', ['attach', '-nobrowse', image]).status).not.toBe(0)
-    expect(existsSync('/Volumes/pulldemon-escape')).toBe(false)
+    expect(existsSync(volume)).toBe(false)
+  })
 
-    cleanups.push(async () => outside('/usr/bin/defaults', ['delete', 'dev.pulld.escape']))
-    run('/usr/bin/defaults', ['write', 'dev.pulld.escape', 'key', 'changed'], { home: realHome })
-    expect(outside('/usr/bin/defaults', ['read', 'dev.pulld.escape', 'key']).status).not.toBe(0)
+  onThrowawayMac('cannot change the settings of an app', async () => {
+    const { run } = await startJob()
+    const settings = (...args: string[]) => outside('/usr/bin/defaults', args).stdout.trim()
+    const write = (value: string) => ['write', 'dev.pulld.escape', 'key', value]
+    cleanups.push(async () => settings('delete', 'dev.pulld.escape'))
+    outside('/usr/bin/defaults', write('outside'))
+    expect(settings('read', 'dev.pulld.escape', 'key')).toBe('outside')
+    run('/usr/bin/defaults', write('inside'), { home: realHome })
+    expect(settings('read', 'dev.pulld.escape', 'key')).toBe('outside')
+  })
 
+  onThrowawayMac('cannot read the clipboard', async () => {
+    const { run } = await startJob()
+    spawnSync('/usr/bin/pbcopy', { input: 'copied password' })
+    expect(outside('/usr/bin/pbpaste', []).stdout).toBe('copied password')
     expect(run('/usr/bin/pbpaste').stdout).toBe('')
+  })
+
+  // macOS 15 and 26 allow this under any profile, so agents with a shell are refused. A red test here means that Apple closed it.
+  it.fails('cannot read the environment of your other programs', async () => {
+    const { run } = await startJob()
+    const other = spawn(node, ['-e', 'console.log("ready");setInterval(() => {}, 1000)'], { env: { PULLD_CANARY: 'canary-9417' } })
+    cleanups.push(async () => other.kill())
+    await once(other.stdout, 'data')
+    // sysctl({ CTL_KERN, KERN_PROCARGS2, pid }) returns the arguments and environment of any process of the same user.
+    const read = ['-e', '$m=pack("i3",1,49,$ARGV[0]);$n=262144;$l=pack("Q",$n);$b="\\0"x$n;syscall(202,$m,3,$b,$l,0,0)==0 or die "refused: $!\\n";$b=~/(canary-\\d+)/ and print $1', String(other.pid)]
+    expect(outside('/usr/bin/perl', read).stdout).toBe('canary-9417')
+    expect(run('/usr/bin/perl', read).stdout).toBe('')
+  })
+
+  it('cannot list your other programs', async () => {
+    const { run } = await startJob()
+    // sysctl({ CTL_KERN, KERN_PROC, KERN_PROC_ALL }) returns every program on the machine.
+    const list = ['-e', '$m=pack("i3",1,14,0);$n=4194304;$l=pack("Q",$n);$b="\\0"x$n;syscall(202,$m,3,$b,$l,0,0)==0 or die "refused: $!\\n";print "listed"']
+    expect(outside('/usr/bin/perl', list).stdout).toBe('listed')
+    expect(run('/usr/bin/perl', list)).toMatchObject({ stdout: '', stderr: expect.stringContaining('refused') })
+  })
+
+  it('cannot open another terminal, where you type', async () => {
+    const { run } = await startJob()
+    // script(1) gives the inner shell a terminal of its own, and the shell prints its name.
+    const terminal = spawn('/usr/bin/script', ['-q', '/dev/null', '/bin/sh', '-c', 'tty; sleep 30'], { stdio: ['ignore', 'pipe', 'inherit'] })
+    cleanups.push(async () => terminal.kill())
+    let shown = ''
+    for await (const chunk of terminal.stdout) {
+      shown += chunk
+      if (/ttys\d+\r?\n/.test(shown))
+        break
+    }
+    const name = /\/dev\/ttys\d+/.exec(shown)?.[0] ?? ''
+    const open = ['-e', 'open(my $t, "+<", $ARGV[0]) or die "refused: $!\\n"; print "opened"', name]
+    expect(outside('/usr/bin/perl', open).stdout).toBe('opened')
+    expect(run('/usr/bin/perl', open).stdout).toBe('')
+  })
+
+  it('can open a terminal of its own', async () => {
+    const { run } = await startJob()
+    expect(run('/usr/bin/script', ['-q', '/dev/null', '/bin/echo', 'own terminal']).stdout).toContain('own terminal')
   })
 
   it('resolves names and opens secure connections', async () => {
