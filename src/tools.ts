@@ -33,7 +33,6 @@ const ALLOWED_RELEASE_NOTES_HOSTS: ReadonlySet<string> = new Set(['registry.npmj
 const MAX_NPM_METADATA_BYTES = 4 * 1024 * 1024
 const MAX_GITHUB_RELEASES_BYTES = 2 * 1024 * 1024
 const MAX_RELEASE_NOTES_REDIRECTS = 2
-const PARTIAL_PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g
 const SECRET_KEY_NAME_PATTERN = /^[A-Z_]\w{0,127}$/i
 
 export const RESERVED_PLATFORM_SECRET_KEYS: ReadonlySet<string> = new Set([
@@ -172,8 +171,7 @@ export function isValidRepoSlug(value: string): boolean {
 }
 
 export function scrubToolText(input: string, options: ScrubberOptions = {}): string {
-  const withoutPartialKey = input.replace(PARTIAL_PRIVATE_KEY_PATTERN, '[REDACTED_PRIVATE_KEY]')
-  return redactSecrets(withoutPartialKey, options)
+  return redactSecrets(input, options)
 }
 
 export function buildSanitizedToolEnv(
