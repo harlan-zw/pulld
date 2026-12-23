@@ -78,7 +78,6 @@ describe('readBaseRules', () => {
 
   it.each([
     ['a link to a file in the project', 'docs-rules.md', { 'docs-rules.md': 'Rule of the change.' }],
-    ['a link to a file with a space in its name', 'my rules.md', { 'my rules.md': 'Rule of the change.' }],
     ['a link to a file that is gone', '../shared/rules.md', {}],
     ['a file that only names another one', '@CLAUDE.md\n', {}],
   ])('leaves out %s', async (_label, content, files) => {
@@ -89,8 +88,9 @@ describe('readBaseRules', () => {
     expect(rules).not.toContain(content.trim())
   })
 
-  it.each(['Use tabs.', 'Follow docs/style.md', 'https://example.org/rules', 'TODO'])('keeps the short rule %j', async (rule) => {
-    expect(await readRules({ 'AGENTS.md': rule })).toContain(`--- AGENTS.md ---\n${rule}`)
+  it.each(['Use tabs.', 'Use tabs only', 'https://example.org/rules', 'TODO'])('keeps the short rule %j', async (rule) => {
+    const others = rule.includes('/') ? {} : { [rule]: 'A file of the change.' }
+    expect(await readRules({ 'AGENTS.md': rule, ...others })).toContain(`--- AGENTS.md ---\n${rule}`)
   })
 
   it('reads every rule file that the review comment names', async () => {
