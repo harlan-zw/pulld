@@ -9,7 +9,7 @@ const base = 'b'.repeat(40)
 const person = (login: string) => ({ login, type: 'User' })
 
 /** Sends one GitHub delivery through the relay and says whether it would start an agent, and with what. */
-async function delivery(eventName: string, payload: JsonObject, options: { policy?: string, permissions?: Record<string, string | number>, policyStatus?: number, policyError?: boolean } = {}) {
+async function delivery(eventName: string, payload: JsonObject, options: { policy?: string, permissions?: Record<string, string | number>, policyStatus?: number, policyError?: boolean, headRepo?: string | number } = {}) {
   const event = classifyWebhookEvent({ eventName, payload: { repository: { full_name: 'acme/app', default_branch: 'main' }, ...payload } })
   if (event._tag !== 'TriageIssue' && event._tag !== 'CommentCommand' && event._tag !== 'ReviewPr' && event._tag !== 'ReviewCommentReply')
     return undefined
@@ -50,8 +50,10 @@ async function delivery(eventName: string, payload: JsonObject, options: { polic
         return Response.json({}, { status: permission })
       if (permission)
         return Response.json({ permission })
+      if (pathname.endsWith('/pulls/7') && typeof options.headRepo === 'number')
+        return Response.json({}, { status: options.headRepo })
       if (pathname.endsWith('/pulls/7'))
-        return Response.json({ number: 7, state: 'open', changed_files: 0, base: { ref: 'main', sha: base }, head: { sha: head, repo: { full_name: 'stranger/app' } } })
+        return Response.json({ number: 7, state: 'open', user: person('ana'), changed_files: 0, base: { ref: 'main', sha: base, repo: { full_name: 'acme/app' } }, head: { sha: head, repo: { full_name: options.headRepo ?? 'stranger/app' } } })
       if (pathname.endsWith('/check-runs'))
         return Response.json({ id: 5 }, { status: 201 })
       return Response.json(pathname.includes('/compare/') ? { files: [] } : [])
@@ -87,6 +89,15 @@ function fork(association: string) {
     pull_request: { number: 7, user: person('stranger'), author_association: association, head: { sha: head, repo: { full_name: 'stranger/app' } }, base: { ref: 'main', sha: base, repo: { full_name: 'acme/app' } } },
   }
 }
+function reply(login: string) {
+  return {
+    action: 'created',
+    sender: person(login),
+    pull_request: { number: 7, head: { sha: head }, base: { ref: 'main', sha: base } },
+    comment: { id: 2, in_reply_to_id: 1, body: '@pulld why?', user: person(login), author_association: 'MEMBER' },
+  }
+}
+const onPullRequest = { ...comment('ben', 'MEMBER'), issue: { number: 7, pull_request: { url: 'https://api.github.com/repos/acme/app/pulls/7' } } }
 const skipped = { skipped: 'OutsideAuthor', writes: [], reason: expect.stringContaining('stranger') }
 
 describe('the GitHub App route', () => {
@@ -119,6 +130,23 @@ describe('the GitHub App route', () => {
     const labeled = issue('labeled', 'NONE', { label: { name: 'pulld:triage' }, sender: person('maintainer') })
     expect(await delivery('issues', labeled, { permissions: { maintainer: 'write' } })).toMatchObject({ trigger: 'issue_opened', trustTier: 'untrusted' })
     expect(await delivery('issues', labeled, { permissions: { maintainer: 'triage' } })).toEqual({ ...skipped, reason: 'maintainer added pulld:triage to #7 and cannot push to the repository.' })
+  })
+
+  // The Action finds this out in readChangeOrigin. The App must give the same answer.
+  it.each<[string, string, JsonObject, Parameters<typeof delivery>[2], boolean | null, string[]]>([
+    ['a branch', 'pull_request', { action: 'synchronize', sender: person('ben'), pull_request: { ...fork('NONE').pull_request, user: person('ana'), head: { sha: head, repo: { full_name: 'acme/app' } } } }, { headRepo: 'acme/app' }, true, ['ana', 'ben']],
+    ['a fork that the policy lets in', 'pull_request', fork('NONE'), { policy: 'outsideAuthors: true\n' }, false, ['ana', 'stranger']],
+    ['a command on a branch', 'issue_comment', onPullRequest, { headRepo: 'acme/app' }, true, ['ana', 'ben']],
+    ['a command on a fork', 'issue_comment', onPullRequest, {}, false, ['ana', 'ben']],
+    ['an answer on a branch', 'pull_request_review_comment', reply('ben'), { headRepo: 'acme/app' }, true, ['ana', 'ben']],
+    ['an answer when GitHub does not say where the branch is', 'pull_request_review_comment', reply('ben'), { headRepo: 502 }, null, ['ben']],
+    ['an issue of a member', 'issues', issue('opened', 'MEMBER'), {}, true, ['stranger']],
+    ['an issue that the policy lets in', 'issues', issue('opened', 'NONE'), { policy: 'outsideAuthors: true\n' }, false, ['stranger']],
+    ['an issue with the label of a maintainer', 'issues', issue('labeled', 'NONE', { label: { name: 'pulld:triage' }, sender: person('ben') }), { permissions: { ben: 'write' } }, true, ['ben', 'stranger']],
+  ])('says where the work comes from: %s', async (_, eventName, payload, options, changeFromInside, authors) => {
+    const spec = await delivery(eventName, payload, options)
+    expect(spec).toMatchObject({ metadata: { changeFromInside } })
+    expect(spec && 'metadata' in spec && [spec.metadata?.changeAuthors].flat().toSorted()).toEqual(authors)
   })
 
   it('names the login and the way in, and never repeats words by the author', async () => {

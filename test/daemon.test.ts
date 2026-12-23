@@ -2621,12 +2621,14 @@ describe('startPulldDaemon', () => {
     ['a change from inside, in an untrusted workflow', { trustTier: 'untrusted', metadata: { changeFromInside: true, changeAuthors: ['ana'] } }, {}, 'claude', false, undefined],
     ['a scheduled run', { trigger: 'schedule', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, metadata: {} }, { CODEX_API_KEY: 'key' }, 'claude', false, undefined],
     ['a change from outside, with a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true, undefined],
-    ['a change from outside, without a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, {}, undefined, undefined, 'This change is from outside, and this machine reviews outside changes only with an API key or a local model.'],
+    ['a change from outside, without a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, {}, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
+    ['a change from outside, in a workflow that names Claude', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model. Set "agent: auto" in the workflow and in .pulld.yaml.'],
+    ['a change from outside, in a workflow that names Claude, with a key only for Codex, which has a shell', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { CODEX_API_KEY: 'key' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
     ['a job of an older Action', { metadata: {} }, {}, undefined, undefined, 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.'],
-    ['a change when GitHub did not answer', { metadata: { changeFromInside: null, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say where this change comes from. Run the workflow again.'],
-    ['an account that the owner took off', { metadata: { changeFromInside: true, changeAuthors: ['ana', 'Helper[bot]'] } }, {}, undefined, undefined, 'This machine reviews changes from Helper[bot] only with an API key or a local model.'],
-    ['a change without its author, when the owner has a list', { metadata: { changeFromInside: true, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say who wrote this change, and this machine does not review the changes of everybody. Run the workflow again.'],
-    ['a repair for such an account, because its shell finds the login beside a key', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'], metadata: { changeFromInside: true, changeAuthors: ['helper[bot]'] } }, { CODEX_API_KEY: 'key', OPENAI_API_KEY: 'key' }, undefined, undefined, 'This machine reviews changes from helper[bot] only with an API key or a local model. A repair also needs a sandbox for each job, because its shell could open the login.'],
+    ['a change when GitHub did not answer', { metadata: { changeFromInside: null, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say where this change comes from. Try again.'],
+    ['an account that the owner took off', { metadata: { changeFromInside: true, changeAuthors: ['ana', 'Helper[bot]'] } }, {}, undefined, undefined, 'This machine works on changes from Helper[bot] only with an API key or a local model.'],
+    ['a change without its author, when the owner has a list', { metadata: { changeFromInside: true, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say who wrote this change, and this machine does not work on the changes of everybody. Try again.'],
+    ['a repair for such an account, because its shell finds the login beside a key', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'], metadata: { changeFromInside: true, changeAuthors: ['helper[bot]'] } }, { CODEX_API_KEY: 'key', OPENAI_API_KEY: 'key' }, undefined, undefined, 'This machine works on changes from helper[bot] only with an API key or a local model. A repair also needs a sandbox for each job, because its shell could open the login.'],
     ['a change from outside with a model of Codex, which has a shell', { model: 'gpt-5.5', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key' }, undefined, undefined, undefined],
   ] as const)('spends the plan login only on changes from people in the repository: %s', async (_name, job, keys, program, withoutLogin, reason) => {
     const ws = new MockWebSocket('ws://localhost')
@@ -2657,7 +2659,7 @@ describe('startPulldDaemon', () => {
       expect(runs).toEqual(program ? [{ program, withoutLogin }] : [])
       expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(program
         ? { status: 'succeeded' }
-        : reason ? { status: 'cancelled', message: `[pulld:deferred:outside_change] Not reviewed. ${reason}` } : { status: 'failed', message: expect.stringContaining('it runs in codex') })
+        : reason ? /too old|did not say/.test(reason) ? { status: 'failed', message: reason } : { status: 'cancelled', message: `[pulld:deferred:outside_change] ${'trigger' in job && job.trigger === 'repair' ? 'Not started.' : 'Not reviewed.'} ${reason}` } : { status: 'failed', message: expect.stringContaining('it runs in codex') })
     }
     finally {
       await handle.stop()
@@ -2752,7 +2754,7 @@ describe('startPulldDaemon', () => {
       relayUrl: 'https://relay.example.com/',
       token: 'daemon-secret',
       daemonId: 'daemon-outer-sandbox',
-      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4, planLoginNotFor: ['renovate[bot]'] },
       drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
       controlSocketPath: socket,
       closesFiles: outerSandbox === '1',
@@ -2833,7 +2835,7 @@ describe('startPulldDaemon', () => {
       await handle.controlReady
       let status = ''
       expect(await runCli(['status', '--socket', socket], { env: { HOME: dir }, stdout: text => status += text })).toBe(0)
-      expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready, not for changes from outside)`)
+      expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready, not for changes from outside)\nPlan login: not for changes from renovate[bot]\n`)
       expect(status).toContain(describeClosedFiles(outerSandbox === '1'))
 
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
@@ -3623,6 +3625,86 @@ describe('startPulldDaemon', () => {
     finally {
       await handle.stop()
     }
+  })
+
+  describe('a review that it cannot read in full', () => {
+    const readable = { summary: 'Wrong greeting', proof: 'It says bye.', severity: 'medium', confidence: 70 }
+    const review = { type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [{ ...readable, severity: 'urgent' }] }
+    const comment = { type: 'comment', target: 'pr', number: 7, body: 'Thanks.' }
+    const merge = { type: 'enable_auto_merge', prNumber: 7 }
+    const reason = 'Partial review: 1 finding could not be read: "Wrong greeting".'
+
+    /** Runs one job. Each turn of the agent gives the next answer, and each check of a patch fails. */
+    async function runJob(job: Partial<JobSpec>, answers: unknown[][]) {
+      const sockets: MockWebSocket[] = []
+      const logs: string[] = []
+      const turns = answers.map(proposals => ok({ proposals: [], sessionId: 's', finalText: ['```pulld-proposals', JSON.stringify({ proposals }), '```'].join('\n') }))
+      const left = [...turns]
+      const handle = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-partial',
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [{ id: 'claude', probe: async () => ({ kind: 'claude', id: 'claude', ready: true }), run: async () => left.shift()!, resume: async () => left.shift()! }],
+        sandboxBackend: 'bwrap',
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      try {
+        const ws = sockets[0]!
+        const events = () => ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+        ws.open()
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+        const spec = makeJob({ allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], limits: { timeoutSec: 30, maxVerifyRounds: turns.length > 1 ? turns.length : 0 }, ...job })
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: spec })
+        for (let round = 1; round < turns.length; round++) {
+          await waitFor(() => events().some(event => event.type === 'job.proposal' && event.round === round))
+          ws.receiveFromRelay({ _tag: 'JobVerifyFeedback', jobId: spec.id, round, passed: false, outputTail: 'Failed test.' })
+        }
+        await waitFor(() => events().some(event => event.type === 'job.completed' || (event.type === 'job.proposal' && event.round === turns.length && turns.length > 1)))
+        return { sent: events().flatMap(event => event.type === 'job.proposal' ? [event] : []), logs: logs.join('\n'), status: events().find(event => event.type === 'job.completed') }
+      }
+      finally {
+        await handle.stop()
+      }
+    }
+
+    it('publishes it as partial, without the merge, when the publisher can read the mark', async () => {
+      const { sent, logs } = await runJob({ readsPartialReview: true }, [[review, comment, merge]])
+      expect(sent.map(event => event.proposal)).toMatchObject([{ type: 'post_review', event: 'REQUEST_CHANGES' }, { type: 'comment' }])
+      expect(logs).toContain(reason)
+    })
+
+    // An older Action or relay calls an open problem fixed when a review leaves it out. An owner can set metadata there.
+    it.each([{}, { metadata: { readsPartialReview: true } }])('refuses it when the publisher does not say that it can read the mark: %o', async (job) => {
+      const { sent, logs, status } = await runJob(job, [[review, comment, merge]])
+      expect(sent).toEqual([])
+      expect(status).toMatchObject({ status: 'failed' })
+      expect(logs).not.toContain('Partial review')
+    })
+
+    // Here the merge is the work, and the review is only an extra.
+    it('leaves another job as it was', async () => {
+      const { sent } = await runJob({ trigger: 'issue_comment', readsPartialReview: true }, [[review, comment, merge]])
+      expect(sent.map(event => event.proposal.type)).toEqual(['comment', 'enable_auto_merge'])
+    })
+
+    it('keeps a lost warning after a failed patch check too', async () => {
+      const patch = { type: 'propose_patch', title: 'fix: greet', body: 'Says hello.', diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new', targetPrNumber: 7 }
+      const clean = { ...review, findings: [readable] }
+      const { sent } = await runJob(
+        { trustTier: 'trusted', allowedOutputs: ['post_review', 'comment', 'propose_patch'], readsPartialReview: true },
+        [[clean, patch], [clean, patch, { type: 'comment', body: 'Do not merge. Auth is bypassed.' }]],
+      )
+      const [first, second] = sent.filter(event => event.proposal.type === 'post_review')
+      expect(first).toMatchObject({ round: 1, proposal: { event: 'APPROVE' } })
+      expect(second).toMatchObject({ round: 2, proposal: { event: 'REQUEST_CHANGES' } })
+      expect(JSON.stringify(second)).toContain('comment: Do not merge. Auth is bypassed.')
+    })
   })
 
   it('auto-captures workspaceDiff from external sealed baseline git edits, logs rejectedReasons on partial rejection, and gates job.round_ready on relay capability', async () => {

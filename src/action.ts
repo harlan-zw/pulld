@@ -38,6 +38,7 @@ import { promisify } from 'node:util'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
 import { describePlanLimit, noteOnEarlierReview, stopOwnAutoMerge } from './action/plan-limit.ts'
 import { refreshReviewLabel } from './action/refresh-label.ts'
+import { replyToAsker } from './action/reply.ts'
 import { createReviewLabels } from './action/review-labels.ts'
 import { readPullRequestStatus } from './action/review-status.ts'
 import {
@@ -105,7 +106,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
-import { readChangeOrigin } from './change-origin.ts'
+import { readChangeOrigin, readOriginWithoutEvent } from './change-origin.ts'
 import { blocksMerge } from './core/result.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -121,10 +122,10 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
-import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
+import { chooseAnotherProgram, plainSentence, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
-import { takePartialMark } from './partial-review.ts'
+import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -206,7 +207,7 @@ import {
   readReviewResult,
   renderWorkingStatusComment,
 } from './review-format.ts'
-import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import {
   createBuiltinReadTools,
@@ -1886,12 +1887,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
   const changeOrigin: ChangeOrigin = eventPayload
-    ? await readChangeOrigin({ event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, github: hasGitHubAuth ? githubHelper : undefined })
+    ? await readChangeOrigin({ eventName: normalizedEventName, event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, github: hasGitHubAuth ? githubHelper : undefined })
     // A follow-up run gets no event, so the first run says it.
-    : {
-        changeFromInside: typeof options.metadata?.changeFromInside === 'boolean' ? options.metadata.changeFromInside : null,
-        changeAuthors: Array.isArray(options.metadata?.changeAuthors) ? options.metadata.changeAuthors.filter(login => typeof login === 'string') : null,
-      }
+    : options.metadata?.changeFromInside === undefined
+      ? readOriginWithoutEvent({ prNumber: effectivePrNumber, issueNumber: options.issueNumber, trigger: options.trigger, atTerminal: false })
+      : {
+          changeFromInside: typeof options.metadata.changeFromInside === 'boolean' ? options.metadata.changeFromInside : null,
+          changeAuthors: Array.isArray(options.metadata.changeAuthors) ? options.metadata.changeAuthors.filter(login => typeof login === 'string') : null,
+        }
   // Outside text never reaches an agent that can write.
   let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
@@ -3783,6 +3786,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+    ...(allowedOutputs.includes('post_review') ? { readsPartialReview: true } : {}),
   }
 
   const registrationBody = JSON.stringify(jobSpec)
@@ -5063,17 +5067,27 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
+  const tellAsker = async (sentence: string): Promise<void> => {
+    if (options.dryRun || !eventPayload || !hasGitHubAuth)
+      return
+    const told = await replyToAsker({ event: eventPayload, sentence, owner: parsedRepo.value.owner, repoPath, github: githubHelper })
+    if (told._tag === 'Err')
+      log(`[pulld] system: Warning: could not say on GitHub why nothing started: ${told.error.message}`)
+  }
+
   if (finalStatus === 'cancelled') {
     const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
     if (deferredInfo) {
       // A grey check lets GitHub merge, so a change that this machine may not review keeps the rule of a limit.
       const stop = deferredInfo.reason === 'outside_change' && requiresReview
-        ? await readPlanLimit('Not reviewed', { limitConfirmed: true }, deferredInfo.summary.replace(/^Not reviewed\. /, ''))
+        ? await readPlanLimit('Not reviewed', { limitConfirmed: true }, plainSentence(deferredInfo.summary.replace(/^Not reviewed\. /, '')))
         : undefined
       if (stop)
         await showStoppedReview(stop, 'Not reviewed')
       else
         await cleanupPreFlightFailure(`⚪ **Deferred** · ${deferredInfo.summary}`, `Deferred (${deferredInfo.reason})`, deferredInfo.summary, 'neutral', 'deferred')
+      if (!stop && deferredInfo.reason === 'outside_change')
+        await tellAsker(plainSentence(deferredInfo.summary))
       const neutral: ActionRunResult = {
         jobId: effectiveJobId,
         ...(stop?.block ? { status: 'failed' } : { status: 'neutral', neutralReason: 'deferred' }),
@@ -5087,7 +5101,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         published: [],
         shouldFail: stop?.block !== undefined,
       }
-      log(`[pulld] system: Job deferred (${deferredInfo.reason}): ${deferredInfo.summary}. Exiting neutrally.`)
+      log(`[pulld] system: ${stop ? stop.summary : `Job deferred (${deferredInfo.reason}): ${deferredInfo.summary}.`} ${stop?.block ? 'The check is red.' : 'Exiting neutrally.'}`)
       await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
       return ok(neutral)
     }
@@ -5165,9 +5179,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const unreadParts: string[] = []
   const takeUnreadParts = (marked: Extract<SafeOutputProposal, { type: 'post_review' }>): typeof marked => {
     const { review, reason } = takePartialMark(marked)
-    // The agent wrote these words, so they must not ping a person or close an issue.
-    const safe = redactSecrets(reason ?? '', { privateDetails: actionPrivateDetails })
-    unreadParts.push(...safe.split('\n').filter(line => line.trim()).map(line => neutralizeGitHubMarkdown(line, { mode: 'pr-body' })))
+    unreadParts.push(...readUnreadParts(reason, options.repository, { privateDetails: actionPrivateDetails }))
     return review
   }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
@@ -5410,7 +5422,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       partialReview = {
         reason: [
           securityDiffIncompleteReason ? partialDiffReason : undefined,
-          unreadParts.length > 0 ? 'Part of the answer could not be read. Run the review again.' : undefined,
+          unreadParts.length > 0 ? PARTIAL_ANSWER_REASON : undefined,
           securityPassIncompleteReason && !securityDiffIncompleteReason
             ? planLimit
               ? unreadParts.length > 0 ? 'The security review did not finish.' : planLimit.partialReason
@@ -6167,6 +6179,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
       requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',
     )
+    if (refusal && !requiresReview)
+      await tellAsker(`Not started. ${refusal}`)
   }
 
   const result: ActionRunResult = {
@@ -6925,6 +6939,9 @@ export async function runActionFromEnv(
       return err({ _tag: 'Configuration', message: 'metadata-json must be a JSON object.' })
     metadata = parsedMetadata as JsonObject
   }
+  // GitHub gives every run an event, so a workflow without one proves nothing. A person at a terminal has none.
+  if (!eventPayload && metadata?.changeFromInside === undefined)
+    metadata = { ...metadata, ...(env.GITHUB_ACTIONS === 'true' ? { changeFromInside: null, changeAuthors: null } : { changeFromInside: true, changeAuthors: [] }) }
 
   let explicitTrigger: JobTrigger | undefined
   if (overrides.trigger !== undefined) {
