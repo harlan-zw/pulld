@@ -1870,12 +1870,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
   const sandbox = detectLocalSandbox(options)
-  if (sandbox._tag === 'Err') {
-    return err({
-      _tag: 'Configuration',
-      message: `${sandbox.error.detail} ${sandbox.error.remedy} Use --unsafe-no-sandbox only for trusted local tests.`,
-    })
-  }
+  if (sandbox._tag === 'Err')
+    return err({ _tag: 'Configuration', message: `${formatCannotReview(sandbox.error)}\nUse --unsafe-no-sandbox only for trusted local tests.` })
 
   const person = await readTrustedPerson(
     async path => Number(await readCommand('gh', ghApiArgs(path, githubHostname, ['--jq', '.id']))) || undefined,
@@ -1894,7 +1890,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     profile,
     access,
     platform,
-    reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
+    reviewCommand: [
+      'npx pulldemon review',
+      options.target ?? (prNumber !== undefined && `--pr ${prNumber}`),
+      options.baseRef && `--base ${options.baseRef}`,
+      options.preset && `--preset ${options.preset}`,
+      options.post && '--post',
+    ].filter(Boolean).join(' '),
     sandboxed: sandbox.value !== 'none',
     requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
     ...(model !== undefined ? { model } : {}),
@@ -2086,6 +2088,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
+      if (turnResult.error._tag === 'Transient' && turnResult.error.message.endsWith('turn timed out.')) {
+        return err({
+          ...turnResult.error,
+          message: `The review stopped, because it took longer than ${jobSpec.limits.timeoutSec / 60} minutes.\n\nReview a smaller change, for example:\n  npx pulldemon review --base HEAD~1\n\nNo files changed.`,
+        })
+      }
       if (turnResult.error._tag === 'Authorization' && loginFile) {
         return err({
           _tag: 'Authorization',
