@@ -37,7 +37,7 @@ import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, watchClaudeLogin } from './local-readiness.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
 import { takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -1917,9 +1917,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const model = options.model ?? repoConfig.model
   const reviewCommand = [
     'npx pulldemon review',
-    options.target ?? (prNumber !== undefined && `--pr ${prNumber}`),
-    options.baseRef && `--base ${options.baseRef}`,
-    options.preset && `--preset ${options.preset}`,
+    options.target ? quoteForShell(options.target) : (prNumber !== undefined && `--pr ${prNumber}`),
+    options.baseRef && `--base ${quoteForShell(options.baseRef)}`,
+    options.preset && `--preset ${quoteForShell(options.preset)}`,
     options.post && '--post',
   ].filter(Boolean).join(' ')
   const { selection } = await probeLocalReview({

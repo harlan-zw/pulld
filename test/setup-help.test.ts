@@ -42,7 +42,7 @@ async function machine(claude: string | null, options: { login?: boolean, mode?:
     const review = await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, ...extra })
     return review._tag === 'Err' ? review.error.message : 'reviewed'
   }
-  return { home, bin, env, refusal }
+  return { home, bin, cwd, env, refusal }
 }
 
 const script = (body: string): string => `#!/bin/sh\n${body}\n`
@@ -100,6 +100,13 @@ describe('why Claude Code is not ready', () => {
   it('keeps what you typed in the next command', async () => {
     const { refusal } = await machine(null)
     expect(await refusal({ preset: 'strict' })).toContain('    npx pulldemon review --base main --preset strict --driver http')
+  })
+
+  it('quotes a branch name that a terminal could run', async () => {
+    const { cwd, refusal } = await machine(null)
+    execFileSync('git', ['-C', cwd, 'branch', 'a;id>b'])
+    expect(await refusal({ baseRef: 'a;id>b' })).toContain('npx pulldemon review --base \'a;id>b\' --driver http')
+    expect(await refusal({ baseRef: 'HEAD~0' })).toContain('npx pulldemon review --base HEAD~0 --driver http')
   })
 })
 

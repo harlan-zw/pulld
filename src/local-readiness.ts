@@ -60,7 +60,8 @@ export function detectLocalSandbox(options: {
 
 type ClaudeLogin = Result<string, SetupProblem>
 
-const quotePath = (path: string): string => /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
+/** Keeps a value as one plain word when a person pastes it into a terminal. A stranger can name a branch or a folder. */
+export const quoteForShell = (text: string): string => /^[\w@%+:,./-][\w@%+=:,./~-]*$/.test(text) ? text : `'${text.replaceAll('\'', '\'\\\'\'')}'`
 
 function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
   const file = claudeLoginPath(env)
@@ -68,9 +69,9 @@ function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
   if (!info?.isFile())
     return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
   if (info.uid !== process.getuid?.())
-    return err({ detail: 'Your Claude login file belongs to another user.', command: `sudo chown "$USER" ${quotePath(file)}` })
+    return err({ detail: 'Your Claude login file belongs to another user.', command: `sudo chown "$USER" ${quoteForShell(file)}` })
   if ((info.mode & 0o077) !== 0)
-    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${quotePath(file)}` })
+    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${quoteForShell(file)}` })
   return ok(file)
 }
 
