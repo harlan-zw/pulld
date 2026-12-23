@@ -5359,7 +5359,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       partialReview = {
         reason: joinPartialReasons([
           securityDiffIncompleteReason ? partialDiffReason : undefined,
-          unreadParts.length > 0 ? `Part of the answer could not be read. ${unreadParts.join(' ')} Run the review again.` : undefined,
+          unreadParts.length > 0 ? `${unreadParts.join(' ')} Run the review again.` : undefined,
           securityPassIncompleteReason && !securityDiffIncompleteReason
             ? planLimit
               ? unreadParts.length > 0 ? 'The security review did not finish.' : planLimit.partialReason
