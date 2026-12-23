@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url'
 
 export function shouldCheckChanges(paths: string[]): boolean {
   const instructions = /(?:^|\/)(?:AGENTS|CLAUDE|GLOSSARY|COPY|VISION|SKILL)\.md$/i
-  return paths.some(path => path.length > 0 && (!path.endsWith('.md') || instructions.test(path) || path.startsWith('.github/') || path.startsWith('agent-context/')))
+  // Tests read the Markdown in these folders, so a change to it can break them.
+  const tested = ['.github/', 'agent-context/', 'plugins/', 'test/']
+  return paths.some(path => path.length > 0 && (!path.endsWith('.md') || instructions.test(path) || tested.some(folder => path.startsWith(folder))))
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -19,6 +21,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     throw new Error('GitHub did not provide a valid head commit.')
   const files = !/^[a-f0-9]{40,64}$/.test(base) || /^0+$/.test(base)
     ? execFileSync('git', ['ls-tree', '-r', '--name-only', head], { encoding: 'utf8' })
-    : execFileSync('git', ['diff', '--name-only', base, head, '--'], { encoding: 'utf8' })
+    : execFileSync('git', ['diff', '--no-renames', '--name-only', base, head, '--'], { encoding: 'utf8' })
   process.stdout.write(`code=${shouldCheckChanges(files.split('\n'))}\n`)
 }

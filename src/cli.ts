@@ -92,6 +92,8 @@ import {
   restartDaemonService,
   uninstallDaemonService,
 } from './service.ts'
+import { endByStopSignal, runUntilStopped, stopExitCode } from './stop-signal.ts'
+import { plainJson, plainText } from './terminal-text.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -590,7 +592,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const fetchFn = deps.fetch ?? globalThis.fetch
 
   const emitError = (failure: TaskFailure, json: boolean): number => {
-    stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
+    stderr(`${json ? plainJson({ _tag: 'Err', error: failure }) : plainText(failure.message)}\n`)
     return 1
   }
 
@@ -1013,7 +1015,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
-      const { result: reviewRes, stoppedBy } = await runUntilStopped(stderr, signal => runLocalReview({
+      const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
@@ -1029,29 +1031,29 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      }))
+      }), () => stderr('Stopping the review.\n'))
       if (reviewRes._tag === 'Err' && stoppedBy) {
         stderr('Stopped.\n')
-        return STOP_EXIT_CODES[stoppedBy]
+        return stopExitCode(stoppedBy)
       }
       if (reviewRes._tag === 'Err')
         return emitError(reviewRes.error, command.json)
       if (reviewRes.value.licenseWarning)
         stderr(`${reviewRes.value.licenseWarning}\n`)
       for (const warning of reviewRes.value.warnings ?? [])
-        stderr(`${warning}\n`)
+        stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${JSON.stringify(reviewRes.value)}\n`)
+        stdout(`${plainJson(reviewRes.value)}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
       if (reviewRes.value.postError)
-        stderr(`The review was not posted. ${reviewRes.value.postError}\n`)
+        stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.
       if (stoppedBy)
-        return STOP_EXIT_CODES[stoppedBy]
+        return stopExitCode(stoppedBy)
       if (reviewRes.value.postError)
         return 1
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
@@ -2052,37 +2054,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   }
 }
 
-const STOP_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const
-type StopSignal = keyof typeof STOP_EXIT_CODES
-
-/** Lets a review delete its files before the program ends. A second signal ends the program at once. */
-async function runUntilStopped<T>(
-  stderr: (text: string) => void,
-  run: (signal: AbortSignal) => Promise<T>,
-): Promise<{ result: T, stoppedBy?: StopSignal }> {
-  const controller = new AbortController()
-  let stoppedBy: StopSignal | undefined
-  const signals = Object.keys(STOP_EXIT_CODES) as StopSignal[]
-  const stopListening = () => signals.forEach(name => process.off(name, stop))
-  const stop = (name: StopSignal) => {
-    stopListening()
-    stoppedBy = name
-    stderr('Stopping the review.\n')
-    controller.abort()
-  }
-  signals.forEach(name => process.on(name, stop))
-  try {
-    const result = await run(controller.signal)
-    return { result, ...(stoppedBy ? { stoppedBy } : {}) }
-  }
-  finally {
-    stopListening()
-  }
-}
-
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   try {
     process.exitCode = await runCli(argv)
+    await endByStopSignal(process.exitCode)
   }
   catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error)
