@@ -345,6 +345,8 @@ export type JobEventPayload
     type: 'job.completed'
     status: JobTerminalStatus
     failureReason?: 'provider_capacity'
+    /** The provider itself reported the limit. Without this, the failure can be anything that mentions a limit. */
+    limitConfirmed?: true
     /** ISO time when the provider limit resets, when the provider reports one. */
     retryAt?: string
     message?: string
@@ -1665,8 +1667,6 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         return err({ _tag: 'Configuration', message: 'Invalid job.completed status.' })
       if (raw.failureReason !== undefined && (raw.status !== 'failed' || raw.failureReason !== 'provider_capacity'))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed failure reason.' })
-      if (raw.retryAt !== undefined && (raw.failureReason === undefined || typeof raw.retryAt !== 'string' || !ISO_TIME.test(raw.retryAt)))
-        return err({ _tag: 'Configuration', message: 'Invalid job.completed retry time.' })
       if (raw.message !== undefined && (typeof raw.message !== 'string' || raw.message.length > 4096))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed message.' })
       let usage: Usage | undefined
@@ -1688,7 +1688,9 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
-        ...(raw.retryAt !== undefined ? { retryAt: raw.retryAt } : {}),
+        // These two only inform. A bad value must never cost a job its last event.
+        ...(raw.failureReason !== undefined && raw.limitConfirmed === true ? { limitConfirmed: true } : {}),
+        ...(raw.failureReason !== undefined && typeof raw.retryAt === 'string' && ISO_TIME.test(raw.retryAt) ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
       })

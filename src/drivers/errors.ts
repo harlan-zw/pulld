@@ -1,3 +1,5 @@
+import { homedir } from 'node:os'
+
 const CONTENT_POLICY_REFUSAL_RE = new RegExp(
   [
     // OpenAI / Codex Daybreak cybersecurity safeguard & moderation refusals
@@ -15,6 +17,12 @@ const CONTENT_POLICY_REFUSAL_RE = new RegExp(
   ].join('|'),
   'i',
 )
+
+/** A daemon failure can reach a public log. Do not name the home folder there. */
+export function hideHomeFolder(text: string): string {
+  const home = homedir()
+  return home.length > 1 ? text.replaceAll(home, '~') : text
+}
 
 /** Returns true when a failed driver diagnostic indicates a provider content-policy or safety refusal. */
 export function isContentPolicyRefusal(diagnostic: string): boolean {

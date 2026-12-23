@@ -117,6 +117,15 @@ if (answer === undefined) {
   process.stderr.write('gh: Not Found (HTTP 404)\\n')
   process.exit(1)
 }
+// GitHub CLI 2.107 refuses to print a terminal escape character. An older one does not know the option.
+if (patch && answer.includes('\\u001B') && !args.includes('--allow-escape-sequences')) {
+  process.stderr.write('the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway\\n')
+  process.exit(1)
+}
+if (args.includes('--allow-escape-sequences') && !(patch && answer.includes('\\u001B'))) {
+  process.stderr.write('unknown flag: --allow-escape-sequences\\n')
+  process.exit(1)
+}
 process.stdout.write(patch ? answer : JSON.stringify(answer))
 `
 
