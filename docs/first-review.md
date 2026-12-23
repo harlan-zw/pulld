@@ -8,9 +8,25 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 - Linux, or Windows with WSL2. Macs are not supported yet.
 - Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
   Ubuntu 24.04 needs [three more commands](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
-- An AI model on your machine. The steps below use [Ollama](https://ollama.com).
+- An AI model. Pick one below.
 
-Start Ollama and name a model that you have installed.
+### Use your Claude login
+
+This works on Linux. You need no API key.
+
+```bash
+claude auth login
+```
+
+Skip that command if you already use Claude Code. Pulldemon runs the Claude Code program that you have installed.
+Each review counts toward the limits of your Claude plan.
+
+Pulldemon uses your login only for changes that are yours. Read [whose changes count as yours](guides/whose-changes.md) and [what enters the sandbox](../COMPLIANCE.md#your-own-claude-login-in-a-local-review).
+If you also set up a model or a key, Pulldemon uses that. If it is not ready, the review stops. To choose Claude, add `--driver claude`.
+
+### Use a model on your machine
+
+Start [Ollama](https://ollama.com) and name a model that you have installed.
 
 ```bash
 export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434

@@ -28,14 +28,16 @@ Run `npx pulldemon doctor` first. It checks most of these.
 
 | Message | Do this |
 | --- | --- |
-| `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
-| `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
+| `Bubblewrap is not installed.` or `AppArmor blocks it.` | Run the command in the message. For Ubuntu 24.04, see also [these steps](#ubuntu-2404-blocks-the-sandbox) |
+| `No AI provider is set up.` | [Set up an AI model](first-review.md#what-you-need) |
+| `You set up …, but it is not ready.` | Start that model, or add `--driver claude` to use your Claude login |
+| `a commit that you may not have written` | If you trust that code, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
 | `Refusing to post stale review` | Someone pushed during the review. Run it again |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
-| `HTTP turn timed out` | The model took over 5 minutes. Try a smaller change or a faster model |
+| `it took longer than 5 minutes` | Try a smaller change or a faster model |
 | `The structured review was cut off or malformed` | The model did not finish its answer. Run it again, or try a larger model |
 
 Your AI provider sets its own usage limits. When you reach one, wait for the reset or choose another model with `--driver`.
