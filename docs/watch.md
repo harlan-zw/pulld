@@ -69,6 +69,8 @@ npx pulldemon status
 | A review fails | Tries three times. Then `status` names the reason |
 | It has done 20 reviews today | Goes on tomorrow |
 
+We tested the sleep row by stopping Pulldemon for 7 minutes, on Linux and on a Mac. We did not test a Mac that really sleeps.
+
 To change the daily limit, add `--daily-limit 40`. A review never blocks a merge.
 
 ## Which AI it uses
