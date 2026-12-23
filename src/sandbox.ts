@@ -1,6 +1,6 @@
 import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
-import type { JobSpec, TrustTier } from './protocol.ts'
+import type { AgentBackend, JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -943,12 +943,27 @@ const SEATBELT_SERVICES: readonly string[] = [
 ]
 
 /**
- * Agents that can only read, search and find files in an untrusted review, checked on a Mac.
+ * The jobs that an agent may run under Seatbelt: only those that give it no shell.
  * Seatbelt has no rule for `kern.procargs2`, so any shell could read the environment of your other programs.
- * Codex always has a shell, and Antigravity's driver does not close it. Nobody has run OpenCode here yet.
  */
-const SEATBELT_AGENTS: ReadonlySet<string> = new Set(['claude', 'http'])
-export const SEATBELT_AGENTS_ONLY = 'On a Mac, Pulldemon reviews only with Claude or a local model for now, because macOS lets an agent with a shell read secrets from your other programs.'
+export function seatbeltTrustTiers(agent: AgentBackend): TrustTier[] {
+  switch (agent) {
+    // Pulldemon talks to the model itself, so there is no program with a shell.
+    case 'http':
+      return ['trusted', 'untrusted']
+    // Their shell is closed in an untrusted job, and open in a trusted one.
+    case 'claude':
+    case 'opencode':
+      return ['untrusted']
+    // Codex always has a shell, and the Antigravity driver never closes it. `auto` names no agent.
+    case 'codex':
+    case 'agy':
+    case 'auto':
+      return []
+  }
+}
+
+export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
 
 /**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.
@@ -1777,6 +1792,8 @@ export async function removeDockerContainer(
 }
 
 export interface PrepareSandboxOptions {
+  /** The agent that will run. Pass it when the job says `auto`. */
+  agent?: AgentBackend
   job: JobSpec
   profile: DaemonProfile
   snapshotArchive?: Buffer
@@ -2041,8 +2058,12 @@ export async function prepareJobSandbox(
       message: 'Job execution requires an OS sandbox, but sandbox mode is "none". Enable bwrap, seatbelt, or docker.',
     })
   }
-  if (effectiveBackend === 'seatbelt' && (options.job.trustTier === 'trusted' || !SEATBELT_AGENTS.has(options.job.backend)))
-    return err({ _tag: 'Configuration', message: `${SEATBELT_AGENTS_ONLY} For other jobs, pass --sandbox docker.` })
+  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(options.job.trustTier)) {
+    return err({
+      _tag: 'Configuration',
+      message: `On a Mac, Pulldemon starts only agents that have no shell in this job, because ${SEATBELT_SHELL_REASON} For this job, pass --sandbox docker.`,
+    })
+  }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
     return err({
       _tag: 'Configuration',

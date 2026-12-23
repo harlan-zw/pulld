@@ -40,19 +40,35 @@ it('checks Seatbelt with the rules of a real job, not with open ones', () => {
     expect(profile).toContain('(deny file-read*)')
 })
 
-// Each job gets a home folder of its own, so keep the real one. The Keychain and the settings live there.
-const realHome = homedir()
-it.each<[string, Partial<JobSpec>]>([
-  ['a trusted job, because its agent has a shell', { trustTier: 'trusted' }],
+function start(change: Partial<JobSpec>, agent?: JobSpec['backend']) {
+  return prepareJobSandbox({ job: { ...job, ...change }, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', ...(agent ? { agent } : {}) })
+}
+
+it.each<[string, Partial<JobSpec>, JobSpec['backend']?]>([
+  ['Claude in a trusted job, because it has a shell there', { trustTier: 'trusted' }],
+  ['OpenCode in a trusted job, because it has a shell there', { trustTier: 'trusted', backend: 'opencode' }],
   ['Codex, because it always has a shell', { backend: 'codex' }],
-  ['Antigravity, because its driver does not close the shell', { backend: 'agy' }],
-  ['OpenCode, because nobody has run it here', { backend: 'opencode' }],
-  ['a job that does not name its agent', { backend: 'auto' }],
-])('refuses %s', async (_name, change) => {
-  const prepared = await prepareJobSandbox({ job: { ...job, ...change }, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt' })
-  expect(prepared).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringMatching(/^On a Mac, .*--sandbox docker\.$/) } })
+  ['Codex when the job leaves the choice open', { backend: 'auto' }, 'codex'],
+  ['Antigravity, because its driver never closes the shell', { backend: 'agy' }],
+  ['a job when nobody names the agent', { backend: 'auto' }],
+])('refuses %s', async (_name, change, agent) => {
+  expect(await start(change, agent)).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringMatching(/shell.*--sandbox docker\.$/) } })
 })
 
+it.each<[string, Partial<JobSpec>, JobSpec['backend']?]>([
+  ['Claude', {}],
+  ['Claude when the job leaves the choice open', { backend: 'auto' }, 'claude'],
+  ['OpenCode', { backend: 'opencode' }],
+  ['a local model, also in a trusted job', { trustTier: 'trusted', backend: 'http' }],
+])('starts a job for %s', async (_name, change, agent) => {
+  const prepared = await start(change, agent)
+  expect(prepared).toMatchObject({ _tag: 'Ok' })
+  if (prepared._tag === 'Ok')
+    await prepared.value.cleanup()
+})
+
+// Each job gets a home folder of its own, so keep the real one. The Keychain and the settings live there.
+const realHome = homedir()
 /** Runs a program outside the sandbox, to prove that a way out exists before a test says that it is closed. */
 const outside = (command: string, args: string[]) => spawnSync(command, args, { env: { ...process.env, HOME: realHome }, encoding: 'utf8', timeout: 20_000 })
 const sleep = (milliseconds: number) => new Promise(resolve => setTimeout(resolve, milliseconds))
@@ -212,16 +228,23 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     expect(run('/usr/bin/pbpaste').stdout).toBe('')
   })
 
-  // macOS 15 and 26 allow this under any profile, so agents with a shell are refused. A red test here means that Apple closed it.
-  it.fails('cannot read the environment of your other programs', async () => {
-    const { run } = await startJob()
+  /** Starts a program with a secret in its environment. Returns a command that asks macOS for that environment. */
+  async function startProgramWithSecret() {
     const other = spawn(node, ['-e', 'console.log("ready");setInterval(() => {}, 1000)'], { env: { PULLD_CANARY: 'canary-9417' } })
     cleanups.push(async () => other.kill())
     await once(other.stdout, 'data')
     // sysctl({ CTL_KERN, KERN_PROCARGS2, pid }) returns the arguments and environment of any process of the same user.
-    const read = ['-e', '$m=pack("i3",1,49,$ARGV[0]);$n=262144;$l=pack("Q",$n);$b="\\0"x$n;syscall(202,$m,3,$b,$l,0,0)==0 or die "refused: $!\\n";$b=~/(canary-\\d+)/ and print $1', String(other.pid)]
-    expect(outside('/usr/bin/perl', read).stdout).toBe('canary-9417')
-    expect(run('/usr/bin/perl', read).stdout).toBe('')
+    return ['-e', '$m=pack("i3",1,49,$ARGV[0]);$n=262144;$l=pack("Q",$n);$b="\\0"x$n;syscall(202,$m,3,$b,$l,0,0)==0 or die "refused: $!\\n";$b=~/(canary-\\d+)/ and print $1', String(other.pid)]
+  }
+
+  it('has a working way to read the environment of another program', async () => {
+    expect(outside('/usr/bin/perl', await startProgramWithSecret()).stdout).toBe('canary-9417')
+  })
+
+  // macOS 15 and 26 allow this under any profile, so agents with a shell are refused. A red test here means that Apple closed it.
+  it.fails('cannot read the environment of your other programs', async () => {
+    const { run } = await startJob()
+    expect(run('/usr/bin/perl', await startProgramWithSecret()).stdout).toBe('')
   })
 
   it('cannot list your other programs', async () => {

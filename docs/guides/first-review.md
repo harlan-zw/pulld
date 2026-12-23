@@ -110,6 +110,8 @@ npx pulldemon status
 
 Check that the daemon connects to the relay and your provider is ready.
 The service uses `systemd --user` on Linux or `launchd` on macOS.
+On a Mac, it reviews only pull requests from forks. Your own pull requests start an agent with a shell, and macOS lets a shell read secrets from your other programs.
+For your own pull requests, run `npx pulldemon review` or run the daemon with `--sandbox docker`.
 Keep this machine and your provider online for automatic reviews.
 
 ### 3. Preview and apply the workflow

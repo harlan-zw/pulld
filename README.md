@@ -342,7 +342,7 @@ reviewers: [correctness, security]
 - 🚀 Use the **public relay** for personal public repositories or [deploy your own](./relay/README.md) on Cloudflare.
 - 🖥️ **Loopback local web UI:** Run `npx pulldemon ui` (`127.0.0.1:4319`) to inspect lanes, agent providers, recent jobs, and pause or resume work live.
 - 🚦 **Execution lanes and capacity caps:** Separate `lanes.review` from `lanes.patch` with `maxConcurrency`, `maxJobsPerDay`, and `minPriorityWhenDegraded`, controlled via `pulld status`, `pause`, and `resume`.
-- 🛡️ **Hardened OS background service:** `pulld service install` sets up `launchd` + Seatbelt on macOS or `systemd --user` + per-job `bwrap` on Linux.
+- 🛡️ **Hardened OS background service:** `pulld service install` sets up `systemd --user` + per-job `bwrap` on Linux, or `launchd` + Seatbelt on macOS. On a Mac, the service reviews only pull requests from forks. For every other job, run the daemon with `--sandbox docker`.
 - 🔁 Pulldemon can switch to another ready agent provider when one hits a **rate limit**.
 - 📜 **Base-branch policy:** Reads presets, reviewers, and protected paths from `.pulld.yaml` on the base branch so pull requests cannot weaken their own rules.
 - ⏱️ **Zero-token monitors:** Built-in monitors (`ci-review`, `dependency-updates`, `eval-review`, `security-audit`), custom `script:` monitors with runner-scoped `tool-secrets:`, and safe laptop wake catch-up (`pulld monitors run`).

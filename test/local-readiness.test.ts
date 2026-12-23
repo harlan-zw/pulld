@@ -125,14 +125,13 @@ describe('first local review', () => {
     expect(review).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('Invalid YAML') } })
   })
 
-  it('explains on a Mac that only Claude and a local model can review, and names the next step', async () => {
+  it('explains on a Mac why Codex cannot review, and names the next step', async () => {
     const { env, ...options } = await fixture()
     const withKey = { ...env, PATH: process.env.PATH, OPENAI_API_KEY: 'a key that would work on Linux' }
     const doctor = await runDoctor({ env: withKey, platform: 'darwin', checkSandbox })
     const review = await runLocalReview({ ...options, env: withKey, driver: 'codex', platform: 'darwin', probeSandbox: () => true })
-    const reason = expect.stringContaining('On a Mac, Pulldemon reviews only with Claude or a local model for now')
-    for (const kind of ['codex', 'opencode'])
-      expect(doctor.drivers.find(driver => driver.kind === kind), kind).toMatchObject({ ready: false, detail: reason })
+    const reason = expect.stringContaining('Pulldemon cannot review with Codex on a Mac yet, because macOS lets an agent with a shell read secrets')
+    expect(doctor.drivers.find(driver => driver.kind === 'codex')).toMatchObject({ ready: false, detail: reason })
     expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', remedy: expect.stringContaining('review --driver http') })
     expect(review).toMatchObject({ _tag: 'Err', error: { message: reason } })
     expect(review).toMatchObject({ error: { message: expect.stringContaining('review --driver http') } })
