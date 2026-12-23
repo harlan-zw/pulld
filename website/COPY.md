@@ -12,7 +12,7 @@ Canonical user-visible copy for `pulldemon.*`.
 | Primary CTA | `See a real review` | Hero primary dark pill |
 | Secondary CTA | `Run a review` | Hero secondary light pill |
 | Search Description | `Open source AI code review for GitHub pull requests, on your own machine. MIT licensed, and free on private repos.` | Meta description, social cards |
-| Quickstart Command | `npx pulldemon review` | Try section, closing dock, docs, `/raw` |
+| Quickstart Command | `npx pulldemon review` | Docs, `/raw`. The try section and the closing dock add the two lines that name a model |
 | Self-Host Relay Command | `npx pulldemon relay deploy --dir ./relay --owners <github-login>` | `/raw` |
 | Local UI Command | `npx pulldemon ui` | `/raw` |
 | Closing Poster H2 | `OWN YOUR PR REVIEWER.` | Pre-footer closing poster |
@@ -22,7 +22,7 @@ Canonical user-visible copy for `pulldemon.*`.
 ## Section Headings
 
 - **Real review:** `This is what your team sees.`
-- **Try:** `Run a review in one command.`
+- **Try:** `Run your first review.`
 - **Your code:** `You own the code, the machine and the rules.`
 - **Limits:** `What to know before you start.`
 - **Price:** `Free. Pay once if you want our name off.`

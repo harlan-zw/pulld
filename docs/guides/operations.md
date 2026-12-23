@@ -22,12 +22,20 @@ Check `review-retryable` before requesting a new review on the latest commit.
 If either pass exhausts available agent provider capacity, the action reports `provider_capacity`.
 The check still fails. Wait for capacity before requesting a new review.
 
-A **partial review** did not cover the whole change. It happens when the diff is too large, when the diff cannot be read, or when the security pass cannot finish.
+A **partial review** did not cover the whole change. It happens when the diff is too large, lacks a changed file or cannot be read, or when the security pass cannot finish.
 The comment shows the findings and names each file that did not fit in the diff.
 Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
 A partial review never reads as Ready and never adds `pulld:ready`. Its check always fails.
 To get a complete review of a large change, split the pull request.
 If an earlier review blocked the pull request, a partial review keeps `pulld:blocked` and says that it does not clear the earlier result.
+
+Pulldemon leaves one built file, `dist/action.mjs`, out of the diff. The comment then says `Not read: dist/action.mjs (built file)`.
+Such a review is never Ready and never merges by itself, because a built file runs code.
+Check in CI that the committed file matches a fresh build.
+
+After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
+The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
+So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
 
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
@@ -194,6 +202,50 @@ Use `reviewBudget.byRevision` to see which changes account for the most starts a
 Linked passes and retries count with their original run, even after another push.
 A repeated head can reflect a changed base or a requested review. Check the reason before skipping work.
 Provider and revision totals describe the same starts. Do not add the two sets of totals.
+
+## Set lanes and capacity
+
+Pulldemon separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
+
+- **`lanes.review`**: Fast, read-only pull request reviews (`allowMcps: false`, `skills: []`).
+- **`lanes.patch`**: Verified fixes, repairs, and monitor pull requests with concurrency limits, daily job caps, degraded-priority gates, and optional opt-in craft skills.
+
+```yaml
+mode: laptop # laptop | server (or init --mode review-only)
+relayUrl: https://relay.pulld.dev
+defaultAgent: auto
+driverOrder:
+  - claude
+  - codex
+  - opencode
+
+lanes:
+  review:
+    maxConcurrency: 2
+    allowMcps: false
+    skills: []
+  patch:
+    maxConcurrency: 1
+    maxJobsPerDay: 4
+    minPriorityWhenDegraded: 50
+    skills: []
+```
+
+Default lane budgets by `pulld init --mode`:
+
+| Mode | `lanes.review` | `lanes.patch` |
+| --- | --- | --- |
+| `review-only` | `maxConcurrency: 2` | `paused: true`, `maxJobsPerDay: 0` (`allowedLanes: [review]`) |
+| `laptop` | `maxConcurrency: 2` | `maxConcurrency: 1`, `maxJobsPerDay: 4`, `minPriorityWhenDegraded: 50` |
+| `server` | `maxConcurrency: 3` | `maxConcurrency: 2`, `maxJobsPerDay: 10`, `minPriorityWhenDegraded: 50` |
+
+Control the running daemon live over its `0600` local Unix control socket (or from `npx pulldemon ui`):
+
+```bash
+pulld status
+pulld pause patch      # accepts review, patch, or all
+pulld resume patch     # resumes paused lane
+```
 
 ## Manage the daemon service
 

@@ -56,8 +56,20 @@ body {
   overflow-x: clip;
 }
 
+/* The ring follows the surface behind the control, not the control's own text. */
+:root {
+  --focus-ring: var(--color-ink);
+}
+
+.pulld-band-dark,
+.pulld-instrument,
+.pulld-cli-dock,
+.bg-obsidian {
+  --focus-ring: var(--color-hazard);
+}
+
 :focus-visible {
-  outline: 2px solid currentColor;
+  outline: 3px solid var(--focus-ring);
   outline-offset: 2px;
 }
 

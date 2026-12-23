@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { leftCommand, pluginCommand, pullRequestCommand, reviewCommand, skillCommand, skillPrompt } from '~/quickstart'
+import { firstReviewCommands, leftCommand, pluginCommand, pullRequestCommand, skillCommand, skillPrompt } from '~/quickstart'
 
 const review = {
-  needs: ['Node.js 24 or later', 'Linux with Bubblewrap, or Windows with WSL2', 'An AI model on your machine, such as one in Ollama'],
+  needs: ['Node.js 24 or later', 'Linux with Bubblewrap, or Windows with WSL2 and Bubblewrap', 'An AI model on your machine, such as one in Ollama'],
   guide: { label: 'Set up your model', to: '/docs/first-review/#what-you-need' },
 }
 const plugin = {
@@ -10,7 +10,7 @@ const plugin = {
   guide: { label: 'Read about the plugin', to: '/docs/claude-code-plugin/' },
 }
 const ways = [
-  { label: 'My own change', text: 'Set up your model first. Then run this in a Git repository. The result stays in your terminal.', ...review },
+  { label: 'My own change', text: 'Run this in a Git repository, with the name of your own model. The result stays in your terminal.', ...review },
   { label: 'A pull request', text: 'Sign in to the GitHub CLI first. It works on public and private repos. Add --post to leave the result as a comment.', ...review },
   { label: 'From my coding agent', text: 'Install the skill in your project. Then paste this into a new chat.', ...review },
   { label: 'Before I merge', text: 'Install the Claude Code plugin. Then ask what is left. It checks every review comment against the newest commit, from people and bots.', ...plugin },
@@ -20,10 +20,12 @@ const selected = ref<(typeof ways)[number]>(ways[0])
 
 <template>
   <section id="try" class="pulld-band-dark scroll-mt-0" aria-labelledby="try-heading">
+    <!-- The README on npm still links to this older name. -->
+    <span id="first-review" />
     <div class="pulld-wrap grid gap-10 lg:grid-cols-[minmax(0,8fr)_minmax(0,5fr)] lg:gap-16">
       <div class="min-w-0 space-y-6">
         <h2 id="try-heading" class="pulld-section-h2">
-          Run a review in one command.
+          Run your first review.
         </h2>
         <div class="flex flex-wrap gap-2" role="group" aria-label="What to review">
           <button
@@ -42,7 +44,7 @@ const selected = ref<(typeof ways)[number]>(ways[0])
           <p class="max-w-xl text-lg text-chalk/80">
             {{ selected.text }}
           </p>
-          <CommandLine v-if="selected.label === 'My own change'" :text="reviewCommand" />
+          <CommandLine v-if="selected.label === 'My own change'" :text="firstReviewCommands" />
           <CommandLine v-else-if="selected.label === 'A pull request'" :text="pullRequestCommand" />
           <template v-else-if="selected.label === 'Before I merge'">
             <CommandLine :text="pluginCommand" />
