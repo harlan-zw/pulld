@@ -150,7 +150,7 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker], undefined, {})
     expect(pr.written.join('\n')).not.toContain('Update Pulldemon')
     const { comment, threads } = await pr.review([], undefined, {})
-    expect(comment).toContain('- Not checked on this commit · The token is written to the log\n\nUpdate Pulldemon where your reviews run. Then it checks earlier problems on each new commit.\n')
+    expect(comment).toContain('- Not checked on this commit · The token is written to the log\n\nUpdate Pulldemon where your reviews run, and it checks this again.\n')
     expect(threads).toMatchObject([{ isResolved: false }])
     const later = await pr.review([], undefined, {})
     expect(later.comment).toContain('- Not checked on this commit · The token is written to the log')
