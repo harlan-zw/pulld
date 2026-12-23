@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { installWatchService, isWatchServiceInstalled, uninstallWatchService } from '../src/watch/service.ts'
+import { installWatchService, isWatchServiceInstalled, serviceEnvironment, uninstallWatchService } from '../src/watch/service.ts'
 
 let home: string
 let ran: string[]
@@ -151,6 +151,15 @@ describe('pulldemon watch --install on macOS', () => {
     await installWatchService(options('darwin'))
     expect(await uninstallWatchService(options('darwin'))).toEqual({ _tag: 'Ok', value: { removed: true } })
     expect(existsSync(plist())).toBe(false)
+  })
+})
+
+describe('what a background service can see', () => {
+  it('has the user name, as systemd and launchd set it, and no key from the terminal', () => {
+    // Claude Code finds its login in the Mac Keychain by the user name.
+    expect(serviceEnvironment({ HOME: '/home/ana', PATH: '/usr/bin', USER: 'ana', LOGNAME: 'ana', CLAUDE_CONFIG_DIR: '/home/ana/claude', OPENAI_API_KEY: 'secret', GH_TOKEN: 'secret', NODE_OPTIONS: '--require x' }))
+      .toEqual({ HOME: '/home/ana', PATH: '/usr/bin', USER: 'ana', LOGNAME: 'ana', CLAUDE_CONFIG_DIR: '/home/ana/claude' })
+    expect(serviceEnvironment({ HOME: '/home/ana' })).toEqual({ HOME: '/home/ana' })
   })
 })
 
