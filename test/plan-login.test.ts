@@ -265,7 +265,9 @@ describe('a review on your own Claude login', () => {
 
   it('uses your Claude login when a key is there for something else', async () => {
     const { env } = await signedIn()
-    const doctor = await runDoctor({ env: { ...env, OPENAI_API_KEY: 'test-key' }, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    // A key counts only with its program, and npm can install Codex beside Node.js.
+    const PATH = env.PATH.replace(`:${dirname(process.execPath)}:`, ':')
+    const doctor = await runDoctor({ env: { ...env, PATH, OPENAI_API_KEY: 'test-key' }, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     expect(doctor.checks.find(check => check.id === 'drivers')?.detail).toContain('claude')
   })
 
