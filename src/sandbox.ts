@@ -1,6 +1,6 @@
 import type { DriverSandboxPaths, MacLogin, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
-import type { JobSpec, TrustTier } from './protocol.ts'
+import type { AgentBackend, JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -981,6 +981,29 @@ const SEATBELT_SERVICES: readonly string[] = [
 ]
 
 /**
+ * The jobs that an agent may run under Seatbelt: only those that give it no shell.
+ * Seatbelt has no rule for `kern.procargs2`, so any shell could read the environment of your other programs.
+ */
+export function seatbeltTrustTiers(agent: AgentBackend): TrustTier[] {
+  switch (agent) {
+    // Pulldemon talks to the model itself, so there is no program with a shell.
+    case 'http':
+      return ['trusted', 'untrusted']
+    // Their shell is closed in an untrusted job, and open in a trusted one.
+    case 'claude':
+    case 'opencode':
+      return ['untrusted']
+    // Codex always has a shell, and the Antigravity driver never closes it. `auto` names no agent.
+    case 'codex':
+    case 'agy':
+    case 'auto':
+      return []
+  }
+}
+
+export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
+
+/**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.
  * `kern.proc` stays out, so a job cannot list your other programs.
  */
@@ -1826,6 +1849,8 @@ export async function removeDockerContainer(
 }
 
 export interface PrepareSandboxOptions {
+  /** The agent that will run. Pass it when the job says `auto`. */
+  agent?: AgentBackend
   job: JobSpec
   profile: DaemonProfile
   snapshotArchive?: Buffer
@@ -2140,11 +2165,10 @@ export async function prepareJobSandbox(
       message: 'Your own login on a Mac can enter only a Seatbelt sandbox whose agent has no shell.',
     })
   }
-  // Seatbelt has no rule for `kern.procargs2`, which returns the arguments and environment of any program you run.
-  if (effectiveBackend === 'seatbelt' && options.job.trustTier === 'trusted') {
+  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(options.job.trustTier)) {
     return err({
       _tag: 'Configuration',
-      message: 'On a Mac, Pulldemon runs only agents that have no shell. macOS lets a shell read the environment of your other programs. For jobs that need a shell, pass --sandbox docker.',
+      message: `On a Mac, Pulldemon starts only agents that have no shell in this job, because ${SEATBELT_SHELL_REASON} For this job, pass --sandbox docker.`,
     })
   }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {

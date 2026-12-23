@@ -125,6 +125,15 @@ describe('your own Claude login on a Mac', () => {
     expect(JSON.stringify([result, report])).not.toMatch(/not signed in|signed out/)
   })
 
+  it('offers only agents that a Mac may start', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'pulld-mac-empty-'))
+    dirs.push(home)
+    const report = await runDoctor({ env: { HOME: home, PATH: home }, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    const drivers = report.checks.find(check => check.id === 'drivers')
+    expect(drivers).toMatchObject({ status: 'fail', remedy: expect.stringContaining('OpenCode') })
+    expect(JSON.stringify(drivers)).not.toContain('Codex')
+  })
+
   it('lets doctor say that this has only met a test login', async () => {
     const { doctor } = await onMac()
     const report = await doctor()

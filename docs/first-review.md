@@ -5,14 +5,14 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- Linux, or Windows with WSL2. Macs are not supported yet.
-- Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
+- Linux, a Mac, or Windows with WSL2.
+- Bubblewrap, on Linux and in WSL2. Install it with `sudo apt install bubblewrap`, or use your own package manager.
   Ubuntu 24.04 needs [three more commands](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - An AI model. Pick one below.
 
 ### Use your Claude login
 
-This works on Linux. You need no API key.
+You need no API key.
 
 ```bash
 claude auth login
@@ -23,6 +23,15 @@ Each review counts toward the limits of your Claude plan.
 
 Pulldemon uses your login only for changes that are yours. Read [whose changes count as yours](guides/whose-changes.md) and [what enters the sandbox](../COMPLIANCE.md#your-own-claude-login-in-a-local-review).
 If you also set up a model or a key, Pulldemon uses that. If it is not ready, the review stops. To choose Claude, add `--driver claude`.
+
+**On a Mac,** we have tested this with a made-up login only. Nobody has confirmed a real one yet.
+Run `npx pulldemon doctor`. It opens your login inside the sandbox and does not use your plan. Then [tell us what it says](https://github.com/harlan-zw/pulld/issues).
+
+- macOS keeps the Keychain locked over SSH. Run `security unlock-keychain` first.
+- You can use a token instead of the saved login. Run `claude setup-token`, then set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints. The sandbox then never opens your Keychain.
+- Codex and Antigravity do not work on a Mac yet. macOS lets an agent with a shell read secrets from your other programs.
+
+**On Windows,** install Node.js, Git, Bubblewrap and Claude Code inside WSL2. We have tested Ubuntu 24.04 there with a made-up login. We have not tested a real login, or a repository under `/mnt/c`.
 
 ### Use a model on your machine
 

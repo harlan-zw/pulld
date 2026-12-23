@@ -3,7 +3,7 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -1529,8 +1529,10 @@ describe('prepareJobSandbox', () => {
       if (result._tag === 'Err')
         throw new Error(result.error.message)
       const { workspaceDir } = result.value
+      // A Mac's disk ignores case, so `Agents.md` would find the base's own `AGENTS.md`. Compare exact names.
+      const names = await readdir(workspaceDir, { recursive: true })
       for (const path of hostile.filter(path => path !== 'AGENTS.md'))
-        expect(existsSync(join(workspaceDir, path)), path).toBe(false)
+        expect(names, path).not.toContain(path)
       expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('BASE [style](docs/style.md)\n')
       expect(existsSync(join(workspaceDir, 'packages/a/index.ts'))).toBe(true)
       expect(existsSync(join(workspaceDir, 'docs/agent-guide.md'))).toBe(true)

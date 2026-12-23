@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { runTierReview } from '../scripts/review-benchmark.ts'
@@ -1012,7 +1012,7 @@ describe('claude driver', () => {
 
   it('denies its own tools the login file, and never starts without a guard', async () => {
     const { spawn, calls } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
-    const driver = createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/ana' } })
+    const driver = createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: dirname(process.execPath), HOME: '/home/ana' } })
     const sandbox = { workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', mcps: {}, loginFile: '/home/ana/.claude/.credentials.json' }
 
     expect(await driver.run(makeContext({ sandbox }).ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })

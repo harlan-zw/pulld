@@ -60,7 +60,7 @@ import {
   requiresReviewVerdict,
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
-import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
+import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -1496,6 +1496,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
+        // The relay then sends a job that needs a shell to another machine, not to this Mac.
+        if (options.sandboxBackend === 'seatbelt') {
+          const allowed = seatbeltTrustTiers(probed.kind)
+          return { ...probed, trustTiers: (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => allowed.includes(tier)) }
+        }
         if (inOuterSandbox && probed.kind === 'codex') {
           const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
           return {
@@ -1835,7 +1840,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
           finishWithStatus(
             'failed',
-            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon.`,
+            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon.${options.sandboxBackend === 'seatbelt' ? ` This is a Mac, and ${SEATBELT_SHELL_REASON}` : ''}`,
           )
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
@@ -1963,8 +1968,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
-      const prepareSandbox = () => prepareJobSandbox({
+      const prepareSandbox = (agent: ConcreteAgentBackend) => prepareJobSandbox({
         job,
+        agent,
         profile: effectiveProfile,
         ...(snapshotArchive ? { snapshotArchive } : {}),
         ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
@@ -1975,7 +1981,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
         onContainerScheduled: recordScheduledContainer,
       })
-      const sandboxResult = await prepareSandbox()
+      const sandboxResult = await prepareSandbox(activeDriver.id)
       if (entry.cancelled) {
         if (sandboxResult._tag === 'Ok')
           sandbox = sandboxResult.value
@@ -2097,7 +2103,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return runReviewTurn(driver, context, job.repo.prNumber, {
             onRetry: () => { reviewRetried = true },
             freshContext: async () => {
-              const fresh = await prepareSandbox()
+              const fresh = await prepareSandbox(driver.id)
               if (fresh._tag === 'Err')
                 return fresh
               // The job can finish while a replacement workspace is being extracted.
@@ -2162,7 +2168,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
                   return
                 }
-                const freshSandboxResult = await prepareSandbox()
+                const freshSandboxResult = await prepareSandbox(nextDriver.id)
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')
                     sandbox = freshSandboxResult.value
