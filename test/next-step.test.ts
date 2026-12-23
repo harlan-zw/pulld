@@ -159,6 +159,8 @@ describe('review with nothing to review', () => {
 describe('a folder that Git does not open', () => {
   it.each([[[]], [['review']]])('says that another user owns it, not that it is no project: %j', async (args) => {
     vi.stubEnv('GIT_TEST_ASSUME_DIFFERENT_OWNER', '1')
+    // The system settings of a CI machine can trust every folder.
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
     const { out, errOut } = await run(args)
     expect(out + errOut).not.toContain('not a Git project')
     expect(out + errOut).toContain('Git does not open this folder. This command says why:\n  git status\n')
