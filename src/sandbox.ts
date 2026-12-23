@@ -197,6 +197,10 @@ const FORBIDDEN_EXACT_DIRS = new Set<string>([
   '/sys',
   '/etc',
   '/var',
+  '/Users',
+  '/private',
+  '/private/tmp',
+  '/private/var',
 ])
 
 const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
@@ -205,6 +209,12 @@ const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
   '/etc',
   '/root',
   '/run',
+  // On macOS, /etc and /var are links into /private.
+  '/private/etc',
+  '/private/var/db',
+  '/private/var/root',
+  '/var/db',
+  '/var/root',
 ]
 
 const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
@@ -503,7 +513,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
       })
     }
-    if (probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+    if (probe('sandbox-exec', seatbeltProbeArgs()))
       return ok('seatbelt')
     return err({
       _tag: 'Configuration',
@@ -548,7 +558,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
     return ok('bwrap')
 
-  if (platform === 'darwin' && probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+  if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
     return ok('seatbelt')
 
   if (outerSandbox || unsafeNoSandbox)
@@ -947,6 +957,9 @@ const SEATBELT_SYSTEM_READ_SUBPATHS: readonly string[] = [
   '/dev',
   '/var/run',
   '/private/var/run',
+  // The system shell reads which shell to be, and every program reads the time zone.
+  '/private/var/select',
+  '/private/var/db/timezone',
 ]
 
 function escapeSeatbeltString(value: string): string {
@@ -971,7 +984,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const resolvedAgentConfig = resolve(options.agentConfigDir)
 
   const allowedReadSubpaths = new Set<string>(SEATBELT_SYSTEM_READ_SUBPATHS)
-  const allowedReadLiterals = new Set<string>()
+  // macOS reads the root folder before any program starts. This shows its names, not what is in them.
+  const allowedReadLiterals = new Set<string>(['/'])
   const allowedWriteSubpaths = new Set<string>(['/dev'])
   const allowedWriteLiterals = new Set<string>()
   const deniedWriteLiterals = new Set<string>()
@@ -1131,6 +1145,12 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   return `${lines.join('\n')}\n`
 }
 
+/** Starts one program under the rules of a real job, so a passing check means that a review can start. */
+function seatbeltProbeArgs(): string[] {
+  const nowhere = '/private/var/empty'
+  return ['-p', buildSeatbeltProfile({ workspaceDir: nowhere, agentConfigDir: nowhere, trustTier: 'untrusted' }), '/usr/bin/true']
+}
+
 export function buildSeatbeltCommand(
   profilePath: string,
   command: string,
@@ -1140,7 +1160,8 @@ export function buildSeatbeltCommand(
 ): { command: string, args: string[], env: Record<string, string> } {
   const nextEnv: Record<string, string> = {
     ...env,
-    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir) } : {}),
+    // Claude Code ignores TMPDIR on macOS and writes to /tmp, which the job cannot reach.
+    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir), CLAUDE_CODE_TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
     command: 'sandbox-exec',
