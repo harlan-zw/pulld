@@ -50,13 +50,14 @@
       <div class="poster-lockup relative z-10 flex flex-col items-center pt-4 px-5 md:px-7">
         <div class="poster-row-1 flex items-center justify-center gap-6 lg:gap-9">
           <h1 class="pulld-poster-word poster-giant text-ink">
-            STOP PAYING
-            <span class="sr-only"> FOR PR BOTS.</span>
+            THE PR REVIEWER
+            <span class="sr-only"> YOU OWN.</span>
           </h1>
 
           <div class="poster-notch max-w-[380px] flex flex-col gap-3.5">
             <p class="text-[16.5px] font-semibold leading-[1.42] text-ink/90">
-              Review changes in your terminal. Use your own agent provider. Connect GitHub when you’re ready.
+              <span class="block">Open source and free on private repos.</span>
+              <span class="block">It runs on your machine.</span>
             </p>
             <div class="notch-actions flex flex-wrap items-center gap-2.5">
               <a href="#first-review" class="pulld-pill-ink">
@@ -73,7 +74,7 @@
 
         <div class="poster-row-2 mt-3.5">
           <div class="pulld-poster-word poster-giant text-ink" aria-hidden="true">
-            FOR PR BOTS.
+            YOU OWN.
           </div>
         </div>
       </div>
@@ -107,7 +108,8 @@
 }
 
 .poster-giant {
-  font-size: clamp(3.4rem, 8vw, 7.2rem);
+  /* The longest line is 6.2em wide. Shrink it below 375px so that it never touches the edge. */
+  font-size: clamp(min(3.4rem, 14.5vw), 8vw, 7.2rem);
   white-space: nowrap;
   /* Rotated glyphs can intercept clicks outside the headline's line box. */
   pointer-events: none;
