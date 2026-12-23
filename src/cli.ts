@@ -1063,10 +1063,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const nextStep = reviewRes.value.status === 'no_changes' && reviewRes.value.prNumber === undefined && command.baseRef !== 'HEAD~1'
         ? await findNextStep({ exec: deps.exec ?? defaultLocalExec, cwd })
         : undefined
+      const { reading: _reading, ...result } = reviewRes.value
       if (command.json)
-        stdout(`${plainJson({ ...reviewRes.value, ...(nextStep ? { nextStep } : {}) })}\n`)
+        stdout(`${plainJson({ ...result, ...(nextStep ? { nextStep } : {}) })}\n`)
+      else if (nextStep)
+        // The next step names the new files itself, so the result does not.
+        stdout(`${formatLocalReviewTerminalOutput(result)}\n${formatNextStep(nextStep)}\n`)
       else
-        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value)}${nextStep ? `\n${formatNextStep(nextStep)}\n` : ''}`)
+        stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.

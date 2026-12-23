@@ -105,6 +105,14 @@ describe('review with nothing to review', () => {
     expect(commands(out)).toEqual(['npx pulldemon review --base HEAD~1'])
   })
 
+  it('never asks to add a secret or another checkout', async () => {
+    await writeFile(join(github.checkout, '.env'), 'KEY=1\n')
+    await mkdir(join(github.checkout, 'other'))
+    github.git(join(github.checkout, 'other'), 'init', '-q')
+    expect((await run(['review'])).out).not.toContain('git add')
+    expect((await run([])).out).not.toContain('git add')
+  })
+
   it('asks for a change when the project has one commit', async () => {
     const { code, out } = await run(['review'])
     expect(code).toBe(0)
@@ -120,6 +128,8 @@ describe('review with nothing to review', () => {
     const { out } = await run(['review'], place === 'a folder inside it' ? join(github.checkout, 'docs') : github.checkout)
     expect(out).toContain('Not reviewed: 1 new file. Run git add to include it. Then run:')
     expect(commands(out)).toEqual(['npx pulldemon review'])
+
+    expect(out.split('Not reviewed')).toHaveLength(2)
 
     // The advice is true: after it, a review has something to read.
     github.git(github.checkout, 'add', 'new.ts')

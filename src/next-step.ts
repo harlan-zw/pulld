@@ -3,8 +3,7 @@ import type { OnboardExecFn, OnboardExecOptions } from './onboard.ts'
 import process from 'node:process'
 import { GIT_DIFF_NAMES } from './git-diff.ts'
 import { githubObject } from './github-auth.ts'
-import { detectDefaultBaseRef, formatNextStep, hasCommit, NO_COMMIT_STEP, readOriginRepository, resolveGitRepoRoot } from './local-review.ts'
-import { plural } from './review-format.ts'
+import { describeLeftOutWork, detectDefaultBaseRef, formatNextStep, hasCommit, NO_COMMIT_STEP, readOriginRepository, resolveGitRepoRoot } from './local-review.ts'
 
 const REVIEW = 'npx pulldemon review'
 /** Compares with the last commit, for a project without a main branch. */
@@ -62,10 +61,9 @@ export async function findNextStep({ exec, cwd }: Project): Promise<NextStep> {
   const project = { exec, cwd: root ?? cwd }
   const review = await detectDefaultBaseRef(exec, project.cwd) ? REVIEW : REVIEW_EDITS
 
-  const untracked = await read(project, 'git', ['ls-files', '--others', '--exclude-standard', '-z'])
-  const newFiles = untracked?.exitCode === 0 ? untracked.stdout.split('\0').filter(Boolean).length : 0
-  if (newFiles > 0)
-    return { text: `Not reviewed: ${plural(newFiles, 'new file')}. Run git add to include ${newFiles === 1 ? 'it' : 'them'}. Then run:`, command: review }
+  const leftOut = await describeLeftOutWork(exec, project.cwd, true)
+  if (leftOut)
+    return { text: `${leftOut} Then run:`, command: review }
 
   const pullRequest = await findOwnPullRequest(project)
   if (pullRequest)
