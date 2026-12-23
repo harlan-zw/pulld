@@ -986,6 +986,86 @@ describe('claude driver', () => {
   })
 })
 
+describe('review finding lines', () => {
+  const finding = { summary: 'Bug', proof: 'It breaks.', severity: 'high', confidence: 90 }
+  const review = (findings: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings }] })
+
+  async function reviewWith(files: Record<string, string>, findings: unknown[], incremental = false) {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-lines-'))
+    try {
+      for (const [name, text] of Object.entries(files))
+        await writeFile(join(workspaceDir, name), text)
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings) })}\n`] }])
+      const { ctx, events } = makeContext({
+        job: makeJob({ allowedOutputs: ['post_review'], ...(incremental ? { metadata: { incremental } } : {}) }),
+        sandbox: { workspaceDir, agentConfigDir: '/tmp/pulld-config', mcps: {} },
+      })
+      const result = await runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      return { result: result.value, events }
+    }
+    finally {
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  }
+
+  const patch = [
+    'diff --git a/a.ts b/a.ts',
+    '--- a/a.ts',
+    '+++ b/a.ts',
+    '@@ -101,1 +101,3 @@',
+    ' const before = 1',
+    '+const added = 2',
+    '+const last = 3',
+    '',
+  ].join('\n')
+
+  it('turns a patch row into the source line and keeps a correct line', async () => {
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 1, quote: 'const added = 2' },
+    ])
+    const expected = [
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 102 },
+    ]
+    expect(result.review.findings).toEqual(expected)
+    expect(result.proposals).toMatchObject([{ type: 'post_review', findings: expected }])
+  })
+
+  it('reads the incremental patch first and the head file for lines outside the change', async () => {
+    const { result } = await reviewWith({
+      '.pulld-incremental.patch': patch,
+      '.pulld-diff.patch': patch.replace('diff --git a/a.ts b/a.ts', 'diff --git a/a.ts b/a.ts\nindex 1111111..2222222 100644'),
+      'b.ts': 'one\ntwo\nthree',
+    }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'b.ts', line: 1, quote: 'three' },
+    ], true)
+    expect(result.review.findings).toMatchObject([{ path: 'a.ts', line: 103 }, { path: 'b.ts', line: 3 }])
+  })
+
+  it('keeps the finding but drops a line that nothing confirms', async () => {
+    const { result, events } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'a.ts', line: 900 }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts' }])
+    expect(events).toContainEqual({ type: 'agent.log', stream: 'system', summary: 'Line not confirmed for 1 finding. Showing the file only.' })
+  })
+
+  it('leaves lines alone when the workspace has no patch', async () => {
+    const { result } = await reviewWith({}, [{ ...finding, path: 'a.ts', line: 7, quote: 'const last = 3' }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts', line: 7 }])
+  })
+
+  it('asks for the source line and its text', () => {
+    const prompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
+    expect(prompt).toContain('"quote":')
+    expect(prompt).toMatch(/never the row number of the patch/i)
+  })
+})
+
 describe('completed review messages', () => {
   it.each(['codex', 'claude', 'blocks', 'deltas', 'agy'] as const)('rejects an earlier veto from %s even beyond the log preview', async (backend) => {
     const clean = JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings: [] }] })

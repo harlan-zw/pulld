@@ -19,7 +19,7 @@ export interface FixForwardTarget {
   matchedSignal: string
 }
 
-const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
+const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
 const GITHUB_REVERT_TITLE_PATTERN = /^Revert\s+["'\u201C].+["'\u201D]/
 const CONVENTIONAL_REVERT_TITLE_PATTERN = /^revert(?:\([^)\r\n]+\))?!?:\s*/i
 const REVERTS_PR_REF_PATTERN = /\bReverts\s+([\w.-]+\/[\w.-]+)?#(\d+)\b/i
@@ -65,14 +65,14 @@ function normalizeRepoPath(rawPath: string): string {
   return normalized
 }
 
-function parseTargetDiffPath(headerLine: string): string | null {
+function parseDiffPath(headerLine: string, prefix: 'a/' | 'b/'): string | null {
   const raw = headerLine.slice(4).trim()
   if (raw === '/dev/null' || raw === '"/dev/null"')
     return null
   const isQuoted = raw.startsWith('"') && raw.endsWith('"')
   let path = isQuoted ? unquoteGitPath(raw) : raw.replace(/\t.*$/, '')
-  if (path.startsWith('b/'))
-    path = path.slice(2)
+  if (path.startsWith(prefix))
+    path = path.slice(prefix.length)
   const normalized = normalizeRepoPath(path)
   return normalized.length > 0 ? normalized : null
 }
@@ -84,92 +84,172 @@ function parsePositiveInt(raw: string | undefined): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
-/** Parses added head line numbers per normalized repo-relative file path from a unified git diff. */
-export function parseAddedDiffLines(unifiedDiff: string): Map<string, Set<number>> {
-  const addedByFile = new Map<string, Set<number>>()
+/** One line of a unified diff, with its row in the patch and its real line number in each version. */
+export interface DiffLine {
+  kind: 'added' | 'removed' | 'context'
+  /** One-based row in the patch file. Agents that read the patch often cite this number. */
+  row: number
+  oldLine?: number
+  newLine?: number
+  text: string
+}
+
+export interface DiffFile {
+  /** A deleted file is listed under its old path. */
+  deleted: boolean
+  lines: DiffLine[]
+}
+
+export type DiffIndex = ReadonlyMap<string, DiffFile>
+
+/** Maps every changed file to its diff lines. */
+export function indexDiffLines(unifiedDiff: string): Map<string, DiffFile> {
+  const byFile = new Map<string, DiffFile>()
   if (!unifiedDiff)
-    return addedByFile
+    return byFile
 
   const lines = unifiedDiff.replaceAll('\r\n', '\n').split('\n')
-  let currentPath: string | null = null
+  let oldPath: string | null = null
+  let file: DiffFile | null = null
   let inHunk = false
-  let currentHeadLine = 0
+  let oldLine = 0
+  let newLine = 0
   let oldRemaining = 0
   let newRemaining = 0
+  const leaveHunk = (): void => {
+    inHunk = false
+    oldRemaining = 0
+    newRemaining = 0
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
 
     if (line.startsWith('diff --git ')) {
-      currentPath = null
-      inHunk = false
-      currentHeadLine = 0
-      oldRemaining = 0
-      newRemaining = 0
+      leaveHunk()
+      oldPath = null
+      file = null
       continue
     }
 
     const hunkEnded = !inHunk || (oldRemaining <= 0 && newRemaining <= 0)
-    const nextLine = lines[i + 1]
-    if (line.startsWith('--- ') && (hunkEnded || nextLine?.startsWith('+++ '))) {
-      inHunk = false
-      oldRemaining = 0
-      newRemaining = 0
+    if (line.startsWith('--- ') && (hunkEnded || lines[i + 1]?.startsWith('+++ '))) {
+      leaveHunk()
+      oldPath = parseDiffPath(line, 'a/')
       continue
     }
 
     if (line.startsWith('+++ ') && hunkEnded) {
-      inHunk = false
-      oldRemaining = 0
-      newRemaining = 0
-      currentPath = parseTargetDiffPath(line)
-      if (currentPath !== null && !addedByFile.has(currentPath))
-        addedByFile.set(currentPath, new Set<number>())
+      leaveHunk()
+      const newPath = parseDiffPath(line, 'b/')
+      const path = newPath ?? oldPath
+      file = null
+      if (path !== null) {
+        file = byFile.get(path) ?? { deleted: newPath === null, lines: [] }
+        byFile.set(path, file)
+      }
       continue
     }
 
     const hunkMatch = HUNK_HEADER_PATTERN.exec(line)
     if (hunkMatch) {
-      const oldCount = hunkMatch[1] !== undefined ? Number.parseInt(hunkMatch[1], 10) : 1
-      const newStart = Number.parseInt(hunkMatch[2]!, 10)
-      const newCount = hunkMatch[3] !== undefined ? Number.parseInt(hunkMatch[3], 10) : 1
       inHunk = true
-      currentHeadLine = newStart
-      oldRemaining = oldCount
-      newRemaining = newCount
+      oldLine = Number.parseInt(hunkMatch[1]!, 10)
+      oldRemaining = hunkMatch[2] !== undefined ? Number.parseInt(hunkMatch[2], 10) : 1
+      newLine = Number.parseInt(hunkMatch[3]!, 10)
+      newRemaining = hunkMatch[4] !== undefined ? Number.parseInt(hunkMatch[4], 10) : 1
       continue
     }
 
-    if (!inHunk || currentPath === null)
+    if (!inHunk || file === null)
       continue
 
-    if (line.startsWith('\\'))
-      continue
-
+    const row = i + 1
+    const text = line.slice(1)
     if (line.startsWith('+')) {
-      addedByFile.get(currentPath)?.add(currentHeadLine)
-      currentHeadLine++
-      if (newRemaining > 0)
-        newRemaining--
-      continue
+      file.lines.push({ kind: 'added', row, newLine: newLine++, text })
+      newRemaining--
     }
-
-    if (line.startsWith('-')) {
-      if (oldRemaining > 0)
-        oldRemaining--
-      continue
+    else if (line.startsWith('-')) {
+      file.lines.push({ kind: 'removed', row, oldLine: oldLine++, text })
+      oldRemaining--
     }
-
-    if (line.startsWith(' ') || (line === '' && (oldRemaining > 0 || newRemaining > 0))) {
-      currentHeadLine++
-      if (oldRemaining > 0)
-        oldRemaining--
-      if (newRemaining > 0)
-        newRemaining--
+    else if (line.startsWith(' ') || (line === '' && (oldRemaining > 0 || newRemaining > 0))) {
+      file.lines.push({ kind: 'context', row, oldLine: oldLine++, newLine: newLine++, text })
+      oldRemaining--
+      newRemaining--
     }
   }
 
+  return byFile
+}
+
+/** Parses added head line numbers per normalized repo-relative file path from a unified git diff. */
+export function parseAddedDiffLines(unifiedDiff: string): Map<string, Set<number>> {
+  const addedByFile = new Map<string, Set<number>>()
+  for (const [path, file] of indexDiffLines(unifiedDiff)) {
+    if (!file.deleted)
+      addedByFile.set(path, new Set(file.lines.flatMap(line => line.kind === 'added' ? [line.newLine!] : [])))
+  }
   return addedByFile
+}
+
+// Agents change spacing when they copy code, so compare the text only.
+const comparableText = (text: string): string => text.replace(/\s+/g, ' ').trim()
+const MIN_PARTIAL_QUOTE_CHARS = 8
+
+/**
+ * Turns the line an agent cited into a source line. Agents that read the patch as a file
+ * often cite the row of the patch, so the quoted text decides first and the number second.
+ * Returns undefined when neither the patches nor the head file confirm a line.
+ */
+export function resolveFindingLine(
+  finding: ScopedFindingInput & { quote?: string },
+  patches: readonly DiffIndex[],
+  headFile?: string,
+): number | undefined {
+  if (!finding.path)
+    return undefined
+  const path = normalizeRepoPath(finding.path)
+  const cited = finding.line
+  const onOldSide = finding.side === 'LEFT'
+  const sourceText = new Map<number, string>()
+  if (!onOldSide)
+    headFile?.replace(/\r?\n$/, '').split('\n').forEach((text, i) => sourceText.set(i + 1, text))
+  const changed = new Set<number>()
+  let citedRow: number | undefined
+  for (const patch of patches) {
+    for (const diffLine of patch.get(path)?.lines ?? []) {
+      const line = onOldSide ? diffLine.oldLine : diffLine.newLine
+      if (line === undefined)
+        continue
+      changed.add(line)
+      sourceText.set(line, diffLine.text)
+      if (diffLine.row === cited)
+        citedRow ??= line
+    }
+  }
+
+  const quote = comparableText(finding.quote?.split('\n').find(text => text.trim()) ?? '')
+  if (quote) {
+    // The agent may have copied the diff marker with the line.
+    const wanted = new Set([quote, comparableText(quote.replace(/^[+-]/, ''))])
+    const linesWhere = (matches: (text: string) => boolean): number[] =>
+      [...sourceText].flatMap(([line, text]) => matches(comparableText(text)) ? [line] : [])
+    let quoted = linesWhere(text => wanted.has(text))
+    if (quoted.length === 0 && quote.length >= MIN_PARTIAL_QUOTE_CHARS)
+      quoted = linesWhere(text => [...wanted].some(part => text.includes(part)))
+    if (quoted.length === 1)
+      return quoted[0]
+    if (quoted.length > 1 && cited !== undefined) {
+      const near = quoted.includes(cited) ? cited : citedRow ?? cited
+      return quoted.reduce((best, line) => Math.abs(line - near) < Math.abs(best - near) ? line : best)
+    }
+  }
+
+  if (cited === undefined || changed.has(cited))
+    return cited
+  return citedRow ?? (sourceText.has(cited) ? cited : undefined)
 }
 
 /** Classifies whether a finding belongs to the current diff, existing untouched lines, or outside the diff. */
