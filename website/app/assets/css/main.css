@@ -271,6 +271,10 @@ pre {
     vertical-align: top;
   }
 
+  .pulld-prose td code {
+    overflow-wrap: anywhere;
+  }
+
   .pulld-prose blockquote {
     border-radius: 12px;
     background-color: var(--color-chalk-card);
