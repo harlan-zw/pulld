@@ -18,8 +18,8 @@ const faqItems = [
     a: 'Pulldemon can switch to another configured provider after a rate limit. If your machine sleeps, a review may time out. Check the daemon and retry when it reconnects.',
   },
   {
-    q: 'How do I run Pulldemon as a background service on macOS, Linux, or Windows?',
-    a: 'After login and setup, run npx pulldemon service install. The installer supports launchd on macOS and systemd user services on Linux. Windows has no native service installer.',
+    q: 'How do I run Pulldemon as a background service?',
+    a: 'After login and setup, run npx pulldemon service install. It sets up a systemd user service on Linux. Macs are not supported yet, and Windows has no native installer.',
   },
 ]
 </script>
