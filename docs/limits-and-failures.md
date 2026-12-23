@@ -35,7 +35,9 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
 | `Set PULLD_OPENCODE_MODEL to a provider and model` | From 0.28.1, OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `This folder is not a Git project` | Go to the folder of your project, then run it again |
-| `Cannot find a main branch with a commit` | Commit your work first, or name the branch: `npx pulldemon review --base develop` |
+| `Git does not open this folder` | Run `git status`. Git says why, for example because another user owns the folder |
+| `This project has no commit yet` | Commit your work first |
+| `Cannot find a main or master branch` | Name the branch to compare with: `npx pulldemon review --base develop` |
 | `No changes to review` | Run the command on the next line. It names your newest open pull request, or your last commit |
 | `The GitHub CLI is not signed in` | Run `gh auth login`, then try again |
 | `GitHub did not find pull request` | Check the number, and that you can open the pull request |
