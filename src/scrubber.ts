@@ -66,16 +66,30 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
-const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):[^>]*-->/gi
+const PULLD_MARKER_START = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):/i
+const MAX_NESTED_MARKERS = 20
 
+/** A marker ends at the first `>`. So each part between two of them is read once, however many markers it starts. */
+function removeMarkers(input: string): string {
+  const parts = input.split('>')
+  const last = parts.pop()!
+  return parts.map((part) => {
+    const start = part.endsWith('--') ? PULLD_MARKER_START.exec(part) : null
+    return start ? part.slice(0, start.index) : `${part}>`
+  }).join('') + last
+}
+
+/** Nobody may write our own markers. What is left after one is gone can join into the next one. */
 function stripStateMarkers(input: string): string {
   let out = input
-  let next = out.replace(PULLD_MARKER_PATTERN, '')
-  while (next !== out) {
+  for (let depth = 0; depth < MAX_NESTED_MARKERS; depth++) {
+    const next = removeMarkers(out)
+    if (next === out)
+      return out
     out = next
-    next = out.replace(PULLD_MARKER_PATTERN, '')
   }
-  return out
+  // Only an attack nests them this deep.
+  return out.replaceAll('<', '')
 }
 
 export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOptions = {}): SafeOutputProposal {

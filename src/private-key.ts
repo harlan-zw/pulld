@@ -1,54 +1,79 @@
 const MARK = '[REDACTED_PRIVATE_KEY]'
 const MARKER = /-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/g
-/** A line end, or the start of a word. In a string, a line end is a backslash and a letter, and a slash can have one too. */
-const PIECE = /\\{1,8}[nrt]|((?:[A-Za-z0-9+/]|\\{1,8}\/)+={0,2})/g
-/** What can stand between two lines of one key. */
-const BETWEEN_LINES = /^(?:\\{1,8}[nrt]|[\s+-]|Proc-Type: [\w,]{1,40}|DEK-Info: [\w,-]{1,80})*$/
-const LINE_END = /[\r\n]|\\{1,8}[nr]/
-const ENDS_LINE = /^[ \t]*(?:$|[\r\n"'`]|\\{1,8}[nr])/
+
+// A string holds a line end as backslashes and a letter. JSON in JSON doubles the backslashes each time.
+const BACKSLASHES = String.raw`\\{1,64}`
+// Start only at the first backslash, so a long row of them is read once.
+const ESCAPE = String.raw`(?<!\\)${BACKSLASHES}`
+const INVISIBLE = String.raw`\u00AD\u200B-\u200D\u2060\uFEFF`
+/** One letter of a key that a program wrote in another way. */
+const REWRITTEN = String.raw`${ESCAPE}(?:\/|u00(?:2b|2f|3d))|&(?:#(?:43|47|61|x2b|x2f|x3d)|plus|sol|equals);|%(?:2b|2f|3d)|=3d`
+const WORD_OR_LINE_END = new RegExp(String.raw`${ESCAPE}[nrt]|((?:[a-z0-9+/${INVISIBLE}]|${REWRITTEN})+={0,2})`, 'gi')
+const REWRITTEN_LETTER = new RegExp(REWRITTEN, 'gi')
+const INVISIBLE_LETTER = new RegExp(`[${INVISIBLE}]`, 'g')
+
+const LINE_END = new RegExp(String.raw`[\r\n]|${ESCAPE}[nr]`)
+/** What stands between two lines of one key, when each line holds only the key. */
+const BETWEEN_LINES = new RegExp(String.raw`^(?:${BACKSLASHES}[nrt]|[\s+-]|Proc-Type: 4,ENCRYPTED|DEK-Info: [A-Z0-9-]{1,40},[0-9A-F]{0,64})*$`)
+const ENDS_LINE = new RegExp(String.raw`^[ \t]*(?:$|[\r\n"'\x60]|${BACKSLASHES}[nr])`)
 /** The rest of the last line, and what stands before the end marker in its own line. */
-const ENDS_KEY = /^(?:\\{1,8}[nrt]|<br ?\/?>|[^A-Za-z0-9/\n\\<])*(?:\n[^\n]{0,80})?$/
-/** Longer than any key, also with a file name in front of each line. */
+const ENDS_KEY = new RegExp(String.raw`^(?:${BACKSLASHES}[nrt]|<br ?\/?>|[^a-z0-9/\n\\<])*(?:\n[^\n]*)?$`, 'i')
+/** An encrypted key of the old kind can start with any letters, but it has headers. */
+const AFTER_HEADERS = /DEK-Info: [\w,-]{1,100}[^\w,-]/
+/** A name in code goes on with one of these. A line of a key does not. */
+const GOES_ON = /^[\w.({:;@$]/
+
+/** Longer than any key, also with a long file name in front of each line. */
 const MAX_KEY_CHARS = 64_000
-const MAX_GAP_CHARS = 80
-/** An encrypted key can start with two headers. */
-const MAX_HEADER_CHARS = 300
+/** Without an end marker, the next line of a key must come soon. A log can put a lot of text before each line. */
+const MAX_GAP_CHARS = 400
+const MAX_HEADER_CHARS = 1_200
+const NEAR_CHARS = 80
 
-/** The first letters of a key, because its first bytes give its type and length. */
-const KEY_START = /^(?:M[A-P]|b3Bl).{12}/
+/** The first bytes of a key give its type and length, so its first letters are always these. A diff puts a plus before them. */
+const KEY_START = /^\+?(?:MI[GI]|(?=.*[a-z])(?:M[A-P]|b3Bl)).{12}/
 
-/** Ordinary words, names and commit ids do not look like this. After one line of a key, less proof is enough. */
-function looksRandom(word: string, previous: number | undefined): boolean {
-  if (previous !== undefined && word.length >= 16 && word.length === previous)
-    return true
-  return word.length >= 20 && /[a-z]/.test(word) && /[A-Z]/.test(word) && (word.length >= (previous === undefined ? 56 : 32) || /\d/.test(word))
+const isMixed = (word: string) => /[a-z]/.test(word) && /[A-Z]/.test(word)
+
+/** Ordinary words, names and commit ids do not look like this. A key can also be written as hex. */
+function looksRandom(word: string): boolean {
+  return (isMixed(word) && (word.length >= 56 || (word.length >= 40 && /\d/.test(word)))) || /^[\da-f]{48,}$/i.test(word)
 }
 
 /** Finds the lines of a key that starts at the beginning of `body`. */
 function findKeyLines(body: string, hasEnd: boolean): [start: number, end: number][] {
   const lines: [number, number][] = []
   let last = 0
-  /** Length of the last line that looks random. */
-  let previous: number | undefined
-  for (const piece of body.matchAll(PIECE)) {
-    const word = piece[1]
-    if (word === undefined)
+  /** The length of a full line of this key. */
+  let width: number | undefined
+  let hasShortLine = false
+  for (const piece of body.matchAll(WORD_OR_LINE_END)) {
+    if (piece[1] === undefined)
       continue
     const start = piece.index
-    const end = start + word.length
-    const gap = body.slice(last, start)
-    if (gap.length > (last === 0 && /DEK-Info|Proc-Type/.test(gap) ? MAX_HEADER_CHARS : MAX_GAP_CHARS))
+    const end = start + piece[1].length
+    const gap = body.slice(last, Math.min(start, last + MAX_HEADER_CHARS))
+    if (!hasEnd && start - last > (AFTER_HEADERS.test(gap) ? MAX_HEADER_CHARS : MAX_GAP_CHARS))
       break
-    const isNextLine = BETWEEN_LINES.test(gap)
     const rest = body.slice(end, end + 200)
-    const random = looksRandom(word, previous) || (last === 0 && KEY_START.test(word))
-    const fillsLine = isNextLine && (start === 0 || LINE_END.test(gap)) && ENDS_LINE.test(rest)
-    const closesKey = previous !== undefined && hasEnd && end + 200 > body.length && ENDS_KEY.test(rest)
-    if (random || fillsLine || closesKey) {
+    const word = piece[1].replace(INVISIBLE_LETTER, '').replace(REWRITTEN_LETTER, '+')
+    const isFullLine = !GOES_ON.test(rest) && (looksRandom(word) || (width === undefined
+      ? KEY_START.test(word) || (word.length >= 16 && AFTER_HEADERS.test(gap))
+      : word.length >= 16 && word.length === width))
+    // The last line of a key is shorter. When it stands alone, only one line can be it, so a list of words after a key stays.
+    const standsAlone = !hasShortLine && gap.length < MAX_GAP_CHARS && LINE_END.test(gap) && BETWEEN_LINES.test(gap) && ENDS_LINE.test(rest)
+    const isLastLine = !isFullLine && width !== undefined && (
+      standsAlone
+      || (hasEnd && body.length - end < MAX_GAP_CHARS && ENDS_KEY.test(body.slice(end)))
+      || (!GOES_ON.test(rest) && isMixed(word) && word.length >= 20 && (word.length >= 32 || /\d/.test(word)) && (hasEnd || gap.length <= NEAR_CHARS))
+    )
+    if (isFullLine || isLastLine) {
       lines.push([start, end])
       last = end
-      if (random)
-        previous = word.length
+      if (isFullLine)
+        width = word.length
+      else
+        hasShortLine = true
     }
   }
   return lines
@@ -65,7 +90,7 @@ export function hidePrivateKeys(text: string): string {
   const hide = (start: number, end: number): void => {
     const between = text.slice(written, start)
     // One mark is enough for lines that follow each other.
-    output += output.endsWith(MARK) && between.length < MAX_HEADER_CHARS && BETWEEN_LINES.test(between) ? '' : `${between}${MARK}`
+    output += written > 0 && between.length < MAX_GAP_CHARS && BETWEEN_LINES.test(between) ? '' : `${between}${MARK}`
     written = end
   }
   for (const [index, marker] of markers.entries()) {
@@ -81,7 +106,7 @@ export function hidePrivateKeys(text: string): string {
     hide(marker.index, start)
     for (const [from, to] of lines)
       hide(start + from, start + to)
-    if (hasEnd && limit - (start + lines.at(-1)![1]) <= MAX_GAP_CHARS)
+    if (hasEnd)
       hide(limit, limit + next[0].length)
   }
   return output + text.slice(written)

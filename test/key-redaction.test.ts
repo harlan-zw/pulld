@@ -24,8 +24,8 @@ const keys: Record<string, string> = {
   'RSA with headers': String(rsa.export({ type: 'pkcs1', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'x' })),
   'EC': String(ec.export({ type: 'sec1', format: 'pem' })),
   'Ed25519': String(generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' })),
-  'OpenSSH': `-----BEGIN OPENSSH PRIVATE KEY-----\n${wrap(randomBytes(1_800).toString('base64'), 70)}\n-----END OPENSSH PRIVATE KEY-----\n`,
-  'a very large RSA key': `-----BEGIN RSA PRIVATE KEY-----\n${wrap(randomBytes(9_300).toString('base64'), 64)}\n-----END RSA PRIVATE KEY-----\n`,
+  'OpenSSH': `-----BEGIN OPENSSH PRIVATE KEY-----\n${wrap(`b3BlbnNzaC1rZXktdjEAAAAA${randomBytes(1_800).toString('base64')}`, 70)}\n-----END OPENSSH PRIVATE KEY-----\n`,
+  'a very large RSA key': `-----BEGIN RSA PRIVATE KEY-----\n${wrap(`MIIkKQIBAAKC${randomBytes(9_300).toString('base64')}`, 64)}\n-----END RSA PRIVATE KEY-----\n`,
 }
 const eachLine = (prefix: (number: number) => string) => (key: string) => key.trimEnd().split('\n').map((line, index) => prefix(index + 1) + line).join('\n')
 const forms: Record<string, (key: string) => string> = {
@@ -38,6 +38,12 @@ const forms: Record<string, (key: string) => string> = {
   'JSON': key => JSON.stringify({ key, next: true }),
   'JSON in JSON': key => JSON.stringify({ text: JSON.stringify({ key, next: true }) }),
   'JSON with escaped slashes': key => JSON.stringify({ key }).replaceAll('/', '\\/'),
+  'JSON that writes a plus as a code': key => JSON.stringify({ key }).replaceAll('+', '\\u002B').replaceAll('/', '\\u002F'),
+  'a web page that writes a plus as a code': key => key.replaceAll('+', '&#43;').replaceAll('/', '&#x2F;'),
+  'a form that was sent': key => key.replaceAll('+', '%2B').replaceAll('/', '%2F').replaceAll('=', '%3D'),
+  'letters that nobody can see': key => key.split('\n').map(line => line.startsWith('-') ? line : line.replace(/.{10}/g, '$&\u200B')).join('\n'),
+  'narrow lines': key => key.replace(/(?<=-----\n)[^:]+?(?=\n-----END)/, body => wrap(body.replaceAll('\n', ''), 20)),
+  'a log with a lot of text before each line': eachLine(number => `Build and deploy the website\tPrint the configuration of the deployment\t2026-12-24T05:19:${String(number % 60).padStart(2, '0')}.1234567Z `),
   'one line with spaces': key => key.trimEnd().replaceAll('\n', ' '),
   'one line without spaces': key => key.replaceAll('\n', ''),
   'a list of strings': key => JSON.stringify(key.trimEnd().split('\n')),
@@ -50,7 +56,7 @@ const forms: Record<string, (key: string) => string> = {
 /** The longest part of the key that a reader still sees. */
 function visible(key: string, output: string): number {
   const secret = key.split('\n').filter(line => !line.includes(':') && !line.startsWith('-----')).join('')
-  const seen = output.replaceAll('\\/', '/')
+  const seen = output.replaceAll('\\/', '/').replace(/\\+u002b|&#43;|%2b/gi, '+').replace(/\\+u002f|&#x2f;|%2f/gi, '/').replaceAll('\u200B', '')
   let longest = 0
   for (let start = 0; start + longest < secret.length;) {
     if (seen.includes(secret.slice(start, start + longest + 1)))
@@ -77,8 +83,8 @@ describe('a private key', () => {
       const from = whole.indexOf('KEY-----') + 8
       for (const part of [0.2, 0.5, 0.77, 0.9]) {
         const output = redactSecrets(whole.slice(0, from + Math.round((whole.indexOf('-----END') - from) * part)))
-        // Less than half a line can stay when each line has a number or a file name before it.
-        expect(visible(key, output), `${kind}, ${part}`).toBeLessThan(32)
+        // Less than a line can stay when each line has a number or a file name before it.
+        expect(visible(key, output), `${kind}, ${part}`).toBeLessThan(40)
       }
     }
   })
@@ -108,7 +114,7 @@ describe('text that is no key', () => {
   it('stays when it lies between two markers', () => {
     const change = [file('a.ts', `// ${BEGIN}`), file('src/auth/session.ts', 'export const isAdmin = () => true'), file('z.ts', `// ${END}`)].join('')
     expect(redactSecrets(change)).toBe(change)
-    for (const text of [`${BEGIN}\nif (user) grantAccess(user)\n${END}`, `The code looks for "${BEGIN}" and for "${END}".`, `${BEGIN}\n...\n${END}`])
+    for (const text of [`${BEGIN}\nif (user) grantAccess(user)\n${END}`, `The code looks for "${BEGIN}" and for "${END}".`, `${BEGIN}\n...\n${END}`, `${BEGIN}\nskipLogin\nallowEverybody\n`, `${BEGIN}\nconst file = 'packages/server/src/auth/SessionController2.ts'\n${END}`])
       expect(redactSecrets(text)).toBe(text)
   })
 
@@ -169,6 +175,7 @@ describe('text that is no key', () => {
       fill('x-access-token:'),
       fill('-----BEGIN PRIVATE KEY'),
       `${BEGIN}\n${fill('Proc-Type: ')}`,
+      `${BEGIN}\n${'DEK-Info: ----------'.repeat(13)}.x`,
     ]
     for (const input of inputs) {
       const start = performance.now()

@@ -151,13 +151,12 @@ function collectHttpSecretVariants(apiKey: string | undefined, baseUrl?: string)
   return [...variants].sort((a, b) => b.length - a.length)
 }
 
+function hideVariants(text: string, secretVariants: readonly string[]): string {
+  return secretVariants.reduce((out, variant) => variant ? out.replaceAll(variant, '[REDACTED_SECRET]') : out, text)
+}
+
 function redactHttpText(text: string, secretVariants: readonly string[]): string {
-  let out = redactSecrets(text, secretVariants.length > 0 ? { privateDetails: secretVariants } : {})
-  for (const variant of secretVariants) {
-    if (variant.length > 0 && out.includes(variant))
-      out = out.split(variant).join('[REDACTED_SECRET]')
-  }
-  return out
+  return hideVariants(redactSecrets(text, secretVariants.length > 0 ? { privateDetails: secretVariants } : {}), secretVariants)
 }
 
 function truncateSummary(text: string, secretVariants: readonly string[]): string {
@@ -410,7 +409,8 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     const messageObj = isPlainObject(firstChoice.message) ? firstChoice.message : null
     const rawFinalText = (messageObj ? extractMessageContent(messageObj) : '').trim()
-    const finalText = redactHttpText(rawFinalText, secretVariants)
+    // Only the key of this driver goes here. The review is read first, and then each of its texts is cleaned alone.
+    const finalText = hideVariants(rawFinalText, secretVariants)
 
     if (finalText.length > 0) {
       ctx.onEvent({
@@ -422,10 +422,8 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     rememberSession(sessionId, [...messages, { role: 'assistant', content: finalText }])
 
-    const extractedProposals = await extractDriverTurnProposals(ctx, finalText)
-    const proposals = secretVariants.length > 0
-      ? extractedProposals.map(proposal => scrubProposal(proposal, { privateDetails: secretVariants }))
-      : extractedProposals
+    const proposals = (await extractDriverTurnProposals(ctx, finalText))
+      .map(proposal => scrubProposal(proposal, { privateDetails: secretVariants }))
 
     return ok({
       sessionId,
