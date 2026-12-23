@@ -1,10 +1,11 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
+import { blocksMerge, isFinished } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
-import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../review-format.ts'
+import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, formatOverviewMarker, readReviewResult } from '../review-format.ts'
 import { readReviewCi } from './review-status.ts'
-import { extractLabelNames, isBlockingReviewHeadline } from './router.ts'
+import { extractLabelNames } from './router.ts'
 
 // pulld:review and pulld:repair are maintainer commands. Never add or remove them.
 const labels = {
@@ -171,11 +172,12 @@ export function createReviewLabels(target: ReviewTarget) {
         return
       if (!target.baseSha || extractReviewedBaseSha(body) !== target.baseSha)
         return publish(null)
-      const verdict = extractStatusHeadline(body)?.split(' · ')[0]
-      if (isBlockingReviewHeadline(verdict))
+      const review = readReviewResult(body)
+      if (blocksMerge(review))
         return publish('pulld:blocked')
-      if (verdict !== 'Ready' && verdict !== 'Delicate' && verdict !== 'Review')
+      if (!review || !isFinished(review))
         return
+      const ready = review.result === 'ready'
 
       const { ci, running } = await readReviewCi(target, live.base, live.mergeSha, reviewCheckId)
       if (ci === 'failed')
@@ -185,12 +187,12 @@ export function createReviewLabels(target: ReviewTarget) {
         return publish('pulld:needs-review')
       }
       if (ci === 'passed')
-        return publish(verdict === 'Ready' ? 'pulld:ready' : 'pulld:needs-review')
+        return publish(ready ? 'pulld:ready' : 'pulld:needs-review')
       // Show working only while this run can still refresh the label.
       if (target.refresh || !running || attempt >= 8)
         return publish('pulld:needs-review')
       if (attempt === 0)
-        await publish(verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review')
+        await publish(ready ? 'pulld:working' : 'pulld:needs-review')
       await new Promise<void>((resolve) => {
         const finish = () => {
           clearTimeout(timer)

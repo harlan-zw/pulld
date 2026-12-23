@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
 import { runLocalReview } from '../src/local-review.ts'
-import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { markPartialReview } from '../src/partial-review.ts'
+import { readFinishedReview, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
@@ -40,7 +41,7 @@ function comment(body: string, options: Partial<FakeComment> = {}): FakeComment 
 }
 
 /** Runs the real command with a stand-in agent that reports `findings`. */
-async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void> } = {}) {
+async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, partial?: true } = {}) {
   let runs = 0
   const driver: AgentDriver = {
     id: 'claude',
@@ -48,21 +49,19 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
     run: async ({ job }) => {
       runs++
       await options.during?.()
-      return ok({
-        finalText: '',
-        proposals: [{
-          type: 'post_review',
-          prNumber: job.repo.prNumber!,
-          event: findings.length > 0 ? 'REQUEST_CHANGES' : 'APPROVE',
-          body: 'Checked the upload limit.',
-          comments: [],
-          worth: options.worth ?? 4,
-          value: options.worth === 0 ? 0 : 80,
-          visionFit: 'Aligned',
-          scopeFit: 'Focused',
-          findings,
-        }],
-      })
+      const review = {
+        type: 'post_review' as const,
+        prNumber: job.repo.prNumber!,
+        event: findings.length > 0 ? 'REQUEST_CHANGES' as const : 'APPROVE' as const,
+        body: 'Checked the upload limit.',
+        comments: [],
+        worth: options.worth ?? 4 as const,
+        value: options.worth === 0 ? 0 : 80,
+        visionFit: 'Aligned' as const,
+        scopeFit: 'Focused' as const,
+        findings,
+      }
+      return ok({ finalText: '', proposals: [options.partial ? markPartialReview(review, 'The answer was cut off.') : review] })
     },
     resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
   }
@@ -112,6 +111,21 @@ describe('review --pr --post', () => {
     // One comment. No inline comments, no review, no closed threads.
     const writes = (await github.calls()).filter(call => /-X|--method|-f |-F /.test(call) || call.startsWith('pr '))
     expect(writes).toEqual([])
+  })
+
+  it('never clears a blocker with a partial review, and lets a complete one decide', async () => {
+    await post([BUG])
+    // The second partial review reads the blocker from the first partial one.
+    for (let run = 0; run < 2; run++) {
+      const { comments: [partial], ...result } = await post([], { partial: true })
+      expect(result.code).toBe(1)
+      expect(partial!.body).toContain('**Partial review.** The answer was cut off.')
+      expect(partial!.body).toContain('An earlier review blocked this pull request. This review does not clear it.')
+      expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes') }] })
+    }
+    const { comments } = await post()
+    expect(comments).toHaveLength(1)
+    expect(comments[0]!.body).not.toMatch(/partial review|does not clear/i)
   })
 
   it('finds its comment under a long conversation', async () => {
