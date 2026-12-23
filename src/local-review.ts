@@ -63,6 +63,7 @@ import {
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
+import { buildLocalReviewPrompt, LOCAL_REVIEW_SYSTEM_PROMPT } from './review-prompt.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
@@ -1299,65 +1300,6 @@ async function packMinimalStrippedArchive(input: {
   }
 }
 
-function buildLocalReviewPrompt(input: {
-  targetLabel: string
-  prNumber: number
-  prTitle?: string
-  prBody?: string
-  preset: string
-  reviewers: readonly string[]
-  customPrompt?: string
-  classifierInstruction?: string
-  floor: MergeRiskFloorResult
-  rules: readonly { name: string, content: string }[]
-  files: readonly PullRequestFile[]
-}): string {
-  const sections: string[] = [
-    `Review the pull request diff for ${input.targetLabel}.`,
-    `Policy preset: ${input.preset}. Specialist reviewers: ${input.reviewers.join(', ')}.`,
-    `Deterministic merge risk floor: ${input.floor.risk._tag} (ease ${input.floor.easeFloor}/5).`,
-    ...(input.floor.reasons.length > 0 ? [`Risk floor reasons: ${input.floor.reasons.join('; ')}.`] : []),
-    '',
-    'Emit exactly one structured `post_review` proposal inside a `pulld-proposals` JSON fence with:',
-    `- "type": "post_review", "prNumber": ${input.prNumber}`,
-    '- "event": "APPROVE" | "COMMENT" | "REQUEST_CHANGES"',
-    '- "worth": 0..5, "value": 0..100, "visionFit": "Aligned" | "Reconsider" | "Misaligned", "scopeFit": "Focused" | "BatchedFollowUp" | "ScopeCreep" | "WrongPremise"',
-    '- "findings": array of { summary, proof, fix?, severity: "critical"|"high"|"medium"|"low", confidence: 0..100, path?, line?, suggestion? }',
-    '- "body": concise 1-2 sentence summary (empty string if clean)',
-    'Report only concrete, diff-verified defects. Do not fabricate issues.',
-  ]
-
-  if (input.classifierInstruction)
-    sections.push('', input.classifierInstruction)
-
-  if (input.customPrompt)
-    sections.push('', 'Repository review instructions:', input.customPrompt)
-
-  if (input.prTitle || input.prBody) {
-    sections.push('', 'Pull request context:')
-    if (input.prTitle)
-      sections.push(`Title: ${input.prTitle}`)
-    if (input.prBody)
-      sections.push(input.prBody.slice(0, 4_000))
-  }
-
-  if (input.rules.length > 0) {
-    sections.push('', 'Trusted base-commit repository rule files:')
-    for (const rule of input.rules)
-      sections.push(`--- ${rule.name} ---\n${rule.content}`)
-  }
-
-  if (input.files.length > 0) {
-    sections.push('', `Changed files (${input.files.length}):`)
-    for (const file of input.files.slice(0, 100)) {
-      const renameSuffix = file.previousFilename ? ` (from ${file.previousFilename})` : ''
-      sections.push(`- ${file.path}${renameSuffix} [${file.status}] (+${file.additions} / -${file.deletions})`)
-    }
-  }
-
-  return sections.join('\n')
-}
-
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
@@ -1979,17 +1921,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const selectedDriver = selection.value
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
-    targetLabel: safeTargetLabel,
     prNumber: driverPrNumber,
     ...(safePrTitle ? { prTitle: safePrTitle } : {}),
     ...(safePrBody ? { prBody: safePrBody } : {}),
-    preset: repoConfig.policy.name,
-    reviewers: repoConfig.policy.reviewers,
-    ...(repoConfig.reviewPrompt ? { customPrompt: repoConfig.reviewPrompt } : {}),
+    ...(repoConfig.reviewPrompt ? { instructions: repoConfig.reviewPrompt } : {}),
     ...(classifierInstruction ? { classifierInstruction } : {}),
-    floor,
     rules: safeRules,
-    files,
   })
 
   const effectiveModel = model ?? profile.models[selectedDriver.id]
@@ -2140,7 +2077,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         trustTier: 'untrusted',
         round,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        systemPrompt: buildDriverSystemPrompt(job),
+        systemPrompt: round === 1 ? LOCAL_REVIEW_SYSTEM_PROMPT : buildDriverSystemPrompt(job),
         userPrompt: job.prompt,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
