@@ -173,7 +173,7 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
-import { followRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { followRenames, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
 import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
@@ -5238,7 +5238,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
-    const currentProblems = followRenames(earlierProblems, capturedDiff?.diff)
+    const renames = readRenames(reviewFiles, capturedDiff?.diff)
+    const currentProblems = followRenames(earlierProblems, renames)
     const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
     const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
@@ -5803,6 +5804,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(checksEarlier ? {} : { outdatedReviewer: true }),
         ...(notRead ? { notRead } : {}),
         ...(capturedDiff?.skippedFiles?.length ? { unreadFiles: capturedDiff.skippedFiles } : {}),
+        renames,
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,

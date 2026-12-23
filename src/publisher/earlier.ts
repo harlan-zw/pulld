@@ -1,4 +1,5 @@
 import type { ReviewResult, StoredProblem } from '../core/result.ts'
+import type { PullRequestFile } from '../presets/merge-risk.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
 import { readProblemMarker } from '../core/result.ts'
@@ -86,10 +87,17 @@ function readAuthorLogin(author: Record<string, unknown> | null): string | undef
   return author?.__typename === 'Bot' && !login.toLowerCase().endsWith('[bot]') ? `${login}[bot]` : login
 }
 
-/** The diff can give a file a new name. The problem in it goes along, and so does its link. */
-export function followRenames(problems: readonly StoredProblem[], diffText: string | undefined): StoredProblem[] {
-  const renamed = new Map([...(diffText ?? '').matchAll(/^rename from (.+)\nrename to (.+)$/gm)].map(([, from, to]) => [from!, to!]))
-  return problems.map(problem => problem.path !== undefined && renamed.has(problem.path) ? { ...problem, path: renamed.get(problem.path)! } : problem)
+/** Old name to new name. GitHub also knows a rename with so many edits that Git shows two files. */
+export function readRenames(files: readonly Pick<PullRequestFile, 'path' | 'previousFilename'>[] | undefined, diffText: string | undefined): Map<string, string> {
+  return new Map([
+    ...[...(diffText ?? '').matchAll(/^rename from (.+)\nrename to (.+)$/gm)].map(([, from, to]) => [from!, to!] as const),
+    ...(files ?? []).flatMap(file => file.previousFilename ? [[file.previousFilename, file.path] as const] : []),
+  ])
+}
+
+/** A problem goes along when its file gets a new name, and so does its link. */
+export function followRenames(problems: readonly StoredProblem[], renames: ReadonlyMap<string, string> | undefined): StoredProblem[] {
+  return problems.map(problem => problem.path !== undefined && renames?.has(problem.path) ? { ...problem, path: renames.get(problem.path)! } : problem)
 }
 
 /**
@@ -102,7 +110,7 @@ export function recallProblems(input: {
   review: ReviewResult | undefined
   threads: readonly unknown[] | undefined
   trustOptions: TrustedStateAuthorOptions
-  diffText?: string | undefined
+  renames?: ReadonlyMap<string, string> | undefined
 }): { problems: StoredProblem[], threads: OwnThread[], lostBlockers: number } {
   const used = new Set<string>()
   const problems = (input.review?.problems ?? []).map(problem => ({ ...problem, id: numberId(problem.id, used) }))
@@ -131,5 +139,5 @@ export function recallProblems(input: {
     threads.push({ ...thread, problem })
     found += !known && isBlockingFinding(problem) && problem.state !== 'fixed' ? 1 : 0
   }
-  return { problems: followRenames(problems, input.diffText), threads, lostBlockers: Math.max(0, (input.review?.lostBlockers ?? 0) - found) }
+  return { problems: followRenames(problems, input.renames), threads, lostBlockers: Math.max(0, (input.review?.lostBlockers ?? 0) - found) }
 }

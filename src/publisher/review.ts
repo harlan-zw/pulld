@@ -29,7 +29,7 @@ import {
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
+import { readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
 import {
   decorateBody,
@@ -196,7 +196,7 @@ export async function publishPostReview(
     review: readFinishedReview(String(existingOverview?.body ?? '')),
     threads,
     trustOptions,
-    diffText: options.diffText,
+    renames: options.renames ?? readRenames(undefined, options.diffText),
   })
   // The mark can be dismissed like a finding, so look for it in everything that arrived.
   const partial = Boolean(options.partial) || isPartialReview(proposal.findings)

@@ -6,7 +6,7 @@ import { formatProblemMarker } from '../src/core/result.ts'
 import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
-import { recallProblems } from '../src/publisher/earlier.ts'
+import { readRenames, recallProblems } from '../src/publisher/earlier.ts'
 import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
 
@@ -559,8 +559,10 @@ describe('an earlier problem after a new push', () => {
   it('knows a problem in a file that got a new name', () => {
     const review = { result: 'blocked' as const, problems: [{ id, ...blocker, state: 'open' as const }] }
     const diffText = 'diff --git a/src/login.ts b/src/auth/login.ts\nsimilarity index 98%\nrename from src/login.ts\nrename to src/auth/login.ts\n'
-    const { problems } = recallProblems({ review, threads: [], trustOptions: {}, diffText })
+    const { problems } = recallProblems({ review, threads: [], trustOptions: {}, renames: readRenames(undefined, diffText) })
     expect(problems).toMatchObject([{ id, path: 'src/auth/login.ts' }])
+    // With many edits, Git shows a deleted file and a new one. GitHub still knows the old name.
+    expect([...readRenames([{ path: 'src/auth/login.ts', previousFilename: 'src/login.ts' }], '')]).toEqual([...readRenames(undefined, diffText)])
     const { open, closed } = settleProblems({ before: problems, raised: [{ ...blocker, path: 'src/auth/login.ts' }], checks: [{ id, answer: 'gone' }] })
     expect(open).toMatchObject([{ id, path: 'src/auth/login.ts' }])
     expect(closed).toEqual([])
