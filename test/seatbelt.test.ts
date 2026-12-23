@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runDoctor } from '../src/index.ts'
@@ -253,6 +253,25 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const list = ['-e', '$m=pack("i3",1,14,0);$n=4194304;$l=pack("Q",$n);$b="\\0"x$n;syscall(202,$m,3,$b,$l,0,0)==0 or die "refused: $!\\n";print "listed"']
     expect(outside('/usr/bin/perl', list).stdout).toBe('listed')
     expect(run('/usr/bin/perl', list)).toMatchObject({ stdout: '', stderr: expect.stringContaining('refused') })
+  })
+
+  const homebrew = ['/opt/homebrew', '/usr/local'].find(root => existsSync(join(root, 'bin/brew')))
+  onThrowawayMac('cannot read the data and settings that Homebrew keeps for your databases', async () => {
+    const { run } = await startJob()
+    for (const folder of ['var', 'etc', 'etc/openssl@4/private']) {
+      const path = join(homebrew!, folder, 'pulldemon-test/customers.db')
+      cleanups.push(() => rm(dirname(path), { recursive: true, force: true }))
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, 'customers')
+      expect(outside('/bin/cat', [path]).stdout, path).toBe('customers')
+      expect(run('/bin/cat', [path]), path).toMatchObject({ status: 1, stdout: '' })
+    }
+  })
+
+  const homebrewNode = homebrew && [join(homebrew, 'opt/node/bin/node'), join(homebrew, 'bin/node')].find(path => existsSync(path) && realpathSync(path).includes('/Cellar/'))
+  it.runIf(homebrewNode)('starts the Node.js of Homebrew, which reads its own OpenSSL settings', async () => {
+    const { run } = await startJob()
+    expect(run(realpathSync(homebrewNode!), ['-p', 'require("node:crypto").getCiphers().length > 0'])).toMatchObject({ status: 0, stdout: 'true\n' })
   })
 
   it('cannot open another terminal, where you type', async () => {

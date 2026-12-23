@@ -31,6 +31,8 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Install the Node.js of Homebrew, which many people have
+        run: brew list node >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet node
       - name: Run a job inside Seatbelt
         run: pnpm test:run test/seatbelt.test.ts
       - name: Install Claude Code
