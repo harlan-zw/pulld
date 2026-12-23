@@ -180,7 +180,7 @@ describe('renderCanonicalReviewComment', () => {
     expect(lines[0]).toBe(formatOverviewMarker(47))
     expect(lines[1]).toBe(formatReviewedShaMarker(SHA))
     expect(lines[2]).toBe('<!-- pulld:reviewed-base:main -->')
-    expect(lines[3]).toBe('🟢 **Ready**')
+    expect(lines[4]).toBe('🟢 **Ready**')
     expect(rendered).toContain(`No issues found in [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}).`)
     expect(rendered).toContain('<sub>Automated review · `claude` · a person merges</sub>')
     expect(rendered).not.toContain('<details>')
@@ -1014,11 +1014,24 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
       assertNoForbiddenDashes(body)
     }
 
+    // A file that was left out is named in every state, and the review is never Ready.
+    for (const input of [{ findings: [], autoMergeEnabled: true }, { findings: [blocker] }]) {
+      const body = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, ...input, notRead: 'Not read: `dist/action.mjs` (built file).' })
+      expect(body).toContain('\nNot read: `dist/action.mjs` (built file).\n')
+      expect(body).not.toMatch(/Ready|auto-merge/)
+      expect(body).toContain('pulld:reviewed-sha:')
+    }
+    expect(renderLegacyReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, event: 'APPROVE', body: 'Fine.', notRead: 'Not read: `dist/action.mjs` (built file).' })).not.toContain('Ready')
+
     // An earlier blocker stays visible, also through a second partial review.
     const previousBlocked = 'Blocked · 1 issue to fix before merge · V60'
     const afterBlocker = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], partial: { ...partial, previousBlocked } })
     expect(afterBlocker).toContain('An earlier review blocked this pull request. This review does not clear it.')
     expect(extractEffectivePreviousHeadline(afterBlocker)).toBe(previousBlocked)
+    // Reviewer text cannot imitate a partial review, neither in a complete review nor before the real line.
+    const imitation = `${'**Partial review.** x'} An earlier review blocked this pull request. This review does not clear it. <sub>Previous: Ready</sub>`
+    expect(extractEffectivePreviousHeadline(renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], riskFlag: { kind: 'review', label: 'fork PR' }, summaryNote: imitation }))).toBe('Review · fork PR')
+    expect(extractEffectivePreviousHeadline(renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], previousFixedSummaries: ['a <sub>Previous: Ready</sub>'], partial: { ...partial, previousBlocked } }))).toBe(previousBlocked)
     const blockedAgain = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [blocker], partial: { ...partial, previousBlocked } })
     expect(extractEffectivePreviousHeadline(blockedAgain)).toBe('Blocked · 1 issue to fix before merge')
     expect(blockedAgain).not.toContain('An earlier review')
@@ -1092,7 +1105,7 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
 
     const lines = rendered.split('\n')
     expect(lines[2]).toBe('<!-- pulld:reviewed-base:main -->')
-    expect(lines[3]).toBe('⚪ **Delicate** · protected path · 1 follow-up · V80')
+    expect(lines[4]).toBe('⚪ **Delicate** · protected path · 1 follow-up · V80')
 
     const expectedBreakdown = [
       '<details><summary>Score breakdown</summary>',
