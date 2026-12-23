@@ -12,7 +12,7 @@ const LIMIT_REACHED = 'bwrap: Creating new namespace failed: nesting depth or /p
 
 const RULE = '/usr/share/apparmor/extra-profiles/bwrap-userns-restrict'
 const TURN_ON_RULE = [
-  'cd "$(mktemp -d)" &&',
+  'sudo apt update; cd "$(mktemp -d)" &&',
   'apt-get download apparmor-profiles &&',
   'dpkg-deb -x apparmor-profiles_*.deb . &&',
   'sudo cp usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap &&',
@@ -56,7 +56,7 @@ describe('ubuntu blocks Bubblewrap', () => {
   })
 
   it('never installs the whole package, because it also locks down Samba, PHP and other programs', () => {
-    expect(explain(blocked).command).not.toMatch(/install/)
+    expect(explain(blocked).command).not.toContain('install')
   })
 
   it.each(['/etc/apparmor.d/bwrap-userns-restrict', '/etc/apparmor.d/bwrap'])('only turns on the rule in %s when it is there and off', (file) => {
@@ -78,7 +78,7 @@ describe('ubuntu blocks Bubblewrap', () => {
 
 describe('another reason', () => {
   it.each([
-    ['apt-get', 'sudo apt install bubblewrap'],
+    ['apt-get', 'sudo apt update; sudo apt install bubblewrap'],
     ['dnf', 'sudo dnf install bubblewrap'],
     ['pacman', 'sudo pacman -S bubblewrap'],
     ['zypper', 'sudo zypper install bubblewrap'],
@@ -101,7 +101,7 @@ describe('another reason', () => {
   })
 
   it('still installs Bubblewrap in a container that allows it', () => {
-    expect(explain({ files: ['/.dockerenv'], programs: { 'apt-get': '/usr/bin/apt-get' } }).command).toBe('sudo apt install bubblewrap')
+    expect(explain({ files: ['/.dockerenv'], programs: { 'apt-get': '/usr/bin/apt-get' } }).command).toBe('sudo apt update; sudo apt install bubblewrap')
   })
 
   it.each([
@@ -124,7 +124,7 @@ describe('another reason', () => {
 
   it('treats WSL 2 like any other Linux, although systemd calls it a container', () => {
     const wsl: Machine = { settings: { 'kernel/osrelease': '6.18.58.1-microsoft-standard-WSL2' }, files: { '/run/systemd/container': 'wsl' } }
-    expect(explain({ ...wsl, programs: { 'apt-get': '/usr/bin/apt-get' } }).command).toBe('sudo apt install bubblewrap')
+    expect(explain({ ...wsl, programs: { 'apt-get': '/usr/bin/apt-get' } }).command).toBe('sudo apt update; sudo apt install bubblewrap')
     expect(explain({ ...wsl, says: { '/usr/bin/bwrap': 'bwrap: new' } }).detail).toContain('it does not start')
   })
 

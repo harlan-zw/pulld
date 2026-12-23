@@ -36,6 +36,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
+| `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
 | `Refusing to post stale review` | Someone pushed during the review. Run it again |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
 | `HTTP turn timed out` | The model took over 5 minutes. Try a smaller change or a faster model |
@@ -49,7 +50,7 @@ Ubuntu 24.04 installs Bubblewrap, but does not let it run. Turn on Ubuntu's own 
 Copy all lines together. They work from any folder.
 
 ```bash
-cd "$(mktemp -d)" &&
+sudo apt update; cd "$(mktemp -d)" &&
 apt-get download apparmor-profiles &&
 dpkg-deb -x apparmor-profiles_*.deb . &&
 sudo cp usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap &&
@@ -57,9 +58,15 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap; cd -
 ```
 
 Nothing changes for other programs. It needs `sudo`, because the rule is part of the system.
-Do not install the whole package: it also turns on rules for Samba, PHP and other programs.
+Do not install the whole package. It also turns on rules that limit Samba, PHP and other programs.
 
 Then run `npx pulldemon doctor` again. The sandbox line says `[PASS]`.
+
+This guide had older steps with `sudo ln -s`. If you ran those, undo them, restart your machine, and copy the lines above.
+
+```bash
+sudo rm /etc/apparmor.d/bwrap; sudo apt purge apparmor-profiles
+```
 
 ## Get help
 

@@ -20,8 +20,10 @@ export interface LinuxSystem {
   run: (program: string, args: readonly string[]) => string | undefined
 }
 
+// A new WSL or server has no package lists yet. A broken list of another program must not stop the install.
+const INSTALL_WITH_APT = 'sudo apt update; sudo apt install bubblewrap'
 const INSTALL_BUBBLEWRAP = [
-  ['apt-get', 'sudo apt install bubblewrap'],
+  ['apt-get', INSTALL_WITH_APT],
   ['dnf', 'sudo dnf install bubblewrap'],
   ['pacman', 'sudo pacman -S bubblewrap'],
   ['zypper', 'sudo zypper install bubblewrap'],
@@ -75,7 +77,7 @@ function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
     ? [turnOn]
     : system.read(UBUNTU_RULE) !== undefined
       ? [copy(UBUNTU_RULE), turnOn]
-      : ['cd "$(mktemp -d)"', 'apt-get download apparmor-profiles', 'dpkg-deb -x apparmor-profiles_*.deb .', copy(UBUNTU_RULE.slice(1)), `${turnOn}; cd -`]
+      : ['sudo apt update; cd "$(mktemp -d)"', 'apt-get download apparmor-profiles', 'dpkg-deb -x apparmor-profiles_*.deb .', copy(UBUNTU_RULE.slice(1)), `${turnOn}; cd -`]
   return {
     detail: `${SANDBOX} AppArmor blocks it.`,
     // The shell reads all lines before it runs the first one, so a password question cannot swallow the rest.
@@ -99,7 +101,7 @@ function explainLinux(env: NodeJS.ProcessEnv, system: LinuxSystem): SandboxProbl
     if (insideContainer && system.run('unshare', ['--user', 'true']) !== undefined)
       return insideContainer
     const install = INSTALL_BUBBLEWRAP.find(([manager]) => system.find(manager, env.PATH))
-    return { detail: 'Bubblewrap is not installed.', command: install?.[1] ?? 'sudo apt install bubblewrap' }
+    return { detail: 'Bubblewrap is not installed.', command: install?.[1] ?? INSTALL_WITH_APT }
   }
   if (insideContainer)
     return insideContainer
