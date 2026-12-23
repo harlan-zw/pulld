@@ -39,7 +39,8 @@ async function clone() {
     maria('push', '-q', join(root, 'origin'), 'main')
     maria('switch', '-q', 'x')
   }
-  const check = (folder = 'app', head = 'HEAD') => findUnknownCommit(async (command, args) => {
+  const check = (folder = 'app', head = 'HEAD', onCall = () => {}) => findUnknownCommit(async (command, args) => {
+    onCall()
     const result = spawnSync(command, args, { cwd: join(root, folder), env, encoding: 'utf8' })
     return result.status === 0 ? result.stdout.trim() : undefined
   }, head)
@@ -190,13 +191,45 @@ describe('code that may be someone else\'s', () => {
     const unknown = await repo.check()
     expect(unknown).toMatchObject({ tip: repo.git('rev-parse', 'HEAD') })
 
-    repo.git('config', '--add', 'pulldemon.mine', unknown!.tip)
+    repo.git('config', '--add', 'pulldemon.trust', unknown!.tip)
     expect(await repo.check()).toBeUndefined()
     // A later commit from someone else is not covered by what you said.
     repo.maria('commit', '-q', '--allow-empty', '-m', 'hostile three')
     repo.git('fetch', '-q', join(repo.root, 'maria'), 'x')
     repo.git('reset', '-q', '--hard', 'FETCH_HEAD')
     expect(await repo.check()).toBeDefined()
+  })
+
+  // Git writes "<command>: <text>" in its log. For some commands the text is the commit subject.
+  it.each([
+    ['a rebase', (old: string) => `fix: typo (finish): a onto ${old}`, ['rebase', '-q', 'origin/main']],
+    ['a pull', () => 'fix: typo: Merge made by hand', ['pull', '-q', '--rebase=true', 'origin', 'main']],
+  ])('does not read the subject of a stranger\'s commit as the text of %s', async (_name, subject, command) => {
+    const { git, maria, root, advanceMain, check } = await clone()
+    advanceMain()
+    advanceMain()
+    git('fetch', '-q')
+    // Everything that Maria copies here is public on main.
+    const [old, date] = [git('rev-parse', 'origin/main~1'), git('log', '-1', '--format=%at', 'origin/main')]
+    maria('switch', '-q', '-C', 'x', old)
+    maria('commit', '-q', '--allow-empty', '--date', `${date} +0000`, '-m', subject(old))
+    maria('push', '-q', '-f', join(root, 'origin'), 'x:refs/pull/12/head')
+    git('fetch', '-q', 'origin', 'pull/12/head')
+    git('switch', '-q', '--detach', 'FETCH_HEAD')
+    git(...command)
+    expect(await check()).toBeDefined()
+  })
+
+  it('shows the first commit on one line, and counts the rest', async () => {
+    const { git, maria, root, check } = await clone()
+    maria('switch', '-q', '-C', 'y', 'main')
+    maria('-c', 'user.name=Maria\u001B[31m Lopez', 'commit', '-q', '--allow-empty', '--author', 'Maria\u001B[31m Lopez <maria@example.com>', '-m', `Fix\u202E the parser ${'and more '.repeat(20)}`)
+    maria('commit', '-q', '--allow-empty', '-m', 'second')
+    git('fetch', '-q', join(root, 'maria'), 'y:y')
+    git('switch', '-q', 'y')
+    const unknown = await check()
+    expect(unknown).toMatchObject({ count: 2, first: expect.stringMatching(/^[0-9a-f]{7} {2}"Fix the parser and more .*…" by "Maria\[31m Lopez"$/) })
+    expect(unknown!.first.length).toBeLessThan(110)
   })
 
   it('notices a pull request at the end of a range', async () => {
@@ -219,7 +252,7 @@ describe('code that may be someone else\'s', () => {
     const repo = await clone()
     repo.git('remote', 'add', 'upstream', join(repo.root, 'origin'))
     repo.git('fetch', '-q', 'upstream')
-    repo.git('config', '--add', 'pulldemon.mine', 'upstream/main')
+    repo.git('config', '--add', 'pulldemon.trust', 'upstream/main')
     act(repo)
     expect(await repo.check()).toBeDefined()
   })
@@ -227,7 +260,7 @@ describe('code that may be someone else\'s', () => {
   it('does not accept a short commit id, because a tag can have that name', async () => {
     const { git, check } = await clone()
     const short = git('rev-parse', '--short', 'HEAD')
-    git('config', '--add', 'pulldemon.mine', short)
+    git('config', '--add', 'pulldemon.trust', short)
     git('fetch', '-q', 'origin', `refs/pull/12/head:refs/tags/${short}`)
     git('switch', '-q', '--detach', `refs/tags/${short}`)
     expect(await check()).toBeDefined()
@@ -251,7 +284,7 @@ describe('code that may be someone else\'s', () => {
     git('switch', '-q', '-c', 'mine', 'upstream/main')
     git('commit', '-q', '--allow-empty', '-m', 'mine')
     expect(await check()).toMatchObject({ foundOn: 'upstream/main' })
-    git('config', '--add', 'pulldemon.mine', 'upstream/main')
+    git('config', '--add', 'pulldemon.trust', 'upstream/main')
     expect(await check()).toBeUndefined()
   })
 })
@@ -370,6 +403,21 @@ describe('your own work', () => {
     at('laptop')('switch', '-q', 'mine')
     expect(await check('laptop')).toBeUndefined()
     expect(await check('laptop', 'origin/mine')).toBeUndefined()
+  })
+
+  it('finds a teammate\'s commit below many local branches without a long search', async () => {
+    const repo = await clone()
+    pushTeammate(repo, 'next')
+    repo.git('fetch', '-q')
+    for (let index = 0; index < 12; index++) {
+      repo.git('switch', '-q', '--no-track', '-c', `aa-${index}`, 'origin/next')
+      for (let step = 0; step < 4; step++)
+        repo.git('commit', '-q', '--amend', '--allow-empty', '-m', `step ${step}`)
+      repo.git('reset', '-q', '--hard', 'origin/next')
+    }
+    let calls = 0
+    expect(await repo.check('app', 'HEAD', () => calls++)).toBeUndefined()
+    expect(calls).toBeLessThan(40)
   })
 
   it('allows a new worktree', async () => {

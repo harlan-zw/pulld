@@ -4,10 +4,13 @@ import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { PolicyFileReader } from '../repo-policy.ts'
+import type { ReviewDiff } from '../review-diff.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
 import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './router.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { readProblemMarker } from '../core/result.ts'
+import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, readGeneratedMarks } from '../git-diff.ts'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
 import {
   createGitHubRestHelper,
@@ -19,6 +22,7 @@ import {
   toSameOriginApiPath,
 } from '../github.ts'
 import { extractRelatedRefs } from '../markdown-neutralize.ts'
+import { isKnownInsideAuthor } from '../outside-authors.ts'
 import { isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import {
   extractPatchPaths,
@@ -30,12 +34,14 @@ import {
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
+import { isGeneratedPath, isIgnoredDataChange, leaveOutBuiltFiles, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
   extractStatusHeadline,
   formatOverviewMarker,
   formatTriageMarker,
+  isFixedThread,
 } from '../review-format.ts'
 import { redactSecrets, truncateOutput } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
@@ -50,23 +56,6 @@ const MAX_PR_FILES_PAGES = 5
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const INLINE_FINDING_SUMMARY_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*/u
 const TRIAGE_EASE_REGEX = /\bease\s+([0-5])\/5\b/i
-
-const INCREMENTAL_DIFF_DEFAULT_EXCLUDES: readonly string[] = [
-  ':!dist/action.mjs',
-  ':(exclude,glob)dist/**',
-  ':(exclude,glob)**/dist/**',
-  ':(exclude,glob)**/pnpm-lock.yaml',
-  ':(exclude,glob)**/pnpm-lock.yml',
-  ':(exclude,glob)**/package-lock.json',
-  ':(exclude,glob)**/yarn.lock',
-  ':(exclude,glob)**/bun.lock',
-  ':(exclude,glob)**/bun.lockb',
-  ':(exclude,glob)**/Cargo.lock',
-  ':(exclude,glob)**/composer.lock',
-  ':(exclude,glob)**/Gemfile.lock',
-  ':(exclude,glob)**/poetry.lock',
-  ':(exclude,glob)**/uv.lock',
-]
 
 export interface LoadStateIssueOptions {
   repository: string
@@ -108,8 +97,8 @@ export interface PriorFindingEntry {
 }
 
 export type IncrementalReviewDiffResult
-  = | { _tag: 'Diff', diff: string, truncated: boolean }
-    | { _tag: 'NoReviewableChanges' }
+  = | { _tag: 'Diff', diff: string, truncated: boolean, skippedFiles: string[], builtFiles: string[] }
+    | { _tag: 'NoReviewableChanges', skippedFiles: string[] }
     | { _tag: 'Unavailable' }
 
 export function toStateIssueJson(stateIssue: StateIssueContext): JsonObject {
@@ -298,19 +287,6 @@ export function formatStatePromptInstructions(stateKey: string, stateIssue: Stat
   ].join('\n')
 }
 
-export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]): string[] {
-  const specs = [...INCREMENTAL_DIFF_DEFAULT_EXCLUDES]
-  if (ignorePaths) {
-    for (const rawPattern of ignorePaths) {
-      const pattern = rawPattern.trim()
-      if (!pattern || pattern.startsWith(':') || pattern.startsWith('-') || pattern.includes('\0'))
-        continue
-      specs.push(`:(exclude,glob)${pattern}`)
-    }
-  }
-  return specs
-}
-
 export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
 
 export async function isWorkspaceCheckedOutAtSha(
@@ -327,15 +303,12 @@ export async function isWorkspaceCheckedOutAtSha(
   return checkedOut !== null && checkedOut.toLowerCase() === headSha.trim().toLowerCase()
 }
 
-export interface CapturedPullRequestDiff {
-  diff: string
-  truncated: boolean
-}
+export type CapturedPullRequestDiff = ReviewDiff
 
 export async function capturePullRequestDiffText(
   workspaceDir: string,
   baseRef: string | undefined,
-  options?: { baseSha?: string, headSha?: string },
+  options?: { baseSha?: string, headSha?: string, ignorePaths?: readonly string[] },
 ): Promise<CapturedPullRequestDiff | undefined> {
   const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
     ? options.baseSha.trim()
@@ -371,15 +344,15 @@ export async function capturePullRequestDiffText(
     }
   }
 
-  return readPullRequestDiff(workspaceDir, ranges, 'review')
+  return readPullRequestDiff(workspaceDir, ranges, 'review', options?.ignorePaths)
 }
 
-async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview'): Promise<CapturedPullRequestDiff | undefined> {
+async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', ignorePaths?: readonly string[]): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
-    const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
+    const diffOutcome = await execFileAsync('git', [...GIT_DIFF_PATCH, range], {
       cwd: workspaceDir,
       encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
+      maxBuffer: 64 * 1024 * 1024,
     }).then(
       r => ({ stdout: r.stdout, maxBufferExceeded: false }),
       (error: unknown) => {
@@ -394,11 +367,27 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
       },
     )
     if (diffOutcome !== null) {
-      if (!diffOutcome.maxBufferExceeded && diffOutcome.stdout.length === 0)
-        return undefined
+      // When Git printed too much, its last file is cut and later files are missing.
+      const lastFile = diffOutcome.stdout.lastIndexOf('\ndiff --git ')
+      const whole = diffOutcome.maxBufferExceeded && lastFile >= 0 ? diffOutcome.stdout.slice(0, lastFile + 1) : diffOutcome.stdout
+      // A caller can cut the diff again, so read the marks before the diff reaches this limit.
+      const marks = whole.length > MAX_CAPTURED_PR_DIFF_CHARS / 4
+        ? await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), splitDiffFiles(whole).flatMap(file => file.path ?? []))
+        : []
+      const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks })
+      if (!diffOutcome.maxBufferExceeded)
+        return review
+      const names = await execFileAsync('git', [...GIT_DIFF_NAMES, '--name-only', '-z', range], {
+        cwd: workspaceDir,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      }).then(r => r.stdout.split('\0').filter(Boolean), () => [])
+      const unseen = names.filter(name => !review.files.includes(name))
       return {
-        diff: diffOutcome.stdout.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
-        truncated: diffOutcome.maxBufferExceeded || diffOutcome.stdout.length > MAX_CAPTURED_PR_DIFF_CHARS,
+        ...review,
+        truncated: true,
+        files: [...review.files, ...unseen],
+        omittedFiles: readingOrder([...review.omittedFiles, ...unseen], path => marks.includes(path) || isGeneratedPath(path, ignorePaths)),
       }
     }
   }
@@ -410,6 +399,7 @@ export async function fetchPullRequestDiffFromGitHub(options: {
   prNumber?: number
   baseSha?: string
   headSha?: string
+  ignorePaths?: readonly string[]
   github: GitHubRestHelper
   apiUrl?: string
   fetch?: typeof globalThis.fetch
@@ -454,13 +444,10 @@ export async function fetchPullRequestDiffFromGitHub(options: {
   if (!response || !response.ok)
     return undefined
 
-  const text = await response.text().catch(() => '')
-  if (text.trim().length === 0)
+  const text = await response.text().catch(() => null)
+  if (text === null)
     return undefined
-  return {
-    diff: text.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
-    truncated: text.length > MAX_CAPTURED_PR_DIFF_CHARS,
-  }
+  return readReviewDiff(text, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths: options.ignorePaths })
 }
 
 export async function computeIncrementalReviewDiff(
@@ -479,15 +466,23 @@ export async function computeIncrementalReviewDiff(
   }).then(() => true, () => false)
   if (!isAncestor)
     return { _tag: 'Unavailable' }
-  const excludeSpecs = buildIncrementalExcludePathspecs(options?.ignorePaths)
-  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..${targetRef}`, '--', '.', ...excludeSpecs], {
+  const ignorePaths = options?.ignorePaths ?? []
+  return execFileAsync('git', [...GIT_DIFF_PATCH, `${sinceHeadSha}..${targetRef}`], {
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
   }).then(
-    (r): IncrementalReviewDiffResult => r.stdout.trim().length > 0
-      ? { _tag: 'Diff', diff: r.stdout.slice(0, 80_000), truncated: r.stdout.length > 80_000 }
-      : { _tag: 'NoReviewableChanges' },
+    (r): IncrementalReviewDiffResult => {
+      const { diff: readable, skippedFiles: builtFiles } = leaveOutBuiltFiles(r.stdout)
+      const files = splitDiffFiles(readable)
+      const ignored = files.filter(file => isIgnoredDataChange(file, ignorePaths))
+      const skippedFiles = ignored.flatMap(file => file.path ?? [])
+      const diff = files.filter(file => !ignored.includes(file)).map(file => file.section).join('')
+      if (diff.trim().length > 0)
+        return { _tag: 'Diff', diff: diff.slice(0, 80_000), truncated: diff.length > 80_000, skippedFiles, builtFiles }
+      // A built file runs code, so it needs a full review, which names it.
+      return builtFiles.length > 0 ? { _tag: 'Unavailable' } : { _tag: 'NoReviewableChanges', skippedFiles }
+    },
     (): IncrementalReviewDiffResult => ({ _tag: 'Unavailable' }),
   )
 }
@@ -553,6 +548,9 @@ export async function buildPullRequestDiffContext(
 }
 
 function extractInlineFindingSummary(body: string): string | undefined {
+  const stored = readProblemMarker(body)
+  if (stored)
+    return stored.summary
   let inFence = false
   for (const rawLine of body.replaceAll('\r\n', '\n').split('\n')) {
     const trimmed = rawLine.trim()
@@ -654,7 +652,7 @@ export async function fetchOpenBotPriorFindings(
           const item = githubObject(rawItem)
           if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
             continue
-          if (extractStatusHeadline(item.body)?.startsWith('Fixed in '))
+          if (isFixedThread(item.body))
             continue
           const fps = extractFindingFingerprints(item.body)
           const fingerprint = fps[0]
@@ -719,7 +717,9 @@ export async function fetchRelatedWork(input: {
       number,
       kind: githubObject(data.pull_request) ? 'pr' : 'issue',
       state: data.state,
-      title: redactSecrets(data.title, { privateDetails: input.privateDetails }).replaceAll(/\s+/g, ' ').trim().slice(0, 120),
+      ...(await isKnownInsideAuthor(data, { owner: input.repository.split('/')[0]!, repoPath: input.repoPath, github: input.github })
+        ? { title: redactSecrets(data.title, { privateDetails: input.privateDetails }).replaceAll(/\s+/g, ' ').trim().slice(0, 120) }
+        : {}),
     } as const
   }))
   return items.filter(item => item !== undefined)

@@ -26,6 +26,7 @@ import {
 } from '../src/review-format.ts'
 import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
+import { diffOf } from './fixtures/diff.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -363,6 +364,7 @@ describe('pulld action v1', () => {
     }
     expect(overview).toContain('src/math.ts')
     expect(overview).toContain('**Review**')
+    expect(overview.includes('**Partial review.**')).toBe(scenario === 'truncated diff')
     expect(/fork/i.test(overview)).toBe(isFork)
   })
 
@@ -414,13 +416,23 @@ describe('pulld action v1', () => {
     ['skipped', 'passed', null],
     ['new head', 'passed', 'working'],
     ['dry run', 'passed', 'ready'],
+    ['partial', 'passed', 'needs-review'],
+    ['partial with changes requested', 'passed', 'blocked'],
+    ['partial after a blocker', 'passed', 'blocked'],
+    ['no diff', 'passed', 'needs-review'],
+    ['built file', 'passed', 'needs-review'],
+    ['only a built file', 'passed', 'needs-review'],
+    ['diff without a changed file', 'passed', 'needs-review'],
+    ['an answer that is no diff', 'passed', 'needs-review'],
+    ['no change', 'passed', null],
   ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
-    const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round'
-    const withApp = veto && ci !== 'without App'
+    const partial = scenario === 'partial' || scenario === 'partial with changes requested' || scenario === 'partial after a blocker' || scenario === 'no diff' || scenario === 'diff without a changed file' || scenario === 'an answer that is no diff'
+    const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round' || scenario === 'partial with changes requested'
+    const withApp = (veto || partial) && ci !== 'without App'
     let checkConclusion: string | undefined
     let mergeSha = 'c'.repeat(40)
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
@@ -436,7 +448,9 @@ describe('pulld action v1', () => {
     }
     let overview = reused
       ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [], changesRequested: veto })
-      : ''
+      : scenario === 'partial after a blocker'
+        ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: 'd'.repeat(40), baseRef: 'main', reviewedBaseSha: base.sha, prNumber: 47, findings: [], changesRequested: true })
+        : ''
     let liveHead = sha
     const supersede = () => {
       overview = overview.replace('**Ready**', '**Blocked**')
@@ -462,6 +476,21 @@ describe('pulld action v1', () => {
         const head = { sha: liveHead, repo: { full_name: scenario === 'fork' ? 'other/repo' : 'owner/repo' } }
         return Response.json({ state: 'open', head, base, merge_commit_sha: mergeSha, labels: [...labels].map(name => ({ name })) })
       }
+      if (path.startsWith('/compare/') && scenario.endsWith('built file')) {
+        return new Response(diffOf(...(scenario === 'built file' ? ['README.md'] : []), 'dist/action.mjs'))
+      }
+      if (path === '/pulls/47/files' && scenario.endsWith('built file')) {
+        const names = scenario === 'built file' ? ['README.md', 'dist/action.mjs'] : ['dist/action.mjs']
+        return Response.json(names.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1 })))
+      }
+      if (path.startsWith('/compare/') && scenario === 'diff without a changed file')
+        return new Response(diffOf('docs/other.md'))
+      if (path.startsWith('/compare/') && scenario === 'an answer that is no diff')
+        return new Response('<html>Unicorn</html>')
+      if (path.startsWith('/compare/') && scenario === 'no change')
+        return new Response('')
+      if (path === '/pulls/47/files' && scenario === 'no change')
+        return Response.json([])
       if (path === '/pulls/47/files' && scenario === 'missing files')
         return Response.json({}, { status: 503 })
       if (path === '/pulls/47/files' && scenario === 'new policy')
@@ -482,6 +511,8 @@ describe('pulld action v1', () => {
         user: { login: scenario === 'untrusted comment' ? 'other' : ci === 'previous App removed' ? 'github-actions[bot]' : 'pulld-bot[bot]' },
         ...(scenario === 'untrusted comment' || ci === 'previous App removed' ? {} : { performed_via_github_app: { id: 88 } }),
       }
+      if (path === '/issues/comments/91' && method === 'PATCH')
+        overview = body.body
       if (path === '/issues/comments/91')
         return Response.json(comment)
       if (path === '/issues/47/comments')
@@ -580,7 +611,7 @@ describe('pulld action v1', () => {
         repository: 'owner/repo',
         headSha: sha,
         reportReview: true,
-        metadata: { prDiff: '+updated' },
+        metadata: ['no diff', 'built file', 'only a built file', 'diff without a changed file', 'an answer that is no diff', 'no change'].includes(scenario) ? {} : { prDiff: '+updated', prDiffTruncated: partial },
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
@@ -665,6 +696,27 @@ describe('pulld action v1', () => {
       if (withApp)
         expect(checkConclusion).toBe('failure')
       const outputs = reviewOutputs(await action)
+      if (partial) {
+        expect(await action).toMatchObject({ value: { shouldFail: true } })
+        expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
+        expect(writes).not.toContain('pulld:ready')
+        expect(overview).toContain(`**Partial review.** ${scenario === 'no diff' || scenario === 'an answer that is no diff' ? 'GitHub did not return the diff.' : scenario === 'diff without a changed file' ? 'The diff does not contain every changed file. Left out: `README.md`.' : 'The diff is too large to review in full.'}`)
+        expect(overview).not.toContain('Ready')
+        expect(overview.includes('An earlier review blocked this pull request.')).toBe(scenario === 'partial after a blocker')
+        // Without the reviewed commit, no later run can reuse this result or turn it ready.
+        expect(overview).not.toContain('pulld:reviewed-sha:')
+      }
+      if (scenario === 'no change') {
+        expect(await action).toMatchObject({ value: { shouldFail: false } })
+        expect(overview).not.toContain('Partial review')
+      }
+      if (scenario.endsWith('built file')) {
+        expect(writes).not.toContain('pulld:ready')
+        expect(overview).toContain('Not read: `dist/action.mjs` (built file).')
+        expect(overview).not.toContain('Ready')
+        expect(await action).toMatchObject({ value: { shouldFail: false } })
+        expect(outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'review' })
+      }
       if (scenario === 'new head' || ci === 'head changed during write' || ci === 'base changed during write')
         expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'reviewed-sha': sha, 'review-reason': ci === 'base changed during write' ? 'base_changed' : 'head_changed', 'blocking-count': '' })
       if (scenario === 'changes requested')
@@ -2047,6 +2099,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const res = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha,
@@ -2111,7 +2164,7 @@ describe('pulld action v1', () => {
     expect(registeredPrompt).toBe('Review this pull request diff for bugs.')
     expect(postedOverviewBody).toContain('🟠 **Blocked** · 1 issue to fix before merge')
     expect(postedOverviewBody).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
-    expect(postedOverviewBody).toContain('<sub>Automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · `@pulld repair` · a person merges</sub>')
+    expect(postedOverviewBody).toContain('<sub>Automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · a person merges</sub>')
     expect(postedReviewBody).toMatchObject({ commit_id: headSha, event: 'COMMENT', body: '' })
   })
 
@@ -2828,6 +2881,7 @@ describe('pulld action v1', () => {
     expect(submittedMetadata?.incremental).toBeUndefined()
     expect(submittedMetadata?.passType).toBe('security')
     expect(submittedMetadata?.snapshotHeadVerified).toBe(true)
+    expect(submittedMetadata?.instructionsFromBase).toBe(true)
     expect(submittedPrompt).not.toContain('Incremental review:')
     expect(uploadedArchive).not.toBeNull()
 
@@ -3063,7 +3117,8 @@ describe('pulld action v1', () => {
     }
     expect(jobsPosted).toBe(0)
 
-    // Parent review requiring a dedicated security pass must also withhold approval/review when fallback diff is truncated
+    // The parent review still posts what it found. It names the file that it could not read, and it never reads as Ready.
+    let overview = ''
     const checkRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
     let parentJobsPosted = 0
     let parentLastJobId = ''
@@ -3085,6 +3140,12 @@ describe('pulld action v1', () => {
       }
       if (method === 'GET' && url.includes('/compare/'))
         return new Response('{}', { status: 404 })
+      if (method === 'POST' && url.endsWith('/issues/82/comments')) {
+        overview = (JSON.parse(String(init?.body)) as { body: string }).body
+        return Response.json({ id: 77 }, { status: 201 })
+      }
+      if (method === 'POST' && url.endsWith('/reviews'))
+        throw new Error('A partial review must not approve the pull request.')
       if (method === 'POST' && url.endsWith('/v1/jobs')) {
         const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
         parentLastJobId = body.id
@@ -3160,8 +3221,12 @@ describe('pulld action v1', () => {
     if (parentRes._tag === 'Ok') {
       expect(parentRes.value.shouldFail).toBe(true)
       expect(parentRes.value.diffTruncated).toBe(true)
-      expect(parentRes.value.published.some(item => item.type === 'post_review')).toBe(false)
+      expect(parentRes.value.published).toMatchObject([{ type: 'post_review', id: 77, verdict: 'delicate' }])
     }
+    expect(overview).toContain('**Partial review.** The diff is too large to review in full. Left out: `src/auth/login.ts`.')
+    expect(overview).toContain('Looks clean.')
+    expect(overview).not.toContain('Ready')
+    expect(overview).not.toContain('pulld:reviewed-sha:')
     expect(parentJobsPosted).toBe(1)
     expect(checkRuns.at(-1)?.conclusion).toBe('failure')
     expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
@@ -3390,6 +3455,7 @@ describe('pulld action v1', () => {
     }
 
     const res = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -3460,6 +3526,7 @@ describe('pulld action v1', () => {
     // Verify pull_request_review_comment infers review_comment trigger and reply_review_comment output for maintainers
     submittedJob = null
     const rcRes = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -4590,7 +4657,7 @@ describe('pulld action v1', () => {
       invalidate: vi.fn(),
     }
 
-    const makeCleanupFetch = (relayStatus: number) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const makeCleanupFetch = (relayStatus: number, registered: Record<string, unknown> = {}) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = init?.method ?? 'GET'
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
@@ -4617,7 +4684,7 @@ describe('pulld action v1', () => {
         registeredPrompt = String(body.prompt ?? '')
         if (relayStatus !== 201)
           return new Response(JSON.stringify({ message: 'boom' }), { status: relayStatus })
-        return new Response(JSON.stringify({ id: String(body.id ?? 'job-clean') }), { status: 201 })
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-clean'), ...registered }), { status: 201 })
       }
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
@@ -4673,6 +4740,44 @@ describe('pulld action v1', () => {
     })
     expect(zeroProposalRes).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
     expect(patchedComments[1]).toContain('🔴 **Review incomplete**')
+
+    // The comment names what helps when no program of the daemon can review. A rerun does not help.
+    for (const [registered, events, expected] of [
+      [{}, [{ seq: 1, ts: 1, type: 'job.completed', status: 'failed', message: 'This daemon cannot do reviews with the programs that are ready. Enable Claude Code, OpenCode or a local model on the daemon.' }], '🔴 **Review incomplete** · This daemon cannot do reviews with the programs that are ready. Enable Claude Code, OpenCode or a local model on the daemon.'],
+      [{ state: 'queued', connectedWorkers: 0, incompatibleWorkers: 1 }, [], '🟠 **Blocked** · No connected daemon can run this job. Set "agent: auto" in the workflow and in .pulld.yaml. Enable Claude Code, OpenCode or a local model on a daemon.'],
+    ] as const) {
+      patchedComments.length = 0
+      const refused = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        prNumber: 81,
+        trigger: 'pr_review',
+        trustTier: 'untrusted',
+        agent: 'codex',
+        prompt: 'Review PR.',
+        workspaceDir: repoDir,
+        skipSnapshot: true,
+        waitForDaemonSec: 0.1,
+        relayToken: 'static-client-token',
+        appAuth: mockAppAuth,
+        fetch: makeCleanupFetch(201, registered),
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-clean'
+            for (const event of events)
+              sock.receive({ _tag: 'RelayEvent', event: { ...event, jobId } })
+          })
+          return sock
+        },
+      })
+      expect(refused).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
+      expect(patchedComments.at(-1)).toContain(expected)
+      expect(patchedComments.at(-1)).not.toContain('Re-run')
+    }
 
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))
@@ -5129,6 +5234,7 @@ describe('pulld action v1', () => {
       }) as unknown as typeof globalThis.fetch
 
       const res = await runAction({
+        metadata: { prDiff: '+change' },
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,
@@ -5390,6 +5496,7 @@ describe('pulld action v1', () => {
       }) as unknown as typeof globalThis.fetch
 
       const res = await runAction({
+        metadata: { prDiff: '+change' },
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,
@@ -6875,7 +6982,7 @@ describe('pulld action v1', () => {
     }
   })
 
-  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base', 'Blocked before dismissal'])('checks the base before reusing %s on ignored files', async (verdict) => {
+  it.each(['Ready', 'Ready with a built file', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base', 'Blocked before dismissal'])('checks the base before reusing %s on ignored files', async (verdict) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
     tempDirs.push(repoDir)
 
@@ -6899,8 +7006,10 @@ describe('pulld action v1', () => {
     await execFileAsync('git', ['commit', '-am', 'feat: bump version'], { cwd: repoDir })
     const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
-    // Artifact-only commit touching dist/action.mjs and ignored generated/**
-    await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v2\n', 'utf8')
+    // A built file runs code, so only the ignored data file can reuse the earlier result.
+    const builtFile = verdict === 'Ready with a built file'
+    if (builtFile)
+      await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v2\n', 'utf8')
     await writeFile(join(repoDir, 'generated', 'schema.json'), '{"v":2}\n', 'utf8')
     await execFileAsync('git', ['commit', '-am', 'chore: rebuild dist/action.mjs'], { cwd: repoDir })
     const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
@@ -6946,7 +7055,7 @@ describe('pulld action v1', () => {
             `<!-- pulld:reviewed-base-sha:${reviewedBase} -->`,
             verdict === 'Review incomplete'
               ? '🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · changes requested</sub>'
-              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : verdict}** · V65`,
+              : `${verdict.startsWith('Ready') ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : builtFile ? 'Ready' : verdict}** · V65`,
             '<sub>pulld automated review</sub>',
           ].join('\n'),
         }, ...(dismissed ? [{ id: 9102, user: { login: 'github-actions[bot]' }, body: formatDismissedMarker('f'.repeat(64)) }] : [])]), { status: 200 })
@@ -6979,7 +7088,7 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
 
-    if (oldBase || dismissed) {
+    if (oldBase || dismissed || builtFile) {
       expect(relayCalled).toBe(true)
       expect(checkRunBodies).not.toContainEqual(expect.objectContaining({ conclusion: 'failure' }))
       return
@@ -6995,6 +7104,7 @@ describe('pulld action v1', () => {
       conclusion: verdict === 'Ready' ? 'neutral' : 'failure',
       output: {
         title: verdict === 'Ready' ? 'No reviewable changes since last review' : 'Changes needed',
+        summary: expect.stringContaining('Not read: `generated/schema.json` (ignored by this repository).'),
       },
     })
   })
@@ -7034,6 +7144,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const skippedRes = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -7109,6 +7220,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const runMalformed = (commentBody: string) => runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -7214,6 +7326,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const delicateRes = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',

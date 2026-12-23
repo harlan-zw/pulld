@@ -4,6 +4,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
+import { withExplicitGitFolders } from './git-folders.ts'
 import { err, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -23,14 +24,16 @@ export interface CommitDownload {
   sha: string
   /** A folder that does not exist yet. The caller deletes it. */
   gitDir: string
+  /** The environment of Git and of GitHub CLI, which gives Git the login. */
+  env?: NodeJS.ProcessEnv
   signal?: AbortSignal
   maxBytes?: number
   timeoutMs?: number
 }
 
 /** Points Git at one repository. A Git hook sets variables such as GIT_DIR, and they would win over the folder. */
-function gitEnv(gitDir: string): NodeJS.ProcessEnv {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+function gitEnv(gitDir: string, source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(source).filter(([name]) =>
     !/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SHALLOW_FILE|GRAFT_FILE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT)$/.test(name)))
   return { ...env, GIT_DIR: gitDir, GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '' }
 }
@@ -44,7 +47,7 @@ async function downloadedBytes(gitDir: string): Promise<number> {
 
 /** Reads a commit from the person's own checkout, when it is there in full. Git only reads. */
 export async function findCommitInCheckout(cwd: string, sha: string): Promise<CommitSource | undefined> {
-  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' }
+  const env = { ...withExplicitGitFolders(process.env), GIT_NO_REPLACE_OBJECTS: '1' }
   const git = (...args: string[]) => execFileAsync('git', args, { cwd, env }).then(() => true, () => false)
   // A partial clone would download the missing files into the checkout.
   if (await git('config', '--get-regexp', String.raw`^(extensions\.partialclone|remote\..*\.promisor)$`))
@@ -55,7 +58,7 @@ export async function findCommitInCheckout(cwd: string, sha: string): Promise<Co
 /** Downloads the files of one commit into a new bare repository. Uses the login of GitHub CLI. */
 export async function downloadCommit(options: CommitDownload): Promise<Result<CommitSource, TaskFailure>> {
   const { url, sha, gitDir, maxBytes = MAX_DOWNLOAD_BYTES, timeoutMs = DOWNLOAD_TIMEOUT_MS } = options
-  const env = gitEnv(gitDir)
+  const env = gitEnv(gitDir, options.env ?? process.env)
   const tooLarge = new AbortController()
   const tooSlow = AbortSignal.timeout(timeoutMs)
   const signal = AbortSignal.any([tooLarge.signal, tooSlow, ...(options.signal ? [options.signal] : [])])

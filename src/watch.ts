@@ -8,6 +8,7 @@ import { requestControl, startControlServer } from './control.ts'
 import { localProfilePath } from './local-readiness.ts'
 import { runLocalReview } from './local-review.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { readAccountId } from './trust-facts.ts'
 import { err, ok } from './types.ts'
 import { createPullRequestPoller } from './watch/github.ts'
 import { runWatch } from './watch/loop.ts'
@@ -101,8 +102,8 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
       profile: profile.value,
       profilePath,
       readAccountId: async (path) => {
-        const answer = await exec('gh', ['api', path, '--jq', '.id']).catch(() => undefined)
-        return answer?.exitCode === 0 ? Number(answer.stdout.trim()) || undefined : undefined
+        const answer = await exec('gh', ['api', path]).catch(() => undefined)
+        return answer?.exitCode === 0 ? readAccountId(answer.stdout) : undefined
       },
     })
     const pollers = new Map(repositories.map(repository => [repository, createPullRequestPoller({ exec, repository, readOwner })]))

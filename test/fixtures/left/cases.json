@@ -77,7 +77,7 @@
           "problem": "A longer variable name counts as a conflict",
           "proof": "file.ts:193 refuses a name with characters before it",
           "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399988",
-          "find": "custom--|suffix|longer|complete (?:property )?name|prefix"
+          "find": "custom--|suffix|longer|complete (?:property )?name|prefix|counts as a radius conflict"
         },
         {
           "answer": "still there",
