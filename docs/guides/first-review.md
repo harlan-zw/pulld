@@ -77,7 +77,15 @@ npx pulldemon review --pr 123
 Pulldemon reads whole files at the pull request's newest commit, so it can check code that the diff doesn't show.
 It uses your checkout if the commit is there. Otherwise it downloads the commit to a private temporary folder and deletes it after the review.
 Your checkout stays unchanged. Private repositories work through your GitHub CLI login.
-If the download takes over 60 seconds or 500 MB, Pulldemon reviews the diff alone, says so, and never marks the change Ready.
+Stop a review with Ctrl+C, and Pulldemon deletes the folder before it ends.
+
+A very large repository gets a review of the diff alone. Pulldemon says so, and never marks the change Ready. The limits are:
+
+- 60 seconds or 500 MB for the download
+- 25,000 files and folders, or 256 MB of files
+- 25 MB after packing
+
+Rule files, such as `AGENTS.md`, come from the base commit. If the pull request changes one, your agent sees that change only in the diff.
 
 ## Connect GitHub
 

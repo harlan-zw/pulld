@@ -1125,13 +1125,16 @@ function findSizeProblem(files: readonly CommitFile[]): string | undefined {
   let bytes = 0
   for (const { path, size } of files) {
     bytes += size
-    for (let folder = posix.dirname(path); folder !== '.' && !folders.has(folder); folder = posix.dirname(folder))
-      folders.add(folder)
+    if (bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES)
+      return `The files of the repository are over ${MAX_SNAPSHOT_UNCOMPRESSED_BYTES / 1024 / 1024} MB.`
+    // Stops at the limit, because deep paths could hold millions of folders.
+    for (let folder = posix.dirname(path); folder !== '.' && !folders.has(folder); folder = posix.dirname(folder)) {
+      if (folders.add(folder).size + files.length > MAX_SNAPSHOT_ENTRIES)
+        break
+    }
+    if (folders.size + files.length > MAX_SNAPSHOT_ENTRIES)
+      return `The repository has over ${MAX_SNAPSHOT_ENTRIES.toLocaleString('en-US')} files and folders.`
   }
-  if (files.length + folders.size > MAX_SNAPSHOT_ENTRIES)
-    return `The repository has over ${MAX_SNAPSHOT_ENTRIES.toLocaleString('en-US')} files and folders.`
-  if (bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES)
-    return `The files of the repository are over ${MAX_SNAPSHOT_UNCOMPRESSED_BYTES / 1024 / 1024} MB.`
   return undefined
 }
 
@@ -2011,6 +2014,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         : workspaceCommit
           ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit, options.signal)
           : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      if (signal?.aborted)
+        return stopped
       if (staged._tag === 'Ok') {
         for (const rule of safeRules)
           await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
@@ -2046,7 +2051,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     finally {
       // A stopped download can still write for a moment.
       await rm(trackedTempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
-        options.onLog?.(`Could not delete the temporary copy at ${trackedTempRoot}.`)
+        warnings.push(`Could not delete the temporary copy of the repository at ${trackedTempRoot}.`)
       })
     }
   }

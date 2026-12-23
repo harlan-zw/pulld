@@ -1030,8 +1030,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
       }))
-      if (stoppedBy) {
-        stderr('Stopped. The temporary files are deleted.\n')
+      if (reviewRes._tag === 'Err' && stoppedBy) {
+        stderr('Stopped.\n')
         return STOP_EXIT_CODES[stoppedBy]
       }
       if (reviewRes._tag === 'Err')
@@ -1047,6 +1047,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
+      // A review that finished before the stop still prints. The exit code still says that it was stopped.
+      if (stoppedBy)
+        return STOP_EXIT_CODES[stoppedBy]
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
     }
 
