@@ -1,11 +1,9 @@
-import type { ReviewFindingProposal, SafeOutputProposal } from './protocol.ts'
+import type { ReviewFindingProposal } from './protocol.ts'
 import { markPartialReview, renameCopiedNotice } from './partial-review.ts'
 import { containsVerdict, droppedReviewFields } from './proposal-payload.ts'
 import { parseSafeOutputProposal } from './protocol.ts'
 import { redactSecrets } from './scrubber.ts'
 import { isPlainObject } from './types.ts'
-
-type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 
 const LIMITS = { summary: 200, proof: 2_000, fix: 1_000 } as const
 const KNOWN_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence', 'path', 'line', 'side', 'fix', 'suggestion', 'scope', 'quote'])
@@ -37,9 +35,10 @@ function cutText(text: string, limit: number): string | undefined {
 }
 
 /** A field as the reader of a partial review sees it, on one line. The cut never leaves half a secret. */
-function fieldText(key: string, value: unknown): string {
+export function fieldText(key: string, value: unknown): string {
   const text = cutText((typeof value === 'string' ? value : JSON.stringify(value)).replace(/\s+/g, ' ').trim(), 160)
-  return `${cutText(key, 40) ?? 'a long name'}: ${text ?? 'a long text'}`
+  // The caller ends the sentence.
+  return `${cutText(key, 40) ?? 'a long name'}: ${text?.replace(/[.\s]+$/, '') ?? 'a long text'}`
 }
 
 function shortTitle(title: string): string {
@@ -180,10 +179,17 @@ function removeUnreadableFields(review: Record<string, unknown>): string[] {
   })
 }
 
-/** The protocol allows 100 findings, and the partial notice is one of them. The least severe ones make room. */
-function surplusFindings(findings: Record<string, unknown>[]): Set<Record<string, unknown>> {
+/** The protocol allows 100 findings, and the partial notice is one of them. The least severe ones make room, and the reason names them. */
+export function leaveRoomForNotice<T extends { summary?: unknown, severity?: unknown }>(findings: readonly T[]): { shown: T[], reason?: string } {
   const bySeverity = findings.toSorted((a, b) => SEVERITIES.indexOf(String(a.severity)) - SEVERITIES.indexOf(String(b.severity)))
-  return new Set(bySeverity.slice(MAX_FINDINGS - 1))
+  const surplus = new Set(bySeverity.slice(MAX_FINDINGS - 1))
+  if (surplus.size === 0)
+    return { shown: [...findings] }
+  const titles = titleList([...surplus].map(finding => unreadText(shortTitle(String(finding.summary)), finding.severity, finding.severity)))
+  return {
+    shown: findings.filter(finding => !surplus.has(finding)),
+    reason: `${surplus.size === 1 ? '1 finding is' : `${surplus.size} findings are`} not shown, because the limit is ${MAX_FINDINGS - 1}: ${titles}.`,
+  }
 }
 
 /**
@@ -227,25 +233,14 @@ export function repairReview(proposal: unknown, allowPartial = false): unknown {
   const event = EVENTS.find(event => event === proposal.event)
   if (!allowPartial || !event)
     return proposal
-  const surplus = surplusFindings(findings)
-  const notShown = [...surplus].map(finding => unreadText(shortTitle(String(finding.summary)), finding.severity, finding.severity))
+  const { shown, reason: notShown } = leaveRoomForNotice(findings)
   const { texts, more } = nameFirst(unread)
   const reasons = [
     ...(leftOut.length > 0 ? [`${leftOut.length === 1 ? '1 finding' : `${leftOut.length} findings`} could not be read: ${titleList(leftOut)}.`] : []),
-    ...(notShown.length > 0 ? [`${notShown.length === 1 ? '1 finding is' : `${notShown.length} findings are`} not shown, because the limit is ${MAX_FINDINGS - 1}: ${titleList(notShown)}.`] : []),
+    ...(notShown ? [notShown] : []),
     ...(fields.length > 0 ? [`${fields.length === 1 ? 'A part' : 'Some parts'} of the review could not be read: ${fields.join(', ')}.`] : []),
     ...texts,
     ...(more > 0 ? [`${more} more ${more === 1 ? 'finding has' : 'findings have'} a field that could not be read.`] : []),
   ]
-  const shown = findings.filter(finding => !surplus.has(finding)) as unknown as ReviewFindingProposal[]
-  return markPartialReview({ ...review, event, findings: shown }, cutText(reasons.join('\n'), REASON_LIMIT)!)
-}
-
-/** Marks a review beside a proposal that we cannot read. A broken comment can hold the warning that the review does not. */
-export function markBrokenProposals(review: Review, broken: readonly Record<string, unknown>[]): Review {
-  if (broken.length === 0)
-    return review
-  const texts = broken.slice(0, 2).map(({ type, ...rest }) => fieldText(String(type), rest.body ?? rest))
-  const more = broken.length > 2 ? ` and ${broken.length - 2} more` : ''
-  return markPartialReview(review, `Text beside the review could not be read: ${texts.join(', ')}${more}.`)
+  return markPartialReview({ ...review, event, findings: shown as unknown as ReviewFindingProposal[] }, cutText(reasons.join('\n'), REASON_LIMIT)!)
 }

@@ -1,4 +1,7 @@
-import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import type { JobSpec, SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import type { ScrubberOptions } from './scrubber.ts'
+import { neutralizeGitHubMarkdown } from './markdown-neutralize.ts'
+import { redactSecrets } from './scrubber.ts'
 
 type Review = Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'event' | 'findings'>
 
@@ -53,6 +56,23 @@ export function takePartialMark<T extends Review>(review: T): { review: T, reaso
     },
     reason: notice.proof,
   }
+}
+
+/**
+ * A publisher adds this to a job when it reads the mark. An older one does not know the mark, so it calls an open
+ * problem fixed when a review leaves it out. Without this, the daemon and the relay refuse a partial review.
+ */
+export const READS_PARTIAL_REVIEW = { readsPartialReview: true } as const
+
+export function readsPartialReview(job: Pick<JobSpec, 'metadata'>): boolean {
+  return job.metadata?.readsPartialReview === true
+}
+
+export const PARTIAL_ANSWER_REASON = 'Part of the answer could not be read. Run the review again.'
+
+/** The lines of a reason, safe to publish. The agent wrote these words, so they must not ping a person or close an issue. */
+export function readUnreadParts(reason: string | undefined, repository: string, scrubber?: ScrubberOptions): string[] {
+  return redactSecrets(reason ?? '', scrubber).split('\n').filter(line => line.trim()).map(line => neutralizeGitHubMarkdown(line, { mode: 'pr-body', repository }))
 }
 
 const TEXT_ONLY = new Set<SafeOutputType>(['post_review', 'comment', 'reply_review_comment', 'report_harness_issue'])

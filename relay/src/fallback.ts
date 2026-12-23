@@ -2,9 +2,10 @@ import type { ConcreteAgentBackend, JobSpec, SafeOutputProposal, SafeOutputType 
 import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
 import { asksForClassification, outputFormat } from '../../src/output-format.ts'
+import { readsPartialReview } from '../../src/partial-review.ts'
 import { parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
-import { readReviewAnswer } from '../../src/review-answer.ts'
+import { markLostText, readReviewAnswer } from '../../src/review-answer.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 
 const TRUSTED_OVERLAY_ALLOWLIST = new Set<string>(TRUSTED_RULE_FILES)
@@ -140,18 +141,19 @@ function unwrapAnswer(text: string): string {
 
 /** Reads a review with the same rules as the daemon and the local review. */
 function parseFallbackReview(text: string, spec: JobSpec): Result<SafeOutputProposal[], FallbackError> {
-  const answer = readReviewAnswer(unwrapAnswer(text), false, true)
+  const allowPartial = readsPartialReview(spec)
+  const answer = readReviewAnswer(unwrapAnswer(text), false, allowPartial)
   if (!answer)
     return err({ _tag: 'FallbackError', message: 'Fallback review was cut off, malformed, or holds a second verdict.' })
   // A broken comment can hold the warning that this review does not.
-  if (answer.broken.length > 0)
+  if (!allowPartial && answer.broken.length > 0)
     return err({ _tag: 'FallbackError', message: 'Fallback review contains an invalid proposal.' })
   const [review, second] = answer.reviews
   if (!review?.findings)
     return err({ _tag: 'FallbackError', message: 'Fallback review response must include a structured post_review proposal with an explicit findings array.' })
   if (second || (spec.repo.prNumber !== undefined && review.prNumber !== spec.repo.prNumber))
     return err({ _tag: 'FallbackError', message: 'Fallback review must contain one verdict for this pull request.' })
-  return ok([review, ...answer.others.filter(proposal => spec.allowedOutputs.includes(proposal.type) && FALLBACK_ELIGIBLE_OUTPUTS.has(proposal.type))])
+  return ok([allowPartial ? markLostText(review, answer, spec.allowedOutputs) : review, ...answer.others.filter(proposal => spec.allowedOutputs.includes(proposal.type) && FALLBACK_ELIGIBLE_OUTPUTS.has(proposal.type))])
 }
 
 function extractRawProposalCandidates(text: string): unknown[] | null {

@@ -24,7 +24,7 @@ export interface NeutralizeGitHubMarkdownOptions {
    * Optional `owner/repo` slug used to canonicalize local `#N` and qualified `owner/repo#N`
    * issue references when comparing against `allowedClosingRefs`.
    */
-  repository?: string
+  repository?: string | undefined
   /**
    * Optional strict HTML comment patterns (e.g. validated automation cooldown/cursor markers in
    * `upsert_issue`) that must remain intact while all other raw `<!--` openers are defused.
@@ -510,7 +510,10 @@ export function neutralizeGitHubMarkdown(
 
   const urlSpans = collectPatternSpans(text, URL_PATTERN)
   const emailSpans = collectPatternSpans(text, EMAIL_PATTERN)
+  // A team has the same shape as a package, and GitHub reaches a team only from its own organization.
+  const teams = options.repository ? `@${options.repository.split('/')[0]!.toLowerCase()}/` : undefined
   const scopedPackageSpans = collectPatternSpans(text, SCOPED_NPM_PATTERN)
+    .filter(([start]) => teams === undefined || !text.slice(start).toLowerCase().startsWith(teams))
 
   const insertAt = new Set<number>()
 

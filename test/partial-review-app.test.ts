@@ -1,0 +1,86 @@
+import type { SafeOutputProposal } from '../src/protocol.ts'
+import { expect, it } from 'vitest'
+import { publishWebhookJobOutputs } from '../relay/src/webhook.ts'
+import { markPartialReview } from '../src/partial-review.ts'
+import { extractReviewedSha, readReviewResult, renderCanonicalReviewComment, renderInlineFindingComment } from '../src/review-format.ts'
+import { ok } from '../src/types.ts'
+
+type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
+
+const [headSha, baseSha, oldSha] = ['a', 'b', 'c'].map(letter => letter.repeat(40)) as [string, string, string]
+const auth = { summary: 'Auth is bypassed', proof: 'An empty token passes.', severity: 'high' as const, confidence: 95, path: 'src/a.ts', line: 1 }
+const slow = { summary: 'Slow query', proof: 'It scans the table.', severity: 'medium' as const, confidence: 70, path: 'src/a.ts', line: 1 }
+const review = (findings: Review['findings'] = []): Review => ({ type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], value: 90, visionFit: 'Aligned', scopeFit: 'Focused', findings })
+
+/** The relay publishes a review as the GitHub App. An earlier review found a problem, and its thread is still open. */
+async function publish(proposals: SafeOutputProposal[], earlier = true) {
+  const author = { user: { login: 'pulld-test[bot]', type: 'Bot' }, performed_via_github_app: { id: 123 } }
+  const overview = renderCanonicalReviewComment({ repository: 'acme/repo', prNumber: 12, headSha: oldSha, baseRef: 'main', reviewedBaseSha: baseSha, findings: [auth] })
+  const thread = renderInlineFindingComment(auth, { headSha: oldSha })
+  const seen = { comment: '', threadChanged: false, threadClosed: false, labels: [earlier ? 'pulld:blocked' : 'pulld:ready'], check: undefined as { conclusion?: string, output?: { title: string, summary: string } } | undefined }
+  const path = earlier ? 'src/a.ts' : 'docs/fees.md'
+  const file = { filename: path, path, status: 'modified', previousFilename: null, additions: 1, deletions: 1 }
+  await publishWebhookJobOutputs({
+    record: { trustedPolicyYaml: 'preset: rapid\n', nestedPolicies: [], jobId: 'j', repo: 'acme/repo', prNumber: 12, checkRunId: 42, headSha, baseSha, baseRef: 'main', isFork: false, allowedOutputs: ['post_review', 'comment'], changedFiles: [file], securityPassCompleted: true } as never,
+    proposals,
+    status: 'succeeded',
+    autoMergePaused: false,
+    appAuth: { appId: 123, token: async () => ok({ token: 't', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }), identity: async () => ok({ id: 123, slug: 'pulld-test' }), invalidate: () => {} },
+    fetch: async (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname.replace('/repos/acme/repo', '')
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (path === '/graphql') {
+        seen.threadClosed ||= String(body.query).includes('resolveReviewThread')
+        const nodes = earlier ? [{ id: 'T', isResolved: false, comments: { nodes: [{ databaseId: 900, body: thread, author: { __typename: 'Bot', login: 'pulld-test' } }] } }] : []
+        return Response.json({ data: { resolveReviewThread: { thread: { id: 'T', isResolved: true } }, repository: { pullRequest: { reviewThreads: { nodes } } } } })
+      }
+      if (path === '/pulls/12')
+        return Response.json({ state: 'open', number: 12, node_id: 'PR', head: { sha: headSha }, base: { ref: 'main', sha: baseSha }, labels: seen.labels.map(name => ({ name })) })
+      if (path === '/issues/12/comments' && method === 'GET')
+        return Response.json(earlier ? [{ id: 91, body: overview, ...author }] : [])
+      if (path === '/pulls/12/comments')
+        return Response.json(earlier ? [{ id: 900, body: thread, path: 'src/a.ts', line: 40, ...author }] : [])
+      if (/^\/issues\/(?:12\/comments|comments\/91)$/.test(path))
+        seen.comment = body.body
+      seen.threadChanged ||= path === '/pulls/comments/900'
+      if (path === '/issues/12/labels')
+        seen.labels.push(...body.labels)
+      if (method === 'DELETE' && path.startsWith('/issues/12/labels/'))
+        seen.labels = seen.labels.filter(name => name !== decodeURIComponent(path.split('/').at(-1)!))
+      if (path === '/check-runs/42')
+        seen.check = body
+      if (path.endsWith('/check-runs'))
+        return Response.json({ total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] })
+      if (path.endsWith('/status'))
+        return Response.json({ state: 'success', statuses: [], total_count: 0 })
+      if (path.includes('/rules/'))
+        return Response.json([])
+      return Response.json({ id: 42, protected: false })
+    },
+  })
+  return seen
+}
+
+it('keeps an open problem open when a review could only be read in part', async () => {
+  const seen = await publish([markPartialReview(review([slow]), '1 finding could not be read: "Auth is bypassed".\nPing @acme/admins and @octocat.')])
+  expect(seen).toMatchObject({ threadChanged: false, threadClosed: false, labels: ['pulld:blocked'] })
+  expect(seen.comment).toContain('Slow query')
+  expect(seen.comment).toContain('- 1 finding could not be read: "Auth is bypassed".\n')
+  expect(seen.comment).toContain('An earlier review blocked this pull request. This review does not clear it.')
+  expect(seen.comment).not.toMatch(/Fixed|Part of this review could not be read|@acme\/admins|@octocat/)
+  // The commit was not reviewed in full, so the next run reviews it again.
+  expect(extractReviewedSha(seen.comment)).toBeUndefined()
+  expect(readReviewResult(seen.comment)).toMatchObject({ partial: true, previous: { result: 'blocked' } })
+  expect(seen.check).toMatchObject({ conclusion: 'action_required', output: { title: '🟡 Partial review', summary: 'Part of the answer could not be read. Run the review again.' } })
+})
+
+it('never calls a partly read review Ready', async () => {
+  expect(await publish([review()], false)).toMatchObject({ labels: ['pulld:ready'], check: { conclusion: 'success' } })
+  expect(await publish([markPartialReview(review(), 'A part of the review could not be read: value: 74/100.')], false))
+    .toMatchObject({ labels: ['pulld:needs-review'], check: { conclusion: 'action_required' } })
+})
+
+it('closes the thread when a whole review no longer finds the problem', async () => {
+  expect(await publish([review([slow])])).toMatchObject({ threadClosed: true })
+})

@@ -13,7 +13,10 @@ async function publish(review: Record<string, unknown>) {
   const read = parseProposalsFromText(answer, ['post_review', 'enable_auto_merge'], { allowPartialReview: true })
   if (read._tag !== 'Extracted')
     throw new Error(`The answer was refused: ${JSON.stringify(read)}`)
-  return reviewPullRequest({ jobs: [[...withoutActions(read.proposals).map(proposal => ({ type: 'job.proposal' as const, round: 1, proposal })), { type: 'job.completed', status: 'succeeded' }]] })
+  const seen = await reviewPullRequest({ jobs: [[...withoutActions(read.proposals).map(proposal => ({ type: 'job.proposal' as const, round: 1, proposal })), { type: 'job.completed', status: 'succeeded' }]] })
+  // Without this in the job, the daemon refuses the answer.
+  expect(seen.readsPartialReview).toBe(true)
+  return seen
 }
 
 it.each<[string, Record<string, unknown>, string]>([

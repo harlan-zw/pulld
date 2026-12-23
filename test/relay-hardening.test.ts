@@ -5990,8 +5990,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const finding = { summary: 'Wrong fee', proof: 'Expected 600', severity: 'high', confidence: 95 }
     const review = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [finding] }
     const fence = (proposals: unknown[], header = 'json pulld-proposals') => `\`\`\`${header}\n${JSON.stringify({ proposals })}\n\`\`\``
-    const answer = (content: string) => executeFallbackJob({
-      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example' } }),
+    const answer = (content: string, metadata = {}) => executeFallbackJob({
+      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example', ...metadata } }),
       config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
       fetch: async () => Response.json({ choices: [{ message: { content } }] }),
     })
@@ -6009,7 +6009,10 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     it('shows the rest of a review that it cannot read in full, and never approves it', async () => {
       const broken = { summary: 'Auth is bypassed', proof: 'Empty token passes.', severity: 'urgent', confidence: 95 }
       const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, '1 finding could not be read: "Auth is bypassed".')
-      expect(await answer(fence([{ ...review, event: 'APPROVE', findings: [finding, broken] }]))).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
+      const content = fence([{ ...review, event: 'APPROVE', findings: [finding, broken] }])
+      expect(await answer(content, { readsPartialReview: true })).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
+      // An older Action calls an open problem fixed when a review leaves it out.
+      expect(await answer(content)).toMatchObject({ _tag: 'Err' })
     })
 
     it('keeps a comment that came with the review', async () => {

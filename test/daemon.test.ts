@@ -3390,48 +3390,84 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it.each<{ name: string, trigger: JobSpec['trigger'], sent: unknown[], logged: boolean }>([
-    { name: 'the review and the comment, not the merge', trigger: 'pr_review', sent: [{ type: 'post_review', event: 'REQUEST_CHANGES' }, { type: 'comment' }], logged: true },
-    // Here the merge is the work, and the review is only an extra.
-    { name: 'the comment and the merge in another job', trigger: 'issue_comment', sent: [{ type: 'comment' }, { type: 'enable_auto_merge' }], logged: false },
-  ])('reads a review in part, and publishes $name', async ({ trigger, sent, logged }) => {
-    const sockets: MockWebSocket[] = []
-    const finding = { summary: 'Wrong greeting', proof: 'It says bye.', severity: 'urgent', confidence: 70 }
-    const review = { type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [finding] }
-    const logs: string[] = []
-    const handle = startPulldDaemon({
-      relayUrl: 'https://relay.example.com/',
-      token: 'daemon-secret',
-      daemonId: 'daemon-partial',
-      profile: DEFAULT_DAEMON_PROFILE,
-      drivers: [{
-        id: 'claude',
-        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
-        run: async () => ok({ proposals: [], finalText: ['```pulld-proposals', JSON.stringify({ proposals: [review, { type: 'comment', target: 'pr', number: 7, body: 'Thanks.' }, { type: 'enable_auto_merge', prNumber: 7 }] }), '```'].join('\n') }),
-        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
-      }],
-      sandboxBackend: 'bwrap',
-      onLog: line => logs.push(line),
-      createWebSocket: (url) => {
-        const ws = new MockWebSocket(url)
-        sockets.push(ws)
-        return ws as unknown as WebSocket
-      },
+  describe('a review that it cannot read in full', () => {
+    const readable = { summary: 'Wrong greeting', proof: 'It says bye.', severity: 'medium', confidence: 70 }
+    const review = { type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [{ ...readable, severity: 'urgent' }] }
+    const comment = { type: 'comment', target: 'pr', number: 7, body: 'Thanks.' }
+    const merge = { type: 'enable_auto_merge', prNumber: 7 }
+    const reason = 'Partial review: 1 finding could not be read: "Wrong greeting".'
+
+    /** Runs one job. Each turn of the agent gives the next answer, and each check of a patch fails. */
+    async function runJob(job: Partial<JobSpec>, answers: unknown[][]) {
+      const sockets: MockWebSocket[] = []
+      const logs: string[] = []
+      const turns = answers.map(proposals => ok({ proposals: [], sessionId: 's', finalText: ['```pulld-proposals', JSON.stringify({ proposals }), '```'].join('\n') }))
+      const left = [...turns]
+      const handle = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-partial',
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [{ id: 'claude', probe: async () => ({ kind: 'claude', id: 'claude', ready: true }), run: async () => left.shift()!, resume: async () => left.shift()! }],
+        sandboxBackend: 'bwrap',
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      try {
+        const ws = sockets[0]!
+        const events = () => ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+        ws.open()
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+        const spec = makeJob({ allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], limits: { timeoutSec: 30, maxVerifyRounds: turns.length > 1 ? turns.length : 0 }, ...job })
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: spec })
+        for (let round = 1; round < turns.length; round++) {
+          await waitFor(() => events().some(event => event.type === 'job.proposal' && event.round === round))
+          ws.receiveFromRelay({ _tag: 'JobVerifyFeedback', jobId: spec.id, round, passed: false, outputTail: 'Failed test.' })
+        }
+        await waitFor(() => events().some(event => event.type === 'job.completed' || (event.type === 'job.proposal' && event.round === turns.length && turns.length > 1)))
+        return { sent: events().flatMap(event => event.type === 'job.proposal' ? [event] : []), logs: logs.join('\n'), status: events().find(event => event.type === 'job.completed') }
+      }
+      finally {
+        await handle.stop()
+      }
+    }
+
+    it('publishes it as partial, without the merge, when the publisher can read the mark', async () => {
+      const { sent, logs } = await runJob({ metadata: { readsPartialReview: true } }, [[review, comment, merge]])
+      expect(sent.map(event => event.proposal)).toMatchObject([{ type: 'post_review', event: 'REQUEST_CHANGES' }, { type: 'comment' }])
+      expect(logs).toContain(reason)
     })
-    try {
-      const ws = sockets[0]!
-      ws.open()
-      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
-      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ trigger, allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
-      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      const line = 'Partial review: 1 finding could not be read: "Wrong greeting".'
-      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === 'job.proposal' ? [f.event.proposal] : [])).toMatchObject(sent)
-      expect(logs.some(log => log.includes(line))).toBe(logged)
-      expect(ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'agent.log' && f.event.summary === line)).toBe(logged)
-    }
-    finally {
-      await handle.stop()
-    }
+
+    // An older Action or relay calls an open problem fixed when a review leaves it out.
+    it('refuses it when the publisher does not say that it can read the mark', async () => {
+      const { sent, logs, status } = await runJob({}, [[review, comment, merge]])
+      expect(sent).toEqual([])
+      expect(status).toMatchObject({ status: 'failed' })
+      expect(logs).not.toContain('Partial review')
+    })
+
+    // Here the merge is the work, and the review is only an extra.
+    it('leaves another job as it was', async () => {
+      const { sent } = await runJob({ trigger: 'issue_comment', metadata: { readsPartialReview: true } }, [[review, comment, merge]])
+      expect(sent.map(event => event.proposal.type)).toEqual(['comment', 'enable_auto_merge'])
+    })
+
+    it('keeps a lost warning after a failed patch check too', async () => {
+      const patch = { type: 'propose_patch', title: 'fix: greet', body: 'Says hello.', diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new', targetPrNumber: 7 }
+      const clean = { ...review, findings: [readable] }
+      const { sent } = await runJob(
+        { trustTier: 'trusted', allowedOutputs: ['post_review', 'comment', 'propose_patch'], metadata: { readsPartialReview: true } },
+        [[clean, patch], [clean, patch, { type: 'comment', body: 'Do not merge. Auth is bypassed.' }]],
+      )
+      const [first, second] = sent.filter(event => event.proposal.type === 'post_review')
+      expect(first).toMatchObject({ round: 1, proposal: { event: 'APPROVE' } })
+      expect(second).toMatchObject({ round: 2, proposal: { event: 'REQUEST_CHANGES' } })
+      expect(JSON.stringify(second)).toContain('comment: Do not merge. Auth is bypassed.')
+    })
   })
 
   it('auto-captures workspaceDiff from external sealed baseline git edits, logs rejectedReasons on partial rejection, and gates job.round_ready on relay capability', async () => {

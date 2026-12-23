@@ -19,6 +19,13 @@ describe('neutralizeGitHubMarkdown', () => {
     expect([...extractClosingIssueRefs('Refs #12. Stacked on #42. Fixes #4.')]).toEqual(['#4'])
   })
 
+  // GitHub reaches a team only from its own organization. Every other `@name/name` is a package.
+  it('defuses a team of the repository, in any case', () => {
+    const text = 'Ask @acme/admins, @ACME/ops or @types/node.'
+    expect(neutralizeGitHubMarkdown(text, { mode: 'pr-body', repository: 'Acme/app' })).toBe('Ask @\u200Bacme/admins, @\u200BACME/ops or @types/node.')
+    expect(neutralizeGitHubMarkdown(text, { mode: 'pr-body' })).toContain('@acme/admins')
+  })
+
   it('defuses unintended @mentions while preserving emails, scoped npm packages, URLs, and package versions', () => {
     const input = [
       'Ping @alice and (@harlan-zw) and **@Bob_1**.',
