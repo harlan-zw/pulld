@@ -95,6 +95,7 @@ describe('an answer that we cannot read in full', () => {
     ['a verdict in an object', { extra: { event: 'REQUEST_CHANGES' } }, 'extra: {"event":"REQUEST_CHANGES"}'],
     ['two unknown fields', { id: 'P0', tag: 5 }, 'id: P0, tag: 5'],
     ['a long text', { note: words(200) }, `note: ${words(155)}…`],
+    ['a token in a long field name', { [`${'a'.repeat(20)} ghp_${'Ab1'.repeat(12)}`]: 1 }, `${'a'.repeat(20)} ghp_***: 1`],
     ['a long text that we cannot cut safely', { note: 'x'.repeat(200) }, 'note: a long text'],
   ])('keeps a finding with %s, and shows the text', async (_name, fields, text) => {
     expect(await readLocal({ findings: [finding, { ...other, ...fields }] }))

@@ -37,7 +37,7 @@ function cutText(text: string, limit: number): string | undefined {
 /** A field as the reader of a partial review sees it. The cut never leaves half a secret. */
 function fieldText(key: string, value: unknown): string {
   const text = cutText(typeof value === 'string' ? value.trim() : JSON.stringify(value), 160)
-  return `${key.slice(0, 40)}: ${text ?? 'a long text'}`
+  return `${cutText(key, 40) ?? 'a long name'}: ${text ?? 'a long text'}`
 }
 
 function shortTitle(title: string): string {
