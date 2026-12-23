@@ -64,7 +64,7 @@ import {
   requiresReviewVerdict,
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
-import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
+import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
 import { proxyLogins, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -1867,10 +1867,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         // A Mac has its own reasons, so they come before the others.
         if (options.sandboxBackend === 'seatbelt' && candidates.length > 0 && candidates.every(({ kind }) => isDriverBlockedForJob(kind, job))) {
           const onlyClaude = candidates.every(({ kind }) => kind === 'claude')
-          const reason = onlyClaude && agentTrustTier === 'untrusted' ? 'this service cannot use a Claude login in the macOS sandbox.' : SEATBELT_SHELL_REASON
-          // A Docker sandbox has no Claude login either, and no program with a shell may do a review.
-          const next = agentTrustTier === 'untrusted' ? 'Use OpenCode with an API key, or a local model.' : `Use a local model${onlyClaude ? '' : ', or run the daemon with --sandbox docker'}.`
-          finishWithStatus('failed', `This Mac cannot run this ${job.trustTier} job, because ${reason} ${next}`)
+          finishWithStatus('failed', refusals.mac(onlyClaude))
         }
         else if (limited) {
           completionState.event = {
@@ -1890,7 +1887,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         else if (job.backend === 'auto' && job.model?.trim()) {
           const target = inferBackendFromModel(job.model) ?? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready === true)
           if (target && isDriverBlockedForJob(target, job)) {
-            finishWithStatus('failed', refusals.model(job.model.trim(), target))
+            finishWithStatus('failed', refusals.model(target))
           }
           else {
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)

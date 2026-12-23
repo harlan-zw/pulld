@@ -37,6 +37,7 @@ import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { comparableName, isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
+import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
@@ -999,8 +1000,6 @@ export function seatbeltTrustTiers(agent: AgentBackend): TrustTier[] {
       return []
   }
 }
-
-export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
 
 /**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.

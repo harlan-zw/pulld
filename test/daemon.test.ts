@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
+import { createRefusals, readRefusal, refuseOpenCode } from '../src/job-refusal.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
 
@@ -2615,6 +2616,35 @@ describe('startPulldDaemon', () => {
       await handle.stop()
       await rm(rules, { recursive: true, force: true })
     }
+  })
+
+  it.each([
+    ['codex', undefined, 'Set "agent: auto" in the workflow and in .pulld.yaml.'],
+    ['codex', 'gpt-5.5', 'Remove the model "gpt-5.5" and set "agent: auto" in the workflow and in .pulld.yaml.'],
+    ['auto', 'gpt-5.5', 'Remove the model "gpt-5.5" in the workflow and in .pulld.yaml.'],
+  ] as const)('says what to change when a repository asks for Codex (%s, %s)', (backend, model, step) => {
+    const job = makeJob({ backend, ...(model ? { model } : {}), allowedOutputs: ['post_review'] })
+    const refusals = createRefusals(job, 'untrusted')
+    for (const sentence of [refusals.codex(), refusals.program('codex', false), refusals.model('codex')])
+      expect(sentence).toContain(step)
+  })
+
+  it('shows only a whole sentence of its own in a public comment', () => {
+    const job = makeJob({ backend: 'codex', model: 'gpt-5.5', allowedOutputs: ['post_review'] })
+    const refusals = createRefusals(job, 'untrusted')
+    const ours = [refusals.codex(), refusals.program('codex', true), refusals.model('codex'), refusals.all(), refusals.mac(true), refusals.mac(false), refuseOpenCode(undefined)!, refuseOpenCode('house-model')!]
+    for (const sentence of ours)
+      expect(readRefusal(sentence, job)).toBe(sentence)
+    for (const text of [
+      `${refusals.all()} See [this](https://example.com) ![x](https://example.com/x.png)`,
+      'This daemon cannot review this. See https://example.com',
+      'This Mac cannot run this ![x](https://example.com/x.png)',
+      refuseOpenCode('www.example.com')!,
+      refuseOpenCode('x](https:example.com)')!,
+      refusals.codex().replace('gpt-5.5', 'other'),
+      '',
+    ])
+      expect(readRefusal(text, job), text).toBeUndefined()
   })
 
   it.each([
