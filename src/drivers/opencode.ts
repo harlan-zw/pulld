@@ -198,8 +198,10 @@ function mergeUsage(prev: Usage | undefined, next: Usage): Usage {
   }
 }
 
-function classifyOpenCodeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limitConfirmed)
+    return err({ _tag: 'Capacity', message: 'OpenCode reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'OpenCode refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
@@ -300,6 +302,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     let usage: Usage | undefined
     let isError = false
     const textChunks: string[] = []
+    let limitConfirmed = false
     const errorLines: string[] = []
 
     const handleNdjsonLine = (rawLine: string): void => {
@@ -378,6 +381,9 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
                 : ''
         if (message.trim().length > 0)
           errorLines.push(message.trim())
+        // The status code comes from the provider's answer. A request that is too large fails again after any wait.
+        const data = isPlainObject(parsed.error) && isPlainObject(parsed.error.data) ? parsed.error.data : undefined
+        limitConfirmed ||= data?.statusCode === 429 && !/too large/i.test(message)
       }
     }
 
@@ -503,7 +509,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyOpenCodeFailure(diagnostic, usage)
+      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed)
     }
 
     const finalText = textChunks.join('\n').trim()
