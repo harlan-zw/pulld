@@ -1,8 +1,8 @@
 import type { NextStep } from './local-review.ts'
 import type { OnboardExecFn, OnboardExecOptions } from './onboard.ts'
-import process from 'node:process'
 import { GIT_DIFF_NAMES } from './git-diff.ts'
 import { githubObject } from './github-auth.ts'
+import { isGitHubServer } from './github-server.ts'
 import { describeLeftOutWork, detectDefaultBaseRef, formatNextStep, hasCommit, NO_COMMIT_STEP, readOriginRepository, resolveGitRepoRoot } from './local-review.ts'
 
 const REVIEW = 'npx pulldemon review'
@@ -27,15 +27,10 @@ function plainTitle(title: string): string {
   return plain.length > 60 ? `${plain.slice(0, 59)}…` : plain
 }
 
-/** Any other host is not GitHub, or not one that this person named as GitHub. */
-function isGitHubHost(hostname: string): boolean {
-  return hostname === 'github.com' || hostname.endsWith('.ghe.com') || hostname === process.env.GH_HOST?.trim().toLowerCase()
-}
-
 /** Finds a pull request that this person's own login may review: theirs, and not from a fork. */
 async function findOwnPullRequest(project: Project): Promise<{ number: number, title: string } | undefined> {
   const origin = await readOriginRepository(project.exec, project.cwd)
-  if (!origin || (origin.hostname && !isGitHubHost(origin.hostname)))
+  if (!origin || (origin.hostname && !isGitHubServer(origin.hostname)))
     return undefined
   const repository = origin.hostname ? `${origin.hostname}/${origin.repository}` : origin.repository
   const listed = await read(project, 'gh', ['pr', 'list', '-R', repository, '--author', '@me', '--state', 'open', '--limit', '20', '--json', 'number,title,isCrossRepository'], { timeoutMs: GITHUB_TIMEOUT_MS })

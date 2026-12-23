@@ -64,6 +64,8 @@ describe('local-first pulld review helpers', () => {
       repository: 'acme/app',
       hostname: 'github.com',
     })
+    for (const user of ['github.com', 'github.com:80', ':secret'])
+      expect(parseReviewTarget(`https://${user}@git.example.org/acme/app/pull/77`)).toMatchObject({ _tag: 'GitRef' })
     expect(parseReviewTarget('origin/main..HEAD')).toEqual({ _tag: 'GitRef', ref: 'origin/main..HEAD' })
   })
 

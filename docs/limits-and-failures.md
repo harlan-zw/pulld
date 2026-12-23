@@ -41,6 +41,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `No changes to review` | Run the command on the next line. It names your newest open pull request, or your last commit |
 | `The GitHub CLI is not signed in` | Run `gh auth login`, then try again |
 | `GitHub did not find pull request` | Check the number, and that you can open the pull request |
+| `does not say which server it is for` | Your token is for a company server. Name the server, for example: `export GH_HOST=github.example.com` |
 | `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
 | `The review was not posted` | The same line says why. If someone pushed during the review, run it again. The review itself is in your terminal |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
