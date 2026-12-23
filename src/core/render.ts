@@ -22,12 +22,23 @@ export interface ReviewReport {
   /** What the pull request does, in the words of the reviewer. */
   change?: string
   files: number
+  /** Changed files that nobody can read as text, such as an image. */
+  unreadable?: readonly string[]
+  /** The reviewer saw the changed lines and not the files around them. */
+  linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
   partial?: { reason: string, omittedFiles?: readonly string[] }
   checksFailed?: boolean
+  /** What changed on GitHub during the review. It belongs in every result. */
+  moved?: string
 }
 
-export type ReportedFinding = ReviewFindingProposal & { unconfirmed?: boolean }
+export type ReportedFinding = ReviewFindingProposal & {
+  /** The reviewer could not tell if an earlier problem is gone. */
+  unconfirmed?: boolean
+  /** The changed line itself. */
+  quote?: string
+}
 export type ReviewOutcome = 'clear' | 'look' | 'problems' | 'partial'
 
 export interface ReviewLabel {
@@ -105,16 +116,20 @@ function isNote(problem: StoredProblem): boolean {
   return problem.severity === 'medium' || problem.severity === 'low'
 }
 
-export function describeCoverage(report: ReviewReport, at: string): string {
-  const { files, partial, checksFailed } = report
+/** `at` names the commit or the base. A person's own edits have neither. */
+export function describeCoverage(report: ReviewReport, at?: string): string {
+  const { files, partial, checksFailed, linesOnly, unreadable = [] } = report
   const read = partial
-    ? `Covers part of this change${at}. ${sentence(partial.reason)}`
-    : `Covers ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
-  const left = partial?.omittedFiles ?? []
+    ? `Covers part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
+    : unreadable.length > 0
+      ? `Covers ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
+      : at === undefined ? 'Covers your uncommitted changes.' : `Covers ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
+  const left = [...partial?.omittedFiles ?? [], ...unreadable]
   const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
+    linesOnly && 'It read the changed lines, not the whole files.',
     checksFailed && 'A check failed on this commit.',
     'Your tests were not run.',
   ].filter(Boolean).join(' ')
@@ -167,10 +182,11 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
-      ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}** The reviewer could not confirm this.${location(report, finding)}`)),
+      ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.suggestUpdate && UPDATE_HINT,
       readLine,
+      report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
       [change && `**This change:** ${change}`, describeCoverage(report, here)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [
@@ -196,38 +212,55 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   return text
 }
 
-export type NotReviewed
-  = | { state: 'reviewing', files?: number }
-    | { state: 'waiting' }
-    | { state: 'limit', plan?: string, resets?: string }
-    | { state: 'failed' }
+export interface NotReviewed {
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'limit' | 'failed'
+  repository?: string
+  headSha?: string
+  runUrl?: string
+  /** Changed files, while a review runs. */
+  files?: number
+  /** Whose plan reached its limit, and when it resets. */
+  plan?: string
+  resets?: string
+  /** The review check failed, so it can hold the merge. The text must never deny that. */
+  blocks?: boolean
+  /** Nobody could confirm that GitHub will not merge this commit by itself. */
+  autoMergeMayBeOn?: boolean
+}
 
 /** Grey is about us, never about the code. It always names the cause, the effect and one action. */
-export function renderNotReviewed(input: NotReviewed & { repository?: string, headSha?: string, runUrl?: string }, label: string): string {
+export function renderNotReviewed(input: NotReviewed, label: string): string {
+  const { state, files, plan, resets, runUrl } = input
   const commit = commitLink(input.repository, input.headSha)
-  const again = (text: string) => input.runUrl ? `[${text}](${input.runUrl})` : text
+  const again = (text: string) => runUrl ? `[${text}](${runUrl})` : text
   const forCommit = commit ? `To get a review of ${commit}, ` : 'To get a review, '
+  const effect = [
+    input.blocks ? 'The review check fails until a review finishes.' : 'This review will not block your merge.',
+    input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
+  ].filter(Boolean).join(' ')
   const lines = {
-    reviewing: () => [
+    reviewing: [
       'Reviewing now.',
-      `${input.state === 'reviewing' && input.files ? `Reading ${plural(input.files, 'changed file')}` : 'Reading the change'}${commit ? ` at ${commit}` : ''}. This comment updates when the review ends.`,
+      `${files ? `Reading ${plural(files, 'changed file')}` : 'Reading the change'}${commit ? ` at ${commit}` : ''}. This comment updates when the review ends.`,
     ],
-    waiting: () => [
+    waiting: [
       'Not reviewed yet. The machine that runs reviews here is offline.',
-      'This review will not block your merge.',
+      effect,
       `${forCommit}start Pulldemon on that machine. Then ${again('run it again')}.`,
     ],
-    limit: () => [
-      `Not reviewed. The ${input.state === 'limit' && input.plan ? `${input.plan} plan` : 'plan'} that runs reviews here reached its limit.`,
-      `${input.state === 'limit' && input.resets ? `The limit resets on ${input.resets}.` : 'Pulldemon does not know when it resets.'} This review will not block your merge.`,
+    busy: ['Not reviewed yet. The machine that runs reviews here is busy.', effect, `${forCommit}${again('run it again')} later.`],
+    paused: ['Not reviewed yet. Reviews are paused here.', effect, `${forCommit}turn reviews on. Then ${again('run it again')}.`],
+    limit: [
+      `Not reviewed. The ${plan ? `${plan} plan` : 'plan'} that runs reviews here reached its limit.`,
+      `${resets ? `The limit resets on ${resets}.` : 'Pulldemon does not know when it resets.'} ${effect}`,
       `${forCommit}${again('run it again')} after the reset.`,
     ],
-    failed: () => [
+    failed: [
       'Not reviewed. The review stopped before it finished.',
-      'This is a fault in the review, not in your code. This review will not block your merge.',
-      `${again('Run it again')}.${input.runUrl ? ` If it stops again, the [logs](${input.runUrl}) show the cause.` : ''}`,
+      `This is a fault in the review, not in your code. ${effect}`,
+      `${again('Run it again')}.${runUrl ? ` If it stops again, the [logs](${runUrl}) show the cause.` : ''}`,
     ],
-  }[input.state]()
+  }[state]
   return [`⚪ **${lines[0]}**`, ...lines.slice(1), label].join('\n\n')
 }
 

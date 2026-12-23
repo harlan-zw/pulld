@@ -1,0 +1,17 @@
+Fix 1 problem before you merge.
+
+  website/app/pages/_RawSpecView.vue:26
+
+  After this merges, the website's deploy check will fail every time.
+  deploy-website.yml:99 looks for the old heading pulldemon / pulld (/raw).
+  This change renames it to Pulldemon /raw.
+
+  Fix: Look for Pulldemon /raw on line 99.
+
+  The reviewer could not tell if this is fixed.
+
+  Fixed: Anyone who can push a branch here can use the App's signing key.
+
+Covers all 10 changed files in pull request #193 at 9a38d07. Your tests
+were not run.
+Next: fix it, then run npx pulldemon review --pr 193 again.
