@@ -2025,6 +2025,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
       proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
+      // The posted comment also holds an encoded copy, which no later step can clean.
+      ...(options.post && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
     }))
 
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
@@ -2074,7 +2076,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
     const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
     if (reason) {
-      unreadReasons.push(reason)
+      unreadReasons.push(neutralizeGitHubMarkdown(reason, { mode: 'pr-body' }))
       options.onLog?.(`[pulld] Partial review: ${reason}`)
     }
     return review
@@ -2491,7 +2493,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
       easeFloor: effectiveFloor.easeFloor,
       risk: effectiveRisk._tag,
-      ...(effectiveFloor.reasons.length > 0 ? { riskReasons: [...effectiveFloor.reasons] } : {}),
+      ...(effectiveFloor.reasons.length > 0 ? { riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })) } : {}),
       preset: repoConfig.policy.name,
       backend: selectedDriver.id,
       ...(effectiveModel ? { model: effectiveModel } : {}),
