@@ -67,6 +67,7 @@ The service works for everyone in your repositories, so it asks only where a cha
 | A fork, or someone outside the repository | No | Yes | Yes |
 
 Only people and apps that can push to the repository have a branch in it. That includes a bot such as Renovate.
+A comment counts for the person who wrote it, so a visitor's question on your pull request counts as one from outside.
 To take an account off, add it to your own profile:
 
 ```yaml
@@ -76,8 +77,8 @@ planLoginNotFor: ['renovate[bot]']
 
 In the service, Claude Code and Antigravity always use your plan login, so they never work on changes from outside.
 For those, the service needs OpenCode with an API key, or a local model.
-Without one, the pull request says **Not reviewed** and why. The check is neutral: it does not block the merge, and it does not count as a review.
+Without one, the pull request says **Not reviewed** and why. The check is grey: it does not block the merge, and it does not count as a review.
+The check stays red when an earlier review found a problem, when `classifierMode` is `enforce`, or when auto-merge may still be on.
 `pulldemon status` then shows `claude (ready, not for changes from outside)`.
 
-The Pulldemon Action says where a change comes from, from version 0.29.1.
-With an older one, a review that runs on `pull_request_target` counts as a change from outside.
+The Pulldemon Action says where a change comes from, from version 0.29.1. The service does not review with a plan login for an older one.

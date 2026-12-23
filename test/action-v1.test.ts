@@ -1,5 +1,5 @@
 import type { ActionWebSocket } from '../src/action.ts'
-import type { ClientToRelayFrame, JobEvent, JobEventPayload, JobSpec, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
+import type { ClientToRelayFrame, JobEvent, JobEventPayload, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -2791,13 +2791,11 @@ describe('pulld action v1', () => {
   })
 
   it.each([
-    ['a branch of the repository', { repo: { full_name: 'Acme/App' } }, {}, true],
-    ['a fork', { repo: { full_name: 'visitor/app' } }, {}, false],
-    ['a fork that is gone', { repo: null }, {}, false],
-    ['a fork, although the workflow says otherwise', { repo: { full_name: 'visitor/app' } }, { metadata: { headInRepository: true, changeAuthor: 'someone' } }, false],
-    ['a second security turn on a branch of the repository', undefined, { isSecurityPass: true, dryRun: true, metadata: { headInRepository: true, changeAuthor: 'ana', prDiff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }, true],
-  ] as const)('tells the daemon if only people in the repository can push to the head branch: %s', async (_name, head, options, expected) => {
-    const jobs: JobSpec[] = []
+    ['from the event', { eventPayload: { action: 'opened', pull_request: { number: 7, user: { login: 'ana' }, head: { ref: 'fix', sha: 'a'.repeat(40), repo: { full_name: 'visitor/app' } }, base: { ref: 'main' } } } }, { changeFromInside: false, changeAuthors: ['ana'] }],
+    ['from the event, although the workflow says otherwise', { eventPayload: { action: 'opened', pull_request: { number: 7, user: { login: 'ana' }, head: { ref: 'fix', sha: 'a'.repeat(40), repo: { full_name: 'visitor/app' } }, base: { ref: 'main' } } }, metadata: { changeFromInside: true, changeAuthors: [] } }, { changeFromInside: false, changeAuthors: ['ana'] }],
+    ['from the first run, in a second security turn', { isSecurityPass: true, dryRun: true, metadata: { changeFromInside: true, changeAuthors: ['ana'], prDiff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }, { changeFromInside: true, changeAuthors: ['ana'] }],
+  ] as const)('tells the daemon where a change comes from: %s', async (_name, options, expected) => {
+    const jobs: Record<string, unknown>[] = []
     await runAction({
       relayUrl: 'https://relay.example.com',
       repository: 'acme/app',
@@ -2807,20 +2805,18 @@ describe('pulld action v1', () => {
       trustTier: 'untrusted',
       prompt: 'Review.',
       eventName: 'pull_request_target',
-      ...(head ? { eventPayload: { action: 'opened', pull_request: { number: 7, user: { login: 'ana' }, head: { ref: 'fix', sha: 'a'.repeat(40), ...head }, base: { ref: 'main' } } } } : {}),
       skipSnapshot: true,
       relayToken: 'token',
       fetch: async (_url, init) => {
-        const job = typeof init?.body === 'string' ? JSON.parse(init.body) as JobSpec : undefined
+        const job = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
         if (job?.trigger)
           jobs.push(job)
         return new Response('{}', { status: 503 })
       },
       onLog: () => {},
       ...options,
-    })
-    expect(jobs.map(job => job.metadata?.headInRepository)).toEqual([expected])
-    expect(jobs.map(job => job.metadata?.changeAuthor)).toEqual(['ana'])
+    } as Parameters<typeof runAction>[0])
+    expect(jobs.map(job => job.metadata)).toEqual([expect.objectContaining(expected)])
   })
 
   it('forces full PR diff and strips incremental metadata on dedicated security passes', async () => {
@@ -4690,7 +4686,7 @@ describe('pulld action v1', () => {
       invalidate: vi.fn(),
     }
 
-    const makeCleanupFetch = (relayStatus: number, registered: Record<string, unknown> = {}) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const makeCleanupFetch = (relayStatus: number, registered: Record<string, unknown> = {}, earlier = '🟢 **Ready**', autoMerge?: Record<string, unknown>) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = init?.method ?? 'GET'
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
@@ -4698,9 +4694,13 @@ describe('pulld action v1', () => {
         return new Response(JSON.stringify([{
           id: 8101,
           user: { login: 'pulld-bot[bot]' },
-          body: `<!-- pulld:overview:pr-81 -->\n<!-- pulld:reviewed-sha:${headSha} -->\n🟢 **Ready**\n\n<sub>pulld automated review</sub>`,
+          body: `<!-- pulld:overview:pr-81 -->\n<!-- pulld:reviewed-sha:${headSha} -->\n${earlier}\n\n<sub>pulld automated review</sub>`,
         }]), { status: 200 })
       }
+      if (autoMerge && method === 'GET' && url.includes('/pulls/81/files'))
+        return Response.json([{ filename: 'a.ts', status: 'modified', additions: 1, deletions: 0 }])
+      if (autoMerge && method === 'GET' && url.endsWith('/pulls/81'))
+        return Response.json({ number: 81, state: 'open', head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } }, base: { ref: 'main', sha: headSha }, user: { login: 'ana' }, changed_files: 1, auto_merge: autoMerge.enabled_by ? autoMerge : null })
       if (method === 'GET' && url.includes('/pulls/81/comments'))
         return new Response(JSON.stringify([]), { status: 200 })
       if (method === 'GET' && url.includes('/issues/comments/8101'))
@@ -4812,35 +4812,44 @@ describe('pulld action v1', () => {
       expect(patchedComments.at(-1)).not.toContain('Re-run')
     }
 
-    // A change that this daemon may not review is not a failure, and not a clean review.
-    patchedComments.length = 0
-    checkRunUpdates.length = 0
-    const notReviewed = await runAction({
-      relayUrl: 'https://relay.pulld.dev',
-      repository: 'harlan-zw/pulld',
-      headSha,
-      prNumber: 81,
-      trigger: 'pr_review',
-      prompt: 'Review PR.',
-      workspaceDir: repoDir,
-      skipSnapshot: true,
-      relayToken: 'static-client-token',
-      appAuth: mockAppAuth,
-      fetch: makeCleanupFetch(201),
-      onLog: () => {},
-      createWebSocket: (url) => {
-        const sock = new MockActionSocket(url)
-        queueMicrotask(() => {
-          sock.open()
-          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-clean'
-          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.completed', status: 'cancelled', message: '[pulld:deferred:outside_change] Not reviewed. This change is from outside.' } })
-        })
-        return sock
-      },
-    })
-    expect(notReviewed).toMatchObject({ _tag: 'Ok', value: { status: 'neutral', shouldFail: false, deferredReason: 'outside_change' } })
-    expect(patchedComments.at(-1)).toContain('⚪ **Not reviewed** · This change is from outside.')
-    expect(checkRunUpdates.at(-1)).toMatchObject({ body: { status: 'completed', conclusion: 'neutral', output: { title: expect.stringContaining('Not reviewed') } } })
+    // A change that this machine may not review is not a failure, and not a clean review. A grey check lets GitHub merge, so an earlier blocker stays red.
+    for (const [earlier, autoMerge, conclusion, words] of [
+      ['🟢 **Ready**', {}, 'neutral', '⚪ **Not reviewed** · This change is from outside.'],
+      ['🔴 **Blocked** · 1 issue to fix before merge', {}, 'failure', 'An earlier review found a problem. The check stays red until a new review finishes.'],
+      ['🟢 **Ready**', { enabled_by: { type: 'Bot', login: 'other[bot]' } }, 'failure', 'Could not confirm that auto-merge is off.'],
+    ] as const) {
+      patchedComments.length = 0
+      checkRunUpdates.length = 0
+      const notReviewed = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        baseRef: 'main',
+        prNumber: 81,
+        trigger: 'pr_review',
+        prompt: 'Review PR.',
+        workspaceDir: repoDir,
+        skipSnapshot: true,
+        relayToken: 'static-client-token',
+        appAuth: mockAppAuth,
+        fetch: makeCleanupFetch(201, {}, earlier, autoMerge),
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-clean'
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.completed', status: 'cancelled', message: '[pulld:deferred:outside_change] Not reviewed. This change is from outside.' } })
+          })
+          return sock
+        },
+      })
+      const isRed = conclusion === 'failure'
+      expect(notReviewed, earlier).toMatchObject({ _tag: 'Ok', value: { status: isRed ? 'failed' : 'neutral', shouldFail: isRed, deferredReason: 'outside_change' } })
+      expect(patchedComments.at(-1)).toContain(words)
+      expect(patchedComments.at(-1)).not.toContain('pulld:deferred')
+      expect(checkRunUpdates.at(-1)).toMatchObject({ body: { status: 'completed', conclusion } })
+    }
 
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))

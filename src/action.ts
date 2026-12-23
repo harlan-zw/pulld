@@ -3,6 +3,7 @@ import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
+import type { ChangeOrigin } from './change-origin.ts'
 import type { ReviewResult } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
@@ -104,6 +105,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
+import { readChangeOrigin } from './change-origin.ts'
 import { blocksMerge } from './core/result.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -1883,17 +1885,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
-  // The daemon spends the plan login of its owner only on changes from inside, so it needs to know where this one comes from.
-  // Only people and apps that can push to the repository have a branch in it.
-  const payloadHeadRepository = githubObject(githubObject(payloadPr?.head)?.repo)?.full_name
-  const payloadAuthor = githubObject((payloadPr ?? resolvedCheckRunPr ?? (isPayloadPrComment ? payloadIssue : undefined))?.user)?.login
-  const changeOrigin: JsonObject = eventPayload
-    ? {
-        headInRepository: !isExternalFork && typeof payloadHeadRepository === 'string' && payloadHeadRepository.toLowerCase() === options.repository.toLowerCase(),
-        changeAuthor: typeof payloadAuthor === 'string' ? payloadAuthor : null,
-      }
+  const changeOrigin: ChangeOrigin = eventPayload
+    ? await readChangeOrigin({ event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, github: hasGitHubAuth ? githubHelper : undefined })
     // A follow-up run gets no event, so the first run says it.
-    : { headInRepository: options.metadata?.headInRepository === true, changeAuthor: options.metadata?.changeAuthor ?? null }
+    : {
+        changeFromInside: typeof options.metadata?.changeFromInside === 'boolean' ? options.metadata.changeFromInside : null,
+        changeAuthors: Array.isArray(options.metadata?.changeAuthors) ? options.metadata.changeAuthors.filter(login => typeof login === 'string') : null,
+      }
   // Outside text never reaches an agent that can write.
   let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
@@ -3735,7 +3733,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
     // The daemon removes every instruction file from a review archive that does not say this.
     ...(snapshotUrl ? { instructionsFromBase: effectivePolicyBaseRef !== undefined } : {}),
-    ...(effectivePrNumber !== undefined || trustTier === 'untrusted' ? changeOrigin : {}),
+    ...changeOrigin,
     ...(fallbackPrContext !== undefined && baseMetadata?.prContext === undefined
       ? { prContext: fallbackPrContext }
       : {}),
@@ -5022,22 +5020,63 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
+  const readOwnLogin = async (): Promise<string | undefined> => {
+    // The configured bot name is only a display name, so ask GitHub who we are.
+    if (derivedAppAuth) {
+      const app = await derivedAppAuth.identity(options.signal)
+      return app._tag === 'Ok' ? `${app.value.slug.replace(/\[bot\]$/i, '')}[bot]` : undefined
+    }
+    const user = await githubRest('read', '/user')
+    const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
+    return typeof login === 'string' ? login : 'github-actions[bot]'
+  }
+  const readPlanLimit = async (result: string, reported: typeof limit, cause?: string): Promise<PlanLimit> => {
+    const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
+      || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
+    // The label was set by the last finished review, so it still counts when the comments cannot be read.
+    const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+    const reasons: [LimitBlock, boolean][] = [
+      ['earlier_problem', blocked],
+      ['partial_review', partialOnThisCommit],
+      ['unread_history', priorOverviewLookupFailed],
+      ['unconfirmed', !reported.limitConfirmed],
+      ['unread_policy', basePolicyUnverifiedReason !== undefined],
+      ['policy', repoConfig.classifierMode === 'enforce'],
+      ['auto_merge', !merges],
+    ]
+    return describePlanLimit({ result, retryAt: reported.retryAt, block: reasons.find(([, applies]) => applies)?.[0], ...(cause ? { cause } : {}) })
+  }
+  /** Shows why there is no new review, and keeps what an earlier one found. */
+  const showStoppedReview = async (stop: PlanLimit, title: string, retryReason?: 'provider_capacity'): Promise<void> => {
+    if (stop.block === 'earlier_problem') {
+      await updateWorkingCommentStatus(stop.comment, retryReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, stop))
+      await completeCheckRun('failure', 'Changes needed', stop.summary)
+      await reviewLabels?.set('pulld:blocked')
+    }
+    else if (stop.block === 'partial_review' && earlierPartialReview) {
+      await updateWorkingCommentStatus(stop.comment, retryReason, noteOnEarlierReview(earlierPartialReview, stop))
+      await completeCheckRun('failure', title, stop.summary)
+      await reviewLabels?.set('pulld:needs-review')
+    }
+    else {
+      await cleanupPreFlightFailure(stop.comment, title, stop.summary, stop.conclusion, retryReason)
+    }
+  }
+
   if (finalStatus === 'cancelled') {
     const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
     if (deferredInfo) {
-      const notReviewed = deferredInfo.reason === 'outside_change'
-      await cleanupPreFlightFailure(
-        notReviewed ? `⚪ **Not reviewed** · ${deferredInfo.summary.replace(/^Not reviewed\. /, '')}` : `⚪ **Deferred** · ${deferredInfo.summary}`,
-        notReviewed ? 'Not reviewed' : `Deferred (${deferredInfo.reason})`,
-        deferredInfo.summary,
-        'neutral',
-        // A rerun does not help a change that this machine may not review.
-        notReviewed ? undefined : 'deferred',
-      )
+      // A grey check lets GitHub merge, so a change that this machine may not review keeps the rule of a limit.
+      const stop = deferredInfo.reason === 'outside_change' && requiresReview
+        ? await readPlanLimit('Not reviewed', { limitConfirmed: true }, deferredInfo.summary.replace(/^Not reviewed\. /, ''))
+        : undefined
+      if (stop)
+        await showStoppedReview(stop, 'Not reviewed')
+      else
+        await cleanupPreFlightFailure(`⚪ **Deferred** · ${deferredInfo.summary}`, `Deferred (${deferredInfo.reason})`, deferredInfo.summary, 'neutral', 'deferred')
       const neutral: ActionRunResult = {
         jobId: effectiveJobId,
-        status: 'neutral',
-        neutralReason: 'deferred',
+        ...(stop?.block ? { status: 'failed' } : { status: 'neutral', neutralReason: 'deferred' }),
         deferredReason: deferredInfo.reason,
         ...(backend ? { backend } : {}),
         ...(model ? { model } : {}),
@@ -5046,7 +5085,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         verifyRounds,
         proposals: [],
         published: [],
-        shouldFail: false,
+        shouldFail: stop?.block !== undefined,
       }
       log(`[pulld] system: Job deferred (${deferredInfo.reason}): ${deferredInfo.summary}. Exiting neutrally.`)
       await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
@@ -5133,32 +5172,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
   let planLimit: PlanLimit | undefined
-  const readOwnLogin = async (): Promise<string | undefined> => {
-    // The configured bot name is only a display name, so ask GitHub who we are.
-    if (derivedAppAuth) {
-      const app = await derivedAppAuth.identity(options.signal)
-      return app._tag === 'Ok' ? `${app.value.slug.replace(/\[bot\]$/i, '')}[bot]` : undefined
-    }
-    const user = await githubRest('read', '/user')
-    const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
-    return typeof login === 'string' ? login : 'github-actions[bot]'
-  }
-  const readPlanLimit = async (result: string, reported: typeof limit): Promise<PlanLimit> => {
-    const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
-      || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
-    // The label was set by the last finished review, so it still counts when the comments cannot be read.
-    const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
-    const reasons: [LimitBlock, boolean][] = [
-      ['earlier_problem', blocked],
-      ['partial_review', partialOnThisCommit],
-      ['unread_history', priorOverviewLookupFailed],
-      ['unconfirmed', !reported.limitConfirmed],
-      ['unread_policy', basePolicyUnverifiedReason !== undefined],
-      ['policy', repoConfig.classifierMode === 'enforce'],
-      ['auto_merge', !merges],
-    ]
-    return describePlanLimit({ result, retryAt: reported.retryAt, block: reasons.find(([, applies]) => applies)?.[0] })
-  }
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
   const enforceReviewEvidenceRequired = trigger === 'pr_review'
@@ -6142,19 +6155,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
   else if (requiresReview && finalStatus === 'failed' && failureReason === 'provider_capacity') {
     planLimit = await readPlanLimit('Review incomplete', limit)
-    if (planLimit.block === 'earlier_problem') {
-      await updateWorkingCommentStatus(planLimit.comment, failureReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, planLimit))
-      await completeCheckRun('failure', 'Changes needed', planLimit.summary)
-      await reviewLabels?.set('pulld:blocked')
-    }
-    else if (planLimit.block === 'partial_review' && earlierPartialReview) {
-      await updateWorkingCommentStatus(planLimit.comment, failureReason, noteOnEarlierReview(earlierPartialReview, planLimit))
-      await completeCheckRun('failure', 'Review incomplete', planLimit.summary)
-      await reviewLabels?.set('pulld:needs-review')
-    }
-    else {
-      await cleanupPreFlightFailure(planLimit.comment, 'Review incomplete', planLimit.summary, planLimit.conclusion, failureReason)
-    }
+    await showStoppedReview(planLimit, 'Review incomplete', failureReason)
   }
   else {
     const refusal = readRefusal(terminalMessage, jobSpec)

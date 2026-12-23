@@ -5,6 +5,7 @@ import type {
   AdvisoryRequiredContextsRead,
   ClassifiedWebhookEvent,
 } from '../../src/advisory/index.ts'
+import type { ChangeOrigin } from '../../src/change-origin.ts'
 import type { ReviewResult } from '../../src/core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
@@ -26,7 +27,7 @@ import { blocksMerge } from '../../src/core/result.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
-import { allowsOutsideAuthor, canPush, isInsideAuthor } from '../../src/outside-authors.ts'
+import { allowsOutsideAuthor, canPush, isInsideAuthor, isKnownInsideAuthor } from '../../src/outside-authors.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -750,6 +751,11 @@ async function isMaintainerActor(
   return MAINTAINER_PERMISSIONS.has(permission)
 }
 
+/** Tells the daemon where the work comes from. It spends the plan login of its owner only on work from inside. */
+function describeOrigin(changeFromInside: boolean, authors: readonly (string | undefined)[]): ChangeOrigin {
+  return { changeFromInside, changeAuthors: [...new Set(authors.filter(login => login !== undefined))] }
+}
+
 interface VerifiedPullRequestMetadata {
   baseSha: string
   baseRef: string
@@ -757,6 +763,8 @@ interface VerifiedPullRequestMetadata {
   headRepoFullName?: string
   expectedChangedFiles?: number
   isFork: boolean
+  /** Who opened the pull request. */
+  author?: string
   trustTier: 'trusted' | 'untrusted'
   allowedOutputs: SafeOutputType[]
   hasReadyLabel?: boolean
@@ -1052,6 +1060,7 @@ async function resolveVerifiedPullRequest(options: {
     ...(headRepoFullName !== undefined ? { headRepoFullName } : {}),
     ...(expectedChangedFiles !== undefined ? { expectedChangedFiles } : {}),
     isFork: forkDecision.isFork,
+    ...(typeof githubObject(prObj?.user)?.login === 'string' ? { author: String(githubObject(prObj?.user)?.login) } : {}),
     trustTier: forkDecision.trustTier,
     allowedOutputs: forkDecision.allowedOutputs,
     ...(hasReadyLabel ? { hasReadyLabel: true } : {}),
@@ -1538,6 +1547,7 @@ export async function preparePlane1WebhookJob(options: {
         ...(compare.diff !== undefined ? { prDiff: compare.diff } : {}),
         ...(checkRunId !== undefined ? { checkRunId } : {}),
         ...(verifiedPr.isFork ? { isFork: true } : {}),
+        ...describeOrigin(!verifiedPr.isFork, [verifiedPr.author]),
       },
     }
 
@@ -1604,6 +1614,10 @@ export async function preparePlane1WebhookJob(options: {
         deliveryId: options.deliveryId,
         stripTopLevelDir: true,
         trustedOverlay: overlayJson,
+        // A label comes from a maintainer. The policy of a repository can let in other authors, but they stay outside.
+        ...(options.event.action === 'labeled'
+          ? describeOrigin(true, [options.event.actor])
+          : describeOrigin(await isKnownInsideAuthor({ ...options.event.authored }, { owner: options.event.owner, repoPath, github }), [typeof options.event.authored?.user?.login === 'string' ? options.event.authored.user.login : undefined])),
       },
     }
     return ok({ spec, allowedOutputs, isFork: false })
@@ -1672,6 +1686,7 @@ export async function preparePlane1WebhookJob(options: {
         trustedOverlay: overlayJson,
         commentId: options.event.commentId,
         ...(isFork ? { isFork: true } : {}),
+        ...describeOrigin(maintainer && !isFork, [options.event.actor, prRes._tag === 'Ok' ? prRes.value.author : undefined]),
       },
     }
     return ok({ spec, allowedOutputs, isFork })
@@ -1683,6 +1698,7 @@ export async function preparePlane1WebhookJob(options: {
   let baseRef = 'main'
   let baseSha: string | undefined
   let isFork = false
+  let author: string | undefined
   let trustTier: 'trusted' | 'untrusted' = 'untrusted'
   let lazySnapshot: LazySnapshotRegistration | undefined
   let checkRunId: number | undefined
@@ -1708,6 +1724,7 @@ export async function preparePlane1WebhookJob(options: {
     baseRef = verifiedPr.baseRef
     baseSha = verifiedPr.baseSha
     isFork = verifiedPr.isFork
+    author = verifiedPr.author
     // Only maintainers on same-repo PRs receive trusted execution.
     trustTier = maintainer && !isFork ? 'trusted' : 'untrusted'
 
@@ -1818,6 +1835,7 @@ export async function preparePlane1WebhookJob(options: {
       ...(prDiff !== undefined ? { prDiff } : {}),
       ...(checkRunId !== undefined ? { checkRunId } : {}),
       ...(isFork ? { isFork: true } : {}),
+      ...describeOrigin(maintainer && !isFork, [options.event.actor, author]),
     },
   }
 
@@ -2606,6 +2624,10 @@ export async function publishWebhookJobOutputs(options: {
   // Complete the review check run BEFORE re-checking required CI for auto-merge and PR labels so that
   // explicitly required `Pulld / Review` contexts reflect the completed check run.
   if (options.record.checkRunId !== undefined) {
+    // The daemon starts such a message with a mark for programs. A person gets only the sentence.
+    const stopped = options.status === 'cancelled' ? /^\[pulld:deferred:[\w-]+\]([\s\S]+)$/.exec(options.message ?? '')?.[1]?.trim() : undefined
+    // GitHub can merge after a neutral check, so an earlier blocker keeps its own.
+    const earlierBlocks = existingPrStatusLabels?.includes('pulld:blocked') === true
     const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
     const missingRequiredReview = !revisionMovedDuringPublish && options.status === 'succeeded' && (expectsReview || nestedVerdict) && !publishedPostReview
     let ciFailing = preCiChecked && preCiStatus === 'failing'
@@ -2616,7 +2638,7 @@ export async function publishWebhookJobOutputs(options: {
       || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
 
     let conclusion: 'cancelled' | 'failure' | 'action_required' | 'neutral' | 'success' = (options.status === 'cancelled' || revisionMovedDuringPublish)
-      ? 'cancelled'
+      ? stopped && !revisionMovedDuringPublish ? earlierBlocks ? 'action_required' : 'neutral' : 'cancelled'
       : (options.status === 'failed' || missingRequiredReview)
           ? 'failure'
           : (hasBlockingFindings || ciFailing || securityPassPending || !coverageAndRevisionVerified)
@@ -2662,7 +2684,7 @@ export async function publishWebhookJobOutputs(options: {
     const title = revisionMovedDuringPublish
       ? '⚪ Review superseded'
       : options.status === 'cancelled'
-        ? '⚪ Review cancelled'
+        ? stopped ? earlierBlocks ? '🟠 An earlier review found a problem' : '⚪ Not reviewed' : '⚪ Review cancelled'
         : options.status === 'failed'
           ? '🔴 Review failed'
           : missingRequiredReview
@@ -2700,7 +2722,8 @@ export async function publishWebhookJobOutputs(options: {
                         ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
                         : ciNotPassing
                           ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
-                          : options.message
+                          : stopped
+                            || options.message
                             || (published.length > 0
                               ? `Published ${published.length} GitHub output(s).`
                               : `Task finished with status ${options.status}.`)

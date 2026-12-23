@@ -1475,9 +1475,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   // A job that only reads gets no shell. Antigravity needs a home folder for each of these jobs, which an outer
   // sandbox does not give. Also honor any trustTiers declared by drivers.
   const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
-  /** True when the program would spend a login that this job may not use. The programs find no login in such a job, so only a key counts. */
-  const lacksPermission = (id: ConcreteAgentBackend, job: Parameters<typeof decideDaemonAccess>[0]): boolean =>
-    decideDaemonAccess(job, effectiveProfile)[providerCredential(id, env, true)]._tag === 'Refused'
+  const hasOwnSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
+  /** A program with a shell finds every login in a shared home folder, so a key does not help there. */
+  const hidesLogins = (job: JobSpec): boolean => hasOwnSandbox || resolveAgentTrustTier(job) === 'untrusted'
+  /** True when the program could spend a login that this job may not use. */
+  const lacksPermission = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
+    const access = decideDaemonAccess(job, effectiveProfile)
+    return id !== 'http' && access.planLogin._tag === 'Refused' && (!hidesLogins(job) || access[providerCredential(id, env, true)]._tag === 'Refused')
+  }
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
@@ -1490,9 +1495,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const lacksModel = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     if (id !== 'opencode')
       return false
-    const inSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
     const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
-    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !inSandbox) !== undefined
+    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !hasOwnSandbox) !== undefined
   }
 
   const orderedCandidateIds = (
@@ -1884,9 +1888,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             ...driverLimits.get(limited),
           }
         }
-        else if (planLogin._tag === 'Refused' && [...driverStatuses.values()].some(({ kind, ready }) => ready && (job.backend === 'auto' || job.backend === kind) && lacksPermission(kind, job))) {
+        else if (planLogin._tag === 'Refused' && candidates.some(({ kind }) => lacksPermission(kind, job))) {
           // Not a failure and not a clean review. The Action shows it as a neutral check.
-          finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}`)
+          const shell = hidesLogins(job) ? '' : ' A repair also needs a sandbox for each job, because its shell could open the login.'
+          finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}${shell}`)
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus('failed', refusals.codex())
@@ -2787,7 +2792,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ...(st?.detail !== undefined ? { detail: st.detail } : {}),
           cooldownRemainingSec,
           reviews: st?.trustTiers?.includes('untrusted') ?? true,
-          outsideChanges: !lacksPermission(id, { trustTier: 'untrusted' }),
+          outsideChanges: id === 'http' || providerCredential(id, env, true) !== 'planLogin',
         }
       })
     return {
