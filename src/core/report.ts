@@ -1,0 +1,78 @@
+import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
+import type { ReviewReport } from './render.ts'
+import type { StoredProblem } from './result.ts'
+import type { OpenFinding } from './settle.ts'
+import { indexDiffLines } from '../finding-scope.ts'
+import { isBlockingFinding } from '../presets/scoring.ts'
+import { splitDiffFiles } from '../review-diff.ts'
+import { isListedFollowUpFinding } from '../review-format.ts'
+import { fileToRead } from './warn.ts'
+
+type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
+
+export interface FinishedReview {
+  repository?: string
+  headSha?: string
+  review: Review
+  open: readonly OpenFinding[]
+  closed: readonly StoredProblem[]
+  suggestUpdate?: boolean
+  files: number
+  /** The whole change, before any limit cut it. */
+  diffText: string
+  partial?: ReviewReport['partial']
+  linesOnly?: boolean
+  checks?: 'passing' | 'failing' | 'pending' | 'missing' | 'unknown'
+  moved?: string
+}
+
+/** Turns a finished review into the few facts that a person needs. */
+export function buildReviewReport(input: FinishedReview): ReviewReport {
+  const { review, open, closed, diffText } = input
+  const lines = indexDiffLines(diffText)
+  const quoted = <T extends ReviewFindingProposal>(finding: T): T & { quote?: string } => {
+    const quote = finding.path && finding.line ? lines.get(finding.path)?.lines.find(line => line.kind !== 'removed' && line.newLine === finding.line)?.text.trim() : undefined
+    return quote ? { ...finding, quote } : finding
+  }
+  const listed = open.filter(isListedFollowUpFinding)
+  const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
+  const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
+  const doubt = doubtAbout(review, open.some(isBlockingFinding))
+  const change = describesChange(review.body) ? review.body.trim() : undefined
+  const read = fileToRead(diffText)
+  return {
+    ...(input.repository ? { repository: input.repository } : {}),
+    ...(input.headSha ? { headSha: input.headSha } : {}),
+    problems: open.filter(isBlockingFinding).map(quoted),
+    possible: listed.filter(serious).map(quoted),
+    notes: listed.filter(finding => !serious(finding)),
+    earlier: closed,
+    ...(input.suggestUpdate ? { suggestUpdate: true } : {}),
+    ...(read ? { read } : {}),
+    ...(doubt ? { doubt } : {}),
+    ...(change ? { change } : {}),
+    files: input.files,
+    ...(unreadable.length > 0 ? { unreadable } : {}),
+    ...(input.partial ? { partial: input.partial } : {}),
+    ...(input.linesOnly ? { linesOnly: true } : {}),
+    ...(input.checks === 'failing' ? { checksFailed: true } : {}),
+    ...(input.moved ? { moved: input.moved } : {}),
+  }
+}
+
+/** A person decides if a change is wanted. A tool must never tell a teammate that their work is worthless. */
+function doubtAbout(review: Review, hasProblems: boolean): string | undefined {
+  if (review.scopeFit === 'WrongPremise')
+    return 'It may solve the wrong problem.'
+  if (review.visionFit === 'Misaligned')
+    return 'It may not fit what this project is for.'
+  if (review.worth === 0 || review.value === 0)
+    return 'The reviewer saw no clear use for it.'
+  return review.event === 'REQUEST_CHANGES' && !hasProblems ? 'The reviewer asked for changes and named no problem.' : undefined
+}
+
+/** Some reviewers put their result here instead. The first line of the comment says that already. */
+function describesChange(body: string): boolean {
+  const result = /^(?:no|one|two|three|several|\d+)\b.*\b(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before merg(?:e|ing)|looks (?:good|clean|fine))\b/i
+  return body.trim() !== '' && !result.test(body.trim())
+}

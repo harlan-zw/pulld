@@ -1,0 +1,80 @@
+import type { SafeOutputProposal } from '../src/protocol.ts'
+import { describe, expect, it } from 'vitest'
+import { reviewOutcome } from '../src/core/render.ts'
+import { buildReviewReport } from '../src/core/report.ts'
+import { settleProblems } from '../src/core/settle.ts'
+import { findingFingerprint } from '../src/review-format.ts'
+
+type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
+const review: Review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'The export now runs in the background.', comments: [], findings: [], visionFit: 'Aligned', scopeFit: 'Focused', value: 60 }
+const problem = { summary: 'The token reaches the log', proof: 'login() passes it on.', severity: 'high' as const, confidence: 95, path: 'src/export.ts', line: 11 }
+const diffText = [
+  'diff --git a/src/export.ts b/src/export.ts',
+  '--- a/src/export.ts',
+  '+++ b/src/export.ts',
+  '@@ -10,1 +10,2 @@',
+  ' start()',
+  '+log(token)',
+  'diff --git a/logo.png b/logo.png',
+  'index 1..2',
+  'Binary files a/logo.png and b/logo.png differ',
+  '',
+].join('\n')
+const base = { review, open: [], closed: [], files: 2, diffText }
+
+describe('the report of a finished review', () => {
+  it('sorts findings by what a person has to do', () => {
+    const report = buildReviewReport({ ...base, open: [
+      { ...problem, id: '1' },
+      { ...problem, id: '2', summary: 'It may loop', confidence: 65 },
+      { ...problem, id: '3', summary: 'No test', severity: 'medium', confidence: 80 },
+      { ...problem, id: '4', summary: 'A typo', severity: 'low' },
+      { ...problem, id: '5', summary: 'A guess', severity: 'medium', confidence: 20 },
+    ] })
+    expect(report.problems.map(finding => finding.summary)).toEqual([problem.summary])
+    expect(report.possible.map(finding => finding.summary)).toEqual(['It may loop'])
+    expect(report.notes.map(finding => finding.summary)).toEqual(['No test'])
+    expect(report.problems[0]!.quote).toBe('log(token)')
+  })
+
+  it('names the file that no reviewer can read as text', () => {
+    expect(buildReviewReport(base)).toMatchObject({ unreadable: ['logo.png'], files: 2 })
+  })
+
+  it.each([
+    ['The export now runs in the background.', 'The export now runs in the background.'],
+    ['', undefined],
+    ['No blocking issues found.', undefined],
+    ['LGTM, clean change with no findings.', undefined],
+    ['Two problems need a fix before merge.', undefined],
+    ['Fixes a problem with large exports.', 'Fixes a problem with large exports.'],
+    ['The issue form asks for a version.', 'The issue form asks for a version.'],
+    ['No login is needed to export any more.', 'No login is needed to export any more.'],
+  ])('uses "%s" as the change only when it describes the change', (body, change) => {
+    expect(buildReviewReport({ ...base, review: { ...review, body } }).change).toBe(change)
+  })
+
+  it.each([
+    [{ visionFit: 'Misaligned' }, 'It may not fit what this project is for.'],
+    [{ scopeFit: 'WrongPremise' }, 'It may solve the wrong problem.'],
+    [{ value: 0 }, 'The reviewer saw no clear use for it.'],
+    [{ event: 'REQUEST_CHANGES' }, 'The reviewer asked for changes and named no problem.'],
+  ] as const)('asks a person to decide on %o', (extra, doubt) => {
+    const report = buildReviewReport({ ...base, review: { ...review, ...extra } })
+    expect(report.doubt).toBe(doubt)
+    expect(reviewOutcome(report)).toBe('look')
+  })
+
+  it('asks for nothing when checks still run, and says when one failed', () => {
+    expect(reviewOutcome(buildReviewReport({ ...base, checks: 'pending' }))).toBe('clear')
+    expect(buildReviewReport({ ...base, checks: 'failing' }).checksFailed).toBe(true)
+  })
+
+  it('marks an old problem that the reviewer could not judge', () => {
+    const id = findingFingerprint(problem)
+    const { open, closed } = settleProblems({ before: [{ id, ...problem, state: 'open' }], raised: [], checks: [{ id, answer: 'cannot tell' }] })
+    expect(buildReviewReport({ ...base, open, closed }).problems).toMatchObject([{ unconfirmed: true }])
+    const again = settleProblems({ before: [{ id, ...problem, state: 'open' }], raised: [problem], checks: [] })
+    expect(buildReviewReport({ ...base, ...again }).problems[0]!.unconfirmed).toBeUndefined()
+  })
+})
