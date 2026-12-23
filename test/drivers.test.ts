@@ -1,6 +1,6 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
-import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protocol.ts'
+import type { DaemonDriverStatus, JobEventPayload, JobSpec, SafeOutputType } from '../src/protocol.ts'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -918,43 +918,64 @@ describe('claude driver', () => {
       expect(aborted.error.message).toContain('cancelled')
   })
 
+  const toolCall = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/rate-limit.ts' } }] } }
+  const inHours = (hours: number) => Math.floor(Date.now() / 1000) + hours * 3600
+  const reviewWithClaude = async (messages: unknown[], options: { stderr?: string, exitCode?: number, allowedOutputs?: SafeOutputType[] } = {}) => {
+    const { spawn } = createMockSpawn([{ exitCode: options.exitCode ?? 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`), ...(options.stderr ? { stderr: options.stderr } : {}) }])
+    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: options.allowedOutputs ?? ['post_review'] }) })
+    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+    return result._tag === 'Err' ? result.error : undefined
+  }
+
   it.each([
     { after: 'nothing', allowedOutputs: ['post_review'], expected: 'Capacity' },
     { after: 'feedback', allowedOutputs: ['post_review', 'comment'], expected: 'Capacity' },
     { after: 'a tool call', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], expected: 'Capacity' },
     // A job that can write may have changed something. Never start it again.
     { after: 'a tool call', allowedOutputs: ['post_review', 'propose_patch'], expected: 'Permanent' },
   ] as const)('reports a Claude limit as $expected after $after with $allowedOutputs', async ({ after, allowedOutputs, expected }) => {
+    const resetsAt = inHours(5)
     const text = 'You have hit your weekly limit'
-    const messages = [
-      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1_798_000_000, rateLimitType: 'five_hour' } },
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: inHours(1), rateLimitType: 'five_hour' } },
       ...(after === 'feedback' ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
-      ...(after === 'a tool call' ? [{ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/index.ts' } }] } }] : []),
-      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_798_462_800, rateLimitType: 'seven_day' } },
+      ...(after === 'a tool call' ? [toolCall] : []),
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'seven_day' } },
       { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text }] } },
       { type: 'result', is_error: true, result: text, usage: { input_tokens: 12, output_tokens: 0 } },
-    ]
-    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: [...allowedOutputs] }) })
-    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
-    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: expected, usage: { inputTokens: 12 } } })
-    expect(result._tag === 'Err' && result.error.retryAt).toBe(expected === 'Capacity' ? '2026-12-28T13:00:00.000Z' : undefined)
+    ], { allowedOutputs: [...allowedOutputs] })
+    expect(error).toMatchObject({ _tag: expected, usage: { inputTokens: 12 } })
+    expect(error).toEqual(expected === 'Capacity'
+      ? expect.objectContaining({ limitConfirmed: true, retryAt: new Date(resetsAt * 1000).toISOString() })
+      : expect.not.objectContaining({ limitConfirmed: true }))
   })
 
   it.each([
-    ['a warning', { status: 'allowed_warning', resetsAt: 1_798_462_800 }],
-    ['no time', { status: 'rejected' }],
-    ['a time that is not a date', { status: 'rejected', resetsAt: 1e300 }],
-  ])('reports no reset time for %s', async (_name, info) => {
-    const messages = [
-      { type: 'rate_limit_event', rate_limit_info: info },
+    ['no time', undefined],
+    ['zero', 0],
+    ['a time that has passed', inHours(-1)],
+    ['milliseconds', inHours(5) * 1000],
+    ['a time after a billing month', inHours(24 * 60)],
+  ])('confirms a limit without a reset time for %s', async (_name, resetsAt) => {
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } },
       { type: 'result', is_error: true, result: 'You have hit your weekly limit' },
-    ]
-    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({})
-    const result = await createClaudeDriver({ spawn }).run(ctx)
-    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
-    expect(result._tag === 'Err' && result.error.retryAt).toBeUndefined()
+    ])
+    expect(error).toMatchObject({ _tag: 'Capacity', limitConfirmed: true })
+    expect(error?.retryAt).toBeUndefined()
+  })
+
+  it.each([
+    ['Node.js runs out of memory', [], 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n', 134],
+    ['the disk is full', [], 'Error: EDQUOT: disk quota exceeded, write\n', 1],
+    ['the budget of the operator is used up', [{ type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
+    ['the network drops beside a file about limits', [{ type: 'result', is_error: true, result: 'API Error: Connection error.' }], 'Error: ENOENT, open /workspace/src/rate-limit.ts\n', 1],
+    ['Claude went on after a warning', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } }, { type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }, { type: 'result', is_error: true, result: 'quota.ts failed' }], '', 1],
+  ])('never confirms a limit when %s', async (_name, messages, stderr, exitCode) => {
+    expect((await reviewWithClaude(messages, { stderr, exitCode }))?.limitConfirmed).toBeUndefined()
+    // After a tool call, only a confirmed limit may start the review again.
+    expect((await reviewWithClaude([toolCall, ...messages], { stderr, exitCode }))?._tag).not.toBe('Capacity')
   })
 
   it('classifies provider content-filter refusals as ContentPolicy without misclassifying network or flag errors', async () => {
@@ -1050,6 +1071,18 @@ describe('completed review messages', () => {
 })
 
 describe('codex driver', () => {
+  it.each([
+    ['the usage limit', { message: 'You’ve hit your usage limit. Upgrade to Pro, or try again in 3 hours.' }, '', true],
+    ['a limit code', { message: 'Rate limit reached.', code: 'rate_limit_exceeded' }, '', true],
+    ['a request that is too large', { message: 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', code: 'rate_limit_exceeded' }, '', undefined],
+    ['a network drop beside a file about limits', { message: 'stream disconnected before completion: network error' }, 'ERROR exec_command failed: sed src/rate-limit.ts\n', undefined],
+    ['a full context window', { message: 'Codex ran out of room. The input exceeded the token limit.' }, '', undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, error, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify({ type: 'turn.failed', error })}\n`], stderr }])
+    const result = await createCodexDriver({ spawn }).run(makeContext({}).ctx)
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('points sandbox authentication failures to the configured key instead of host login', async () => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stderr: '401 Unauthorized: invalid_api_key' }])
     const driver = createCodexDriver({ spawn, sandboxed: true, env: { OPENAI_API_KEY: 'fixture-only' } })

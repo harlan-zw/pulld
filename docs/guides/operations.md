@@ -47,9 +47,15 @@ These outputs leave the repository's approval and merge rules unchanged.
 
 ### When the plan limit is reached
 
-A plan limit never blocks a merge. The check is grey, the job passes and the comment shows the reset time when the provider reports one.
+A plan limit does not block a merge. The check is grey, the job passes and the comment shows the reset time when the provider reports one.
 The review still counts as unfinished: `review-status` is `incomplete` and `review-reason` is `provider_capacity`.
-Pulldemon turns off auto-merge if it turned it on for an earlier commit. If it cannot confirm that, the check fails.
+
+The check stays red, and the comment says why, when:
+
+- An earlier review found a problem that blocks the merge. The comment keeps that problem and adds a note.
+- `.pulld.yaml` sets `classifierMode: enforce`, or Pulldemon cannot read the policy.
+- The provider did not confirm the limit. A crash whose log mentions a limit is not a limit. A daemon from before this release cannot confirm one.
+- Auto-merge may still be on without a person behind it. Pulldemon turns off the auto-merge that it turned on itself.
 
 To block merges until a review finishes, add this job and require it in your branch rules.
 

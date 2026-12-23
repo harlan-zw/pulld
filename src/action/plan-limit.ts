@@ -1,7 +1,5 @@
 import type { GitHubRestHelper } from '../github.ts'
-import type { TrustedStateAuthorOptions } from '../publisher/types.ts'
 import { githubObject } from '../github-auth.ts'
-import { isReviewAuthor } from '../publisher/types.ts'
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
 
@@ -14,33 +12,50 @@ export function formatResetTime(retryAt: string | undefined, now: number = Date.
   return `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]} at ${date.toISOString().slice(11, 16)} UTC`
 }
 
-export type MergeHold = 'none' | 'auto_merge_unconfirmed'
+/** Why a limit still blocks the merge. Without a reason, the check is grey. */
+export type LimitBlock = 'unconfirmed' | 'earlier_problem' | 'unread_policy' | 'policy' | 'auto_merge'
+
+const BLOCK_REASON: Record<LimitBlock, string> = {
+  unconfirmed: 'The provider did not confirm the limit, so the check stays red.',
+  earlier_problem: 'An earlier review found a problem to fix before you merge. The check stays red until a new review finishes.',
+  unread_policy: 'Could not read the review policy of this repository, so the check stays red.',
+  policy: 'This repository requires a finished review (`classifierMode: enforce`), so the check stays red.',
+  auto_merge: 'Could not confirm that auto-merge is off. Turn it off before you merge.',
+}
 
 export interface PlanLimit {
-  hold: MergeHold
+  block: LimitBlock | undefined
   comment: string
   summary: string
-  /** Grey, so a limit never blocks a merge. Red only when an unreviewed commit could merge by itself. */
   conclusion: 'neutral' | 'failure'
 }
 
 /** Status readers use the first line of the comment, so the result name stays there. */
-export function describePlanLimit(options: { result: string, retryAt?: string | undefined, hold: MergeHold, now?: number }): PlanLimit {
+export function describePlanLimit(options: { result: string, retryAt?: string | undefined, block?: LimitBlock | undefined, now?: number }): PlanLimit {
+  const { block } = options
   const reset = formatResetTime(options.retryAt, options.now)
   const cause = 'The agent provider reached its usage limit.'
   const next = [
     ...(reset ? [`The limit resets on ${reset}.`] : []),
-    options.hold === 'none'
-      ? 'This limit does not block your merge.'
-      : 'Could not confirm that auto-merge is off. Turn it off before you merge.',
+    block ? BLOCK_REASON[block] : 'This limit does not block your merge.',
     `Request a new review after the ${reset ? 'reset' : 'limit resets'}.`,
   ].join(' ')
   return {
-    hold: options.hold,
-    comment: `⚪ **${options.result}** · ${cause}\n\n${next}`,
+    block,
+    comment: `${block ? '🔴' : '⚪'} **${options.result}** · ${cause}\n\n${next}`,
     summary: `${cause} ${next}`,
-    conclusion: options.hold === 'none' ? 'neutral' : 'failure',
+    conclusion: block ? 'failure' : 'neutral',
   }
+}
+
+const STATUS_LINE = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
+const NOTE_START = '<sub>The newest review stopped. '
+
+/** Shows the earlier review again, with its problems, and says under the result why there is no newer one. */
+export function noteOnEarlierReview(body: string, limit: PlanLimit): string {
+  const lines = body.split(/\r?\n/).filter(line => !line.startsWith(NOTE_START))
+  const status = lines.findIndex(line => STATUS_LINE.test(line))
+  return [...lines.slice(0, status + 1), `${NOTE_START}${limit.summary}</sub>`, ...lines.slice(status + 1)].join('\n')
 }
 
 const DISABLE_AUTO_MERGE = `mutation($pullRequestId: ID!) {
@@ -51,27 +66,31 @@ const DISABLE_AUTO_MERGE = `mutation($pullRequestId: ID!) {
 
 /**
  * A grey check satisfies a required check, so GitHub could merge a commit that nobody reviewed.
- * Turn off the auto-merge that Pulldemon turned on for an earlier commit. A person's choice stays.
+ * Turns off the auto-merge that Pulldemon turned on for an earlier commit. A person's choice stays.
+ * Returns false when auto-merge may still be on without a person behind it.
  */
 export async function stopOwnAutoMerge(options: {
   github: Pick<GitHubRestHelper, 'request'>
   repoPath: string
   prNumber: number
-  trust: TrustedStateAuthorOptions
-}): Promise<MergeHold> {
-  const { github, repoPath, prNumber, trust } = options
+  ownLogin: string | undefined
+}): Promise<boolean> {
+  const { github, repoPath, prNumber, ownLogin } = options
   const read = await github.request('read', `${repoPath}/pulls/${prNumber}`)
   const pr = read._tag === 'Ok' ? githubObject(read.value.data) : null
   if (!pr)
-    return 'auto_merge_unconfirmed'
+    return false
   const autoMerge = githubObject(pr.auto_merge)
-  if (!autoMerge || !isReviewAuthor({ user: autoMerge.enabled_by }, trust))
-    return 'none'
+  if (!autoMerge)
+    return true
+  const owner = githubObject(autoMerge.enabled_by)
+  if (!ownLogin || String(owner?.login).toLowerCase() !== ownLogin.toLowerCase())
+    return owner?.type === 'User'
   const disabled = await github.request('review', '/graphql', {
     method: 'POST',
     body: { query: DISABLE_AUTO_MERGE, variables: { pullRequestId: pr.node_id } },
   })
   const payload = disabled._tag === 'Ok' ? githubObject(disabled.value.data) : null
   const updated = githubObject(githubObject(githubObject(payload?.data)?.disablePullRequestAutoMerge)?.pullRequest)
-  return updated && !payload?.errors && updated.autoMergeRequest === null ? 'none' : 'auto_merge_unconfirmed'
+  return updated !== null && !payload?.errors && updated.autoMergeRequest === null
 }

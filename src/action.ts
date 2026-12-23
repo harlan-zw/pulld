@@ -34,7 +34,7 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
-import { describePlanLimit, stopOwnAutoMerge } from './action/plan-limit.ts'
+import { describePlanLimit, noteOnEarlierReview, stopOwnAutoMerge } from './action/plan-limit.ts'
 import { refreshReviewLabel } from './action/refresh-label.ts'
 import { createReviewLabels } from './action/review-labels.ts'
 import { readPullRequestStatus } from './action/review-status.ts'
@@ -188,6 +188,7 @@ import {
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
+  extractStatusHeadline,
   findingFingerprint,
   formatDismissedMarker,
   formatReviewFooter,
@@ -385,6 +386,8 @@ export interface ActionRunResult {
   status: JobTerminalStatus | 'neutral'
   neutralReason?: Exclude<ReviewCapacityReason, 'provider_capacity'> | 'relay_unconfigured' | 'no_op'
   failureReason?: 'provider_capacity'
+  /** The provider itself reported the limit. */
+  limitConfirmed?: true
   /** ISO time when the provider limit resets, when the provider reports one. */
   retryAt?: string
   deferredReason?: string
@@ -2848,7 +2851,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let model: string | undefined
   let terminalUsage: Usage | undefined
   let failureReason: ActionRunResult['failureReason']
-  let limitRetryAt: string | undefined
+  let limit: Pick<ActionRunResult, 'limitConfirmed' | 'retryAt'> = {}
+  let earlierBlockedReview: string | undefined
   const followUpUsage: FollowUpUsage = {}
   let reportedHarnessIssues: HarnessIssueProposal[] = []
 
@@ -2966,6 +2970,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       lastReviewedSha = extractReviewedSha(existingOverview.body)
       lastReviewedBaseRef = extractReviewedBaseRef(existingOverview.body)
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
+      if (isBlockingReviewHeadline(extractStatusHeadline(existingOverview.body)))
+        earlierBlockedReview = existingOverview.body
       priorRepairLineage = extractRepairLineage(existingOverview.body)
       if (hasRepairLineage(priorRepairLineage)) {
         effectiveContextJson = {
@@ -3142,7 +3148,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ? { retry: { reason, headSha: options.headSha, baseSha: verifiedPolicyBaseSha, baseRef: explicitPolicyBaseBranch } }
       : {}
 
-  const updateWorkingCommentStatus = async (statusText: string, reason?: ReviewCapacityReason): Promise<void> => {
+  const updateWorkingCommentStatus = async (statusText: string, reason?: ReviewCapacityReason, body?: string): Promise<void> => {
     if (workingCommentId === undefined || effectivePrNumber === undefined || workingRunMarker === undefined)
       return
     const commentPath = `${repoPath}/issues/comments/${workingCommentId}`
@@ -3156,7 +3162,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const currentBody = githubObject(current.value.data)?.body
     if (typeof currentBody !== 'string' || !currentBody.includes(workingRunMarker))
       return
-    const statusBody = renderWorkingStatusComment({
+    const statusBody = body ?? renderWorkingStatusComment({
       ...branding,
       prNumber: effectivePrNumber,
       statusText,
@@ -4533,7 +4539,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         progressProjector?.ingestEvent(event)
         terminalStatus = event.status
         failureReason = event.failureReason
-        limitRetryAt = event.retryAt
+        limit = { ...(event.limitConfirmed ? { limitConfirmed: true } : {}), ...(event.retryAt ? { retryAt: event.retryAt } : {}) }
         terminalMessage = event.message
         terminalUsage = event.usage
         log(`[pulld] system: Job completed with status "${event.status}"${event.message ? `: ${event.message}` : ''}.`)
@@ -4982,15 +4988,29 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let securityPassIncompleteReason: string | undefined
   let securityCapacityReason: ReviewCapacityReason | undefined
   let partialReview: PartialReview | undefined
-  // A plan limit says nothing about the change. It ends grey and never fails the job.
+  // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
   let planLimit: PlanLimit | undefined
-  const readPlanLimit = async (result: string, retryAt: string | undefined): Promise<PlanLimit> => {
-    const hold = !options.dryRun && effectivePrNumber !== undefined && allowedOutputs.includes('enable_auto_merge')
-      ? await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, trust: trustOptions })
-      : 'none'
-    if (hold !== 'none')
-      log('[pulld] system: Warning: could not confirm that auto-merge is off after a provider limit. The check fails.')
-    return describePlanLimit({ result, retryAt, hold })
+  const readOwnLogin = async (): Promise<string | undefined> => {
+    // The configured bot name is only a display name, so ask GitHub who we are.
+    if (derivedAppAuth) {
+      const app = await derivedAppAuth.identity(options.signal)
+      return app._tag === 'Ok' ? `${app.value.slug.replace(/\[bot\]$/i, '')}[bot]` : undefined
+    }
+    const user = await githubRest('read', '/user')
+    const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
+    return typeof login === 'string' ? login : 'github-actions[bot]'
+  }
+  const readPlanLimit = async (result: string, reported: typeof limit): Promise<PlanLimit> => {
+    const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
+      || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
+    const block = isBlockingReviewHeadline(previousHeadline)
+      ? 'earlier_problem'
+      : !reported.limitConfirmed
+          ? 'unconfirmed'
+          : basePolicyUnverifiedReason
+            ? 'unread_policy'
+            : repoConfig.classifierMode === 'enforce' ? 'policy' : merges ? undefined : 'auto_merge'
+    return describePlanLimit({ result, retryAt: reported.retryAt, block })
   }
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
@@ -5180,7 +5200,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
               provider_capacity: 'The agent provider reached its usage limit',
             }[reason]
             if (reason === 'provider_capacity')
-              planLimit = await readPlanLimit('Security pass incomplete', securityRes.value.retryAt)
+              planLimit = await readPlanLimit('Security pass incomplete', securityRes.value)
           }
           else {
             securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
@@ -5949,8 +5969,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
   else if (requiresReview && finalStatus === 'failed' && failureReason === 'provider_capacity') {
-    planLimit = await readPlanLimit('Review incomplete', limitRetryAt)
-    await cleanupPreFlightFailure(planLimit.comment, 'Review incomplete', planLimit.summary, planLimit.conclusion, failureReason)
+    planLimit = await readPlanLimit('Review incomplete', limit)
+    if (planLimit.block === 'earlier_problem') {
+      await updateWorkingCommentStatus(planLimit.comment, failureReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, planLimit))
+      await completeCheckRun('failure', 'Changes needed', planLimit.summary)
+      await reviewLabels?.set('pulld:blocked')
+    }
+    else {
+      await cleanupPreFlightFailure(planLimit.comment, 'Review incomplete', planLimit.summary, planLimit.conclusion, failureReason)
+    }
   }
   else {
     await cleanupPreFlightFailure(
@@ -5967,7 +5994,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     jobId: effectiveJobId,
     status: finalStatus,
     ...(failureReason ? { failureReason } : {}),
-    ...(limitRetryAt ? { retryAt: limitRetryAt } : {}),
+    ...limit,
     ...(backend ? { backend } : {}),
     ...(model ? { model } : {}),
     ...(terminalMessage ? { message: terminalMessage } : {}),
@@ -5985,7 +6012,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
     if (partialReview && overview)
-      await reviewLabels.set(overview.verdict === 'blocked' || overview.verdict === 'dismiss' ? 'pulld:blocked' : 'pulld:needs-review')
+      await reviewLabels.set(overview.verdict === 'blocked' || overview.verdict === 'dismiss' || planLimit?.block === 'earlier_problem' ? 'pulld:blocked' : 'pulld:needs-review')
     else if (trigger === 'pr_review' && overview?.id && verifiedReviewInputs && (!result.shouldFail || postReviewGovernance?.changesRequested))
       await reviewLabels.settle(overview.id, checkRunId)
     else

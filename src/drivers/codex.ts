@@ -137,8 +137,16 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined): Result<never, TaskFailure> {
+/** Reads only the error that Codex reports for the turn. A request that is too large fails again after any wait. */
+function isCodexLimit(message: string, code: unknown): boolean {
+  return /^You(?:['’]ve)? (?:hit|reached) your\b/.test(message)
+    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !/too large/i.test(message))
+}
+
+function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limitConfirmed)
+    return err({ _tag: 'Capacity', message: 'Codex reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Codex refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
@@ -366,6 +374,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     const assistantMessages: string[] = []
     let usage: Usage | undefined
     let isError = false
+    let limitConfirmed = false
     const errorLines: string[] = []
 
     const handleJsonlLine = (rawLine: string): void => {
@@ -427,6 +436,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
       if (parsed.type === 'turn.failed' || parsed.type === 'error') {
         isError = true
+        const failure = isPlainObject(parsed.error) ? parsed.error : parsed
+        limitConfirmed ||= isCodexLimit(typeof failure.message === 'string' ? failure.message.trim() : '', failure.code)
         if (typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
           errorLines.push(parsed.message.trim())
         }
@@ -564,7 +575,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyCodexFailure(diagnostic, usage, ctx.sandbox.wrapCommand ? keyName : undefined)
+      return classifyCodexFailure(diagnostic, usage, ctx.sandbox.wrapCommand ? keyName : undefined, limitConfirmed)
     }
 
     return finishAssistantTurn(ctx, {

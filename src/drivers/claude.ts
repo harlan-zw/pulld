@@ -104,22 +104,26 @@ function parseClaudeUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-/** Claude reports the reset time in Unix seconds. Only a rejected request says which limit was hit. */
-function parseLimitReset(info: unknown): string | undefined {
-  if (!isPlainObject(info) || info.status !== 'rejected' || !isNonNegativeInt(info.resetsAt))
+const MAX_LIMIT_WINDOW_MS = 40 * 24 * 60 * 60 * 1000
+
+/** Claude reports the reset time in Unix seconds. A time outside a billing month is a mistake, so nobody waits for it. */
+function parseLimitReset(resetsAt: unknown): string | undefined {
+  if (!isNonNegativeInt(resetsAt))
     return undefined
-  const reset = new Date(info.resetsAt * 1000)
-  return Number.isFinite(reset.getTime()) ? reset.toISOString() : undefined
+  const wait = resetsAt * 1000 - Date.now()
+  return wait > 0 && wait < MAX_LIMIT_WINDOW_MS ? new Date(resetsAt * 1000).toISOString() : undefined
 }
 
-function classifyClaudeFailure(diagnostic: string, usage?: Usage, retryAt?: string): Result<never, TaskFailure> {
+function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retryAt?: string }): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limit)
+    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...limit, limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Claude refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|\b401\b|\b403\b/i.test(diagnostic))
     return err({ _tag: 'Authorization', message: 'Claude authentication failed. Run claude auth login, then retry.', ...withUsage })
   if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|usage credits required|\b429\b/i.test(diagnostic))
-    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...(retryAt ? { retryAt } : {}), ...withUsage })
+    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...withUsage })
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
     return err({ _tag: 'Transient', message: 'Claude could not complete the request. Retry the run.', ...withUsage })
   if (/unknown (?:option|flag|model)|invalid (?:option|flag|model|argument)|unrecognized option|model.*(?:unavailable|not found|not exist)|unsupported.*(?:flag|option)/i.test(diagnostic))
@@ -221,7 +225,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let sessionId: string | undefined = resumeSessionId
     let resultText: string | undefined
     let usage: Usage | undefined
-    let limitReset: string | undefined
+    let limit: { retryAt?: string } | undefined
     let isError = false
     const assistantTextParts: string[] = []
     const textDeltas: string[] = []
@@ -246,7 +250,15 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         sessionId = parsed.session_id.trim()
 
       if (parsed.type === 'rate_limit_event') {
-        limitReset = parseLimitReset(parsed.rate_limit_info) ?? limitReset
+        const info = parsed.rate_limit_info
+        if (isPlainObject(info) && info.status === 'rejected') {
+          const retryAt = parseLimitReset(info.resetsAt)
+          limit = retryAt ? { retryAt } : {}
+        }
+        else {
+          // Claude carried on, for example with extra usage. A later failure has another cause.
+          limit = undefined
+        }
         return
       }
 
@@ -254,6 +266,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
+          limit ??= {}
           errorLines.push('Claude rate limit')
           return
         }
@@ -439,7 +452,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyClaudeFailure(diagnostic, usage, limitReset)
+      return classifyClaudeFailure(diagnostic, usage, limit)
     }
 
     return finishAssistantTurn(ctx, {
