@@ -1908,18 +1908,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
   const model = options.model ?? repoConfig.model
+  const reviewCommand = [
+    'npx pulldemon review',
+    options.target ?? (prNumber !== undefined && `--pr ${prNumber}`),
+    options.baseRef && `--base ${options.baseRef}`,
+    options.preset && `--preset ${options.preset}`,
+    options.post && '--post',
+  ].filter(Boolean).join(' ')
   const { selection } = await probeLocalReview({
     env,
     profile,
     access,
     platform,
-    reviewCommand: [
-      'npx pulldemon review',
-      options.target ?? (prNumber !== undefined && `--pr ${prNumber}`),
-      options.baseRef && `--base ${options.baseRef}`,
-      options.preset && `--preset ${options.preset}`,
-      options.post && '--post',
-    ].filter(Boolean).join(' '),
+    reviewCommand,
     sandboxed: sandbox.value !== 'none',
     requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
     ...(model !== undefined ? { model } : {}),
@@ -2114,7 +2115,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       if (turnResult.error._tag === 'Transient' && turnResult.error.message.endsWith('turn timed out.')) {
         return err({
           ...turnResult.error,
-          message: `The review stopped, because it took longer than ${jobSpec.limits.timeoutSec / 60} minutes.\n\nReview a smaller change, for example:\n  npx pulldemon review --base HEAD~1\n\nNo files changed.`,
+          message: `The review stopped, because it took longer than ${jobSpec.limits.timeoutSec / 60} minutes.\n\nReview fewer files at a time, or try again:\n  ${reviewCommand}\n\nNo files changed.`,
         })
       }
       if (turnResult.error._tag === 'Authorization' && loginFile) {

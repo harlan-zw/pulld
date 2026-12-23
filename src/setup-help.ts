@@ -1,6 +1,6 @@
 import type { Result } from './types.ts'
 import { execFile } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 import { claudeEnvironment } from './claude-environment.ts'
 import { readClaudeLoginState } from './claude-readiness.ts'
@@ -23,8 +23,9 @@ const INSTALL_BUBBLEWRAP = [
   ['apk', 'sudo apk add bubblewrap'],
 ] as const
 
-// Lets this one program create the namespaces that a sandbox needs. Other programs stay restricted.
-const ALLOW_IN_APPARMOR = String.raw`printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap && sudo systemctl reload apparmor`
+// Ubuntu has a profile for this program, but some versions do not turn it on.
+const ALLOW_IN_APPARMOR = 'sudo apt install apparmor-profiles && sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap && sudo systemctl reload apparmor'
+const APPARMOR_PROFILES = ['/etc/apparmor.d/bwrap', '/etc/apparmor.d/bwrap-userns-restrict']
 
 function readKernelSetting(name: string): string | undefined {
   try {
@@ -36,19 +37,24 @@ function readKernelSetting(name: string): string | undefined {
   }
 }
 
+const THIS_SYSTEM = { find: findProgram, exists: existsSync, readSetting: readKernelSetting }
+
 /** Tells a missing Bubblewrap from one that the system blocks. */
-export function explainMissingSandbox(platform: NodeJS.Platform, path: string | undefined, readSetting = readKernelSetting): SetupProblem {
+export function explainMissingSandbox(platform: NodeJS.Platform, path: string | undefined, system = THIS_SYSTEM): SetupProblem {
   if (platform === 'darwin')
     return { detail: 'The macOS sandbox does not start.', command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true' }
-  if (!findProgram('bwrap', path)) {
-    const install = INSTALL_BUBBLEWRAP.find(([manager]) => findProgram(manager, path))
+  const program = system.find('bwrap', path)
+  if (!program) {
+    const install = INSTALL_BUBBLEWRAP.find(([manager]) => system.find(manager, path))
     return { detail: 'Bubblewrap is not installed.', command: install?.[1] ?? 'sudo apt install bubblewrap' }
   }
-  if (readSetting('kernel/unprivileged_userns_clone') === '0')
+  if (system.readSetting('kernel/unprivileged_userns_clone') === '0')
     return { detail: 'Bubblewrap is installed, but a system setting blocks it.', command: 'sudo sysctl -w kernel.unprivileged_userns_clone=1' }
-  if (readSetting('user/max_user_namespaces') === '0')
+  if (system.readSetting('user/max_user_namespaces') === '0')
     return { detail: 'Bubblewrap is installed, but a system setting blocks it.', command: 'sudo sysctl -w user.max_user_namespaces=15000' }
-  if (readSetting('kernel/apparmor_restrict_unprivileged_userns') === '1')
+  // The profile names /usr/bin/bwrap only, so it cannot help a copy somewhere else.
+  const needsProfile = system.readSetting('kernel/apparmor_restrict_unprivileged_userns') === '1' && !APPARMOR_PROFILES.some(system.exists)
+  if (needsProfile && ['/usr/bin/bwrap', '/bin/bwrap'].includes(program))
     return { detail: 'Bubblewrap is installed, but AppArmor blocks it.', command: ALLOW_IN_APPARMOR }
   return { detail: 'Bubblewrap is installed, but it does not start. The next command shows why.', command: 'bwrap --ro-bind / / true' }
 }

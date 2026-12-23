@@ -49,8 +49,8 @@ ANSWER
 type Install = 'native' | 'npm' | 'nvm' | 'fnm'
 
 /** A home folder with a signed-in Claude Code, private files beside the login, and a checkout with edits. */
-async function signedIn(options: { install?: Install, login?: string | null, mode?: number } = {}) {
-  const home = await mkdtemp(join(tmpdir(), 'pulld-plan-login-'))
+async function signedIn(options: { install?: Install, login?: string | null, mode?: number, prefix?: string } = {}) {
+  const home = await mkdtemp(join(tmpdir(), options.prefix ?? 'pulld-plan-login-'))
   dirs.push(home)
   const put = async (path: string, content: string, mode = 0o600) => {
     await mkdir(dirname(join(home, path)), { recursive: true })
@@ -191,9 +191,30 @@ describe('a review on your own Claude login', () => {
     expect(selection).toMatchObject({ _tag: 'Ok', value: { id: 'claude' } })
   })
 
+  it.each<[string, (home: string) => Promise<Record<string, string>>, string]>([
+    ['local model', async () => ({ PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }), 'http'],
+    ['Codex key', async (home) => {
+      await writeFile(join(home, '.local/bin/codex'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+      return { OPENAI_API_KEY: 'test-key' }
+    }, 'codex'],
+  ])('never sends your code to Claude when the %s that you set up is not ready', async (_name, setUp, kind) => {
+    const { cwd, env, home, login } = await signedIn()
+    const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, ...await setUp(home) }, bwrapAvailable: true })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(`You set up ${kind}, but it is not ready.`) } })
+    expect(review).toMatchObject({ error: { message: expect.stringMatching(/To use your Claude login instead, run:\n {2}npx pulldemon review.* --driver claude\n/) } })
+    expect(await readFile(login, 'utf8')).toBe('fake login')
+  })
+
+  it('uses your Claude login when a key is there for something else', async () => {
+    const { env } = await signedIn()
+    const doctor = await runDoctor({ env: { ...env, OPENAI_API_KEY: 'test-key' }, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')?.detail).toContain('claude')
+  })
+
   it.each([
     ['nobody is signed in', { login: null }, 'claude auth login'],
-    ['other users can read the login', { mode: 0o644 }, 'chmod 600'],
+    ['other users can read the login', { mode: 0o644 }, 'chmod 600 /'],
+    ['other users can read the login in a folder with a space', { mode: 0o644, prefix: 'pulld plan login-' }, 'chmod 600 \'/'],
   ])('names the next command when %s', async (_name, options, command) => {
     const { cwd, env } = await signedIn(options)
     const review = await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })

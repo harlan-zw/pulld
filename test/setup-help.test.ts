@@ -1,3 +1,4 @@
+import type { SetupProblem } from '../src/setup-help.ts'
 import { execFileSync } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -85,6 +86,17 @@ describe('why Claude Code is not ready', () => {
     expect(await refusal({ unsafeNoSandbox: true })).toContain('Run this, then try again:\n  claude auth login')
   })
 
+  it('says what to do after a review that took too long', async () => {
+    const { refusal } = await machine(null)
+    const slow = {
+      id: 'claude' as const,
+      probe: async () => ({ kind: 'claude' as const, id: 'claude', ready: true }),
+      run: async () => ({ _tag: 'Err' as const, error: { _tag: 'Transient' as const, message: 'Claude turn timed out.' } }),
+      resume: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'unused' } }),
+    }
+    expect(await refusal({ drivers: [slow] })).toBe('The review stopped, because it took longer than 5 minutes.\n\nReview fewer files at a time, or try again:\n  npx pulldemon review --base main\n\nNo files changed.')
+  })
+
   it('keeps what you typed in the next command', async () => {
     const { refusal } = await machine(null)
     expect(await refusal({ preset: 'strict' })).toContain('    npx pulldemon review --base main --preset strict --driver http')
@@ -92,7 +104,11 @@ describe('why Claude Code is not ready', () => {
 })
 
 describe('why the sandbox is not ready', () => {
-  const settings = (values: Record<string, string>) => (name: string) => values[name]
+  const linux = (programs: Record<string, string>, settings: Record<string, string> = {}, files: string[] = []) => explainMissingSandbox('linux', undefined, {
+    find: name => programs[name],
+    readSetting: name => settings[name],
+    exists: file => files.includes(String(file)),
+  })
 
   it.each([
     ['apt-get', 'sudo apt install bubblewrap'],
@@ -100,21 +116,19 @@ describe('why the sandbox is not ready', () => {
     ['pacman', 'sudo pacman -S bubblewrap'],
     ['zypper', 'sudo zypper install bubblewrap'],
     ['apk', 'sudo apk add bubblewrap'],
-  ])('gives the install command for %s', async (manager, command) => {
-    const { bin } = await machine(null)
-    await writeFile(join(bin, manager), '', { mode: 0o755 })
-    expect(explainMissingSandbox('linux', bin, settings({}))).toMatchObject({ detail: 'Bubblewrap is not installed.', command })
+  ])('gives the install command for %s', (manager, command) => {
+    expect(linux({ [manager]: `/usr/bin/${manager}` })).toEqual({ detail: 'Bubblewrap is not installed.', command })
   })
 
-  it.each<[string, Record<string, string>, string]>([
-    ['AppArmor', { 'kernel/apparmor_restrict_unprivileged_userns': '1' }, '/etc/apparmor.d/bwrap'],
-    ['a Debian setting', { 'kernel/unprivileged_userns_clone': '0' }, 'sudo sysctl -w kernel.unprivileged_userns_clone=1'],
-    ['a limit of zero', { 'user/max_user_namespaces': '0' }, 'sudo sysctl -w user.max_user_namespaces=15000'],
-    ['something else', {}, 'bwrap --ro-bind / / true'],
-  ])('gives the command when %s blocks it', async (_name, values, command) => {
-    const { bin } = await machine(null)
-    await writeFile(join(bin, 'bwrap'), '', { mode: 0o755 })
-    const problem = explainMissingSandbox('linux', bin, settings(values))
+  const restricted = { 'kernel/apparmor_restrict_unprivileged_userns': '1' }
+  it.each<[string, SetupProblem, string]>([
+    ['AppArmor', linux({ bwrap: '/usr/bin/bwrap' }, restricted), '/usr/share/apparmor/extra-profiles/bwrap-userns-restrict'],
+    ['something else, while Ubuntu\'s profile is on', linux({ bwrap: '/usr/bin/bwrap' }, restricted, ['/etc/apparmor.d/bwrap-userns-restrict']), 'bwrap --ro-bind / / true'],
+    ['AppArmor, for a copy that no profile covers', linux({ bwrap: '/opt/bin/bwrap' }, restricted), 'bwrap --ro-bind / / true'],
+    ['a Debian setting', linux({ bwrap: '/usr/bin/bwrap' }, { 'kernel/unprivileged_userns_clone': '0' }), 'sudo sysctl -w kernel.unprivileged_userns_clone=1'],
+    ['a limit of zero', linux({ bwrap: '/usr/bin/bwrap' }, { 'user/max_user_namespaces': '0' }), 'sudo sysctl -w user.max_user_namespaces=15000'],
+    ['something else', linux({ bwrap: '/usr/bin/bwrap' }), 'bwrap --ro-bind / / true'],
+  ])('gives the command when %s blocks it', (_name, problem, command) => {
     expect(problem.detail).toContain('Bubblewrap is installed')
     expect(problem.command).toContain(command)
   })

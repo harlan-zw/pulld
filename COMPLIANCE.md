@@ -34,7 +34,8 @@ Claude Code uses the login that you already have. The review counts toward the l
 It never uses your login for a fork, in CI, or as root.
 A pull request from a teammate or a bot needs an API key or a local model.
 
-**When.** A model or an API key that you set up comes first. Pulldemon uses your Claude login when nothing else is ready, or when you name it with `--driver claude`.
+**When.** A model or an API key that you set up comes first. Pulldemon uses your Claude login only when you set up nothing else, or when you name it with `--driver claude`.
+If your model or key is not ready, the review stops. Your code never goes to Claude instead.
 
 **What enters the sandbox.** From your Claude folder, only the login file enters. Your settings and transcripts stay outside.
 The file is writable, because Claude Code saves a new login there when the old one expires.
