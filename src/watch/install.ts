@@ -9,7 +9,7 @@ import { readWatch } from '../watch.ts'
 import { createPullRequestPoller } from './github.ts'
 import { installWatchService, isWatchServiceInstalled, serviceEnvironment, uninstallWatchService, watchLogCommand } from './service.ts'
 import { watchPaths, writeWatchSettings } from './settings.ts'
-import { createReadyCheck, readRequestedSettings, runProgram } from './setup.ts'
+import { createReadyCheck, explainNotReady, readRequestedSettings, runProgram } from './setup.ts'
 import { AI_RULE } from './text.ts'
 
 const START_WAIT_MS = 15_000
@@ -39,7 +39,7 @@ async function checkBackground(options: InstallWatchOptions, repositories: strin
     return background
   const here = await createReadyCheck(options, profile.value)()
   return here._tag === 'Err'
-    ? refuse(`Not installed. ${here.error.detail} ${here.error.remedy}`)
+    ? refuse(`Not installed. ${explainNotReady(here.error)}`)
     : refuse('Not installed. Reviews work in this terminal only, because of a key or a setting in this terminal.\n\nA background service can\'t see those. Sign in to Claude Code with claude auth login, or keep this terminal open:\n  npx pulldemon watch')
 }
 
