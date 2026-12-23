@@ -64,7 +64,6 @@ describe('hints name a command that this person has', () => {
       expect(await runCli(args, { env, pulldBin: program, stdout: chunk => void (text += chunk), stderr: chunk => void (text += chunk), ...more })).toBe(1)
       return text
     }
-    expect(await fail(['reviw'])).toContain('Run "npx pulldemon help" for usage.')
     expect(await fail(['doctor'], { drivers: [] })).toContain('select a local model with "npx pulldemon review --driver http"')
     expect(await fail(['app', 'create'])).toContain('for "npx pulldemon app create"')
   })

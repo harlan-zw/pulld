@@ -1045,7 +1045,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     }
 
     default:
-      return err({ _tag: 'Configuration', message: `Unknown command: ${first}. Run "npx pulldemon help" for usage.` })
+      return err({ _tag: 'Configuration', message: `Unknown command: ${first}. Run "pulld help" for usage.` })
   }
 }
 
