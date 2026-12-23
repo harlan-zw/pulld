@@ -21,9 +21,17 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-const answer = (prNumber: number, { event = 'COMMENT', body = '', findings = '' } = {}) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"${event}","body":"${body}","comments":[],"findings":[${findings}]}]}\n\`\`\``
-const claudeReview = (result: string) => JSON.stringify({ type: 'result', result, usage: { input_tokens: 1, output_tokens: 1 } })
-const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7, { body: 'SEEN' }), usage: { input_tokens: 1, output_tokens: 1 } })
+const answer = (prNumber: number, body: string) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"${body}","comments":[],"findings":[]}]}\n\`\`\``
+/** What Claude Code's own review prints: its reviewer reads the patch and gives a list. */
+function claudeReview(problems: object[]) {
+  return [
+    { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-6', content: [{ type: 'tool_use', id: 'look_1', name: 'Read', input: { file_path: '.pulld-diff.patch' } }] } },
+    { type: 'user', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'tool_result', tool_use_id: 'look_1', content: 'diff --git a/app.ts b/app.ts' }] } },
+    { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-6', content: [{ type: 'text', text: JSON.stringify(problems) }] } },
+    { type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(problems), usage: { input_tokens: 1, output_tokens: 1 } },
+  ].map(event => JSON.stringify(event)).join('\n')
+}
+const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7, 'SEEN'), usage: { input_tokens: 1, output_tokens: 1 } })
 const pulldemonProgram = `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types "${cliEntry}" "$@"\n`
 
 async function writeProgram(path: string, text: string) {
@@ -82,9 +90,9 @@ async function machine() {
       await program(bin, name, 'project')
   }
   /** The programs that the person installed for the whole machine. */
-  const own = async (folder: string, names: string[], result = answer(1)) => {
+  const own = async (folder: string, names: string[], problems: object[] = []) => {
     const bodies: Record<string, string> = {
-      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; esac\ncat > /dev/null\ncat <<'REVIEW'\n${claudeReview(result)}\nREVIEW`,
+      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; --help) echo '--forward-subagent-text --include-hook-events'; exit 0;; esac\nread -r request\ncat <<'REVIEW'\n${claudeReview(problems)}\nREVIEW`,
       gh: 'echo "HTTP 404 Not Found" >&2; exit 1',
     }
     for (const name of names)
@@ -174,7 +182,7 @@ describe('the real command line', () => {
   it('says nothing about it after a review that found a problem', async () => {
     const { repo, home, project, own, npx } = await machine()
     await project(repo, ['codex'])
-    await own(join(home, '.local/bin'), ['claude'], answer(1, { event: 'REQUEST_CHANGES', findings: '{"severity":"P0","path":"app.ts","line":1,"title":"Wrong number","body":"It must stay 1."}' }))
+    await own(join(home, '.local/bin'), ['claude'], [{ file: 'app.ts', line: 1, summary: 'Wrong number. It must stay 1.', severity: 'important' }])
     const run = await npx(repo, ['review', '--driver', 'claude', '--unsafe-no-sandbox', '--json'])
     expect(JSON.parse(run.stdout)).toMatchObject({ status: 'reviewed', verdict: 'blocked' })
     expect(run.code).toBe(1)
