@@ -831,10 +831,11 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     expect(rendered).not.toContain('Dismissed blocking issue')
 
     // 1-click checkboxes render inside folded <details> and parse cleanly.
-    expect(rendered).toContain(`  - [ ] Fix <!-- pulld:action:fix:${fp1} -->`)
+    // Repairs are not proven yet, so no comment offers one.
+    expect(rendered).not.toContain('pulld:action:fix:')
     expect(rendered).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${fp1} -->`)
     expect(rendered).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${fp1} -->`)
-    expect(parseActionCheckboxes(rendered)).toHaveLength(9)
+    expect(parseActionCheckboxes(rendered)).toHaveLength(6)
     assertNoForbiddenDashes(rendered)
 
     // Simulate maintainer ticking "File issue" on followUp1 and reading finding details by fingerprint.

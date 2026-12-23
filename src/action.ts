@@ -5646,7 +5646,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
-        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
+        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
