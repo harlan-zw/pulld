@@ -7,7 +7,7 @@ const openFaq = ref<number | null>(0)
 const faqItems = [
   {
     q: 'What can my provider and the relay see?',
-    a: 'Local reviews send your diff and review context to your provider without using a relay. GitHub Actions encrypts snapshots before upload when PULLD_PUBLIC_KEY is set. A GitHub App relay can read webhook diffs.',
+    a: 'Local reviews send your diff and review context to your provider without using a relay. In GitHub Actions, PULLD_PUBLIC_KEY encrypts the repository snapshot, and the relay cannot read it. The relay can read the rest of the job: the prompt, log lines, findings and proposed patches, which contain code. A GitHub App relay can also read webhook diffs.',
   },
   {
     q: 'Are external fork pull requests safe to review?',
