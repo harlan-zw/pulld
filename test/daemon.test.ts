@@ -2619,9 +2619,9 @@ describe('startPulldDaemon', () => {
     ['a change from outside, with a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true, undefined],
     ['a change from outside, without a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, {}, undefined, undefined, 'This change is from outside, and this machine reviews outside changes only with an API key or a local model.'],
     ['a job of an older Action', { metadata: {} }, {}, undefined, undefined, 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.'],
-    ['a change when GitHub did not answer', { metadata: { changeFromInside: null, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say where this change comes from. Run the workflow again.'],
+    ['a change when GitHub did not answer', { metadata: { changeFromInside: null, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say where this change comes from. Run the review again.'],
     ['an account that the owner took off', { metadata: { changeFromInside: true, changeAuthors: ['ana', 'Helper[bot]'] } }, {}, undefined, undefined, 'This machine reviews changes from Helper[bot] only with an API key or a local model.'],
-    ['a change without its author, when the owner has a list', { metadata: { changeFromInside: true, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say who wrote this change, and this machine does not review the changes of everybody. Run the workflow again.'],
+    ['a change without its author, when the owner has a list', { metadata: { changeFromInside: true, changeAuthors: null } }, {}, undefined, undefined, 'GitHub did not say who wrote this change, and this machine does not review the changes of everybody. Run the review again.'],
     ['a repair for such an account, because its shell finds the login beside a key', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'], metadata: { changeFromInside: true, changeAuthors: ['helper[bot]'] } }, { CODEX_API_KEY: 'key', OPENAI_API_KEY: 'key' }, undefined, undefined, 'This machine reviews changes from helper[bot] only with an API key or a local model. A repair also needs a sandbox for each job, because its shell could open the login.'],
     ['a change from outside with a model of Codex, which has a shell', { model: 'gpt-5.5', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key' }, undefined, undefined, undefined],
   ] as const)('spends the plan login only on changes from people in the repository: %s', async (_name, job, keys, program, withoutLogin, reason) => {
@@ -2653,7 +2653,7 @@ describe('startPulldDaemon', () => {
       expect(runs).toEqual(program ? [{ program, withoutLogin }] : [])
       expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(program
         ? { status: 'succeeded' }
-        : reason ? { status: 'cancelled', message: `[pulld:deferred:outside_change] Not reviewed. ${reason}` } : { status: 'failed', message: expect.stringContaining('it runs in codex') })
+        : reason ? /too old|did not say/.test(reason) ? { status: 'failed', message: reason } : { status: 'cancelled', message: `[pulld:deferred:outside_change] Not reviewed. ${reason}` } : { status: 'failed', message: expect.stringContaining('it runs in codex') })
     }
     finally {
       await handle.stop()

@@ -1886,7 +1886,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
   const changeOrigin: ChangeOrigin = eventPayload
-    ? await readChangeOrigin({ event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, github: hasGitHubAuth ? githubHelper : undefined })
+    ? await readChangeOrigin({ eventName: normalizedEventName, event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, github: hasGitHubAuth ? githubHelper : undefined })
     // A follow-up run gets no event, so the first run says it.
     : {
         changeFromInside: typeof options.metadata?.changeFromInside === 'boolean' ? options.metadata.changeFromInside : null,
@@ -5087,7 +5087,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         published: [],
         shouldFail: stop?.block !== undefined,
       }
-      log(`[pulld] system: Job deferred (${deferredInfo.reason}): ${deferredInfo.summary}. Exiting neutrally.`)
+      log(`[pulld] system: ${stop ? stop.summary : `Job deferred (${deferredInfo.reason}): ${deferredInfo.summary}.`} ${stop?.block ? 'The check is red.' : 'Exiting neutrally.'}`)
       await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
       return ok(neutral)
     }

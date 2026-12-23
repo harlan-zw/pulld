@@ -67,7 +67,8 @@ The service works for everyone in your repositories, so it asks only where a cha
 | A fork, or someone outside the repository | No | Yes | Yes |
 
 Only people and apps that can push to the repository have a branch in it. That includes a bot such as Renovate.
-A comment counts for the person who wrote it, so a visitor's question on your pull request counts as one from outside.
+When someone asks in a comment, that person counts too. A visitor's question on your pull request counts as one from outside.
+Owners, members and collaborators are inside, and so is everyone who can push.
 To take an account off, add it to your own profile:
 
 ```yaml
@@ -78,7 +79,14 @@ planLoginNotFor: ['renovate[bot]']
 In the service, Claude Code and Antigravity always use your plan login, so they never work on changes from outside.
 For those, the service needs OpenCode with an API key, or a local model.
 Without one, the pull request says **Not reviewed** and why. The check is grey: it does not block the merge, and it does not count as a review.
-The check stays red when an earlier review found a problem, when `classifierMode` is `enforce`, or when auto-merge may still be on.
+The check stays red in these cases, because GitHub can merge after a grey check:
+
+- An earlier review found a problem, or GitHub did not say what it found.
+- Auto-merge may be on, and no person turned it on.
+- You use the Action, and `classifierMode` is `enforce`.
+
+When GitHub does not say where a change comes from, the check is red too. Run the review again.
 `pulldemon status` then shows `claude (ready, not for changes from outside)`.
 
-The Pulldemon Action says where a change comes from, from version 0.29.1. The service does not review with a plan login for an older one.
+The Pulldemon Action says where a change comes from, from version 0.29.1.
+With an older one, the service does not use your plan login. Without a key or a local model, the check is then red and asks you to update the Action.

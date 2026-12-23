@@ -67,7 +67,7 @@ import {
 import { createReviewBudget } from './review-budget.ts'
 import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
-import { decideDaemonAccess } from './trust.ts'
+import { decideDaemonAccess, UNKNOWN_ORIGIN } from './trust.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
@@ -1889,9 +1889,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
         }
         else if (planLogin._tag === 'Refused' && candidates.some(({ kind }) => lacksPermission(kind, job))) {
-          // Not a failure and not a clean review. The Action shows it as a neutral check.
+          const isUnknown = Object.values<string>(UNKNOWN_ORIGIN).includes(planLogin.reason)
           const shell = hidesLogins(job) ? '' : ' A repair also needs a sandbox for each job, because its shell could open the login.'
-          finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}${shell}`)
+          // A change from outside is not a failure and not a clean review, so the Action shows a grey check for it.
+          if (isUnknown)
+            finishWithStatus('failed', planLogin.reason)
+          else
+            finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}${shell}`)
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus('failed', refusals.codex())
