@@ -66,6 +66,12 @@ describe('redactSecrets', () => {
     expect(out).not.toContain('my_super_secret_client_value_123')
   })
 
+  it('finds a token inside a longer word', () => {
+    const token = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpM'
+    expect(redactSecrets(`www.eyJ-key-${token}-.x`)).toBe('www.[REDACTED_JWT]-.x')
+    expect(redactSecrets('x-access-token:a x-access-token:b:x-access-token:c@github.com')).toBe('x-access-token:a x-access-token:***@github.com')
+  })
+
   it('redacts host-specific privateDetails case-insensitively and ignores very short entries', () => {
     const input = 'Built on /home/harlan-private/work and host internal.lan.box (ok: foo)'
     const out = redactSecrets(input, {
