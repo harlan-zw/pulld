@@ -150,6 +150,7 @@ export interface CliDeps {
   serviceFs?: ServiceFs
   /** The file of Pulldemon that a background service starts. */
   pulldBin?: string
+  nodeBin?: string
   /** The path that the person started. */
   startedFrom?: string
   release?: OwnRelease
@@ -625,6 +626,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     ...(deps.exec ? { exec: deps.exec } : {}),
     ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
     ...(deps.pulldBin ? { pulldBin: deps.pulldBin } : {}),
+    ...(deps.nodeBin ? { nodeBin: deps.nodeBin } : {}),
   }
 
   if (args[0] === 'service') {
@@ -1089,7 +1091,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${plainJson(reviewRes.value)}\n`)
+        stdout(`${plainJson({ ...reviewRes.value, reading: undefined })}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
@@ -1114,7 +1116,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'AppCreate': {
       const relayUrl = command.relayUrl ?? env.PULLD_RELAY_URL
       if (!relayUrl)
-        return emitError({ _tag: 'Configuration', message: 'Missing relay URL for "pulld app create". Pass --relay <url> or set PULLD_RELAY_URL.' }, command.json)
+        return emitError({ _tag: 'Configuration', message: 'Missing relay URL for "npx pulldemon app create". Pass --relay <url> or set PULLD_RELAY_URL.' }, command.json)
 
       const appRes = await runGitHubAppCreate({
         relayUrl,

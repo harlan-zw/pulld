@@ -432,7 +432,7 @@ function rProv(s){
 }
 function rKey(s){
   if(s&&s.publicKey){pk.className='kb';pk.textContent=s.publicKey;bck.hidden=false}
-  else{pk.className='em';pk.textContent='No E2EE key found. Run pulld login to generate one.';bck.hidden=true}
+  else{pk.className='em';pk.textContent='No E2EE key found. Run npx pulldemon login to generate one.';bck.hidden=true}
 }
 bck.addEventListener('click',function(){var k=st.s&&st.s.publicKey;if(k&&navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(k).then(function(){bck.textContent='Copied';setTimeout(function(){bck.textContent='Copy key'},1500)}).catch(function(){})});
 function fJobs(l,f){return f==='review'||f==='patch'?l.filter(function(j){return String(j.lane).toLowerCase()===f}):f==='running'?l.filter(function(j){return String(j.status).toLowerCase()==='running'}):l}

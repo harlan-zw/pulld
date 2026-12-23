@@ -629,12 +629,12 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
         const code = parsedUrl.searchParams.get('code') ?? ''
         if (!constantTimeEquals(receivedState, state)) {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end('State mismatch. Run "pulld app create" again.')
+          res.end('State mismatch. Run "npx pulldemon app create" again.')
           return
         }
         if (!code) {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end('GitHub did not return a conversion code. Run "pulld app create" again.')
+          res.end('GitHub did not return a conversion code. Run "npx pulldemon app create" again.')
           return
         }
 
@@ -664,7 +664,7 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
     })
 
     const timer = setTimeout(() => {
-      finish(err({ _tag: 'Transient', message: 'Timed out waiting for GitHub callback. Run "pulld app create" again.' }))
+      finish(err({ _tag: 'Transient', message: 'Timed out waiting for GitHub callback. Run "npx pulldemon app create" again.' }))
     }, timeoutMs)
     timer.unref?.()
 
@@ -874,6 +874,8 @@ export function filterVisibleDriverStatuses(
   return statuses.filter(driver => driver.kind !== 'agy' || driver.ready || showAgy)
 }
 
+const MAC_LOGIN_NOTE = 'On a Mac, we have tested this with a test login only. If a real review works, or fails, please tell us: https://github.com/harlan-zw/pulld/issues'
+
 function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
   const sandbox = detectLocalSandbox({ platform, env })
   if (sandbox._tag === 'Err')
@@ -975,7 +977,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'drivers',
       label: 'Agent providers',
       ...(selection._tag === 'Ok'
-        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.` }
+        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.${selection.value.id === 'claude' && platform === 'darwin' ? ` ${MAC_LOGIN_NOTE}` : ''}` }
         : { status: 'fail', detail: selection.error.detail, remedy: selection.error.remedy }),
     })
   }
@@ -1007,7 +1009,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'relay',
       label: 'Relay health',
       status: 'skip',
-      detail: 'No relay URL set. Not required for local "pulld review".',
+      detail: 'No relay URL set. Not required for local "npx pulldemon review".',
       remedy: 'To check your relay, pass --relay <url> or set PULLD_RELAY_URL.',
     })
   }
