@@ -3375,7 +3375,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
       expect(res.value.shouldFail).toBe(true)
-      expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
+      expect(res.value.published.some(item => item.type === 'post_review')).toBe(!primary)
     }
     expect(jobCount).toBe(primary ? 1 : 2)
     expect(autoMergeAttempted).toBe(false)
@@ -3384,7 +3384,13 @@ describe('incomplete required security pass fails closed', () => {
     const title = primary ? 'Review incomplete' : 'Security pass incomplete'
     if (res._tag === 'Ok')
       expect(res.value.followUpUsage?.security?.blockingOutcome).toBe(primary ? undefined : 'incomplete')
-    expect(finalStatusComment).toContain(title)
+    if (primary) {
+      expect(finalStatusComment).toContain(title)
+    }
+    else {
+      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish: ')
+      expect(finalStatusComment).toContain('Previous blocker · Auth check bypassed on refresh token')
+    }
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(finalStatusComment).not.toContain('Ready')
     expect(completedCheckRuns.length).toBeGreaterThan(0)
@@ -3521,7 +3527,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
       expect(res.value.shouldFail).toBe(true)
-      expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
+      expect(res.value.published.some(item => item.type === 'post_review')).toBe(true)
     }
     expect(jobCount).toBe(2)
     expect(autoMergeAttempted).toBe(false)
@@ -3598,7 +3604,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(movedBaseRes._tag).toBe('Ok')
     if (movedBaseRes._tag === 'Ok') {
       expect(movedBaseRes.value.shouldFail).toBe(true)
-      expect(movedBaseRes.value.published.some(item => item.type === 'post_review')).toBe(false)
+      expect(movedBaseRes.value.published.some(item => item.type === 'post_review')).toBe(true)
     }
     expect(jobCount).toBe(2)
     expect(autoMergeAttempted).toBe(false)

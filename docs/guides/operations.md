@@ -22,6 +22,12 @@ Check `review-retryable` before requesting a new review on the latest commit.
 If either pass exhausts available agent provider capacity, the action reports `provider_capacity`.
 The check still fails. Wait for capacity before requesting a new review.
 
+A **partial review** did not cover the whole change. It happens when the diff is too large, or when the security pass cannot finish.
+The comment shows the findings and names each file that did not fit in the diff.
+Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
+A partial review never reads as Ready and never adds `pulld:ready`. Its check always fails.
+To get a complete review of a large change, split the pull request.
+
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
 An explicit change request can introduce a blocker without a finding. An advisory finding alone cannot.

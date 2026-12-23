@@ -363,6 +363,7 @@ describe('pulld action v1', () => {
     }
     expect(overview).toContain('src/math.ts')
     expect(overview).toContain('**Review**')
+    expect(overview.includes('**Partial review.**')).toBe(scenario === 'truncated diff')
     expect(/fork/i.test(overview)).toBe(isFork)
   })
 
@@ -414,13 +415,16 @@ describe('pulld action v1', () => {
     ['skipped', 'passed', null],
     ['new head', 'passed', 'working'],
     ['dry run', 'passed', 'ready'],
+    ['partial', 'passed', 'needs-review'],
+    ['partial with changes requested', 'passed', 'blocked'],
   ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
-    const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round'
-    const withApp = veto && ci !== 'without App'
+    const partial = scenario === 'partial' || scenario === 'partial with changes requested'
+    const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round' || scenario === 'partial with changes requested'
+    const withApp = (veto || partial) && ci !== 'without App'
     let checkConclusion: string | undefined
     let mergeSha = 'c'.repeat(40)
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
@@ -580,7 +584,7 @@ describe('pulld action v1', () => {
         repository: 'owner/repo',
         headSha: sha,
         reportReview: true,
-        metadata: { prDiff: '+updated' },
+        metadata: { prDiff: '+updated', prDiffTruncated: partial },
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
@@ -665,6 +669,15 @@ describe('pulld action v1', () => {
       if (withApp)
         expect(checkConclusion).toBe('failure')
       const outputs = reviewOutputs(await action)
+      if (partial) {
+        expect(await action).toMatchObject({ value: { shouldFail: true } })
+        expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
+        expect(writes).not.toContain('pulld:ready')
+        expect(overview).toContain('**Partial review.** The diff is too large to review in full.')
+        expect(overview).not.toContain('Ready')
+        // Without the reviewed commit, no later run can reuse this result or turn it ready.
+        expect(overview).not.toContain('pulld:reviewed-sha:')
+      }
       if (scenario === 'new head' || ci === 'head changed during write' || ci === 'base changed during write')
         expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'reviewed-sha': sha, 'review-reason': ci === 'base changed during write' ? 'base_changed' : 'head_changed', 'blocking-count': '' })
       if (scenario === 'changes requested')
@@ -3063,7 +3076,8 @@ describe('pulld action v1', () => {
     }
     expect(jobsPosted).toBe(0)
 
-    // Parent review requiring a dedicated security pass must also withhold approval/review when fallback diff is truncated
+    // The parent review still posts what it found. It names the file that it could not read, and it never reads as Ready.
+    let overview = ''
     const checkRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
     let parentJobsPosted = 0
     let parentLastJobId = ''
@@ -3085,6 +3099,12 @@ describe('pulld action v1', () => {
       }
       if (method === 'GET' && url.includes('/compare/'))
         return new Response('{}', { status: 404 })
+      if (method === 'POST' && url.endsWith('/issues/82/comments')) {
+        overview = (JSON.parse(String(init?.body)) as { body: string }).body
+        return Response.json({ id: 77 }, { status: 201 })
+      }
+      if (method === 'POST' && url.endsWith('/reviews'))
+        throw new Error('A partial review must not approve the pull request.')
       if (method === 'POST' && url.endsWith('/v1/jobs')) {
         const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
         parentLastJobId = body.id
@@ -3160,8 +3180,12 @@ describe('pulld action v1', () => {
     if (parentRes._tag === 'Ok') {
       expect(parentRes.value.shouldFail).toBe(true)
       expect(parentRes.value.diffTruncated).toBe(true)
-      expect(parentRes.value.published.some(item => item.type === 'post_review')).toBe(false)
+      expect(parentRes.value.published).toMatchObject([{ type: 'post_review', id: 77, verdict: 'delicate' }])
     }
+    expect(overview).toContain('**Partial review.** The diff is too large to review in full. Left out: `src/auth/login.ts`.')
+    expect(overview).toContain('Looks clean.')
+    expect(overview).not.toContain('Ready')
+    expect(overview).not.toContain('pulld:reviewed-sha:')
     expect(parentJobsPosted).toBe(1)
     expect(checkRuns.at(-1)?.conclusion).toBe('failure')
     expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
