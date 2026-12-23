@@ -1063,9 +1063,13 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
+      if (reviewRes.value.postError)
+        stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.
       if (stoppedBy)
         return stopExitCode(stoppedBy)
+      if (reviewRes.value.postError || reviewRes.value.keepsBlocker)
+        return 1
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
 
