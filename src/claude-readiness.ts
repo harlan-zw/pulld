@@ -1,6 +1,6 @@
 import type { JsonValue, Result } from './types.ts'
-import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
+import { execFile, spawn } from 'node:child_process'
+import { homedir, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { claudeEnvironment } from './claude-environment.ts'
 import { err, ok } from './types.ts'
@@ -29,6 +29,60 @@ function readLoggedIn(stdout: unknown): boolean | undefined {
   }
 }
 
+// Nothing listens on this address, so every request ends at once.
+const NOWHERE = 'http://127.0.0.1:9'
+
+/**
+ * For `claude auth status` only. It answers from the saved login, but with a network it also starts to renew an
+ * old one. Claude Code then ends without waiting for it: after 0.2 s in 2.1.292, and after 8.5 s in 2.1.357.
+ * The server made a new login by then and refuses the saved one, so the person is signed out everywhere.
+ */
+export function withoutNetwork<Env extends Record<string, string | undefined>>(env: Env): Env {
+  return {
+    ...env,
+    ...Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy'].map(name => [name, NOWHERE])),
+    NO_PROXY: '',
+    no_proxy: '',
+  }
+}
+
+// Claude Code gives up after 30 seconds by itself.
+const RENEWAL_WAIT_MS = 60_000
+
+/**
+ * Lets Claude Code renew an old login before a review needs it, outside the sandbox, where it can save the new one.
+ * `/cost` asks no model, and takes 0.2 to 0.4 s when the login is fresh. Claude waits for the new login there.
+ * Never stop it: the server refuses the old login by then. So it runs on its own, and `signal` ends only our waiting.
+ */
+export function renewClaudeLogin({ command = 'claude', env, signal }: { command?: string, env: NodeJS.ProcessEnv, signal?: AbortSignal }): Promise<void> {
+  if (signal?.aborted)
+    return Promise.resolve()
+  return new Promise((resolve) => {
+    // A process group of its own, so that Ctrl-C and a closed terminal do not reach it.
+    const child = spawn(command, ['--print', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', ''], {
+      env: claudeEnvironment(env),
+      cwd: tmpdir(),
+      detached: true,
+      stdio: ['pipe', 'ignore', 'ignore'],
+    })
+    const stopWaiting = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stopWaiting)
+      child.unref()
+      resolve()
+    }
+    const timer = setTimeout(stopWaiting, RENEWAL_WAIT_MS)
+    signal?.addEventListener('abort', stopWaiting, { once: true })
+    // The review itself names what is wrong with a Claude Code that cannot start.
+    child.once('error', stopWaiting)
+    child.once('exit', stopWaiting)
+    child.stdin.on('error', () => {
+      // It can end before it reads its input.
+    })
+    child.stdin.end('/cost')
+  })
+}
+
 /** Ask Claude Code if it is signed in, without starting a model turn or exposing account details. */
 export async function readClaudeLoginState(options: ClaudeAuthenticationOptions = {}): Promise<ClaudeLoginState> {
   const command = options.command ?? 'claude'
@@ -40,7 +94,7 @@ export async function readClaudeLoginState(options: ClaudeAuthenticationOptions 
     return 'InvalidOptions'
   }
   return execute(command, [...args, 'auth', 'status', '--json'], {
-    env: environment,
+    env: withoutNetwork(environment),
     cwd: environment.HOME ?? homedir(),
     encoding: 'utf8',
     timeout,

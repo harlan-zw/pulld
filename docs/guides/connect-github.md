@@ -42,7 +42,7 @@ PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
 On Linux, a review can use your Claude plan instead. Run `claude auth login`, and add nothing to the file.
-A repair cannot, because it has a shell. [Whose changes](whose-changes.md#in-the-background-service) your plan may review has its own rule.
+A repair cannot, because it has a shell. It needs Codex or OpenCode with an API key, or a local model. [Whose changes](whose-changes.md#in-the-background-service) your plan may review has its own rule.
 
 Install Pulldemon first, so that the service has a fixed copy.
 

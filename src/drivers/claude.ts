@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, symlink } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment, claudeLoginPath, claudeReviewFolders } from '../claude-environment.ts'
-import { checkClaudeAuthentication } from '../claude-readiness.ts'
+import { checkClaudeAuthentication, renewClaudeLogin } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
@@ -23,6 +23,7 @@ export interface ClaudeDriverOptions {
   env?: NodeJS.ProcessEnv
   spawn?: typeof spawn
   checkAuth?: typeof checkClaudeAuthentication
+  renewLogin?: typeof renewClaudeLogin
   checkGuard?: typeof checkPathGuard
 }
 
@@ -258,6 +259,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
   const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawn ?? spawn
   const checkAuth = options.checkAuth ?? checkClaudeAuthentication
+  const renewLogin = options.renewLogin ?? renewClaudeLogin
   const checkGuard = options.checkGuard ?? checkPathGuard
 
   const executeTurn = async (
@@ -315,7 +317,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const login = ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv)
     let own: ReturnType<typeof claudeReviewFolders> | undefined
     if (ctx.sandbox.closesFiles || ctx.sandbox.loginIsReadOnly) {
-      // This also renews a login that is too old, so the review does not have to.
+      // The review can only read the login, so renew one that is too old before it starts.
+      await renewLogin({ command: binary, env: baseEnv, signal: ctx.signal })
+      if (ctx.signal.aborted)
+        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
       const auth = await checkAuth({ command: binary, env: baseEnv })
       if (auth._tag === 'Err' && auth.error._tag === 'Authorization')
         return err({ _tag: 'Authorization', message: 'Claude authentication failed. Run claude auth login, then retry.' })
