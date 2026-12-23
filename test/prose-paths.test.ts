@@ -16,7 +16,6 @@ function changed(path: string, overrides: Partial<PullRequestFile> = {}): PullRe
 describe('which files count as text', () => {
   it.each([
     'README.md',
-    'docs/guide.mdx',
     'notes.txt',
     'LICENSE',
     'LICENCE',
@@ -40,6 +39,9 @@ describe('which files count as text', () => {
   })
 
   it.each([
+    'docs/guide.mdx',
+    'app/page.mdx',
+    'CHANGELOG.mdx',
     'license.ts',
     'LICENSE.ts',
     'LICENSE.TS',
@@ -68,7 +70,13 @@ describe('which files count as text', () => {
     expect(isProsePath(path)).toBe(false)
   })
 
-  it.each(['bin/license-check', 'scripts/changelog'])('%s is not text, because it can be a script', (path) => {
+  it.each([
+    'bin/license-check',
+    'bin/LICENSE-check',
+    'bin/LICENSE_server',
+    'bin/CHANGELOG-gen',
+    'scripts/changelog',
+  ])('%s is not text, because it can be a script', (path) => {
     expect(isProsePath(path)).toBe(false)
   })
 
@@ -80,6 +88,9 @@ describe('which files count as text', () => {
     'services/api/requirements/base.txt',
     'pip-constraints.txt',
     'CMakeLists.txt',
+    'meson_options.txt',
+    'conanfile.txt',
+    'libs/core/conanfile.txt',
   ])('%s is not text, because it is build config', (path) => {
     expect(isProsePath(path)).toBe(false)
   })

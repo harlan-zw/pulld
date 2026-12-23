@@ -67,15 +67,16 @@ export interface MergeRiskFloorResult {
 
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 const LOCKFILE_PATH = /(?:^|\/)(?:pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|composer\.lock|Gemfile\.lock|poetry\.lock|uv\.lock)$/i
-const TEXT_EXTENSION = /\.(?:md|mdx|txt)$/i
+/** `.mdx` is missing on purpose. It imports and runs code. */
+const TEXT_EXTENSION = /\.(?:md|txt)$/i
 /**
  * A license or changelog without a text extension, such as `LICENSE-MIT` or `COPYING.LESSER`.
- * The list is closed on purpose: `license.ts` is code, and `bin/license-check` can be a script.
+ * The list is closed on purpose: `license.ts` is code, and `bin/LICENSE-check` can be a script.
  * An unknown ending counts as code, because text skips the security pass and can merge without a test.
  */
-const LICENSE_OR_CHANGELOG = /(?:^|\/)(?:LICEN[CS]E|COPYING|CHANGELOG)(?:[-_][\w-]+)?(?:\.\d+)*(?:\.(?:rst|adoc|APACHE|BSD|ISC|LESSER|LIB|MIT))?$/
+const LICENSE_OR_CHANGELOG = /(?:^|\/)(?:LICEN[CS]E|COPYING|CHANGELOG)(?:[-_][A-Z\d][A-Z\d_-]*)?(?:\.\d+)*(?:\.(?:rst|adoc|APACHE|BSD|ISC|LESSER|LIB|MIT))?$/
 /** Text files that a build tool reads. */
-const BUILD_CONFIG_TXT = /(?:^|\/)(?:[^/]*(?:requirements|constraints)[^/]*|requirements\/(?:[^/]+\/)*[^/]+|CMakeLists)\.txt$/i
+const BUILD_CONFIG_TXT = /(?:^|\/)(?:[^/]*(?:requirements|constraints)[^/]*|requirements\/(?:[^/]+\/)*[^/]+|CMakeLists|meson_options|conanfile)\.txt$/i
 
 export function isTestFilePath(path: string): boolean {
   return TEST_PATH.test(path)
