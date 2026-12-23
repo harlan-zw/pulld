@@ -77,6 +77,8 @@ export interface DaemonProfile {
   allowKeyFor?: KeyScope[]
   /** Accounts whose changes the daemon never reviews with a plan login, although they can push to the repository. */
   planLoginNotFor?: string[]
+  /** Lets a plan login review a change from outside after a maintainer labels that commit. Off by default. */
+  planLoginForLabeledChanges?: boolean
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
   /** Optional host machine operating mode (`laptop` or `server`). */
@@ -318,6 +320,7 @@ export function mergeDaemonProfile(base: DaemonProfile, override?: Partial<Daemo
     ...(base.mineOnPublicRepos !== undefined ? { mineOnPublicRepos: base.mineOnPublicRepos } : {}),
     ...(base.allowKeyFor !== undefined ? { allowKeyFor: base.allowKeyFor } : {}),
     ...(base.planLoginNotFor !== undefined ? { planLoginNotFor: base.planLoginNotFor } : {}),
+    ...(base.planLoginForLabeledChanges !== undefined ? { planLoginForLabeledChanges: base.planLoginForLabeledChanges } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),
@@ -480,6 +483,8 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     return mine
   if (raw.mineOnPublicRepos !== undefined && typeof raw.mineOnPublicRepos !== 'boolean')
     return err({ _tag: 'Configuration', message: 'mineOnPublicRepos must be true or false.' })
+  if (raw.planLoginForLabeledChanges !== undefined && typeof raw.planLoginForLabeledChanges !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'planLoginForLabeledChanges must be true or false.' })
   const planLoginNotFor = readStringArrayField(raw.planLoginNotFor, 'planLoginNotFor')
   if (planLoginNotFor._tag === 'Err')
     return planLoginNotFor
@@ -638,6 +643,7 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     ...(raw.mineOnPublicRepos !== undefined ? { mineOnPublicRepos: raw.mineOnPublicRepos } : {}),
     ...(raw.allowKeyFor !== undefined ? { allowKeyFor: allowKeyFor.value as KeyScope[] } : {}),
     ...(raw.planLoginNotFor !== undefined ? { planLoginNotFor: planLoginNotFor.value } : {}),
+    ...(raw.planLoginForLabeledChanges !== undefined ? { planLoginForLabeledChanges: raw.planLoginForLabeledChanges } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),

@@ -120,6 +120,7 @@ import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
+import { findLabelPerson } from './label-person.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
 import { takePartialMark } from './partial-review.ts'
@@ -1887,13 +1888,32 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   // Only people and apps that can push to the repository have a branch in it.
   const payloadHeadRepository = githubObject(githubObject(payloadPr?.head)?.repo)?.full_name
   const payloadAuthor = githubObject((payloadPr ?? resolvedCheckRunPr ?? (isPayloadPrComment ? payloadIssue : undefined))?.user)?.login
+  /**
+   * The commit that a maintainer labeled for a review. GitHub's own event names the head at that moment, so a later push
+   * never counts. The API then says who set the label. The date of a commit proves nothing, because its author chooses it.
+   */
+  const readLabeledHead = async (): Promise<string | null> => {
+    const head = githubObject(payloadPr?.head)?.sha
+    const label = githubObject(eventPayload?.label)?.name
+    if (eventAction !== 'labeled' || label !== REVIEW_TRIGGER_LABEL || head !== options.headSha || effectivePrNumber === undefined || !hasGitHubAuth)
+      return null
+    const person = await findLabelPerson({ github: githubHelper, repoPath, number: effectivePrNumber, label })
+    if (person._tag === 'Err')
+      log(`[pulld] system: Warning: GitHub did not say who set the label ${label}: ${person.error.message}`)
+    return person._tag === 'Ok' && person.value !== undefined && person.value === githubObject(eventPayload?.sender)?.login ? options.headSha : null
+  }
   const changeOrigin: JsonObject = eventPayload
     ? {
         headInRepository: !isExternalFork && typeof payloadHeadRepository === 'string' && payloadHeadRepository.toLowerCase() === options.repository.toLowerCase(),
         changeAuthor: typeof payloadAuthor === 'string' ? payloadAuthor : null,
+        labeledHeadSha: await readLabeledHead(),
       }
     // A follow-up run gets no event, so the first run says it.
-    : { headInRepository: options.metadata?.headInRepository === true, changeAuthor: options.metadata?.changeAuthor ?? null }
+    : {
+        headInRepository: options.metadata?.headInRepository === true,
+        changeAuthor: options.metadata?.changeAuthor ?? null,
+        labeledHeadSha: options.metadata?.labeledHeadSha ?? null,
+      }
   // Outside text never reaches an agent that can write.
   let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
@@ -5490,6 +5510,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         })
       : undefined
 
+    // A bot can label its own pull request, so this label counts only when a person with write access set it.
+    const mergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
+    let countedLabels = effectivePrLabels
+    if (repoConfig.autoMerge === false && effectivePrNumber !== undefined && hasAutoMergeOptInLabel(effectivePrLabels, mergeLabel)) {
+      const person = await findLabelPerson({ github: githubHelper, repoPath, number: effectivePrNumber, label: mergeLabel })
+      if (person._tag === 'Err' || person.value === undefined) {
+        countedLabels = effectivePrLabels.filter(label => label.trim().toLowerCase() !== mergeLabel.trim().toLowerCase())
+        log(`[pulld] system: The label ${mergeLabel} does not count. ${person._tag === 'Err' ? `GitHub did not say who set it: ${person.error.message}` : 'No person with write access set it.'}`)
+      }
+    }
     const decided = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
@@ -5500,7 +5530,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       repoConfig,
       ciStatus: effectiveCiStatus,
       requiredChecksEnforced: effectiveRequiredChecksEnforced,
-      ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
+      ...(effectivePrLabels.length > 0 ? { prLabels: countedLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
       ...(postReviewClassifierDecision ? { classifierDecision: postReviewClassifierDecision } : {}),

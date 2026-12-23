@@ -167,7 +167,15 @@ export function decideProviderAccess({ change, person, machine }: {
   }
 }
 
-type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'prNumber'> }
+type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'prNumber' | 'headSha'> }
+
+/** The owner's own settings, from the profile on the machine. No repository can change them. */
+export interface DaemonLoginSettings {
+  /** Accounts whose changes count as ones from outside. */
+  planLoginNotFor?: readonly string[]
+  /** True when a label from a maintainer lets the plan login review that one commit from outside. */
+  planLoginForLabeledChanges?: boolean
+}
 
 /**
  * True when only people and apps that can push to the repository wrote this. A trusted job never comes from a fork.
@@ -183,15 +191,16 @@ function isFromInside({ trustTier, metadata, repo }: DaemonJob, notFor: readonly
   return typeof author === 'string' && !notFor.some(login => login.toLowerCase() === author.toLowerCase())
 }
 
-/**
- * Which credentials of its owner the daemon may spend on this job.
- * `planLoginNotFor` comes from the profile on the machine. No repository can change it.
- */
-export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [] }: { planLoginNotFor?: readonly string[] }): ProviderAccess {
+/** Which credentials of its owner the daemon may spend on this job. */
+export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [], planLoginForLabeledChanges = false }: DaemonLoginSettings): ProviderAccess {
+  // The label counts for the commit that had it, and for no other one.
+  const isLabeled = planLoginForLabeledChanges && job.repo?.headSha !== undefined && job.metadata?.labeledHeadSha === job.repo.headSha
   return {
-    planLogin: isFromInside(job, planLoginNotFor)
+    planLogin: isLabeled || isFromInside(job, planLoginNotFor)
       ? ALLOWED
-      : refuse('This change is from outside, and this machine reviews outside changes only with an API key or a local model.'),
+      : refuse(planLoginForLabeledChanges
+          ? 'This change is from outside. A maintainer can add the label pulld:review again to have this commit reviewed.'
+          : 'This change is from outside, and this machine reviews outside changes only with an API key or a local model.'),
     apiKey: ALLOWED,
     localModel: ALLOWED,
   }
