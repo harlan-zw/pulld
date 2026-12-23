@@ -8,7 +8,7 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
-import { downloadCommit } from '../src/commit-download.ts'
+import { downloadCommit, findCommitInCheckout } from '../src/commit-download.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
 import { readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
@@ -361,6 +361,14 @@ describe('a review that the person stops', () => {
     expect(child.exitCode ?? child.signalCode).toBeNull()
     child.kill('SIGINT')
     expect(await ended).toEqual({ code: null, signal: 'SIGINT' })
+  })
+})
+
+describe('findCommitInCheckout', () => {
+  it('opens no folder that Git would only guess is a repository', async () => {
+    const folder = join(github.root, 'guessed')
+    expect(await downloadCommit({ url: 'https://github.com/acme/app.git', sha: github.headSha, gitDir: folder })).toMatchObject({ _tag: 'Ok' })
+    expect(await findCommitInCheckout(folder, github.headSha)).toBeUndefined()
   })
 })
 

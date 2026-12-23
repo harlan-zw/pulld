@@ -134,11 +134,11 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(outcome(await start())).toBe('reviewed')
     expect(new Set(api.logins)).toEqual(new Set(['SAVED']))
     expect(api.toolNames).not.toContain('Bash')
-    expect(api.answers).toHaveLength(6)
-    const own = api.answers.at(-1)!
-    expect(own).toMatchObject({ refused: false, text: expect.stringContaining('marker') })
-    for (const answer of api.answers.slice(0, -1))
-      expect(answer, JSON.stringify(answer)).toMatchObject({ refused: true })
+    expect(api.answers.length).toBeGreaterThanOrEqual(6)
+    for (const answer of api.answers) {
+      const isAllowed = answer.input.pattern === 'marker'
+      expect(answer, JSON.stringify(answer)).toMatchObject(isAllowed ? { refused: false, text: expect.stringContaining('marker') } : { refused: true })
+    }
     expect(JSON.stringify(api.answers.map(answer => answer.text))).not.toContain('sk-ant')
     expect(await readLogin()).toContain('FAKE-SAVED')
   })

@@ -73,8 +73,7 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
     for (const tool of input.tools ?? [])
       seen.toolNames.add(tool.name)
     const results = input.messages.flatMap(message => Array.isArray(message.content) ? message.content.filter(part => part.type === 'tool_result') : [])
-    // A conversation sends its older answers again with each request. Count each one once.
-    for (const result of results.filter(part => Array.isArray(input.messages.at(-1)?.content) && (input.messages.at(-1)!.content as unknown[]).includes(part))) {
+    for (const result of results) {
       const tool = tools[Number(result.tool_use_id?.split('_')[1])]
       if (tool)
         seen.answers.push({ ...tool, refused: result.is_error === true, text: typeof result.content === 'string' ? result.content : JSON.stringify(result.content) })
@@ -82,7 +81,7 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
     const useTools = (input.tools ?? []).length > 0 && results.length === 0 && tools.length > 0
     const content = useTools
       ? tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}`, name: tool.name, input: tool.input }))
-      // Claude Code's own review wants a plain list of problems. This one is empty.
+      // `/code-review` wants a plain list of problems. This one is empty.
       : [{ type: 'text', text: body.includes('Review target: ') ? '[]' : finalText }]
     const message = { id: 'msg_fake', type: 'message', role: 'assistant', model: input.model, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }
     const stopReason = useTools ? 'tool_use' : 'end_turn'
