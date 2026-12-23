@@ -31,7 +31,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
@@ -466,9 +466,14 @@ export interface DetectSandboxBackendOptions {
   requiredBinaries?: readonly string[]
 }
 
+/** macOS keeps this program in one place. */
+const SEATBELT_PROGRAM = '/usr/bin/sandbox-exec'
+
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
-    execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
+    // Other programs can call this without the command line, so leave out relative folders here too.
+    const PATH = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter) || '/usr/bin:/bin'
+    execFileSync(command, args, { stdio: 'ignore', timeout: 2000, env: { ...process.env, PATH } })
     return true
   }
   catch {
@@ -514,7 +519,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
       })
     }
-    if (probe('sandbox-exec', seatbeltProbeArgs()))
+    if (probe(SEATBELT_PROGRAM, seatbeltProbeArgs()))
       return ok('seatbelt')
     return err({
       _tag: 'Configuration',
@@ -559,7 +564,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
     return ok('bwrap')
 
-  if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
+  if (platform === 'darwin' && probe(SEATBELT_PROGRAM, seatbeltProbeArgs()))
     return ok('seatbelt')
 
   if (outerSandbox || unsafeNoSandbox)
@@ -1285,7 +1290,7 @@ export function buildSeatbeltCommand(
     ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir), CLAUDE_CODE_TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
-    command: 'sandbox-exec',
+    command: SEATBELT_PROGRAM,
     args: ['-f', resolve(profilePath), command, ...args],
     env: nextEnv,
   }
