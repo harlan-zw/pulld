@@ -1,5 +1,6 @@
 import type { Problems } from '../plugins/pulldemon/skills/left/pr.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -483,6 +484,14 @@ describe('bench', () => {
     expect(score({}).status).toBe(1)
   })
 
+  it('says when an answer used other rules than the ones that ship', () => {
+    const rules = execFileSync('git', ['hash-object', 'plugins/pulldemon/skills/left/SKILL.md'], { encoding: 'utf8' }).slice(0, 12)
+    const answer = '**1 still there** at x\n\n**Still there**\n1. A use in Markdown.\n'
+    const { text } = score({ 'page-logos.new.md': `<!-- rules: ${rules}, model: a -->\n${answer}`, 'page-logos.old.md': `<!-- rules: 000000000000, model: a -->\n${answer}` })
+    expect(text).toMatch(/page-logos\.new\.md.*current rules/)
+    expect(text).toMatch(/page-logos\.old\.md.*OLDER RULES/)
+  })
+
   it('scores the saved answers', () => {
     const result = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', bench, 'score'], { encoding: 'utf8' })
     expect(result.status).toBe(0)
@@ -491,6 +500,19 @@ describe('bench', () => {
 })
 
 describe('install', () => {
+  // Claude Code gives people an update only when the version changes.
+  it('has a new version when a file of the plugin changes', () => {
+    const { version } = JSON.parse(readFileSync('plugins/pulldemon/.claude-plugin/plugin.json', 'utf8')) as { version: string }
+    const hash = createHash('sha256')
+    for (const path of (readdirSync('plugins/pulldemon', { recursive: true }) as string[]).sort()) {
+      if (statSync(join('plugins/pulldemon', path)).isFile())
+        hash.update(`${path}\0`).update(readFileSync(join('plugins/pulldemon', path)))
+    }
+    const files = hash.digest('hex').slice(0, 16)
+    const released = JSON.parse(readFileSync('test/fixtures/left/versions.json', 'utf8')) as Record<string, string>
+    expect(released[version], `The plugin changed. Raise "version" in plugin.json, then add that version with "${files}" to test/fixtures/left/versions.json. Never change an entry that people have.`).toBe(files)
+  })
+
   it('lists the plugin under the name in its manifest, with the script the command runs', () => {
     const market = JSON.parse(readFileSync('.claude-plugin/marketplace.json', 'utf8')) as { name: string, plugins: { name: string, source: string }[] }
     const listed = market.plugins.find(plugin => plugin.name === 'pulldemon')!

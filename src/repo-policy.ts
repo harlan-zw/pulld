@@ -367,7 +367,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
 
   const outsideAuthors = parseOutsideAuthors(raw.outsideAuthors)
   if (raw.outsideAuthors !== undefined && outsideAuthors === undefined)
-    return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins.'))
+    return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins. An app account ends with [bot].'))
 
   let licenseKey: string | undefined
   if (raw.licenseKey !== undefined) {

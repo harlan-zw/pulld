@@ -6,7 +6,7 @@ import type { MergeRiskPolicy } from '../presets/merge-risk.ts'
 import type { ReviewPolicy } from '../presets/policy.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { HarnessIssueCategory, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
-import type { ObserveShadowMarkerState, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown, ReviewVerdict } from '../review-format.ts'
+import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown, ReviewVerdict } from '../review-format.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { normalizeStateKey } from '../protocol.ts'
@@ -91,6 +91,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   hasBinaryFiles?: boolean
   /** Omit the `pulld:reviewed-sha` marker from overview comments when base policy was unverified. */
   omitReviewedShaMarker?: boolean
+  /** The review did not cover the whole change. It never approves, and it never closes an earlier thread as fixed. */
+  partial?: PartialReview
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch
