@@ -19,7 +19,7 @@ import {
 } from '../src/review-format.ts'
 import workflowNames from './fixtures/workflow-names.json' with { type: 'json' }
 
-interface Entry { required?: boolean, default?: unknown }
+interface Entry { required?: boolean }
 type Entries = Record<string, Entry | null> | undefined
 interface Callable { inputs?: Entries, outputs?: Entries, secrets?: Entries }
 
@@ -36,8 +36,8 @@ describe('workflows that existing repositories call', () => {
     for (const kind of ['inputs', 'outputs', 'secrets'] as const) {
       const current = callable[kind] ?? {}
       expect(Object.keys(current)).toEqual(expect.arrayContaining(saved[kind] ?? []))
-      // A new required name breaks a caller that does not send it.
-      expect(Object.entries(current).filter(([, entry]) => entry?.required === true && entry.default === undefined)).toEqual([])
+      // A required name breaks a caller that does not send it, even when it has a default.
+      expect(Object.keys(current).filter(name => current[name]?.required === true)).toEqual([])
     }
   })
 })
@@ -66,7 +66,8 @@ describe('review comments that older releases wrote', () => {
     expect(blocksMerge(readReviewResult(body))).toBe(review === 'Blocked')
 
     const headSha = extractReviewedSha(body)
-    const revision = { headSha: headSha ?? '', baseSha: extractReviewedBaseSha(body) ?? '', base: extractReviewedBaseRef(body) ?? '' }
+    // The revision is always complete, so only the comment can make a review incomplete.
+    const revision = { headSha: headSha ?? 'a'.repeat(40), baseSha: extractReviewedBaseSha(body) ?? 'b'.repeat(40), base: extractReviewedBaseRef(body) ?? 'main' }
     expect(reviewForRevision(body, revision)).toBe(review)
     if (review !== 'incomplete')
       expect(reviewForRevision(body, { ...revision, headSha: 'f'.repeat(40) })).toBe('stale')
