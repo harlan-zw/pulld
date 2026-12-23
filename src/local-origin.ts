@@ -5,16 +5,20 @@ export type ReadCommand = (command: 'git' | 'gh', args: string[]) => Promise<str
 export interface UnknownCommit {
   /** The commit under review. Trusting it trusts everything up to here. */
   tip: string
-  /** How many commits are unknown. */
-  count: number
-  /** The first of them, as one safe line for a person: id, subject and author. */
+  /** How many commits are unknown. Absent when Git could not count them. Above the limit, there are at least that many. */
+  count: number | undefined
+  /** The first of them, or the newest when they are too many, as one safe line for a person: id, subject and author. */
   first: string
   /** The branch of another remote that holds it. */
   foundOn?: string
 }
 
+/** A stranger can name a branch like a shell command. Only text that passes this may go into a command that a person pastes. */
+export const isSafeInCommand = (text: string): boolean => /^\w[\w./-]*$/.test(text)
+
 const MAX_SUBJECT_CHARS = 72
-const MAX_NEW_COMMITS = 1000
+/** Pulldemon does not count unknown commits above this. */
+export const MAX_NEW_COMMITS = 1000
 const MAX_LOG_ENTRIES = 200
 const MAX_SEARCHES = 10
 const MAX_DEPTH = 4
@@ -25,7 +29,7 @@ const lines = (output: string | undefined): string[] => (output ?? '').split('\n
 /** A stranger can write this text, so drop everything that could change how a terminal shows it. */
 function shorten(text: string): string {
   // eslint-disable-next-line no-control-regex
-  const plain = text.replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2066-\u2069]/g, '').trim()
+  const plain = text.replaceAll('"', '\'').replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2066-\u2069]/g, '').trim()
   return plain.length > MAX_SUBJECT_CHARS ? `${plain.slice(0, MAX_SUBJECT_CHARS - 1).trimEnd()}…` : plain
 }
 
@@ -102,9 +106,8 @@ async function findTrustedCommits(read: ReadCommand, remotes: readonly string[],
 export async function findUnknownCommit(readCommand: ReadCommand, headSpec: string): Promise<UnknownCommit | undefined> {
   let calls = 0
   // Some settings add lines to a log. A repository with very many branches stops here, as unknown.
-  const read: ReadCommand = async (command, args) => ++calls > MAX_GIT_CALLS
-    ? undefined
-    : readCommand(command, command === 'git' ? ['-c', 'log.showSignature=false', ...args] : args)
+  const readFreely: ReadCommand = (command, args) => readCommand(command, command === 'git' ? ['-c', 'log.showSignature=false', ...args] : args)
+  const read: ReadCommand = async (command, args) => ++calls > MAX_GIT_CALLS ? undefined : readFreely(command, args)
 
   const tip = await readCommit(read, headSpec)
   if (!tip)
@@ -202,13 +205,20 @@ export async function findUnknownCommit(readCommand: ReadCommand, headSpec: stri
   }
   if (!sha)
     return undefined
-  const foundOn = lines(await read('git', ['for-each-ref', '--format=%(refname:lstrip=2)', `--contains=${sha}`, '--count=50', 'refs/remotes']))
-    .find(name => !name.endsWith('/HEAD') && (!main || !name.startsWith(`${main}/`)))
-  const [id = sha.slice(0, 7), subject = '', author = ''] = (await read('git', ['log', '-1', '--format=%h%x00%s%x00%an', sha]) ?? '').split('\0')
+
+  // The search can end with no calls left, but the person must still read what the command trusts.
+  const added = await readFreely('git', ['rev-list', `--max-count=${MAX_NEW_COMMITS + 1}`, tip, '--not', ...trusted])
+  const isCounted = added !== undefined && lines(added).length <= MAX_NEW_COMMITS
+  const unknown = isCounted ? lines(added).filter(commit => !madeHere.has(commit)) : lines(added)
+  const shown = isCounted ? unknown.at(-1) ?? sha : tip
+  const foundOn = lines(await readFreely('git', ['for-each-ref', '--format=%(refname:lstrip=2)', `--contains=${shown}`, '--count=50', 'refs/remotes']))
+    .find(name => isSafeInCommand(name) && !name.endsWith('/HEAD') && (!main || !name.startsWith(`${main}/`)))
+  const [id = '', subject = '', author = ''] = (await readFreely('git', ['log', '-1', '--format=%h%x00%s%x00%an', shown]) ?? '').split('\0')
   return {
     tip,
-    count: (await listUnknown(tip)).length,
-    first: [id, shorten(subject), author && `(${shorten(author)})`].filter(Boolean).join('  '),
+    count: added === undefined ? undefined : unknown.length,
+    // The quotes keep a subject such as "Now run: ..." from looking like advice from Pulldemon.
+    first: `${id || shown.slice(0, 7)}  "${shorten(subject)}"${author && ` by "${shorten(author)}"`}`,
     ...(foundOn ? { foundOn } : {}),
   }
 }
