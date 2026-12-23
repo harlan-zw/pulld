@@ -12,7 +12,7 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 
 ### Use your Claude login
 
-You need no API key. Nobody has tried a real Claude login on a Mac yet. We tested it with a made-up one.
+You need no API key. On a Mac or in WSL2, read [the notes below](#on-a-mac) first.
 
 ```bash
 claude auth login
@@ -23,6 +23,20 @@ Each review counts toward the limits of your Claude plan.
 
 Pulldemon uses your login only for changes that are yours. Read [whose changes count as yours](guides/whose-changes.md) and [what enters the sandbox](../COMPLIANCE.md#your-own-claude-login-in-a-local-review).
 If you also set up a model or a key, Pulldemon uses that. If it is not ready, the review stops. To choose Claude, add `--driver claude`.
+
+#### On a Mac
+
+We have tested this with a made-up login only. Nobody has confirmed a real one yet.
+Run `npx pulldemon doctor`. It opens your login inside the sandbox and does not use your plan. Then [tell us what it says](https://github.com/harlan-zw/pulld/issues).
+
+- macOS keeps the Keychain locked over SSH. Run `security unlock-keychain` first.
+- You can use a token instead of the saved login. Run `claude setup-token`, then set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints. The sandbox then never opens your Keychain.
+- Codex and Antigravity do not work on a Mac yet. macOS lets an agent with a shell read secrets from your other programs.
+
+#### On Windows
+
+Install Node.js, Git, Bubblewrap and Claude Code inside WSL2.
+We have tested Ubuntu 24.04 there with a made-up login. We have not tested a real login, or a repository under `/mnt/c`.
 
 ### Use a model on your machine
 
