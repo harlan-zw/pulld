@@ -19,8 +19,8 @@ export interface OpenPullRequest {
 
 export type PollSnapshot = { _tag: 'Unchanged' } | { _tag: 'Changed', pullRequests: OpenPullRequest[] }
 
-/** Runs a program. It rejects when the program cannot start. */
-export type WatchExec = (command: string, args: readonly string[]) => Promise<{ exitCode: number, stdout: string, stderr: string }>
+/** Runs a program. It rejects when the program cannot start, or when `signal` ends it. */
+export type WatchExec = (command: string, args: readonly string[], options?: { signal?: AbortSignal }) => Promise<{ exitCode: number, stdout: string, stderr: string }>
 
 const PAGE_SIZE = 100
 const MAX_PAGES = 50
@@ -73,13 +73,13 @@ export function createPullRequestPoller({ exec, repository, readOwner }: {
   repository: string
   /** Decides whose pull request it is, from the raw GitHub answer. */
   readOwner: (pullRequest: Record<string, unknown>) => Promise<Result<Owner, TaskFailure>>
-}): () => Promise<Result<PollSnapshot, TaskFailure>> {
+}): (signal?: AbortSignal) => Promise<Result<PollSnapshot, TaskFailure>> {
   let etag: string | undefined
 
-  const readPage = async (page: number, knownEtag?: string): Promise<Result<Answer, TaskFailure>> => {
+  const readPage = async (page: number, signal?: AbortSignal, knownEtag?: string): Promise<Result<Answer, TaskFailure>> => {
     const path = `repos/${repository}/pulls?state=open&sort=updated&direction=desc&per_page=${PAGE_SIZE}&page=${page}`
     const args = ['api', '--include', '--jq', FIELDS, ...(knownEtag ? ['--header', `If-None-Match: ${knownEtag}`] : []), path]
-    const run = await exec('gh', args).then(ok, (error: NodeJS.ErrnoException) => err<TaskFailure>(error.code === 'ENOENT'
+    const run = await exec('gh', args, signal ? { signal } : {}).then(ok, (error: NodeJS.ErrnoException) => err<TaskFailure>(error.code === 'ENOENT'
       ? { _tag: 'Configuration', message: 'GitHub CLI is not installed. Get it from https://cli.github.com, then run gh auth login.' }
       : { _tag: 'Transient', message: 'GitHub did not answer.' }))
     if (run._tag === 'Err')
@@ -129,8 +129,8 @@ export function createPullRequestPoller({ exec, repository, readOwner }: {
     return ok(found)
   }
 
-  return async () => {
-    const first = await readPage(1, etag)
+  return async (signal) => {
+    const first = await readPage(1, signal, etag)
     if (first._tag === 'Err')
       return first
     if (first.value.status === 304)
@@ -146,7 +146,7 @@ export function createPullRequestPoller({ exec, repository, readOwner }: {
         break
       if (page === MAX_PAGES)
         return err({ _tag: 'Configuration', message: `${repository} has more than ${PAGE_SIZE * MAX_PAGES} open pull requests. Pulldemon can't watch it.` })
-      const next = await readPage(page + 1)
+      const next = await readPage(page + 1, signal)
       if (next._tag === 'Err')
         return next
       answer = next.value

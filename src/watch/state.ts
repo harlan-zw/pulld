@@ -26,7 +26,8 @@ export type Progress
     | { _tag: 'Retrying', reason: string, retryAt: number }
     /** The review is finished, but GitHub does not have the comment yet. */
     | { _tag: 'Unposted', review: FinishedReview, reason: string, retryAt: number, tries: number }
-    | { _tag: 'Reviewed', result: ReviewResult, at: number, commentUrl?: string }
+    /** `unposted` holds a review that ended after the pull request closed. It is posted if the pull request opens again. */
+    | { _tag: 'Reviewed', result: ReviewResult, at: number, commentUrl?: string, unposted?: FinishedReview }
     | { _tag: 'NotReviewed', reason: string, at: number, cause: 'failed' | 'interrupted' | 'refused' | 'closed' }
     /** Pulldemon never tried, for example because it is a draft. */
     | { _tag: 'Skipped', reason: string }
@@ -40,6 +41,8 @@ export interface WatchedPullRequest {
   baseRef: string
   /** Reviews started for this commit. It survives a crash, so a review that kills the process cannot repeat forever. */
   attempts: number
+  /** Limits and lost logins that stopped this commit. `isCause` means that other reviews worked, so the commit is the problem. */
+  limit?: { at: number, hits: number, isCause: boolean }
   progress: Progress
 }
 
@@ -59,6 +62,8 @@ export interface WatchState {
   /** No review starts before `until`. */
   pause?: { kind: 'limit' | 'limitWithoutReset' | 'login', reason: string, until: number }
   today: { date: string, started: number }
+  /** The last time that a review gave a result, so the AI worked then. */
+  workedAt?: number
   dailyLimit: number
   /** Reviews that ended with a result, since the first start. */
   finished: number

@@ -55,6 +55,18 @@ describe('watching pull requests on GitHub', () => {
     expect(calls[1]).toContain('If-None-Match: W/"one"')
   })
 
+  it('lets a stop end a question that GitHub never answers', async () => {
+    const controller = new AbortController()
+    const poll = createPullRequestPoller({
+      repository: 'acme/app',
+      readOwner: async () => ok({ _tag: 'Yours' }),
+      exec: (_command, _args, options) => new Promise((_resolve, reject) => options!.signal!.addEventListener('abort', () => reject(new Error('stopped')))),
+    })
+    const answer = poll(controller.signal)
+    controller.abort()
+    expect(await answer).toMatchObject({ _tag: 'Err' })
+  })
+
   it('never writes to GitHub', async () => {
     const { calls, poll } = setup([answer('200 OK', { Date: DATE }, '[]')])
     await poll()
