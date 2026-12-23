@@ -5,10 +5,11 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { claudeEnvironment } from '../claude-environment.ts'
+import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
+import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -27,8 +28,13 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+/** Removes Base64 text that holds an Anthropic token, at each of its three alignments. Plain tokens are scrubbed later. */
+function hideEncodedTokens(text: string): string {
+  return text.replace(/[\w+/=-]{12,}/g, run => /c2stYW50L|NrLWFudC|zay1hbnQt/.test(run) ? '[redacted]' : run)
+}
+
 function truncateSummary(text: string): string {
-  const trimmed = text.trim()
+  const trimmed = hideEncodedTokens(text.trim())
   if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
     return trimmed
   return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
@@ -115,23 +121,23 @@ async function findGuardCommand(
   return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
 }
 
-function buildGuardSettingsJson(guardCommand: string): string {
+function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
   return JSON.stringify({
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: 'Read|Grep|Glob|Edit|Write',
-          hooks: [
-            {
-              type: 'command',
-              command: guardCommand,
-              // Without this, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
-              onFailure: 'block',
-            },
-          ],
-        },
-      ],
-    },
+    // A second lock on the login, inside Claude itself. The path is a pattern there, so "?" stands for its special characters.
+    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '?')})`] },
+    ...(guardCommand
+      ? {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: 'Read|Grep|Glob|Edit|Write',
+                // Without onFailure, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
+                hooks: [{ type: 'command', command: guardCommand, onFailure: 'block' }],
+              },
+            ],
+          },
+        }
+      : {}),
   })
 }
 
@@ -175,8 +181,20 @@ function parseClaudeUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyClaudeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+const MAX_LIMIT_WINDOW_MS = 40 * 24 * 60 * 60 * 1000
+
+/** Claude reports the reset time in Unix seconds. A time outside a billing month is a mistake, so nobody waits for it. */
+function parseLimitReset(resetsAt: unknown): string | undefined {
+  if (!isNonNegativeInt(resetsAt))
+    return undefined
+  const wait = resetsAt * 1000 - Date.now()
+  return wait > 0 && wait < MAX_LIMIT_WINDOW_MS ? new Date(resetsAt * 1000).toISOString() : undefined
+}
+
+function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retryAt?: string }): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limit)
+    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...limit, limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Claude refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|\b401\b|\b403\b/i.test(diagnostic))
@@ -269,7 +287,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...toStringEnv(claudeEnvironment(baseEnv)),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
@@ -277,17 +295,17 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
       CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
       CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
-    }
+    })
 
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
-    if (guardScriptPath) {
-      const guard = await findGuardCommand(guardScriptPath, ctx, env, checkGuard)
-      if (guard._tag === 'Err')
-        return guard
-      args.push('--settings', buildGuardSettingsJson(guard.value))
-      if (ctx.signal.aborted)
-        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
-    }
+    if (ctx.sandbox.loginFile && !guardScriptPath)
+      return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
+    const guard = guardScriptPath ? await findGuardCommand(guardScriptPath, ctx, env, checkGuard) : undefined
+    if (guard?._tag === 'Err')
+      return guard
+    if (ctx.signal.aborted)
+      return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
+    args.push('--settings', buildSettingsJson(ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv), guard?.value))
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
@@ -296,6 +314,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let sessionId: string | undefined = resumeSessionId
     let resultText: string | undefined
     let usage: Usage | undefined
+    let limitReset: string | undefined
+    let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
     const textDeltas: string[] = []
@@ -319,10 +339,18 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       if (typeof parsed.session_id === 'string' && parsed.session_id.trim().length > 0)
         sessionId = parsed.session_id.trim()
 
+      if (parsed.type === 'rate_limit_event') {
+        // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
+        const info = parsed.rate_limit_info
+        limitReset = isPlainObject(info) && info.status === 'rejected' ? parseLimitReset(info.resetsAt) : undefined
+        return
+      }
+
       if (parsed.type === 'assistant' && isPlainObject(parsed.message) && Array.isArray(parsed.message.content)) {
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
+          limitConfirmed = !isMinuteLimit(JSON.stringify(parsed.message.content))
           errorLines.push('Claude rate limit')
           return
         }
@@ -337,7 +365,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
           else if (block.type === 'text' && typeof block.text === 'string') {
-            message.push(block.text)
+            message.push(hideEncodedTokens(block.text))
             if (block.text.trim())
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
@@ -372,7 +400,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           else {
             if (resultText)
               assistantTextParts.push(resultText)
-            resultText = parsed.result
+            resultText = hideEncodedTokens(parsed.result)
           }
         }
         if (parsed.is_error === true)
@@ -508,14 +536,14 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyClaudeFailure(diagnostic, usage)
+      return classifyClaudeFailure(diagnostic, usage, limitConfirmed ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined)
     }
 
     return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
       finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
       ...(usage !== undefined ? { usage } : {}),
-    }, textDeltas.length ? [...assistantTextParts, textDeltas.join('')] : assistantTextParts)
+    }, textDeltas.length ? [...assistantTextParts, hideEncodedTokens(textDeltas.join(''))] : assistantTextParts)
   }
 
   return {

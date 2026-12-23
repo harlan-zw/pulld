@@ -187,6 +187,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const openPullRequest = async (sha: string, baseSha = firstBase) => {
     const compare = `repos/acme/app/compare/${baseSha}...${sha}`
     const names = git(author, 'diff', '--name-only', baseSha, sha).split('\n')
+    state.api.user = { id: 1, login: 'octo' }
     state.api['repos/acme/app/pulls/7'] = {
       number: 7,
       node_id: 'PR_7',

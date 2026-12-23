@@ -13,7 +13,7 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
-import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -863,10 +863,10 @@ export function filterVisibleDriverStatuses(
   return statuses.filter(driver => driver.kind !== 'agy' || driver.ready || showAgy)
 }
 
-function defaultCheckSandbox(platform: NodeJS.Platform): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
-  const sandbox = detectLocalSandbox({ platform })
+function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
+  const sandbox = detectLocalSandbox({ platform, env })
   if (sandbox._tag === 'Err')
-    return { status: 'fail', ...sandbox.error }
+    return { status: 'fail', detail: sandbox.error.detail, remedy: sandbox.error.remedy }
   const name = sandbox.value === 'seatbelt' ? 'macOS Seatbelt (sandbox-exec)' : 'Bubblewrap (bwrap)'
   return { status: 'pass', detail: `${name} is ready.` }
 }
@@ -931,7 +931,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     })
   }
 
-  const sandboxResult = options.checkSandbox?.() ?? defaultCheckSandbox(platform)
+  const sandboxResult = options.checkSandbox?.() ?? defaultCheckSandbox(platform, env)
   const profilePath = options.profilePath ?? localProfilePath(env)
   const profile = await loadDaemonProfile(profilePath)
   let visibleDrivers: DaemonDriverStatus[] = []
@@ -949,6 +949,8 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       env,
       profile: profile.value,
       sandboxed: true,
+      access: ownEditsAccess(env, platform),
+      platform,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
@@ -959,7 +961,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       label: 'Agent providers',
       ...(selection._tag === 'Ok'
         ? { status: 'pass', detail: `Local review will use ${selection.value.id}.` }
-        : { status: 'fail', ...selection.error }),
+        : { status: 'fail', detail: selection.error.detail, remedy: selection.error.remedy }),
     })
   }
 

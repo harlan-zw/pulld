@@ -405,6 +405,11 @@ describe('buildBwrapCommand', () => {
     }
   })
 
+  it('drops relative PATH entries, which point into the reviewed change', () => {
+    const wrapped = buildBwrapCommand({ workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', trustTier: 'untrusted' }, 'sh', [], { PATH: 'node_modules/.bin:/usr/bin::./bin:/bin' })
+    expect(wrapped.env.PATH).toBe('/usr/bin:/bin')
+  })
+
   it('binds PULLD_TOOL_SOCKET read-write and resolves symlinked pulld targets in PATH inside bwrap', async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-bwrap-sock-'))
     const workspaceDir = join(tempRoot, 'workspace')
@@ -692,6 +697,20 @@ describe('inspectTarArchiveSafety', () => {
 })
 
 describe('prepareJobSandbox', () => {
+  it.each([
+    ['an agent that has a shell', { sandboxBackend: 'bwrap', trustTier: 'trusted' }],
+    ['a Mac sandbox', { sandboxBackend: 'seatbelt', trustTier: 'untrusted' }],
+    ['no sandbox', { sandboxBackend: 'none', trustTier: 'untrusted' }],
+  ] as const)('refuses a login file for %s', async (_name, { sandboxBackend, trustTier }) => {
+    const prepared = await prepareJobSandbox({
+      job: makeJob({ trustTier }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend,
+      loginFile: '/home/ana/.claude/.credentials.json',
+    })
+    expect(prepared).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('login') } })
+  })
+
   it('prepares a job when the running Node.js file is gone, and names no home folder', async () => {
     const execPath = process.execPath
     process.execPath = join(homedir(), 'removed-node')
@@ -1468,8 +1487,8 @@ describe('prepareJobSandbox', () => {
   })
 
   it('does not let a base instruction load another file by itself', async () => {
-    const read = await openArchive({ 'AGENTS.md': 'Follow @[style](docs/style.md) and @[a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' }, reviewJob({ instructionsFromBase: true }))
-    expect(read).toEqual({ 'AGENTS.md': 'Follow [style](docs/style.md) and [a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' })
+    const read = await openArchive({ 'AGENTS.md': 'Follow @[style](docs/style.md), @@[style](docs/style.md) and @[a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' }, reviewJob({ instructionsFromBase: true }))
+    expect(read).toEqual({ 'AGENTS.md': 'Follow [style](docs/style.md), [style](docs/style.md) and [a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' })
   })
 
   it('gives a webhook review no instruction file of the pull request', async () => {

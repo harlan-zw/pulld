@@ -5,8 +5,10 @@ import type {
   AdvisoryRequiredContextsRead,
   ClassifiedWebhookEvent,
 } from '../../src/advisory/index.ts'
+import type { ReviewResult } from '../../src/core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
+import type { OutsideAuthors } from '../../src/outside-authors.ts'
 import type { PullRequestFile } from '../../src/presets/merge-risk.ts'
 import type { ReviewPolicy } from '../../src/presets/policy.ts'
 import type { PullRequestAssessment } from '../../src/presets/scoring.ts'
@@ -20,9 +22,11 @@ import {
   fetchTrustedDefaultBranchRules,
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
+import { blocksMerge } from '../../src/core/result.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
+import { allowsOutsideAuthor, canPush, isInsideAuthor } from '../../src/outside-authors.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -43,14 +47,14 @@ import {
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
 import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
-import { loadEffectiveRepoPulldConfigFromReader, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
+import { loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import { reviewContext } from '../../src/review-context.ts'
 import {
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
-  extractStatusHeadline,
   formatOverviewMarker,
+  readReviewResult,
 } from '../../src/review-format.ts'
 import { scrubProposal } from '../../src/scrubber.ts'
 import { err, ok } from '../../src/types.ts'
@@ -1294,6 +1298,44 @@ function removeReadyLabelIfPresent(
   return removeLabelIfPresent(repoPath, prNumber, 'pulld:ready', github)
 }
 
+/**
+ * People outside the repository start a run only when a maintainer or the policy on the default branch lets them in.
+ * A command is an order, so the policy never covers it. An error means that GitHub did not answer: try again later.
+ */
+async function isInvited(
+  event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>,
+  repository: { repoPath: string, github: GitHubRestHelper, readPolicy: () => Promise<Result<OutsideAuthors | undefined>> },
+): Promise<Result<boolean>> {
+  const { repoPath, github, readPolicy } = repository
+  if (event._tag === 'CommentCommand')
+    return isInsideAuthor({ user: { login: event.actor }, author_association: event.authorAssociation }, { owner: event.owner, repoPath, github })
+  if (event._tag === 'TriageIssue' && event.action === 'labeled')
+    return canPush(event.actor, { repoPath, github })
+  // Someone with write access pushed a branch in this repository. A reply already passed the author check.
+  if (event._tag === 'ReviewCommentReply' || (event._tag === 'ReviewPr' && (!event.isFork || !event.authored)))
+    return ok(true)
+  const item = { ...event.authored }
+  const inside = await isInsideAuthor(item, { owner: event.owner, repoPath, github })
+  if (inside._tag === 'Err' || inside.value)
+    return inside
+  const outsideAuthors = await readPolicy()
+  return outsideAuthors._tag === 'Err' ? outsideAuthors : ok(allowsOutsideAuthor(outsideAuthors.value, item.user?.login))
+}
+
+/** One line for the stored delivery, with the way in. Never contains words by the author. */
+function describeSkip(event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>): string {
+  const login = event._tag === 'TriageIssue' || event._tag === 'ReviewPr' ? event.authored?.user?.login : event.actor
+  const name = String(login ?? 'The author').replace(/[^\w[\] -]/g, '').slice(0, 64)
+  if (event._tag === 'CommentCommand')
+    return `${name} gave a command on #${event.number} and cannot push to the repository. A maintainer can give it.`
+  if (event._tag === 'TriageIssue') {
+    return event.action === 'labeled'
+      ? `${String(event.actor).slice(0, 64)} added pulld:triage to #${event.issueNumber} and cannot push to the repository.`
+      : `${name} opened #${event.issueNumber} from outside the repository. Add the label pulld:triage, or list the login in outsideAuthors.`
+  }
+  return `${name} changed pull request ${event._tag === 'ReviewPr' ? `#${event.prNumber} ` : ''}from outside the repository. Ask for a review in a comment, or list the login in outsideAuthors.`
+}
+
 export async function preparePlane1WebhookJob(options: {
   event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>
   deliveryId: string
@@ -1306,7 +1348,7 @@ export async function preparePlane1WebhookJob(options: {
   apiUrl?: string
   fetch?: typeof globalThis.fetch
   nowMs?: number
-}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string }, TaskFailure>> {
+}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string } | { _tag: 'OutsideAuthor', reason: string }, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
   const now = options.nowMs ?? Date.now()
@@ -1323,6 +1365,33 @@ export async function preparePlane1WebhookJob(options: {
   const readTokenRes = await options.appAuth.token(options.event.repo, 'read', undefined)
   if (readTokenRes._tag === 'Err')
     return readTokenRes
+
+  const invited = await isInvited(options.event, {
+    repoPath,
+    github,
+    readPolicy: async () => {
+      const files = await fetchTrustedDefaultBranchRules({
+        owner: options.event.owner,
+        name: options.event.name,
+        token: readTokenRes.value.token,
+        files: [PULLD_CONFIG_FILENAME],
+        apiUrl,
+        fetch: fetchFn,
+      })
+      if (files._tag === 'Err')
+        return files
+      const text = files.value.files[PULLD_CONFIG_FILENAME]
+      if (text === undefined && files.value.hadPartialErrors)
+        return err({ _tag: 'Transient', message: `GitHub did not return ${PULLD_CONFIG_FILENAME} from the default branch.` })
+      // A policy that cannot be parsed lets nobody in.
+      const policy = text === undefined ? undefined : parseRepoPulldConfigYaml(text)
+      return ok(policy?._tag === 'Ok' ? policy.value.outsideAuthors : undefined)
+    },
+  })
+  if (invited._tag === 'Err')
+    return invited
+  if (!invited.value)
+    return ok({ _tag: 'OutsideAuthor', reason: describeSkip(options.event) })
 
   if (options.event._tag === 'ReviewPr') {
     // 1. Resolve verified PR base/head revisions and live fork status FIRST.
@@ -2882,7 +2951,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       github.request('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`),
     ])
 
-    let verdict: string | undefined
+    let review: ReviewResult | undefined
     if (commentsRes._tag === 'Ok' && Array.isArray(commentsRes.value.data)) {
       const marker = formatOverviewMarker(prNumber)
       const overview = commentsRes.value.data
@@ -2905,7 +2974,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
           && liveBaseSha !== undefined
           && reviewedBaseSha.toLowerCase() === liveBaseSha.toLowerCase()
         if (headMatches && baseRefMatches && baseShaMatches)
-          verdict = extractStatusHeadline(overviewBody)?.split(' · ')[0]
+          review = readReviewResult(overviewBody)
       }
     }
 
@@ -2925,10 +2994,10 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       : []
 
     let nextLabel: PulldStatusLabel | null = null
-    if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended' || ci.status === 'failed') {
+    if (blocksMerge(review) || ci.status === 'failed') {
       nextLabel = 'pulld:blocked'
     }
-    else if (verdict === undefined) {
+    else if (review === undefined) {
       // Clear stale `pulld:ready` when the live PR revision lacks current review evidence
       // (e.g., new push, retargeted base branch, or advanced base SHA).
       // Propagate non-404 failures so the webhook delivery retries via alarm().
@@ -2943,12 +3012,12 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       nextLabel = 'pulld:needs-review'
     }
     else if (ci.status === 'pending' || !ci.hasExternalCi) {
-      nextLabel = verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review'
+      nextLabel = review.result === 'ready' ? 'pulld:working' : 'pulld:needs-review'
     }
     else if (ci.status === 'passed') {
-      if (verdict === 'Ready')
+      if (review.result === 'ready')
         nextLabel = 'pulld:ready'
-      else if (verdict === 'Review' || verdict === 'Delicate')
+      else if (review.result === 'review' || review.result === 'delicate')
         nextLabel = 'pulld:needs-review'
     }
 

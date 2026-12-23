@@ -871,7 +871,7 @@ describe('startPulldDaemon', () => {
         if (usedTool)
           ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: 'Ran build script.' })
         if (interrupted)
-          return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', usage })
+          return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', limitConfirmed: true, usage })
         return ok({ finalText, proposals: [], usage })
       },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -892,7 +892,8 @@ describe('startPulldDaemon', () => {
         job: makeJob({ backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      expect(attempts).toHaveLength(interrupted || usedTool ? 1 : 2)
+      // A limit after feedback moves a read-only review to the next provider.
+      expect(attempts).toHaveLength(usedTool ? 1 : 2)
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
       const proposals = events.filter(e => e.type === 'job.proposal')
       expect(proposals.map(e => e.proposal)).toMatchObject(recover
@@ -900,7 +901,7 @@ describe('startPulldDaemon', () => {
         : [])
       expect(events.find(e => e.type === 'job.completed')).toMatchObject({
         status: recover ? 'succeeded' : 'failed',
-        usage: interrupted || usedTool ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
+        usage: usedTool ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
       })
     }
     finally {
@@ -1181,6 +1182,8 @@ describe('startPulldDaemon', () => {
         return err({
           _tag: 'Capacity' as const,
           message: 'Claude reached its usage limit. Retry after capacity returns.',
+          limitConfirmed: true as const,
+          retryAt: '2026-12-28T13:00:00.000Z',
           usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
         })
       }
@@ -1354,6 +1357,8 @@ describe('startPulldDaemon', () => {
         type: 'job.completed',
         status: 'failed',
         failureReason: 'provider_capacity',
+        limitConfirmed: true,
+        retryAt: '2026-12-28T13:00:00.000Z',
         message: 'Claude reached its usage limit. Retry after capacity returns.',
         usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
       })
@@ -2500,11 +2505,11 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it('routes untrusted auto jobs away from codex when PULLD_OUTER_SANDBOX=1 and fails fast on explicit untrusted codex', async () => {
+  it.each(['codex', 'agy'] as const)('routes untrusted auto jobs away from %s when PULLD_OUTER_SANDBOX=1 and fails fast when a job names it', async (blocked) => {
     const sockets: MockWebSocket[] = []
     const ranDrivers: Array<{ jobId: string, driver: string }> = []
 
-    const makeMockDriver = (id: 'codex' | 'claude'): AgentDriver => ({
+    const makeMockDriver = (id: 'codex' | 'agy' | 'claude'): AgentDriver => ({
       id,
       probe: async () => ({ kind: id, id, ready: true }),
       run: async (ctx) => {
@@ -2521,8 +2526,8 @@ describe('startPulldDaemon', () => {
       relayUrl: 'https://relay.example.com/',
       token: 'daemon-secret',
       daemonId: 'daemon-outer-sandbox',
-      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex', 'claude'], concurrency: 4 },
-      drivers: [makeMockDriver('codex'), makeMockDriver('claude')],
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
+      drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
       env: { ...process.env, PULLD_OUTER_SANDBOX: '1' },
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
@@ -2537,7 +2542,7 @@ describe('startPulldDaemon', () => {
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
 
-      // 1. Trusted auto job still uses codex (first in driverOrder).
+      // 1. Trusted auto job still uses it (first in driverOrder).
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
@@ -2549,7 +2554,7 @@ describe('startPulldDaemon', () => {
         }),
       })
 
-      // 2. Untrusted auto job skips codex and routes to claude.
+      // 2. Untrusted auto job skips it and routes to claude.
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
@@ -2561,12 +2566,12 @@ describe('startPulldDaemon', () => {
         }),
       })
 
-      // 3. Explicit untrusted codex job fails fast without invoking codex.
+      // 3. An untrusted job that names it fails fast without invoking it.
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
           id: 'job-outer-untrusted-codex',
-          backend: 'codex',
+          backend: blocked,
           trustTier: 'untrusted',
           allowedOutputs: ['comment'],
           limits: { timeoutSec: 30, maxVerifyRounds: 0 },
@@ -2594,10 +2599,10 @@ describe('startPulldDaemon', () => {
 
       const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
       const helloDrivers = hello?._tag === 'DaemonHello' ? hello.drivers : []
-      expect(helloDrivers.find(d => d.kind === 'codex')?.trustTiers).toEqual(['trusted'])
+      expect(helloDrivers.find(d => d.kind === blocked)?.trustTiers).toEqual(['trusted'])
       expect(helloDrivers.find(d => d.kind === 'claude')?.trustTiers).toBeUndefined()
 
-      expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: 'codex' })
+      expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })
       expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-codex')).toBe(false)
       expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-pinned')).toBe(false)
@@ -2613,6 +2618,56 @@ describe('startPulldDaemon', () => {
       )
       expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.status : undefined).toBe('failed')
       expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.message : '').toContain('gpt-6.2-sol')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it.each([
+    ['trusted', undefined, 'claude'],
+    ['untrusted', undefined, 'claude'],
+    ['untrusted', 'openai/gpt-5.5', 'opencode'],
+  ] as const)('reports the limit of Claude, or moves to an OpenCode that has a model (%s, %s)', async (trustTier, model, last) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const runs: string[] = []
+    const retryAt = new Date(Date.now() + 60 * 60_000).toISOString()
+    const makeDriver = (id: 'claude' | 'opencode'): AgentDriver => ({
+      id,
+      probe: async () => ({ kind: id, id, ready: true }),
+      run: async (ctx) => {
+        runs.push(`${ctx.job.id}:${id}`)
+        return id === 'claude'
+          ? err({ _tag: 'Capacity', message: 'Claude reached its usage limit.', limitConfirmed: true, retryAt })
+          : ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    })
+    const { PULLD_OPENCODE_MODEL: _own, ...env } = process.env
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-limit',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'opencode'] },
+      drivers: [makeDriver('claude'), makeDriver('opencode')],
+      env: { ...env, ...(model ? { PULLD_OPENCODE_MODEL: model } : {}) },
+      bwrapAvailable: true,
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      // The second job starts while Claude is still at its limit.
+      for (const id of ['job-limit-1', 'job-limit-2']) {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id, backend: 'auto', trustTier, allowedOutputs: ['post_review'] }) })
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'))
+        expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.jobId === id ? [f.event] : []).at(-1)).toMatchObject(last === 'opencode'
+          ? { type: 'job.completed', status: 'succeeded' }
+          : { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true, retryAt, message: expect.stringContaining('reached its usage limit') })
+      }
+      expect(runs).toEqual(last === 'opencode'
+        ? ['job-limit-1:claude', 'job-limit-1:opencode', 'job-limit-2:opencode']
+        : ['job-limit-1:claude'])
     }
     finally {
       await handle.stop()
@@ -3241,6 +3296,48 @@ describe('startPulldDaemon', () => {
       finally {
         vi.useRealTimers()
       }
+    }
+  })
+
+  it('adds a missing patch without going back to the raw review', async () => {
+    const sockets: MockWebSocket[] = []
+    const review = { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'Wrong greeting', proof: 'It says bye.', severity: 'low', confidence: 70, path: 'hello.ts', line: 1, quote: 'export' }] }
+    const patch = { type: 'propose_patch', title: 'Fix greeting', body: 'Says hello.' }
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        await writeFile(join(ctx.sandbox.workspaceDir, 'hello.ts'), 'export const greeting = "hello"\n', 'utf8')
+        return ok({ proposals: [], finalText: ['```pulld-proposals', JSON.stringify({ proposals: [review, patch] }), '```'].join('\n') })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-reparse',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      sandboxBackend: 'bwrap',
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ allowedOutputs: ['post_review', 'propose_patch'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      const proposals = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === 'job.proposal' ? [f.event.proposal] : [])
+      expect(proposals).toMatchObject([{ type: 'post_review' }, { type: 'propose_patch', title: 'Fix greeting', diff: expect.stringContaining('+export const greeting') }])
+      // The quote is gone after the first check of the review. The raw answer still has it.
+      expect(JSON.stringify(proposals[0])).not.toContain('quote')
+    }
+    finally {
+      await handle.stop()
     }
   })
 

@@ -93,6 +93,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   omitReviewedShaMarker?: boolean
   /** The review did not cover the whole change. It never approves, and it never closes an earlier thread as fixed. */
   partial?: PartialReview
+  /** Names the files that a rule left out of the review. */
+  notRead?: string
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch

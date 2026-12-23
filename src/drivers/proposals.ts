@@ -2,12 +2,15 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
-import { containsNestedProposals, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
+import { takePartialMark } from '../partial-review.ts'
+import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
+import { repairReview } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+import { plainPrompt } from './plain-prompt.ts'
 
 export type DriverEffortLevel = 'low' | 'medium' | 'high'
 
@@ -180,7 +183,7 @@ export function buildDriverSystemPrompt(
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
     ...(reviewPr !== undefined
-      ? ['- Agent instruction files, such as `AGENTS.md`, are the base versions or are left out. Read the diff for changes to them.']
+      ? ['- `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and agent folders such as `.agents` are the base versions or are left out. Read the diff for changes to them.']
       : []),
   )
 
@@ -258,6 +261,12 @@ export function containsRawProposalsPayload(text: string): boolean {
   if (fenceMatch?.[2] !== undefined && RAW_PROPOSALS_LINE_REGEX.test(fenceMatch[2].trim()))
     return true
   return false
+}
+
+/** Agents copy code with real tabs into JSON strings. JSON allows only escaped ones. */
+function escapeRawControls(raw: string): string {
+  const escapes: Record<string, string> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' }
+  return raw.replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, string => string.replace(/[\t\n\r]/g, control => escapes[control]!))
 }
 
 function stripTrailingJsonCommas(raw: string): string {
@@ -364,24 +373,15 @@ function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[]
   if (!trimmed)
     return null
 
-  const strict = parseJsonSafely(trimmed)
-  if (isPlainObject(strict) && Array.isArray(strict.proposals))
-    return { proposals: strict.proposals, recovered: false, extraFields: Object.keys(strict).length > 1 }
-
-  const withoutTrailingCommas = stripTrailingJsonCommas(trimmed)
-  if (withoutTrailingCommas !== trimmed) {
-    const parsedNoTrailing = parseJsonSafely(withoutTrailingCommas)
-    if (isPlainObject(parsedNoTrailing) && Array.isArray(parsedNoTrailing.proposals))
-      return { proposals: parsedNoTrailing.proposals, recovered: true, extraFields: Object.keys(parsedNoTrailing).length > 1 }
+  const escaped = escapeRawControls(trimmed)
+  const withoutTrailingCommas = stripTrailingJsonCommas(escaped)
+  for (const json of [trimmed, escaped, withoutTrailingCommas, dropStrayClosingDelimiters(withoutTrailingCommas)]) {
+    const value = json === null ? null : parseJsonSafely(json)
+    if (isPlainObject(value) && Array.isArray(value.proposals)) {
+      const { proposals, ...extra } = value
+      return { proposals: value.proposals, recovered: json !== trimmed, extraFields: droppedReviewFields(extra, {}) }
+    }
   }
-
-  const balanced = dropStrayClosingDelimiters(withoutTrailingCommas)
-  if (balanced !== null) {
-    const parsedBalanced = parseJsonSafely(balanced)
-    if (isPlainObject(parsedBalanced) && Array.isArray(parsedBalanced.proposals))
-      return { proposals: parsedBalanced.proposals, recovered: true, extraFields: Object.keys(parsedBalanced).length > 1 }
-  }
-
   return null
 }
 
@@ -395,27 +395,6 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
   return { fencedBlocks, outside }
 }
 
-// Keep the same verdict vocabulary for decoded objects and incomplete messages.
-const reviewKeys = new Set([
-  'proposals',
-  'findings',
-  'event',
-  'classification',
-  'severity',
-  'confidence',
-  'proof',
-  'worth',
-  'value',
-  'valueSignals',
-  'visionFit',
-  'scopeFit',
-  'risk',
-  'architecture',
-  'decisions',
-  'needsHuman',
-  'hasUnverifiedAssumptions',
-  'breakGlass',
-])
 const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
 const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
 
@@ -435,29 +414,9 @@ function statesVeto(text: string): boolean {
   return /\bREQUEST_CHANGES\b/i.test(text.replace(/\b(?:no|not)(?: (?:a|any|need to|need for|reason to))? `?REQUEST_CHANGES\b(?!`?\s*:)/gi, ''))
 }
 
-// A bare JSON example in prose is fine unless it contains a misplaced verdict.
-function containsReviewData(value: unknown): boolean {
-  const pending = [value]
-  while (pending.length > 0) {
-    const item = pending.pop()
-    if (isPlainObject(item)) {
-      if (item.type === 'post_review' || Object.keys(item).some(key => reviewKeys.has(key))) {
-        return true
-      }
-      for (const child of Object.values(item))
-        pending.push(child)
-    }
-    else if (Array.isArray(item)) {
-      for (const child of item)
-        pending.push(child)
-    }
-  }
-  return false
-}
-
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function reviewCandidates(text: string, progress = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
+export function reviewCandidates(text: string, progress = false, allowPartial = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
   // Progress can quote ordinary code. Only parse it when it resembles a verdict.
   if (progress && !reviewSignal.test(text) && !reviewField.test(text) && !text.includes('\\u'))
     return []
@@ -505,10 +464,11 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
             return null
           continue
         }
-        const parsed = parseSafeOutputProposal(proposal)
+        const repaired = repairReview(proposal, allowPartial)
+        const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
-        if (droppedReviewFields(proposal, parsed.value))
+        if (droppedReviewFields(repaired, parsed.value))
           return null
         reviews.push(parsed.value)
       }
@@ -520,13 +480,14 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
     vetoed ||= unparsed.some(statesVeto)
   }
   // Prose may explain a veto that the review states. It must not contradict the review.
-  if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
+  if (vetoed && (reviews.length === 0 || reviews.some(review => (allowPartial ? takePartialMark(review).review : review).event !== 'REQUEST_CHANGES')))
     return null
   return reviews
 }
 
 export interface ProposalParseOptions {
   workspaceDiff?: string
+  allowPartialReview?: boolean
   /** The job's own repository context. A patch may repeat the base of the pull request it updates. */
   repo?: Pick<JobSpec['repo'], 'prNumber' | 'baseRef'>
 }
@@ -609,7 +570,7 @@ export function parseProposalsFromText(
       candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const parsed = parseSafeOutputProposal(candidate)
+    const parsed = parseSafeOutputProposal(repairReview(candidate, options?.allowPartialReview))
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -663,7 +624,7 @@ export async function extractDriverTurnProposals(
   const extracted = parseProposalsFromText(
     finalText,
     ctx.job.allowedOutputs,
-    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}) },
+    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}), ...(ctx.allowPartialReview ? { allowPartialReview: true } : {}) },
   )
 
   if (extracted._tag === 'Extracted') {
@@ -783,5 +744,5 @@ export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
     '```',
   )
 
-  return lines.join('\n')
+  return plainPrompt(lines.join('\n'))
 }
