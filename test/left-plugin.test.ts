@@ -254,6 +254,17 @@ describe('problems', () => {
     expect(error.trim().split('\n')).toHaveLength(1)
   })
 
+  it('sends no login to a server that is not github.com or a remote of this checkout', () => {
+    const link = 'https://git.example.com/acme/app/pull/12'
+    const refused = run(['problems', link])
+    expect(refused.status).toBe(1)
+    expect(refused.error).toMatch(/git\.example\.com is not a remote of this checkout/)
+    expect(run(['file', `git.example.com/acme/app@${'a'.repeat(40)}`, 'src/login.ts']).error).toMatch(/is not a remote of this checkout/)
+    expect(existsSync(join(root, 'world.json.log'))).toBe(false)
+    git(checkout, 'remote', 'add', 'origin', 'git@git.example.com:acme/app.git')
+    expect(run(['problems', link]).text).toContain('acme/app#12')
+  })
+
   it('explains a missing GitHub CLI in one line', () => {
     const { status, error } = run(['problems', '12'], { env: { GH_PATH: join(root, 'no-such-gh') } })
     expect(status).toBe(1)

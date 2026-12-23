@@ -65,6 +65,15 @@ async function apiList(pull, path) {
   }
 }
 
+/** A link can name any server. The GitHub CLI may send a login there, so it must be a server you already use. */
+async function checkHost(host) {
+  if (host === 'github.com')
+    return
+  const remotes = await gitText(process.cwd(), 'remote', '-v').catch(() => '')
+  if (!remotes.split(/\s+/).some(url => url.includes(`//${host}/`) || url.includes(`@${host}:`) || url.includes(`@${host}/`)))
+    throw new Stop(`${host} is not a remote of this checkout. Run this inside a checkout from that server`)
+}
+
 async function findPull(target) {
   if (target && !/^#?\d+$|^https:\/\/\S+\/pull\/\d+/.test(target))
     throw new Stop('Give a pull request number or link, such as: /pulldemon:left 123')
@@ -74,6 +83,7 @@ async function findPull(target) {
   const [, host, repo, number] = link.match(/^https:\/\/([^/\s]+)\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/) ?? []
   if (!number)
     throw new Stop(`This is not a pull request link: ${link}`)
+  await checkHost(host)
   return { host, repo, number: Number(number), url: `https://${host}/${repo}/pull/${number}` }
 }
 
@@ -222,10 +232,11 @@ async function changedPaths(dir, older, newer) {
   return changes
 }
 
-function parseSource(text) {
+async function parseSource(text) {
   const [, host = 'github.com', repo, commit] = text?.match(/^(?:([\w.-]+)\/)?([\w.-]+\/[\w.-]+)@([0-9a-f]{40})$/) ?? []
   if (!commit)
     throw new Stop('Give the repository and commit as printed by the first command, such as: owner/repo@<40 characters>')
+  await checkHost(host)
   return { host, repo, commit }
 }
 
@@ -548,7 +559,7 @@ async function main([command, ...args]) {
     return problems(args)
   if (!['file', 'find', 'diff'].includes(command))
     throw new Stop('Use one of: problems, file, find, diff')
-  const source = parseSource(args.shift())
+  const source = await parseSource(args.shift())
   if (!args.length || (command === 'diff' && args.length !== 2))
     throw new Stop(`Nothing to read. See the top of ${process.argv[1]}`)
   if (command === 'file')
