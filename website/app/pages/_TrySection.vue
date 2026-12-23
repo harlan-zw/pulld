@@ -2,7 +2,7 @@
 import { pullRequestCommand, reviewCommand, skillCommand, skillPrompt } from '~/quickstart'
 
 const ways = [
-  { label: 'My own change', text: 'Run this in a Git repository. The result stays in your terminal.' },
+  { label: 'My own change', text: 'Set up your model first. Then run this in a Git repository. The result stays in your terminal.' },
   { label: 'A pull request', text: 'Sign in to the GitHub CLI first. It works on public and private repos. Add --post to leave the result as a comment.' },
   { label: 'From my coding agent', text: 'Install the skill in your project. Then paste this into a new chat.' },
 ] as const
@@ -50,8 +50,8 @@ const selected = ref<(typeof ways)[number]>(ways[0])
           <li>Linux with Bubblewrap, or Windows with WSL2</li>
           <li>An AI model on your machine, such as one in Ollama</li>
         </ul>
-        <NuxtLink to="/docs/first-review/" class="inline-flex min-h-11 items-center gap-1.5 font-bold underline underline-offset-4 hover:text-hazard">
-          Set up your first review
+        <NuxtLink to="/docs/first-review/#what-you-need" class="inline-flex min-h-11 items-center gap-1.5 font-bold underline underline-offset-4 hover:text-hazard">
+          Set up your model
           <UIcon name="i-lucide-arrow-right" class="size-4" aria-hidden="true" />
         </NuxtLink>
       </div>
