@@ -32,6 +32,8 @@ In Claude Code 2.1.275 or newer:
 /plugin install pulldemon --marketplace harlan-zw/pulld
 ```
 
+If it asks, press `y` to add the marketplace, then choose **Install for you**.
+
 On an older version, or in your shell:
 
 ```sh

@@ -508,8 +508,9 @@ describe('install', () => {
       if (statSync(join('plugins/pulldemon', path)).isFile())
         hash.update(`${path}\0`).update(readFileSync(join('plugins/pulldemon', path)))
     }
+    const files = hash.digest('hex').slice(0, 16)
     const released = JSON.parse(readFileSync('test/fixtures/left/versions.json', 'utf8')) as Record<string, string>
-    expect(released[version], `Raise "version" in plugin.json, then add "${version}" to test/fixtures/left/versions.json. Never change an entry that people have.`).toBe(hash.digest('hex').slice(0, 16))
+    expect(released[version], `The plugin changed. Raise "version" in plugin.json, then add that version with "${files}" to test/fixtures/left/versions.json. Never change an entry that people have.`).toBe(files)
   })
 
   it('lists the plugin under the name in its manifest, with the script the command runs', () => {
