@@ -7,9 +7,24 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 - Node.js 24 or later, and a Git repository.
 - On Linux: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
 - On macOS: nothing more. Pulldemon uses the sandbox that macOS includes.
-- An AI model on your machine. The steps below use [Ollama](https://ollama.com).
+- An AI model. Pick one below.
 
-Start Ollama and name a model that you have installed.
+### Use your Claude login
+
+This works on Linux. You need no API key.
+
+```bash
+claude auth login
+```
+
+Skip that command if you already use Claude Code. Pulldemon runs the Claude Code program that you have installed.
+Each review counts toward the limits of your Claude plan.
+
+Pulldemon uses your login only for changes that are yours. Read [who may use your login](review-a-pull-request.md#whose-pull-request-is-it).
+
+### Use a model on your machine
+
+This works on Linux and macOS. Start [Ollama](https://ollama.com) and name a model that you have installed.
 
 ```bash
 export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
@@ -44,6 +59,8 @@ The result stays in your terminal. Pulldemon picks the change like this:
 | Commits that are not on the main branch | Those commits, without your uncommitted edits |
 | Only uncommitted edits | Your staged and unstaged edits |
 | Neither | Nothing. It tells you how to review the last commit |
+
+If Pulldemon says that a branch may hold someone else's code, and it is all yours, run `git switch -c my-change`. Then review again.
 
 Pulldemon does not review new files that Git does not track. Run `git add` on them first.
 

@@ -2,9 +2,9 @@ import type { AgentDriver, DriverRunContext } from '../src/drivers/types.ts'
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { createHttpDriver } from '../src/drivers/index.ts'
@@ -608,8 +608,8 @@ describe('local-first pulld review execution and security hardening', () => {
             merge_commit_sha: sha,
             title: 'docs: fix typo',
             body: 'Fixes a typo in README.',
-            base: { ref: 'main', sha: BASE_SHA },
-            head: { ref: 'docs-fix', sha },
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'docs-fix', sha, repo: { full_name: 'acme/app' } },
           }),
           stderr: '',
         }
@@ -1325,7 +1325,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
   })
 
-  it('keeps provider login credentials completely outside the bwrap sandbox filesystem', async () => {
+  it('keeps every login outside the sandbox when Git cannot say whose change it is', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
@@ -1392,7 +1392,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(res._tag).toBe('Ok')
     expect(wrappedArgs.length).toBeGreaterThan(0)
-    // ZERO host home, provider auth dirs, or disposable credential-copy dirs may be mounted inside bwrap.
+    // This checkout has no branch, so nothing proves that the change is yours. No login may enter the sandbox.
     expect(wrappedArgs.some(a => a.includes(fakeHome))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('pulld-local-home-'))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('.claude') || a.includes('.codex') || a.includes('.credentials.json') || a.includes('auth.json'))).toBe(false)
@@ -1627,15 +1627,13 @@ describe('local-first pulld review execution and security hardening', () => {
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
 
-    const res = await runLocalReview({
+    const options = {
       prNumber: 77,
       preset: 'strict',
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
-      bwrapAvailable: false,
-      unsafeNoSandbox: true,
       drivers: [forkDriver],
-      exec: async (cmd, args) => {
+      exec: async (cmd: string, args: readonly string[]) => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
           return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'remote')
@@ -1681,8 +1679,18 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
         return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
       },
-    })
+    }
 
+    // A fork can be hostile, so --unsafe-no-sandbox never applies to one.
+    for (const bwrapAvailable of [true, false]) {
+      expect(await runLocalReview({ ...options, bwrapAvailable, unsafeNoSandbox: true })).toMatchObject({
+        _tag: 'Err',
+        error: { _tag: 'Configuration', message: expect.stringContaining('fork') },
+      })
+    }
+    expect(roundsRun).toBe(0)
+
+    const res = await runLocalReview({ ...options, bwrapAvailable: true })
     expect(res._tag).toBe('Ok')
     // Even for a plain src/utils.ts edit, external fork MUST trigger the round 2 dedicated security pass.
     expect(roundsRun).toBe(2)
@@ -3309,7 +3317,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('rejects host-only claude and opencode auth when bwrap is enabled instead of selecting them', async () => {
+  it('does not select a signed-in claude or opencode when Git cannot say whose change it is', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-sandbox-all-auth-'))
     const fakeBin = join(dir, 'bin')
     tempDirs.push(dir)
@@ -3339,7 +3347,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Auto selection must NOT pick host-only claude or opencode when bwrap is enabled.
+    // 1. Auto selection must not pick a login for a change that may be someone else's.
     const autoRes = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -3367,5 +3375,157 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(opencodeRes.error._tag).toBe('Configuration')
       expect(opencodeRes.error.message).toContain('OPENROUTER_API_KEY')
     }
+  })
+})
+
+describe('linked rule and policy files', () => {
+  /** Commits `files` and `links` on main, then leaves one uncommitted edit to review. */
+  async function linkedRepo(files: Record<string, string>, links: Record<string, string>): Promise<string> {
+    const repo = await mkdtemp(join(tmpdir(), 'pulld-linked-rules-'))
+    tempDirs.push(repo)
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, stdio: 'pipe' })
+    git('init', '-b', 'main')
+    for (const [path, content] of Object.entries({ 'README.md': 'hello\n', ...files })) {
+      await mkdir(dirname(join(repo, path)), { recursive: true })
+      await writeFile(join(repo, path), content, 'utf8')
+    }
+    for (const [path, target] of Object.entries(links))
+      await symlink(target, join(repo, path))
+    git('add', '-A')
+    git('commit', '-m', 'chore: init')
+    await writeFile(join(repo, 'README.md'), 'hello world\n', 'utf8')
+    return repo
+  }
+
+  function promptDriver(prompts: string[]): AgentDriver {
+    return {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async (ctx) => {
+        prompts.push(ctx.userPrompt)
+        return ok({
+          finalText: '',
+          proposals: [{ type: 'post_review', prNumber: ctx.job.repo.prNumber!, event: 'COMMENT', body: '', comments: [], findings: [] }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+  }
+
+  async function reviewLinkedRepo(repo: string) {
+    const prompts: string[] = []
+    const result = await runLocalReview({
+      cwd: repo,
+      env: { HOME: repo, XDG_CONFIG_HOME: repo },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [promptDriver(prompts)],
+    })
+    return { result, prompt: prompts[0] ?? '' }
+  }
+
+  it('reviews a repository whose CLAUDE.md links to AGENTS.md and sends the rules once', async () => {
+    const repo = await linkedRepo({ 'AGENTS.md': 'RULE_SENTINEL\n' }, { 'CLAUDE.md': 'AGENTS.md' })
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(prompt.split('RULE_SENTINEL')).toHaveLength(2)
+    expect(result).not.toHaveProperty('value.warnings')
+  })
+
+  it('follows a link into another folder, through a second link', async () => {
+    const repo = await linkedRepo(
+      { 'docs/rules/agents.md': 'NESTED_SENTINEL\n' },
+      { 'docs/current.md': 'rules/agents.md', 'AGENTS.md': './docs/current.md' },
+    )
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(prompt).toContain('--- AGENTS.md ---\nNESTED_SENTINEL')
+  })
+
+  it.each([
+    ['an absolute path', { 'CLAUDE.md': '/etc/passwd' }],
+    ['a path outside the repository', { 'CLAUDE.md': '../../etc/passwd' }],
+    ['a missing file', { 'CLAUDE.md': 'missing.md' }],
+    ['a folder', { 'CLAUDE.md': 'docs' }],
+    ['itself', { 'CLAUDE.md': 'CLAUDE.md' }],
+  ])('skips a rule file that links to %s and warns once', async (_case, links) => {
+    const repo = await linkedRepo({ 'AGENTS.md': 'KEPT_RULE\n', 'docs/note.md': 'note\n' }, links)
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(result).toMatchObject({
+      _tag: 'Ok',
+      value: { status: 'reviewed', warnings: [expect.stringContaining('CLAUDE.md')] },
+    })
+    expect(prompt).toContain('KEPT_RULE')
+    expect(prompt).not.toContain('--- CLAUDE.md ---')
+    expect(prompt).not.toContain('root:')
+  })
+
+  it('skips an unusable link that GitHub returns for a pull request', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-linked-pr-'))
+    tempDirs.push(dir)
+    const api: Record<string, unknown> = {
+      'repos/acme/app/pulls/7': {
+        number: 7,
+        state: 'open',
+        title: 'docs: hello',
+        changed_files: 1,
+        base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+        head: { ref: 'docs', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+      },
+      [`repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`]: { files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }] },
+      [`repos/acme/app/contents/CLAUDE.md?ref=${BASE_SHA}`]: { type: 'symlink', target: '/etc/passwd', size: 11 },
+    }
+    const result = await runLocalReview({
+      prNumber: 7,
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [promptDriver([])],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'gh' && args[1] === '-H')
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+        const body = cmd === 'gh' ? api[args[1] ?? ''] : undefined
+        return body
+          ? { exitCode: 0, stdout: JSON.stringify(body), stderr: '' }
+          : { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      },
+    })
+    expect(result).toMatchObject({
+      _tag: 'Ok',
+      value: { status: 'reviewed', warnings: [expect.stringContaining('CLAUDE.md')] },
+    })
+  })
+
+  it('prints the warning on stderr so that JSON output stays clean', async () => {
+    const repo = await linkedRepo({}, { 'CLAUDE.md': '/etc/passwd' })
+    let out = ''
+    let errOut = ''
+    const code = await runCli(['review', '--unsafe-no-sandbox', '--json'], {
+      cwd: repo,
+      env: { HOME: repo, XDG_CONFIG_HOME: repo },
+      platform: 'linux',
+      probeSandbox: () => false,
+      drivers: [promptDriver([])],
+      stdout: (text) => { out += text },
+      stderr: (text) => { errOut += text },
+    })
+    expect(code).toBe(0)
+    expect(JSON.parse(out)).toMatchObject({ status: 'reviewed' })
+    expect(errOut).toContain('CLAUDE.md')
+  })
+
+  it('follows a linked .pulld.yaml, and stops the review when the link is bad', async () => {
+    const good = await linkedRepo({ 'config/pulld.yaml': 'preset: strict\n' }, { '.pulld.yaml': 'config/pulld.yaml' })
+    expect((await reviewLinkedRepo(good)).result).toMatchObject({ _tag: 'Ok', value: { preset: 'strict' } })
+
+    const bad = await linkedRepo({}, { '.pulld.yaml': '/etc/passwd' })
+    const { result, prompt } = await reviewLinkedRepo(bad)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('.pulld.yaml') } })
+    expect(prompt).toBe('')
   })
 })

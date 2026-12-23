@@ -1,6 +1,6 @@
 # Review a pull request
 
-Review any pull request that you can open, on a public or private repository. Pulldemon posts nothing until you ask.
+Review a pull request on a public or private repository. Pulldemon posts nothing until you ask.
 
 ## Before you start
 
@@ -24,6 +24,28 @@ You can also paste the address of the pull request.
 ```bash
 npx pulldemon review https://github.com/owner/repo/pull/123
 ```
+
+## Whose pull request is it?
+
+Your Claude login and your API keys are for your own work. A model on your machine can review any change.
+
+| Who opened it | Claude login | API key | Model on your machine |
+| --- | --- | --- | --- |
+| You | Yes | Yes | Yes |
+| A teammate or a bot | No | After you turn it on | Yes |
+| Anyone, from a fork | Never | After you turn it on | Yes |
+
+Turn it on in your own settings file, `~/.config/pulld/profile.yaml`. Pulldemon never reads these lines from a repository.
+
+```yaml
+# Whose changes your API keys may review.
+allowKeyFor: [teammates, bots, forks]
+# Accounts whose pull requests count as yours, such as your own agent.
+mine: ['my-agent[bot]']
+```
+
+On a public repository, Pulldemon ignores `mine`, because strangers can write the issues that an agent works from.
+To accept that risk, add `mineOnPublicRepos: true`.
 
 ## Post the result
 

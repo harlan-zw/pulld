@@ -18,13 +18,15 @@ import type {
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
+import type { ReadCommand } from './trust-facts.ts'
+import type { ReviewedChange } from './trust.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
@@ -35,7 +37,7 @@ import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview } from './local-readiness.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -62,6 +64,8 @@ import {
 import { prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
+import { decideProviderAccess } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -69,6 +73,7 @@ const execFileAsync = promisify(execFile)
 const MAX_DIFF_CHARS = 120_000
 const MAX_RULE_FILE_CHARS = 4_000
 const MAX_TOTAL_RULE_CHARS = 16_000
+const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
@@ -252,6 +257,8 @@ export interface LocalReviewResult extends ReviewBranding {
   reviewContext?: string[]
   context?: 'commit' | 'working_tree' | 'diff_only'
   licenseWarning?: string
+  /** Problems that did not stop the review. The CLI prints them on stderr. */
+  warnings?: string[]
   status: 'reviewed' | 'no_changes'
   targetLabel: string
   repository?: string
@@ -631,31 +638,65 @@ async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise
   return undefined
 }
 
-function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha: string): PolicyFileReader {
-  return async (relativePath: string): Promise<Result<string | null, TaskFailure>> => {
-    const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
-    const treeRes = await safeExec(execFn, 'git', ['ls-tree', '--', commitSha, normalizedPath], { cwd })
-    if (treeRes._tag === 'Err')
-      return treeRes
-    if (treeRes.value.exitCode !== 0)
-      return err({ _tag: 'Configuration', message: `Cannot inspect ${normalizedPath} at base commit ${commitSha.slice(0, 7)}.` })
-    const trimmed = treeRes.value.stdout.trim()
-    if (trimmed.length === 0)
-      return ok(null)
-    const firstLine = trimmed.split('\n')[0] ?? ''
-    const tabIndex = firstLine.indexOf('\t')
-    const meta = tabIndex >= 0 ? firstLine.slice(0, tabIndex) : ''
-    const pathCol = tabIndex >= 0 ? firstLine.slice(tabIndex + 1) : ''
-    const match = /^(\d{6}) (\w+) [0-9a-f]+$/.exec(meta)
-    if (!match || (match[1] !== '100644' && match[1] !== '100755') || match[2] !== 'blob' || pathCol !== normalizedPath)
-      return err({ _tag: 'Configuration', message: `${normalizedPath} at base commit ${commitSha.slice(0, 7)} must be a regular file.` })
+/** One path at a pinned commit. A link that leaves the commit is `Unusable`, never followed. */
+type BaseFile
+  = | { _tag: 'Missing' }
+    | { _tag: 'File', content: string }
+    | { _tag: 'Unusable', reason: string }
 
-    const showRes = await safeExec(execFn, 'git', ['show', `${commitSha}:${normalizedPath}`], { cwd })
-    if (showRes._tag === 'Err')
-      return showRes
-    if (showRes.value.exitCode !== 0)
-      return err({ _tag: 'Configuration', message: `Cannot read ${normalizedPath} from base commit ${commitSha.slice(0, 7)}.` })
-    return ok(showRes.value.stdout)
+type BaseFileReader = (relativePath: string) => Promise<Result<BaseFile, TaskFailure>>
+
+function normalizeCommitPath(relativePath: string): string {
+  return relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+}
+
+/** Resolves a link inside its commit. Returns undefined when the target leaves the repository. */
+function resolveCommitLink(linkPath: string, target: string): string | undefined {
+  if (!target || target.includes('\0') || target.includes('\\') || posix.isAbsolute(target))
+    return undefined
+  const resolved = posix.join(posix.dirname(linkPath), target)
+  return resolved === '.' || resolved === '..' || resolved.startsWith('../') ? undefined : resolved
+}
+
+function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha: string): BaseFileReader {
+  const shortSha = commitSha.slice(0, 7)
+  return async (relativePath) => {
+    const requestedPath = normalizeCommitPath(relativePath)
+    let path = requestedPath
+    for (let step = 0; step <= MAX_COMMIT_LINK_STEPS; step++) {
+      const treeRes = await safeExec(execFn, 'git', ['ls-tree', '--', commitSha, path], { cwd })
+      if (treeRes._tag === 'Err')
+        return treeRes
+      if (treeRes.value.exitCode !== 0)
+        return err({ _tag: 'Configuration', message: `Cannot inspect ${path} at base commit ${shortSha}.` })
+      const trimmed = treeRes.value.stdout.trim()
+      if (trimmed.length === 0) {
+        return ok(step === 0
+          ? { _tag: 'Missing' }
+          : { _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} links to a missing file.` })
+      }
+      const firstLine = trimmed.split('\n')[0] ?? ''
+      const tabIndex = firstLine.indexOf('\t')
+      const meta = tabIndex >= 0 ? firstLine.slice(0, tabIndex) : ''
+      const pathCol = tabIndex >= 0 ? firstLine.slice(tabIndex + 1) : ''
+      const mode = /^(100644|100755|120000) blob [0-9a-f]+$/.exec(meta)?.[1]
+      if (!mode || pathCol !== path)
+        return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} must be a regular file.` })
+
+      const showRes = await safeExec(execFn, 'git', ['show', `${commitSha}:${path}`], { cwd })
+      if (showRes._tag === 'Err')
+        return showRes
+      if (showRes.value.exitCode !== 0)
+        return err({ _tag: 'Configuration', message: `Cannot read ${path} from base commit ${shortSha}.` })
+      if (mode !== '120000')
+        return ok({ _tag: 'File', content: showRes.value.stdout })
+
+      const target = resolveCommitLink(path, showRes.value.stdout)
+      if (!target)
+        return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} links outside the repository.` })
+      path = target
+    }
+    return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} has more than ${MAX_COMMIT_LINK_STEPS} links to follow.` })
   }
 }
 
@@ -665,9 +706,9 @@ function createGhCommitFileReader(
   repository: string,
   commitSha: string,
   hostname?: string,
-): PolicyFileReader {
-  return async (relativePath: string): Promise<Result<string | null, TaskFailure>> => {
-    const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+): BaseFileReader {
+  return async (relativePath) => {
+    const normalizedPath = normalizeCommitPath(relativePath)
     const encodedPath = normalizedPath.split('/').map(encodeURIComponent).join('/')
     const res = await safeExec(
       execFn,
@@ -680,7 +721,7 @@ function createGhCommitFileReader(
     if (res.value.exitCode !== 0) {
       const detail = `${res.value.stderr} ${res.value.stdout}`.toLowerCase()
       if (detail.includes('404') || detail.includes('not found'))
-        return ok(null)
+        return ok({ _tag: 'Missing' })
       return err({ _tag: 'Permanent', message: `Cannot read ${normalizedPath} at base commit ${commitSha.slice(0, 7)} via gh api.` })
     }
     let parsed: unknown
@@ -690,20 +731,36 @@ function createGhCommitFileReader(
     catch {
       return err({ _tag: 'Permanent', message: `Invalid JSON reading ${normalizedPath} at ${commitSha.slice(0, 7)}.` })
     }
+    // GitHub follows a link to a regular file in the repository. Every other link keeps the type "symlink".
     const obj = githubObject(parsed)
     if (!obj || obj.type !== 'file' || typeof obj.content !== 'string')
-      return err({ _tag: 'Configuration', message: `${normalizedPath} at base commit ${commitSha.slice(0, 7)} must be a regular file.` })
-    const decoded = obj.encoding === 'base64'
+      return ok({ _tag: 'Unusable', reason: `${normalizedPath} at base commit ${commitSha.slice(0, 7)} must be a regular file.` })
+    const content = obj.encoding === 'base64'
       ? Buffer.from(obj.content.replaceAll(/\s+/g, ''), 'base64').toString('utf8')
       : obj.content
-    return ok(decoded)
+    return ok({ _tag: 'File', content })
   }
 }
 
+/** Reads policy. An unusable policy file stops the review. */
+function toPolicyFileReader(readCommitFile: BaseFileReader): PolicyFileReader {
+  return async (relativePath) => {
+    const file = await readCommitFile(relativePath)
+    if (file._tag === 'Err')
+      return file
+    if (file.value._tag === 'Unusable')
+      return err({ _tag: 'Configuration', message: file.value.reason })
+    return ok(file.value._tag === 'File' ? file.value.content : null)
+  }
+}
+
+/** Reads rule files. An unusable rule file is skipped with a warning. */
 async function loadTrustedRuleContextFromReader(
-  readFileAtBase: PolicyFileReader,
-): Promise<Result<Array<{ name: string, content: string }>, TaskFailure>> {
-  const loaded: Array<{ name: string, content: string }> = []
+  readFileAtBase: BaseFileReader,
+): Promise<Result<{ rules: Array<{ name: string, content: string }>, warnings: string[] }, TaskFailure>> {
+  const rules: Array<{ name: string, content: string }> = []
+  const warnings: string[] = []
+  const seen = new Set<string>()
   let totalChars = 0
   for (const fileName of TRUSTED_RULE_FILES) {
     if (totalChars >= MAX_TOTAL_RULE_CHARS)
@@ -711,15 +768,20 @@ async function loadTrustedRuleContextFromReader(
     const fileRes = await readFileAtBase(fileName)
     if (fileRes._tag === 'Err')
       return fileRes
-    const trimmed = fileRes.value?.trim() ?? ''
-    if (!trimmed)
+    if (fileRes.value._tag === 'Unusable') {
+      warnings.push(`Skipped a rule file: ${fileRes.value.reason}`)
       continue
+    }
+    const trimmed = fileRes.value._tag === 'File' ? fileRes.value.content.trim() : ''
+    if (!trimmed || seen.has(trimmed))
+      continue
+    seen.add(trimmed)
     const remaining = MAX_TOTAL_RULE_CHARS - totalChars
     const snippet = trimmed.slice(0, Math.min(MAX_RULE_FILE_CHARS, remaining))
-    loaded.push({ name: fileName, content: snippet })
+    rules.push({ name: fileName, content: snippet })
     totalChars += snippet.length
   }
-  return ok(loaded)
+  return ok({ rules, warnings })
 }
 
 function parseRequiredAppId(raw: unknown): number | undefined {
@@ -1354,7 +1416,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
-  let readBaseFile: PolicyFileReader
+  let readBaseFile: BaseFileReader
+  let change: ReviewedChange
+
+  const readCommand: ReadCommand = async (command, args) => {
+    const res = await safeExec(execFn, command, args, { cwd })
+    return res._tag === 'Ok' && res.value.exitCode === 0 ? res.value.stdout.trim() : undefined
+  }
 
   const fetchCompletePrFilesViaGh = async (
     repoSlug: string,
@@ -1461,6 +1529,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     // Always use the PR's actual target branch ref from GitHub for CI requirements and metadata.
     baseRef = prBaseRef
     isFork = derivePullRequestIsFork(prObj, repository)
+    change = readPullRequestChange(prObj)
     prDraft = prObj?.draft === true
     prHasMergeConflicts = typeof prObj?.mergeable_state === 'string'
       && prObj.mergeable_state.trim().toLowerCase() === 'dirty'
@@ -1555,6 +1624,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (headRes.value.exitCode !== 0 || !COMMIT_SHA_40_PATTERN.test(headSha))
       return err({ _tag: 'Configuration', message: `Cannot resolve review commit "${headSpec}".` })
     workspaceCommit = headSha
+    change = await readLocalChange(readCommand, headSpec)
     const resolvedBaseShaRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${baseSpec}^{commit}`], { cwd })
     if (resolvedBaseShaRes._tag === 'Err')
       return resolvedBaseShaRes
@@ -1667,8 +1737,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     defaultPreset = trimmedPreset
   }
 
+  const readPolicyFile = toPolicyFileReader(readBaseFile)
   const readPolicyLayer: PolicyFileReader = async (relativePath) => {
-    const res = await readBaseFile(relativePath)
+    const res = await readPolicyFile(relativePath)
     if (res._tag === 'Err' || !defaultPreset || relativePath !== '.pulld.yaml')
       return res
     if (res.value === null || res.value.trim().length === 0)
@@ -1712,7 +1783,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
-  const loaded = options.profile ? ok(options.profile) : await loadDaemonProfile(options.profilePath ?? localProfilePath(env))
+  const profilePath = options.profilePath ?? localProfilePath(env)
+  const loaded = options.profile ? ok(options.profile) : await loadDaemonProfile(profilePath)
   if (loaded._tag === 'Err')
     return loaded
   const profile = loaded.value
@@ -1726,7 +1798,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const rulesRes = await loadTrustedRuleContextFromReader(readBaseFile)
   if (rulesRes._tag === 'Err')
     return rulesRes
-  const rules = rulesRes.value
+  const { rules, warnings } = rulesRes.value
 
   const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
   const effectiveEnvLicensePublicKey = options.licensePublicKeyPem ?? env.PULLD_LICENSE_PUBLIC_KEY
@@ -1799,10 +1871,24 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
+  const person = await readTrustedPerson(
+    async path => Number(await readCommand('gh', ghApiArgs(path, githubHostname, ['--jq', '.id']))) || undefined,
+    profile,
+    profilePath,
+    change,
+  )
+  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value) })
+  if (access.localModel._tag === 'Refused')
+    return err({ _tag: 'Configuration', message: access.localModel.reason })
+
+  const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
   const model = options.model ?? repoConfig.model
   const { selection } = await probeLocalReview({
     env,
     profile,
+    access,
+    platform,
+    reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
     sandboxed: sandbox.value !== 'none',
     requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
     ...(model !== undefined ? { model } : {}),
@@ -1810,8 +1896,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(options.signal ? { signal: options.signal } : {}),
   })
   if (selection._tag === 'Err')
-    return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
+    return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
   const selectedDriver = selection.value
+  const login = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
+    ? findClaudeLogin(env, platform)
+    : undefined
+  const loginFile = login?._tag === 'Ok' ? login.value : undefined
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
@@ -1938,6 +2028,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         snapshotArchive,
         sandboxBackend: sandbox.value,
         requireSandbox: options.unsafeNoSandbox !== true,
+        ...(loginFile ? { loginFile } : {}),
       })
       if (prepared._tag === 'Err')
         return prepared
@@ -1964,10 +2055,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         },
       })
     }
-    const initial = await freshContext()
-    if (initial._tag === 'Err')
-      return initial
-    return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+    const attempt = async (): Promise<Result<ReviewTurn>> => {
+      const initial = await freshContext()
+      if (initial._tag === 'Err')
+        return initial
+      return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+    }
+    const first = await attempt()
+    // Claude on the host can replace the login file during a review. A second mount picks up the new one.
+    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' ? attempt() : first
   }
 
   let rawPostReview: ReviewTurn['review']
@@ -1979,6 +2075,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
+      if (turnResult.error._tag === 'Authorization' && loginFile) {
+        return err({
+          _tag: 'Authorization',
+          message: 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
+        })
+      }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
         return err({
           _tag: 'Authorization',
@@ -2441,6 +2543,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     renderedMarkdown,
     ...(postedUrl ? { postedUrl } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...reviewBranding(resolvedLicense),
   })
 }
