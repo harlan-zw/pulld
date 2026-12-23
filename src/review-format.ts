@@ -85,8 +85,8 @@ const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 /** Shown once, when the release that reviewed is too old to check earlier problems. */
 /** Our comment lost them, and no thread holds them. */
 export function describeLostBlockers(count: number): string {
-  const gone = count === 1 ? 'is no longer in this comment, so nobody checked it again. If it is' : 'are no longer in this comment, so nobody checked them again. If they are'
-  return `${plural(count, 'problem')} of an earlier review ${gone} repaired, delete this comment and start a new review.`
+  const [problems, checked] = count === 1 ? ['1 problem', 'it was'] : ['some problems', 'they were']
+  return `We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is repaired, delete this comment and start a new review.`
 }
 
 export const UPDATE_HINT = 'Update Pulldemon where your reviews run, and it checks this again.'

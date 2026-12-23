@@ -108,7 +108,8 @@ export function followRenames(problems: readonly StoredProblem[], renames: Reado
  * What we know about earlier problems, from our comment and from our open threads.
  *
  * A person can delete the comment, and an older release overwrites its hidden result. The threads survive both.
- * They also know where a line is now. `lostBlockers` counts what neither of them holds.
+ * They also know where a line is now. `lostBlockers` counts what neither of them holds. Only a thread lowers it, because
+ * nobody can know if a new blocker is a lost one.
  */
 export function recallProblems(input: {
   review: ReviewResult | undefined
@@ -125,11 +126,11 @@ export function recallProblems(input: {
     const thread = readOwnOpenThread(node, input.trustOptions)
     if (!thread)
       continue
-    // Older releases gave two problems with one title the same id, so the closest line decides.
+    // Older releases gave two problems with one title the same id, so then the closest line decides.
     const at = problems
       .map((problem, index) => ({ index, problem, far: Math.abs((problem.line ?? 0) - (thread.problem.line ?? problem.line ?? 0)) }))
       .filter(({ index, problem }) => !matched.has(index) && (problem.id === thread.problem.id || findingFingerprint(problem) === thread.problem.id))
-      .sort((a, b) => a.far - b.far)[0]
+      .sort((a, b) => Number(b.problem.id === thread.problem.id) - Number(a.problem.id === thread.problem.id) || a.far - b.far)[0]
       ?.index ?? problems.length
     const known = problems[at]
     const problem = known

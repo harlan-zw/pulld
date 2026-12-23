@@ -124,7 +124,7 @@ export function reviewHeadline(report: ReviewReport): string {
     return `Please check ${plural(report.possible.length, 'possible problem')}.`
   const unchecked = uncheckedCount(report)
   if (unchecked > 0)
-    return `Please check ${plural(unchecked, 'earlier problem')}.`
+    return `Please check ${(report.lostBlockers ?? 0) > 1 ? 'the earlier problems' : plural(unchecked, 'earlier problem')}.`
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`

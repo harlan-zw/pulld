@@ -457,6 +457,27 @@ describe('an earlier problem after a new push', () => {
       expect((await pr.review([], [{ id: later, answer: 'gone' }])).result).toBe('blocked')
     })
 
+    it('gives a new one its own id when the old one is gone', async () => {
+      const pr = pullRequest()
+      const far = { ...first, line: 500 }
+      await pr.review([first])
+      const { comment } = await pr.review([far], [{ id: findingFingerprint(first), answer: 'gone' }])
+      const later = ids(comment).find(([line]) => line === 500)![1]
+      expect(later).not.toBe(findingFingerprint(first))
+      // The next review is asked about both. A "gone" for line 42 says nothing about line 500.
+      const { result, comment: next } = await pr.review([], [{ id: findingFingerprint(first), answer: 'gone' }, { id: later, answer: 'still there' }])
+      expect(result).toBe('blocked')
+      expect(ids(next)).toEqual(expect.arrayContaining([[500, later, 'open'], [42, findingFingerprint(first), 'fixed']]))
+    })
+
+    it('knows each problem by its id, also when the other one is closer to the thread', () => {
+      const [plain, numbered] = [findingFingerprint(first), 'b'.repeat(64)]
+      const review = { result: 'blocked' as const, problems: [{ ...first, id: plain, line: 300, state: 'open' as const }, { ...first, id: numbered, line: 44, state: 'open' as const }] }
+      const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${plain} -->`, path: first.path, line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+      const { problems } = recallProblems({ review, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
+      expect(problems.map(({ id: known, line }) => [known, line])).toEqual([[plain, 42], [numbered, 44]])
+    })
+
     it('follows one problem that moved when an older reviewer raises it again', async () => {
       const pr = pullRequest()
       await pr.review([first], undefined, {})
@@ -528,10 +549,13 @@ describe('an earlier problem after a new push', () => {
       pr.comments[0]!.body = failedOldRun
       const { result, comment } = await pr.review([])
       expect(result).toBe('review')
-      expect(comment).toContain('1 problem of an earlier review is no longer in this comment, so nobody checked it again. If it is repaired, delete this comment and start a new review.')
-      // Found again, it is a known problem. Its own check decides from then on.
-      expect((await pr.review([{ ...blocker, path: 'src/other.ts' }])).comment).not.toContain('no longer in this comment')
-      expect((await pr.review([], [{ id: findingFingerprint({ ...blocker, path: 'src/other.ts' }), answer: 'gone' }])).result).toBe('ready')
+      expect(comment).toContain('We lost 1 problem of an earlier review and cannot tell if it was checked again. If every earlier problem is repaired, delete this comment and start a new review.')
+      // Nobody can know if a blocker that comes later is the lost one, so its repair clears only itself.
+      const other = { ...blocker, summary: 'The retry never stops', path: 'src/other.ts', line: 90 }
+      await pr.review([other])
+      const repaired = await pr.review([], [{ id: findingFingerprint(other), answer: 'gone' }])
+      expect(repaired.result).toBe('review')
+      expect(repaired.comment).toContain('We lost 1 problem')
     })
 
     it('starts again when a person deletes the comment, as it says', async () => {
@@ -622,7 +646,7 @@ describe('an earlier problem after a new push', () => {
       await pr.review(findings)
       const second = await pr.review([], allGone(findings))
       expect(second.result).toBe('review')
-      expect(second.comment).toMatch(/^\d+ problems of an earlier review are no longer in this comment, so nobody checked them again\. If they are repaired, delete this comment and start a new review\.$/m)
+      expect(second.comment).toMatch(/^We lost some problems of an earlier review and cannot tell if they were checked again\. If every earlier problem is repaired, delete this comment and start a new review\.$/m)
       // It does not forget them on the next push either.
       expect((await pr.review([])).result).toBe('review')
     })
