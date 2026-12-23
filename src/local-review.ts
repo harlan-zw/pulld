@@ -2270,7 +2270,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         }
         else if (baseRef && liveBaseRef && liveBaseRef !== baseRef) {
           stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
-          postError = `Pull request #${prNumber} now targets ${liveBaseRef}. This review compared it with ${baseRef}.`
+          postError = `Pull request #${prNumber} now targets ${liveBaseRef}. This review compared it with ${baseRef}. To review it again, run npx pulldemon review --pr ${prNumber} --post`
         }
         else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
           stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
@@ -2463,7 +2463,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   // The review is finished and paid for. A problem with the comment must never hide it.
   let posted: PublishedReviewComment | undefined
   if (options.post && !postError && prNumber !== undefined && repository && headSha) {
-    const published = await publishReviewComment({
+    const comment = {
       exec: execFn,
       cwd,
       repository,
@@ -2471,7 +2471,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       prNumber,
       headSha,
       body: renderedMarkdown,
-    })
+    }
+    let published = await publishReviewComment(comment)
+    if (published._tag === 'Err' && published.error._tag === 'Transient')
+      published = await publishReviewComment(comment)
     if (published._tag === 'Ok')
       posted = published.value
     else

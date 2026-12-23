@@ -95,7 +95,7 @@ export async function publishReviewComment(input: ReviewComment): Promise<Result
     if (pullRequest.state !== 'OPEN')
       return err({ _tag: 'Permanent', message: `Pull request #${prNumber} is no longer open.` })
     if (String(pullRequest.headRefOid).toLowerCase() !== headSha.toLowerCase())
-      return err({ _tag: 'Permanent', message: `Pull request #${prNumber} has a newer commit, ${String(pullRequest.headRefOid).slice(0, 7)}. This review read ${headSha.slice(0, 7)}.` })
+      return err({ _tag: 'Permanent', message: `Pull request #${prNumber} has a newer commit, ${String(pullRequest.headRefOid).slice(0, 7)}. This review read ${headSha.slice(0, 7)}. To review the new commit, run npx pulldemon review --pr ${prNumber} --post` })
     pullRequestId = pullRequest.id
 
     // Newest first. A hidden comment stays hidden after an edit, so it does not count.
