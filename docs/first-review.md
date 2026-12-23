@@ -54,8 +54,17 @@ npx pulldemon review --base HEAD~1
 
 ## Read the result
 
-A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.
-A review can miss a bug, and it does not run your tests.
+The first line says what to do.
+
+| First line | What it means |
+| --- | --- |
+| `No problems found.` | Nothing to fix |
+| `Fix 1 problem before you push.` | The review shows the place, the reason and a fix |
+| `Please check 1 possible problem.` | It could be serious, but the reviewer could not confirm it |
+| `Please read deploy.yml yourself.` | A mistake in this file could do real harm, so a person should read it |
+| `Please read the rest yourself.` | The change was too large, or a part was left out. The review names it |
+
+Optional notes can wait. A review can miss a bug, and it does not run your tests.
 
 ## Ask your coding agent
 
