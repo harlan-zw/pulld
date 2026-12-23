@@ -77,11 +77,11 @@ function describeWait({ repository, progress }: WatchedPullRequest & { progress:
     return `Waiting until tomorrow. Today's ${count(state.dailyLimit, 'review')} are used.`
   const first = state.pullRequests.find(item => item.progress._tag === 'Reviewing')
   if (first)
-    return `Waiting for the review of ${first.repository === repository ? '' : first.repository}#${first.number} to finish.`
+    return `Waiting for the review of ${first.repository === repository ? '' : `${first.repository} `}#${first.number} to finish.`
   return 'Waiting. The review starts within a minute.'
 }
 
-/** One line that answers "was it reviewed, and if not, why or until when?" */
+/** Answers "was it reviewed, and if not, why or until when?" */
 function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: { live: boolean, now: number }): string {
   const { progress } = entry
   switch (progress._tag) {
@@ -100,7 +100,7 @@ function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: {
     case 'Reviewed':
       return `${describeResult(progress.result, ago(progress.at, now))}${progress.commentUrl ? '' : ' It closed before the comment was posted.'}`
     case 'NotReviewed':
-      return `Not reviewed. ${sentence(progress.reason)}${progress.cause === 'closed' ? '' : ` To try again, run: npx pulldemon review ${entry.url} --post`}`
+      return `Not reviewed. ${sentence(progress.reason)}${progress.cause === 'closed' ? '' : `\nTry again: npx pulldemon review ${entry.url} --post`}`
     case 'Skipped':
       return `Not reviewed. ${sentence(progress.reason)}`
   }
@@ -130,7 +130,7 @@ export function formatWatchStatus(state: WatchState, { live, now }: { live: bool
   const old = new Set(sorted.filter(entry => finishedAt(entry) > 0).slice(MAX_RESULTS))
   for (const entry of sorted.filter(item => !old.has(item))) {
     const title = clean(entry.title)
-    lines.push('', `  ${entry.repository} #${entry.number}  ${title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1).trimEnd()}…` : title}`.trimEnd(), `    ${describe(entry, state, { live, now })}`)
+    lines.push('', `  ${entry.repository} #${entry.number}  ${title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1).trimEnd()}…` : title}`.trimEnd(), ...describe(entry, state, { live, now }).split('\n').map(text => `    ${text}`))
   }
   if (old.size > 0)
     lines.push('', `${count(old.size, 'older result')} are not shown. See them with npx pulldemon status --json.`)
@@ -157,7 +157,7 @@ export function formatWatchEvent(event: WatchEvent, state: WatchState, now: numb
         return line(`${name}  Reviewing ${headSha.slice(0, 7)}.`)
       if (progress._tag === 'Reviewed' && progress.commentUrl)
         return line(`${name}  ${describeResult(progress.result)} ${progress.commentUrl}`)
-      return line(`${name}  ${describe(event.pullRequest, state, { live: true, now })}`)
+      return line(`${name}  ${describe(event.pullRequest, state, { live: true, now }).replace('\n', '\n       ')}`)
     }
     case 'Repository': {
       const { name, problem } = event.repository
