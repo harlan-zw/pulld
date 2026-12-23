@@ -416,6 +416,22 @@ const reviewKeys = new Set([
 const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
 const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
 
+// Reviews of code quote code, so a brace alone proves nothing. These are the traces of review data that did not parse.
+const unquotedReviewField = /[{,\s]`?(?:proposals|findings|severity|confidence|classification|valueSignals|visionFit|scopeFit|worth|needsHuman)`?\s*:/i
+const unquotedFindingField = /[{,\s]`?(?:summary|proof|fix|path|line|event|value|type|body)`?\s*:\s*["'`]/i
+// The start of a JSON object or of a finding. An escaped quote means JSON inside a string.
+const objectStart = /\{\s*(?:\\?["'`“”‘’]|\\u|(?:summary|severity|confidence|proof)\b)/i
+
+function looksLikeReviewData(text: string): boolean {
+  return reviewField.test(text) || objectStart.test(text)
+    || (text.includes('{') && (text.includes('post_review') || unquotedReviewField.test(text) || unquotedFindingField.test(text)))
+}
+
+/** "No REQUEST_CHANGES needed" denies a veto. Any other mention can be one. */
+function statesVeto(text: string): boolean {
+  return /\bREQUEST_CHANGES\b/i.test(text.replace(/\b(?:no|not)(?: (?:a|any|need to|need for|reason to))? `?REQUEST_CHANGES\b(?!`?\s*:)/gi, ''))
+}
+
 // A bare JSON example in prose is fine unless it contains a misplaced verdict.
 function containsReviewData(value: unknown): boolean {
   const pending = [value]
@@ -449,6 +465,7 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
   if (fencedBlocks.length > 1 || FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
     return null
   let sawEnvelope = false
+  let vetoed = false
   for (const [index, block] of [...fencedBlocks, outside].entries()) {
     const whole = parseProposalsJsonWithRecovery(block)
     if (index < fencedBlocks.length && !whole)
@@ -461,10 +478,11 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
       unparsed.push(block.slice(cursor, start))
       cursor = start + candidate.length
       if (!envelope) {
-        // Keep plain JSON examples separate from the surrounding prose.
+        // Keep plain JSON and code examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
-        if (!isPlainObject(object) || containsReviewData(object))
+        if (isPlainObject(object) ? containsReviewData(object) : looksLikeReviewData(candidate))
           return null
+        vetoed ||= !isPlainObject(object) && statesVeto(candidate)
         continue
       }
       // Never infer a clean verdict from only the entries the output parser kept.
@@ -492,14 +510,15 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
         reviews.push(parsed.value)
       }
     }
-    // Every object must have parsed above. Stray delimiters and verdict
-    // fragments are ambiguous even when their field names are malformed.
+    // Finished objects were read above. What remains is prose, or data that was cut off.
     unparsed.push(block.slice(cursor))
-    for (const part of unparsed) {
-      if (/[{}]|\bREQUEST_CHANGES\b/i.test(part) || reviewField.test(part))
-        return null
-    }
+    if (unparsed.some(looksLikeReviewData))
+      return null
+    vetoed ||= unparsed.some(statesVeto)
   }
+  // Prose may explain a veto that the review states. It must not contradict the review.
+  if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
+    return null
   return reviews
 }
 
