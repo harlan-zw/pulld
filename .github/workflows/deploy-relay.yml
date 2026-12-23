@@ -12,6 +12,7 @@ on:
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/result.ts
+      - src/core/settle.ts
       - src/credential-path.ts
       - src/finding-scope.ts
       - src/github-auth.ts
@@ -36,6 +37,7 @@ on:
       - src/profile.ts
       - src/proposal-payload.ts
       - src/protocol.ts
+      - src/publisher/earlier.ts
       - src/publisher/issue.ts
       - src/publisher/patch.ts
       - src/publisher/review.ts
@@ -57,6 +59,7 @@ on:
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/result.ts
+      - src/core/settle.ts
       - src/credential-path.ts
       - src/finding-scope.ts
       - src/github-auth.ts
@@ -81,6 +84,7 @@ on:
       - src/profile.ts
       - src/proposal-payload.ts
       - src/protocol.ts
+      - src/publisher/earlier.ts
       - src/publisher/issue.ts
       - src/publisher/patch.ts
       - src/publisher/review.ts
