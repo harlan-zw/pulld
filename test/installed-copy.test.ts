@@ -406,10 +406,10 @@ describe('the commands of the service', () => {
       await mkdir(dirname(path.replace('~', root)), { recursive: true })
       await writeFile(path.replace('~', root), text.replaceAll('/HOME', root))
     }
-    const service = spawnSync('systemd-run', ['--user', '--wait', '--pipe', '--collect', `--unit=${SERVICE_SYSTEMD_UNIT}`, `--setenv=HOME=${root}`, process.execPath, program, 'start'], { encoding: 'utf8' })
+    const service = spawnSync('systemd-run', ['--user', '--wait', '--pipe', '--collect', `--unit=${SERVICE_SYSTEMD_UNIT}`, `--setenv=HOME=${root}`, `--setenv=XDG_CONFIG_HOME=${root}/.config`, process.execPath, program, 'start'], { encoding: 'utf8' })
     expect(service.stderr).toContain(inProject + install('pulldemon service install --force'))
     expect(service.status).not.toBe(0)
-    const person = spawnSync(process.execPath, [program, 'start'], { encoding: 'utf8', env: { ...process.env, HOME: root } })
+    const person = spawnSync(process.execPath, [program, 'start'], { encoding: 'utf8', env: { ...process.env, HOME: root, XDG_CONFIG_HOME: `${root}/.config` } })
     expect(person.stderr).not.toContain('npm install --global')
   }, 120_000)
 
