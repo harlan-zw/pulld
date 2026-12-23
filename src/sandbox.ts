@@ -30,7 +30,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
@@ -464,7 +464,9 @@ export interface DetectSandboxBackendOptions {
 
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
-    execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
+    // A relative PATH entry points into the folder under review, which can hold a planted program.
+    const PATH = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter)
+    execFileSync(command, args, { stdio: 'ignore', timeout: 2000, env: { ...process.env, PATH } })
     return true
   }
   catch {

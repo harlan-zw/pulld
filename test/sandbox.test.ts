@@ -691,6 +691,23 @@ describe('inspectTarArchiveSafety', () => {
   })
 })
 
+it('never runs a sandbox program from the folder under review', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'pulld-planted-'))
+  try {
+    await mkdir(join(repo, 'bin'))
+    await writeFile(join(repo, 'bin/bwrap'), `#!/bin/sh\ntouch ${join(repo, 'started')}\n`, { mode: 0o755 })
+    const sandbox = JSON.stringify(new URL('../src/sandbox.ts', import.meta.url).href)
+    await execFileAsync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `const { detectSandboxBackend } = await import(${sandbox}); detectSandboxBackend({ platform: 'linux' })`], {
+      cwd: repo,
+      env: { ...process.env, PATH: `./bin:${process.env.PATH}` },
+    })
+    expect(existsSync(join(repo, 'started'))).toBe(false)
+  }
+  finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
 describe('prepareJobSandbox', () => {
   it('prepares a job when the running Node.js file is gone, and names no home folder', async () => {
     const execPath = process.execPath
