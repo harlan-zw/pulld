@@ -94,7 +94,7 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
   const credential = providerCredential(kind, env, sandboxed)
   const decision = access[credential]
   if (decision._tag === 'Refused')
-    return [decision.reason, decision.setting].filter(Boolean).join(' ')
+    return decision.reason
   if (kind === 'http' && !(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
     return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
   // Codex checks its own sandbox requirements in its probe.
@@ -136,10 +136,13 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const detail = requested === 'auto'
     ? planLogin._tag === 'Refused' && !alternative ? planLogin.reason : 'No configured agent provider is ready for a local review.'
     : `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
+  const setting = apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''
+  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
+  const configure = options.sandboxed ? 'Configure Codex or OpenCode with OPENAI_API_KEY locally' : 'Configure Codex with CODEX_API_KEY locally'
   const remedy = alternative
     ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`
     : requested === 'http'
-      ? 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.'
-      : `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".`
+      ? `${setting}Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.`
+      : `${setting}${configure}, or select a local model with "pulld review --driver http".`
   return { statuses, selection: err({ detail, remedy }) }
 }

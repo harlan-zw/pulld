@@ -29,8 +29,8 @@ async function clone() {
   execFileSync('git', ['clone', '-q', '--bare', join(root, 'maria'), join(root, 'origin')], { env })
   execFileSync('git', ['clone', '-q', join(root, 'origin'), join(root, 'app')], { env })
   maria('switch', '-q', '-c', 'x')
-  maria('commit', '-q', '--allow-empty', '-m', 'hostile one')
-  maria('commit', '-q', '--allow-empty', '-m', 'hostile two')
+  maria('commit', '-q', '--allow-empty', '--date', '2026-01-02T03:04:05Z', '-m', 'hostile one')
+  maria('commit', '-q', '--allow-empty', '--date', '2026-01-02T03:04:06Z', '-m', 'hostile two')
   maria('push', '-q', join(root, 'origin'), 'x:refs/pull/12/head')
   /** Someone with push access adds a commit to main. */
   const advanceMain = () => {
@@ -148,6 +148,37 @@ describe('code that may be someone else\'s', () => {
       git('fetch', '-q', 'origin', 'pull/12/head')
       git('rebase', '-q', 'FETCH_HEAD')
     }],
+    ['a pull request commit that you picked during a rebase', ({ git, root }) => {
+      git('switch', '-q', '-c', 'mine')
+      git('commit', '-q', '--allow-empty', '-m', 'mine')
+      git('fetch', '-q', 'origin', 'pull/12/head')
+      const picked = git('rev-parse', 'FETCH_HEAD')
+      execFileSync('git', ['-C', join(root, 'app'), 'rebase', '-q', '--keep-empty', '--force-rebase', '--exec', `git cherry-pick --allow-empty ${picked}`, 'origin/main'], { env: { ...env, GIT_AUTHOR_DATE: '' }, stdio: 'pipe' })
+    }],
+    ['a changed pull request, after Git removed the step before it', ({ git }) => {
+      git('switch', '-q', '-c', 'x')
+      git('fetch', '-q', 'origin', 'pull/12/head')
+      git('reset', '-q', '--hard', 'FETCH_HEAD~1')
+      git('commit', '-q', '--amend', '--allow-empty', '-m', 'better')
+      git('reflog', 'expire', '--expire=never', '--expire-unreachable=now', 'refs/heads/x')
+    }],
+    ['a rebased pull request, after Git removed the step before it', ({ git, advanceMain }) => {
+      git('switch', '-q', '-c', 'x')
+      git('fetch', '-q', 'origin', 'pull/12/head')
+      git('reset', '-q', '--hard', 'FETCH_HEAD')
+      advanceMain()
+      git('pull', '-q', '--rebase=true', 'origin', 'main')
+      git('reflog', 'expire', '--expire=never', '--expire-unreachable=now', 'refs/heads/x')
+    }],
+    ['a pull request in the names of origin, after its log expired', ({ git }) => {
+      git('fetch', '-q', 'origin', '+refs/pull/12/head:refs/remotes/origin/pr/12')
+      git('switch', '-q', 'pr/12')
+      git('reflog', 'expire', '--expire=now', '--all')
+    }],
+    ['a stranger\'s branch fetched by address into the names of origin', ({ git, root }) => {
+      git('fetch', '-q', join(root, 'maria'), '+refs/heads/x:refs/remotes/origin/x')
+      git('switch', '-q', 'x')
+    }],
     ['a remote that was removed', ({ git }) => {
       git('fetch', '-q', 'origin', 'pull/12/head')
       git('switch', '-q', '-c', 'x', 'FETCH_HEAD')
@@ -225,6 +256,13 @@ describe('code that may be someone else\'s', () => {
   })
 })
 
+/** A teammate pushes one commit to a branch of the main remote. */
+function pushTeammate({ maria, root }: Repo, branch: string) {
+  maria('switch', '-q', '-C', 'theirs', 'main')
+  maria('commit', '-q', '--allow-empty', '-m', `teammate on ${branch}`)
+  maria('push', '-q', join(root, 'origin'), `HEAD:refs/heads/${branch}`)
+}
+
 describe('your own work', () => {
   it.each<[string, (repo: Repo) => void]>([
     ['edits in a fresh clone', () => {}],
@@ -272,6 +310,43 @@ describe('your own work', () => {
       advanceMain()
       git('pull', '-q')
       git('reflog', 'expire', '--expire=now', '--all')
+    }],
+    ['a plain git pull that makes a merge commit', ({ git, advanceMain }) => {
+      git('config', 'pull.rebase', 'false')
+      git('commit', '-q', '--allow-empty', '-m', 'mine')
+      advanceMain()
+      git('pull', '--no-edit')
+    }],
+    ['an amended commit, when Git shows signatures', ({ git }) => {
+      git('config', 'log.showSignature', 'true')
+      git('switch', '-q', '-c', 'mine')
+      git('commit', '-q', '--allow-empty', '-m', 'one')
+      git('commit', '-q', '--amend', '--allow-empty', '-m', 'better')
+    }],
+    ['a teammate\'s branch of origin, merged into yours', (repo) => {
+      pushTeammate(repo, 'theirs')
+      repo.git('fetch', '-q')
+      repo.git('switch', '-q', '-c', 'mine')
+      repo.git('commit', '-q', '--allow-empty', '-m', 'mine')
+      repo.git('merge', '-q', '--no-edit', 'origin/theirs')
+    }],
+    ['a branch from a local copy of origin/next', (repo) => {
+      pushTeammate(repo, 'next')
+      repo.git('fetch', '-q')
+      repo.git('switch', '-q', 'next')
+      repo.git('switch', '-q', '-c', 'mine')
+      repo.git('commit', '-q', '--allow-empty', '-m', 'mine')
+    }],
+    ['an amended commit in a detached worktree', ({ git, at, root }) => {
+      git('worktree', 'add', '-q', '--detach', join(root, 'tree'))
+      at('tree')('commit', '-q', '--allow-empty', '-m', 'one')
+      at('tree')('commit', '-q', '--amend', '--allow-empty', '-m', 'better')
+      git('switch', '-q', '--detach', at('tree')('rev-parse', 'HEAD'))
+    }],
+    ['a fetch of main and a pull request in one command', ({ git, advanceMain }) => {
+      advanceMain()
+      git('fetch', '-q', 'origin', 'main', 'pull/12/head')
+      git('switch', '-q', '-c', 'mine', 'origin/main')
     }],
     ['a pushed branch, when the only remote has another name', ({ git }) => {
       git('remote', 'rename', 'origin', 'github')

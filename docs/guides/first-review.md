@@ -97,12 +97,13 @@ For a local review, Pulldemon asks Git where each commit came from.
 A commit counts as yours in these cases:
 
 - You made it on this machine.
-- It is on the default branch of your main remote, or on the remote branch that your branch follows.
-- It is on the default branch of the parent repository that you chose in GitHub CLI.
+- It is on a branch of your main remote.
+- It is on the main branch of the parent repository that you chose in GitHub CLI.
 
 Your main remote is `origin`, or the only remote that you have.
 Everything else counts as a fork, such as a pull request that you fetched or a branch from another remote.
 Pulldemon then names the commit. If the work is all yours, run the command that it prints.
+Git can lose the history of a commit, for example when you pick it onto another branch. The same command fixes that.
 If you start your branches from another remote, such as `upstream/main`, trust that branch once:
 
 ```bash
