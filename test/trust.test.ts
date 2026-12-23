@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runLocalReview } from '../src/index.ts'
 import { DEFAULT_DAEMON_PROFILE, mergeDaemonProfile } from '../src/profile.ts'
-import { readPullRequestChange, readReviewMachine } from '../src/trust-facts.ts'
+import { readAccountId, readPullRequestChange, readReviewMachine } from '../src/trust-facts.ts'
 import { decideProviderAccess } from '../src/trust.ts'
 
 const ME = 1
@@ -148,7 +148,7 @@ function github(options: { author: { id: number, login: string, type: string }, 
     if (command === 'git')
       return args[0] === 'remote' ? reply('https://github.com/acme/app.git\n') : reply('', 1)
     if (path in ACCOUNTS)
-      return reply(`${ACCOUNTS[path]}\n`)
+      return reply(JSON.stringify({ id: ACCOUNTS[path], login: 'ana' }))
     if (path === 'repos/acme/app/pulls/12') {
       return reply(JSON.stringify({
         number: 12,
@@ -312,6 +312,10 @@ describe('the facts that the gate reads', () => {
     expect(readPullRequestChange({ user, base: {}, head: {} })).toMatchObject({ fork: true, publicRepo: true })
     expect(readPullRequestChange({ user, base: { repo: { full_name: 'acme/app' } }, head: { repo: { full_name: 'Acme/App' } } })).toMatchObject({ fork: false, publicRepo: true })
     expect(readPullRequestChange(null)).toMatchObject({ fork: true, publicRepo: true })
+  })
+
+  it.each([undefined, '', 'HTTP 404', '[]', '{"id":"1"}', '{"id":0}'])('knows no account from the answer %j', (answer) => {
+    expect(readAccountId(answer)).toBeUndefined()
   })
 
   it('never takes trust settings from an override, which a plugin can supply', () => {
