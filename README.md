@@ -26,7 +26,9 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 
 ## Try it
 
-You need Node.js 24, Linux with Bubblewrap, and [Claude Code](https://claude.com/claude-code), signed in with your own plan.
+### Review a change
+
+You need Node.js 24 and [Claude Code](https://claude.com/claude-code), signed in with your own plan. Linux also needs Bubblewrap.
 Run this in a Git repository with a change.
 
 ```bash
@@ -44,13 +46,25 @@ To review a pull request, sign in to the GitHub CLI. Add `--post` to leave the r
 npx pulldemon review --pr 123
 ```
 
+### See what is left on a pull request
+
+Reviewers left comments, and someone says they are fixed. This Claude Code plugin checks each one against the newest commit.
+
+```bash
+claude plugin marketplace add harlan-zw/pulld
+claude plugin install pulldemon@pulldemon
+```
+
+Then type `/pulldemon:left 123` in Claude Code, with the number of your pull request.
+[See a real answer](https://pulld.dev/docs/claude-code-plugin/#read-the-answer).
+
 ## What it does not do
 
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
 - It uses your Claude login only for your own changes, never for a fork.
 - It cannot review while your machine is off.
-- Macs are not supported yet. On Windows, it needs WSL2.
+- Nobody has tried a real Claude login on a Mac yet. We tested it with a made-up one. On Windows, it needs WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 
@@ -72,6 +86,7 @@ Each review links to Pulldemon once. A [one-time key](https://pulld.dev/#license
 
 - [Run your first review](https://pulld.dev/docs/first-review/)
 - [Review a pull request](https://pulld.dev/docs/review-a-pull-request/)
+- [Use the Claude Code plugin](https://pulld.dev/docs/claude-code-plugin/)
 - [Get a review on every pull request](./docs/guides/connect-github.md)
 - [Remove it completely](https://pulld.dev/docs/remove/)
 - [All guides](./docs/guides/README.md)
