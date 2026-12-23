@@ -37,9 +37,8 @@ function isNearby(problem: StoredProblem, finding: ReviewFindingProposal): boole
 
 /**
  * Finds the earlier problem that each new finding is. The words must be the same, and the place must fit.
- * One file can have the same fault twice, so the closest pair goes first. A match far away needs the reviewer:
- * it said where the problem is now, or that the old place is repaired. A reviewer that knows no such question only
- * moves a problem when its title is there once.
+ * One file can have the same fault twice, so the closest pair goes first. A match far away needs the reviewer to say
+ * where the problem is now. A reviewer that knows no such question only moves a problem when its title is there once.
  */
 function matchProblems(raised: readonly ReviewFindingProposal[], before: readonly StoredProblem[], checks: readonly PriorCheck[] | undefined): Map<ReviewFindingProposal, StoredProblem> {
   const matches = new Map<ReviewFindingProposal, StoredProblem>()
