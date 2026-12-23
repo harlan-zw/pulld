@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
-import { describeEarlyEnd } from '../src/drivers/claude-code-review.ts'
+import { describeEarlyEnd, UNCONFIRMED } from '../src/drivers/claude-code-review.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { createProgressPrinter, reviewTimeLimit, trackReview } from '../src/review-progress.ts'
@@ -183,6 +183,23 @@ describe('a long review', () => {
     expect(out.join('')).toContain(`Partial review. ${TIME_RAN_OUT}`)
     expect(out.join('')).toContain('The session never ends')
     expect(errors.join('')).toContain('Reviewing 1 changed file with Claude Code.')
+  })
+
+  it('names the version and the update when Claude finished with words that we do not know', async () => {
+    const reason = `${UNCONFIRMED} This was Claude Code 2.1.357.`
+    const { cwd, env } = await checkout()
+    const show = async (...flags: string[]) => {
+      const out: string[] = []
+      const { driver } = reviewer(markPartialReview({ ...answer, body: 'I read every file.', findings: [finding] }, reason))
+      const code = await runCli(['review', '--base', 'main', ...flags], { cwd, env, drivers: [driver], stdout: text => out.push(text), stderr: () => {}, platform: 'linux', probeSandbox: () => true })
+      return { code, out: out.join('') }
+    }
+    const { code, out } = await show()
+    expect(code).toBe(1)
+    expect(out).toContain(`${reason}\nTo update Pulldemon, run: npx pulldemon@latest review --base main\n\nI read every file.`)
+    expect(out).toContain('The session never ends')
+    expect(out).not.toMatch(/Partial review|This review is partial|Ready/)
+    expect(JSON.parse((await show('--json')).out)).toMatchObject({ verdict: 'review', partial: { reason }, updateCommand: 'npx pulldemon@latest review --base main' })
   })
 
   it('says how far it got when it found nothing in time', async () => {

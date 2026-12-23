@@ -11,7 +11,7 @@ import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, nameEarlyEnd, readFinishedReview, readUnfinishedReview } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, nameEarlyEnd, readFinishedReview, readUnfinishedReview, UNCONFIRMED } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -335,6 +335,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const assistantTextParts: string[] = []
     const transcript = createReviewTranscript()
     let resultKind: unknown
+    let version: string | undefined
     const textDeltas: string[] = []
     const errorLines: string[] = []
 
@@ -371,6 +372,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         limitReset = limitRejected && isPlainObject(info) ? parseLimitReset(info.resetsAt) : undefined
         return
       }
+
+      if (typeof parsed.claude_code_version === 'string')
+        version = parsed.claude_code_version
 
       const isAboutReview = ownReview && Boolean(parsed.parent_tool_use_id)
       if (isAboutReview)
@@ -612,6 +616,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       if (finished)
         return report(finished.findings, undefined, finished.words)
       const { findings, words } = readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, isNormalEnd)
+      if (isNormalEnd && isOnlyUnconfirmed(resultText ?? '', transcript, ctx.sandbox.workspaceDir))
+        return report(findings, `${UNCONFIRMED}${version ? ` This was Claude Code ${version}.` : ''}`, words || (findings.length === 0 ? resultText : ''))
       if (findings.length > 0) {
         const failure = notice === undefined ? undefined : classifyClaudeFailure(notice)
         const cause = nameEarlyEnd(notice, failure?._tag === 'Err' ? failure.error._tag : undefined)

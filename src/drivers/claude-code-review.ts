@@ -13,7 +13,9 @@ const PATCH_NAME = '.pulld-diff.patch'
  */
 export const CODE_REVIEW_COMMAND = `/code-review medium ${PATCH_NAME}
 
-That file holds the whole diff under review. Read it with the Read tool. The other files here are the repository after the change. There is no git and no shell here, and you need neither. Give each line number as it is in the source file, not as a row of the patch.`
+That file holds the whole diff under review. Read it with the Read tool. The other files here are the repository after the change. There is no git and no shell here, and you need neither. Give each line number as it is in the source file, not as a row of the patch.
+
+End with the JSON list alone. Write other words only when you could not read or check a part of the change, and then name that part in one sentence before the list.`
 
 const MAX_TITLE_CHARS = 200
 // The command gives no confidence. These fixed values only decide what blocks and what is a note.
@@ -34,6 +36,9 @@ export function describeEarlyEnd(cause: string, isSecondLook = false): string {
 export function isEarlyEnd(reason: string): boolean {
   return reason.includes(STILL_CHECKING) || reason.includes(SECOND_LOOK)
 }
+
+/** The reason when only the words around the result are new to us. The review did finish, so say that first. */
+export const UNCONFIRMED = 'Claude finished, but we could not confirm the result.'
 
 /** Names what ended a review. A person can post this, so it never repeats the notice, which can hold their time zone. */
 export function nameEarlyEnd(notice: string | undefined, kind: TaskFailure['_tag'] | undefined): string {
@@ -198,6 +203,21 @@ export function readFinishedReview(printed: string, { lastReply, hasReadPatch }:
   return isConfirmed && findings.length === items.length
     ? { findings, words: after ? 'No important problems. Claude left out smaller ones.' : '' }
     : undefined
+}
+
+/**
+ * True when all proof of a finished review is there, but the words around the list or the line of Claude Code are new.
+ * The words can say that a part was not checked, so the review is still not Ready. A person must read them.
+ */
+export function isOnlyUnconfirmed(printed: string, { lastReply, notice, firstList, hasReadPatch }: ReviewTranscript, workspaceDir: string): boolean {
+  if (lastReply === undefined || notice !== undefined || firstList !== undefined || !hasReadPatch)
+    return false
+  const lists = parseList(lastReply) ? [lastReply] : [...lastReply.matchAll(LIST)].map(match => match[1]!)
+  const items = lists.length === 1 ? parseList(lists[0]!) : undefined
+  const counted = /^(\d+) findings?\b/m.exec(printed)?.[1]
+  return items !== undefined
+    && items.every(item => readFinding(item, workspaceDir) !== undefined)
+    && (counted === undefined || Number(counted) === items.length)
 }
 
 /**

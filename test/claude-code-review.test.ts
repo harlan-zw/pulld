@@ -172,6 +172,60 @@ describe('how a review ends', () => {
     expect({ isFinished, findings, body }).toEqual({ isFinished: true, findings: [], body: 'No important problems. Claude left out smaller ones.' })
   })
 
+  it('knows the ending of a real review: Claude Code 2.1.357, claude-opus-5-6, a change that only renames a variable', async () => {
+    const reply = '```json\n[]\n```\n\nNo important findings. Tell the user in those words.'
+    const { isFinished, findings, body } = await read([said(reply), said(reply), { ...success, result: 'No important findings.' }])
+    expect({ isFinished, findings, body }).toEqual({ isFinished: true, findings: [], body: 'No important problems. Claude left out smaller ones.' })
+  })
+
+  it('knows the ending of a real review: Claude Code 2.1.357, claude-sonnet-5-6, a change with two small remarks', async () => {
+    const remark = (line: number, summary: string) => ({ file: 'src/tasks.ts', line, summary, failure_scenario: 'A caller expects a count.', severity: 'nit' })
+    const reply = JSON.stringify([remark(18, 'The documentation for `hasOverdue` is wrong. Fix: change it.'), remark(20, '`hasOverdue` repeats the overdue rule. Fix: use `isOverdue`.')], null, 2)
+    const result = '2 findings (2 nits):\n\n1. Nit `src/tasks.ts:18`: The documentation for `hasOverdue` is wrong. Fix: change it.\n\n   Failure scenario: A caller expects a count.\n\n2. Nit `src/tasks.ts:20`: `hasOverdue` repeats the overdue rule. Fix: use `isOverdue`.\n\n   Failure scenario: A caller expects a count.'
+    const { isFinished, findings } = await read([said(reply), { ...success, result }])
+    expect(isFinished).toBe(true)
+    expect(findings.map(({ line, confidence }) => [line, confidence])).toEqual([[18, 60], [20, 60]])
+  })
+
+  describe('when only the last words are unknown', () => {
+    const init = { type: 'system', subtype: 'init', claude_code_version: '2.1.357' }
+    const reasonOf = ({ result }: Awaited<ReturnType<typeof read>>) => result._tag === 'Ok' && result.value.proposals[0]?.type === 'post_review' ? takePartialMark(result.value.proposals[0]).reason : undefined
+
+    it('shows the result and the words of a real review: Claude Code 2.1.357, claude-sonnet-5-6, the same change', async () => {
+      const words = 'The change renames `r` to `restSeconds` and adds a test, and I found no bug introduced by it.\n\nThe one finding is an older edge case in the function the change touches.'
+      const older = { file: '/tmp/job/workspace/src/duration.ts', line: 4, summary: 'A negative duration prints as nonsense. Fix: clamp it to zero.', failure_scenario: 'formatDuration(-1000)', severity: 'pre_existing' }
+      const review = await read([said(`${words}\n\n${list(older)}`), init, { ...success, result: `${words}\n\n1 finding:\n\n1. Pre-existing \`src/duration.ts:4\`: A negative duration prints as nonsense.\n\n   Failure scenario: formatDuration(-1000)` }])
+      expect(review.isFinished).toBe(false)
+      expect(review.findings).toMatchObject([{ path: 'src/duration.ts', line: 4, scope: 'existing' }])
+      expect(review.body).toBe(words)
+      expect(reasonOf(review)).toBe('Claude finished, but we could not confirm the result. This was Claude Code 2.1.357.')
+    })
+
+    it.each([
+      ['words beside an empty list', `I read every file.\n\n${list()}`, `I read every file.\n\n${CLEAN}`, 'I read every file.'],
+      ['a new line for a clean review', list(), 'All good.', 'All good.'],
+      ['a new sentence about small problems', `${list()}\n\nOnly small remarks were left out.`, 'Only small remarks were left out.', 'Only small remarks were left out.'],
+    ])('says so for %s', async (_name, reply, result, words) => {
+      const review = await read([said(reply), init, { ...success, result }])
+      expect(review).toMatchObject({ isFinished: false, findings: [], body: words })
+      expect(reasonOf(review)).toBe('Claude finished, but we could not confirm the result. This was Claude Code 2.1.357.')
+    })
+
+    it.each<[string, object[]]>([
+      ['the counts differ', [said(list()), { ...success, result: '2 findings:\n\n1. ...' }]],
+      ['a problem in the list could not be read', [said(list(important, { file: 'a.ts' })), { ...success, result: '2 findings:\n\n1. ...' }]],
+      ['there is no list', [said('I read every file.'), { ...success, result: 'I read every file.' }]],
+      ['the second look failed', [said(list()), said(`Second look didn\'t finish. Showing first-pass findings.\n\n${list()}`), { ...success, result: CLEAN }]],
+      ['the kind of result is new', [said(list()), { ...success, subtype: 'success_with_limits', result: CLEAN }]],
+    ])('does not say so when %s', async (_name, events) => {
+      expect(JSON.stringify((await read([...events.slice(0, -1), init, ...events.slice(-1)])).result)).not.toContain('Claude finished')
+    })
+
+    it('does not say so when Claude did not read the change', async () => {
+      expect(JSON.stringify((await read([said(list()), { ...success, result: 'All good.' }], { reads: [] })).result)).not.toContain('Claude finished')
+    })
+  })
+
   // The first reply is an empty list each time. It must never decide the result.
   it.each<[string, object[], number?]>([
     ['the last reply names a problem in plain words', [said('There is one important problem: `a:1` is wrong.'), { ...success, result: 'There is one important problem: `a:1` is wrong.' }]],
@@ -277,6 +331,8 @@ describe('running Claude Code\'s own review', () => {
     expect(result).toMatchObject({ _tag: 'Ok', value: { review: { prNumber: 7, findings: [{ summary: 'Anyone can be checked in.' }] }, usage: { costUsd: 0.05 } } })
     const { args, stdin } = calls[0]!
     expect(stdin).toMatch(/^\/code-review medium \.pulld-diff\.patch/)
+    // Some models add a summary in their own words. Words must mean that a part of the change was not checked.
+    expect(stdin).toMatch(/End with the JSON list alone\..*could not read or check/)
     expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob')
     expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
     expect(args).toContain('--forward-subagent-text')

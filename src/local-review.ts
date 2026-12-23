@@ -35,7 +35,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
-import { isEarlyEnd } from './drivers/claude-code-review.ts'
+import { isEarlyEnd, UNCONFIRMED } from './drivers/claude-code-review.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
@@ -279,6 +279,8 @@ export interface LocalReviewResult extends ReviewBranding {
   licenseWarning?: string
   /** Problems that did not stop the review. The CLI prints them on stderr. */
   warnings?: string[]
+  /** Set when Claude finished, but its last words are new to this version. A newer version can know them. */
+  updateCommand?: string
   status: 'reviewed' | 'no_changes'
   targetLabel: string
   repository?: string
@@ -1447,7 +1449,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
   if (result.partial)
-    lines.push('', `Partial review. ${describePartialReview(result.partial)}`)
+    lines.push('', `${result.updateCommand ? '' : 'Partial review. '}${describePartialReview(result.partial)}`)
+  if (result.updateCommand)
+    lines.push(`To update Pulldemon, run: ${result.updateCommand}`)
 
   if (result.summary)
     lines.push('', result.summary)
@@ -2389,6 +2393,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
   const partial: PartialReview | undefined = unreadReasons.length > 0 ? { reason: [...new Set(unreadReasons)].join(' ') } : undefined
+  const isOnlyUnconfirmed = unreadReasons.length > 0 && unreadReasons.every(reason => reason.startsWith(UNCONFIRMED))
+  const updateCommand = isOnlyUnconfirmed ? reviewCommand.replace('npx pulldemon', 'npx pulldemon@latest') : undefined
 
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
@@ -2589,7 +2595,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let riskFlag: ReviewRiskFlag | undefined
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
     if (partial) {
-      riskFlag = { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' }
+      riskFlag = updateCommand
+        ? { kind: 'review', label: 'result not confirmed', reason: 'Read what Claude said below.' }
+        : { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' }
     }
     else if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
       const release = !isFork && !prHasMergeConflicts && !changeDataIncompleteReason && !enforceIncompleteReason && !stalePrReason
@@ -2817,6 +2825,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(postedUrl ? { postedUrl } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
+    ...(updateCommand ? { updateCommand } : {}),
     ...reviewBranding(resolvedLicense),
   })
 }
