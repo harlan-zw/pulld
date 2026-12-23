@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { vi } from 'vitest'
+import { findProgram } from '../../src/sandbox.ts'
 
 export interface FakeGitHubState {
   /** GitHub API path to JSON answer. */
@@ -14,6 +15,7 @@ export interface FakeGitHubState {
 }
 
 // Answers from state.json, like GitHub CLI does from the GitHub API.
+const GIT_PROGRAM = findProgram('git', process.env.PATH) ?? 'git'
 const GH_PROGRAM = `#!${process.execPath}
 const { appendFileSync, readFileSync } = require('node:fs')
 const { join } = require('node:path')
@@ -56,7 +58,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const author = join(root, 'author')
   const checkout = join(root, 'checkout')
   const bin = join(root, 'bin')
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+  const git = (cwd: string, ...args: string[]) => execFileSync(GIT_PROGRAM, args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
 
   await mkdir(bin)
   await writeFile(join(root, 'gitconfig'), [
@@ -96,8 +98,8 @@ export async function fakeGitHub(base: Files, change: Files) {
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
   /** Commits many paths that share one content. They go straight into the index, so no file is written. */
   const commitTree = async (content: string, paths: string[]) => {
-    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: author, input: content, encoding: 'utf8' }).trim()
-    execFileSync('git', ['update-index', '--index-info'], { cwd: author, input: paths.map(path => `100644 ${blob}\t${path}\n`).join('') })
+    const blob = execFileSync(GIT_PROGRAM, ['hash-object', '-w', '--stdin'], { cwd: author, input: content, encoding: 'utf8' }).trim()
+    execFileSync(GIT_PROGRAM, ['update-index', '--index-info'], { cwd: author, input: paths.map(path => `100644 ${blob}\t${path}\n`).join('') })
     git(author, 'commit', '-qm', 'chore: add many files')
     const sha = git(author, 'rev-parse', 'HEAD')
     git(author, 'push', '-qf', server, 'HEAD')

@@ -203,7 +203,7 @@ describe('first local review', () => {
     const review = await runLocalReview({
       ...options,
       platform: 'darwin',
-      probeSandbox: binary => binary === 'sandbox-exec',
+      probeSandbox: binary => binary === '/usr/bin/sandbox-exec',
       drivers: [{
         ...readyDriver,
         id: 'claude',
@@ -222,7 +222,7 @@ describe('first local review', () => {
       }],
     })
     expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
-    expect(command).toBe('sandbox-exec')
+    expect(command).toBe('/usr/bin/sandbox-exec')
   })
 
   it.each([
