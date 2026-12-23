@@ -708,6 +708,16 @@ describe('pulld action v1', () => {
         // Without the reviewed commit, no later run can reuse this result or turn it ready.
         expect(overview).not.toContain('pulld:reviewed-sha:')
       }
+      if (late) {
+        // The comment must not say for ever that the checks still run.
+        expect(overview).not.toContain('still running')
+        expect(overview).toContain({
+          'settling': '🟢 **No problems found.**',
+          'late failure': '`test` failed on this commit.',
+          'still running': '🟡 **No problems found. Look at your checks before you merge.**',
+        }[ci as 'settling'])
+        expect(overview).toContain(ci === 'settling' ? 'Checks passed.' : ci === 'still running' ? 'Your checks had not finished when this review ended.' : '')
+      }
       if (scenario === 'no change') {
         expect(await action).toMatchObject({ value: { shouldFail: false } })
         expect(overview).not.toContain('Read part of')

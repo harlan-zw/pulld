@@ -2,7 +2,7 @@ import type { ReportedChecks, ReviewReport } from '../src/core/render.ts'
 import { describe, expect, it } from 'vitest'
 import { describeCoverage, renderReview } from '../src/core/render.ts'
 import { formatResultMarker, readResultMarker } from '../src/core/result.ts'
-import { updateChecks } from '../src/core/update-checks.ts'
+import { stopWaiting, updateChecks } from '../src/core/update-checks.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
 
 const headSha = 'c'.repeat(40)
@@ -38,6 +38,21 @@ describe('the checks after a review', () => {
       expect(parts(updateChecks(comment(extra), checks))).toEqual(parts(comment({ ...extra, checks })))
       expect(lintReviewText(updateChecks(comment(extra), checks)!.split('\n').slice(4).join('\n'), 'comment')).toEqual([])
     }
+  })
+
+  it.each([
+    ['nothing found', {}, '🟡 **No problems found. Look at your checks before you merge.**'],
+    ['a fixed problem', { earlier: [fixed] }, '🟡 **No problems left. Look at your checks before you merge.**'],
+    ['a problem to fix', { problems: [crash] }, '🔴 **Fix 1 problem before you merge.**'],
+  ])('says what stays true when nobody can wait longer, and still takes the result later: %s', (_, extra, headline) => {
+    const left = stopWaiting(comment(extra))!
+    expect(left).toContain(headline)
+    expect(left).toContain('Your checks had not finished when this review ended.')
+    expect(left).not.toContain('still running')
+    expect(lintReviewText(left.split('\n').slice(4).join('\n'), 'comment')).toEqual([])
+    expect(stopWaiting(left)).toBeUndefined()
+    for (const checks of [{ state: 'passed' } as const, failed])
+      expect(parts(updateChecks(left, checks))).toEqual(parts(comment({ ...extra, checks })))
   })
 
   it('never turns the stored result into ready', () => {

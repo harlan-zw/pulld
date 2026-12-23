@@ -97,6 +97,8 @@ const MAX_PROSE_CHARS = 20_000
 const MAX_NAMED_FILES = 2
 const MAX_LOST_PARTS = 10
 export const CHECKS_RUNNING = 'Checks are still running.'
+/** Stays true for ever, for a comment that nobody updates any more. */
+export const CHECKS_UNFINISHED = 'Your checks had not finished when this review ended.'
 
 export function reviewOutcome(report: ReviewReport): ReviewOutcome {
   if (report.problems.length > 0)
@@ -228,12 +230,14 @@ export interface CleanResult {
 }
 
 /** The first line when only the checks can still change it. */
-export function checksHeadline({ fixed, notes }: CleanResult, state: ReportedChecks['state'] | undefined): string {
+export function checksHeadline({ fixed, notes }: CleanResult, state: ReportedChecks['state'] | 'unfinished' | undefined): string {
   const result = fixed ? 'No problems left' : 'No problems found'
   if (state === 'failed')
     return `${result}, but a check failed.`
   if (state === 'running')
     return `${result} so far. ${CHECKS_RUNNING}`
+  if (state === 'unfinished')
+    return `${result}. Look at your checks before you merge.`
   return `${fixed ? 'Fixed. No problems left.' : 'No problems found.'}${notes > 0 ? ` ${plural(notes, 'optional note')}.` : ''}`
 }
 
