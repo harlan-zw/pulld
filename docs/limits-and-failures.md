@@ -17,7 +17,8 @@ What Pulldemon does not do, and what to try when a review fails.
 | A diff over 120,000 characters | Pulldemon marks the review incomplete |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
-| A pass over 5 minutes | Pulldemon stops the review. A review has one or two passes |
+| A first pass over 5 minutes | Pulldemon stops the review |
+| A security pass over 5 minutes | Pulldemon marks the review incomplete. Only some changes get this second pass |
 
 An incomplete review never says **Ready**.
 

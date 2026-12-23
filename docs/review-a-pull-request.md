@@ -37,7 +37,7 @@ If someone pushes during the review, Pulldemon posts nothing and tells you to ru
 ## Set your own rules
 
 Add a `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` file to the repository. Pulldemon gives it to the model with each review.
-It reads the rules from the branch you merge into. A pull request cannot change the rules for its own review.
+It reads the rules from the branch you merge into. In a review from your terminal, a pull request cannot change its own rules.
 
 `.pulld.yaml` holds the other settings. See [Configure workflows](guides/workflows.md).
 
