@@ -10,9 +10,12 @@ import { runDoctor, runLocalReview } from '../src/index.ts'
 import { checkMacLogin } from '../src/mac-login.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { buildSeatbeltCommand, buildSeatbeltProfile, prepareJobSandbox } from '../src/sandbox.ts'
+import { useStandInSeatbelt } from './fixtures/stand-in-seatbelt.ts'
 
 const dirs: string[] = []
+let restoreSeatbelt = (): void => {}
 afterEach(async () => {
+  restoreSeatbelt()
   vi.unstubAllEnvs()
   for (const dir of dirs.splice(0))
     await rm(dir, { recursive: true, force: true })
@@ -61,7 +64,10 @@ async function onMac(options: { inside?: State, outside?: State, token?: string 
   const cwd = join(home, 'app')
   await mkdir(bin)
   await mkdir(cwd)
-  await writeFile(join(bin, 'sandbox-exec'), FAKE_SEATBELT, { mode: 0o755 })
+  // Beside `bin`, so that nothing finds it through PATH.
+  const seatbelt = join(home, 'stand-in-seatbelt')
+  await writeFile(seatbelt, FAKE_SEATBELT, { mode: 0o755 })
+  restoreSeatbelt = useStandInSeatbelt(seatbelt)
   await writeFile(join(bin, 'claude'), FAKE_CLAUDE, { mode: 0o755 })
   await writeFile(join(bin, 'inside'), options.inside ?? 'yes')
   await writeFile(join(bin, 'outside'), options.outside ?? 'yes')
@@ -82,7 +88,7 @@ async function onMac(options: { inside?: State, outside?: State, token?: string 
     return { result, calls: (await readFile(join(bin, 'calls'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean) }
   }
   const doctor = () => runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-  return { start, doctor, bin, cwd, env }
+  return { start, doctor, bin, cwd, env, seatbelt }
 }
 
 describe('your own Claude login on a Mac', () => {
@@ -148,9 +154,11 @@ describe('your own Claude login on a Mac', () => {
   })
 
   it.each(['SIGKILL', 'SIGTERM'] as const)('ends Claude when Pulldemon itself ends (%s)', async (signal) => {
-    const { bin, cwd, env } = await onMac({ inside: 'endless' })
+    const { bin, cwd, env, seatbelt } = await onMac({ inside: 'endless' })
     const script = `
-      import { runLocalReview } from ${JSON.stringify(join(import.meta.dirname, '../src/index.ts'))}
+      import { useStandInSeatbelt } from ${JSON.stringify(join(import.meta.dirname, 'fixtures/stand-in-seatbelt.ts'))}
+      useStandInSeatbelt(${JSON.stringify(seatbelt)})
+      const { runLocalReview } = await import(${JSON.stringify(join(import.meta.dirname, '../src/index.ts'))})
       await runLocalReview({ baseRef: 'main', cwd: ${JSON.stringify(cwd)}, env: ${JSON.stringify(env)}, platform: 'darwin', probeSandbox: () => true })
     `
     // Nothing in this process handles a stop, so both signals end it at once, like a crash.

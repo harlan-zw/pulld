@@ -699,6 +699,23 @@ describe('inspectTarArchiveSafety', () => {
   })
 })
 
+it('starts the sandbox program from an absolute folder', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'pulld-probe-'))
+  try {
+    await mkdir(join(folder, 'bin'))
+    await writeFile(join(folder, 'bin/bwrap'), `#!/bin/sh\ntouch ${join(folder, 'started')}\n`, { mode: 0o755 })
+    const sandbox = JSON.stringify(new URL('../src/sandbox.ts', import.meta.url).href)
+    await execFileAsync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `const { detectSandboxBackend } = await import(${sandbox}); detectSandboxBackend({ platform: 'linux' })`], {
+      cwd: folder,
+      env: { ...process.env, PATH: `./bin:${process.env.PATH}` },
+    })
+    expect(existsSync(join(folder, 'started'))).toBe(false)
+  }
+  finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
 describe('prepareJobSandbox', () => {
   it.each([
     ['an agent that has a shell', { sandboxBackend: 'bwrap', trustTier: 'trusted' }],
@@ -1122,7 +1139,7 @@ describe('prepareJobSandbox', () => {
     }
 
     const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' }, jobTmpDir)
-    expect(seatbeltCmd.command).toBe('sandbox-exec')
+    expect(seatbeltCmd.command).toBe('/usr/bin/sandbox-exec')
     expect(seatbeltCmd.args).toEqual(['-D', 'PROGRAM=/usr/bin/true', '-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
     expect(seatbeltCmd.env.TMPDIR).toBe(jobTmpDir)
 
@@ -1288,7 +1305,7 @@ describe('prepareJobSandbox', () => {
 
     expect(detectSandboxBackend({
       platform: 'darwin',
-      probeExec: cmd => cmd === 'sandbox-exec',
+      probeExec: cmd => cmd === '/usr/bin/sandbox-exec',
     })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
 
     const failedClosed = detectSandboxBackend({
@@ -1318,7 +1335,7 @@ describe('prepareJobSandbox', () => {
 
     expect(detectSandboxBackend({
       platform: 'darwin',
-      probeExec: cmd => cmd === 'sandbox-exec',
+      probeExec: cmd => cmd === '/usr/bin/sandbox-exec',
       outerSandbox: true,
     })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
 
@@ -1353,6 +1370,16 @@ describe('prepareJobSandbox', () => {
       platform: 'linux',
       probeExec: () => true,
     })._tag).toBe('Err')
+  })
+
+  it('lets a Mac sandbox read the tool folders of the settings that the daemon got', async () => {
+    const tools = await mkdtemp(join(tmpdir(), 'pulld-tools-'))
+    const sandbox = await prepareJobSandbox({ job: makeJob(), profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', hostEnv: { HOME: tools, PNPM_HOME: tools, PATH: tools } })
+    if (sandbox._tag === 'Err')
+      throw new Error(sandbox.error.message)
+    expect(await readFile(join(sandbox.value.paths.agentConfigDir, 'seatbelt.sb'), 'utf8')).toContain(tools)
+    await sandbox.value.cleanup()
+    await rm(tools, { recursive: true, force: true })
   })
 
   it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {

@@ -33,7 +33,7 @@ afterEach(async () => {
 
 it('checks Seatbelt with the rules of a real job, not with open ones', () => {
   const profiles: string[] = []
-  const probeExec = (command: string, args: string[]) => command === 'sandbox-exec' && profiles.push(args[args.indexOf('-p') + 1]!) > 0
+  const probeExec = (command: string, args: string[]) => command === '/usr/bin/sandbox-exec' && profiles.push(args[args.indexOf('-p') + 1]!) > 0
   for (const requested of ['auto', 'seatbelt'] as const)
     expect(detectSandboxBackend({ requested, platform: 'darwin', probeExec })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
   expect(profiles).toHaveLength(2)
