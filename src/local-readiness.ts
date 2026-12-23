@@ -97,7 +97,7 @@ interface LocalDriverOptions {
 /** Access for a person's own edits. Setup commands ask before any change exists. */
 export function ownEditsAccess(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, unattended = false): ProviderAccess {
   return decideProviderAccess({
-    change: { _tag: 'LocalChange', branch: 'HEAD', fetchedFromPullRequest: false },
+    change: { _tag: 'LocalChange' },
     person: { mineIds: [], mineOnPublicRepos: false, allowKeyFor: [], profilePath: localProfilePath(env) },
     machine: readReviewMachine(env, platform === 'darwin' ? 'seatbelt' : 'bwrap', unattended),
   })
@@ -109,16 +109,19 @@ function hasLoopbackEndpoint(env: NodeJS.ProcessEnv): boolean {
   return /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[::1\])(?:[:/]|$)/i.test((env.PULLD_HTTP_BASE_URL ?? env.OLLAMA_HOST ?? '').trim())
 }
 
-/** What an agent provider spends when it runs. A CLI with no key falls back to the person's own login. */
-export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv): ProviderCredential {
+/**
+ * What an agent provider spends when it runs. A CLI with no key falls back to the person's own login.
+ * Outside the sandbox it can also find that login, and Codex then prefers it to OPENAI_API_KEY.
+ */
+export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, sandboxed: boolean): ProviderCredential {
   const hasKey = (...names: string[]): boolean => names.some(name => env[name]?.trim())
   switch (kind) {
     case 'http':
       return hasKey('PULLD_HTTP_API_KEY', 'PULLD_API_KEY') && !hasLoopbackEndpoint(env) ? 'apiKey' : 'localModel'
     case 'codex':
-      return hasKey('OPENAI_API_KEY', 'CODEX_API_KEY') ? 'apiKey' : 'chatGptLogin'
+      return hasKey('CODEX_API_KEY') || (sandboxed && hasKey('OPENAI_API_KEY')) ? 'apiKey' : 'chatGptLogin'
     case 'opencode':
-      return hasKey(...OPENCODE_KEYS) ? 'apiKey' : 'planLogin'
+      return sandboxed && hasKey(...OPENCODE_KEYS) ? 'apiKey' : 'planLogin'
     case 'claude':
     case 'agy':
       return 'planLogin'
@@ -127,32 +130,30 @@ export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.Proce
 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
   const { env, profile, model, sandboxed, access } = options
-  const credential = providerCredential(kind, env)
-  if (kind === 'http' && !(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
-    return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
-  if (sandboxed && credential === 'planLogin') {
-    if (kind === 'opencode')
-      return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
-  }
+  const credential = providerCredential(kind, env, sandboxed)
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
+  if (kind === 'http' && !(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
+    return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
   // Codex keeps the login outside our sandbox. Its probe tests the sandbox for its commands.
   if (credential === 'chatGptLogin' && !findProgram('codex', env.PATH))
     return 'Codex is not installed.'
-  if (sandboxed && kind === 'agy')
+  if (!sandboxed || credential !== 'planLogin')
+    return
+  if (kind === 'opencode')
+    return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
+  if (kind !== 'claude')
     return 'The local review sandbox cannot use Antigravity host logins.'
-  if (sandboxed && kind === 'claude') {
-    if (!findProgram('claude', env.PATH))
-      return 'Claude Code is not installed.'
-    const login = findClaudeLogin(env, options.platform)
-    return login._tag === 'Err' ? login.error.detail : undefined
-  }
+  if (!findProgram('claude', env.PATH))
+    return 'Claude Code is not installed.'
+  const login = findClaudeLogin(env, options.platform)
+  return login._tag === 'Err' ? login.error.detail : undefined
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
   // A provider that the access rules refuse never gets as far as its login.
-  const codexPlanLogin = options.access.chatGptLogin._tag === 'Allowed' && providerCredential('codex', options.env) === 'chatGptLogin'
+  const codexPlanLogin = options.access.chatGptLogin._tag === 'Allowed' && providerCredential('codex', options.env, options.sandboxed) === 'chatGptLogin'
   return createDefaultDrivers({ ...options, codexPlanLogin }).map((driver) => {
     const detail = providerRequirement(driver.id, options)
     if (!detail)
@@ -182,7 +183,7 @@ function otherWays({ planLogin, chatGptLogin, apiKey }: ProviderAccess, reviewCo
     `    ${reviewCommand} --driver http`,
     '',
     '  An OpenAI key',
-    `    Install Codex. Set OPENAI_API_KEY.${apiKey._tag === 'Refused' ? ` ${apiKey.reason}` : ''} Then run:`,
+    `    Install Codex. Set OPENAI_API_KEY.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
     `    ${reviewCommand} --driver codex`,
   ].join('\n')
 }
@@ -213,10 +214,11 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
   if ((requested === 'auto' || requested === 'codex') && statuses.some(driver => driver.detail === CODEX_SIGNED_OUT))
     return { detail: CODEX_SIGNED_OUT, remedy: 'Run codex login.', next: runThis('codex login') }
 
-  const { planLogin, apiKey } = access
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
   return {
-    detail: requested !== 'auto' ? unavailable : planLogin._tag === 'Refused' ? planLogin.reason : 'No AI provider is set up.',
-    remedy: `${apiKey._tag === 'Refused' ? `${apiKey.reason} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
+    detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
     next: otherWays(access, reviewCommand, findProgram('codex', env.PATH) !== undefined),
   }
 }

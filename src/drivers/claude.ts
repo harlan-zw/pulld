@@ -250,6 +250,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      // The prompt can quote a stranger. Claude replaces "@/path" in it with that file, before any guard runs.
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
+      CLAUDE_CODE_DISABLE_ATTACHMENTS: '1', // Versions before 2.1.299 know only this one.
     }
 
     if (guardCommand) {

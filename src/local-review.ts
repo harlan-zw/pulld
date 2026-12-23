@@ -2,6 +2,7 @@ import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, Requi
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { ReviewBranding } from './license.ts'
+import type { ReadCommand } from './local-origin.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -18,7 +19,6 @@ import type {
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
-import type { ReadCommand } from './trust-facts.ts'
 import type { ReviewedChange } from './trust.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -1865,6 +1865,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const isLocalBranchReview = prNumber === undefined
   const driverPrNumber = prNumber ?? LOCAL_BRANCH_SYNTHETIC_PR_NUMBER
+  if (options.unsafeNoSandbox === true && isFork) {
+    return err({
+      _tag: 'Configuration',
+      message: `Refusing --unsafe-no-sandbox for PR #${prNumber}: the change comes from a fork. Run the review again without the flag.`,
+    })
+  }
   const sandbox = detectLocalSandbox(options)
   if (sandbox._tag === 'Err') {
     return err({
@@ -2079,7 +2085,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (turnResult._tag === 'Err') {
       const ownLogin = loginFile
         ? { name: 'Claude', command: 'claude auth login' }
-        : selectedDriver.id === 'codex' && providerCredential('codex', env) === 'chatGptLogin'
+        : selectedDriver.id === 'codex' && providerCredential('codex', env, sandbox.value !== 'none') === 'chatGptLogin'
           ? { name: 'Codex', command: 'codex login' }
           : undefined
       if (turnResult.error._tag === 'Authorization' && ownLogin) {

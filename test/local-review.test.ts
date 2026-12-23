@@ -3317,7 +3317,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('does not select a signed-in claude or opencode when Git cannot say whose change it is', async () => {
+  it('does not select claude or opencode when Git cannot say whose change it is', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-sandbox-all-auth-'))
     const fakeBin = join(dir, 'bin')
     tempDirs.push(dir)
@@ -3373,7 +3373,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(opencodeRes._tag).toBe('Err')
     if (opencodeRes._tag === 'Err') {
       expect(opencodeRes.error._tag).toBe('Configuration')
-      expect(opencodeRes.error.message).toContain('OPENROUTER_API_KEY')
+      expect(opencodeRes.error.message).toContain('can\'t tell where commit')
     }
   })
 })
