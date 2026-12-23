@@ -97,6 +97,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   outdatedReviewer?: boolean
   /** Names the files that a rule left out of the review. */
   notRead?: string
+  /** Old names of files in this change. */
+  renames?: ReadonlyMap<string, string>
   /** Those files. Nothing in them can be called fixed. */
   unreadFiles?: readonly string[]
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */

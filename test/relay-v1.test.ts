@@ -2870,6 +2870,8 @@ describe('cloudflare DO Relay v1', () => {
         pull_request: {
           number: 91,
           draft: false,
+          user: { login: 'external', type: 'User' },
+          author_association: 'COLLABORATOR',
           head: { sha: 'c'.repeat(40), repo: { full_name: 'external/pulld' } },
           base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
         },
