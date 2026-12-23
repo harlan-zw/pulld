@@ -297,6 +297,17 @@ export interface LocalReviewResult extends ReviewBranding {
   riskFlag?: ReviewRiskFlag
   /** Set when part of the answer could not be read. The verdict is never `ready` then. */
   partial?: PartialReview
+  /** What the first lines need to stay true. `--json` leaves it out. */
+  reading?: {
+    /** The reviewer did not see the whole change, or a part of the review did not finish. */
+    inPart?: true
+    /** The reviewer named only the important problems. */
+    leftOutSmaller?: true
+    /** No check failed, and none really ran. */
+    noCheckSucceeded?: true
+    /** One sentence about work in this folder that no review saw. */
+    leftOut?: string
+  }
   summary: string
   worth?: number
   value?: number
@@ -952,6 +963,25 @@ async function fetchRequiredContextsViaGh(
   return { _tag: 'Known', contexts, checks }
 }
 
+/** Names work in this folder that a review does not see. A review of commits leaves out every later edit. */
+async function describeLeftOutWork(execFn: OnboardExecFn, cwd: string, readsEdits: boolean): Promise<string | undefined> {
+  if (!readsEdits) {
+    const edits = await safeExec(execFn, 'git', [...GIT_DIFF_NAMES, '--quiet', 'HEAD'], { cwd })
+    if (edits._tag === 'Ok' && edits.value.exitCode === 1)
+      return 'Not reviewed: your uncommitted edits. Commit them to include them.'
+  }
+  const listed = await safeExec(execFn, 'git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd })
+  // Git lists another checkout inside this folder with a slash at the end. A secret does not belong in Git.
+  const files = listed._tag === 'Ok' && listed.value.exitCode === 0
+    ? listed.value.stdout.split('\0').filter(path => path && !path.endsWith('/') && !isSensitiveCredentialPath(path)).length
+    : 0
+  if (files === 0)
+    return
+  const them = files === 1 ? 'it' : 'them'
+  const count = listed._tag === 'Ok' && isOutputTruncated(listed.value) ? 'many new files' : plural(files, 'new file')
+  return `Not reviewed: ${count}. ${readsEdits ? `Run git add to include ${them}` : `Commit ${them} first`}.`
+}
+
 async function fetchPrCiStatusViaGh(
   execFn: OnboardExecFn,
   cwd: string,
@@ -960,7 +990,7 @@ async function fetchPrCiStatusViaGh(
   headSha: string,
   mergeCommitSha?: string,
   hostname?: string,
-): Promise<CiEvidenceStatus> {
+): Promise<{ status: CiEvidenceStatus, succeeded: boolean }> {
   const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
     const checkRuns: HeadCheckRunInput[] = []
@@ -1117,14 +1147,13 @@ async function fetchPrCiStatusViaGh(
     requiredContexts,
     excludePulld: false,
   })
+  const succeeded = chosenEvidence.checkRuns.some(run => run.conclusion === 'success') || chosenEvidence.commitStatuses.some(item => item.state === 'success')
   if (assessment.status === 'failed')
-    return 'failing'
+    return { status: 'failing', succeeded }
   // Without a valid GitHub test-merge commit, Ready cannot be proven even if head.sha passed.
   if (!validMergeSha || !readComplete || requiredContexts._tag === 'Unknown')
-    return 'missing'
-  if (assessment.status === 'passed')
-    return 'passing'
-  return 'pending'
+    return { status: 'missing', succeeded }
+  return { status: assessment.status === 'passed' ? 'passing' : 'pending', succeeded }
 }
 
 function isRepoPulldConfigPath(relPath: string): boolean {
@@ -1404,12 +1433,59 @@ function buildLocalReviewPrompt(input: {
 }
 
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
+const isGrave = ({ severity }: ReviewFindingProposal): boolean => severity === 'critical' || severity === 'high'
+
+/** A grave problem shows on the screen, also when the reviewer doubts it. */
+const isShown = (finding: ReviewFindingProposal): boolean => !isBlockingFinding(finding) && (isListedFollowUpFinding(finding) || isGrave(finding))
+
+function describeChecks({ prNumber, ciStatus, reading }: LocalReviewResult): string | undefined {
+  // A local change has no checks yet.
+  if (prNumber === undefined)
+    return
+  if (ciStatus === 'failing')
+    return 'A check failed.'
+  return ciStatus === 'passing' && !reading?.noCheckSucceeded ? 'Checks passed.' : 'Checks are not confirmed.'
+}
+
+/**
+ * The first lines of a review that lists nothing to fix. Without them, a person reads only why nobody can call it Ready.
+ * They claim a clean result only when nothing was found, nothing was left out and the reviewer said nothing else.
+ */
+function describeCleanReview(result: LocalReviewResult): string[] {
+  const { findings, reading = {} } = result
+  if (result.verdict === 'blocked' || result.verdict === 'dismiss' || result.partial)
+    return []
+  const possible = findings.filter(isGrave).length
+  const listed = findings.filter(finding => isShown(finding) && !isGrave(finding))
+  const notes = listed.length
+  const hidden = findings.length - possible - notes
+  const checks = describeChecks(result)
+  const leftOut = reading.leftOutSmaller && hidden === 0
+  const claims = possible === 0 && (leftOut || !result.summary)
+  const failed = claims && checks === 'A check failed.'
+  const isOld = notes > 0 && listed.every(finding => finding.scope === 'existing')
+  const found = hidden > 0 ? 'No problems to fix' : `No ${leftOut ? 'important ' : isOld ? 'new ' : ''}problems found`
+  return [
+    [
+      possible > 0
+        ? `Please check ${plural(possible, 'possible problem')}.`
+        : claims
+          ? `${found}${reading.inPart ? ' in the part reviewed' : ''}${failed ? ', but a check failed' : ''}.`
+          : findings.length > 0 ? 'No problems to fix. Please read the reviewer\'s words below.' : 'The reviewer listed no problems. Please read its words below.',
+      claims && leftOut && 'Claude left out smaller ones.',
+      possible === 0 && notes > 0 && `${plural(notes, 'optional note')}.`,
+      hidden > 0 && `${hidden} small or unsure ${hidden === 1 ? 'one is' : 'ones are'} in --json.`,
+    ].filter(Boolean).join(' '),
+    ...(checks && !failed ? [checks] : []),
+  ]
+}
+
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
     const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
       ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
       : ''
-    return `No changes to review (${result.targetLabel}).\n${hint}`
+    return `No changes to review (${result.targetLabel}).\n${result.reading?.leftOut ? `${result.reading.leftOut}\n` : ''}${hint}`
   }
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
@@ -1433,10 +1509,14 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     metrics.push(`E=${result.easeFloor}/5`)
   if (result.risk)
     metrics.push(`risk=${result.risk}`)
-  if (result.ciStatus)
+  if (result.ciStatus && result.prNumber !== undefined)
     metrics.push(`ci=${result.ciStatus}`)
 
+  const clean = describeCleanReview(result)
+  const first = [...clean, ...(result.reading?.leftOut ? [result.reading.leftOut] : [])]
   const lines: string[] = [
+    ...first,
+    ...(first.length > 0 ? [''] : []),
     `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
     `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
     ...(result.ownReview ? ['Reviewed with Claude Code\'s own /code-review.'] : []),
@@ -1451,7 +1531,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   else if (result.context === 'diff_only')
     lines.push('Diff and rules only. No repository files included.')
 
-  if (result.riskFlag?.reason && result.verdict === 'review')
+  // The second line says it already, or a local change has no checks at all.
+  const isAboutChecks = clean.length > 0 && result.riskFlag?.label.startsWith('CI ')
+  if (result.riskFlag?.reason && result.verdict === 'review' && !isAboutChecks)
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
   if (result.partial)
@@ -1459,7 +1541,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   if (result.updateHint)
     lines.push(result.updateHint)
 
-  if (result.summary)
+  // The first line says it already.
+  const isSaid = clean.length > 0 && result.reading?.leftOutSmaller
+  if (result.summary && !isSaid)
     lines.push('', result.summary)
 
   const label = (finding: ReviewFindingProposal): string => result.ownReview ? '' : `[${finding.severity} ${sanitizeConfidence(finding.confidence)}%] `
@@ -1474,7 +1558,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   ).map(entry => entry.finding)
 
   const followUps = sortReviewFindings(
-    result.findings.filter(isListedFollowUpFinding).map(f => ({
+    result.findings.filter(isShown).map(f => ({
       finding: f,
       severity: f.severity,
       confidence: f.confidence,
@@ -1494,9 +1578,6 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
       else if (f.proof)
         lines.push(`     Proof: ${f.proof.trim()}`)
     }
-  }
-  else if (result.verdict === 'ready') {
-    lines.push('', 'No blocking findings.')
   }
 
   if (followUps.length > 0) {
@@ -1574,6 +1655,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
+  let checkSucceeded = false
+  let leftOut: string | undefined
   let readBaseFile: BaseFileReader
   let pullRequestUrl: string | undefined
   let change: ReviewedChange
@@ -1754,7 +1837,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
     pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
-    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
+    const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
+    ciStatus = ci.status
+    checkSucceeded = ci.succeeded
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
   }
@@ -1862,6 +1947,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
 
+    if (!isExplicitRange)
+      leftOut = await describeLeftOutWork(execFn, cwd, targetLabel === 'working tree' || diffText.trim().length === 0)
     if (!targetLabel)
       targetLabel = isExplicitRange ? resolvedBase : `${resolvedBase}..HEAD`
     hasBinaryFiles = hasBinaryFiles || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
@@ -1918,6 +2005,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       preset: repoConfig.policy.name,
       ciStatus,
       verdict: 'no_changes',
+      ...(leftOut ? { reading: { leftOut } } : {}),
       summary: 'No changes to review.',
       findings: [],
       blockingCount: 0,
@@ -2565,8 +2653,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             stalePrReason = `PR #${prNumber} is still a draft.`
           else if (liveHasMergeConflicts || prHasMergeConflicts)
             stalePrReason = `PR #${prNumber} has merge conflicts.`
-          if (!hasNonCiBlocker)
-            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+          if (!hasNonCiBlocker) {
+            const live = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+            ciStatus = live.status
+            checkSucceeded = live.succeeded
+          }
         }
       }
     }
@@ -2827,6 +2918,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     verdict,
     ...(riskFlag ? { riskFlag } : {}),
     ...(partial ? { partial } : {}),
+    reading: {
+      ...(changeDataIncompleteReason || builtFilesLine || securityPassIncompleteReason || enforceIncompleteReason || hasBinaryFiles || leftOut ? { inPart: true } : {}),
+      ...(leftOutSmaller ? { leftOutSmaller } : {}),
+      ...(checkSucceeded ? {} : { noCheckSucceeded: true }),
+      ...(leftOut ? { leftOut } : {}),
+    },
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
