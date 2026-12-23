@@ -23,6 +23,28 @@ export const TRUSTED_REPO_RULE_FILES = [
 
 const TRUSTED_RULE_SET = new Set<string>(TRUSTED_REPO_RULE_FILES)
 
+/** Files and folders that a coding agent loads as instructions by itself, in any folder of a project. */
+const AGENT_INSTRUCTION_NAMES = new Set([
+  'agents.md',
+  'agents.override.md',
+  'claude.md',
+  'claude.local.md',
+  'gemini.md',
+  '.agents',
+  '.agent',
+])
+
+/**
+ * True for a file that can give an agent orders. A review takes these from the base commit or leaves them out,
+ * because the author of a change could otherwise tell the reviewer what to say. The patch still shows the change.
+ * Names ignore case, because some file systems do.
+ */
+export function isReviewInstructionPath(relativePath: string): boolean {
+  const segments = toPosixPath(relativePath).toLowerCase().split('/')
+  return segments.some(segment => AGENT_INSTRUCTION_NAMES.has(segment))
+    || (segments.length === 1 && TRUSTED_REPO_RULE_FILES.some(name => name.toLowerCase() === segments[0]))
+}
+
 const AGENT_CONFIG_DIR_NAMES = new Set([
   '.claude',
   '.codex',
@@ -240,6 +262,28 @@ async function readTrustedGitFile(workspaceDir: string, baseRef: string, repoPat
   }).then(result => Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout), () => null)
 }
 
+/** The project folder that an instruction file speaks for: `packages/a` for `packages/a/.agents/skills/x/SKILL.md`. */
+function instructionOwner(path: string): string {
+  const segments = path.split('/')
+  return segments.slice(0, segments.findIndex(segment => AGENT_INSTRUCTION_NAMES.has(segment.toLowerCase()))).join('/')
+}
+
+/** Lists the instruction files of the base commit, except the root rule files that have their own list. */
+async function listNestedInstructionFiles(workspaceDir: string, baseRef: string, maxFileBytes: number): Promise<string[]> {
+  const listed = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', baseRef], {
+    cwd: workspaceDir,
+    maxBuffer: 64 * 1024 * 1024,
+  }).then(result => result.stdout, () => '')
+  return listed.split('\0').flatMap((entry) => {
+    // Regular files only. A link could point out of the repository.
+    const match = /^100(?:644|755) blob [\da-f]+ +(\d+)\t(.+)$/s.exec(entry)
+    const path = match?.[2]
+    return path && Number(match[1]) <= maxFileBytes && isReviewInstructionPath(path) && !TRUSTED_RULE_SET.has(path) && !isStrippedSnapshotPath(path)
+      ? [path]
+      : []
+  })
+}
+
 export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Promise<Result<BuiltSnapshot, TaskFailure>> {
   const maxBytes = options.maxBytes ?? MAX_SNAPSHOT_BYTES
   const maxFileBytes = options.maxFileBytes ?? MAX_SNAPSHOT_FILE_BYTES
@@ -334,8 +378,8 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
           continue
         }
 
-        // When baseRef is supplied, never trust root-level repo rule files from the PR working tree.
-        if (useTrustedBaseRules && TRUSTED_RULE_SET.has(relPath)) {
+        // When baseRef is supplied, never trust instruction files from the PR working tree.
+        if (useTrustedBaseRules && isReviewInstructionPath(relPath)) {
           seenUntrustedRules.add(relPath)
           continue
         }
@@ -364,7 +408,21 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         else if (seenUntrustedRules.has(rulePath)) {
           strippedFiles.push(rulePath)
         }
+        seenUntrustedRules.delete(rulePath)
       }
+      for (const path of await listNestedInstructionFiles(workspaceRoot, baseRef, maxFileBytes)) {
+        // Its project folder must still exist. The change can remove that folder or put a file in its place.
+        const folder = await lstat(join(stagingDir, instructionOwner(path))).catch(() => null)
+        const content = folder?.isDirectory() ? await readTrustedGitFile(workspaceRoot, baseRef, path) : null
+        if (content === null)
+          continue
+        const destPath = join(stagingDir, path)
+        await mkdir(dirname(destPath), { recursive: true })
+        await writeFile(destPath, content)
+        includedFiles++
+        seenUntrustedRules.delete(path)
+      }
+      strippedFiles.push(...seenUntrustedRules)
     }
 
     if (options.contextJson !== undefined) {

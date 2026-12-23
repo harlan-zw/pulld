@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildStrippedSnapshot, isStrippedSnapshotPath } from '../src/snapshot.ts'
+import { BUILTIN_REVIEW_POLICIES, evaluateMergeRiskFloor } from '../src/presets/index.ts'
+import { isProtectedPath } from '../src/profile.ts'
+import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath } from '../src/snapshot.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -177,6 +179,113 @@ describe('buildStrippedSnapshot', () => {
     expect(result.value.ruleFiles.sort()).toEqual(['AGENTS.md', 'CLAUDE.md', 'REVIEW.md', 'VISION.md'])
     expect(result.value.strippedFiles).toContain('.pulld.yaml')
     expect(result.value.strippedFiles).toContain('GEMINI.md')
+  })
+
+  describe('files that an agent loads by itself', () => {
+    /** Commits `base` on main, removes the paths in `removed`, then writes `head`. */
+    async function snapshotOf({ base, removed = [], head, baseRef }: { base: Record<string, string>, removed?: string[], head: Record<string, string>, baseRef?: string }) {
+      const repo = await makeTempDir('pulld-snap-instructions-')
+      const git = (...args: string[]) => execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo })
+      const write = async (files: Record<string, string>) => {
+        for (const [path, content] of Object.entries(files)) {
+          await mkdir(dirname(join(repo, path)), { recursive: true })
+          await writeFile(join(repo, path), content, 'utf8')
+        }
+      }
+      await git('init', '-b', 'main')
+      await write(base)
+      await git('add', '-A')
+      await git('commit', '-m', 'chore: start')
+      for (const path of removed)
+        await rm(join(repo, path), { recursive: true })
+      await write(head)
+      const result = await buildStrippedSnapshot({ workspaceDir: repo, ...(baseRef ? { baseRef } : {}) })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      const extracted = await extractTarToDir(result.value.archive)
+      const read = (path: string) => readFile(join(extracted, path), 'utf8').catch(() => undefined)
+      return { read, stripped: result.value.strippedFiles, rules: result.value.ruleFiles }
+    }
+
+    it('come from the base in every folder, and new ones are left out', async () => {
+      const { read, stripped, rules } = await snapshotOf({
+        base: {
+          'AGENTS.md': 'base',
+          'packages/a/AGENTS.md': 'base',
+          'packages/a/index.ts': 'old',
+          '.agents/skills/review/SKILL.md': 'base',
+        },
+        head: {
+          'AGENTS.md': 'head',
+          'AGENTS.override.md': 'head',
+          'CLAUDE.local.md': 'head',
+          'packages/a/AGENTS.md': 'head',
+          'packages/a/AGENTS.override.md': 'head',
+          'packages/a/index.ts': 'new',
+          'packages/b/Claude.md': 'head',
+          'packages/b/index.ts': 'new',
+          '.agents/skills/review/SKILL.md': 'head',
+          '.agents/skills/other/SKILL.md': 'head',
+          '.agent/rules/review.md': 'head',
+        },
+        baseRef: 'main',
+      })
+      for (const path of ['AGENTS.md', 'packages/a/AGENTS.md', '.agents/skills/review/SKILL.md'])
+        expect(await read(path), path).toBe('base')
+      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md']) {
+        expect(await read(path), path).toBeUndefined()
+        expect(stripped).toContain(path)
+      }
+      expect(await read('packages/a/index.ts')).toBe('new')
+      expect(await read('packages/b/index.ts')).toBe('new')
+      expect(rules).toEqual(['AGENTS.md'])
+    })
+
+    it('do not bring back a folder that the change removed', async () => {
+      const { read } = await snapshotOf({
+        base: { 'gone/AGENTS.md': 'base', 'gone/index.ts': 'old' },
+        removed: ['gone'],
+        head: { 'src/index.ts': 'new' },
+        baseRef: 'main',
+      })
+      expect(await read('gone/AGENTS.md')).toBeUndefined()
+      expect(await read('src/index.ts')).toBe('new')
+    })
+
+    it('cannot stop the review when a file takes the place of their folder', async () => {
+      const { read } = await snapshotOf({
+        base: { 'code/AGENTS.md': 'base', 'code/deep/AGENTS.md': 'base' },
+        removed: ['code'],
+        head: { code: 'now a file' },
+        baseRef: 'main',
+      })
+      expect(await read('code')).toBe('now a file')
+    })
+
+    it('stay as they are for a run without a base', async () => {
+      const { read } = await snapshotOf({ base: { 'packages/a/AGENTS.md': 'base' }, head: { 'packages/a/AGENTS.md': 'head' } })
+      expect(await read('packages/a/AGENTS.md')).toBe('head')
+    })
+  })
+
+  it.each([
+    'AGENTS.md',
+    'AGENTS.override.md',
+    'CLAUDE.md',
+    'CLAUDE.local.md',
+    'GEMINI.md',
+    'packages/a/AGENTS.override.md',
+    '.agents/skills/style/notes.md',
+    '.agent/rules/style.md',
+  ])('protects %s, so a change to it always gets a full review', (path) => {
+    expect(isReviewInstructionPath(path)).toBe(true)
+    expect(isProtectedPath(path)).toBe(true)
+    const floor = evaluateMergeRiskFloor([{ path, status: 'added', additions: 3, deletions: 0, previousFilename: null }], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk)
+    expect(floor).toMatchObject({ isProseOnly: false, risk: { _tag: 'Sensitive' } })
+  })
+
+  it.each(['docs/agents-guide.md', 'src/agents/index.ts', 'packages/a/REVIEW.md', 'agent.md'])('leaves %s alone', (path) => {
+    expect(isReviewInstructionPath(path)).toBe(false)
   })
 
   it('rejects snapshots exceeding maxBytes', async () => {
