@@ -27,7 +27,7 @@ Your credentials stay on that machine. Pulldemon never offers your subscription 
 
 ## Your own Claude login in a local review
 
-On Linux and macOS, `npx pulldemon review` runs the unmodified Claude Code program that you installed.
+On Linux, `npx pulldemon review` runs the unmodified Claude Code program that you installed.
 Claude Code uses the login that you already have. The review counts toward the limits of your plan.
 
 **Whose changes.** Pulldemon uses your login only for your own edits, for pull requests that you opened, and for accounts that you list in your own profile.
@@ -38,15 +38,9 @@ A pull request from a teammate or a bot needs an API key or a local model.
 If your model or key is not ready, the review stops. Your code does not go to Claude instead.
 A repository cannot choose your login. `agent: claude` in a `.pulld.yaml` does nothing here.
 
-**What enters the sandbox on Linux.** From your Claude folder, only the login file enters. Your settings and transcripts stay outside.
+**What enters the sandbox.** From your Claude folder, only the login file enters. Your settings and transcripts stay outside.
 The file is writable, because Claude Code saves a new login there when the old one expires.
 The folders on your `PATH` and the files of Claude Code itself enter too, read only. The rest of your home folder stays outside.
-
-**What enters the sandbox on a Mac.** Claude Code keeps the login in your Keychain and asks Apple's `security` program for it.
-The sandbox lets that one program read the Keychain files. Nothing in the sandbox can change them.
-When a login has expired, Claude Code renews it outside the sandbox, and the review runs once more.
-If you set `CLAUDE_CODE_OAUTH_TOKEN`, Pulldemon hands that token to Claude Code and keeps the Keychain closed.
-Pulldemon never reads your saved login, and never saves or prints a token.
 
 **What the reviewer can do.** It has three tools: read a file, search text and find files. It has no shell and no web access.
 Two locks keep those tools away from the login: a path guard from Pulldemon, and a rule inside Claude Code.
@@ -55,7 +49,6 @@ A mention of a file in the prompt stays plain text.
 
 **What remains.** Claude Code must hold your login to work. A flaw in that program could still expose it.
 The same file can also hold logins for tools that you connected to Claude Code.
-On a Mac, a flaw that lets Claude Code start other programs could also reach other Keychain items that `security` may open.
 If Claude Code on your machine saves a new login during a review, the two copies can clash. Pulldemon warns you, and `claude auth login` fixes it.
 If you prefer to keep your login out of reviews, use an API key with Codex or a local model.
 With `--unsafe-no-sandbox`, Claude Code runs with your full access. Pulldemon then uses your login for your own local edits only.

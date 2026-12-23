@@ -37,8 +37,8 @@ import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, watchClaudeLogin } from './local-readiness.ts'
-import { refreshMacLogin } from './mac-login.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
+import { findMacLogin, refreshMacLogin } from './mac-login.ts'
 import { takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -575,14 +575,15 @@ function isOutputTruncated(res: LocalExecResult): boolean {
   return res.stdoutTruncated === true || res.stdout.length >= MAX_EXEC_OUTPUT_CHARS
 }
 
-async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{ root?: string, isBare: boolean }> {
   const res = await safeExec(execFn, 'git', ['rev-parse', '--show-toplevel'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const top = res.value.stdout.trim()
     if (top.length > 0 && isAbsolute(top))
-      return resolve(top)
+      return { root: resolve(top), isBare: false }
   }
-  return undefined
+  // Git names its setting when it refuses a bare repository. See `withExplicitGitFolders`.
+  return { isBare: res._tag === 'Ok' && res.value.stderr.includes('safe.bareRepository') }
 }
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
@@ -1424,11 +1425,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
   const execFn = options.exec ?? defaultLocalExec
-  const cwd = await resolveGitRepoRoot(execFn, initialCwd) ?? initialCwd
+  const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
+  const cwd = root ?? initialCwd
 
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
+  // A pull request comes from GitHub. Every other review reads this folder.
+  if (isBare && prNumber === undefined) {
+    return err({
+      _tag: 'Configuration',
+      message: 'This is a bare Git repository, so it has no files to review. Create a worktree of your branch, then start the review in that folder.',
+    })
+  }
   let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
   let baseSha: string | undefined
@@ -1901,12 +1910,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
   const sandbox = detectLocalSandbox(options)
-  if (sandbox._tag === 'Err') {
-    return err({
-      _tag: 'Configuration',
-      message: `${sandbox.error.detail} ${sandbox.error.remedy} Use --unsafe-no-sandbox only for trusted local tests.`,
-    })
-  }
+  if (sandbox._tag === 'Err')
+    return err({ _tag: 'Configuration', message: `${formatCannotReview(sandbox.error)}\nUse --unsafe-no-sandbox only for trusted local tests.` })
 
   const person = await readTrustedPerson(
     async path => readAccountId(await readCommand('gh', ghApiArgs(path, githubHostname))),
@@ -1920,12 +1925,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
   const model = options.model ?? repoConfig.model
+  const reviewCommand = [
+    'npx pulldemon review',
+    options.target ? quoteForShell(options.target) : (prNumber !== undefined && `--pr ${prNumber}`),
+    options.baseRef && `--base ${quoteForShell(options.baseRef)}`,
+    options.preset && `--preset ${quoteForShell(options.preset)}`,
+    options.post && '--post',
+  ].filter(Boolean).join(' ')
   const { selection } = await probeLocalReview({
     env,
     profile,
     access,
     platform,
-    reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
+    reviewCommand,
     sandboxed: sandbox.value !== 'none',
     ...(options.driver ? { requested: options.driver } : {}),
     ...(repoConfig.agent ? { repositoryAgent: repoConfig.agent } : {}),
@@ -1936,12 +1948,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (selection._tag === 'Err')
     return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
   const selectedDriver = selection.value
-  const login = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
-    ? findClaudeLogin(env, platform)
-    : undefined
-  const ownLogin = login?._tag === 'Ok' ? login.value : undefined
-  const loginFile = ownLogin && 'loginFile' in ownLogin ? ownLogin.loginFile : undefined
-  const macLogin = ownLogin && 'macLogin' in ownLogin ? ownLogin.macLogin : undefined
+  const usesClaudeLogin = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
+  const macLogin = usesClaudeLogin && platform === 'darwin' ? findMacLogin(env) : undefined
+  const login = usesClaudeLogin && !macLogin ? findClaudeLogin(env, platform) : undefined
+  const loginFile = login?._tag === 'Ok' ? login.value : undefined
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
@@ -2072,7 +2082,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         snapshotArchive,
         sandboxBackend: sandbox.value,
         requireSandbox: options.unsafeNoSandbox !== true,
-        ...ownLogin,
+        ...(loginFile ? { loginFile } : {}),
+        ...(macLogin ? { macLogin } : {}),
       })
       if (prepared._tag === 'Err')
         return prepared
@@ -2094,6 +2105,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         userPrompt: job.prompt,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
+        allowPartialReview: true,
         onEvent: (event) => {
           if (event.type === 'agent.log')
             options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
@@ -2113,7 +2125,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const first = await attempt()
     // A token does not change on its own, so trying it again cannot help.
-    if (!ownLogin || macLogin === 'token' || first._tag === 'Ok' || first.error._tag !== 'Authorization' || effectiveSignal.aborted)
+    if ((!loginFile && macLogin !== 'keychain') || first._tag === 'Ok' || first.error._tag !== 'Authorization' || effectiveSignal.aborted)
       return first
     if (macLogin === 'keychain')
       await refreshMacLogin(env)
@@ -2125,8 +2137,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const unreadReasons: string[] = []
   const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
     const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
-    if (reason)
-      unreadReasons.push(reason)
+    if (reason) {
+      unreadReasons.push(neutralizeGitHubMarkdown(reason, { mode: 'pr-body' }))
+      options.onLog?.(`[pulld] Partial review: ${reason}`)
+    }
     return review
   }
 
@@ -2139,7 +2153,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Authorization' && ownLogin) {
+      if (turnResult.error._tag === 'Transient' && turnResult.error.message.endsWith('turn timed out.')) {
+        return err({
+          ...turnResult.error,
+          message: `The review stopped, because it took longer than ${jobSpec.limits.timeoutSec / 60} minutes.\n\nReview fewer files at a time, or try again:\n  ${reviewCommand}\n\nNo files changed.`,
+        })
+      }
+      if (turnResult.error._tag === 'Authorization' && (loginFile || macLogin)) {
         return err({
           _tag: 'Authorization',
           message: macLogin === 'token'

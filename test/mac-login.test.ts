@@ -116,7 +116,7 @@ describe('your own Claude login on a Mac', () => {
 
   it.each<[string, { inside: State, outside: State }, string, string]>([
     ['no login anywhere', { inside: 'no', outside: 'no' }, 'Claude Code found no login that it can open on this Mac.', 'claude auth login'],
-    ['a login that the sandbox cannot open', { inside: 'no', outside: 'yes' }, 'Claude Code can use your login, but not inside the sandbox.', 'claude setup-token'],
+    ['a login that the sandbox cannot open', { inside: 'no', outside: 'yes' }, 'Claude Code cannot open your login inside the sandbox. Set CLAUDE_CODE_OAUTH_TOKEN to the token that the next command makes.', 'claude setup-token'],
     ['an answer that makes no sense', { inside: 'silent', outside: 'yes' }, 'Pulldemon could not check your Claude login.', 'claude auth status'],
   ])('explains %s, and never says that you are signed out', async (_name, state, detail, command) => {
     const { start, doctor } = await onMac(state)
@@ -133,7 +133,7 @@ describe('your own Claude login on a Mac', () => {
     const { result, calls } = await start()
     expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Keychain is locked[\s\S]*\n {2}security unlock-keychain\n/) } })
     const report = await doctor()
-    expect(report.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Keychain is locked, so Claude Code cannot open your login.', remedy: expect.stringContaining('Unlock this Mac') })
+    expect(report.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Keychain is locked, so Claude Code cannot open your login.', remedy: 'Run security unlock-keychain' })
     // Starting Claude Code or `security` would open a password window. A background service would do that all day.
     expect(calls).toEqual([])
   })

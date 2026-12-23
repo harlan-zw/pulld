@@ -1,7 +1,8 @@
-import type { AgentDriver, MacLogin } from './drivers/types.ts'
+import type { AgentDriver } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
+import type { SetupProblem } from './setup-help.ts'
 import type { ProviderAccess, ProviderCredential } from './trust.ts'
 import type { Result } from './types.ts'
 import { closeSync, fstatSync, openSync, statSync } from 'node:fs'
@@ -9,9 +10,10 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
-import { checkMacLogin, explainMacLogin, findMacLogin } from './mac-login.ts'
+import { checkMacLogin } from './mac-login.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { detectSandboxBackend, findProgram, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
+import { checkClaude, explainMissingSandbox } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -31,6 +33,8 @@ interface ReadinessFailure {
 
 const runThis = (command: string): string => `Run this, then try again:\n  ${command}`
 
+const describe = ({ detail, command }: SetupProblem): ReadinessFailure => ({ detail, remedy: `Run ${command}`, next: runThis(command) })
+
 /** Explains why a review did not start. The first line is the cause, and the next step is a command. */
 export function formatCannotReview(failure: ReadinessFailure): string {
   return `Can't review yet. ${failure.detail}\n\n${failure.next ?? failure.remedy}\n\nNo code was sent. No files changed.`
@@ -41,6 +45,7 @@ export function detectLocalSandbox(options: {
   probeSandbox?: (command: string, args: string[]) => boolean
   unsafeNoSandbox?: boolean
   bwrapAvailable?: boolean
+  env?: NodeJS.ProcessEnv
 }): Result<SandboxBackend, ReadinessFailure> {
   const platform = options.bwrapAvailable === undefined ? options.platform ?? process.platform : 'linux'
   const probe = options.bwrapAvailable === undefined ? options.probeSandbox : () => options.bwrapAvailable === true
@@ -52,37 +57,31 @@ export function detectLocalSandbox(options: {
   })
   if (detected._tag === 'Ok')
     return detected
-  return err({
-    detail: 'Local reviews require a working OS sandbox.',
-    remedy: platform === 'darwin'
-      ? 'Check that sandbox-exec can run on this Mac.'
-      : 'Install Bubblewrap on Linux or WSL2 and enable user namespaces.',
-  })
+  return err(describe(explainMissingSandbox(platform, (options.env ?? process.env).PATH)))
 }
 
-/** What `prepareJobSandbox` needs to let Claude Code use a person's own login. */
-type SandboxLogin = { loginFile: string } | { macLogin: MacLogin }
-type ClaudeLogin = Result<SandboxLogin, { detail: string, command: string }>
+type ClaudeLogin = Result<string, SetupProblem>
 
-const quotePath = (path: string): string => /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
+/** Keeps a value as one plain word when a person pastes it into a terminal. A stranger can name a branch or a folder. */
+export const quoteForShell = (text: string): string => /^[\w@%+:,./-][\w@%+=:,./~-]*$/.test(text) ? text : `'${text.replaceAll('\'', '\'\\\'\'')}'`
 
 function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
   const file = claudeLoginPath(env)
   const info = statSync(file, { throwIfNoEntry: false })
   if (!info?.isFile())
     return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
-  if ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())
-    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${quotePath(file)}` })
-  return ok({ loginFile: file })
+  if (info.uid !== process.getuid?.())
+    return err({ detail: 'Your Claude login file belongs to another user.', command: `sudo chown "$USER" ${quoteForShell(file)}` })
+  if ((info.mode & 0o077) !== 0)
+    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${quoteForShell(file)}` })
+  return ok(file)
 }
 
 /**
- * Finds a Claude login. On Linux, Pulldemon checks that the file exists and is private, and never opens it.
- * On a Mac, `checkMacLogin` asks Claude Code. Only the Claude program reads the login, inside the sandbox.
+ * Finds the file that holds a Claude login. Pulldemon checks that it exists and is private.
+ * It never opens the file. Only the Claude program reads it, inside the sandbox.
  */
 export function findClaudeLogin(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): ClaudeLogin {
-  if (platform === 'darwin')
-    return ok({ macLogin: findMacLogin(env) })
   // Other systems keep the login elsewhere, so a missing file does not mean "signed out" there.
   return platform === 'linux'
     ? findLinuxClaudeLogin(env)
@@ -118,6 +117,8 @@ interface LocalDriverOptions {
   access: ProviderAccess
   /** The command that a person typed, for messages that name the next one. */
   reviewCommand?: string
+  /** The result of `checkClaude`, when Claude Code is installed and its login is allowed. */
+  claude?: Promise<Result<void, SetupProblem>>
   /** True when OLLAMA_HOST is there, but nothing answers and nobody named a model. */
   ignoreOllama?: boolean
 }
@@ -201,23 +202,17 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
     return
   if (kind !== 'claude')
     return 'The local review sandbox cannot use Antigravity host logins.'
-  if (!findProgram('claude', env.PATH))
-    return 'Claude Code is not installed.'
-  const login = findClaudeLogin(env, options.platform)
-  return login._tag === 'Err' ? login.error.detail : undefined
+  return findProgram('claude', env.PATH) ? undefined : 'Claude Code is not installed.'
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
   return createDefaultDrivers(options).map((driver) => {
     const detail = providerRequirement(driver.id, options)
-    if (!detail && driver.id === 'claude' && options.sandboxed && (options.platform ?? process.platform) === 'darwin') {
-      return {
-        ...driver,
-        probe: async () => {
-          const login = await checkMacLogin(options.env)
-          return { kind: 'claude', id: 'claude', ready: login._tag === 'Ok', detail: login._tag === 'Ok' ? 'Authenticated.' : login.error.detail }
-        },
-      }
+    const { claude } = options
+    if (!detail && driver.id === 'claude' && claude) {
+      return { ...driver, probe: () => claude.then(checked => checked._tag === 'Ok'
+        ? { kind: 'claude', id: 'claude', ready: true, detail: 'Authenticated.' }
+        : { kind: 'claude', id: 'claude', ready: false, detail: checked.error.detail }) }
     }
     if (!detail)
       return driver
@@ -248,7 +243,7 @@ function otherWays(options: LocalDriverOptions, reviewCommand: string): string {
   ].join('\n')
 }
 
-function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): ReadinessFailure {
+async function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): Promise<ReadinessFailure> {
   const { access, env, sandboxed, reviewCommand = 'npx pulldemon review' } = options
   const problem = statuses.find(driver => driver.kind === requested)?.detail
   const unavailable = `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
@@ -282,16 +277,10 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
-  const macProblem = explainMacLogin(statuses.find(driver => driver.kind === 'claude')?.detail)
-  if (macProblem && (requested === 'auto' || requested === 'claude'))
-    return macProblem
-
-  // Signing in is the shortest way to a review, so name only that when Claude Code is installed.
-  if (sandboxed && access.planLogin._tag === 'Allowed' && (requested === 'auto' || requested === 'claude') && findProgram('claude', env.PATH)) {
-    const login = findClaudeLogin(env, options.platform)
-    const { detail, command } = login._tag === 'Err' ? login.error : { detail: 'Claude did not accept your login.', command: 'claude auth login' }
-    return { detail, remedy: `Run ${command}.`, next: runThis(command) }
-  }
+  // Fixing Claude Code is the shortest way to a review, so name only that when it is installed.
+  const claude = requested === 'auto' || requested === 'claude' ? await options.claude : undefined
+  if (claude?._tag === 'Err')
+    return describe(claude.error)
 
   if (needsModel && decision._tag === 'Allowed' && (requested === 'auto' || requested === 'opencode'))
     return { detail: 'OpenCode does not know which model to use.', remedy: `To use OpenCode: ${modelRemedy}`, next: `${modelRemedy} Then run the review again.` }
@@ -311,8 +300,11 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   repositoryAgent?: AgentBackend
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
-  const { env, profile, repositoryAgent, sandboxed, signal } = options
-  const drivers = options.drivers ?? createLocalReviewDrivers(options)
+  const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
+  const claude = access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
+    ? onSeatbelt(options) ? checkMacLogin(env) : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined)
+    : undefined
+  const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const statuses = await probeAllDrivers(drivers, signal)
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => providerCredential(kind, env, sandboxed) === 'planLogin'
   const requested = options.requested
@@ -321,7 +313,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, profile.driverOrder)
   const hasOnlyOllamaHost = !env.PULLD_HTTP_BASE_URL?.trim() && profile.defaultAgent !== 'http' && !findHttpModel(options)
   const ignoreOllama = Boolean(env.OLLAMA_HOST?.trim()) && hasOnlyOllamaHost && !(await createHttpDriver({ env }).probe(signal)).ready
-  const setup = { ...options, ignoreOllama }
+  const setup = { ...options, ignoreOllama, ...(claude ? { claude } : {}) }
 
   // A model or a key that the person set up wins. If it is not ready, their code must not go to another company.
   const selected = select(statuses.filter(({ kind }) => !spendsLogin(kind)))
@@ -329,5 +321,5 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   if (selected)
     return { statuses, selection: ok(selected) }
 
-  return { statuses, selection: err(explainNotReady(setup, statuses, requested)) }
+  return { statuses, selection: err(await explainNotReady(setup, statuses, requested)) }
 }

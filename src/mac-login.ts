@@ -1,13 +1,15 @@
 import type { MacLogin } from './drivers/types.ts'
 import type { JobSpec } from './protocol.ts'
+import type { SetupProblem } from './setup-help.ts'
 import type { Result } from './types.ts'
 import { execFile } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { claudeEnvironment } from './claude-environment.ts'
-import { checkClaudeAuthentication } from './claude-readiness.ts'
+import { readClaudeLoginState } from './claude-readiness.ts'
 import { macTokenEnv } from './drivers/claude.ts'
 import { DEFAULT_DAEMON_PROFILE } from './profile.ts'
 import { prepareJobSandbox } from './sandbox.ts'
+import { checkClaude } from './setup-help.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 /*
@@ -16,40 +18,12 @@ import { err, isPlainObject, ok } from './types.ts'
  * a locked Keychain looks the same to Claude Code as an empty one.
  */
 
-export interface MacLoginProblem {
-  detail: string
-  /** One line for doctor. */
-  remedy: string
-  /** Exact next steps for a review that could not start. */
-  next: string
-}
-
 const PROBLEMS = {
-  locked: {
-    detail: 'Your Keychain is locked, so Claude Code cannot open your login.',
-    remedy: 'Unlock this Mac. Over SSH, run security unlock-keychain.',
-    next: 'Unlock it, then try again:\n  security unlock-keychain',
-  },
-  notFound: {
-    detail: 'Claude Code found no login that it can open on this Mac.',
-    remedy: 'Run claude auth login.',
-    next: 'Sign in, then try again:\n  claude auth login',
-  },
-  outsideOnly: {
-    detail: 'Claude Code can use your login, but not inside the sandbox.',
-    remedy: 'Run claude setup-token, then set CLAUDE_CODE_OAUTH_TOKEN to the token it prints.',
-    next: 'Make a token for reviews, set it in this terminal, then try again:\n  claude setup-token\n  export CLAUDE_CODE_OAUTH_TOKEN=<your token>',
-  },
-  unclear: {
-    detail: 'Pulldemon could not check your Claude login.',
-    remedy: 'Run claude auth status to see what Claude Code says.',
-    next: 'See what Claude Code says, then try again:\n  claude auth status',
-  },
-} satisfies Record<string, MacLoginProblem>
-
-export function explainMacLogin(detail: string | undefined): MacLoginProblem | undefined {
-  return Object.values(PROBLEMS).find(problem => problem.detail === detail)
-}
+  locked: { detail: 'Your Keychain is locked, so Claude Code cannot open your login.', command: 'security unlock-keychain' },
+  notFound: { detail: 'Claude Code found no login that it can open on this Mac.', command: 'claude auth login' },
+  outsideOnly: { detail: 'Claude Code cannot open your login inside the sandbox. Set CLAUDE_CODE_OAUTH_TOKEN to the token that the next command makes.', command: 'claude setup-token' },
+  unclear: { detail: 'Pulldemon could not check your Claude login.', command: 'claude auth status' },
+} satisfies Record<string, SetupProblem>
 
 export function findMacLogin(env: NodeJS.ProcessEnv): MacLogin {
   return env.CLAUDE_CODE_OAUTH_TOKEN?.trim() ? 'token' : 'keychain'
@@ -111,7 +85,7 @@ async function isKeychainLocked(env: NodeJS.ProcessEnv): Promise<boolean> {
 }
 
 /** Asks Claude Code for its login under the rules of a real review. No AI model runs. */
-export async function checkMacLogin(env: NodeJS.ProcessEnv): Promise<Result<void, MacLoginProblem>> {
+export async function checkMacLogin(env: NodeJS.ProcessEnv): Promise<Result<void, SetupProblem>> {
   const macLogin = findMacLogin(env)
   if (macLogin === 'keychain' && await isKeychainLocked(claudeEnvironment(env)))
     return err(PROBLEMS.locked)
@@ -125,10 +99,12 @@ export async function checkMacLogin(env: NodeJS.ProcessEnv): Promise<Result<void
     const loggedIn = wrapped && readLoggedIn(await runProgram({ ...wrapped, cwd: paths.workspaceDir }))
     if (loggedIn === true)
       return ok(undefined)
-    if (loggedIn === undefined || macLogin === 'token')
-      return err(PROBLEMS.unclear)
-    const outside = await checkClaudeAuthentication({ env, timeoutMs: 30_000 })
-    return err(outside._tag === 'Ok' ? PROBLEMS.outsideOnly : PROBLEMS.notFound)
+    const outside = await readClaudeLoginState({ env, timeoutMs: 30_000 })
+    if (outside === 'SignedOut' || outside === 'SignedIn')
+      return err(loggedIn === undefined || macLogin === 'token' ? PROBLEMS.unclear : outside === 'SignedIn' ? PROBLEMS.outsideOnly : PROBLEMS.notFound)
+    // Claude Code itself does not work, so say what is wrong with it.
+    const claude = await checkClaude(env, undefined)
+    return claude._tag === 'Err' ? claude : err(PROBLEMS.unclear)
   }
   finally {
     await cleanup()

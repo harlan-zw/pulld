@@ -1033,12 +1033,14 @@ const SEATBELT_SYSCTLS: readonly string[] = [
  * Homebrew keeps the data and the settings of local databases beside its programs, so those folders are closed.
  * Its Node.js does not start without the settings and certificates of OpenSSL.
  */
-const SEATBELT_HOMEBREW_RULES: readonly string[] = ['/opt/homebrew', '/usr/local'].flatMap(root => [
-  `(deny file-read* (subpath "${root}/var") (subpath "${root}/etc"))`,
-  `(allow file-read* (subpath "${root}/etc/ca-certificates")`,
-  // The folder name holds the version, such as `openssl@4`. Its `private` folder stays closed.
-  `  (regex #"^${root}/etc/openssl@[0-9.]+/(openssl[.]cnf|cert[.]pem|certs(/.*)?)$"))`,
-])
+function createHomebrewRules(): string[] {
+  return ['/opt/homebrew', '/usr/local'].flatMap(root => [
+    `(deny file-read* (subpath "${root}/var") (subpath "${root}/etc"))`,
+    `(allow file-read* (subpath "${root}/etc/ca-certificates")`,
+    // The folder name holds the version, such as `openssl@4`. Its `private` folder stays closed.
+    `  (regex #"^${root}/etc/openssl@[0-9.]+/(openssl[.]cnf|cert[.]pem|certs(/.*)?)$"))`,
+  ])
+}
 
 /** Not `/dev/tty` or `/dev/ttys*`: those are your own terminals, with everything that you type. */
 const SEATBELT_DEVICE_RULES: readonly string[] = [
@@ -1233,7 +1235,7 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
 
-  lines.push(...SEATBELT_HOMEBREW_RULES)
+  lines.push(...createHomebrewRules())
 
   // Defense-in-depth: keep high-value credential paths explicitly denied after allow rules.
   lines.push('(deny file-read*')
@@ -2394,8 +2396,8 @@ export async function prepareJobSandbox(
         tmpDir: jobTmpDir,
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
-        ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
         keychainLogin: options.macLogin === 'keychain',
+        ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })

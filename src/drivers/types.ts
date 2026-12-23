@@ -70,6 +70,8 @@ export interface DriverRunContext {
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void
+  /** Set by a route that reads the mark of a partial review. Others refuse a review that we cannot read in full. */
+  allowPartialReview?: boolean
 }
 
 export interface DriverTurnResult {
