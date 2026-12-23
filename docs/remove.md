@@ -2,11 +2,7 @@
 
 `npx pulldemon review` adds no settings and no background service. npm keeps a copy in its cache, and that is all.
 
-<<<<<<< HEAD
-Follow these steps only if you watched repositories, connected GitHub or installed a background service.
-=======
-Follow these steps only if you connected GitHub, or installed the background service or the Claude Code plugin.
->>>>>>> docs/claude-login
+Follow these steps only if you watched repositories, connected GitHub, or installed a background service or the Claude Code plugin.
 
 ## On your machine
 
