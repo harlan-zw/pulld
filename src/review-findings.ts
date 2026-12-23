@@ -1,4 +1,5 @@
-import { partialNotice } from './partial-review.ts'
+import type { ReviewFindingProposal } from './protocol.ts'
+import { markPartialReview } from './partial-review.ts'
 import { containsVerdict, droppedReviewFields } from './proposal-payload.ts'
 import { parseSafeOutputProposal } from './protocol.ts'
 import { redactSecrets } from './scrubber.ts'
@@ -34,7 +35,7 @@ function cutText(text: string, limit: number): string | undefined {
 }
 
 /** A field as the reader of a partial review sees it. The cut never leaves half a secret. */
-function fieldText(key: string, value: unknown): string {
+export function fieldText(key: string, value: unknown): string {
   const text = cutText(typeof value === 'string' ? value.trim() : JSON.stringify(value), 160)
   return `${key.slice(0, 40)}: ${text ?? 'a long text'}`
 }
@@ -131,6 +132,7 @@ const MAX_FINDINGS = 100
 const SEVERITIES = ['critical', 'high', 'medium', 'low']
 // The parser refuses a review when one of these is wrong.
 const REVIEW_FIELDS = new Set(['type', 'prNumber', 'event', 'body', 'comments', 'findings'])
+const EVENTS = ['APPROVE', 'COMMENT', 'REQUEST_CHANGES'] as const
 
 /** Leaves out the optional review fields that we cannot read, and returns their text. */
 function removeUnreadableFields(review: Record<string, unknown>): string[] {
@@ -154,11 +156,10 @@ function surplusFindings(findings: Record<string, unknown>[]): Set<Record<string
 /**
  * Removes small faults from a raw review, so that one of them does not cost the whole review.
  * - The review body names every text that the reader does not see.
- * - A finding, a field or a score that we cannot read is left out and named, and the review becomes partial.
- *   A partial review keeps a veto, but it approves nothing.
- * - A review whose own shape is wrong stays as it is, and the parser refuses it.
+ * - With `allowPartial`, a finding or a field that we cannot read is left out and named, and the review is marked as partial.
+ * - Any other review stays as it is, and the parser refuses it.
  */
-export function repairReview(proposal: unknown): unknown {
+export function repairReview(proposal: unknown, allowPartial = false): unknown {
   if (!isPlainObject(proposal) || proposal.type !== 'post_review' || !Array.isArray(proposal.findings))
     return proposal
   const review = { ...proposal }
@@ -184,9 +185,12 @@ export function repairReview(proposal: unknown): unknown {
     review.body = review.body?.trim() ? `${review.body.trim()} ${note}` : note
   }
 
-  const fields = removeUnreadableFields(review)
+  const fields = allowPartial ? removeUnreadableFields(review) : []
   if (leftOut.length + unread.length + fields.length === 0 && findings.length <= MAX_FINDINGS)
     return review
+  const event = EVENTS.find(event => event === proposal.event)
+  if (!allowPartial || !event)
+    return proposal
   const surplus = surplusFindings(findings)
   const reasons = [
     ...(leftOut.length > 0 ? [`${leftOut.length === 1 ? '1 finding' : `${leftOut.length} findings`} could not be read${titleList(leftOut)}.`] : []),
@@ -194,8 +198,6 @@ export function repairReview(proposal: unknown): unknown {
     ...(fields.length > 0 ? [`${fields.length === 1 ? 'A part' : 'Some parts'} of the review could not be read: ${fields.join(', ')}.`] : []),
     ...unread,
   ]
-  review.findings = [...findings.filter(finding => !surplus.has(finding)), partialNotice(cutText(reasons.join(' '), LIMITS.proof)!)]
-  if (review.event === 'APPROVE')
-    review.event = 'COMMENT'
-  return review
+  const shown = findings.filter(finding => !surplus.has(finding)) as unknown as ReviewFindingProposal[]
+  return markPartialReview({ ...review, event, findings: shown }, cutText(reasons.join(' '), LIMITS.proof)!)
 }

@@ -1,9 +1,10 @@
 import type { ConcreteAgentBackend, JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
 import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
+import { asksForClassification, outputFormat } from '../../src/output-format.ts'
 import { parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
-import { asksForClassification, readReviewAnswer, reviewFormat } from '../../src/review-answer.ts'
+import { readReviewAnswer } from '../../src/review-answer.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 
 const TRUSTED_OVERLAY_ALLOWLIST = new Set<string>(TRUSTED_RULE_FILES)
@@ -112,12 +113,11 @@ function buildFallbackSystemPrompt(spec: JobSpec): string {
     spec.repo.prNumber !== undefined ? `Pull Request: #${spec.repo.prNumber}` : '',
     spec.repo.issueNumber !== undefined ? `Issue: #${spec.repo.issueNumber}` : '',
     `Allowed outputs: ${allowed}. Never propose patches or file edits.`,
-    ...(spec.allowedOutputs.includes('post_review')
-      ? [
-          `- post_review: ${reviewFormat(asksForClassification(spec.metadata?.classifierMode))}`,
-          'For post_review, you MUST include an explicit "findings" array (use [] when there are no findings).',
-        ]
-      : []),
+    'Formats:',
+    ...spec.allowedOutputs.map(type => outputFormat(type, asksForClassification(spec.metadata?.classifierMode))),
+    spec.allowedOutputs.includes('post_review')
+      ? 'For post_review, you MUST include an explicit "findings" array (use [] when there are no findings).'
+      : '',
     'Return your final structured output inside a single fenced block:',
     '```json pulld-proposals',
     '{ "proposals": [ ... ] }',
@@ -125,21 +125,27 @@ function buildFallbackSystemPrompt(spec: JobSpec): string {
   ].filter(Boolean).join('\n')
 }
 
-/** Some models answer with only a list, or only the review. Give those the envelope that the reader expects. */
-function addMissingEnvelope(text: string): string {
+/** Some models answer with only a list or only the review, or close the block on the last line of JSON. The shared reader expects neither. */
+function unwrapAnswer(text: string): string {
   const trimmed = text.trim()
   const fence = PROPOSALS_FENCE_PATTERN.exec(trimmed) ?? JSON_FENCE_PATTERN.exec(trimmed)
-  const parsed = parseJsonSafely(fence?.[0] === trimmed ? fence[1] ?? '' : trimmed)
+  const content = fence?.[0] === trimmed ? fence[1] ?? '' : trimmed
+  const parsed = parseJsonSafely(content)
   if (Array.isArray(parsed))
     return JSON.stringify({ proposals: parsed })
-  return isPlainObject(parsed) && parsed.type === 'post_review' ? JSON.stringify({ proposals: [parsed] }) : text
+  if (!isPlainObject(parsed))
+    return text
+  return parsed.type === 'post_review' ? JSON.stringify({ proposals: [parsed] }) : content
 }
 
 /** Reads a review with the same rules as the daemon and the local review. */
 function parseFallbackReview(text: string, spec: JobSpec): Result<SafeOutputProposal[], FallbackError> {
-  const answer = readReviewAnswer(addMissingEnvelope(text))
+  const answer = readReviewAnswer(unwrapAnswer(text), false, true)
   if (!answer)
     return err({ _tag: 'FallbackError', message: 'Fallback review was cut off, malformed, or holds a second verdict.' })
+  // A broken comment can hold the warning that this review does not.
+  if (answer.broken.length > 0)
+    return err({ _tag: 'FallbackError', message: 'Fallback review contains an invalid proposal.' })
   const [review, second] = answer.reviews
   if (!review?.findings)
     return err({ _tag: 'FallbackError', message: 'Fallback review response must include a structured post_review proposal with an explicit findings array.' })

@@ -1,4 +1,4 @@
-import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame } from '../src/protocol.ts'
+import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -18,6 +18,7 @@ import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
 import { buildDriverSystemPrompt } from '../src/drivers/proposals.ts'
+import { markPartialReview } from '../src/partial-review.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -5946,9 +5947,16 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       ['our fence', `Checked \`run({ ctx })\`.\n${fence([review])}\nCI decides.`],
       ['the fence of the other routes', `I read the diff.\n\n${fence([review], 'pulld-proposals')}`],
       ['no fence', `Here is the review: ${JSON.stringify({ proposals: [review] })}`],
+      ['a fence that closes on the last line of JSON', fence([review]).replace('\n```', '```')],
       ['a small fault in a finding', `Done.\n${fence([{ ...review, findings: [{ ...finding, endLine: 3 }] }])}`],
     ])('reads the review with %s', async (_name, content) => {
       expect(await answer(content)).toMatchObject({ _tag: 'Ok', value: { proposals: [review] } })
+    })
+
+    it('shows the rest of a review that it cannot read in full, and never approves it', async () => {
+      const broken = { summary: 'Auth is bypassed', proof: 'Empty token passes.', severity: 'urgent', confidence: 95 }
+      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, '1 finding could not be read: "Auth is bypassed".')
+      expect(await answer(fence([{ ...review, event: 'APPROVE', findings: [finding, broken] }]))).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
     })
 
     it('keeps a comment that came with the review', async () => {
@@ -5960,6 +5968,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       ['a review that was cut off', `Done.\n${fence([review]).slice(0, -30)}`],
       ['a second finding that was cut off', `${fence([review])}\n{"summary":"Auth is bypassed","path":"src/auth.ts",`],
       ['a veto in the prose', `REQUEST_CHANGES: the fee is wrong.\n${fence([review])}`],
+      ['a broken comment beside the review', fence([{ ...review, event: 'APPROVE', findings: [] }, { type: 'comment', body: 'Do not merge. Auth is bypassed.' }])],
       ['another pull request', `Done.\n${fence([{ ...review, prNumber: 7 }])}`],
     ])('refuses %s', async (_name, content) => {
       expect((await answer(content))._tag).toBe('Err')
@@ -5969,9 +5978,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
   it.each([
     ['without a classification', undefined],
     ['with the classification that the repository asked for', 'observe'],
-  ])('shows the fallback model the same review format as the daemon, %s', async (_name, classifierMode) => {
+  ])('shows the fallback model the same formats as the daemon, %s', async (_name, classifierMode) => {
     let system = ''
-    const spec = makeJobSpec({ allowedOutputs: ['post_review'], metadata: { prDiff: '+example', ...(classifierMode ? { classifierMode } : {}) } })
+    const spec = makeJobSpec({ allowedOutputs: ['post_review', 'comment', 'reply_review_comment'], metadata: { prDiff: '+example', ...(classifierMode ? { classifierMode } : {}) } })
     await executeFallbackJob({
       spec,
       config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
@@ -5980,10 +5989,11 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         return Response.json({ choices: [{ message: { content: '' } }] })
       },
     })
-    const format = buildDriverSystemPrompt(spec).split('\n').find(line => line.startsWith('- post_review: '))!
-    expect(format).toContain('"severity":"critical"|"high"|"medium"|"low"')
-    expect(format.includes('"classification"')).toBe(classifierMode !== undefined)
-    expect(system).toContain(format)
+    const formats = buildDriverSystemPrompt(spec).split('\n').filter(line => spec.allowedOutputs.some(type => line.startsWith(`- ${type}: `)))
+    expect(formats).toHaveLength(3)
+    expect(formats[0]).toContain('"severity":"critical"|"high"|"medium"|"low"')
+    expect(formats[0]!.includes('"classification"')).toBe(classifierMode !== undefined)
+    expect(system).toContain(formats.join('\n'))
   })
 
   it.each([

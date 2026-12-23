@@ -28,7 +28,6 @@ import {
   summarizeVerifyFailure,
 } from '../src/drivers/index.ts'
 import { runReviewTurn } from '../src/drivers/review.ts'
-import { partialNotice, takePartialNotice } from '../src/partial-review.ts'
 import {
   clampAllowedOutputsForTrustTier,
   parseJobSpec,
@@ -506,7 +505,7 @@ describe('proposals & prompts', () => {
     ].join('\n')
 
     const proposals = extractProposalsFromText(text, ['post_review'])
-    expect(proposals.slice(0, 1)).toEqual([
+    expect(proposals).toEqual([
       {
         type: 'post_review',
         prNumber: 42,
@@ -530,11 +529,6 @@ describe('proposals & prompts', () => {
           },
         ],
       },
-    ])
-    // A wrong value or severity makes the review partial.
-    expect(proposals.slice(1)).toEqual([
-      expect.objectContaining({ findings: [partialNotice('A part of the review could not be read: worth: 6.')] }),
-      expect.objectContaining({ findings: [partialNotice('1 finding could not be read: "Bad severity rejected".')] }),
     ])
   })
 
@@ -1433,11 +1427,7 @@ describe('a finished review beside other text', () => {
     expect(await read(answer.replace(/\}\n```$/, ',"comments":[]}\n```'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
   })
 
-  // These faults can change the verdict, so nobody may guess. The other findings are still true.
-  const other = { ...finding, summary: 'Auth is bypassed' }
-  const merge = { type: 'enable_auto_merge', prNumber: 42 }
-  const withMerge = (answer: string) => answer.replace(/\]\}\n```$/, `,${JSON.stringify(merge)}]}\n\`\`\``)
-  const partial = (reason: string, shown: unknown[] = [finding]) => ({ event: 'COMMENT', findings: [...shown, partialNotice(reason)] })
+  // These faults can change the verdict or hide a second problem, so nobody may guess.
   it.each<[string, Record<string, unknown>]>([
     ['an unknown severity', { severity: 'urgent' }],
     ['a severity that is not text', { severity: 1 }],
@@ -1446,80 +1436,20 @@ describe('a finished review beside other text', () => {
     ['a line that is not a number', { ...place, line: '12' }],
     ['a path outside the repository', { path: '../secret' }],
     ['a side that we cannot read', { ...place, side: 'old' }],
+    ['no title', { summary: '' }],
+    ['a second path', { ...place, file: 'src/db.ts' }],
     ['text that we cannot cut safely', { proof: 'x'.repeat(2_100) }],
-  ])('leaves out a finding with %s, names it, and approves nothing', async (_name, fault) => {
-    const result = await read(withMerge(block([finding, { ...other, ...fault }])))
-    expect(result).toMatchObject({ _tag: 'Ok', value: { review: partial('1 finding could not be read: "Auth is bypassed".') } })
-    if (result._tag === 'Ok')
-      expect(result.value.proposals).toEqual([result.value.review])
-  })
-
-  // An unknown field can hold a verdict or a second problem. The finding stays, and the reader sees the text.
-  it.each<[string, Record<string, unknown>, string]>([
-    ['a second path', { file: 'src/db.ts' }, 'file: src/db.ts'],
-    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, 'also: src/db.ts:9 has an SQL injection too.'],
-    ['a status', { status: 'CHANGES_REQUESTED' }, 'status: CHANGES_REQUESTED'],
-    ['a second spelling of a known field', { Severity: 'critical' }, 'Severity: critical'],
-    ['a blocking mark', { blocking: true }, 'blocking: true'],
-    ['a flag that says no', { approved: false }, 'approved: false'],
-    ['a verdict in an object', { extra: { event: 'REQUEST_CHANGES' } }, 'extra: {"event":"REQUEST_CHANGES"}'],
-    ['a list of other problems', { related: [{ title: 'SQL injection' }] }, 'related: [{"title":"SQL injection"}]'],
-    ['text in place of a column', { column: 'see src/db.ts:9' }, 'column: see src/db.ts:9'],
-    ['two unknown fields', { id: 'P0', tag: 5 }, 'id: P0, tag: 5'],
-    ['a long text', { note: words(200) }, `note: ${words(155)}…`],
-    ['a long text that we cannot cut safely', { note: 'x'.repeat(200) }, 'note: a long text'],
-  ])('keeps a finding with %s, shows the text, and approves nothing', async (_name, fields, text) => {
-    const kept = { ...other, ...place }
-    const result = await read(withMerge(block([finding, { ...kept, ...fields }])))
-    expect(result).toMatchObject({ _tag: 'Ok', value: { review: partial(`In "Auth is bypassed", this could not be read: ${text}.`, [finding, kept]) } })
-    if (result._tag === 'Ok')
-      expect(result.value.proposals).toEqual([result.value.review])
-  })
-
-  it.each<[string, unknown[], string]>([
-    ['the only finding', [{ ...other, severity: 'urgent' }], '1 finding could not be read: "Auth is bypassed".'],
-    ['a finding with no title', [finding, { ...other, summary: '' }], '1 finding could not be read.'],
-    ['two findings', [finding, { ...other, severity: 'urgent' }, 'Auth is bypassed too'], '2 findings could not be read: "Auth is bypassed".'],
-    ['a finding and a field', [{ ...finding, blocking: true }, { ...other, severity: 'urgent' }], `1 finding could not be read: "Auth is bypassed". In "${finding.summary}", this could not be read: blocking: true.`],
-  ])('says so for %s', async (_name, findings, reason) => {
-    const result = await read(block(findings))
-    expect(result._tag === 'Ok' && takePartialNotice(result.value.review.findings!).reason).toBe(reason)
-  })
-
-  it('keeps a veto', async () => {
-    expect(await read(block([finding, { summary: 'No proof' }], 'REQUEST_CHANGES'))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES' } } })
-  })
-
-  // The protocol allows 100 findings, and the partial notice is one of them.
-  it.each<[string, unknown[], string]>([
-    ['101 findings', [{ ...finding, summary: 'Another one' }], '2 findings are not shown, because the limit is 99: "Another one", "Small one".'],
-    ['100 findings and a broken one', [{ ...other, severity: 'urgent' }], '1 finding could not be read: "Auth is bypassed". 1 finding is not shown, because the limit is 99: "Small one".'],
-  ])('shows the most severe findings of %s', async (_name, more, reason) => {
-    const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
-    const result = await read(block([{ ...finding, summary: 'Small one', severity: 'low' }, ...many, ...more]))
-    expect(result._tag === 'Ok' && takePartialNotice(result.value.review.findings!)).toEqual({ findings: many, reason })
-  })
-
-  it.each<[string, Record<string, unknown>]>([
-    ['a classification in plain words', { classification: { risk: 'low', architecture: 'preserved' } }],
-    ['a classification with other field names', { classification: { risk: { level: 'low', reason: 'x' }, decisions: { human: true } } }],
-    ['a value out of range', { value: 101 }],
-    ['an unknown field', { decision: 'A maintainer must decide.' }],
-  ])('shows the findings beside %s', async (_name, fields) => {
-    const answer = block([finding]).replace('"type":"post_review"', `"type":"post_review",${JSON.stringify(fields).slice(1, -1)}`)
-    const [name, value] = Object.entries(fields)[0]!
-    const text = `${name}: ${typeof value === 'string' ? value : JSON.stringify(value)}`
-    expect(await read(answer)).toMatchObject({ _tag: 'Ok', value: { review: partial(`A part of the review could not be read: ${text}.`) } })
-  })
-
-  it.each<[string, Record<string, unknown>]>([
-    ['an unknown event', { event: 'BLOCK' }],
-    ['a second review in an unknown field', { review: { type: 'post_review', event: 'REQUEST_CHANGES' } }],
-    ['findings that are not a list', { findings: { summary: 'Auth is bypassed' } }],
-    ['comments that are not a list', { comments: 'Auth is bypassed' }],
-  ])('refuses a review with %s', async (_name, fields) => {
-    const proposal = { type: 'post_review', prNumber: 42, event: 'APPROVE', findings: [finding], ...fields }
-    expect(await read(`\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\``)).toMatchObject({ _tag: 'Err' })
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }],
+    ['a note with a veto', { note: 'Must be fixed before merging.' }],
+    ['a status', { status: 'CHANGES_REQUESTED' }],
+    ['a second spelling of a known field', { severity: 'low', Severity: 'critical' }],
+    ['a blocking mark', { severity: 'low', blocking: true }],
+    ['a flag that says no', { approved: false }],
+    ['a list of other problems', { related: [{ title: 'Auth is bypassed' }] }],
+    ['an id with a message', { id: 'P0: do not merge' }],
+    ['text in place of a column', { column: 'see src/db.ts:9' }],
+  ])('refuses a finding with %s', async (_name, fault) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
   })
 
   it('refuses a review that was cut off, also after prose with braces', async () => {
@@ -2374,6 +2304,31 @@ describe('agy driver', () => {
 })
 
 describe('opencode driver', () => {
+  // This shape is recorded from OpenCode 2.0.27, against a local server that answers with an error.
+  const providerError = (type: string, status: number, message: string, code: string | number) => ({
+    type: 'error',
+    timestamp: 1798046936073,
+    sessionID: 'ses_d5c0d153effehNdzLAvLWANtR7',
+    error: { type, message, status, response: { body: JSON.stringify({ error: { message, code } }) } },
+  })
+  const usedUp = providerError('provider.quota', 429, 'You have hit your usage limit', 'usage_limit_reached')
+
+  it.each([
+    ['a used-up plan', [usedUp], '', true],
+    ['a request that is too large', [providerError('provider.invalid-request', 429, 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 90000', 'rate_limit_exceeded')], '', undefined],
+    ['too many requests in one minute', [providerError('provider.rate-limit', 429, 'Rate limit reached for requests per min (RPM)', 'rate_limit_exceeded')], '', undefined],
+    ['an account without credits', [providerError('provider.quota', 402, 'Insufficient credits. Add more to continue.', 402)], '', undefined],
+    ['another error after a limit', [usedUp, { type: 'error', message: 'crash' }], '', undefined],
+    ['text that mentions a limit', [{ type: 'error', message: 'usage limit reached' }], '', undefined],
+    ['a message that holds the event', [{ type: 'error', message: JSON.stringify(usedUp) }], '', undefined],
+    ['a log line that holds the event', [{ type: 'error', message: 'crash' }], `${JSON.stringify(usedUp)}\n`, undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, events, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: events.map(event => `${JSON.stringify(event)}\n`), stderr }])
+    const result = await createOpenCodeDriver({ spawn }).run(makeContext({}).ctx)
+    expect(result._tag).toBe('Err')
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('sets OPENCODE_FILEWATCHER_DISABLE and OPENCODE_CONFIG_CONTENT per trustTier, streams NDJSON, and resumes with --session', async () => {
     const { spawn, calls } = createMockSpawn([
       { stdoutChunks: ['opencode 1.2.3\n'], exitCode: 0 },

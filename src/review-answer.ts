@@ -1,23 +1,11 @@
 import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
-import { isPartialReview } from './partial-review.ts'
+import { takePartialMark } from './partial-review.ts'
 import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from './proposal-payload.ts'
 import { parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from './protocol.ts'
 import { repairReview } from './review-findings.ts'
 import { isPlainObject } from './types.ts'
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
-
-export function asksForClassification(classifierMode: unknown): boolean {
-  return classifierMode === 'observe' || classifierMode === 'enforce'
-}
-
-/** The review that this file reads, as every prompt shows it to an agent. */
-export function reviewFormat(withClassification: boolean): string {
-  const classification = withClassification
-    ? '"classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},'
-    : ''
-  return `{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise",${classification}"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}`
-}
 
 /** Agents copy code with real tabs into JSON strings. JSON allows only escaped ones. */
 function escapeRawControls(raw: string): string {
@@ -172,20 +160,22 @@ function statesVeto(text: string): boolean {
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 
-/** What a whole answer holds. `others` are the valid proposals beside the reviews. */
+/** What a whole answer holds. `others` are the valid proposals beside the reviews, and `broken` are the ones that we cannot read. */
 export interface ReviewAnswer {
   reviews: Review[]
   others: SafeOutputProposal[]
+  broken: Record<string, unknown>[]
 }
 
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function readReviewAnswer(text: string, progress = false): ReviewAnswer | null {
+export function readReviewAnswer(text: string, progress = false, allowPartial = false): ReviewAnswer | null {
   // Progress can quote ordinary code. Only parse it when it resembles a verdict.
   if (progress && !reviewSignal.test(text) && !reviewField.test(text) && !text.includes('\\u'))
-    return { reviews: [], others: [] }
+    return { reviews: [], others: [], broken: [] }
   const reviews: Review[] = []
   const others: SafeOutputProposal[] = []
+  const broken: Record<string, unknown>[] = []
   const { fencedBlocks, outside } = splitProposalFences(text)
   // Only prose may contain embedded JSON. A declared output block must parse
   // as one complete envelope, never as a selection of its nested objects.
@@ -229,9 +219,11 @@ export function readReviewAnswer(text: string, progress = false): ReviewAnswer |
             return null
           if (other._tag === 'Ok')
             others.push(other.value)
+          else
+            broken.push(proposal)
           continue
         }
-        const repaired = repairReview(proposal)
+        const repaired = repairReview(proposal, allowPartial)
         const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
@@ -247,8 +239,7 @@ export function readReviewAnswer(text: string, progress = false): ReviewAnswer |
     vetoed ||= unparsed.some(statesVeto)
   }
   // Prose may explain a veto that the review states. It must not contradict the review.
-  if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
+  if (vetoed && (reviews.length === 0 || reviews.some(review => takePartialMark(review).review.event !== 'REQUEST_CHANGES')))
     return null
-  // A partial review can miss a problem, so nothing beside it may merge or change the pull request.
-  return { reviews, others: reviews.some(review => isPartialReview(review.findings)) ? [] : others }
+  return { reviews, others, broken }
 }
