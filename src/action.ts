@@ -106,7 +106,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
-import { readChangeOrigin, readOriginWithoutEvent } from './change-origin.ts'
+import { readChangeOrigin, readOriginWithoutEvent, runsInCi } from './change-origin.ts'
 import { blocksMerge } from './core/result.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -1887,10 +1887,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
   const changeOrigin: ChangeOrigin = eventPayload
-    ? await readChangeOrigin({ eventName: normalizedEventName, event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, github: hasGitHubAuth ? githubHelper : undefined })
+    ? await readChangeOrigin({ eventName: normalizedEventName, event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, isOwnComment: comment => isTrustedBotAuthor(comment, getTrustOptions()), github: hasGitHubAuth ? githubHelper : undefined })
     // A follow-up run gets no event, so the first run says it.
     : options.metadata?.changeFromInside === undefined
-      ? readOriginWithoutEvent({ prNumber: effectivePrNumber, issueNumber: options.issueNumber, trigger: options.trigger, atTerminal: false })
+      ? readOriginWithoutEvent({ prNumber: effectivePrNumber, issueNumber: options.issueNumber, eventName: normalizedEventName, atTerminal: false })
       : {
           changeFromInside: typeof options.metadata.changeFromInside === 'boolean' ? options.metadata.changeFromInside : null,
           changeAuthors: Array.isArray(options.metadata.changeAuthors) ? options.metadata.changeAuthors.filter(login => typeof login === 'string') : null,
@@ -6939,9 +6939,8 @@ export async function runActionFromEnv(
       return err({ _tag: 'Configuration', message: 'metadata-json must be a JSON object.' })
     metadata = parsedMetadata as JsonObject
   }
-  // GitHub gives every run an event, so a workflow without one proves nothing. A person at a terminal has none.
   if (!eventPayload && metadata?.changeFromInside === undefined)
-    metadata = { ...metadata, ...(env.GITHUB_ACTIONS === 'true' ? { changeFromInside: null, changeAuthors: null } : { changeFromInside: true, changeAuthors: [] }) }
+    metadata = { ...metadata, ...readOriginWithoutEvent({ prNumber, issueNumber, eventName, atTerminal: !runsInCi(env) }) }
 
   let explicitTrigger: JobTrigger | undefined
   if (overrides.trigger !== undefined) {

@@ -59,7 +59,7 @@ it.each<[string, Partial<Scenario>, string]>([
   ['the provider did not confirm the limit', { jobs: [limit(false)] }, 'did not confirm the limit'],
   ['the policy enforces a finished review', { policy: 'preset: balanced\nclassifierMode: enforce\n' }, '`classifierMode: enforce`'],
   ['the earlier review cannot be read', { commentsFail: true }, 'Could not read the earlier review'],
-  ['another bot turned on auto-merge', { autoMergeBy: { login: 'renovate[bot]', type: 'Bot' } }, 'Turn it off before you merge.'],
+  ['another bot turned on auto-merge', { autoMergeBy: { login: 'renovate[bot]', type: 'Bot' } }, 'Could not confirm that auto-merge is off. Turn it off.'],
 ])('stays red when %s', async (_name, scenario, reason) => {
   const seen = await reviewAtLimit(scenario)
   expect(seen).toMatchObject({ check: 'failure', jobFails: true })

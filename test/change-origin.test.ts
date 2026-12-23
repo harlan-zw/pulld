@@ -19,11 +19,13 @@ function read(eventName: string, event: JsonObject, prNumber: number | undefined
     owner: 'acme',
     repoPath: '/repos/acme/app',
     prNumber,
+    isOwnComment: comment => (comment.user as JsonObject).login === 'github-actions[bot]',
     github: {
       request: async (_access, path) => {
         if (path.endsWith('/permission'))
           return ok({ status: 200, headers: new Headers(), data: { permission: path.includes('/visitor/') ? 'read' : 'write' } }) as never
-        return live && path.endsWith('/pulls/7') ? ok({ status: 200, headers: new Headers(), data: live }) as never : { _tag: 'Err', error: { _tag: 'Transient', message: 'No answer.' } } as never
+        const reads = path.endsWith(`/commits/${'c'.repeat(40)}/pulls`) ? [live ?? null] : live
+        return live && (path.endsWith('/pulls/7') || Array.isArray(reads)) ? ok({ status: 200, headers: new Headers(), data: reads }) as never : { _tag: 'Err', error: { _tag: 'Transient', message: 'No answer.' } } as never
       },
     },
   })
@@ -46,12 +48,19 @@ describe('readChangeOrigin', () => {
     ['a command of a member on a branch', 'issue_comment', { action: 'created', ...issue('ana'), ...comment('ben') }, 7, pull(inside), true, ['ana', 'ben']],
     ['a question of a visitor on a branch', 'issue_comment', { action: 'created', ...issue('ana'), ...comment('visitor') }, 7, pull(inside), false, ['ana', 'visitor']],
     ['a box in our own comment that a member ticks', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('github-actions[bot]') }, 7, pull(inside), true, ['ana', 'github-actions[bot]']],
+    ['a comment of a visitor that a member corrects', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('visitor') }, 7, pull(inside), false, ['ana', 'visitor']],
+    ['a comment of another bot that a member corrects', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('helper[bot]') }, 7, pull(inside), false, ['ana', 'helper[bot]']],
+    ['a comment of a member that the member corrects', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('ana'), ...comment('ana') }, 7, pull(inside), true, ['ana']],
     ['a review of a visitor on a branch', 'pull_request_review', { action: 'submitted', review: { user: user('visitor'), author_association: 'NONE' }, pull_request: pull(inside) }, 7, undefined, false, ['ana', 'visitor']],
     // Failed runs
     ['a failed run of a branch', 'workflow_run', failed({ actor: user('renovate[bot]') }), undefined, pull(inside, 'renovate[bot]'), true, ['renovate[bot]', 'ana']],
     ['a failed run of a branch of a bot that a person opened again', 'workflow_run', failed({}), undefined, pull(inside, 'renovate[bot]'), true, ['renovate[bot]', 'ana']],
     ['a failed run when GitHub does not answer', 'workflow_run', failed({}), undefined, undefined, null, ['ana']],
-    ['a failed run of a branch whose pull request is closed', 'workflow_run', failed({ pull_requests: [] }), undefined, undefined, null, ['ana']],
+    ['a failed run of a branch whose pull request is closed', 'workflow_run', failed({ head_sha: 'c'.repeat(40), pull_requests: [] }), undefined, pull(inside, 'renovate[bot]'), true, ['renovate[bot]', 'ana']],
+    ['a failed run of a fork, although GitHub names our repository', 'workflow_run', failed({ event: 'pull_request_target', head_sha: 'c'.repeat(40), pull_requests: [], actor: user('visitor') }), undefined, pull(fork, 'visitor'), false, ['visitor', 'ana']],
+    ['a failed run when nobody knows its pull request', 'workflow_run', failed({ pull_requests: [] }), undefined, undefined, null, ['ana']],
+    ['a failed run of a branch with a pull request in a fork too', 'workflow_run', failed({ pull_requests: [{ number: 3, base: { repo: { id: 99 } } }, { number: 7, base: { repo: { id: 1 } } }] }), undefined, pull(inside, 'renovate[bot]'), true, ['renovate[bot]', 'ana']],
+    ['a failed run with a pull request only in a fork', 'workflow_run', failed({ pull_requests: [{ number: 7, base: { repo: { id: 99 } } }] }), undefined, undefined, null, ['ana']],
     ['a failed run after a push', 'workflow_run', failed({ event: 'push', pull_requests: [], actor: user('renovate[bot]'), triggering_actor: user('renovate[bot]') }), undefined, undefined, true, ['renovate[bot]']],
     ['a failed run of a fork', 'workflow_run', failed({ head_repository: fork, pull_requests: [], actor: user('visitor') }), undefined, undefined, false, ['visitor', 'ana']],
     ['a failed run that a comment of a visitor started', 'workflow_run', failed({ event: 'issue_comment', pull_requests: [], actor: user('visitor') }), undefined, undefined, false, ['visitor', 'ana']],
@@ -66,6 +75,10 @@ describe('readChangeOrigin', () => {
     ['a run that a person starts', 'workflow_dispatch', { sender: user('ana'), inputs: {} }, undefined, undefined, true, ['ana']],
     ['a push of a bot', 'push', { sender: user('renovate[bot]') }, undefined, undefined, true, ['renovate[bot]']],
     ['a scheduled run', 'schedule', {}, undefined, undefined, true, []],
+    ['a new branch', 'create', { sender: user('ana') }, undefined, undefined, true, ['ana']],
+    ['a deployment', 'deployment_status', { sender: user('vercel[bot]') }, undefined, undefined, true, ['vercel[bot]']],
+    ['checks of a branch', 'check_suite', { sender: user('ci[bot]'), check_suite: { head_branch: 'fix' } }, undefined, undefined, true, ['ci[bot]']],
+    ['checks of a fork', 'check_suite', { sender: user('ci[bot]'), check_suite: { head_branch: null } }, undefined, undefined, false, ['ci[bot]']],
     ['a discussion', 'discussion', { action: 'created', sender: user('visitor'), discussion: { user: user('visitor') } }, undefined, undefined, false, ['visitor']],
     ['an event that we do not know', 'commit_comment', { action: 'created', ...comment('ana') }, undefined, undefined, false, ['ana']],
   ] as [string, string, JsonObject, number | undefined, JsonObject | undefined, boolean | null, string[] | null][])('%s', async (_name, eventName, event, prNumber, live, changeFromInside, changeAuthors) => {

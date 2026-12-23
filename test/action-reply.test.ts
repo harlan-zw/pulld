@@ -40,7 +40,7 @@ async function act(eventName: string, event: JsonObject | undefined, answer: { s
         return Response.json({ id: body.id, state: 'queued', connectedWorkers: 1 }, { status: 201 })
       }
       if (init?.method === 'POST' && /comments(?:\/5\/replies)?$/.test(url.pathname))
-        written.push({ path: url.pathname.replace('/repos/acme/app', ''), body: String(body.body) })
+        written.push({ path: url.pathname.replace('/repos/acme/app', ''), body: String(body.body).replace('<!-- pulld:not-started -->\n', '') })
       const label = /\/issues\/7\/labels\/?(.*)$/.exec(url.pathname)
       if (init?.method === 'POST' && label)
         [body.labels].flat().forEach(name => labels.add(String(name)) && everSet.add(String(name)))
@@ -76,8 +76,9 @@ describe('a job that does not start', () => {
   it.each<[string, string, JsonObject, { status: string, message: string }, { path: string, body: string }[]]>([
     ['a member asks for a repair in a comment', 'issue_comment', { action: 'created', issue, comment: comment('ana') }, outside, [{ path: '/issues/7/comments', body: `Not started. ${refusal}` }]],
     ['a member asks in a thread on the code', 'pull_request_review_comment', { action: 'created', pull_request: pull, comment: comment('ana', { id: 9, in_reply_to_id: 5, body: '@pulld why?' }) }, outside, [{ path: '/pulls/7/comments/5/replies', body: `Not started. ${refusal}` }]],
-    ['no program of the daemon can answer', 'issue_comment', { action: 'created', issue, comment: comment('ana') }, { status: 'failed', message: 'GitHub did not say where this change comes from. Try again.' }, [{ path: '/issues/7/comments', body: 'Not started. GitHub did not say where this change comes from. Try again.' }]],
+    ['no program of the daemon can answer', 'issue_comment', { action: 'created', issue, comment: comment('ana') }, { status: 'failed', message: 'Pulldemon does not know where this change comes from. Try again, or give this machine an API key or a local model.' }, [{ path: '/issues/7/comments', body: 'Not started. Pulldemon does not know where this change comes from. Try again, or give this machine an API key or a local model.' }]],
     ['the daemon failed for a reason that is not for the public', 'issue_comment', { action: 'created', issue, comment: comment('ana') }, { status: 'failed', message: 'ENOENT /home/ana/notes' }, []],
+    ['our own answer, written with the token of a person', 'issue_comment', { action: 'created', issue, comment: comment('ana', { body: `<!-- pulld:not-started -->\nNot started. ${refusal}` }) }, outside, []],
     ['a visitor writes a comment', 'issue_comment', { action: 'created', sender: person('visitor'), issue, comment: comment('visitor', { body: 'Hello.' }) }, outside, []],
     ['CI fails on a fork, so nobody asked', 'workflow_run', { action: 'completed', workflow_run: { id: 4, event: 'pull_request', conclusion: 'failure', head_sha: sha, head_branch: 'fix', head_repository: { id: 2, full_name: 'visitor/app' }, pull_requests: [], actor: person('visitor') } }, outside, []],
   ])('says why on GitHub when somebody asked: %s', async (_, eventName, event, answer, comments) => {
@@ -98,15 +99,19 @@ describe('a job without an event of GitHub', () => {
   it.each<[string, Record<string, string>, JsonObject]>([
     ['at a terminal', { INPUT_PR_NUMBER: '7' }, inside],
     ['in a workflow, for a pull request', { INPUT_PR_NUMBER: '7', GITHUB_ACTIONS: 'true' }, { changeFromInside: null }],
-    ['in a workflow, without a target', { GITHUB_ACTIONS: 'true' }, { changeFromInside: null }],
+    ['in a scheduled workflow, without a target', { GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'schedule' }, inside],
+    ['in a workflow that a comment started, without a target', { GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'issue_comment' }, { changeFromInside: null }],
+    ['in another CI', { CI: '1' }, { changeFromInside: null }],
   ])('says where the change comes from: the Action %s', async (_, env, origin) => {
-    expect((await act('workflow_dispatch', undefined, done, env)).jobs).toEqual([expect.objectContaining({ metadata: expect.objectContaining(origin) })])
+    expect((await act('issue_comment', undefined, done, env)).jobs).toEqual([expect.objectContaining({ metadata: expect.objectContaining(origin) })])
   })
 
   it.each<[string, Record<string, string>, JsonObject, string[]?]>([
     ['at a terminal', {}, inside],
     ['in a workflow', { GITHUB_ACTIONS: 'true' }, { changeFromInside: null, changeAuthors: null }],
-    ['in a workflow, without a target', { GITHUB_ACTIONS: 'true' }, inside, []],
+    ['in a scheduled workflow, without a target', { GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'schedule' }, inside, []],
+    ['in a workflow that a comment started, without a target', { GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'issue_comment' }, { changeFromInside: null, changeAuthors: null }, []],
+    ['in another CI', { CI: 'true' }, { changeFromInside: null, changeAuthors: null }],
   ])('says where the change comes from: pulldemon submit %s', async (_, env, metadata, target = ['--pr', '7']) => {
     const jobs: JsonObject[] = []
     const code = await runCli(['submit', '--relay', 'https://relay.example.com', '--token', 'token', '--repo', 'acme/app', '--prompt', 'Look.', '--outputs', 'comment', ...target], {

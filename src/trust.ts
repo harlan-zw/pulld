@@ -174,8 +174,8 @@ const normalizeLogin = (login: string): string => login.trim().toLowerCase().rep
 /** Nobody could say where a change comes from. A person can fix each of these, so the check is red, and not grey. */
 export const UNKNOWN_ORIGIN = {
   oldAction: 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.',
-  noAnswer: 'GitHub did not say where this change comes from. Try again.',
-  noAuthor: 'GitHub did not say who wrote this change, and this machine does not work on the changes of everybody. Try again.',
+  noAnswer: 'Pulldemon does not know where this change comes from. Try again, or give this machine an API key or a local model.',
+  noAuthor: 'Pulldemon does not know who wrote this change, and this machine does not work on the changes of everybody. Try again, or give this machine an API key or a local model.',
 } as const
 
 /** Why the daemon may not spend the plan login of its owner on this job. Undefined when it may. */
