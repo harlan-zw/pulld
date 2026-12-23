@@ -7,7 +7,7 @@ import { extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX } from 
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
 import { parseProposalsJsonWithRecovery, splitProposalFences } from '../review-answer.ts'
-import { repairReviewFindings } from '../review-findings.ts'
+import { repairReview } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
@@ -238,6 +238,7 @@ export function containsRawProposalsPayload(text: string): boolean {
 
 export interface ProposalParseOptions {
   workspaceDiff?: string
+  allowPartialReview?: boolean
   /** The job's own repository context. A patch may repeat the base of the pull request it updates. */
   repo?: Pick<JobSpec['repo'], 'prNumber' | 'baseRef'>
 }
@@ -320,7 +321,7 @@ export function parseProposalsFromText(
       candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const parsed = parseSafeOutputProposal(repairReviewFindings(candidate))
+    const parsed = parseSafeOutputProposal(repairReview(candidate, options?.allowPartialReview))
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -374,7 +375,7 @@ export async function extractDriverTurnProposals(
   const extracted = parseProposalsFromText(
     finalText,
     ctx.job.allowedOutputs,
-    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}) },
+    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}), ...(ctx.allowPartialReview ? { allowPartialReview: true } : {}) },
   )
 
   if (extracted._tag === 'Extracted') {

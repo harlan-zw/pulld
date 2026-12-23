@@ -3314,10 +3314,13 @@ describe('local-first pulld review execution and security hardening', () => {
       },
     })
 
-    expect(res._tag).toBe('Err')
     expect(attempts).toBe(1)
-    if (res._tag === 'Err')
-      expect(res.error.message).toContain('structured review')
+    // One finding has no proof and no severity. The finding beside it still blocks.
+    if (format === 'malformed' || format === 'unbalanced preamble') {
+      expect(res).toMatchObject({ _tag: 'Ok', value: { verdict: 'blocked', findings: [{ summary: 'Real bug' }], partial: { reason: '1 finding could not be read: "Missing evidence".' } } })
+      return
+    }
+    expect(res).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })
   })
 
   it('withholds Ready when an active branch ruleset enforces required workflows', async () => {

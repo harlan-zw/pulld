@@ -1,7 +1,8 @@
 import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import { takePartialMark } from './partial-review.ts'
 import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from './proposal-payload.ts'
 import { parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from './protocol.ts'
-import { repairReviewFindings } from './review-findings.ts'
+import { repairReview } from './review-findings.ts'
 import { isPlainObject } from './types.ts'
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
@@ -168,7 +169,7 @@ export interface ReviewAnswer {
 
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function readReviewAnswer(text: string, progress = false): ReviewAnswer | null {
+export function readReviewAnswer(text: string, progress = false, allowPartial = false): ReviewAnswer | null {
   // Progress can quote ordinary code. Only parse it when it resembles a verdict.
   if (progress && !reviewSignal.test(text) && !reviewField.test(text) && !text.includes('\\u'))
     return { reviews: [], others: [], broken: [] }
@@ -222,7 +223,7 @@ export function readReviewAnswer(text: string, progress = false): ReviewAnswer |
             broken.push(proposal)
           continue
         }
-        const repaired = repairReviewFindings(proposal)
+        const repaired = repairReview(proposal, allowPartial)
         const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
@@ -238,7 +239,7 @@ export function readReviewAnswer(text: string, progress = false): ReviewAnswer |
     vetoed ||= unparsed.some(statesVeto)
   }
   // Prose may explain a veto that the review states. It must not contradict the review.
-  if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
+  if (vetoed && (reviews.length === 0 || reviews.some(review => takePartialMark(review).review.event !== 'REQUEST_CHANGES')))
     return null
   return { reviews, others, broken }
 }
