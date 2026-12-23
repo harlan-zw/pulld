@@ -1,16 +1,20 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import process from 'node:process'
-import { afterEach, describe, expect, it } from 'vitest'
+import { setTimeout } from 'node:timers/promises'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runDoctor, runLocalReview } from '../src/index.ts'
+import { ownEditsAccess, probeLocalReview } from '../src/local-readiness.ts'
+import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 
 const canRunBwrap = spawnSync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).status === 0
 const dirs: string[] = []
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   for (const dir of dirs.splice(0))
     await rm(dir, { recursive: true, force: true })
 })
@@ -33,6 +37,7 @@ cat > /dev/null
 case "$(cat "$login")" in
   *refuse*) echo ' tried' >> "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *stale*) echo fresh > "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
+  *race*) echo working > "$login"; sleep 1 ;;
 esac
 files=$(cd "$HOME" && find . -type f | sort | tr '\\n' ' ')
 echo refreshed > "$login"
@@ -93,6 +98,23 @@ async function signedIn(options: { install?: Install, login?: string | null, mod
   return { home, login, cwd, env }
 }
 
+/** Runs a review and returns every path that the sandbox received. */
+async function recordMounts({ cwd, env }: { cwd: string, env: Record<string, string> }) {
+  let mounts: string[] = []
+  const driver: AgentDriver = {
+    id: 'claude',
+    probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+    run: async (ctx) => {
+      const { args } = ctx.sandbox.wrapCommand!('claude', [], env)
+      mounts = args.slice(0, args.indexOf('--chdir'))
+      return { _tag: 'Ok', value: { finalText: '', proposals: [proposal as never] } }
+    },
+    resume: async () => ({ _tag: 'Err', error: { _tag: 'Permanent', message: 'unused' } }),
+  }
+  const review = await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, drivers: [driver] })
+  return { mounts, review }
+}
+
 describe('a review on your own Claude login', () => {
   it.skipIf(!canRunBwrap).each<[Install, string[]]>([
     ['native', ['.local/share/claude/versions/2.1.0']],
@@ -112,6 +134,17 @@ describe('a review on your own Claude login', () => {
     expect(await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
   })
 
+  it.skipIf(!canRunBwrap)('warns when Claude on this machine saved another login at the same time', async () => {
+    const { cwd, env, login } = await signedIn({ login: 'race' })
+    const review = runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })
+    while (await readFile(login, 'utf8') !== 'working\n')
+      await setTimeout(20)
+    await writeFile(`${login}.new`, 'from the host', { mode: 0o600 })
+    await rename(`${login}.new`, login)
+    expect(await review).toMatchObject({ _tag: 'Ok', value: { warnings: [expect.stringContaining('claude auth login')] } })
+    expect(await readFile(login, 'utf8')).toBe('from the host')
+  })
+
   it.skipIf(!canRunBwrap)('stops after two tries, and names the sign-in command', async () => {
     const { cwd, env, login } = await signedIn({ login: 'refuse' })
     expect(await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('\n  claude auth login\n') } })
@@ -120,18 +153,7 @@ describe('a review on your own Claude login', () => {
 
   it('mounts the login file alone, and writable', async () => {
     const { cwd, env, login, home } = await signedIn()
-    let mounts: string[] = []
-    const driver: AgentDriver = {
-      id: 'claude',
-      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
-      run: async (ctx) => {
-        const { args } = ctx.sandbox.wrapCommand!('claude', [], env)
-        mounts = args.slice(0, args.indexOf('--chdir'))
-        return { _tag: 'Ok', value: { finalText: '', proposals: [proposal as never] } }
-      },
-      resume: async () => ({ _tag: 'Err', error: { _tag: 'Permanent', message: 'unused' } }),
-    }
-    await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, drivers: [driver] })
+    const { mounts } = await recordMounts({ cwd, env })
     const at = mounts.indexOf(login)
     expect(mounts.slice(at - 1, at + 2)).toEqual(['--bind', login, login])
     expect(mounts.filter(arg => arg.startsWith(home)).sort()).toEqual([
@@ -139,6 +161,34 @@ describe('a review on your own Claude login', () => {
       login,
       ...['.local/bin', '.local/share/claude/versions/2.1.0'].flatMap(path => [join(home, path), join(home, path)]),
     ].sort())
+  })
+
+  it('keeps a PATH folder out when your Claude folder is a link into it', async () => {
+    const { cwd, env, home, login } = await signedIn()
+    await rename(join(home, '.claude'), join(home, '.local/bin/claude-files'))
+    await symlink('.local/bin/claude-files', join(home, '.claude'))
+    const { mounts, review } = await recordMounts({ cwd, env })
+    expect(review._tag).toBe('Ok')
+    expect(mounts).not.toContain(join(home, '.local/bin'))
+    expect(mounts).toContain(login)
+  })
+
+  it('uses the model or key that you set up, unless you name Claude', async () => {
+    const { cwd, env, home } = await signedIn()
+    const model = { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/v1/models')
+      ? Response.json({ data: [{ id: 'local' }] })
+      : Response.json({ choices: [{ message: { role: 'assistant', content: JSON.parse(answer).result } }] }))
+    expect(await runLocalReview({ baseRef: 'main', cwd, env: model, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
+
+    await writeFile(join(home, '.local/bin/codex'), '#!/bin/sh\necho codex 1\n', { mode: 0o755 })
+    const doctorFor = (vars: NodeJS.ProcessEnv) => runDoctor({ env: vars, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    const chosen = async (vars: NodeJS.ProcessEnv) => (await doctorFor(vars)).checks.find(check => check.id === 'drivers')?.detail
+    expect(await chosen({ ...env, OPENAI_API_KEY: 'test-key' })).toContain('codex')
+    expect(await chosen(env)).toContain('claude')
+    const { statuses, selection } = await probeLocalReview({ env: model, profile: DEFAULT_DAEMON_PROFILE, sandboxed: true, access: ownEditsAccess(env, 'linux'), platform: 'linux', requested: 'claude' })
+    expect(statuses.filter(status => status.ready).map(status => status.kind)).toEqual(expect.arrayContaining(['claude', 'http']))
+    expect(selection).toMatchObject({ _tag: 'Ok', value: { id: 'claude' } })
   })
 
   it.each([

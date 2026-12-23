@@ -1186,7 +1186,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
       // The profile also drives the background service, which cannot use a login yet.
-      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'Your own login works for "pulldemon review" only. The service needs an API key or a local model.' }
+      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'The background service cannot use a login. It needs an API key or a local model.' }
       const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })

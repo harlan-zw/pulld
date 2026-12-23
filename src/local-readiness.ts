@@ -4,9 +4,10 @@ import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './p
 import type { SandboxBackend } from './sandbox.ts'
 import type { ProviderAccess, ProviderCredential } from './trust.ts'
 import type { Result } from './types.ts'
-import { statSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
+import { claudeLoginPath } from './claude-environment.ts'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { checkMacLogin, explainMacLogin, findMacLogin } from './mac-login.ts'
 import { detectSandboxBackend, findProgram } from './sandbox.ts'
@@ -63,8 +64,7 @@ type SandboxLogin = { loginFile: string } | { macLogin: MacLogin }
 type ClaudeLogin = Result<SandboxLogin, { detail: string, command: string }>
 
 function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
-  const folder = env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), '.claude')
-  const file = resolve(folder, '.credentials.json')
+  const file = claudeLoginPath(env)
   const info = statSync(file, { throwIfNoEntry: false })
   if (!info?.isFile())
     return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
@@ -84,6 +84,25 @@ export function findClaudeLogin(env: NodeJS.ProcessEnv, platform: NodeJS.Platfor
   return platform === 'linux'
     ? findLinuxClaudeLogin(env)
     : err({ detail: 'Pulldemon could not check your Claude login on this system.', command: 'claude auth status' })
+}
+
+const OPEN_WITHOUT_ACCESS = 0o10000000 // O_PATH on Linux. The handle cannot read or write.
+
+/**
+ * Notices a rare clash. Claude on the host replaced the login file while Claude in the sandbox saved a
+ * new login into the old one. Only the file's number and time are read, never its content.
+ */
+export function watchClaudeLogin(file: string): () => string | undefined {
+  const handle = openSync(file, OPEN_WITHOUT_ACCESS)
+  const mounted = fstatSync(handle)
+  return () => {
+    const savedInSandbox = fstatSync(handle).mtimeMs !== mounted.mtimeMs
+    closeSync(handle)
+    const replacedOnHost = statSync(file, { throwIfNoEntry: false })?.ino !== mounted.ino
+    return savedInSandbox && replacedOnHost
+      ? 'Claude Code saved a new login in two places during this review. If it says that you are signed out, run claude auth login.'
+      : undefined
+  }
 }
 
 interface LocalDriverOptions {
@@ -174,7 +193,9 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   })
 }
 
-function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string): string {
+function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string, sandboxed: boolean): string {
+  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
+  const key = sandboxed ? 'OPENAI_API_KEY' : 'CODEX_API_KEY'
   return [
     ...(planLogin._tag === 'Allowed'
       ? ['Use one of these:', '', '  Your Claude plan', '    Install Claude Code from https://claude.com/claude-code. Then run:', '    claude auth login']
@@ -185,7 +206,7 @@ function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string)
     `    ${reviewCommand} --driver http`,
     '',
     '  An OpenAI key',
-    `    Install Codex. Set OPENAI_API_KEY.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
+    `    Install Codex. Set ${key}.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
     `    ${reviewCommand} --driver codex`,
   ].join('\n')
 }
@@ -203,7 +224,9 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       next: runThis(`${reviewCommand} --driver ${alternative.kind}`),
     }
   }
-  if (requested === 'http')
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
+  if (requested === 'http' && decision._tag === 'Allowed')
     return { detail: unavailable, remedy: 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.' }
 
   const macProblem = explainMacLogin(statuses.find(driver => driver.kind === 'claude')?.detail)
@@ -217,12 +240,10 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
     return { detail, remedy: `Run ${command}.`, next: runThis(command) }
   }
 
-  const { apiKey } = access
-  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
     remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
-    next: otherWays(access, reviewCommand),
+    next: otherWays(access, reviewCommand, sandboxed),
   }
 }
 
@@ -235,7 +256,10 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const drivers = options.drivers ?? createLocalReviewDrivers(options)
   const statuses = await probeAllDrivers(drivers, options.signal)
   const requested = options.requested ?? options.profile.defaultAgent
-  const selected = selectReadyDriver(drivers, statuses, requested, options.profile.driverOrder)
+  const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, options.profile.driverOrder)
+  // A model or a key that the person set up wins. Their own login is the last choice, unless they name it.
+  const setUp = statuses.filter(({ kind }) => !options.sandboxed || providerCredential(kind, options.env, true) !== 'planLogin')
+  const selected = select(setUp) ?? select(statuses)
   if (selected)
     return { statuses, selection: ok(selected) }
 
