@@ -113,7 +113,7 @@ export async function installWatch(options: InstallWatchOptions): Promise<Result
     '  See what it does:  pulldemon status',
     '  Stop it for good:  pulldemon watch --uninstall',
     '',
-    ...(installed.value.stopsAtLogout ? ['Reviews stop when you log out of this machine. To keep them on, run:', '  loginctl enable-linger', ''] : []),
+    ...(installed.value.lingerCommand ? ['Reviews stop when you log out of this machine. To keep them on, run:', `  ${installed.value.lingerCommand}`, ''] : []),
     ...(until === undefined ? [] : [`The trial ends after ${formatDay(until)}.`, '']),
   ].join('\n'))
 }

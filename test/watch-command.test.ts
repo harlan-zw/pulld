@@ -57,7 +57,7 @@ function cli(args: string[], signal?: AbortSignal, { useRealPrograms, ...deps }:
   const output = { out: '', err: '' }
   const code = runCli(args, {
     cwd: github.root,
-    env: { ...github.env, XDG_STATE_HOME: join(github.root, 'state') },
+    env: { ...github.env, USER: 'ana', XDG_STATE_HOME: join(github.root, 'state') },
     platform: 'linux',
     probeSandbox: () => true,
     ...(useRealPrograms ? {} : { drivers: [driver] }),
@@ -274,7 +274,7 @@ Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks
   Stop it for good:  pulldemon watch --uninstall
 
 Reviews stop when you log out of this machine. To keep them on, run:
-  loginctl enable-linger
+  loginctl enable-linger ana
 `)
     await eventually(async () => (await github.comments()).length === 1)
     const gone = install(['--uninstall'])
