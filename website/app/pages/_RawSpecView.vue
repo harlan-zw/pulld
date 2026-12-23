@@ -43,7 +43,7 @@ const installSpec = [
             Review a local change
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Use Node.js 24+, Bubblewrap on Linux or Seatbelt on macOS, and a compatible agent provider.
+            Use Node.js 24+, Linux with Bubblewrap, and a compatible agent provider. Macs are not supported yet.
             Sandboxed Codex and OpenCode require a local API key. Your provider receives your diff and review context.
             Pulldemon prints results in the terminal by default.
           </p>
@@ -102,7 +102,7 @@ const installSpec = [
             <li>Layer 1: External forks run zero-checkout untrusted mode; base-branch .pulld.yaml and W·C·E verdict gates cannot be weakened by a PR.</li>
             <li>Layer 2: X25519 + AES-256-GCM snapshot E2EE, signed GitHub App webhooks, OIDC (id-token: write), and outbound WSS with zero open ports.</li>
             <li>Layer 3: Daemon profile blocks edits to protectedPaths and strips PULLD_DAEMON_TOKEN before spawning agent providers.</li>
-            <li>Layer 4: Linux systemd --user + per-job bwrap (--unshare-pid --tmpfs "$HOME"), macOS launchd + Seatbelt, or read-only Docker masks ~/.ssh, ~/.config/gh, ~/.config/pulld/e2ee.key, daemon.env, and local repos.</li>
+            <li>Layer 4: Linux systemd --user + per-job bwrap (--unshare-pid --tmpfs "$HOME"), or read-only Docker masks ~/.ssh, ~/.config/gh, ~/.config/pulld/e2ee.key, daemon.env, and local repos.</li>
           </ul>
         </section>
       </div>

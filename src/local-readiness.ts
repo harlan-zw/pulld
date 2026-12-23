@@ -8,7 +8,7 @@ import { closeSync, fstatSync, openSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
-import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { checkMacLogin, explainMacLogin, findMacLogin } from './mac-login.ts'
 import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
@@ -63,13 +63,15 @@ export function detectLocalSandbox(options: {
 type SandboxLogin = { loginFile: string } | { macLogin: MacLogin }
 type ClaudeLogin = Result<SandboxLogin, { detail: string, command: string }>
 
+const quotePath = (path: string): string => /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
+
 function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
   const file = claudeLoginPath(env)
   const info = statSync(file, { throwIfNoEntry: false })
   if (!info?.isFile())
     return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
   if ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())
-    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${file}` })
+    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${quotePath(file)}` })
   return ok({ loginFile: file })
 }
 
@@ -115,6 +117,8 @@ interface LocalDriverOptions {
   access: ProviderAccess
   /** The command that a person typed, for messages that name the next one. */
   reviewCommand?: string
+  /** True when OLLAMA_HOST is there, but nothing answers and nobody named a model. */
+  ignoreOllama?: boolean
 }
 
 /** Access for a person's own edits. Setup commands ask before any change exists. */
@@ -151,13 +155,32 @@ function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, 
   }
 }
 
+const PROVIDER_LABELS: Record<ConcreteAgentBackend, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode', http: 'a local model' }
+
+function findHttpModel({ env, profile, model }: LocalDriverOptions): string | undefined {
+  return (model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim() || undefined
+}
+
+/** A provider that the person set up, with an address or a key, and that may review this change but is not ready. */
+function findStoppedProvider(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): DaemonDriverStatus | undefined {
+  const { access, env, profile, sandboxed } = options
+  return statuses.find(({ kind, ready }) => {
+    if (ready || (requested === 'auto' ? profile?.driverOrder.includes(kind) === false : requested !== kind))
+      return false
+    const credential = providerCredential(kind, env, sandboxed)
+    return access[credential]._tag === 'Allowed' && (kind === 'http'
+      ? isHttpDriverEnabled(env, profile) && !options.ignoreOllama
+      : credential === 'apiKey' && findProgram(kind, env.PATH) !== undefined)
+  })
+}
+
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
-  const { env, profile, model, sandboxed, access } = options
+  const { env, sandboxed, access } = options
   const credential = providerCredential(kind, env, sandboxed)
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
-  if (kind === 'http' && !(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
+  if (kind === 'http' && !findHttpModel(options))
     return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
   // Codex checks its own sandbox requirements in its probe.
   if (!sandboxed || credential !== 'planLogin' || kind === 'codex')
@@ -215,19 +238,29 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
   const { access, env, sandboxed, reviewCommand = 'npx pulldemon review' } = options
   const problem = statuses.find(driver => driver.kind === requested)?.detail
   const unavailable = `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
-
   const alternative = statuses.find(driver => driver.ready)
+  // A person's code must not go to another company by surprise, so say where this command sends it.
+  const useInstead = alternative && `To use ${alternative.kind === 'claude' ? 'your Claude login' : PROVIDER_LABELS[alternative.kind]} instead, run:\n  ${reviewCommand} --driver ${alternative.kind}${alternative.kind === 'claude' ? '\nYour code then goes to Anthropic, on your own plan.' : ''}`
+
+  const stopped = findStoppedProvider(options, statuses, requested)
+  if (stopped) {
+    return {
+      detail: `You set up ${PROVIDER_LABELS[stopped.kind]}, but it is not ready. ${stopped.detail ?? ''}`.trim(),
+      remedy: `Fix that, or choose another provider with --driver.`,
+      next: ['Fix that, then run the review again.', useInstead].filter(Boolean).join('\n\n'),
+    }
+  }
   if (alternative) {
     return {
-      detail: requested === 'auto' ? 'No configured agent provider is ready for a local review.' : unavailable,
+      detail: requested === 'auto'
+        ? 'No configured agent provider is ready for a local review.'
+        : requested === 'http' && !problem ? 'You did not set up a local model.' : unavailable,
       remedy: `Run "pulld review --driver ${alternative.kind}" or update your profile.`,
-      next: runThis(`${reviewCommand} --driver ${alternative.kind}`),
+      ...(useInstead ? { next: useInstead } : {}),
     }
   }
   const { apiKey } = access
   const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
-  if (requested === 'http' && decision._tag === 'Allowed')
-    return { detail: unavailable, remedy: 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.' }
 
   const macProblem = explainMacLogin(statuses.find(driver => driver.kind === 'claude')?.detail)
   if (macProblem && (requested === 'auto' || requested === 'claude'))
@@ -251,17 +284,27 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
   requested?: AgentBackend
+  /** The provider that the repository names. It can never choose the person's own login. */
+  repositoryAgent?: AgentBackend
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
+  const { env, profile, repositoryAgent, sandboxed, signal } = options
   const drivers = options.drivers ?? createLocalReviewDrivers(options)
-  const statuses = await probeAllDrivers(drivers, options.signal)
-  const requested = options.requested ?? options.profile.defaultAgent
-  const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, options.profile.driverOrder)
-  // A model or a key that the person set up wins. Their own login is the last choice, unless they name it.
-  const setUp = statuses.filter(({ kind }) => !options.sandboxed || providerCredential(kind, options.env, true) !== 'planLogin')
-  const selected = select(setUp) ?? select(statuses)
+  const statuses = await probeAllDrivers(drivers, signal)
+  const spendsLogin = (kind: ConcreteAgentBackend): boolean => providerCredential(kind, env, sandboxed) === 'planLogin'
+  const requested = options.requested
+    ?? (repositoryAgent && (options.drivers || repositoryAgent === 'auto' || !spendsLogin(repositoryAgent)) ? repositoryAgent : undefined)
+    ?? profile.defaultAgent
+  const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, profile.driverOrder)
+  const hasOnlyOllamaHost = !env.PULLD_HTTP_BASE_URL?.trim() && profile.defaultAgent !== 'http' && !findHttpModel(options)
+  const ignoreOllama = Boolean(env.OLLAMA_HOST?.trim()) && hasOnlyOllamaHost && !(await createHttpDriver({ env }).probe(signal)).ready
+  const setup = { ...options, ignoreOllama }
+
+  // A model or a key that the person set up wins. If it is not ready, their code must not go to another company.
+  const selected = select(statuses.filter(({ kind }) => !spendsLogin(kind)))
+    ?? (requested === 'auto' && findStoppedProvider(setup, statuses, requested) ? null : select(statuses))
   if (selected)
     return { statuses, selection: ok(selected) }
 
-  return { statuses, selection: err(explainNotReady(options, statuses, requested)) }
+  return { statuses, selection: err(explainNotReady(setup, statuses, requested)) }
 }

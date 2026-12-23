@@ -996,10 +996,10 @@ describe('claude driver', () => {
 
   it('escapes the login path, and locks it without a sandbox too', async () => {
     const { spawn, calls } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
-    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/a[dev]b' } })
+    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/a[dev]b\\c' } })
     await driver.run(makeContext({ sandbox: { workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', mcps: {} } }).ctx)
     const { args } = calls[0]!
-    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({ permissions: { deny: ['Read(//home/a\\[dev\\]b/.claude/.credentials.json)'] } })
+    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({ permissions: { deny: ['Read(//home/a?dev?b?c/.claude/.credentials.json)'] } })
   })
 
   it.each(['', 'a', 'ab'])('hides a token that the answer encodes after "%s"', async (before) => {
@@ -1018,7 +1018,7 @@ describe('claude driver', () => {
     expect(await driver.run(makeContext({ sandbox }).ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
     expect(calls).toHaveLength(0)
 
-    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs' } }).ctx)
+    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs', guardNodePath: '/opt/node' } }).ctx)
     const { args, options } = calls[0]!
     expect(options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
     expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({ permissions: { deny: ['Read(//home/ana/.claude/.credentials.json)'] } })
@@ -1152,6 +1152,106 @@ describe('claude driver', () => {
   })
 })
 
+describe('review finding lines', () => {
+  const finding = { summary: 'Bug', proof: 'It breaks.', severity: 'high', confidence: 90 }
+  const review = (findings: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings }] })
+
+  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string) {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-lines-'))
+    try {
+      for (const [name, text] of Object.entries(files))
+        await writeFile(join(workspaceDir, name), text)
+      if (linkTo)
+        await symlink(linkTo, join(workspaceDir, 'link'))
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings) })}\n`] }])
+      const { ctx, events } = makeContext({
+        job: makeJob({ allowedOutputs: ['post_review'], metadata }),
+        sandbox: { workspaceDir, agentConfigDir: '/tmp/pulld-config', mcps: {} },
+      })
+      const result = await runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      return { result: result.value, events }
+    }
+    finally {
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  }
+
+  const patch = [
+    'diff --git a/a.ts b/a.ts',
+    '--- a/a.ts',
+    '+++ b/a.ts',
+    '@@ -101,1 +101,3 @@',
+    ' const before = 1',
+    '+const added = 2',
+    '+const last = 3',
+    '',
+  ].join('\n')
+
+  it('turns a patch row into the source line and keeps a correct line', async () => {
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 1, quote: 'const added = 2' },
+    ])
+    const expected = [
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 102 },
+    ]
+    expect(result.review.findings).toEqual(expected)
+    expect(result.proposals).toMatchObject([{ type: 'post_review', findings: expected }])
+  })
+
+  it('reads the incremental patch first and the head file for lines outside the change', async () => {
+    const { result } = await reviewWith({
+      '.pulld-incremental.patch': patch,
+      '.pulld-diff.patch': patch.replace('diff --git a/a.ts b/a.ts', 'diff --git a/a.ts b/a.ts\nindex 1111111..2222222 100644'),
+      'b.ts': 'one\ntwo\nthree',
+    }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'b.ts', line: 1, quote: 'three' },
+    ], { incremental: true })
+    expect(result.review.findings).toMatchObject([{ path: 'a.ts', line: 103 }, { path: 'b.ts', line: 3 }])
+  })
+
+  it('keeps the finding but drops a line that nothing confirms', async () => {
+    const { result, events } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'a.ts', line: 900 }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts' }])
+    expect(events).toContainEqual({ type: 'agent.log', stream: 'system', summary: 'Line not confirmed for 1 finding. Showing the file only.' })
+  })
+
+  // GitHub reviews can unpack the base commit. Its line numbers differ in a changed file.
+  it('trusts a changed file only from the reviewed commit', async () => {
+    const files = { '.pulld-diff.patch': patch, 'a.ts': 'x\n'.repeat(200), 'b.ts': 'one\ntwo\nthree' }
+    const findings = [{ ...finding, path: 'a.ts', line: 150 }, { ...finding, path: 'b.ts', line: 1, quote: 'three' }]
+    const head = await reviewWith(files, findings, { snapshotHeadVerified: true })
+    expect(head.result.review.findings).toMatchObject([{ path: 'a.ts', line: 150 }, { path: 'b.ts', line: 3 }])
+    const base = await reviewWith(files, findings, { snapshotHeadVerified: false })
+    expect(base.result.review.findings).toEqual([{ ...finding, path: 'a.ts' }, { ...finding, path: 'b.ts', line: 3 }])
+  })
+
+  it('never reads through a folder link that leaves the workspace', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'pulld-outside-'))
+    await writeFile(join(outside, 'secret.txt'), 'one\nsecret text\n')
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'link/secret.txt', line: 1, quote: 'secret text' }], {}, outside)
+      .finally(() => rm(outside, { recursive: true, force: true }))
+    expect(result.review.findings).toEqual([{ ...finding, path: 'link/secret.txt' }])
+  })
+
+  it('leaves lines alone when the workspace has no patch', async () => {
+    const { result } = await reviewWith({}, [{ ...finding, path: 'a.ts', line: 7, quote: 'const last = 3' }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts', line: 7 }])
+  })
+
+  it('asks for the source line and its text', () => {
+    const prompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
+    expect(prompt).toContain('"quote":')
+    expect(prompt).toMatch(/never the row number of the patch/i)
+  })
+})
+
 describe('completed review messages', () => {
   it.each(['codex', 'claude', 'blocks', 'deltas', 'agy'] as const)('rejects an earlier veto from %s even beyond the log preview', async (backend) => {
     const clean = JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings: [] }] })
@@ -1189,6 +1289,85 @@ describe('completed review messages', () => {
     expect(await driver.run(ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent', message: expect.stringMatching(/review/i) } })
     for (let i = 0; i < 3; i++)
       expect(await driver.run(ctx)).toMatchObject({ _tag: 'Ok', value: { proposals: [{ type: 'post_review', event: 'COMMENT' }] } })
+  })
+})
+
+describe('a finished review beside other text', () => {
+  const finding = { summary: 'Fee is charged twice', proof: 'Two calls.', severity: 'high', confidence: 90 }
+  const block = (findings: unknown[], event = 'APPROVE') =>
+    `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
+  const clean = block([])
+
+  async function read(finalText: string, earlier: string[] = []) {
+    const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
+    const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }) })
+    return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+  }
+
+  it.each([
+    'Checked `run({ ctx })`.',
+    // eslint-disable-next-line no-template-curly-in-string
+    'The mount uses `${loginFile}`.',
+    'No REQUEST_CHANGES needed.',
+    'There is no need to REQUEST_CHANGES.',
+    'It calls `emit({ value, event })`, then `if (a) { return }`.',
+    'The template shows {{ title }} and `open({ retries: 3 })`.',
+    'An open brace { never ends, and a 5" gap.',
+    'The API returns {"title":"New plans"}.',
+  ])('shows the review: %s', async (text) => {
+    expect(await read(`${text}\n${block([finding])}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(`${block([finding])}\n${text}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
+  })
+
+  it('shows a blocked review that explains its verdict in prose', async () => {
+    expect(await read(`I set REQUEST_CHANGES because the fee is wrong.\n${block([finding], 'REQUEST_CHANGES')}`))
+      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES', findings: [finding] } } })
+  })
+
+  // Each text can be a problem that the agent did not finish writing, or a second verdict.
+  it.each([
+    ['a finding that ends inside its title', '{"summary":"Auth is bypassed when the token'],
+    ['a finding that ends before its severity', '{"summary":"Auth is bypassed when the token is empty","path":"src/auth.ts",'],
+    ['a list of findings that ends early', '[{"summary":"Auth is bypassed","path":"src/auth.ts",'],
+    ['a review that ends after its type', '{"type":"post_review","prNumber":42,'],
+    ['a finding with unquoted keys', '{summary: "Auth is bypassed", severity: "high"}'],
+    ['a finding with unquoted keys that ends early', '{summary: "Auth is bypassed", path: "src/auth.ts",'],
+    ['a verdict with unquoted keys', '{type: "post_review", body: "Auth is bypassed"}'],
+    ['a finding with keys in backticks', '{`severity`: "high"}'],
+    ['escaped keys', '{"\\u0073everity":"high","x":'],
+    ['a review inside a JSON string', '"{\\"event\\":\\"REQUEST_CHANGES\\"}"'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a review that closes but does not parse', '{"type":"post_review","prNumber":42,"body":"Auth is bypassed",}'],
+    ['a review with a real line break in its text', '{"type":"post_review","prNumber":42,"body":"Auth is\nbypassed"}'],
+    ['a comment with a real line break in its text', '{"type":"comment","target":"pr","number":42,"body":"Do not merge.\nAuth is bypassed."}'],
+    ['a finding with capital keys', '{Summary: "Auth is bypassed", Severity: "high", Confidence: 95}'],
+    ['a finding with curly quotes', '{“summary”: “Auth is bypassed”}'],
+    ['a verdict in backticks', 'My verdict is `REQUEST_CHANGES`.'],
+    ['a verdict that sounds denied', 'Do not merge without REQUEST_CHANGES being resolved: auth is bypassed.'],
+    ['a verdict after "no"', 'No REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a verdict after a denied check', 'No auth check, so REQUEST_CHANGES.'],
+    ['a second block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+    ['a second finished review', block([finding], 'REQUEST_CHANGES')],
+    ['a finished finding', JSON.stringify(finding)],
+  ])('refuses a clean review beside %s', async (_name, text) => {
+    for (const answer of [`${clean}\n${text}`, `${text}\n${clean}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err' })
+  })
+
+  it.each([
+    ['a review that ends early', '{"type":"post_review","prNumber":42,'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+  ])('refuses a clean review after a message with %s', async (_name, text) => {
+    expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
+  })
+
+  it('refuses a review that was cut off, also after prose with braces', async () => {
+    const cutOff = block([finding]).slice(0, -30)
+    for (const answer of [cutOff, `Checked \`run({ ctx })\`.\n${cutOff}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review was cut off') } })
   })
 })
 
