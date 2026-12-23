@@ -1372,7 +1372,9 @@ describe('codex driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).toEqual([
+    // test/start-folder.test.ts covers the settings.
+    const withoutSettings = (args: string[]): string[] => args.filter((arg, index) => arg !== '-c' && args[index - 1] !== '-c')
+    expect(withoutSettings(untrustedCall.args)).toEqual([
       'exec',
       '-s',
       'read-only',
@@ -1382,14 +1384,15 @@ describe('codex driver', () => {
       '-C',
       '/tmp/ws',
       '--ignore-user-config',
+      '--ignore-rules',
       '-',
     ])
-    expect(untrustedCall.args).not.toContain('-c')
+    expect(untrustedCall.args.join(' ')).not.toContain('mcp')
 
     const resumeResult = await driver.resume(ctx, 'thread-abc', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '-'])
+    expect(withoutSettings(resumeCall.args)).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '-'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const codexMcpDir = await mkdtemp(join(tmpdir(), 'pulld-codex-mcp-'))

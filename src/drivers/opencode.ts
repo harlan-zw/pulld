@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
+import { describeProjectFolder, prepareStart, readOnlyProjectRule, relativeToProject } from './start-folder.ts'
 
 export interface OpenCodeDriverOptions {
   binary?: string
@@ -120,7 +121,7 @@ function buildOpenCodeConfigContent(ctx: DriverRunContext): string {
     mcp: trusted ? mapOpenCodeMcps(ctx.sandbox.mcps) : {},
     permission: trusted
       ? { edit: 'allow', bash: 'allow', webfetch: 'deny' }
-      : { edit: 'deny', bash: 'deny', webfetch: 'deny' },
+      : { edit: 'deny', bash: 'deny', webfetch: 'deny', external_directory: readOnlyProjectRule(ctx) },
   }
   return JSON.stringify(config)
 }
@@ -289,11 +290,14 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
       OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
+      // An untrusted job uses only our settings. OpenCode 2 reads the first name, and OpenCode 1 reads the second.
+      ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true', OPENCODE_DISABLE_PROJECT_CONFIG: 'true' }),
     }
 
-    const wrapped = ctx.sandbox.wrapCommand
-      ? ctx.sandbox.wrapCommand(binary, args, env)
-      : { command: binary, args, env }
+    const start = await prepareStart(ctx, binary, args, env)
+    if (start._tag === 'Err')
+      return start
+    const wrapped = start.value
 
     let sessionId: string | undefined = resumeSessionId
     let usage: Usage | undefined
@@ -389,7 +393,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       let child: ChildProcess
       try {
         child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
+          cwd: wrapped.cwd,
           env: wrapped.env,
           detached: true,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -505,7 +509,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       return classifyOpenCodeFailure(diagnostic, usage)
     }
 
-    const finalText = textChunks.join('\n').trim()
+    const finalText = relativeToProject(ctx, textChunks.join('\n').trim())
     const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
@@ -586,7 +590,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       })
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      return executeTurn(ctx, buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt))
+      return executeTurn(ctx, buildCombinedPrompt(`${ctx.systemPrompt}${describeProjectFolder(ctx)}`, ctx.userPrompt))
     },
     resume(
       ctx: DriverRunContext,

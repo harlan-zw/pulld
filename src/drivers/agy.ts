@@ -10,6 +10,7 @@ import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
+import { describeProjectFolder, prepareStart, relativeToProject } from './start-folder.ts'
 
 export interface AgyDriverOptions {
   binary?: string
@@ -330,9 +331,10 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       ...sanitizeAgyEnv(baseEnv),
       ...toolBrokerEnv(ctx),
     }
-    const wrapped = ctx.sandbox.wrapCommand
-      ? ctx.sandbox.wrapCommand(binary, args, env)
-      : { command: binary, args, env }
+    const start = await prepareStart(ctx, binary, args, env)
+    if (start._tag === 'Err')
+      return start
+    const wrapped = start.value
 
     let sessionId: string | undefined = resumeSessionId
     let responseText: string | undefined
@@ -455,7 +457,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       let child: ChildProcess
       try {
         child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
+          cwd: wrapped.cwd,
           env: wrapped.env,
           detached: true,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -580,10 +582,10 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       })
     }
 
-    const streamedText = textParts.join('').trim()
+    const streamedText = relativeToProject(ctx, textParts.join('').trim())
     return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
-      finalText: responseText?.trim() || streamedText,
+      finalText: relativeToProject(ctx, responseText?.trim() ?? '') || streamedText,
       ...(usage !== undefined ? { usage } : {}),
     }, [streamedText])
   }
@@ -658,7 +660,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       })
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      return executeTurn(ctx, buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt))
+      return executeTurn(ctx, buildCombinedPrompt(`${ctx.systemPrompt}${describeProjectFolder(ctx)}`, ctx.userPrompt))
     },
     resume(
       ctx: DriverRunContext,

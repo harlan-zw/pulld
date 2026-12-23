@@ -24,6 +24,16 @@ const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const PROBE_TIMEOUT_MS = 10_000
 
+/** An untrusted job uses only our instructions and settings. Newer versions of Codex stop at a setting that they do not know. */
+const UNTRUSTED_SETTINGS = [
+  'project_doc_max_bytes=0',
+  'skills.include_instructions=false',
+  'skills.bundled.enabled=false',
+  'features.hooks=false',
+  'features.plugins=false',
+  'features.apps=false',
+]
+
 const CODEX_ENV_ALLOWLIST = new Set([
   'HOME',
   'PATH',
@@ -298,8 +308,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.sandbox.workspaceDir,
         ]
 
-    if (ctx.trustTier !== 'trusted')
-      args.push('--ignore-user-config')
+    if (ctx.trustTier !== 'trusted') {
+      args.push('--ignore-user-config', '--ignore-rules')
+      for (const setting of [...UNTRUSTED_SETTINGS, `projects.${JSON.stringify(ctx.sandbox.workspaceDir)}.trust_level="untrusted"`])
+        args.push('-c', setting)
+    }
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
