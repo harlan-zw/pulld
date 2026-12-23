@@ -132,7 +132,7 @@ function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: {
 const ORDER: Record<WatchedPullRequest['progress']['_tag'], number> = { Reviewing: 0, Unposted: 1, Waiting: 2, Retrying: 2, NotReviewed: 3, Reviewed: 3, Skipped: 4 }
 
 /** The answer to `pulldemon status`. `live` says if the watcher runs right now. */
-export function formatWatchStatus(state: WatchState, { live, now }: { live: boolean, now: number }): string {
+export function formatWatchStatus(state: WatchState, { live, now, installed = false }: { live: boolean, now: number, installed?: boolean }): string {
   const { repositories, pullRequests, today, dailyLimit } = state
   const lines: string[] = []
   if (live) {
@@ -141,7 +141,7 @@ export function formatWatchStatus(state: WatchState, { live, now }: { live: bool
     lines.push(`Watching ${name}. ${checks.length > 0 ? `Last check: ${ago(Math.max(...checks), now)}.` : 'GitHub has not answered yet.'}`)
   }
   else {
-    lines.push('Pulldemon is not running on this machine. New commits wait.', '', 'Start it:', '  npx pulldemon watch')
+    lines.push('Pulldemon is not running on this machine. New commits wait.', '', 'Start it:', installed ? '  pulldemon watch --install' : '  npx pulldemon watch')
   }
 
   if (live && state.pause && state.pause.until > now) {

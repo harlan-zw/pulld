@@ -9,6 +9,7 @@ import { parseCliArguments } from '../src/cli-arguments.ts'
 import { runCli } from '../src/cli.ts'
 import { err, ok } from '../src/types.ts'
 import { parseWatchArguments } from '../src/watch/arguments.ts'
+import { runProgram } from '../src/watch/setup.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
 let github: FakeGitHub
@@ -51,7 +52,7 @@ function cli(args: string[], signal?: AbortSignal, deps: CliDeps = {}) {
   const output = { out: '', err: '' }
   const code = runCli(args, {
     cwd: github.root,
-    env: { ...github.env, XDG_STATE_HOME: join(github.root, 'state') },
+    env: { ...github.env, USER: 'ana', XDG_STATE_HOME: join(github.root, 'state') },
     platform: 'linux',
     probeSandbox: () => true,
     drivers: [driver],
@@ -74,7 +75,7 @@ function watch(...args: string[]) {
   return { ...session, stop }
 }
 
-const until = (check: () => unknown) => vi.waitFor(() => expect(check()).toBeTruthy(), { timeout: 10_000, interval: 20 })
+const until = (check: () => unknown) => vi.waitFor(async () => expect(await check()).toBeTruthy(), { timeout: 10_000, interval: 20 })
 
 describe('pulldemon watch', () => {
   it('reviews your open pull request and posts one comment', async () => {
@@ -206,6 +207,94 @@ describe('pulldemon watch', () => {
   })
 })
 
+describe('pulldemon watch in the background', () => {
+  const watchService = { nodeBin: '/usr/bin/node', pulldemonBin: '/usr/lib/node_modules/pulldemon/bin/pulld.mjs', uid: 1000 }
+  const unit = () => join(github.root, 'systemd/user/pulldemon-watch.service')
+  let ran: string[]
+
+  /** The service manager of this machine is never called. "restart" starts a watcher inside the test. */
+  function install(args: string[] = [], options: { starts?: boolean, deps?: CliDeps } = {}) {
+    ran = []
+    return cli(['watch', ...args], undefined, {
+      watchService,
+      exec: async (command, argv, execOptions) => {
+        if (command === 'gh')
+          return runProgram(command, argv, execOptions)
+        ran.push([command, ...argv].join(' '))
+        if (argv.includes('restart') && options.starts !== false)
+          watch()
+        return { exitCode: 0, stdout: command === 'loginctl' ? 'Linger=no\n' : '', stderr: '' }
+      },
+      ...options.deps,
+    })
+  }
+
+  it('says that it runs only after the running watcher answered', async () => {
+    const { output, code } = install(['acme/app', '--install'])
+    expect(await code).toBe(0)
+    expect(output.out).toBe(`Pulldemon now watches acme/app in the background. It starts again when you log in.
+Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.
+
+  See what it does:  pulldemon status
+  Stop it for good:  pulldemon watch --uninstall
+
+Reviews stop when you log out of this machine. To keep them on, run:
+  loginctl enable-linger ana
+`)
+    await until(async () => (await github.comments()).length === 1)
+    const gone = install(['--uninstall'])
+    expect(await gone.code).toBe(0)
+    expect(gone.output.out).toBe('Pulldemon no longer runs in the background. Your settings and past results stay on this machine.\n')
+    await expect(readFile(unit(), 'utf8')).rejects.toThrow('ENOENT')
+  })
+
+  it('never claims success when the service does not start', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const { output, code } = install(['acme/app', '--install'], { starts: false })
+    await until(() => ran.includes('loginctl show-user ana --property=Linger') || ran.length >= 4)
+    vi.setSystemTime(Date.now() + 60_000)
+    expect(await code).toBe(1)
+    vi.useRealTimers()
+    expect(output.err).toBe('The background service is installed, but it did not start.\n\nSee why:\n  journalctl --user -u pulldemon-watch.service -n 50\n')
+
+    const { output: status, code: statusCode } = cli(['status'])
+    expect(await statusCode).toBe(0)
+    expect(status.out).toMatch(/^Pulldemon is not running on this machine\. New commits wait\.\n\nStart it:\n {2}pulldemon watch --install\n/)
+  })
+
+  it('installs nothing for a repo that GitHub does not show', async () => {
+    const { output, code } = install(['acme/typo', '--install'])
+    expect(await code).toBe(1)
+    expect(output.err).toMatch(/^Not installed\. GitHub/)
+    expect(ran).toEqual([])
+  })
+
+  it('installs nothing when reviews work in this terminal only', async () => {
+    const needsKey: AgentDriver = { ...driver, probe: async () => ({ kind: 'claude', id: 'claude', ready: false, detail: 'No login.' }) }
+    const { output, code } = install(['acme/app', '--install'], { deps: { drivers: [needsKey] } })
+    expect(await code).toBe(1)
+    expect(output.err).toMatch(/^Not installed\. /)
+    expect(ran).toEqual([])
+  })
+
+  it('refuses while a terminal already watches', async () => {
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('GitHub answers.'))
+    const { output, code } = install(['--install'])
+    expect(await code).toBe(1)
+    expect(output.err).toBe('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.\n')
+  })
+
+  it('shows the whole plan on a dry run, and changes nothing', async () => {
+    const { output, code } = install(['acme/app', '--install', '--dry-run'])
+    expect(await code).toBe(0)
+    expect(output.out).toContain('Nothing changed. This is what --install would do.')
+    expect(output.out).toContain('ExecStart=/usr/bin/node /usr/lib/node_modules/pulldemon/bin/pulld.mjs watch')
+    expect(ran).toEqual([])
+    await expect(readFile(unit(), 'utf8')).rejects.toThrow('ENOENT')
+  })
+})
+
 describe('the arguments of watch', () => {
   it('keeps the meaning of watch <job-id>', () => {
     const job = ['job-1a2b', '--after-seq', '4', '--relay', 'https://relay.example.dev']
@@ -217,8 +306,8 @@ describe('the arguments of watch', () => {
 
   it('reads repos, also from an address, and removes doubles', () => {
     expect(parseWatchArguments(['acme/app', 'https://github.com/acme/web.git', 'Acme/App', '--daily-limit', '10']))
-      .toEqual(ok({ repositories: ['Acme/App', 'acme/web'], dailyLimit: 10, json: false }))
-    expect(parseWatchArguments([])).toEqual(ok({ repositories: [], json: false }))
+      .toEqual(ok({ repositories: ['Acme/App', 'acme/web'], dailyLimit: 10, json: false, action: 'run', dryRun: false }))
+    expect(parseWatchArguments([])).toEqual(ok({ repositories: [], json: false, action: 'run', dryRun: false }))
   })
 
   it.each([
@@ -226,6 +315,9 @@ describe('the arguments of watch', () => {
     [['acme/app/x'], '"acme/app/x" is not a repo name. Write it as owner/repo.'],
     [['acme/app', '--daily-limit', '0'], '--daily-limit must be an integer between 1 and 500.'],
     [['job-1', '--daily-limit', '3'], '--daily-limit works only when you watch repos, for example: pulldemon watch owner/repo'],
+    [['job-1', '--install'], '--install works only when you watch repos, for example: pulldemon watch owner/repo'],
+    [['acme/app', '--dry-run'], '--dry-run works with --install only.'],
+    [['--install', '--uninstall'], 'Choose --install or --uninstall.'],
     [Array.from({ length: 21 }, (_, index) => `acme/app-${index}`), 'Pulldemon can watch 20 repos at most.'],
   ])('explains a mistake: %s', (args, message) => {
     expect(parseWatchArguments(args)).toMatchObject({ _tag: 'Err', error: { message } })

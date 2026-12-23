@@ -9,10 +9,14 @@ export interface WatchArguments {
   repositories: string[]
   dailyLimit?: number
   json: boolean
+  /** `install` and `uninstall` manage the background service. */
+  action: 'run' | 'install' | 'uninstall'
+  dryRun: boolean
 }
 
 const JOB_FLAGS = ['--after-seq', '--relay', '--token']
 const VALUE_FLAGS = ['--daily-limit']
+const SWITCHES = ['--install', '--uninstall', '--dry-run']
 
 const refuse = (message: string): Result<never, TaskFailure> => err({ _tag: 'Configuration', message })
 
@@ -21,7 +25,7 @@ const refuse = (message: string): Result<never, TaskFailure> => err({ _tag: 'Con
  * A job id never has a slash, and a repo name always has one.
  */
 export function parseWatchArguments(args: readonly string[]): Result<WatchArguments, TaskFailure> | undefined {
-  const tokens = tokenizeArgs(args, new Set([...JOB_FLAGS, ...VALUE_FLAGS]), new Set(['--json']))
+  const tokens = tokenizeArgs(args, new Set([...JOB_FLAGS, ...VALUE_FLAGS]), new Set(['--json', ...SWITCHES]))
   if (tokens._tag === 'Err')
     return tokens
   const { positionals, values, booleans } = tokens.value
@@ -29,7 +33,7 @@ export function parseWatchArguments(args: readonly string[]): Result<WatchArgume
     return undefined
   const names = positionals.map(name => name.trim().replace(/^https:\/\/github\.com\//i, '').replace(/(?:\.git)?\/?$/, ''))
   if (JOB_FLAGS.some(flag => values.has(flag)) || (names.length > 0 && !names[0]!.includes('/'))) {
-    const misplaced = VALUE_FLAGS.find(flag => values.has(flag) || booleans.has(flag))
+    const misplaced = [...VALUE_FLAGS, ...SWITCHES].find(flag => values.has(flag) || booleans.has(flag))
     return misplaced ? refuse(`${misplaced} works only when you watch repos, for example: pulldemon watch owner/repo`) : undefined
   }
   const wrong = names.find(name => parseRepositoryName(name)._tag === 'Err')
@@ -41,5 +45,11 @@ export function parseWatchArguments(args: readonly string[]): Result<WatchArgume
   const dailyLimit = parseIntFlag(values.get('--daily-limit'), '--daily-limit', 1, 500)
   if (dailyLimit._tag === 'Err')
     return dailyLimit
-  return ok({ repositories, ...(dailyLimit.value !== undefined ? { dailyLimit: dailyLimit.value } : {}), json: booleans.has('--json') })
+  if (booleans.has('--install') && booleans.has('--uninstall'))
+    return refuse('Choose --install or --uninstall.')
+  const action = booleans.has('--install') ? 'install' : booleans.has('--uninstall') ? 'uninstall' : 'run'
+  const dryRun = booleans.has('--dry-run')
+  if (dryRun && action !== 'install')
+    return refuse('--dry-run works with --install only.')
+  return ok({ repositories, ...(dailyLimit.value !== undefined ? { dailyLimit: dailyLimit.value } : {}), json: booleans.has('--json'), action, dryRun })
 }
