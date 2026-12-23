@@ -355,6 +355,7 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
       backend: 'claude',
       allowedOutputs: ['comment'],
       limits: { timeoutSec: 30 },
+      metadata: { changeFromInside: true, changeAuthors: ['ana'] },
     }
 
     // 1. Valid private key decrypts snapshot seamlessly.

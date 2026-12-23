@@ -19,10 +19,19 @@ Run this in the repository. Replace `123` with the number of the pull request.
 npx pulldemon review --pr 123
 ```
 
+To review someone else's change, you do not need to check out the branch. Stay on your own branch and run the command above.
+
 You can also paste the address of the pull request.
 
 ```bash
 npx pulldemon review https://github.com/owner/repo/pull/123
+```
+
+If you have already checked out another person's branch, install Pulldemon once, and start it without `npx`:
+
+```bash
+npm install --global pulldemon
+pulldemon review
 ```
 
 Your AI agent can open whole files at the newest commit of the pull request, so it can check code that the diff does not show. A model that you connect through `PULLD_HTTP_BASE_URL` gets only the diff.
@@ -41,8 +50,11 @@ A very large repository gets a review of the diff alone. Pulldemon tells you so,
 npx pulldemon review --pr 123 --post
 ```
 
-Pulldemon posts one comment from your own GitHub account. The comment says that a machine wrote it.
-If someone pushes during the review, Pulldemon posts nothing and tells you to run it again.
+Pulldemon keeps one comment on each pull request, from your own GitHub account. The comment says that a machine wrote it.
+The next review edits that comment. Every other comment stays as it is, also the one from the GitHub Action.
+A review that could not cover the whole change does not clear an earlier result that blocks the merge. The comment says so, and the command ends with an error code.
+
+If the pull request closes, gets a new commit or changes its base branch during the review, Pulldemon posts nothing. You still see the review in your terminal, with the reason.
 
 ## Set your own rules
 
