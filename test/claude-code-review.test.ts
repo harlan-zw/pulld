@@ -115,6 +115,7 @@ describe('running Claude Code\'s own review', () => {
     expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob')
     expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
     expect(args).toContain('--forward-subagent-text')
+    expect(args[args.indexOf('--effort') + 1]).toBe('medium')
     expect(args).not.toContain('--disable-slash-commands')
     expect(args).not.toContain('--append-system-prompt')
   })
