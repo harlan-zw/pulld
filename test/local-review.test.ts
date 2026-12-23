@@ -2917,7 +2917,8 @@ describe('local-first pulld review execution and security hardening', () => {
     })
 
     expect(res).toMatchObject({ _tag: 'Ok', value: { postedUrl: 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1' } })
-    expect(ghApiCalls.filter(call => call[1] === 'graphql')).toHaveLength(2)
+    // One call reads our comment before the review. One finds it again, and one writes it.
+    expect(ghApiCalls.filter(call => call[1] === 'graphql')).toHaveLength(3)
     for (const call of ghApiCalls) {
       const hostIdx = call.indexOf('--hostname')
       expect(hostIdx).toBeGreaterThan(-1)
