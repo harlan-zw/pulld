@@ -1,5 +1,6 @@
 import type { Problems } from '../plugins/pulldemon/skills/left/pr.mjs'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -499,6 +500,18 @@ describe('bench', () => {
 })
 
 describe('install', () => {
+  // Claude Code gives people an update only when the version changes.
+  it('has a new version when a file of the plugin changes', () => {
+    const { version } = JSON.parse(readFileSync('plugins/pulldemon/.claude-plugin/plugin.json', 'utf8')) as { version: string }
+    const hash = createHash('sha256')
+    for (const path of (readdirSync('plugins/pulldemon', { recursive: true }) as string[]).sort()) {
+      if (statSync(join('plugins/pulldemon', path)).isFile())
+        hash.update(`${path}\0`).update(readFileSync(join('plugins/pulldemon', path)))
+    }
+    const released = JSON.parse(readFileSync('test/fixtures/left/versions.json', 'utf8')) as Record<string, string>
+    expect(released[version], `Raise "version" in plugin.json, then add "${version}" to test/fixtures/left/versions.json. Never change an entry that people have.`).toBe(hash.digest('hex').slice(0, 16))
+  })
+
   it('lists the plugin under the name in its manifest, with the script the command runs', () => {
     const market = JSON.parse(readFileSync('.claude-plugin/marketplace.json', 'utf8')) as { name: string, plugins: { name: string, source: string }[] }
     const listed = market.plugins.find(plugin => plugin.name === 'pulldemon')!

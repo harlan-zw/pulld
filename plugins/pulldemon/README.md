@@ -74,8 +74,9 @@ A resolved thread or a reply that says "fixed" never counts as proof.
 It is a careful reader, not a test run. It can be wrong.
 Read the line it names before you merge something that matters.
 
-We test it on [52 real problems with known answers](https://github.com/harlan-zw/pulld/blob/main/test/fixtures/left/cases.json), which is a small set.
-Early rules called one of them gone when it was still there, twice. We made the rules stricter for that case.
+We test it on [52 real problems with known answers](https://github.com/harlan-zw/pulld/blob/main/test/fixtures/left/cases.json).
+In 16 of them the problem was still there, and it called none of those gone.
+That is a small set. Earlier rules got one wrong, and we made them stricter for that case.
 
 ## Update or remove
 
