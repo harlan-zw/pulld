@@ -17,6 +17,7 @@ export interface FinishedReview {
   open: readonly OpenFinding[]
   closed: readonly StoredProblem[]
   suggestUpdate?: boolean
+  lostBlockers?: number
   files: number
   /** The whole change, before any limit cut it. */
   diffText: string
@@ -54,6 +55,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     notes: listed.filter(finding => !serious(finding)),
     earlier: closed,
     ...(input.suggestUpdate ? { suggestUpdate: true } : {}),
+    ...(input.lostBlockers ? { lostBlockers: input.lostBlockers } : {}),
     ...(read ? { read } : {}),
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
