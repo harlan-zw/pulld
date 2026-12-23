@@ -55,12 +55,14 @@ Optional flags:
 - To write `PULLD_APP_ID`, `PULLD_APP_PRIVATE_KEY`, and `PULLD_WEBHOOK_SECRET` via Wrangler, pass `--wrangler-dir ./relay`.
 - To create the app before deploying the relay, pass `--skip-relay-check`.
 
-Then initialize your profile, install the service or start the daemon, and run health checks:
+Then initialize your profile, install the service or start the daemon, and run health checks.
+Install Pulldemon first, so that the service has a fixed copy.
 
 ```bash
-pulld init --relay https://pulld-relay.<your-subdomain>.workers.dev
-pulld service install
-pulld doctor --relay https://pulld-relay.<your-subdomain>.workers.dev
+npm install --global pulldemon
+pulldemon init --relay https://pulld-relay.<your-subdomain>.workers.dev
+pulldemon service install
+pulldemon doctor --relay https://pulld-relay.<your-subdomain>.workers.dev
 ```
 
 See the [sandbox guide](sandbox.md) and [pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service) for manual Linux or Docker sandbox setups.
