@@ -22,56 +22,68 @@ function matchesTarget(target: string, ref: string): boolean {
   return after === undefined ? before === ref : ref.startsWith(before) && ref.endsWith(after)
 }
 
-/** True only if this ref copies a branch of the main remote, and never a pull request or another repository. */
-async function copiesRemoteBranch(read: ReadCommand, remote: string, ref: string): Promise<boolean> {
+function readCommit(read: ReadCommand, revision: string): Promise<string | undefined> {
+  return read('git', ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`])
+}
+
+/** True if a fetch setting or Git's log shows that this ref can hold something other than a branch of its remote. */
+async function holdsOtherCode(read: ReadCommand, remote: string, ref: string): Promise<boolean> {
   const settings = lines(await read('git', ['config', '--get-regexp', String.raw`^remote\..*\.fetch$`]))
-  const holdsOther = settings.some((line) => {
+  const log = lines(await read('git', ['reflog', 'show', '--format=%gs', ref]))
+  return log.some(entry => /\bpull\/|:\/\/|@\S+:/.test(entry)) || settings.some((line) => {
     const [name, setting = ''] = line.split(' ')
     const [source = '', target = ''] = setting.replace(/^\+/, '').split(':')
     return matchesTarget(target, ref) && (name !== `remote.${remote}.fetch` || !source.startsWith('refs/heads/'))
   })
-  if (holdsOther)
-    return false
-  // A fresh clone has no log for this ref. That is normal, unless Git keeps no logs at all.
-  if (await read('git', ['reflog', 'exists', ref]) === undefined)
-    return await read('git', ['config', '--type=bool', '--get', 'core.logAllRefUpdates']) !== 'false'
-  const log = lines(await read('git', ['reflog', 'show', '--format=%gs', ref]))
-  return log.length > 0 && !log.some(entry => /\bpull\/|:\/\/|@\S+:/.test(entry))
 }
 
-/** Commits that need no more proof: branches on the main remote, and what the person stated is theirs. */
+/** True if a log should exist for this ref, but Git keeps none or has removed the entries. A fresh clone has none yet. */
+async function lostItsLog(read: ReadCommand, ref: string): Promise<boolean> {
+  return await read('git', ['reflog', 'exists', ref]) !== undefined
+    ? await read('git', ['reflog', 'show', '--max-count=1', '--format=%H', ref]) === ''
+    : await read('git', ['config', '--type=bool', '--get', 'core.logAllRefUpdates']) === 'false'
+}
+
+function findMainRemote(remotes: readonly string[]): string | undefined {
+  return remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : undefined
+}
+
+/** Commits that need no more proof: main branches, the branch that this one follows, and what the person stated. */
 async function findTrustedCommits(read: ReadCommand, remotes: readonly string[], ref: string): Promise<string[]> {
-  const remote = remotes.includes('origin') ? 'origin' : remotes.length === 1 ? remotes[0] : undefined
-  const trusted: string[] = []
-  if (remote) {
+  const trusted: Array<string | undefined> = []
+  const main = findMainRemote(remotes)
+  // GitHub CLI marks the parent of a fork, after the person chose it.
+  const parents = lines(await read('git', ['config', '--get-regexp', String.raw`^remote\..*\.gh-resolved$`]))
+    .map(line => /^remote\.(.+)\.gh-resolved base$/.exec(line)?.[1])
+  for (const remote of remotes.filter(name => name === main || parents.includes(name))) {
     const prefix = `refs/remotes/${remote}/`
-    const upstream = ref.startsWith('refs/heads/')
-      ? await read('git', ['rev-parse', '--symbolic-full-name', `${ref.slice('refs/heads/'.length)}@{upstream}`])
-      : ref
-    const candidates = new Set([await read('git', ['symbolic-ref', '--quiet', `${prefix}HEAD`]), `${prefix}main`, `${prefix}master`, upstream])
-    for (const candidate of candidates) {
-      if (!candidate?.startsWith(prefix))
-        continue
-      const sha = await read('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`])
-      if (sha && await copiesRemoteBranch(read, remote, candidate))
-        trusted.push(sha)
+    for (const branch of new Set([await read('git', ['symbolic-ref', '--quiet', `${prefix}HEAD`]), `${prefix}main`, `${prefix}master`])) {
+      if (branch?.startsWith(prefix) && !await holdsOtherCode(read, remote, branch))
+        trusted.push(await readCommit(read, branch))
     }
   }
-  for (const statement of lines(await read('git', ['config', '--get-all', 'pulldemon.mine']))) {
-    const sha = await read('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `${statement}^{commit}`])
-    if (sha)
-      trusted.push(sha)
-  }
-  return trusted
+
+  const followed = ref.startsWith('refs/heads/')
+    ? await read('git', ['rev-parse', '--symbolic-full-name', `${ref.slice('refs/heads/'.length)}@{upstream}`])
+    : ref
+  // Any name can appear here, so this ref also needs a log.
+  if (main && followed?.startsWith(`refs/remotes/${main}/`) && !await holdsOtherCode(read, main, followed) && !await lostItsLog(read, followed))
+    trusted.push(await readCommit(read, followed))
+
+  // Anyone can choose the name of a branch or a tag, so accept only a full commit id or a remote branch.
+  for (const statement of lines(await read('git', ['config', '--get-all', 'pulldemon.mine'])))
+    trusted.push(await readCommit(read, /^[0-9a-f]{40,64}$/.test(statement) ? statement : `refs/remotes/${statement}`))
+  return trusted.filter(sha => sha !== undefined)
 }
 
 /**
- * Looks for a commit that may be someone else's code. A commit is known when the main remote has it as
- * a branch, or when Git's own log shows that it was made on this machine. Any doubt, such as a missing
- * log, counts as unknown. Git writes these logs here, so a repository cannot forge them.
+ * Looks for a commit that may be someone else's code. A commit is known when it is on the main branch
+ * of the main remote, or on the remote branch that this one follows, or when Git's own log shows that
+ * it was made on this machine. Any doubt, such as a missing log, counts as unknown. Git writes these
+ * logs here, so a repository cannot forge them.
  */
 export async function findUnknownCommit(read: ReadCommand, headSpec: string): Promise<UnknownCommit | undefined> {
-  const tip = await read('git', ['rev-parse', '--verify', '--quiet', `${headSpec}^{commit}`])
+  const tip = await readCommit(read, headSpec)
   if (!tip)
     return { sha: headSpec, tip: headSpec }
   const remotes = await read('git', ['remote'])
@@ -100,7 +112,8 @@ export async function findUnknownCommit(read: ReadCommand, headSpec: string): Pr
     for (const [index, entry] of log.entries()) {
       const sha = entry.slice(0, entry.indexOf(' '))
       const action = entry.slice(sha.length + 1)
-      // A rebase copies commits that the earlier steps already proved. Only its new base needs proof.
+      // A rebase copies the commits of the step before it, so its new base needs proof. A commit that a
+      // person picks by hand during a rebase leaves no trace here. It counts as theirs.
       const base = index > 0 ? /^(?:rebase|pull)\b.*\(finish\): .* onto ([0-9a-f]{40,64})$/.exec(action)?.[1] : undefined
       const isOwn = index > 0 && /^(?:commit(?: \((?:amend|merge)\))?|revert): |^(?:merge|pull) .*: Merge made by /.test(action)
       const findNext = () => firstUnknown(base ?? sha, isOwn ? sha : undefined)
@@ -133,6 +146,8 @@ export async function findUnknownCommit(read: ReadCommand, headSpec: string): Pr
   const sha = headRef.startsWith('refs/heads/') ? await traceBranch(headRef, tip, new Set([headRef])) : unknown
   if (!sha)
     return undefined
-  const [foundOn] = lines(await read('git', ['for-each-ref', '--format=%(refname:short)', `--contains=${sha}`, 'refs/remotes/*/main', 'refs/remotes/*/master']))
+  const main = findMainRemote(lines(remotes))
+  const foundOn = lines(await read('git', ['for-each-ref', '--format=%(refname:lstrip=2)', `--contains=${sha}`, 'refs/remotes/*/main', 'refs/remotes/*/master']))
+    .find(name => !main || !name.startsWith(`${main}/`))
   return { sha, tip, ...(foundOn ? { foundOn } : {}) }
 }

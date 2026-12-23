@@ -94,17 +94,24 @@ For a pull request, Pulldemon compares account ids with the account that is sign
 A pull request from a fork counts as a fork, also when the fork is yours.
 
 For a local review, Pulldemon asks Git where each commit came from.
-A commit counts as yours when you made it on this machine, or when it is on a branch of your main remote.
+A commit counts as yours in these cases:
+
+- You made it on this machine.
+- It is on the default branch of your main remote, or on the remote branch that your branch follows.
+- It is on the default branch of the parent repository that you chose in GitHub CLI.
+
 Your main remote is `origin`, or the only remote that you have.
 Everything else counts as a fork, such as a pull request that you fetched or a branch from another remote.
 Pulldemon then names the commit. If the work is all yours, run the command that it prints.
-If you start your branches from `upstream/main`, trust that branch once:
+If you start your branches from another remote, such as `upstream/main`, trust that branch once:
 
 ```bash
 git config --add pulldemon.mine upstream/main
 ```
 
+If you clone a stranger's repository, its branches are on your main remote, so they count as yours.
 A change that you apply and commit yourself counts as yours, also when someone else wrote it.
+In both cases, use a local model if you do not trust the code.
 Without the sandbox, Pulldemon spends a login or a key only on your own changes.
 
 ## Connect GitHub

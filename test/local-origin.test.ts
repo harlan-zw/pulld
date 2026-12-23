@@ -175,6 +175,42 @@ describe('code that may be someone else\'s', () => {
     expect(await check('app', 'no-such-branch')).toBeDefined()
   })
 
+  it.each<[string, (repo: Repo) => void]>([
+    ['a branch', ({ git }) => {
+      git('fetch', '-q', 'origin', 'refs/pull/12/head:upstream/main')
+      git('switch', '-q', 'upstream/main')
+    }],
+    ['a tag', ({ git }) => {
+      git('fetch', '-q', 'origin', 'refs/pull/12/head:refs/tags/upstream/main')
+      git('switch', '-q', '--detach', 'refs/tags/upstream/main')
+    }],
+  ])('does not take %s for the remote branch that you trust', async (_name, act) => {
+    const repo = await clone()
+    repo.git('remote', 'add', 'upstream', join(repo.root, 'origin'))
+    repo.git('fetch', '-q', 'upstream')
+    repo.git('config', '--add', 'pulldemon.mine', 'upstream/main')
+    act(repo)
+    expect(await repo.check()).toBeDefined()
+  })
+
+  it('does not accept a short commit id, because a tag can have that name', async () => {
+    const { git, check } = await clone()
+    const short = git('rev-parse', '--short', 'HEAD')
+    git('config', '--add', 'pulldemon.mine', short)
+    git('fetch', '-q', 'origin', `refs/pull/12/head:refs/tags/${short}`)
+    git('switch', '-q', '--detach', `refs/tags/${short}`)
+    expect(await check()).toBeDefined()
+  })
+
+  it('notices a fetch by address in a repo without a remote, also from another worktree', async () => {
+    const { root, at, check } = await clone()
+    execFileSync('git', ['init', '-q', '-b', 'main', join(root, 'solo')], { env })
+    at('solo')('commit', '-q', '--allow-empty', '-m', 'one')
+    at('solo')('fetch', '-q', join(root, 'maria'), 'x')
+    at('solo')('worktree', 'add', '-q', '-b', 'x', join(root, 'tree'), at('solo')('rev-parse', 'FETCH_HEAD'))
+    expect(await check('tree')).toBeDefined()
+  })
+
   it('names another remote\'s main branch, which you can trust once', async () => {
     const { git, maria, root, check } = await clone()
     maria('switch', '-q', 'main')
@@ -220,6 +256,22 @@ describe('your own work', () => {
       advanceMain()
       git('fetch', '-q', 'origin', 'main')
       git('switch', '-q', '-c', 'mine', 'FETCH_HEAD')
+    }],
+    ['a branch from the parent of your fork, when GitHub CLI knows the parent', ({ git, root, advanceMain }) => {
+      execFileSync('git', ['clone', '-q', '--bare', join(root, 'origin'), join(root, 'parent')], { env })
+      git('remote', 'add', 'upstream', join(root, 'parent'))
+      git('config', 'remote.upstream.gh-resolved', 'base')
+      advanceMain()
+      git('fetch', '-q', join(root, 'origin'), 'main')
+      git('push', '-q', join(root, 'parent'), 'FETCH_HEAD:refs/heads/main')
+      git('fetch', '-q', 'upstream')
+      git('switch', '-q', '--no-track', '-c', 'mine', 'upstream/main')
+      git('commit', '-q', '--allow-empty', '-m', 'one')
+    }],
+    ['edits in an old clone, after Git removed its old log', ({ git, advanceMain }) => {
+      advanceMain()
+      git('pull', '-q')
+      git('reflog', 'expire', '--expire=now', '--all')
     }],
     ['a pushed branch, when the only remote has another name', ({ git }) => {
       git('remote', 'rename', 'origin', 'github')
