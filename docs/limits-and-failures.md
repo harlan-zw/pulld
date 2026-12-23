@@ -29,6 +29,9 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | Message | Do this |
 | --- | --- |
 | `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
+| `Bubblewrap is not installed.` | Install it: `sudo apt install bubblewrap` |
+| `Bubblewrap, the sandbox for reviews, is installed, but AppArmor blocks it.` | Follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
+| `The sandbox for reviews can't start inside this container.` | Run the review on the machine itself |
 | `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
 | `Set PULLD_OPENCODE_MODEL to a provider and model` | From 0.28.1, OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
@@ -44,15 +47,31 @@ Your AI provider sets its own usage limits. When you reach one, wait for the res
 
 ### Ubuntu 24.04 blocks the sandbox
 
-Ubuntu 24.04 installs Bubblewrap, but does not let it run. Turn on the rule that Ubuntu ships for it.
+Ubuntu 24.04 installs Bubblewrap, but does not let it run. Turn on Ubuntu's own rule for it.
+Copy all lines together. They work from any folder.
 
 ```bash
-sudo apt install apparmor-profiles
-sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
-sudo systemctl reload apparmor
+sudo apt update; cd "$(mktemp -d)" &&
+apt-get download apparmor-profiles &&
+dpkg-deb -x apparmor-profiles_*.deb . &&
+sudo cp --remove-destination usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap &&
+sudo apparmor_parser -r /etc/apparmor.d/bwrap; cd -
 ```
 
+This turns on Ubuntu's own rule for Bubblewrap. It counts for every program that uses Bubblewrap, such as Flatpak.
+Other programs do not change. It needs `sudo`, because the rule is part of the system.
+Do not install the whole package. It also turns on rules that limit Samba, PHP and other programs.
+
 Then run `npx pulldemon doctor` again. The sandbox line says `[PASS]`.
+
+This guide had older steps with `sudo ln -s`. If you ran those, undo them, restart your machine, and copy the lines above.
+
+Leave out the second line if you used this package before. It also deletes changes that you made to its rules.
+
+```bash
+[ -L /etc/apparmor.d/bwrap ] && sudo rm /etc/apparmor.d/bwrap
+sudo apt purge apparmor-profiles
+```
 
 ## Get help
 

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -183,13 +183,13 @@ describe('buildStrippedSnapshot', () => {
 
   describe('files that an agent loads by itself', () => {
     /** Commits `base` on main, removes the paths in `removed`, then writes `head`. */
-    async function snapshotOf({ base, removed = [], head, baseRef }: { base: Record<string, string>, removed?: string[], head: Record<string, string>, baseRef?: string }) {
+    async function snapshotOf({ base, removed = [], head, baseRef }: { base: Record<string, string | { link: string }>, removed?: string[], head: Record<string, string>, baseRef?: string }) {
       const repo = await makeTempDir('pulld-snap-instructions-')
       const git = (...args: string[]) => execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo })
-      const write = async (files: Record<string, string>) => {
+      const write = async (files: Record<string, string | { link: string }>) => {
         for (const [path, content] of Object.entries(files)) {
           await mkdir(dirname(join(repo, path)), { recursive: true })
-          await writeFile(join(repo, path), content, 'utf8')
+          await (typeof content === 'string' ? writeFile(join(repo, path), content, 'utf8') : symlink(content.link, join(repo, path)))
         }
       }
       await git('init', '-b', 'main')
@@ -203,7 +203,9 @@ describe('buildStrippedSnapshot', () => {
       if (result._tag === 'Err')
         throw new Error(result.error.message)
       const extracted = await extractTarToDir(result.value.archive)
-      const read = (path: string) => readFile(join(extracted, path), 'utf8').catch(() => undefined)
+      // A Mac's disk ignores case, so reading `Agents.md` would find the base's own `AGENTS.md`. Compare exact names.
+      const names = new Set(await readdir(extracted, { recursive: true }))
+      const read = async (path: string) => names.has(path) ? await readFile(join(extracted, path), 'utf8') : undefined
       return { read, stripped: result.value.strippedFiles, rules: result.value.ruleFiles }
     }
 
@@ -229,14 +231,17 @@ describe('buildStrippedSnapshot', () => {
           '.agent/rules/review.md': 'head',
           '_agents/hooks.json': 'head',
           '_agent/rules/style.md': 'head',
-          'AGENT\u017F.md': 'head',
+          // In its own folder, because a Mac's disk treats this letter as the S of AGENTS.md.
+          'packages/c/AGENT\u017F.md': 'head',
           'packages/b/AGENTS\u200B.md': 'head',
+          'VI\u017FION.md': 'head',
+          'GLO\u00DFARY.md': 'head',
         },
         baseRef: 'main',
       })
       for (const path of ['AGENTS.md', 'packages/a/AGENTS.md', '.agents/skills/review/SKILL.md'])
         expect(await read(path), path).toBe('base')
-      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'AGENT\u017F.md', 'packages/b/AGENTS\u200B.md']) {
+      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'packages/c/AGENT\u017F.md', 'packages/b/AGENTS\u200B.md', 'VI\u017FION.md', 'GLO\u00DFARY.md']) {
         expect(await read(path), path).toBeUndefined()
         expect(stripped).toContain(path)
       }
@@ -318,6 +323,31 @@ describe('buildStrippedSnapshot', () => {
         baseRef: 'main',
       })
       expect(await read('code')).toBe('now a file')
+    })
+
+    it('cannot stop the review when a folder takes their name', async () => {
+      const { read, stripped } = await snapshotOf({
+        base: { 'AGENTS.md': 'base', 'REVIEW.md': 'base', '.pulld.yaml': 'base', 'code/AGENTS.md': 'base', 'code/index.ts': 'old' },
+        removed: ['AGENTS.md', 'REVIEW.md', '.pulld.yaml', 'code/AGENTS.md'],
+        head: { 'AGENTS.md/note.txt': 'head', 'REVIEW.md/note.txt': 'head', '.pulld.yaml/note.txt': 'head', 'code/AGENTS.md/note.txt': 'head', 'code/index.ts': 'new' },
+        baseRef: 'main',
+      })
+      for (const path of ['AGENTS.md', 'REVIEW.md', '.pulld.yaml', 'code/AGENTS.md']) {
+        expect(await read(path), path).toBe('base')
+        expect(stripped).toContain(`${path}/`)
+      }
+      expect(await read('code/index.ts')).toBe('new')
+    })
+
+    it('are left out when the base has a link in their place', async () => {
+      // A link holds only the path of another file, so it has no rules.
+      const { read, rules } = await snapshotOf({
+        base: { 'AGENTS.md': 'base', 'CLAUDE.md': { link: 'my rules.md' }, 'my rules.md': 'old' },
+        head: { 'my rules.md': 'new' },
+        baseRef: 'main',
+      })
+      expect(await read('CLAUDE.md')).toBeUndefined()
+      expect(rules).toEqual(['AGENTS.md'])
     })
 
     it('stay as they are for a run without a base', async () => {

@@ -6,7 +6,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
-import { openCodeModelRemedy } from '../model-tier.ts'
+import { refuseOpenCode } from '../job-refusal.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
@@ -208,7 +208,7 @@ function mergeUsage(prev: Usage | undefined, next: Usage): Usage {
   }
 }
 
-function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
+function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean, ownSettings: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
   if (limitConfirmed)
     return err({ _tag: 'Capacity', message: 'OpenCode reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
@@ -221,7 +221,7 @@ function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, l
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
     return err({ _tag: 'Transient', message: 'OpenCode could not complete the request. Retry the run.', ...withUsage })
   if (/unknown (?:option|flag|model)|invalid (?:option|flag|model|argument)|unrecognized option|model.*(?:unavailable|not found|not exist)/i.test(diagnostic))
-    return err({ _tag: 'Configuration', message: 'OpenCode rejected its configuration. Check the CLI version and model.', ...withUsage })
+    return err({ _tag: 'Configuration', message: `OpenCode rejected its configuration. Check the CLI version and model.${ownSettings ? '' : ' This job does not read your opencode.json, so name a provider that OpenCode knows by itself, such as openai.'}`, ...withUsage })
   return err({ _tag: 'Permanent', message: diagnostic.trim() || 'OpenCode failed to complete the turn.', ...withUsage })
 }
 
@@ -291,11 +291,9 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       return err({ _tag: 'Permanent', message: 'OpenCode turn was cancelled before starting.' })
 
     const model = (ctx.model ?? ctx.job.model ?? baseEnv.PULLD_OPENCODE_MODEL)?.trim()
-    const remedy = openCodeModelRemedy(model, seesOwnSettings(ctx))
-    if (remedy) {
-      const cause = model ? '' : ', because this job does not use your OpenCode settings and names no model'
-      return err({ _tag: 'Configuration', message: `OpenCode was not started${cause}. ${remedy}` })
-    }
+    const refusal = refuseOpenCode(model, seesOwnSettings(ctx))
+    if (refusal)
+      return err({ _tag: 'Configuration', message: refusal })
     const args: string[] = ['run', '--standalone', '--format', 'json']
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--session', resumeSessionId.trim())
@@ -531,7 +529,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed)
+      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed, seesOwnSettings(ctx))
     }
 
     const finalText = relativeToProject(ctx, textChunks.join('\n').trim())
