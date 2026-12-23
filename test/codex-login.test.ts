@@ -290,6 +290,12 @@ esac
     expect((await readFile(join(home, 'exec-args'), 'utf8')).split('\n')).toContain('--strict-config')
   })
 
+  const offline = { _tag: 'Err', error: { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' } }
+  function runDriver(cwd: string, env: Record<string, string>, timeoutSec: number, networkPatienceMs = 60_000) {
+    const job: JobSpec = { id: 'job', repo: { owner: 'acme', name: 'app', headSha: 'a', prNumber: 1 }, trigger: 'pr_review', trustTier: 'untrusted', prompt: '', backend: 'codex', allowedOutputs: ['post_review'], limits: { timeoutSec } }
+    return createCodexDriver({ env, planLogin: true, networkPatienceMs }).run({ job, trustTier: 'untrusted', round: 1, systemPrompt: '', userPrompt: '', sandbox: { workspaceDir: cwd, agentConfigDir: cwd, mcps: {} }, signal: new AbortController().signal, onEvent: () => {} })
+  }
+
   const reconnecting = JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (unexpected status 403 Forbidden, url: wss://chatgpt.com/backend-api/codex/responses)' })
   it.skipIf(!canRunBwrap)('keeps a review that finished after Codex connected again', async () => {
     const { run } = await signedIn({ codex: fakeCodex('safe', `echo '${reconnecting}'\n${answer}\necho '{"type":"turn.completed"}'`) })
@@ -301,9 +307,31 @@ esac
     ['never ends', 'sleep 30'],
   ])('names the network when Codex cannot connect and %s', async (_name, end) => {
     const { cwd, env } = await signedIn({ codex: fakeCodex('safe', `echo '${reconnecting}'\n${end}`) })
-    const job: JobSpec = { id: 'job', repo: { owner: 'acme', name: 'app', headSha: 'a', prNumber: 1 }, trigger: 'pr_review', trustTier: 'untrusted', prompt: '', backend: 'codex', allowedOutputs: ['post_review'], limits: { timeoutSec: 1 } }
-    const result = await createCodexDriver({ env, planLogin: true }).run({ job, trustTier: 'untrusted', round: 1, systemPrompt: '', userPrompt: '', sandbox: { workspaceDir: cwd, agentConfigDir: cwd, mcps: {} }, signal: new AbortController().signal, onEvent: () => {} })
-    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' } })
+    expect(await runDriver(cwd, env, 1)).toEqual(offline)
+  })
+
+  // Without a network, Codex says nothing for a minute and goes on for five. A dead proxy is the same for a person.
+  it.skipIf(!canRunBwrap)('stops when there is no network', async () => {
+    const { cwd, env } = await signedIn({ codex: fakeCodex('safe', 'sleep 60') })
+    expect(await runDriver(cwd, { ...env, HTTPS_PROXY: 'http://127.0.0.1:9' }, 120, 1_500)).toEqual(offline)
+  })
+
+  it.skipIf(!canRunBwrap).each([
+    ['the network answers', 0, `sleep 3\n${answer}`],
+    ['the network comes back', 1_000, `sleep 3\n${answer}`],
+    ['Codex answers first', undefined, `${answer}\nsleep 3`],
+  ])('waits for a slow Codex when %s', async (_name, openAfter, turn) => {
+    const proxy = createServer()
+    proxy.listen(0, '127.0.0.1')
+    await new Promise(resolve => proxy.once('listening', resolve))
+    const { port } = proxy.address() as { port: number }
+    if (openAfter !== 0)
+      await new Promise(resolve => proxy.close(resolve))
+    if (openAfter)
+      setTimeout(() => proxy.listen(port, '127.0.0.1'), openAfter)
+    cleanups.push(() => new Promise(resolve => proxy.close(resolve)))
+    const { cwd, env } = await signedIn({ codex: fakeCodex('safe', turn) })
+    expect(await runDriver(cwd, { ...env, HTTPS_PROXY: `http://127.0.0.1:${port}` }, 120, 2_000)).toMatchObject({ _tag: 'Ok' })
   })
 
   it.skipIf(!canRunBwrap)('refuses a project that holds a saved Codex login', async () => {
