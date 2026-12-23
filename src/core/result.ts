@@ -32,7 +32,9 @@ export interface StoredProblem {
   /** Why it matters, in one line. */
   why?: string
   fix?: string
-  state: 'open' | 'fixed'
+  state: 'open' | 'fixed' | 'not raised'
+  /** The commit on which a check found that it was gone. */
+  commit?: string
 }
 
 /** The words that releases before the marker showed. They are the only record in an old comment. */
@@ -112,7 +114,8 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
     ...(typeof value.why === 'string' ? { why: value.why } : {}),
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
-    state: value.state === 'fixed' ? 'fixed' : 'open',
+    state: value.state === 'fixed' || value.state === 'not raised' ? value.state : 'open',
+    ...(typeof value.commit === 'string' ? { commit: value.commit } : {}),
   }
 }
 

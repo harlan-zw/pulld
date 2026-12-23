@@ -173,6 +173,13 @@ export interface ReviewCommentItem {
   body: string
 }
 
+/** What the reviewer saw when it looked for one earlier problem in the newest commit. */
+export interface PriorCheck {
+  id: string
+  answer: 'gone' | 'still there' | 'cannot tell'
+  line?: number
+}
+
 export interface ReviewFindingProposal {
   summary: string
   proof: string
@@ -224,6 +231,8 @@ export type SafeOutputProposal
     visionFit?: ReviewVisionFit
     scopeFit?: ReviewScopeFit
     classification?: ReviewClassification
+    /** One answer for each earlier problem that the reviewer was asked about. */
+    priorChecks?: PriorCheck[]
   }
   | {
     type: 'set_labels'
@@ -584,6 +593,14 @@ export type RelayToClientFrame
 
 function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
+}
+
+function parsePriorCheck(raw: unknown): PriorCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{64}$/i.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
+    return
+  return { id: raw.id.toLowerCase(), answer: raw.answer, ...(isPositiveInt(raw.line) ? { line: raw.line } : {}) }
 }
 
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
@@ -1212,6 +1229,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
+        // A malformed answer counts as no answer. It must not cost the review.
+        ...(Array.isArray(raw.priorChecks) ? { priorChecks: raw.priorChecks.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
       })
     }
     case 'set_labels': {

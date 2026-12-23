@@ -103,6 +103,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { blocksMerge } from './core/result.ts'
+import { openProblems, PRIOR_CHECK_INSTRUCTION, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -2939,22 +2940,34 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
 
     let priorOpenFindingsCount = 0
+    previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
+    const priorFindings = new Map<string, JsonObject>()
+    for (const problem of openProblems(previousReview, dismissedFingerprints)) {
+      priorFindings.set(problem.id, {
+        fingerprint: problem.id,
+        ...(problem.path ? { path: problem.path } : {}),
+        ...(problem.line !== undefined ? { line: problem.line } : {}),
+        summary: problem.summary,
+        ...(problem.why ? { proof: problem.why } : {}),
+      })
+    }
     if (priorFindingsRes._tag === 'Ok') {
       priorOpenFindingsCount = priorFindingsRes.value.length
-      if (priorFindingsRes.value.length > 0) {
-        effectiveContextJson = {
-          ...(effectiveContextJson ?? {}),
-          priorFindings: priorFindingsRes.value.map(entry => ({
-            fingerprint: entry.fingerprint,
-            ...(entry.path ? { path: entry.path } : {}),
-            ...(entry.line !== undefined ? { line: entry.line } : {}),
-            ...(entry.summary ? { summary: entry.summary } : {}),
-          })),
-        }
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.`
+      for (const entry of priorFindingsRes.value) {
+        priorFindings.set(entry.fingerprint, {
+          ...priorFindings.get(entry.fingerprint),
+          fingerprint: entry.fingerprint,
+          ...(entry.path ? { path: entry.path } : {}),
+          ...(entry.line !== undefined ? { line: entry.line } : {}),
+          ...(entry.summary ? { summary: entry.summary } : {}),
+        })
       }
     }
-    else {
+    if (priorFindings.size > 0) {
+      effectiveContextJson = { ...(effectiveContextJson ?? {}), priorFindings: [...priorFindings.values()] }
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.\n${PRIOR_CHECK_INSTRUCTION}`
+    }
+    if (priorFindingsRes._tag === 'Err') {
       log(`[pulld] system: Warning: failed to inspect prior inline review findings: ${priorFindingsRes.error.message}`)
     }
 
@@ -2962,7 +2975,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       lastReviewedSha = extractReviewedSha(existingOverview.body)
       lastReviewedBaseRef = extractReviewedBaseRef(existingOverview.body)
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
-      previousReview = readFinishedReview(existingOverview.body)
       priorRepairLineage = extractRepairLineage(existingOverview.body)
       if (hasRepairLineage(priorRepairLineage)) {
         effectiveContextJson = {
@@ -5035,7 +5047,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
     if (postReviewProposal !== undefined) {
-      const scrubbedPrimary = scrubActionPostReview(postReviewProposal)
+      const scrubbedPrimary = withOpenProblems(scrubActionPostReview(postReviewProposal), openProblems(previousReview, dismissedFingerprints))
       const primaryIdx = finalProposals.indexOf(postReviewProposal)
       if (primaryIdx >= 0)
         finalProposals[primaryIdx] = scrubbedPrimary
@@ -6061,6 +6073,8 @@ function consolidatePrPostReviews(
   const comments: typeof first.comments = []
   let hasStructured = false
   let hasUnstructured = false
+  // Only the first pass is asked about earlier problems.
+  const priorChecks = reviews.find(review => review.priorChecks)?.priorChecks
   let hasUnstructuredRequestChanges = false
   let unstructuredRequestChangesBody = ''
   let mergedFindings: NonNullable<typeof first.findings> = []
@@ -6140,6 +6154,7 @@ function consolidatePrPostReviews(
     ...(visionFit !== undefined ? { visionFit } : {}),
     ...(scopeFit !== undefined ? { scopeFit } : {}),
     ...(classification !== undefined ? { classification } : {}),
+    ...(priorChecks ? { priorChecks } : {}),
   }
   return { proposal: consolidated, hasUnstructured }
 }

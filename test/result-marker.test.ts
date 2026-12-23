@@ -7,7 +7,6 @@ import { extractEffectivePreviousHeadline } from '../src/action/router.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
 import { collectGitHubOutcomeRecords } from '../src/outcomes.ts'
 import {
-  extractBlockingSummaries,
   extractFindingSummaryByFingerprint,
   findingFingerprint,
   GITHUB_BODY_LIMIT,
@@ -106,7 +105,7 @@ describe('the stored review result', () => {
       expect(readReviewResult(words)?.result).toBe(readReviewResult(body)?.result)
       expect(readReviewResult(words)?.value).toBe(readReviewResult(body)?.value)
       expect(await outcome(words)).toEqual(await outcome(body))
-      expect(extractBlockingSummaries(words)).toEqual(extractBlockingSummaries(body))
+      expect(readReviewResult(words)?.problems.map(problem => problem.id)).toEqual(readReviewResult(body)?.problems.map(problem => problem.id))
     }
   })
 
@@ -138,7 +137,7 @@ describe('the stored review result', () => {
     const failed = renderWorkingStatusComment({ prNumber: 7, statusText: '🔴 **Review incomplete** · Try again.', previousReview: readFinishedReview(running)! })
     expect(readFinishedReview(failed)).toEqual(finished)
     // A problem from an earlier commit is not a problem of this run.
-    expect(extractBlockingSummaries(running)).toEqual([])
+    expect(readReviewResult(running)?.problems).toEqual([])
   })
 
   it('reads the last result from a status that an older release wrote', () => {

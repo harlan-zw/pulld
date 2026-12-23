@@ -67,6 +67,9 @@ const ACTION_MARKER_ANY_REGEX = /<!--\s*pulld:action:/i
 const INDENTED_CHECKBOX_PREFIX_REGEX = /^\s*[-*]\s+\[[ x]\]\s/i
 const FOLLOW_UP_HEAD_REGEX = /^-\s+`(?:critical|high|medium|low)\s*·\s*\d+%`\s+(\S.*)$/
 const FOLLOW_UP_LOCATION_SUFFIX_REGEX = /\s+·\s+(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))$/
+const VISIBLE_BLOCKER_REGEX = /^\d+\. \*\*(?<summary>[^*]+)\*\* `(?<severity>critical|high|medium|low) · (?<confidence>\d{1,3})%`/
+const VISIBLE_FOLLOW_UP_REGEX = /^- `(?<severity>critical|high|medium|low) · (?<confidence>\d{1,3})%` (?<summary>\S.*)$/
+const FINDING_LINK_REGEX = /\[`[^`]+`\]\(https:\/\/github\.com\/[^/)]+\/[^/)]+\/blob\/[a-f\d]+\/([^)#]+)(?:#L(\d+))?\)/
 const BLOCKING_HEAD_REGEX = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/
 const BLOCKING_LOCATION_PREFIX_REGEX = /^(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))(?:\s+·\s+(\S.*))?$/
 const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
@@ -76,6 +79,7 @@ const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
 export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
+const MAX_CLOSED_LINES = 10
 const SECTION_OVERHEAD = 400
 const FIT_NOTES_RESERVE = 200
 const BODY_SAFETY_MARGIN = 64
@@ -162,6 +166,8 @@ export interface RepairLineageState {
   priorBlockingFingerprints: string[]
 }
 
+type IdentifiedFinding = ReviewFindingProposal & { id?: string }
+
 export interface CanonicalReviewInput extends ReviewBranding {
   reviewContext?: string[]
   repository?: string
@@ -169,7 +175,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   reviewedBaseSha?: string
   baseRef?: string
   prNumber: number
-  findings: readonly ReviewFindingProposal[]
+  /** `id` keeps the first fingerprint of a finding that came back with other words. */
+  findings: readonly IdentifiedFinding[]
   worth?: ReviewWorthTier
   value?: number
   valueSignals?: ReviewValueSignals
@@ -188,7 +195,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   policyUrl?: string
   disclosure?: string
   commands?: readonly string[]
-  previousFixedSummaries?: readonly string[]
+  /** Earlier problems that are no longer open, with the reason. */
+  closedProblems?: readonly StoredProblem[]
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
@@ -331,21 +339,25 @@ export function findingLocation(
   return `[\`${label}\`](https://github.com/${repository}/blob/${headSha}/${encodedPath}${hasLine ? `#L${line}` : ''})`
 }
 
-/** Extracts numbered blocking finding summaries from a prior canonical overview comment. */
-export function extractBlockingSummaries(overviewBody: string): string[] {
-  const stored = readResultMarker(overviewBody)
-  if (stored)
-    return stored.problems.filter(problem => problem.state === 'open' && isBlockingFinding(problem)).map(problem => problem.summary)
-  const summaries: string[] = []
-  for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
-    const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/.exec(line)
-    if (match?.[1]) {
-      const cleaned = match[1].trim()
-      if (cleaned.length > 0 && !summaries.includes(cleaned))
-        summaries.push(cleaned)
+/** The problems that a release before the stored result listed, with the same ids as its threads and checkboxes. */
+function readVisibleProblems(overviewBody: string): StoredProblem[] {
+  const problems: StoredProblem[] = []
+  const lines = overviewBody.split(/\r?\n/)
+  for (const [index, line] of lines.entries()) {
+    const blocking = VISIBLE_BLOCKER_REGEX.exec(line)
+    const row = blocking ?? VISIBLE_FOLLOW_UP_REGEX.exec(line)
+    if (!row?.groups)
+      continue
+    const { summary = '', severity, confidence } = row.groups
+    const link = FINDING_LINK_REGEX.exec(blocking ? lines[index + 1] ?? '' : line)
+    const finding = {
+      summary: cleanFindingSummary(link && !blocking ? summary.slice(0, summary.lastIndexOf(' · [`')) : summary),
+      ...(link?.[1] ? { path: decodeURIComponent(link[1]) } : {}),
+      ...(link?.[2] ? { line: Number(link[2]) } : {}),
     }
+    problems.push({ id: findingFingerprint(finding), severity: severity as StoredProblem['severity'], confidence: Number(confidence), ...finding, state: 'open' })
   }
-  return summaries
+  return problems
 }
 
 /** Stable 64-char sha256 fingerprint across line-number shifts. */
@@ -681,8 +693,10 @@ export function readReviewResult(overviewBody: string): ReviewResult | undefined
   if (stored)
     return stored
   const review = resultFromWords(extractStatusHeadline(overviewBody))
-  if (!review || isFinished(review))
-    return review
+  if (!review)
+    return
+  if (isFinished(review))
+    return { ...review, problems: readVisibleProblems(overviewBody) }
   const previous = resultFromWords(PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim())
   return previous && isFinished(previous) ? { ...review, previous } : review
 }
@@ -830,7 +844,7 @@ function formatFindingBadge(finding: Pick<ReviewFindingProposal, 'severity' | 'c
   return `\`${finding.severity} · ${sanitizeConfidence(finding.confidence)}%\``
 }
 
-function sortFindings(findings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] {
+function sortFindings(findings: readonly IdentifiedFinding[]): IdentifiedFinding[] {
   return sortReviewFindings(
     findings.map(finding => ({
       finding,
@@ -870,7 +884,7 @@ function formatBlockingRow(
 }
 
 interface FollowUpEntry {
-  finding: ReviewFindingProposal
+  finding: IdentifiedFinding
   head: string
   detail: string
   controls: readonly string[]
@@ -888,7 +902,7 @@ function formatFollowUpEntryLines(entry: FollowUpEntry): string[] {
 function buildFollowUpSection(
   repository: string | undefined,
   headSha: string | undefined,
-  listed: readonly ReviewFindingProposal[],
+  listed: readonly IdentifiedFinding[],
   hiddenCount: number,
   baseRef: string | undefined,
   budget: number,
@@ -903,7 +917,7 @@ function buildFollowUpSection(
     const head = `- ${formatFindingBadge(finding)} ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
-    const fp = findingFingerprint(finding)
+    const fp = problemId(finding)
     const controls = showControls
       ? [
           `  ${formatActionCheckbox({ kind: 'fix', fingerprint: fp }, 'Fix')}`,
@@ -1219,7 +1233,7 @@ export type ReviewVerdict = 'ready' | 'review' | 'delicate' | 'blocked' | 'dismi
 export function canonicalReview(input: CanonicalReviewInput) {
   const dismissed = input.dismissedFingerprints
   const activeFindings = dismissed && dismissed.size > 0
-    ? input.findings.filter(f => !dismissed.has(findingFingerprint(f)))
+    ? input.findings.filter(f => !dismissed.has(problemId(f)))
     : input.findings
   const blocking = sortFindings(activeFindings.filter(isBlockingFinding))
   const nonBlocking = activeFindings.filter(f => !isBlockingFinding(f))
@@ -1310,14 +1324,17 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
-      problems: [...blocking, ...listedFollowUps].map(storedProblem),
+      problems: [...[...blocking, ...listedFollowUps].map(storedProblem), ...(input.closedProblems ?? [])],
     }),
   ]
 
-  const previousLines = (input.previousFixedSummaries ?? [])
-    .map(cleanFindingSummary)
-    .filter(summary => summary.length > 0)
-    .map(summary => `- Previous blocker · ${summary}`)
+  // A problem that was fixed on an earlier commit has had its line already.
+  const closed = (input.closedProblems ?? []).filter(problem => problem.state !== 'fixed' || problem.commit === input.headSha)
+  const previousLines = closed
+    .slice(0, MAX_CLOSED_LINES)
+    .map(problem => `- ${problem.state === 'fixed' ? 'Fixed' : 'Not raised again'} · ${cleanFindingSummary(problem.summary)}`)
+  if (closed.length > MAX_CLOSED_LINES)
+    previousLines.push(`- ${closed.length - MAX_CLOSED_LINES} more from earlier reviews`)
 
   const commitRef = commitLink(input.repository, input.headSha)
   const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
@@ -1396,11 +1413,15 @@ export function canonicalReview(input: CanonicalReviewInput) {
   return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
 }
 
-function storedProblem(finding: ReviewFindingProposal): StoredProblem {
+function problemId(finding: IdentifiedFinding): string {
+  return finding.id ?? findingFingerprint(finding)
+}
+
+function storedProblem(finding: IdentifiedFinding): StoredProblem {
   const why = cleanLine(finding.proof)
   const fix = finding.fix ? cleanFindingAction(finding.fix) : ''
   return {
-    id: findingFingerprint(finding),
+    id: problemId(finding),
     severity: finding.severity,
     confidence: sanitizeConfidence(finding.confidence),
     summary: cleanFindingSummary(finding.summary),
@@ -1483,10 +1504,10 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
 
 /** Renders one inline review thread card beside the code. */
 export function renderInlineFindingComment(
-  finding: ReviewFindingProposal,
+  finding: IdentifiedFinding,
   options: InlineFindingRenderOptions = {},
 ): string {
-  const fingerprint = findingFingerprint(finding)
+  const fingerprint = problemId(finding)
   const summary = cleanFindingSummary(finding.summary)
   const blocking = isBlockingFinding(finding)
   const detail = `${formatFindingBadge(finding)} · ${blocking ? 'blocks merge' : 'does not block merge'}`
