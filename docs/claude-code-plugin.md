@@ -1,0 +1,68 @@
+# Claude Code plugin
+
+Ask what is left before you merge. The plugin checks every review comment on a pull request against its newest commit.
+
+```text
+/pulldemon:left 123
+```
+
+It reads the comments from people and from any review bot. A reply that says "fixed" does not count as proof.
+It works by itself. You do not need the rest of Pulldemon.
+
+## Install it
+
+You need [Claude Code](https://claude.com/claude-code), Git, Node.js 20 or later, and the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
+
+```bash
+claude plugin marketplace add harlan-zw/pulld
+claude plugin install pulldemon@pulldemon
+```
+
+Then start a new Claude Code session.
+
+## Use it
+
+| Type this | To check |
+| --- | --- |
+| `/pulldemon:left` | The pull request of your current branch |
+| `/pulldemon:left 123` | Pull request 123 of this repository |
+| `/pulldemon:left https://github.com/owner/repo/pull/123` | Any pull request that you can read |
+
+## Read the answer
+
+Each problem gets one of three answers.
+
+| Answer | Meaning |
+| --- | --- |
+| **Still there** | It can still happen at the newest commit |
+| **Cannot tell** | The code alone does not settle it |
+| **Gone** | The code changed, and the answer names the line that stops the problem |
+
+This is a real answer, shortened, for [an earlier commit of unjs/unhead #1146](https://github.com/unjs/unhead/pull/1146). Someone had marked the second problem as fixed.
+
+> **4 still there, 1 gone**
+>
+> **Still there**
+>
+> 1. `patchBoundary.ts:2` A comment closed by `--!>` or `<!-->` is never seen as closed. Line 50 only clears on `-->`, so all later patches and body tags can be dropped.
+> 2. `server.ts:556` A patch can still land inside an SVG `title` attribute value. Quotes are escaped, but with a nonce, `nonce="…"` (line 134) ends the app's value and breaks its markup.
+>
+> **Gone**
+>
+> - `patchBoundary.ts:23` A large split script stopped all later updates. The cap was removed, and an 11-character tail now finds `</script>`.
+
+It can be wrong. Read the line that it names before you merge something that matters.
+
+## What it does with your code
+
+- It only reads. It posts nothing, changes no files and never runs your project.
+- It uses your own GitHub login and your own Claude Code, and counts toward your Claude limits.
+- It sends us nothing.
+- If your checkout does not have the newest commit, it keeps a copy in your temporary folder.
+
+## Update or remove it
+
+```bash
+claude plugin update pulldemon@pulldemon
+claude plugin uninstall pulldemon@pulldemon
+```

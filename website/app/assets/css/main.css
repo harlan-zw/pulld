@@ -61,6 +61,12 @@ body {
   outline-offset: 2px;
 }
 
+/* Code must show the characters that a person types, such as `-->`. */
+code,
+pre {
+  font-variant-ligatures: none;
+}
+
 @layer components {
   .pulld-wrap {
     max-width: 82rem;
@@ -269,6 +275,10 @@ body {
     border-radius: 12px;
     background-color: var(--color-chalk-card);
     padding: 16px 20px;
+  }
+
+  .pulld-prose blockquote > * + * {
+    margin-top: 0.7em;
   }
 
   .pulld-cli-dock {

@@ -6,7 +6,7 @@ Pulldemon is made by [Harlan Wilton](https://harlanzw.com). Here, "we" means him
 
 ## When you use the program
 
-`npx pulldemon review` sends us nothing. It has no usage tracking.
+`npx pulldemon review` and the Claude Code plugin send us nothing. They have no usage tracking.
 Your AI provider receives your change under your own account and its terms.
 [Where your code goes](/docs/where-your-code-goes/) lists what each party receives.
 
