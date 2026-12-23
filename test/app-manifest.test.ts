@@ -8,6 +8,7 @@ import {
   buildGitHubAppManifestActionUrl,
   filterVisibleDriverStatuses,
   formatAppCreateTextOutput,
+  formatDoctorReport,
   probeRelayWebhookReadiness,
   renderAppManifestFormHtml,
   runDoctor,
@@ -414,7 +415,7 @@ describe('pulld doctor and agy visibility filtering', () => {
       nodeVersion: '24.2.0',
       drivers: [
         stubDriver('claude', true, 'Signed in'),
-        stubDriver('codex', false, 'Missing'),
+        stubDriver('codex', true, 'Signed in'),
         stubDriver('agy', false, 'Missing'),
         stubDriver('opencode', false, 'Missing'),
       ],
@@ -422,6 +423,7 @@ describe('pulld doctor and agy visibility filtering', () => {
       fetch: async () => new Response(JSON.stringify({ ok: true, connectedWorkers: 1, activeJobs: 0 }), { status: 200 }),
     })
     expect(passing.ok).toBe(true)
+    expect(formatDoctorReport(passing)).toMatch(/codex .*\n +The background service does not use it for reviews/)
     expect(passing.checks.every(c => c.status === 'pass')).toBe(true)
     expect(passing.drivers.map(d => d.kind)).toEqual(['claude', 'codex', 'opencode'])
 
