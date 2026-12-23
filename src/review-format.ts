@@ -79,6 +79,8 @@ const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
 export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
+/** Shown once, when the release that reviewed is too old to check earlier problems. */
+export const UPDATE_HINT = 'Update Pulldemon where your reviews run, and it checks this again.'
 const MAX_CLOSED_LINES = 10
 const CLOSED_LABELS = { 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' } as const
 const SECTION_OVERHEAD = 400
@@ -301,7 +303,7 @@ function cleanFindingAction(value: string): string {
 }
 
 /** Escapes Markdown block openers so continuation lines stay inside their list item. */
-function escapeBlockStart(text: string): string {
+export function escapeBlockStart(text: string): string {
   return text
     .replace(/^(\d{1,9})([.)]\s)/, '$1\\$2')
     .replace(/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|`{3}|~{3}|<[a-z/!?])/i, '\\$&')
@@ -1405,7 +1407,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
-    ...(input.suggestUpdate ? ['Update Pulldemon where your reviews run. Then it checks earlier problems on each new commit.', ''] : []),
+    ...(input.suggestUpdate ? [UPDATE_HINT, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...(input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),

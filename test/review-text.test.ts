@@ -1,0 +1,80 @@
+import type { ReviewFindingProposal } from '../src/protocol.ts'
+import { describe, expect, it } from 'vitest'
+import { agentName, renderReview, reviewOutcome } from '../src/core/render.ts'
+import { GITHUB_BODY_LIMIT } from '../src/review-format.ts'
+import { lintReviewText } from './fixtures/comment-lint.ts'
+import { commentStates } from './fixtures/comment-states.ts'
+
+const problem: ReviewFindingProposal = { summary: 'The token reaches the log', proof: 'login() passes it on.', severity: 'high', confidence: 95, path: 'src/login.ts', line: 4 }
+const empty = { repository: 'acme/app', headSha: 'a'.repeat(40), problems: [], possible: [], notes: [], files: 3 }
+
+describe('the review comment', () => {
+  it.each(Object.entries(commentStates))('%s follows the wording rules', async (name, text) => {
+    expect(lintReviewText(text, 'comment')).toEqual([])
+    await expect(`${text}\n`).toMatchFileSnapshot(`./fixtures/comments/${name}.md`)
+  })
+
+  it('finds every rule that the old text breaks', () => {
+    expect(lintReviewText('🟠 **Blocked** · 1 issue to fix before merge · V58\n\nNeeds human review: `ci.yml` is a protected path.', 'comment')).toHaveLength(4)
+  })
+
+  it('starts with the label when it comes from a person\'s own account', () => {
+    expect(commentStates['own-account']).toMatch(/^<sub>Automated review by /)
+    expect(commentStates['one-problem']).toMatch(/^🔴/u)
+  })
+
+  it('removes the name, the mark and the link for a paid key, and nothing else', () => {
+    const paid = commentStates['paid-key']!
+    expect(paid).not.toMatch(/pulld\.dev|Pulldemon/)
+    expect(paid).toContain('<sub>Automated review with Codex · [logs]')
+  })
+
+  it('never says that a problem is fixed without a check', () => {
+    for (const [name, text] of Object.entries(commentStates)) {
+      if (!name.startsWith('fixed'))
+        expect(text.replace('could not tell if this is fixed', '')).not.toMatch(/\bfixed\b/i)
+    }
+  })
+
+  it('shows every finding, whatever the result is', () => {
+    const possible = { ...problem, summary: 'The retry may never stop', confidence: 65 }
+    const note = { ...problem, summary: 'The helper has no test', severity: 'medium' as const, confidence: 80 }
+    const read = { path: '.github/workflows/ci.yml', line: 3, reason: 'It publishes from CI.' }
+    const all = renderReview({ ...empty, problems: [problem], possible: [possible], notes: [note], read }, '')
+    expect(all).toContain('2 optional notes')
+    expect(all).toContain('The retry may never stop.')
+    expect(all).toContain('The helper has no test.')
+    expect(renderReview({ ...empty, possible: [possible], read }, '')).toContain('Please also read [`ci.yml`](https://github.com/acme/app/blob/')
+  })
+
+  it('fits GitHub\'s limit and says what it left out', () => {
+    const many = Array.from({ length: 100 }, (_, index) => ({ ...problem, summary: `Problem ${index} ${'word '.repeat(35)}`, proof: 'It breaks. '.repeat(60), fix: 'Change it. '.repeat(60) }))
+    const text = renderReview({ ...empty, problems: many, notes: many.map(finding => ({ ...finding, severity: 'medium' as const })) }, 'label', { room: 20_000 })
+    expect(text.length).toBeLessThanOrEqual(20_000)
+    expect(text).toContain('**Fix 100 problems before you merge.**')
+    expect(text).toMatch(/\d+ more problems did not fit here\./)
+    expect(renderReview({ ...empty, problems: many }, 'label').length).toBeLessThanOrEqual(GITHUB_BODY_LIMIT)
+  })
+
+  it.each([
+    ['clear', {}],
+    ['clear', { checksFailed: true }],
+    ['look', { possible: [problem] }],
+    ['look', { doubt: 'It exists already.' }],
+    ['partial', { partial: { reason: 'Too large' } }],
+    ['problems', { partial: { reason: 'Too large' }, problems: [problem] }],
+  ] as const)('reports %s', (outcome, extra) => {
+    expect(reviewOutcome({ ...empty, ...extra })).toBe(outcome)
+  })
+
+  it.each([
+    ['claude', 'claude-opus-5-5', 'Claude Opus 5.5'],
+    ['claude', 'claude-sonnet-5-20261001', 'Claude Sonnet 5'],
+    ['claude', undefined, 'Claude'],
+    ['codex', 'gpt-6.2-sol', 'Codex'],
+    ['agy', undefined, 'Antigravity'],
+    ['http', 'qwen3', 'qwen3'],
+  ])('names %s with %s as people do', (backend, model, name) => {
+    expect(agentName(backend, model)).toBe(name)
+  })
+})
