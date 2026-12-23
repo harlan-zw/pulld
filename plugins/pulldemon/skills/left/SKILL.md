@@ -2,6 +2,7 @@
 description: Checks every problem that reviewers raised on a GitHub pull request against its newest commit, and says what is left. Use when someone asks what is left before they merge, which review comments are still open, or if review feedback was really fixed.
 argument-hint: "[pull request number or link]"
 allowed-tools: Bash(node "${CLAUDE_SKILL_DIR}/pr.mjs" *)
+effort: high
 disallowed-tools: Edit Write NotebookEdit WebFetch WebSearch Agent
 ---
 
@@ -60,8 +61,8 @@ These never prove that a problem is gone: a resolved thread, a reply or check ma
 Before you write "gone", try to break it:
 
 1. Follow the reviewer's example through the new code.
-2. Check the whole request, not only the example. If the comment asks for more than the example shows, test that too.
-3. Try the next closest case that the same fault would hit.
+2. Reviewers often show one example and ask for a wider rule. Read the comment again and test the wider rule.
+3. When the fix matches text, such as a regular expression, it often covers only the example. Name an input that it must refuse and still accepts. Look hard for one.
 
 If one still fails, the problem is still there. If you want to add "but", "though" or "only" to a "gone", it is not gone.
 
@@ -92,7 +93,8 @@ Print this and nothing else. No introduction, no table, no score, no percentage.
 - Put the most harmful first. Add "(optional)" when the reviewer called it a nitpick, or when it is only style.
 - Leave out a heading that has nothing under it, and a count that is zero. When every problem is gone, start with `**Nothing left, 5 gone**`.
 - Under the first line, add a line only when one of these is true: no review has read the newest commit, so say how many commits behind the last one is; or the person has work that is not pushed.
-- **Next** is one action: the fix that matters most, or what to check by hand. If nothing is left, name what still blocks a merge, such as a failing check, a conflict, or a newest commit that nobody reviewed. If the pull request has merged, suggest a follow-up.
+- **Next** is one action: the fix that matters most, or what to check by hand. If nothing is left, name what still blocks a merge, such as a failing check, a conflict, or a newest commit that nobody reviewed. If the pull request has merged, say so, and suggest a follow-up only for a problem that is left.
+- Do not name reviewers. Do not list extra checks of your own as problems.
 
 When there is nothing to list, print two lines:
 

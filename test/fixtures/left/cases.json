@@ -29,7 +29,7 @@
           "problem": "The editor stays broken after the stylesheet is renamed",
           "proof": "plugins/theme-editor.ts:70 and 146 drop a path that no longer exists",
           "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399881",
-          "find": "renam"
+          "find": "renam|theme-editor\\.ts:7\\d"
         },
         {
           "answer": "gone",
@@ -37,7 +37,7 @@
           "problem": "A failed write crashes the panel instead of showing the reason",
           "proof": "plugins/theme-editor.ts:34 always sends a reason",
           "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399898",
-          "find": "fail\\(|error (?:response|answer)|failed (?:file )?write|write fail|crash"
+          "find": "fail\\(|error (?:response|answer)|write fail|crash|theme-editor\\.ts:3\\d"
         },
         {
           "answer": "gone",
@@ -101,7 +101,7 @@
           "problem": "An import inside a block counts as a real link",
           "proof": "stylesheet.ts:14 accepts any line that starts with the import, also inside @media. Fixed in b049ccd4",
           "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915400030",
-          "find": "nested|block|@media|top-level|string"
+          "find": "nested|@media|top-level|stylesheet\\.ts:(?:1[34]|2[4-7])\\b"
         },
         {
           "answer": "gone",
@@ -221,7 +221,7 @@
           "problem": "Four spaces do not always nest a list item",
           "proof": "3.lists-and-tables.md:74",
           "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214918",
-          "find": "indent|nest|four spaces|marker"
+          "find": "indent|nest|four spaces|lists-and-tables"
         },
         {
           "answer": "gone",

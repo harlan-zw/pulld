@@ -64,7 +64,7 @@ function read(text: string): { answer: Answer, text: string }[] {
 }
 
 function score(): void {
-  const totals = { wrongGone: 0, stillThere: 0, saidFixed: 0, wrongSaidFixed: 0, foundGone: 0, gone: 0, unsure: 0, missing: 0 }
+  const totals = { wrongGone: 0, stillThere: 0, saidFixed: 0, wrongSaidFixed: 0, foundGone: 0, gone: 0, unsure: 0, look: 0 }
   for (const file of readdirSync(folder).filter(name => name.endsWith('.md'))) {
     const pull = pulls.find(item => file.startsWith(`${item.id}.`))
     if (!pull)
@@ -74,8 +74,8 @@ function score(): void {
       const found = [...new Set(items.filter(item => new RegExp(known.find, 'i').test(item.text)).map(item => item.answer))]
       const report = (what: string) => process.stdout.write(`${what}: ${file} · ${known.problem}\n  right answer: ${known.answer}. ${known.proof}\n  ${known.link}\n`)
       if (!found.length) {
-        totals.missing++
-        report('NOT FOUND')
+        totals.look++
+        report('NOT FOUND, READ THE ANSWER')
         continue
       }
       if (known.answer === 'either')
@@ -104,7 +104,7 @@ function score(): void {
       }
     }
   }
-  process.stdout.write(`\nWrong "gone": ${totals.wrongGone} of ${totals.stillThere} problems that were still there (${totals.wrongSaidFixed} of ${totals.saidFixed} where someone said fixed).\nRight "gone": ${totals.foundGone} of ${totals.gone}. Said "cannot tell" for ${totals.unsure} that were still there. Not found: ${totals.missing}.\n`)
+  process.stdout.write(`\nWrong "gone": ${totals.wrongGone} of ${totals.stillThere} problems that were still there (${totals.wrongSaidFixed} of ${totals.saidFixed} where someone said fixed).\nRight "gone": ${totals.foundGone} of ${totals.gone}. Said "cannot tell" for ${totals.unsure} that were still there.${totals.look ? ` ${totals.look} need a person to read the answer, so these totals are not final.` : ''}\n`)
 }
 
 const [command, target] = process.argv.slice(2)
