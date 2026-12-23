@@ -22,7 +22,7 @@ Use Node.js 24+ and a Git checkout with changes.
 Install Bubblewrap on Linux or use Seatbelt on macOS.
 You can review a local change without GitHub, a daemon or a relay.
 
-On Linux, you can use the Claude Code login that you already have. You need no API key.
+On Linux and macOS, you can use the Claude Code login that you already have. You need no API key.
 
 ```bash
 claude auth login
@@ -31,8 +31,36 @@ npx pulldemon review
 
 Skip the first command if you are signed in. The review counts toward the limits of your Claude plan.
 Pulldemon finds Claude Code from its own installer, npm, nvm or fnm.
-Only the login file enters the sandbox, and the reviewer's tools cannot read it.
+The reviewer's tools cannot read the login.
 Read [how Pulldemon handles your login](../../COMPLIANCE.md#your-own-claude-login-in-a-local-review) before you use it.
+
+### On a Mac
+
+We have tested a Claude login on macOS 15 and 26 with a made-up login. Nobody has confirmed a real one yet.
+Run this one command. It asks Claude Code for your login inside the sandbox, and it does not use your plan.
+
+```bash
+npx pulldemon doctor
+```
+
+Then [tell us what it says](https://github.com/harlan-zw/pulld/issues). The output holds no login.
+
+Over SSH, macOS keeps your Keychain locked. Run `security unlock-keychain` first.
+You can also use a token. Claude Code makes it and does not save it. It lasts one year.
+
+```bash
+claude setup-token
+export CLAUDE_CODE_OAUTH_TOKEN=<your token>
+```
+
+With a token, the sandbox does not open your Keychain at all.
+
+### On Windows
+
+Pulldemon does not run on Windows itself. Use WSL2, and install Node.js, Git, Bubblewrap and Claude Code inside it.
+We have tested Ubuntu 24.04 in WSL2 with a made-up login. We have not tested a real login, or a repository under `/mnt/c`.
+
+### With a local model or an API key
 
 For a local model, start Ollama and use the name of an installed model.
 
@@ -42,7 +70,7 @@ export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
 For sandboxed Codex or OpenCode, install the CLI and set a local provider key such as `OPENAI_API_KEY`.
-Their CLI logins alone won't work yet. On a Mac, a Claude login won't work yet either.
+Their CLI logins alone won't work yet.
 
 For Codex, `CODEX_API_KEY` takes precedence over `OPENAI_API_KEY`.
 `doctor` checks the CLI and local configuration. The first review checks provider access.
