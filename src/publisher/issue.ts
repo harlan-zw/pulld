@@ -27,7 +27,7 @@ export async function publishComment(
   signal?: AbortSignal,
 ): Promise<Result<PublishedOutput, TaskFailure>> {
   const { options, repoPath, marker, github } = ctx
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment', repository: ctx.options.repository })
   const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
   if (marker) {
     const trustOptions = await ctx.resolveTrustOptions(signal)
@@ -106,7 +106,7 @@ export async function publishCreateIssue(
 ): Promise<Result<PublishedOutput, TaskFailure>> {
   const { options, repoPath, marker, github } = ctx
   const safeTitle = neutralizeGitHubTitle(proposal.title)
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment', repository: ctx.options.repository })
   const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
   if (marker) {
     const trustOptions = await ctx.resolveTrustOptions(signal)
@@ -164,6 +164,7 @@ export async function publishUpsertIssue(
   const safeTitle = neutralizeGitHubTitle(proposal.title)
   const safeBody = neutralizeGitHubMarkdown(proposal.body, {
     mode: 'comment',
+    repository: ctx.options.repository,
     preserveHtmlCommentPatterns: SAFE_UPSERT_ISSUE_MARKERS,
   })
   const body = decorateBody(safeBody, [stateMarker, marker], options.identity?.disclosure)
@@ -326,9 +327,9 @@ export async function publishTriageIssue(
     ...(proposal.duplicateOf !== undefined ? { duplicateOf: proposal.duplicateOf } : {}),
     ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
     ...(proposal.ease !== undefined ? { ease: proposal.ease } : {}),
-    ...(proposal.summary !== undefined ? { summary: neutralizeGitHubMarkdown(proposal.summary, { mode: 'comment' }) } : {}),
-    ...(proposal.questions !== undefined ? { questions: proposal.questions.map(q => neutralizeGitHubMarkdown(q, { mode: 'pr-body' })) } : {}),
-    ...(proposal.plan !== undefined ? { plan: neutralizeGitHubMarkdown(proposal.plan, { mode: 'comment' }) } : {}),
+    ...(proposal.summary !== undefined ? { summary: neutralizeGitHubMarkdown(proposal.summary, { mode: 'comment', repository: ctx.options.repository }) } : {}),
+    ...(proposal.questions !== undefined ? { questions: proposal.questions.map(q => neutralizeGitHubMarkdown(q, { mode: 'pr-body', repository: ctx.options.repository })) } : {}),
+    ...(proposal.plan !== undefined ? { plan: neutralizeGitHubMarkdown(proposal.plan, { mode: 'comment', repository: ctx.options.repository }) } : {}),
     ...(effectiveOutcome === 'ready' && proposal.showImplementCheckbox !== undefined ? { showImplementCheckbox: proposal.showImplementCheckbox } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),

@@ -4,22 +4,97 @@
 
 name: Deploy Relay
 
+# The src/ files are every file that the relay bundle holds. `pnpm relay:files` writes them, and test/relay-files.test.ts checks them.
 on:
   pull_request:
     paths:
       - 'relay/**'
-      - src/protocol.ts
-      - src/types.ts
+      - src/advisory/index.ts
+      - src/agent-files.ts
+      - src/core/result.ts
+      - src/credential-path.ts
+      - src/finding-scope.ts
+      - src/github-auth.ts
+      - src/github-commands.ts
+      - src/github.ts
+      - src/interactive-controls.ts
+      - src/license.ts
+      - src/local-origin.ts
+      - src/manifest-guard.ts
+      - src/markdown-neutralize.ts
       - src/model-tier.ts
+      - src/outcomes.ts
+      - src/output-format.ts
+      - src/outside-authors.ts
+      - src/partial-review.ts
+      - src/pr-conformance.ts
+      - src/presets/classifier.ts
+      - src/presets/merge-risk.ts
+      - src/presets/policy.ts
+      - src/presets/scoring.ts
+      - src/presets/security.ts
+      - src/private-key.ts
+      - src/profile.ts
+      - src/proposal-payload.ts
+      - src/protocol.ts
+      - src/publisher/issue.ts
+      - src/publisher/patch.ts
+      - src/publisher/review.ts
+      - src/publisher/types.ts
+      - src/repo-policy.ts
+      - src/review-answer.ts
+      - src/review-context.ts
+      - src/review-findings.ts
+      - src/review-format.ts
+      - src/scrubber.ts
+      - src/trust.ts
+      - src/types.ts
       - scripts/promote-public-relay.ts
       - .github/workflows/deploy-relay.yml
   push:
     branches: [main]
     paths:
       - 'relay/**'
-      - src/protocol.ts
-      - src/types.ts
+      - src/advisory/index.ts
+      - src/agent-files.ts
+      - src/core/result.ts
+      - src/credential-path.ts
+      - src/finding-scope.ts
+      - src/github-auth.ts
+      - src/github-commands.ts
+      - src/github.ts
+      - src/interactive-controls.ts
+      - src/license.ts
+      - src/local-origin.ts
+      - src/manifest-guard.ts
+      - src/markdown-neutralize.ts
       - src/model-tier.ts
+      - src/outcomes.ts
+      - src/output-format.ts
+      - src/outside-authors.ts
+      - src/partial-review.ts
+      - src/pr-conformance.ts
+      - src/presets/classifier.ts
+      - src/presets/merge-risk.ts
+      - src/presets/policy.ts
+      - src/presets/scoring.ts
+      - src/presets/security.ts
+      - src/private-key.ts
+      - src/profile.ts
+      - src/proposal-payload.ts
+      - src/protocol.ts
+      - src/publisher/issue.ts
+      - src/publisher/patch.ts
+      - src/publisher/review.ts
+      - src/publisher/types.ts
+      - src/repo-policy.ts
+      - src/review-answer.ts
+      - src/review-context.ts
+      - src/review-findings.ts
+      - src/review-format.ts
+      - src/scrubber.ts
+      - src/trust.ts
+      - src/types.ts
       - .github/workflows/deploy-relay.yml
   workflow_dispatch:
     inputs:

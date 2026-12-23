@@ -25,12 +25,14 @@ If the user requests a preview only, skip the CLI.
 
 ## Run Pulldemon
 
-Use Node.js 24+ and Bubblewrap on Linux or Seatbelt on macOS.
+Use Node.js 24+. On Linux, also use Bubblewrap.
+On a Mac, use Pulldemon 0.29.0 or later. Codex and Antigravity do not work there.
 Check readiness with `npx pulldemon doctor --json`.
 Inspect the `node`, `drivers` and `sandbox` checks. A local review needs no relay.
 
 If setup is missing, explain the first remedy and offer a chat preview.
 If the user already requested that fallback, proceed directly.
+From 0.29.0, Claude Code can use the login that the user already has. The review counts toward their plan limits.
 Sandboxed Codex and OpenCode need a local provider key.
 From 0.28.1, OpenCode also needs a model in `PULLD_OPENCODE_MODEL`, such as `openai/gpt-5.5`. Never request credentials in chat.
 

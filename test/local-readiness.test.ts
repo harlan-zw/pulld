@@ -40,7 +40,7 @@ describe('first local review', () => {
   it('does not report a host-only OpenCode install as ready for local review', async () => {
     const { cwd, env } = await fixture()
     await writeFile(join(cwd, 'opencode'), '#!/bin/sh\necho opencode\n', { mode: 0o755 })
-    const doctor = await runDoctor({ env, checkSandbox })
+    const doctor = await runDoctor({ env, checkSandbox, platform: 'linux' })
     expect(doctor.ok).toBe(false)
     expect(doctor.drivers.some(driver => driver.id === 'http')).toBe(false)
     expect(doctor.checks.find(c => c.id === 'drivers')?.remedy).toContain('OPENAI_API_KEY')
@@ -166,15 +166,48 @@ describe('first local review', () => {
     expect(review).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('Invalid YAML') } })
   })
 
+  it.each(['codex', undefined] as const)('explains on a Mac why an installed Codex with a key cannot review, and names what can (asked for: %s)', async (driver) => {
+    const { env, ...options } = await fixture()
+    await writeFile(join(options.cwd, 'codex'), '#!/bin/sh\necho codex\n', { mode: 0o755 })
+    const withKey = { ...env, OPENAI_API_KEY: 'a key that would work on Linux' }
+    const doctor = await runDoctor({ env: withKey, platform: 'darwin', checkSandbox })
+    const review = await runLocalReview({ ...options, env: withKey, ...(driver ? { driver } : {}), platform: 'darwin', probeSandbox: () => true })
+    if (review._tag === 'Ok')
+      throw new Error('This review must not start.')
+    const { message } = review.error
+    const reason = 'Pulldemon cannot review with Codex on a Mac yet, because macOS lets an agent with a shell read secrets'
+    expect(doctor.drivers.find(status => status.kind === 'codex')).toMatchObject({ ready: false, detail: expect.stringContaining(reason) })
+    if (driver)
+      expect(message).toContain(reason)
+    // Nobody can fix this, so the next step must be another agent.
+    const drivers = doctor.checks.find(check => check.id === 'drivers')
+    expect(`${message}${drivers?.remedy}`).not.toContain('Fix that')
+    expect(drivers).toMatchObject({ status: 'fail', remedy: expect.stringMatching(/OpenCode.*review --driver http/) })
+    for (const kind of ['http', 'opencode'])
+      expect(message).toContain(`review --driver ${kind}`)
+    expect(message).not.toContain('--driver codex')
+  })
+
+  it.each(['linux', 'darwin'] as const)('does not send you to a login that it refuses (%s)', async (platform) => {
+    const { env } = await fixture()
+    const remedy = async (extra: NodeJS.ProcessEnv) => (await runDoctor({ env: { ...env, ...extra }, platform, checkSandbox })).checks.find(check => check.id === 'drivers')?.remedy
+    // A CI job may never use a person's own login.
+    expect(await remedy({ CI: 'true' })).toMatch(/^Configure .*OpenCode with OPENAI_API_KEY.*, or select a local model/)
+    if (platform === 'linux')
+      expect(await remedy({})).toMatch(/^Sign in to Claude Code, configure /)
+  })
+
   it('uses Seatbelt for a macOS review if the native probe succeeds', async () => {
     const options = await fixture()
     let command: string | undefined
     const review = await runLocalReview({
       ...options,
       platform: 'darwin',
-      probeSandbox: binary => binary === 'sandbox-exec',
+      probeSandbox: binary => binary === '/usr/bin/sandbox-exec',
       drivers: [{
         ...readyDriver,
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
         run: async (ctx) => {
           command = ctx.sandbox.wrapCommand?.('codex', [], {})?.command
           return { _tag: 'Ok', value: { finalText: '', proposals: [{
@@ -189,7 +222,7 @@ describe('first local review', () => {
       }],
     })
     expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
-    expect(command).toBe('sandbox-exec')
+    expect(command).toBe('/usr/bin/sandbox-exec')
   })
 
   it.each([

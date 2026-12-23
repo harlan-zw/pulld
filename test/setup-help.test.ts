@@ -1,12 +1,13 @@
-import type { SetupProblem } from '../src/setup-help.ts'
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
+import { setTimeout } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { runLocalReview } from '../src/index.ts'
-import { checkClaude, explainMissingSandbox } from '../src/setup-help.ts'
+import { runDoctor, runLocalReview } from '../src/index.ts'
+import { checkClaude } from '../src/setup-help.ts'
 
 const dirs: string[] = []
 
@@ -51,6 +52,7 @@ describe('why Claude Code is not ready', () => {
   it.each<[string, string, string, string]>([
     ['signed out', script('echo \'{"loggedIn":false}\'; exit 1'), 'Claude Code is not signed in.', 'claude auth login'],
     ['too old', script('echo "error: unknown option \'--json\'" >&2; exit 1'), 'Your Claude Code is too old to say if you are signed in.', 'claude update'],
+    ['too old for its own review', script('case "$1" in auth) echo \'{"loggedIn":true}\' ;; --help) echo "  --print  Print the answer" ;; *) echo "error: unknown option" >&2; exit 1 ;; esac'), 'Your Claude Code is too old for this review.', 'claude update'],
     ['much older', script('[ "$1" = --version ] && echo "1.0.100 (Claude Code)" && exit 0; exit 1'), 'Your Claude Code is too old to say if you are signed in.', 'claude update'],
     ['confused', script('[ "$1" = --version ] && echo "2.1.352 (Claude Code)" && exit 0; echo hello'), 'Claude Code could not say if you are signed in.', 'claude auth status'],
     ['broken', script('echo "Segmentation fault" >&2; exit 139'), 'Claude Code cannot start. Install it again.', 'curl -fsSL https://claude.ai/install.sh | bash'],
@@ -58,6 +60,29 @@ describe('why Claude Code is not ready', () => {
   ])('says so when it is %s', async (_name, claude, cause, command) => {
     const { refusal } = await machine(claude)
     expect(await refusal()).toBe(`Can't review yet. ${cause}\n\nRun this, then try again:\n  ${command}\n\nNo code was sent. No files changed.`)
+  })
+
+  it('tells doctor too that it is too old for its own review, but lets it run a prompt of the repository', async () => {
+    const { cwd, env, refusal } = await machine(script('case "$1" in auth) echo \'{"loggedIn":true}\' ;; --help) echo "  --print  Print the answer" ;; *) echo "error: unknown option" >&2; exit 1 ;; esac'))
+    const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Claude Code is too old for this review.', remedy: expect.stringContaining('claude update') })
+    await writeFile(join(cwd, '.pulld.yaml'), 'reviewPrompt: Look for slow queries.\n')
+    execFileSync('git', ['-C', cwd, 'add', '.pulld.yaml'])
+    execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, 'commit', '-qm', 'chore: policy', '.pulld.yaml'])
+    expect(await refusal()).not.toContain('too old')
+  })
+
+  it('starts no Claude Code that nobody waits for', async () => {
+    const { home, refusal } = await machine(script('touch "$HOME/started"; echo \'{"loggedIn":true}\''))
+    const driver = {
+      id: 'codex' as const,
+      probe: async () => ({ kind: 'codex' as const, id: 'codex', ready: true }),
+      run: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'done' } }),
+      resume: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'unused' } }),
+    }
+    await refusal({ drivers: [driver] })
+    await setTimeout(300)
+    expect(existsSync(join(home, 'started'))).toBe(false)
   })
 
   it('says so when the program file may not run', async () => {
@@ -91,10 +116,10 @@ describe('why Claude Code is not ready', () => {
     const slow = {
       id: 'claude' as const,
       probe: async () => ({ kind: 'claude' as const, id: 'claude', ready: true }),
-      run: async () => ({ _tag: 'Err' as const, error: { _tag: 'Transient' as const, message: 'Claude turn timed out.' } }),
+      run: async () => ({ _tag: 'Err' as const, error: { _tag: 'Transient' as const, message: 'Claude turn timed out.', outOfTime: true as const } }),
       resume: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'unused' } }),
     }
-    expect(await refusal({ drivers: [slow] })).toBe('The review stopped, because it took longer than 5 minutes.\n\nReview fewer files at a time, or try again:\n  npx pulldemon review --base main\n\nNo files changed.')
+    expect(await refusal({ drivers: [slow] })).toBe('Time ran out after 6 minutes, before Claude Code listed any problem.\n\nTry again, or review a smaller change:\n  npx pulldemon review --base main\n\nNo files changed.')
   })
 
   it('keeps what you typed in the next command', async () => {
@@ -110,39 +135,8 @@ describe('why Claude Code is not ready', () => {
   })
 })
 
-describe('why the sandbox is not ready', () => {
-  const linux = (programs: Record<string, string>, settings: Record<string, string> = {}, files: string[] = []) => explainMissingSandbox('linux', undefined, {
-    find: name => programs[name],
-    readSetting: name => settings[name],
-    exists: file => files.includes(String(file)),
-  })
-
-  it.each([
-    ['apt-get', 'sudo apt install bubblewrap'],
-    ['dnf', 'sudo dnf install bubblewrap'],
-    ['pacman', 'sudo pacman -S bubblewrap'],
-    ['zypper', 'sudo zypper install bubblewrap'],
-    ['apk', 'sudo apk add bubblewrap'],
-  ])('gives the install command for %s', (manager, command) => {
-    expect(linux({ [manager]: `/usr/bin/${manager}` })).toEqual({ detail: 'Bubblewrap is not installed.', command })
-  })
-
-  const restricted = { 'kernel/apparmor_restrict_unprivileged_userns': '1' }
-  it.each<[string, SetupProblem, string]>([
-    ['AppArmor', linux({ bwrap: '/usr/bin/bwrap' }, restricted), '/usr/share/apparmor/extra-profiles/bwrap-userns-restrict'],
-    ['something else, while Ubuntu\'s profile is on', linux({ bwrap: '/usr/bin/bwrap' }, restricted, ['/etc/apparmor.d/bwrap-userns-restrict']), 'bwrap --ro-bind / / true'],
-    ['AppArmor, for a copy that no profile covers', linux({ bwrap: '/opt/bin/bwrap' }, restricted), 'bwrap --ro-bind / / true'],
-    ['a Debian setting', linux({ bwrap: '/usr/bin/bwrap' }, { 'kernel/unprivileged_userns_clone': '0' }), 'sudo sysctl -w kernel.unprivileged_userns_clone=1'],
-    ['a limit of zero', linux({ bwrap: '/usr/bin/bwrap' }, { 'user/max_user_namespaces': '0' }), 'sudo sysctl -w user.max_user_namespaces=15000'],
-    ['something else', linux({ bwrap: '/usr/bin/bwrap' }), 'bwrap --ro-bind / / true'],
-  ])('gives the command when %s blocks it', (_name, problem, command) => {
-    expect(problem.detail).toContain('Bubblewrap is installed')
-    expect(problem.command).toContain(command)
-  })
-
-  it('stops a review with that command', async () => {
-    const { bin, env, refusal } = await machine(null)
-    await writeFile(join(bin, 'pacman'), '', { mode: 0o755 })
-    expect(await refusal({ env: { ...env, PATH: bin }, bwrapAvailable: false })).toMatch(/^Can't review yet\. Bubblewrap is not installed\.\n\nRun this, then try again:\n {2}sudo pacman -S bubblewrap/)
-  })
+it('stops a review without a sandbox, and offers no way around it', async () => {
+  const { bin, env, refusal } = await machine(null)
+  await writeFile(join(bin, 'pacman'), '', { mode: 0o755 })
+  expect(await refusal({ env: { ...env, PATH: bin }, bwrapAvailable: false })).toBe('Can\'t review yet. Bubblewrap is not installed.\n\nRun this, then try again:\n  sudo pacman -S bubblewrap\n\nNo code was sent. No files changed.')
 })

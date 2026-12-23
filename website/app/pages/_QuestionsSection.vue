@@ -2,7 +2,7 @@
 const questions = [
   { q: 'Does it work on private repos?', a: 'Yes. You review your own private pull request from your terminal with your own GitHub login. Pulldemon costs nothing.' },
   { q: 'Can it review every pull request by itself?', a: 'Yes, through GitHub Actions and your machine. Our relay accepts public repos on personal accounts. For private or company repos, you run your own relay.', link: { label: 'Connect GitHub', to: 'https://github.com/harlan-zw/pulld/blob/main/docs/guides/connect-github.md' } },
-  { q: 'Can I use my Claude plan?', a: 'Yes, on Linux, for changes that you made. Pulldemon runs Claude Code on the plan you already pay for. Your plan limits still apply.' },
+  { q: 'Can I use my Claude plan?', a: 'Yes, for changes that you made. Pulldemon runs the Claude Code that you installed, on the plan you already pay for. Your plan limits still apply.' },
   { q: 'Can a pull request change its own rules?', a: 'No. A review from your terminal reads your rules from the branch you merge into, not from the pull request.' },
   { q: 'What happens when my AI provider reaches its limit?', a: 'The review stops and tells you. Wait for the reset, or choose another model.' },
   { q: 'Who makes this?', a: 'Harlan Wilton, who also makes Nuxt SEO and Unlighthouse. Pulldemon is open source, under the MIT license.', link: { label: 'harlanzw.com', to: 'https://harlanzw.com' } },

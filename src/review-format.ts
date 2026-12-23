@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
+import { UNCONFIRMED } from './partial-review.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -120,6 +121,10 @@ export interface ReviewRiskFlag {
 /** A review that did not cover the whole change. It shows its findings, but it is never Ready and its commit is never reused. */
 export interface PartialReview {
   reason: string
+  /** What is missing from the reviewer's answer, one entry for each part. */
+  unreadParts?: readonly string[]
+  /** Set when this review fails the check of its commit. */
+  failedCommit?: string
   /** Changed files that did not fit in the review. */
   omittedFiles?: readonly string[]
   /** The headline of an earlier review that blocked. A partial review does not clear it. */
@@ -133,7 +138,7 @@ export interface PartialReview {
 const MAX_LISTED_OMITTED_FILES = 10
 
 const PARTIAL_REVIEW_LEAD = '**Partial review.**'
-const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
+export const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
@@ -141,6 +146,25 @@ export function describePartialReview(partial: PartialReview): string {
   const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
   const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
   return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+}
+
+const MAX_LISTED_UNREAD_PARTS = 10
+
+/** Names each part of the answer that nobody could read, one on each line. */
+export function listUnreadParts({ unreadParts = [] }: PartialReview): string[] {
+  const more = unreadParts.length - MAX_LISTED_UNREAD_PARTS
+  return [
+    ...unreadParts.slice(0, MAX_LISTED_UNREAD_PARTS).map(part => `- ${cleanLongLine(part)}`),
+    ...(more > 0 ? [`- ${plural(more, 'more part')} ${more === 1 ? 'is' : 'are'} not shown.`] : []),
+  ]
+}
+
+/** A partial review does not clear a blocker, so it keeps the result that the earlier comment holds. */
+export function keepEarlierBlocker(partial: PartialReview, earlierOverview: string | undefined): PartialReview {
+  const previousReview = earlierOverview === undefined ? undefined : readFinishedReview(earlierOverview)
+  return previousReview && blocksMerge(previousReview)
+    ? { ...partial, previousBlocked: extractStatusHeadline(earlierOverview!) ?? 'Blocked', previousReview }
+    : partial
 }
 
 const UNREAD_FILE_LABEL = 'file not read'
@@ -181,7 +205,11 @@ function partialReviewLines(partial: PartialReview | undefined, blocked: boolean
   const earlier = !blocked && partial.previousBlocked
     ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
     : []
-  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...earlier]
+  const parts = listUnreadParts(partial)
+  const text = describePartialReview(partial)
+  // "Partial review. Claude finished" would contradict itself.
+  const headline = text.startsWith(UNCONFIRMED) ? `**${UNCONFIRMED}**${text.slice(UNCONFIRMED.length)}` : `${PARTIAL_REVIEW_LEAD} ${text}`
+  return [headline, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
@@ -249,6 +277,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   scoreBreakdown?: ReviewScoreBreakdown
   autoMergeEnabled?: boolean
   summaryNote?: string
+  /** Set when the reviewer found only small problems and left them out. */
+  leftOutSmaller?: boolean
   backend?: string
   model?: string
   runUrl?: string
@@ -1396,6 +1426,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     formatResultMarker({
       result: verdict,
       ...(input.partial ? { partial: true } : {}),
+      ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}),
       ...(riskLabel && (verdict === 'review' || verdict === 'delicate') ? { flag: riskLabel } : {}),
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
@@ -1411,13 +1442,16 @@ export function canonicalReview(input: CanonicalReviewInput) {
     .map(summary => `- Previous blocker · ${summary}`)
 
   const commitRef = commitLink(input.repository, input.headSha)
-  const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
-    ? listedFollowUps.length === 0 && !riskFlag
-      ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
-      : input.partial
-        ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
-        : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
-    : ''
+  const place = commitRef ? ` in ${commitRef}` : ''
+  const cleanReviewLine = input.leftOutSmaller && listedFollowUps.length === 0 && blocking.length === 0 && !isHardReject && input.changesRequested !== true
+    ? `No important issues found${place}. Claude left out smaller ones.`
+    : !isHardReject && blocking.length === 0 && input.changesRequested !== true
+        ? listedFollowUps.length === 0 && !riskFlag
+          ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
+          : input.partial
+            ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
+            : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+        : ''
   const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
   const cleanSummaryNote = input.summaryNote ? cleanLine(input.summaryNote) : ''
@@ -1541,7 +1575,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [], ...unclearedReview(input.partial, result) }),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [], ...unclearedReview(input.partial, result) }),
   ]
 
   const footer = formatSummaryFooter(input)
