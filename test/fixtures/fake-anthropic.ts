@@ -81,7 +81,8 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
     const useTools = (input.tools ?? []).length > 0 && results.length === 0 && tools.length > 0
     const content = useTools
       ? tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}`, name: tool.name, input: tool.input }))
-      : [{ type: 'text', text: finalText }]
+      // `/code-review` wants a plain list of problems. This one is empty.
+      : [{ type: 'text', text: body.includes('Review target: ') ? '[]' : finalText }]
     const message = { id: 'msg_fake', type: 'message', role: 'assistant', model: input.model, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }
     const stopReason = useTools ? 'tool_use' : 'end_turn'
     if (!input.stream) {
