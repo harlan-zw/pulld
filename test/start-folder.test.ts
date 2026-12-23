@@ -36,11 +36,12 @@ for (const event of ${JSON.stringify(events)})
   await chmod(file, 0o755)
 }
 
-async function run(driver: AgentDriver, trustTier: TrustTier): Promise<{ start: Start, body: string | undefined }> {
+async function run(driver: AgentDriver, trustTier: TrustTier, model: string | undefined = 'openai/gpt-5.5'): Promise<{ start: Start, body: string | undefined }> {
   const ctx: DriverRunContext = {
     job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), issueNumber: 1 }, trigger: 'issue_opened', trustTier, backend: 'auto', prompt: 'Triage.', allowedOutputs: ['comment'], limits: { timeoutSec: 20 } },
     trustTier,
     round: 1,
+    ...(model ? { model } : {}),
     systemPrompt: 'You triage issues.',
     userPrompt: 'Triage this issue.',
     sandbox,
@@ -150,11 +151,59 @@ it('gives OpenCode a home folder of its own, and keeps the login', async () => {
   expect((await run(driver, 'untrusted')).start.env.HOME).toBe(home)
 })
 
+describe('an OpenCode job that cannot see the settings of the person', () => {
+  const noModel = ''
+  const driver = (env: NodeJS.ProcessEnv = {}): AgentDriver => createOpenCodeDriver({ binary: join(root, 'bin/opencode'), env: { PATH: process.env.PATH, HOME: join(root, 'home'), ...env } })
+  const passThrough: DriverSandboxPaths['wrapCommand'] = (command, args, env) => ({ command, args, env })
+
+  it.each([
+    ['untrusted', 'no sandbox', undefined],
+    ['untrusted', 'a sandbox', passThrough],
+    ['trusted', 'a sandbox', passThrough],
+  ] as const)('does not start without a named model when it is %s with %s', async (trustTier, _label, wrapCommand) => {
+    await install('opencode', 'Fine.')
+    if (wrapCommand)
+      sandbox.wrapCommand = wrapCommand
+    await expect(run(driver({ OPENAI_API_KEY: 'key' }), trustTier, noModel)).rejects.toThrow('PULLD_OPENCODE_MODEL')
+    expect(await readdir(root)).not.toContain('start.json')
+  })
+
+  it('uses PULLD_OPENCODE_MODEL', async () => {
+    await install('opencode', 'Fine.')
+    const { start } = await run(driver({ PULLD_OPENCODE_MODEL: 'anthropic/claude-opus-5-5' }), 'untrusted', noModel)
+    expect(start.args[start.args.indexOf('--model') + 1]).toBe('anthropic/claude-opus-5-5')
+  })
+
+  it('turns off the hosted OpenCode provider unless the model names it', async () => {
+    await install('opencode', 'Fine.')
+    const disabled = async (model: string): Promise<unknown> => JSON.parse((await run(driver(), 'untrusted', model)).start.env.OPENCODE_CONFIG_CONTENT!).disabled_providers
+    expect(await disabled('openai/gpt-5.5')).toEqual(['opencode'])
+    expect(await disabled('opencode/gpt-5.5')).toBeUndefined()
+  })
+
+  it('leaves the choice to OpenCode in a trusted job that can see the settings', async () => {
+    await install('opencode', 'Fine.')
+    const { start } = await run(driver(), 'trusted', noModel)
+    expect(start.args).not.toContain('--model')
+    expect(JSON.parse(start.env.OPENCODE_CONFIG_CONTENT!).disabled_providers).toBeUndefined()
+  })
+})
+
 it.each([['another agent', 'default'], ['no agent name', undefined]])('refuses an untrusted agy job that runs as %s', async (_label, agent) => {
   await install('agy', 'Fine.', agent ?? '')
   const driver = createAgyDriver({ binary: join(root, 'bin/agy') })
   await expect(run(driver, 'untrusted')).rejects.toThrow('Antigravity did not start the review agent')
   await expect(run(driver, 'trusted')).resolves.toBeDefined()
+})
+
+it('says that agy has no login in a sandbox, where a new login does not help', async () => {
+  const file = join(root, 'bin/agy')
+  await writeFile(file, '#!/bin/sh\ncat > /dev/null\necho "Error: not logged in" >&2\nexit 1\n')
+  await chmod(file, 0o755)
+  const driver = createAgyDriver({ binary: file })
+  await expect(run(driver, 'untrusted')).rejects.toThrow('Re-authenticate agy')
+  sandbox.wrapCommand = (command, args, env) => ({ command, args, env })
+  await expect(run(driver, 'untrusted')).rejects.toThrow('Antigravity cannot use your login inside a job sandbox. Use Claude Code or OpenCode for this job.')
 })
 
 it('gives agy one tool, which cannot read the home folder', async () => {

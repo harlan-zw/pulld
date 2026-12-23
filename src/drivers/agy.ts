@@ -152,12 +152,19 @@ function parseAgyUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyAgyFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+function classifyAgyFailure(diagnostic: string, usage: Usage | undefined, inSandbox: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Antigravity refused the request under its content policy.', ...withUsage })
-  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
-    return err({ _tag: 'Authorization', message: 'Antigravity authentication failed. Re-authenticate agy, then retry.', ...withUsage })
+  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
+    return err({
+      _tag: 'Authorization',
+      message: inSandbox
+        ? 'Antigravity cannot use your login inside a job sandbox. Use Claude Code or OpenCode for this job.'
+        : 'Antigravity authentication failed. Re-authenticate agy, then retry.',
+      ...withUsage,
+    })
+  }
   if (/rate.?limit|usage.?limit|quota|too many requests|resource_exhausted|\b429\b/i.test(diagnostic))
     return err({ _tag: 'Capacity', message: 'Antigravity reached its usage limit. Retry after capacity returns.', ...withUsage })
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
@@ -604,7 +611,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     if (outcome.exitCode !== 0 || isError) {
       const providerErrors = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
       const diagnostic = providerErrors || failedResultText || ''
-      return classifyAgyFailure(diagnostic, usage)
+      return classifyAgyFailure(diagnostic, usage, ctx.sandbox.wrapCommand !== undefined)
     }
 
     if (!sawTerminalResult) {

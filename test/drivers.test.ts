@@ -2346,6 +2346,7 @@ describe('opencode driver', () => {
 
     const { ctx, events, pids } = makeContext({
       trustTier: 'untrusted',
+      model: 'openai/gpt-5.5',
       sandbox: {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
@@ -2375,7 +2376,7 @@ describe('opencode driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).toEqual(['run', '--standalone', '--format', 'json'])
+    expect(untrustedCall.args).toEqual(['run', '--standalone', '--format', 'json', '--model', 'openai/gpt-5.5'])
     expect(untrustedCall.options.env?.OPENCODE_FILEWATCHER_DISABLE).toBe('true')
     const untrustedConfig = JSON.parse(untrustedCall.options.env!.OPENCODE_CONFIG_CONTENT!) as {
       instructions: string[]
@@ -2391,7 +2392,7 @@ describe('opencode driver', () => {
     const resumeResult = await driver.resume(ctx, 'oc-sess-7', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['run', '--standalone', '--format', 'json', '--session', 'oc-sess-7'])
+    expect(resumeCall.args).toEqual(['run', '--standalone', '--format', 'json', '--session', 'oc-sess-7', '--model', 'openai/gpt-5.5'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const { ctx: trustedCtx } = makeContext({

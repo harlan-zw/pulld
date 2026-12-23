@@ -114,9 +114,16 @@ function mapOpenCodeMcps(mcps: Record<string, McpServerConfig>): Record<string, 
   return mapped
 }
 
-function buildOpenCodeConfigContent(ctx: DriverRunContext): string {
+/** OpenCode finds the settings of the person only in a trusted job that no sandbox surrounds. */
+function seesOwnSettings(ctx: DriverRunContext): boolean {
+  return ctx.trustTier === 'trusted' && !ctx.sandbox.wrapCommand
+}
+
+function buildOpenCodeConfigContent(ctx: DriverRunContext, model: string | undefined): string {
   const trusted = ctx.trustTier === 'trusted'
   const config = {
+    // Only a person can choose this hosted service, by naming one of its models.
+    ...(seesOwnSettings(ctx) || model?.startsWith('opencode/') ? {} : { disabled_providers: ['opencode'] }),
     instructions: trusted ? [join(ctx.sandbox.agentConfigDir, 'rules', '**', '*.md')] : [],
     skills: trusted ? [join(ctx.sandbox.agentConfigDir, 'skills')] : [],
     mcp: trusted ? mapOpenCodeMcps(ctx.sandbox.mcps) : {},
@@ -280,12 +287,19 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     if (ctx.signal.aborted)
       return err({ _tag: 'Permanent', message: 'OpenCode turn was cancelled before starting.' })
 
-    const model = ctx.model ?? ctx.job.model
+    const model = (ctx.model ?? ctx.job.model ?? baseEnv.PULLD_OPENCODE_MODEL)?.trim()
+    // Without its settings, OpenCode would pick a provider that nobody chose, and send it the code.
+    if (!model && !seesOwnSettings(ctx)) {
+      return err({
+        _tag: 'Configuration',
+        message: 'OpenCode was not started, because this job does not use your OpenCode settings and names no model. Set PULLD_OPENCODE_MODEL to a provider and model, such as "anthropic/claude-opus-5-5", then try again.',
+      })
+    }
     const args: string[] = ['run', '--standalone', '--format', 'json']
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--session', resumeSessionId.trim())
-    if (model && model.trim().length > 0)
-      args.push('--model', model.trim())
+    if (model)
+      args.push('--model', model)
 
     const inheritedEnv = sanitizeOpenCodeEnv(baseEnv)
     if (ctx.trustTier !== 'trusted')
@@ -295,7 +309,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       ...separateHome(ctx, inheritedEnv),
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
-      OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
+      OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx, model),
       // An untrusted job uses only our settings.
       ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true' }),
     })
