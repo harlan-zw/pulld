@@ -11,6 +11,7 @@ import { publishReviewComment } from '../pull-request-comment.ts'
 import { readPullRequestChange, readTrustedPerson } from '../trust-facts.ts'
 import { decideProviderAccess } from '../trust.ts'
 import { err, ok } from '../types.ts'
+import { explainNotReadyBriefly } from './setup.ts'
 
 /** Asks the trust gate whose pull request it is. The review asks the gate again before it uses a login. */
 export function createOwnerReader({ profile, profilePath, readAccountId }: {
@@ -79,7 +80,7 @@ export function createReviewSteps({ env, cwd, exec, checkReady, runReview = runL
     review: async ({ url, signal, baseRef }) => {
       const ready = await checkReady()
       if (ready._tag === 'Err')
-        return err({ _tag: 'Authorization', message: `${ready.error.detail} ${ready.error.remedy}`, beforeStart: true })
+        return err({ _tag: 'Authorization', message: explainNotReadyBriefly(ready.error), beforeStart: true })
       const answer = await runReview({ target: url, post: false, unattended: true, signal, env, cwd })
       if (answer._tag === 'Err')
         return err(toOneLine(answer.error))

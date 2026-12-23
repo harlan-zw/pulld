@@ -56,6 +56,18 @@ export function readRequestedSettings({ repositories, dailyLimit, env }: WatchCo
     : err({ _tag: 'Configuration', message: 'Name the repos to watch, for example: npx pulldemon watch owner/repo' })
 }
 
+interface NotReady { detail: string, remedy: string }
+
+/** The whole help, for a person at a terminal. Some problems need more than one line. */
+export function explainNotReady({ detail, remedy }: NotReady): string {
+  return `${detail}${remedy.includes('\n') ? '\n\n' : ' '}${remedy}`
+}
+
+/** The log and `status` have room for one line. */
+export function explainNotReadyBriefly({ detail, remedy }: NotReady): string {
+  return `${detail} ${remedy.includes('\n') ? 'Run npx pulldemon doctor to see how to fix it.' : remedy}`
+}
+
 /** Checks the sandbox and the AI login. It starts no review and spends nothing. */
 export function createReadyCheck(options: WatchCommandOptions, profile: DaemonProfile): () => Promise<Result<undefined, { detail: string, remedy: string }>> {
   const { env, platform, drivers } = options
