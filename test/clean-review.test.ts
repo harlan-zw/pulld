@@ -21,8 +21,16 @@ afterEach(async () => {
 const note: ReviewFindingProposal = { summary: 'The helper has no test', proof: 'No test covers it.', severity: 'medium', confidence: 80 }
 const possible: ReviewFindingProposal = { ...note, summary: 'The retry may never stop', severity: 'high', confidence: 65 }
 
+interface Edit {
+  args?: string[]
+  /** The words of the answer beside its list. */
+  words?: string
+  /** Works in the repository before the review. */
+  prepare?: (cwd: string, git: (...command: string[]) => Promise<unknown>) => Promise<unknown>
+}
+
 /** Reviews one small edit in a real repository, and prints what a person reads. */
-async function reviewEdit(findings: ReviewFindingProposal[], args: string[] = []) {
+async function reviewEdit(findings: ReviewFindingProposal[], { args = [], words = '', prepare }: Edit = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'pulld-clean-review-'))
   dirs.push(cwd)
   const git = (...command: string[]) => run('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...command], { cwd })
@@ -31,10 +39,11 @@ async function reviewEdit(findings: ReviewFindingProposal[], args: string[] = []
   await git('add', '.')
   await git('commit', '-qm', 'start')
   await writeFile(join(cwd, 'README.md'), 'two\n')
+  await prepare?.(cwd, git)
   const driver: AgentDriver = {
     id: 'claude',
     probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
-    run: async ({ job }) => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: job.repo.prNumber!, event: 'COMMENT', body: '', comments: [], findings }] }),
+    run: async ({ job }) => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: job.repo.prNumber!, event: 'COMMENT', body: words, comments: [], findings }] }),
     resume: async () => { throw new Error('unused') },
   }
   const out: string[] = []
@@ -54,8 +63,52 @@ describe('a local review that found nothing to fix', () => {
   it.each([
     ['notes', [note, note], /^No problems found\. 2 optional notes\.\n/],
     ['a possible problem', [possible, note], /^Please check 1 possible problem\.\n/],
+    ['a grave problem that the reviewer doubts', [{ ...possible, severity: 'critical' as const, confidence: 55, summary: 'Anyone can delete all data' }], /^Please check 1 possible problem\.\n[\s\S]*Anyone can delete all data/],
+    ['a small one that the screen leaves out', [{ ...note, severity: 'low' as const, confidence: 99 }], /^No problems to fix\. 1 small or unsure one is in --json\.\n/],
+    ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No problems to fix\. 1 optional note\. 2 small or unsure ones are in --json\.\n/],
   ])('counts %s in the first line, because a real problem can hide there', async (_, findings, first) => {
     expect((await reviewEdit(findings)).out).toMatch(first)
+  })
+
+  it.each(['The new query is open to SQL injection.', 'I could not open a.ts.'])('points at the words of the reviewer when it wrote some: %s', async (words) => {
+    const { out } = await reviewEdit([], { words })
+    expect(out).toMatch(/^The reviewer listed no problems\. Please read its words below\.\n/)
+    expect(out).toContain(words)
+    expect(out).not.toContain('No problems found')
+  })
+
+  it('never calls a binary file read', async () => {
+    const { out } = await reviewEdit([], { prepare: async (cwd, git) => {
+      await writeFile(join(cwd, 'data.bin'), '\u0000\u0001')
+      await git('add', 'data.bin')
+    } })
+    expect(out).toMatch(/^No problems found in the part reviewed\.\n/)
+  })
+
+  it('names a new file that Git does not know, also when there is nothing else to review', async () => {
+    const write = (cwd: string) => writeFile(join(cwd, 'new.ts'), 'export {}\n')
+    const beside = await reviewEdit([], { prepare: write })
+    expect(beside.out).toMatch(/^No problems found in the part reviewed\.\nNot reviewed: 1 new file\. Run git add to include it\.\n/)
+    const alone = await reviewEdit([], { prepare: async (cwd, git) => {
+      await git('checkout', '--', '.')
+      await write(cwd)
+    } })
+    expect(alone.out).toMatch(/^No changes to review .*\nNot reviewed: 1 new file\. Run git add to include it\.\n/)
+    const added = await reviewEdit([], { prepare: async (cwd, git) => {
+      await write(cwd)
+      await git('add', 'new.ts')
+    } })
+    expect(added.out).toMatch(/^No problems found\.\n/)
+    expect(added.out).toContain('new.ts')
+  })
+
+  it('names edits that a review of commits leaves out', async () => {
+    const { out } = await reviewEdit([], { args: ['--base', 'main'], prepare: async (cwd, git) => {
+      await git('switch', '-qc', 'feature')
+      await git('commit', '-qam', 'change')
+      await writeFile(join(cwd, 'README.md'), 'three\n')
+    } })
+    expect(out).toMatch(/^No problems found in the part reviewed\.\nNot reviewed: your uncommitted edits\. Commit them to include them\.\n/)
   })
 
   it('says nothing of the kind above a problem', async () => {
@@ -66,7 +119,7 @@ describe('a local review that found nothing to fix', () => {
   })
 
   it('keeps the same JSON, and is still never ready without checks', async () => {
-    const { code, out } = await reviewEdit([], ['--json'])
+    const { code, out } = await reviewEdit([], { args: ['--json'] })
     const json = JSON.parse(out)
     expect(json).toMatchObject({ verdict: 'review', ciStatus: 'missing', riskFlag: { label: 'CI unverified', reason: 'CI checks or required branch contexts are not verified for this diff.' } })
     expect(json).not.toHaveProperty('reading')
@@ -80,6 +133,7 @@ describe('the first two lines of a clean review', () => {
 
   it.each<[string, Partial<LocalReviewResult>, string]>([
     ['the checks passed', { verdict: 'ready', ciStatus: 'passing' }, 'No problems found.\nChecks passed.\n'],
+    ['every check was skipped', { verdict: 'ready', ciStatus: 'passing', reading: { noCheckSucceeded: true } }, 'No problems found.\nChecks are not confirmed.\n'],
     ['nobody could read the checks', { riskFlag: ci('CI unverified') }, 'No problems found.\nChecks are not confirmed.\n'],
     ['a required check did not report yet', { ciStatus: 'pending', riskFlag: ci('CI pending') }, 'No problems found.\nChecks are not confirmed.\n'],
     ['a check failed', { ciStatus: 'failing', riskFlag: ci('CI failing') }, 'No problems found, but a check failed.\n\n'],
