@@ -13,6 +13,8 @@ export interface SandboxInput {
   repo: string
   /** Read-only folders the command needs, such as a Pulldemon package. */
   mounts?: { host: string, guest: string }[]
+  /** Makes every git command use the checkout. A folder of the case can be a git folder whose settings start a program. */
+  pinGit?: boolean
 }
 
 export function findOnPath(name: string): string {
@@ -70,6 +72,7 @@ export function sandboxCommand(input: SandboxInput, command: string[]): { comman
     LANG: 'C.UTF-8',
     PATH: '/opt/bench/bin:/usr/bin:/bin',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    ...(input.pinGit ? { GIT_DIR: `${WORK_REPO}/.git`, GIT_WORK_TREE: WORK_REPO } : {}),
     ...(process.env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY } : {}),
   }
   args.push('--chdir', WORK_REPO, '--', ...command)

@@ -15,8 +15,8 @@ export type Effort = 'low' | 'medium' | 'high'
 export const PUBLISHED_VERSION = '0.27.1'
 const TIMEOUT_MS = 25 * 60_000
 const TIERS: Record<Effort, string> = { low: 'fast', medium: 'standard', high: 'flagship' }
-// `git grep` is not here: its -O option starts any program. The Grep tool does the same job.
-export const READ_ONLY_COMMANDS = ['diff', 'log', 'show', 'status', 'merge-base', 'rev-parse', 'blame', 'ls-files'].flatMap(name => [`Bash(git ${name}:*)`, `Bash(git -C ${WORK_REPO} ${name}:*)`])
+// Two commands are left out on purpose. `git grep -O` starts any program, and `git blame -S` prints any file.
+export const READ_ONLY_COMMANDS = ['diff', 'log', 'show', 'status', 'merge-base', 'rev-parse', 'ls-files'].flatMap(name => [`Bash(git ${name}:*)`, `Bash(git -C ${WORK_REPO} ${name}:*)`])
 // These options read a file outside the repository, write one, or start a program.
 const REFUSED = ['--no-index', '--contents', '--output', '--ext-diff', '--textconv', '--open-files-in-pager', '.credentials', '/proc/'].map(text => `Bash(*${text}*)`)
 const PROMPTS = {
@@ -121,7 +121,7 @@ function publishedPackage(workDir: string): string {
 
 export function armCommand(arm: Arm, repo: string, options: { workDir: string, model: string, effort: Effort }) {
   if (arm === 'code-review' || arm === 'plain') {
-    return sandboxCommand({ repo }, ['claude', '-p', PROMPTS[arm](options.effort), '--model', options.model, '--effort', options.effort, '--setting-sources', 'project', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'dontAsk', '--allowedTools', ['Read', 'Grep', 'Glob', 'Agent', 'Task', 'Skill', ...READ_ONLY_COMMANDS].join(','), '--disallowedTools', ['Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Read(~/.claude/**)', ...REFUSED].join(',')])
+    return sandboxCommand({ repo, pinGit: true }, ['claude', '-p', PROMPTS[arm](options.effort), '--model', options.model, '--effort', options.effort, '--setting-sources', 'project', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'dontAsk', '--allowedTools', ['Read', 'Grep', 'Glob', 'Agent', 'Task', 'Skill', ...READ_ONLY_COMMANDS].join(','), '--disallowedTools', ['Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Read(~/.claude/**)', ...REFUSED].join(',')])
   }
   const lib = fileURLToPath(new URL('.', import.meta.url))
   const root = arm === 'published' ? publishedPackage(options.workDir) : fileURLToPath(new URL('../..', import.meta.url))

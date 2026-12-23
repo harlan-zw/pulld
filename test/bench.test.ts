@@ -1,10 +1,10 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { describe, expect, it, vi } from 'vitest'
 import { READ_ONLY_COMMANDS, readClaudeOutput, readPulldemonOutput } from '../bench/lib/arms.ts'
-import { cleanGit, loadCases, pickCase } from '../bench/lib/cases.ts'
+import { cleanGit, loadCases, pickCase, removeAgentSettings } from '../bench/lib/cases.ts'
 import { checkLine, indexPatch, parseWrittenReview } from '../bench/lib/findings.ts'
 import { holdsLogin, loginFile } from '../bench/lib/sandbox.ts'
 import { formatComparison } from '../bench/run.ts'
@@ -123,7 +123,7 @@ describe('bench: the login', () => {
   })
 
   it('never allows a git command that can start another program', () => {
-    expect(READ_ONLY_COMMANDS.join(' ')).not.toMatch(/grep|difftool|Bash\(git:|Bash\(\*/)
+    expect(READ_ONLY_COMMANDS.join(' ')).not.toMatch(/grep|blame|difftool|Bash\(git:|Bash\(\*/)
   })
 
   it('uses an API key without opening a login file', () => {
@@ -169,6 +169,21 @@ describe('bench: comparing', () => {
     expect(label(`${mixed[0]!.id} | HIT | -`)).toThrow('needs a known bug')
     expect(label(`${mixed[0]!.id} | HIT | 3.a`)).toThrow('needs a known bug')
     expect(label(`${mixed[0]!.id} | HIT | 0.a\nF000000 | VALID | -`)).toThrow('fit no finding')
+  })
+
+  it('removes agent settings in every folder of a case, and nothing else', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'pulld-bench-'))
+    try {
+      for (const file of ['src/a.ts', 'pkg/.claude/skills/evil/SKILL.md', 'pkg/deep/.MCP.json', '.claude/settings.json', 'docs/claude.md']) {
+        mkdirSync(dirname(join(folder, file)), { recursive: true })
+        writeFileSync(join(folder, file), 'x')
+      }
+      removeAgentSettings(folder)
+      expect(readdirSync(folder, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name).sort()).toEqual(['a.ts', 'claude.md'])
+    }
+    finally {
+      rmSync(folder, { recursive: true, force: true })
+    }
   })
 
   it('works on its own folder when the caller has set GIT_DIR', () => {

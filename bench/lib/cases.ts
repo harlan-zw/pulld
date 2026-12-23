@@ -50,6 +50,19 @@ export function pickCase(cases: readonly BenchCase[], id: string): BenchCase {
   return found
 }
 
+const AGENT_SETTINGS = new Set(['.claude', '.codex', '.gemini', '.opencode', '.mcp.json', 'opencode.json', 'opencode.jsonc'])
+
+/** Settings and skills from a stranger's repository can start programs or give themselves permissions. They count in every folder. */
+export function removeAgentSettings(folder: string): void {
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    const path = join(folder, entry.name)
+    if (AGENT_SETTINGS.has(entry.name.toLowerCase()))
+      rmSync(path, { recursive: true, force: true })
+    else if (entry.isDirectory() && path !== join(folder, '.git'))
+      removeAgentSettings(path)
+  }
+}
+
 /**
  * Builds a checkout with two neutral commits: `main` is the base and `feature` is the head.
  * No agent provider sees the pull request title, its text, or any later commit.
@@ -74,9 +87,7 @@ export async function prepareCase(entry: BenchCase, workDir: string): Promise<st
         rmSync(join(repo, name), { recursive: true, force: true })
     }
     execFileSync('tar', ['-xzf', archive, '-C', repo, '--strip-components=1', '--no-same-owner'])
-    // An agent settings folder from a stranger's repository can hold hooks, and hooks run commands.
-    rmSync(join(repo, '.claude'), { recursive: true, force: true })
-    rmSync(join(repo, '.mcp.json'), { force: true })
+    removeAgentSettings(repo)
     if (label === 'head')
       git('checkout', '-q', '-b', 'feature')
     git('add', '-A', '-f')
