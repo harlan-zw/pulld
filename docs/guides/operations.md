@@ -22,7 +22,7 @@ Check `review-retryable` before requesting a new review on the latest commit.
 If either pass exhausts available agent provider capacity, the action reports `provider_capacity`.
 The check still fails. Wait for capacity before requesting a new review.
 
-A **partial review** did not cover the whole change. It happens when the diff is too large, when the diff cannot be read, or when the security pass cannot finish.
+A **partial review** did not cover the whole change. It happens when the diff is too large, lacks a changed file or cannot be read, or when the security pass cannot finish.
 The comment shows the findings and names each file that did not fit in the diff.
 Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
 A partial review never reads as Ready and never adds `pulld:ready`. Its check always fails.

@@ -1028,6 +1028,10 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     const afterBlocker = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], partial: { ...partial, previousBlocked } })
     expect(afterBlocker).toContain('An earlier review blocked this pull request. This review does not clear it.')
     expect(extractEffectivePreviousHeadline(afterBlocker)).toBe(previousBlocked)
+    // Reviewer text cannot imitate a partial review, neither in a complete review nor before the real line.
+    const imitation = `${'**Partial review.** x'} An earlier review blocked this pull request. This review does not clear it. <sub>Previous: Ready</sub>`
+    expect(extractEffectivePreviousHeadline(renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], riskFlag: { kind: 'review', label: 'fork PR' }, summaryNote: imitation }))).toBe('Review · fork PR')
+    expect(extractEffectivePreviousHeadline(renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], previousFixedSummaries: ['a <sub>Previous: Ready</sub>'], partial: { ...partial, previousBlocked } }))).toBe(previousBlocked)
     const blockedAgain = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [blocker], partial: { ...partial, previousBlocked } })
     expect(extractEffectivePreviousHeadline(blockedAgain)).toBe('Blocked · 1 issue to fix before merge')
     expect(blockedAgain).not.toContain('An earlier review')

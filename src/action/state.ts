@@ -33,7 +33,7 @@ import {
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
-import { fitReviewDiff, isGeneratedPath, isInertPath, leaveOutBuiltFiles, readingOrder, splitDiffFiles } from '../review-diff.ts'
+import { isGeneratedPath, isInertPath, leaveOutBuiltFiles, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
@@ -346,7 +346,7 @@ export async function capturePullRequestDiffText(
 }
 
 /** Reads `linguist-generated` marks at the base, because a pull request must not decide what its reviewer reads last. */
-async function readGeneratedMarks(workspaceDir: string, baseRef: string, paths: string[]): Promise<Set<string>> {
+async function readGeneratedMarks(workspaceDir: string, baseRef: string, paths: string[]): Promise<string[]> {
   const read = execFileAsync('git', ['check-attr', '--source', baseRef, '--stdin', '-z', 'linguist-generated'], {
     cwd: workspaceDir,
     encoding: 'utf8',
@@ -358,10 +358,10 @@ async function readGeneratedMarks(workspaceDir: string, baseRef: string, paths: 
   read.child.stdin?.end(paths.join('\0'))
   // The marks change only the order of files, so a failed read is safe.
   const fields = await read.then(result => result.stdout.split('\0'), () => [])
-  const marked = new Set<string>()
+  const marked: string[] = []
   for (let i = 0; i + 2 < fields.length; i += 3) {
     if (fields[i + 2] === 'set' || fields[i + 2] === 'true')
-      marked.add(fields[i]!)
+      marked.push(fields[i]!)
   }
   return marked
 }
@@ -386,25 +386,28 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
       },
     )
     if (diffOutcome !== null) {
-      if (!diffOutcome.maxBufferExceeded && diffOutcome.stdout.length === 0)
-        return undefined
       // When Git printed too much, its last file is cut and later files are missing.
       const lastFile = diffOutcome.stdout.lastIndexOf('\ndiff --git ')
       const whole = diffOutcome.maxBufferExceeded && lastFile >= 0 ? diffOutcome.stdout.slice(0, lastFile + 1) : diffOutcome.stdout
-      const { diff, skippedFiles } = leaveOutBuiltFiles(whole)
-      if (!diffOutcome.maxBufferExceeded && diff.length <= MAX_CAPTURED_PR_DIFF_CHARS)
-        return { diff, truncated: false, omittedFiles: [], skippedFiles }
+      // A caller can cut the diff again, so read the marks before the diff reaches this limit.
+      const marks = whole.length > MAX_CAPTURED_PR_DIFF_CHARS / 4
+        ? await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), splitDiffFiles(whole).flatMap(file => file.path ?? []))
+        : []
+      const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks })
+      if (!diffOutcome.maxBufferExceeded)
+        return review
       const names = await execFileAsync('git', ['diff', '--name-only', '-z', range], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
       }).then(r => r.stdout.split('\0').filter(Boolean), () => [])
-      const marked = await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), names)
-      const isGenerated = (path: string): boolean => marked.has(path) || isGeneratedPath(path, ignorePaths)
-      const fitted = fitReviewDiff(diff, MAX_CAPTURED_PR_DIFF_CHARS, isGenerated)
-      const omitted = new Set(fitted.omittedFiles)
-      const known = new Set([...skippedFiles, ...splitDiffFiles(fitted.diff).flatMap(file => file.path === undefined || omitted.has(file.path) ? [] : file.path)])
-      return { diff: fitted.diff, truncated: true, skippedFiles, omittedFiles: readingOrder([...omitted, ...names.filter(name => !known.has(name))], isGenerated) }
+      const unseen = names.filter(name => !review.files.includes(name))
+      return {
+        ...review,
+        truncated: true,
+        files: [...review.files, ...unseen],
+        omittedFiles: readingOrder([...review.omittedFiles, ...unseen], path => marks.includes(path) || isGeneratedPath(path, ignorePaths)),
+      }
     }
   }
   return undefined
@@ -460,11 +463,10 @@ export async function fetchPullRequestDiffFromGitHub(options: {
   if (!response || !response.ok)
     return undefined
 
-  const text = await response.text().catch(() => '')
-  if (text.trim().length === 0)
+  const text = await response.text().catch(() => null)
+  if (text === null)
     return undefined
-  const { diff, skippedFiles } = leaveOutBuiltFiles(text)
-  return { ...fitReviewDiff(diff, MAX_CAPTURED_PR_DIFF_CHARS, path => isGeneratedPath(path, options.ignorePaths)), skippedFiles }
+  return readReviewDiff(text, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths: options.ignorePaths })
 }
 
 export async function computeIncrementalReviewDiff(

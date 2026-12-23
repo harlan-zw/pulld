@@ -127,7 +127,8 @@ export interface PartialReview {
 
 const MAX_LISTED_OMITTED_FILES = 10
 
-export const PARTIAL_REVIEW_LEAD = '**Partial review.**'
+const PARTIAL_REVIEW_LEAD = '**Partial review.**'
+const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
@@ -157,11 +158,23 @@ function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialRe
   return input.notRead ? { kind: 'review', label: UNREAD_FILE_LABEL } : undefined
 }
 
+/**
+ * Reads the blocking headline that a partial review did not clear.
+ * Reviewer text can imitate these lines, so a comment that names a reviewed commit never counts.
+ */
+export function extractUnclearedHeadline(overviewBody: string): string | undefined {
+  if (extractReviewedSha(overviewBody))
+    return undefined
+  const lines = overviewBody.split(/\r?\n/)
+  const at = lines.indexOf(NOT_CLEARED_LINE)
+  return at < 0 ? undefined : /^<sub>Previous: ([^<]+)<\/sub>$/.exec(lines[at + 2] ?? '')?.[1]
+}
+
 function partialReviewLines(partial: PartialReview | undefined, blocked: boolean): string[] {
   if (!partial)
     return []
   const earlier = !blocked && partial.previousBlocked
-    ? ['An earlier review blocked this pull request. This review does not clear it.', '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
+    ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
     : []
   return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...earlier]
 }

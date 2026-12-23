@@ -122,7 +122,7 @@ describe('capturing the diff of a pull request', () => {
     expect(captured?.diff).not.toContain('BACKDOOR')
 
     const only = await pullRequest({ 'dist/action.mjs': 'old\n' }, { 'dist/action.mjs': 'BACKDOOR\n' })
-    expect(await only()).toEqual({ diff: '', truncated: false, omittedFiles: [], skippedFiles: ['dist/action.mjs'] })
+    expect(await only()).toMatchObject({ diff: '', truncated: false, omittedFiles: [], skippedFiles: ['dist/action.mjs'], files: ['dist/action.mjs'] })
   })
 
   it('reads a source file that a pull request renames to a built file', async () => {
@@ -161,7 +161,8 @@ describe('capturing the diff of a pull request', () => {
     const large = `// ${'z'.repeat(150_000)}\n`
     const files = { 'api/schema.ts': large, 'src/z.ts': large }
     const marked = await pullRequest({ '.gitattributes': 'api/schema.ts linguist-generated\n' }, files)
-    expect((await marked())?.omittedFiles).toEqual(['api/schema.ts'])
+    // A caller can cut the diff again, so it needs the marks too.
+    expect(await marked()).toMatchObject({ omittedFiles: ['api/schema.ts'], generatedFiles: ['api/schema.ts'] })
     const plain = await pullRequest({}, files)
     expect((await plain())?.omittedFiles).toEqual(['src/z.ts'])
     expect((await plain(['api/**']))?.omittedFiles).toEqual(['api/schema.ts'])

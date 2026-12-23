@@ -10,6 +10,10 @@ export interface ReviewDiff {
   omittedFiles: string[]
   /** Built files that a rule leaves out of `diff`. The review must name them, because they run code. */
   skippedFiles: string[]
+  /** Every file that the full diff names, with the old name of a rename. */
+  files: string[]
+  /** Files that the base commit marks as generated. */
+  generatedFiles: string[]
 }
 
 // A bundle costs a lot to read and says little. CI must check that it matches the source.
@@ -26,7 +30,7 @@ export function isInertPath(path: string): boolean {
 export function leaveOutBuiltFiles(diff: string): Pick<ReviewDiff, 'diff' | 'skippedFiles'> {
   const files = splitDiffFiles(diff)
   // A rename moves another file here, so it stays in the diff under both names.
-  const skippedFiles = files.flatMap(file => file.path !== undefined && BUILT_FILES.has(file.path) && !file.section.includes('\nrename from ') ? file.path : [])
+  const skippedFiles = files.flatMap(file => file.path !== undefined && BUILT_FILES.has(file.path) && file.oldPath === undefined ? file.path : [])
   return skippedFiles.length === 0
     ? { diff, skippedFiles }
     : { diff: files.filter(file => !skippedFiles.includes(file.path ?? '')).map(file => file.section).join(''), skippedFiles }
@@ -51,7 +55,7 @@ function unquoteGitName(name: string): string {
 }
 
 /** Names the file of one section. A rename gets its new name, because that is the file that a reader can open. */
-function diffSectionPath(section: string): string | undefined {
+function diffSectionPaths(section: string): { path: string | undefined, oldPath: string | undefined } {
   const firstHunk = section.indexOf('\n@@ ')
   const lines = (firstHunk < 0 ? section.slice(0, 16_384) : section.slice(0, firstHunk)).split('\n')
   const rest = (prefix: string): string | undefined => lines.find(line => line.startsWith(prefix))?.slice(prefix.length).replace(/\t$/, '')
@@ -59,21 +63,22 @@ function diffSectionPath(section: string): string | undefined {
     const name = rest(prefix)
     return name === undefined ? undefined : unquoteGitName(name)
   }
-  for (const name of [value('+++ '), value('--- ')]) {
-    if (name !== undefined && name !== '/dev/null')
-      return name.slice(2)
+  const side = (prefix: string): string | undefined => {
+    const name = value(prefix)
+    return name === undefined || name === '/dev/null' ? undefined : name.slice(2)
   }
-  const renamed = value('rename to ') ?? value('copy to ')
-  if (renamed !== undefined)
-    return renamed
   // A binary file or a mode change has the same name on both sides of the header.
   const header = rest('diff --git ')
-  return header === undefined ? undefined : unquoteGitName(header.slice((header.length + 1) / 2)).slice(2)
+  const same = header === undefined ? undefined : unquoteGitName(header.slice((header.length + 1) / 2)).slice(2)
+  return {
+    path: side('+++ ') ?? value('rename to ') ?? value('copy to ') ?? side('--- ') ?? same,
+    oldPath: value('rename from '),
+  }
 }
 
 /** Splits a unified diff into one section for each file. Only a newline starts a line in Git, so `^` is not safe here. */
-export function splitDiffFiles(diff: string): Array<{ path: string | undefined, section: string }> {
-  return diff.split(/(?<=^|\n)(?=diff --git )/).filter(Boolean).map(section => ({ path: diffSectionPath(section), section }))
+export function splitDiffFiles(diff: string): Array<{ path: string | undefined, oldPath: string | undefined, section: string }> {
+  return diff.split(/(?<=^|\n)(?=diff --git )/).filter(Boolean).map(section => ({ ...diffSectionPaths(section), section }))
 }
 
 function readingRank(path: string | undefined, isGenerated: (path: string) => boolean): number {
@@ -89,7 +94,7 @@ export function readingOrder(paths: readonly string[], isGenerated: (path: strin
  * Fits a diff into `maxChars`. Hand-written files come first, then translations, then generated files.
  * Generated files stay in the diff when they fit, because a lockfile can hold a real problem.
  */
-export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path: string) => boolean = isGeneratedPath): Omit<ReviewDiff, 'skippedFiles'> {
+export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path: string) => boolean = isGeneratedPath): Pick<ReviewDiff, 'diff' | 'truncated' | 'omittedFiles'> {
   if (diff.length <= maxChars)
     return { diff, truncated: false, omittedFiles: [] }
   const files = splitDiffFiles(diff).map(file => ({ ...file, rank: readingRank(file.path, isGenerated) })).sort((a, b) => a.rank - b.rank)
@@ -114,5 +119,21 @@ export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path
     diff: kept.join(''),
     truncated: true,
     omittedFiles: omitted.flatMap(file => file.path ?? []),
+  }
+}
+
+/** Turns the full diff of a pull request into what the reviewer reads, and accounts for every file in it. */
+export function readReviewDiff(fullDiff: string, maxChars: number, options: { ignorePaths?: readonly string[] | undefined, generatedFiles?: string[] } = {}): ReviewDiff {
+  const generatedFiles = options.generatedFiles ?? []
+  const { diff, skippedFiles } = leaveOutBuiltFiles(fullDiff)
+  const files = splitDiffFiles(fullDiff).flatMap(file => [
+    ...(file.path === undefined ? [] : [file.path]),
+    ...(file.oldPath === undefined ? [] : [file.oldPath]),
+  ])
+  return {
+    ...fitReviewDiff(diff, maxChars, path => generatedFiles.includes(path) || isGeneratedPath(path, options.ignorePaths)),
+    skippedFiles,
+    files: [...new Set(files)],
+    generatedFiles,
   }
 }

@@ -26,6 +26,7 @@ import {
 } from '../src/review-format.ts'
 import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
+import { diffOf } from './fixtures/diff.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -421,12 +422,15 @@ describe('pulld action v1', () => {
     ['no diff', 'passed', 'needs-review'],
     ['built file', 'passed', 'needs-review'],
     ['only a built file', 'passed', 'needs-review'],
+    ['diff without a changed file', 'passed', 'needs-review'],
+    ['an answer that is no diff', 'passed', 'needs-review'],
+    ['no change', 'passed', null],
   ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
-    const partial = scenario === 'partial' || scenario === 'partial with changes requested' || scenario === 'partial after a blocker' || scenario === 'no diff'
+    const partial = scenario === 'partial' || scenario === 'partial with changes requested' || scenario === 'partial after a blocker' || scenario === 'no diff' || scenario === 'diff without a changed file' || scenario === 'an answer that is no diff'
     const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round' || scenario === 'partial with changes requested'
     const withApp = (veto || partial) && ci !== 'without App'
     let checkConclusion: string | undefined
@@ -473,9 +477,20 @@ describe('pulld action v1', () => {
         return Response.json({ state: 'open', head, base, merge_commit_sha: mergeSha, labels: [...labels].map(name => ({ name })) })
       }
       if (path.startsWith('/compare/') && scenario.endsWith('built file')) {
-        const file = (name: string) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-old\n+new\n`
-        return new Response(`${scenario === 'built file' ? file('README.md') : ''}${file('dist/action.mjs')}`)
+        return new Response(diffOf(...(scenario === 'built file' ? ['README.md'] : []), 'dist/action.mjs'))
       }
+      if (path === '/pulls/47/files' && scenario.endsWith('built file')) {
+        const names = scenario === 'built file' ? ['README.md', 'dist/action.mjs'] : ['dist/action.mjs']
+        return Response.json(names.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1 })))
+      }
+      if (path.startsWith('/compare/') && scenario === 'diff without a changed file')
+        return new Response(diffOf('docs/other.md'))
+      if (path.startsWith('/compare/') && scenario === 'an answer that is no diff')
+        return new Response('<html>Unicorn</html>')
+      if (path.startsWith('/compare/') && scenario === 'no change')
+        return new Response('')
+      if (path === '/pulls/47/files' && scenario === 'no change')
+        return Response.json([])
       if (path === '/pulls/47/files' && scenario === 'missing files')
         return Response.json({}, { status: 503 })
       if (path === '/pulls/47/files' && scenario === 'new policy')
@@ -596,7 +611,7 @@ describe('pulld action v1', () => {
         repository: 'owner/repo',
         headSha: sha,
         reportReview: true,
-        metadata: scenario === 'no diff' || scenario.endsWith('built file') ? {} : { prDiff: '+updated', prDiffTruncated: partial },
+        metadata: ['no diff', 'built file', 'only a built file', 'diff without a changed file', 'an answer that is no diff', 'no change'].includes(scenario) ? {} : { prDiff: '+updated', prDiffTruncated: partial },
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
@@ -685,11 +700,15 @@ describe('pulld action v1', () => {
         expect(await action).toMatchObject({ value: { shouldFail: true } })
         expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
         expect(writes).not.toContain('pulld:ready')
-        expect(overview).toContain(`**Partial review.** ${scenario === 'no diff' ? 'GitHub did not return the diff.' : 'The diff is too large to review in full.'}`)
+        expect(overview).toContain(`**Partial review.** ${scenario === 'no diff' || scenario === 'an answer that is no diff' ? 'GitHub did not return the diff.' : scenario === 'diff without a changed file' ? 'The diff does not contain every changed file. Left out: `README.md`.' : 'The diff is too large to review in full.'}`)
         expect(overview).not.toContain('Ready')
         expect(overview.includes('An earlier review blocked this pull request.')).toBe(scenario === 'partial after a blocker')
         // Without the reviewed commit, no later run can reuse this result or turn it ready.
         expect(overview).not.toContain('pulld:reviewed-sha:')
+      }
+      if (scenario === 'no change') {
+        expect(await action).toMatchObject({ value: { shouldFail: false } })
+        expect(overview).not.toContain('Partial review')
       }
       if (scenario.endsWith('built file')) {
         expect(writes).not.toContain('pulld:ready')

@@ -3355,6 +3355,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(options.signal ? { signal: options.signal } : {}),
     })
   }
+  // Only GitHub's own file list can confirm that a pull request changes nothing.
+  const changedPaths = completeFileList ? reviewFiles?.map(file => file.path) : undefined
+  if (capturedDiff && capturedDiff.files.length === 0 && changedPaths?.length !== 0)
+    capturedDiff = undefined
+  // The same list catches a file that the diff lacks for any reason.
+  const unlistedFiles = capturedDiff && changedPaths ? changedPaths.filter(path => !capturedDiff!.files.includes(path)) : []
   const diffText = capturedDiff?.diff
   const baseMetadata: JsonObject | undefined = options.metadata
     ? (isDedicatedSecurityPass && 'incremental' in options.metadata
@@ -3362,7 +3368,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         : options.metadata)
     : undefined
   const includeMetadataPrDiff = !willUploadSnapshot && allowedOutputs.includes('post_review') && capturedDiff !== undefined
-  const fitDiff = (diff: string, maxChars: number) => fitReviewDiff(diff, maxChars, path => isGeneratedPath(path, ignorePaths))
+  const isGenerated = (path: string): boolean => capturedDiff?.generatedFiles.includes(path) === true || isGeneratedPath(path, ignorePaths)
+  const fitDiff = (diff: string, maxChars: number) => fitReviewDiff(diff, maxChars, isGenerated)
   const metadataFit = includeMetadataPrDiff ? fitDiff(capturedDiff!.diff, MAX_METADATA_PR_DIFF_CHARS) : undefined
   const metadataPrDiffTruncated = allowedOutputs.includes('post_review')
     && (capturedDiff?.truncated === true || metadataFit?.truncated === true)
@@ -3386,24 +3393,27 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const hasExplicitMetadataPrDiff = typeof baseMetadata?.prDiff === 'string' && baseMetadata.prDiff.trim().length > 0
   const securityDiffTruncated = capturedDiff?.truncated === true || effectivePrDiffTruncated
   const omittedDiffFiles = readingOrder([
+    ...unlistedFiles,
     ...(capturedDiff?.omittedFiles ?? []),
     ...(metadataFit?.omittedFiles ?? []),
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
-  ], path => isGeneratedPath(path, ignorePaths))
+  ], isGenerated)
   const notRead = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff
     : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
   const securityDiffIncompleteReason = securityDiffTruncated
     ? 'PR diff was truncated; complete diff coverage is required for security review.'
-    : !securityDiffDelivered
+    : !securityDiffDelivered || unlistedFiles.length > 0
         ? 'Complete pinned PR diff could not be captured; complete diff coverage is required for security review.'
         : undefined
   const partialDiffReason = securityDiffTruncated
     ? 'The diff is too large to review in full'
-    : willUploadSnapshot
-      ? 'The review had no diff to read. If the checkout is shallow, set `fetch-depth: 0` in the `actions/checkout` step'
-      : 'GitHub did not return the diff. Run the workflow again. If the pull request is very large, split it'
+    : unlistedFiles.length > 0
+      ? 'The diff does not contain every changed file'
+      : willUploadSnapshot
+        ? 'The review had no diff to read. If the checkout is shallow, set `fetch-depth: 0` in the `actions/checkout` step'
+        : 'GitHub did not return the diff. Run the workflow again. If the pull request is very large, split it'
   if (isDedicatedSecurityPass && securityDiffIncompleteReason) {
     const failure: TaskFailure = {
       _tag: 'Permanent',
