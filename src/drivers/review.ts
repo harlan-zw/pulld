@@ -9,12 +9,8 @@ import { requiresReviewVerdict } from '../protocol.ts'
 import { readReviewAnswer } from '../review-answer.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-<<<<<<< HEAD
 import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
-=======
-import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
 import { readSafeWorkspaceTextFile } from './workspace-file.ts'
->>>>>>> fix/one-bad-finding
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }
