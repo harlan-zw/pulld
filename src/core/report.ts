@@ -21,6 +21,7 @@ export interface FinishedReview {
   /** The whole change, before any limit cut it. */
   diffText: string
   partial?: ReviewReport['partial']
+  lostAnswer?: string
   linesOnly?: boolean
   checks?: ReviewReport['checks']
   /** The reviewer rates an older bug and a small remark apart, as Claude Code's own review does. */
@@ -71,6 +72,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
+    ...(input.lostAnswer ? { lostAnswer: input.lostAnswer } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),
