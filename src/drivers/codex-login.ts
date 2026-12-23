@@ -41,12 +41,14 @@ const REVIEW_SETTINGS = [
   'skills.bundled.enabled=false',
 ]
 
-function reviewFlags(readable: readonly string[]): string[] {
-  const paths = [':minimal', ...readable].map(path => `${JSON.stringify(path)}="read"`).join(',')
+function reviewFlags(workspaceDir: string, codexFiles: string): string[] {
+  const paths = [':minimal', workspaceDir, codexFiles].map(path => `${JSON.stringify(path)}="read"`).join(',')
   return [
     'default_permissions="pulld_review"',
     `permissions.pulld_review.filesystem={${paths}}`,
     'permissions.pulld_review.network={enabled=false}',
+    // Codex reads a `.codex` folder only in a trusted project.
+    `projects.${JSON.stringify(workspaceDir)}.trust_level="untrusted"`,
     ...REVIEW_SETTINGS,
   ].flatMap(setting => ['-c', setting])
 }
@@ -120,7 +122,7 @@ export async function prepareCodexLogin(
   const files = await findCodexFiles(command, signal)
   if (!files)
     return refuse('This version of Codex does not say where it is installed. Update Codex, then try again.')
-  const flags = reviewFlags([workspaceDir, files])
+  const flags = reviewFlags(workspaceDir, files)
   const { exitCode, stdout, stderr } = await runWithoutLogin(command, [
     'sandbox',
     ...flags,

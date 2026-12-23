@@ -33,6 +33,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
+import { hideHomeFolder } from './drivers/errors.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -363,9 +364,15 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 const WORKSPACE_DIR = ${JSON.stringify(resolvedWorkspace)}
 const READ_ONLY_DIRS = ${JSON.stringify(resolvedReadOnlyDirs)}
 const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob'])
-// A Grep pattern is text to look for, so only its path and glob choose files.
+// A Grep pattern is text to look for, and its glob only filters files under its path.
 const INSPECTED_FIELDS = ['file_path', 'path', 'pattern']
-const GREP_INSPECTED_FIELDS = ['path', 'glob']
+const GREP_INSPECTED_FIELDS = ['path']
+
+// Claude runs the tool when this hook crashes, so a crash must block too.
+process.on('uncaughtException', (error) => {
+  process.stderr.write(\`The path guard failed: \${error && error.message}\\n\`)
+  process.exit(2)
+})
 
 function getEffectiveHome() {
   return process.env.HOME && process.env.HOME.trim().length > 0 ? process.env.HOME : homedir()
@@ -757,7 +764,8 @@ function collectPermittedToolRoBinds(
       continue
     if (covered.some(prefix => isCoveredByPathPrefix(candidate, prefix)))
       continue
-    if (protectedRoots.some(root => isCoveredByPathPrefix(root, candidate)))
+    const realCandidate = realpathSync(candidate)
+    if (protectedRoots.some(root => isCoveredByPathPrefix(root, candidate) || isCoveredByPathPrefix(root, realCandidate)))
       continue
     binds.push(candidate)
     covered.push(candidate)
@@ -769,7 +777,7 @@ function collectPermittedToolRoBinds(
 export function findProgram(command: string, pathVar: string | undefined): string | undefined {
   const candidates = isAbsolute(command)
     ? [command]
-    : (pathVar ?? '').split(':').filter(Boolean).map(dir => resolve(dir, command))
+    : (pathVar ?? '').split(':').filter(isAbsolute).map(dir => join(dir, command))
   return candidates.find(candidate => existsSync(candidate))
 }
 
@@ -788,8 +796,10 @@ export function buildBwrapCommand(
   options: BwrapOptions,
   command: string,
   args: string[],
-  env: Record<string, string>,
+  hostEnv: Record<string, string>,
 ): { command: string, args: string[], env: Record<string, string> } {
+  // A relative PATH entry would point into the workspace, where the reviewed change can plant a program.
+  const env = hostEnv.PATH === undefined ? hostEnv : { ...hostEnv, PATH: hostEnv.PATH.split(':').filter(isAbsolute).join(':') }
   const resolvedWorkspace = resolve(options.workspaceDir)
   const resolvedAgentConfig = resolve(options.agentConfigDir)
   const resolvedHome = resolve(getEffectiveHome())
@@ -885,9 +895,9 @@ export function buildBwrapCommand(
   }
 
   const loginFile = options.loginFile ? resolve(options.loginFile) : undefined
-  // Keeps a PATH folder that surrounds the login out of the sandbox.
+  // Keeps a PATH folder that surrounds the login out of the sandbox, also when a link leads there.
   if (loginFile)
-    protectedRoots.push(loginFile)
+    protectedRoots.push(loginFile, existsSync(loginFile) ? realpathSync(loginFile) : loginFile)
 
   for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots)) {
     bwrapArgs.push('--ro-bind', toolDir, toolDir)
@@ -1943,6 +1953,19 @@ async function projectHostPaths(
   }
 }
 
+/** A private place for the guard's Node.js. It is a mount, so a job cannot move or replace it or a folder above it. */
+const BWRAP_GUARD_NODE_PATH = '/run/pulld-guard-node'
+
+/** An upgrade can remove the Node.js file while the daemon runs. Then the guard uses `node` on PATH. */
+function findRunningNode(): string | undefined {
+  try {
+    return realpathSync(process.execPath)
+  }
+  catch {
+    return undefined
+  }
+}
+
 export async function prepareJobSandbox(
   options: PrepareSandboxOptions,
 ): Promise<Result<PreparedSandbox, TaskFailure>> {
@@ -2130,7 +2153,10 @@ export async function prepareJobSandbox(
     await chmod(mcpConfigPath, 0o600)
 
     // The guard must run even when `node` on PATH is missing or broken. A Docker image brings its own.
-    const guardNodePath = effectiveBackend === 'docker' ? 'node' : realpathSync(process.execPath)
+    const runningNode = effectiveBackend === 'docker' ? undefined : findRunningNode()
+    const guardNodePath = effectiveBackend === 'docker'
+      ? 'node'
+      : effectiveBackend === 'bwrap' && runningNode ? BWRAP_GUARD_NODE_PATH : runningNode
     let wrapCommand: DriverSandboxPaths['wrapCommand']
     if (effectiveBackend === 'bwrap') {
       wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
@@ -2139,7 +2165,7 @@ export async function prepareJobSandbox(
           agentConfigDir,
           sessionDir,
           trustTier: options.job.trustTier,
-          extraRoBinds: [{ host: guardNodePath }],
+          ...(runningNode ? { extraRoBinds: [{ host: runningNode, guest: BWRAP_GUARD_NODE_PATH }] } : {}),
           ...(options.loginFile ? { loginFile: options.loginFile } : {}),
         }, command, args, env)
     }
@@ -2159,7 +2185,7 @@ export async function prepareJobSandbox(
         tmpDir: jobTmpDir,
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
-        extraRoPaths: [guardNodePath],
+        ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
@@ -2203,7 +2229,7 @@ export async function prepareJobSandbox(
       sessionDir,
       ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
-      guardNodePath,
+      ...(guardNodePath ? { guardNodePath } : {}),
       ...(options.loginFile ? { loginFile: options.loginFile } : {}),
       mcpConfigPath,
       mcps,
@@ -2228,7 +2254,7 @@ export async function prepareJobSandbox(
     const message = error instanceof Error ? error.message : String(error)
     return err<TaskFailure>({
       _tag: 'Transient',
-      message: `Failed to prepare job sandbox: ${message}`,
+      message: hideHomeFolder(`Failed to prepare job sandbox: ${message}`),
     })
   })
 

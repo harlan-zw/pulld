@@ -185,6 +185,11 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals, fallbackT
   }
 }
 
+/** Codex adds the whole text of an installed skill when a prompt holds "$" and its name. A pull request must not choose one. */
+function hideSkillNames(prompt: string): string {
+  return prompt.replace(/\$(?=[a-z])/gi, '$\u200B')
+}
+
 function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
   const sys = systemPrompt.trim()
   if (!sys)
@@ -736,7 +741,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       })
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      const prompt = buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt)
+      const combined = buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt)
+      const prompt = ctx.trustTier === 'trusted' ? combined : hideSkillNames(combined)
       return planLogin ? executeLoginTurn(ctx, prompt) : executeTurn(ctx, prompt)
     },
     resume(

@@ -232,7 +232,7 @@ describe('a review that the person stops', () => {
     const child = spawn(process.execPath, ['--experimental-strip-types', join(import.meta.dirname, '../src/cli-entry.ts'), 'review', 'https://github.com/acme/app/pull/7', '--driver', 'codex', '--unsafe-no-sandbox', '--post'], {
       cwd: github.checkout,
       // A short PATH, so that no real agent on this machine starts.
-      env: { ...process.env, ...github.env, PATH: `${join(github.root, 'bin')}:/usr/bin:/bin`, TMPDIR: temp, OPENAI_API_KEY: 'fixture', CI: '' },
+      env: { ...process.env, ...github.env, PATH: `${join(github.root, 'bin')}:/usr/bin:/bin`, TMPDIR: temp, CODEX_API_KEY: 'fixture', CI: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let output = ''
