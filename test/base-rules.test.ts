@@ -1,8 +1,8 @@
 import type { JobSpec } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TRUSTED_RULE_FILES } from '../src/advisory/index.ts'
 import { readBaseRules } from '../src/base-rules.ts'
@@ -70,10 +70,16 @@ describe('readBaseRules', () => {
   it.each([
     ['the job does not say where the files come from', { metadata: {} }],
     ['the job says that they do not come from the base', { metadata: { instructionsFromBase: false } }],
-    ['the job is a trusted repair', { trustTier: 'trusted', allowedOutputs: ['propose_patch'] }],
-    ['the job has no pull request', { repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) } }],
+    ['the job is a trusted repair', { trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }],
   ] satisfies [string, Partial<JobSpec>][])('gives no rules when %s', async (_label, job) => {
     expect(await readRules({ 'AGENTS.md': 'Use tabs.', 'REVIEW.md': 'Check the sums.' }, job)).toBe('')
+  })
+
+  it.each([
+    ['an answer on a pull request', { trigger: 'issue_comment', trustTier: 'trusted', allowedOutputs: ['comment'] }],
+    ['the triage of an issue', { trigger: 'issue_opened', allowedOutputs: ['triage_issue'], repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), issueNumber: 2 }, metadata: { webhookOrigin: true, trustedOverlay: { 'AGENTS.md': 'Use tabs.' } } }],
+  ] satisfies [string, Partial<JobSpec>][])('gives the rules to %s too', async (_label, job) => {
+    expect(await readRules({ 'AGENTS.md': 'Use tabs.' }, job)).toContain('--- AGENTS.md ---\nUse tabs.')
   })
 
   it.each([
@@ -108,9 +114,11 @@ describe('readBaseRules', () => {
   it('reads the files that a review keeps, not the file system behind them', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'pulld-base-rules-'))
     folders.push(folder)
-    execFileSync('ln', ['-s', '/etc/hostname', join(folder, 'AGENTS.md')])
+    const outside = join(await mkdtemp(join(tmpdir(), 'pulld-base-rules-')), 'outside.md')
+    folders.push(dirname(outside))
+    await writeFile(outside, 'A file of this machine.')
+    await symlink(outside, join(folder, 'AGENTS.md'))
     const job = { repo: { prNumber: 1 }, trustTier: 'untrusted', allowedOutputs: ['post_review'], metadata: { instructionsFromBase: true } } as unknown as JobSpec
     expect(await readBaseRules(job, folder)).toBe('')
-    expect((await readFile('/etc/hostname', 'utf8')).length).toBeGreaterThan(0)
   })
 })

@@ -85,7 +85,7 @@ import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDesc
 import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
-import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
+import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   formatServiceInstallText,
   getDaemonServiceStatus,
@@ -203,9 +203,8 @@ function formatDaemonStatusCard(
       ? local.drivers.map((d) => {
           if (!d.ready)
             return `${d.id} (unavailable)`
-          if (d.cooldownRemainingSec > 0)
-            return `${d.id} (cooldown ${d.cooldownRemainingSec}s)`
-          return `${d.id} (ready)`
+          const limit = d.reviews === false ? ', not for reviews' : ''
+          return `${d.id} (${d.cooldownRemainingSec > 0 ? `cooldown ${d.cooldownRemainingSec}s` : 'ready'}${limit})`
         }).join(', ')
       : 'none'
     lines.push(`Providers: ${providers}`)
@@ -448,6 +447,8 @@ function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
     const detail = driver.detail ?? ''
     lines.push(`${driver.kind.padEnd(9)}  ${status.padEnd(7)}  ${detail}`)
   }
+  if (statuses.some(({ kind, ready }) => ready && alwaysHasShell(kind)))
+    lines.push('', 'The background service uses Codex for repairs, not for reviews.')
   return lines.join('\n')
 }
 
