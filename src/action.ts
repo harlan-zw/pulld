@@ -120,7 +120,7 @@ import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { allowsOutsideAuthor, isInsideAuthor } from './outside-authors.ts'
+import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
 import { takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
@@ -1680,7 +1680,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
       const triageRequested = eventAction === 'labeled' && String(githubObject(eventPayload?.label)?.name).trim().toLowerCase() === TRIAGE_TRIGGER_LABEL
       if (eventAction === 'opened' || triageRequested) {
-        outsideIssue = !await isInsideAuthor(payloadIssue ?? {}, authorSource)
+        const inside = await isInsideAuthor(payloadIssue ?? {}, authorSource)
+        if (inside._tag === 'Err' && !triageRequested && !allowsOutsideAuthor(outsideAuthors, issueUser?.login))
+          return returnNeutralNoOp(`Could not check whether the author belongs to the repository. ${inside.error.message} Re-run the workflow to try again.`)
+        outsideIssue = inside._tag === 'Err' || !inside.value
         if (outsideIssue && !triageRequested && !allowsOutsideAuthor(outsideAuthors, issueUser?.login))
           return returnNeutralNoOp(`The author is outside the repository. A maintainer can add the \`${TRIAGE_TRIGGER_LABEL}\` label to start triage.`)
       }
@@ -1865,7 +1868,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     payloadPr && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target')
     && (effectiveContextJson?.prTitle !== undefined || effectiveContextJson?.prBody !== undefined)
     && !allowsOutsideAuthor(outsideAuthors, githubObject(payloadPr.user)?.login)
-    && !await isInsideAuthor(payloadPr, authorSource)
+    && !await isKnownInsideAuthor(payloadPr, authorSource)
     // A label from a maintainer asks for this pull request, so its text comes with it.
     && !(eventAction === 'labeled' && await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper))
   ) {

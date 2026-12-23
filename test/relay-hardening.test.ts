@@ -1436,6 +1436,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       pull_request: {
         number: 77,
         draft: false,
+        user: { login: 'contributor', type: 'User' },
+        author_association: 'COLLABORATOR',
         head: { sha: 'c'.repeat(40), repo: { full_name: 'contributor/pulld' } },
         base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
       },
@@ -2465,6 +2467,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
   it('verifies commenter write permission before granting trusted execution on PR comments and review comment replies', async () => {
     const webhookSecret = 'whsec_commenter_perm_001'
+    let githubDown = true
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
     const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
 
@@ -2484,6 +2488,13 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       }
       if (url.pathname.endsWith('/collaborators/outsider/permission'))
         return new Response(JSON.stringify({ permission: 'read' }), { status: 200 })
+      if (url.pathname.endsWith('/collaborators/unreachable/permission'))
+        return Response.json({}, { status: 502 })
+      if (url.pathname.endsWith('/collaborators/hidden-member/permission')) {
+        const answer = Response.json({ permission: 'write' }, { status: githubDown ? 502 : 200 })
+        githubDown = false
+        return answer
+      }
       if (url.pathname.endsWith('/collaborators/harlan-zw/permission'))
         return new Response(JSON.stringify({ permission: 'write' }), { status: 200 })
       if (url.pathname.endsWith('/pulls/33')) {
@@ -2580,6 +2591,45 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(byId.get('wh_deliv-perm-cmd-maint')?.trustTier).toBe('trusted')
     expect(byId.get('wh_deliv-perm-reply-outsider')?.trustTier).toBe('untrusted')
     expect(byId.get('wh_deliv-perm-reply-maint')?.trustTier).toBe('trusted')
+
+    const issue = (login: string) => ({
+      action: 'opened',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login, type: 'User' },
+      issue: { number: 50, title: 'Bug', body: '', user: { login, type: 'User' }, author_association: 'NONE' },
+    })
+    const { db, relay } = h.getDo('default')
+    const stored = (id: string) => db.prepare('SELECT state, reason FROM webhook_deliveries WHERE delivery_id = ?').get(id)
+    // The daemon already has as many jobs as it can take, so look at the queue.
+    const started = (id: string) => db.prepare('SELECT id FROM jobs WHERE id = ?').get(`wh_${id}`) !== undefined
+
+    // An outside issue starts nothing, and the owner can see why.
+    await deliver('issues', 'deliv-issue-outsider', issue('outsider'))
+    const reason = 'outsider opened #50 from outside the repository. Add the label pulld:triage, or list the login in outsideAuthors.'
+    expect(started('deliv-issue-outsider')).toBe(false)
+    expect(stored('deliv-issue-outsider')).toEqual({ state: 'processed', reason })
+    // A shared relay serves many people, so its log names no repository and no person.
+    expect(warn).toHaveBeenLastCalledWith('[pulld] Delivery deliv-issue-outsider: started nothing, because it comes from outside the repository.')
+
+    // One failed read of the permission is tried again. It never counts as "outside".
+    await deliver('issues', 'deliv-issue-member', issue('hidden-member'))
+    expect(stored('deliv-issue-member')).toMatchObject({ state: 'pending', reason: null })
+    const retry = async (id: string) => {
+      db.prepare('UPDATE webhook_deliveries SET next_retry_at = 1 WHERE delivery_id = ?').run(id)
+      await relay.alarm()
+      await h.flushWaitUntil('default')
+    }
+    await retry('deliv-issue-member')
+    expect(started('deliv-issue-member')).toBe(true)
+
+    // After the last try, the log and the stored delivery say so.
+    await deliver('issues', 'deliv-issue-unreachable', issue('unreachable'))
+    await retry('deliv-issue-unreachable')
+    expect(stored('deliv-issue-unreachable')).toMatchObject({ state: 'pending' })
+    await retry('deliv-issue-unreachable')
+    expect(started('deliv-issue-unreachable')).toBe(false)
+    expect(stored('deliv-issue-unreachable')).toEqual({ state: 'failed', reason: expect.stringContaining('502') })
+    expect(warn).toHaveBeenLastCalledWith('[pulld] Delivery deliv-issue-unreachable: failed after 3 tries.')
   })
 
   it('persists webhook publish_state, retries failed GitHub writes via alarm(), and finalizes check run on terminal failure', async () => {
