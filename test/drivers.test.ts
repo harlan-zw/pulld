@@ -677,6 +677,59 @@ describe('proposals & prompts', () => {
     expect(patchPrompt).toContain('omit Verification/Testing/Test Plan/QA sections')
   })
 
+  describe('repair patch target', () => {
+    const diff = '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n'
+    const repo = { prNumber: 42, baseRef: 'main' }
+    const parse = (patch: Record<string, unknown>, options = { repo }) => parseProposalsFromText(
+      `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [patch] })}\n\`\`\``,
+      ['propose_patch'],
+      options,
+    )
+
+    // Three field orders seen in real repair answers. Our check refused all of them.
+    it.each([
+      ['target first', { type: 'propose_patch', title: 'fix: a', targetPrNumber: 42, baseBranch: 'main', draft: false, body: 'Why', diff }],
+      ['target last', { type: 'propose_patch', title: 'fix: a', body: 'Why', diff, baseBranch: 'main', draft: false, targetPrNumber: 42 }],
+      ['base before target', { type: 'propose_patch', title: 'fix: a', body: 'Why', baseBranch: 'main', targetPrNumber: 42, draft: false, diff }],
+    ])('accepts a patch that also names the base of its own pull request: %s', (_order, patch) => {
+      expect(parse(patch)).toMatchObject({
+        _tag: 'Extracted',
+        proposals: [{ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, draft: false, targetPrNumber: 42 }],
+      })
+      expect(JSON.stringify(parse(patch))).not.toContain('baseBranch')
+    })
+
+    it.each([
+      ['another pull request', { targetPrNumber: 43, baseBranch: 'main' }, { repo }],
+      ['another base', { targetPrNumber: 42, baseBranch: 'release/v1' }, { repo }],
+      ['a job with no known base', { targetPrNumber: 42, baseBranch: 'main' }, { repo: { prNumber: 42 } }],
+      ['a job with no pull request', { targetPrNumber: 42, baseBranch: 'main' }, { repo: { baseRef: 'main' } }],
+    ])('still refuses both fields for %s', (_case, target, options) => {
+      expect(parse({ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, ...target }, options as { repo: typeof repo })).toMatchObject({
+        _tag: 'Empty',
+        rejectedReasons: ['propose_patch cannot specify both baseBranch and targetPrNumber.'],
+      })
+    })
+
+    it('keeps the patch when an agent finishes its turn', async () => {
+      const text = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, baseBranch: 'main', targetPrNumber: 42 }] })}\n\`\`\``
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: text })}\n`] }])
+      const job = makeJob({ trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['propose_patch', 'comment'] })
+      const { ctx } = makeContext({ job: { ...job, repo: { ...job.repo, baseRef: 'refs/heads/main' } } })
+      expect(await createCodexDriver({ spawn }).run(ctx)).toMatchObject({ _tag: 'Ok', value: { proposals: [{ type: 'propose_patch', targetPrNumber: 42 }] } })
+    })
+
+    it('shows only examples that our own check accepts', () => {
+      const prompt = buildDriverSystemPrompt(makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }))
+      const examples = prompt.split('\n').flatMap(line => line.match(/\{"type":"propose_patch".*\}/g) ?? [])
+      expect(examples).toHaveLength(2)
+      for (const example of examples) {
+        const filled = JSON.parse(example.replaceAll('<int>', '42').replaceAll(/"<[^>]*branch[^>]*>"/g, '"fix/a"')) as Record<string, unknown>
+        expect(parseSafeOutputProposal({ ...filled, diff })._tag).toBe('Ok')
+      }
+    })
+  })
+
   it('formats verification feedback cleanly for resume', () => {
     const prompt = formatVerifyFeedbackPrompt(VERIFY_FEEDBACK)
     expect(prompt).toContain('Verification round 1 failed.')
