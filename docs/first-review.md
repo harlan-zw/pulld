@@ -61,6 +61,7 @@ A review can miss a bug, and it does not run your tests.
 - Claude Code sends the change, and the files that it opens, to Anthropic under your account. We receive nothing.
 - Pulldemon uses your login only for your own changes. Read [whose changes count as yours](guides/whose-changes.md).
 - If you also set up a key or your own model, Pulldemon uses that. To choose Claude, add `--driver claude`.
+- If Claude Code is not ready and you are signed in to Codex, [Pulldemon uses Codex](#use-your-chatgpt-login).
 
 Read [what the sandbox can see of your login](../COMPLIANCE.md#your-own-claude-login-in-a-local-review).
 
@@ -101,6 +102,7 @@ npx pulldemon review --driver codex
 
 - Each review counts toward the limits of your ChatGPT plan.
 - If Codex is all that you set up, you can leave out `--driver codex`. If you also use Claude Code, Claude comes first.
+- If Claude Code is not ready, Pulldemon uses Codex. Your code then goes to OpenAI. To choose yourself, add `--driver`.
 - One review runs at a time. A second one waits for up to 10 minutes.
 - Your login stays with Codex. The commands that Codex runs cannot read it or use the network.
 - The same rules decide [which changes count as yours](guides/whose-changes.md).
