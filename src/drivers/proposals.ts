@@ -10,6 +10,7 @@ import { repairReviewFindings } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+import { plainPrompt } from './plain-prompt.ts'
 
 export type DriverEffortLevel = 'low' | 'medium' | 'high'
 
@@ -181,6 +182,9 @@ export function buildDriverSystemPrompt(
     '## Job Context',
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+    ...(reviewPr !== undefined
+      ? ['- Agent instruction files, such as `AGENTS.md`, are the base versions or are left out. Read the diff for changes to them.']
+      : []),
   )
 
   if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
@@ -516,5 +520,5 @@ export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
     '```',
   )
 
-  return lines.join('\n')
+  return plainPrompt(lines.join('\n'))
 }

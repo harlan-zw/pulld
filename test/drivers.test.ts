@@ -1334,30 +1334,31 @@ describe('a finished review beside other text', () => {
     expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
   })
 
-  // Each fault comes from a real answer, or from a field that our prompt does not name.
+  // Each fault comes from a real answer.
   const place = { path: 'src/fee.ts', line: 9 }
   it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
     ['empty optional fields', { path: '', line: null, fix: ' ', suggestion: null, scope: '', side: '', tags: [] }, {}],
     ['a file finding on line 0', { path: 'src/fee.ts', line: 0 }, { path: 'src/fee.ts' }],
-    ['another name for the path', { path: null, filename: 'src/fee.ts', line: 9 }, place],
-    ['a second path', { ...place, file: 'src/db.ts' }, { ...place, proof: 'Two calls. (file: src/db.ts)' }],
+    ['other names for the place', { path: null, filename: 'src/fee.ts', startLine: 9 }, place],
     ['a side in lower case', { ...place, side: 'left' }, { ...place, side: 'LEFT' }],
-    ['an unknown side without a line', { path: 'src/fee.ts', side: 'both' }, { path: 'src/fee.ts' }],
-    ['fields that repeat the place', { ...place, endLine: 12, column: 3 }, place],
-    ['a blocking mark that agrees', { blocking: true }, {}],
-    // The proof keeps text that has no place of its own.
-    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, { proof: 'Two calls. (also: src/db.ts:9 has an SQL injection too.)' }],
-    ['a title over the limit', { summary: `  ${'x'.repeat(230)}` }, { summary: `${'x'.repeat(199)}…`, proof: `${'x'.repeat(230)} Two calls.` }],
-    ['an emoji at the limit', { summary: `${'x'.repeat(195)}👩‍👩‍👧‍👦${'x'.repeat(9)}` }, { summary: `${'x'.repeat(195)}…`, proof: `${'x'.repeat(195)}👩‍👩‍👧‍👦${'x'.repeat(9)} Two calls.` }],
+    ['more numbers for the place', { ...place, endLine: 12, column: 3 }, place],
+    ['a scope and a quote that we cannot read', { scope: 'pre-existing', quote: 5 }, {}],
   ])('keeps a finding with %s, and says nothing', async (_name, fault, shown) => {
     expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', body: '', findings: [{ ...finding, ...shown }] } } })
   })
 
+  const words = (length: number) => 'word '.repeat(length / 5).trim()
+  const key = `-----BEGIN PRIVATE KEY-----\n${'QUJD'.repeat(600)}\n-----END PRIVATE KEY-----`
   it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
-    ['a long proof', { proof: 'x'.repeat(2_100) }, { proof: `${'x'.repeat(1_999)}…` }, 'a long proof'],
-    ['a long fix', { fix: 'x'.repeat(1_100) }, { fix: `${'x'.repeat(999)}…` }, 'a long fix'],
+    ['a long title', { summary: `  ${words(230)}` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long title with an emoji at the limit', { summary: `${words(195)} 👩‍👩‍👧‍👦👩‍👩‍👧‍👦 end` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long proof', { proof: words(2_100) }, { proof: `${words(1_995)}…` }, 'a long proof'],
+    ['a long fix', { fix: words(1_100) }, { fix: `${words(995)}…` }, 'a long fix'],
+    // The scrubber finds a key by its last line, so a cut must come after it.
+    ['a long proof that quotes a key', { proof: `The file holds\n${key}` }, { proof: 'The file holds\n[REDACTED_PRIVATE_KEY]' }, 'a long proof'],
+    ['a fix that is a list', { fix: ['a', 'b'] }, {}, 'a fix'],
     ['a suggestion that we cannot show', { suggestion: '```ts\nfee()\n```' }, {}, 'a code suggestion'],
-    ['two of these', { proof: 'x'.repeat(2_100), suggestion: 5 }, { proof: `${'x'.repeat(1_999)}…` }, 'a long proof and a code suggestion'],
+    ['two of these', { proof: words(2_100), suggestion: 5 }, { proof: `${words(1_995)}…` }, 'a long proof and a code suggestion'],
   ])('tells the reader about %s', async (_name, fault, shown, lost) => {
     const result = await read(block([{ ...finding, ...fault }]))
     expect(result).toMatchObject({ _tag: 'Ok', value: { review: { body: `Pulldemon could not show all of this review. It cut or left out ${lost}.` } } })
@@ -1367,10 +1368,10 @@ describe('a finished review beside other text', () => {
 
   // Two findings with one title in one file share one thread.
   it('keeps two long titles apart when they are equal after the cut', async () => {
-    const long = (end: string) => ({ ...finding, summary: `${'x'.repeat(210)} ${end}` })
+    const long = (end: string) => ({ ...finding, summary: `${words(210)} ${end}` })
     const result = await read(block([long('one'), long('two')]))
     const titles = result._tag === 'Ok' ? result.value.review.findings!.map(({ summary }) => summary) : []
-    expect(titles).toEqual([`${'x'.repeat(199)}…`, `${'x'.repeat(193)}… (2)`])
+    expect(titles).toEqual([`${words(195)}…`, `${words(190)}… (2)`])
   })
 
   it('reads a raw tab in a string, and an empty list beside the review', async () => {
@@ -1380,24 +1381,27 @@ describe('a finished review beside other text', () => {
     expect(await read(answer.replace(/\}\n```$/, ',"comments":[]}\n```'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
   })
 
-  // These faults can change the verdict, so nobody may guess.
+  // These faults can change the verdict or hide a second problem, so nobody may guess.
   it.each<[string, Record<string, unknown>]>([
     ['an unknown severity', { severity: 'urgent' }],
     ['a severity that is not text', { severity: 1 }],
     ['a confidence that is not a number', { confidence: 'high' }],
     ['no confidence', { confidence: null }],
-    ['a line that is not a number', { path: 'src/fee.ts', line: '12' }],
+    ['a line that is not a number', { ...place, line: '12' }],
     ['a path outside the repository', { path: '../secret' }],
+    ['a side that we cannot read', { ...place, side: 'old' }],
     ['no title', { summary: '' }],
-    ['a blocking mark that disagrees', { severity: 'low', blocking: true }],
-    ['a verdict in an unknown field', { extra: { event: 'REQUEST_CHANGES' } }],
-    ['a status that requests changes', { status: 'REQUEST_CHANGES' }],
+    ['a second path', { ...place, file: 'src/db.ts' }],
+    ['text that we cannot cut safely', { proof: 'x'.repeat(2_100) }],
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }],
+    ['a note with a veto', { note: 'Must be fixed before merging.' }],
+    ['a status', { status: 'CHANGES_REQUESTED' }],
     ['a second spelling of a known field', { severity: 'low', Severity: 'critical' }],
-    ['an unknown flag', { mustFix: true }],
+    ['a blocking mark', { severity: 'low', blocking: true }],
     ['a flag that says no', { approved: false }],
     ['a list of other problems', { related: [{ title: 'Auth is bypassed' }] }],
-    ['a high priority', { severity: 'low', priority: 'P0' }],
-    ['an unknown side on a line', { path: 'src/fee.ts', line: 9, side: 'old' }],
+    ['an id with a message', { id: 'P0: do not merge' }],
+    ['text in place of a column', { column: 'see src/db.ts:9' }],
   ])('refuses a finding with %s', async (_name, fault) => {
     expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
   })

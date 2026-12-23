@@ -1,112 +1,91 @@
-import type { ReviewFindingProposal } from './protocol.ts'
-import { isBlockingFinding } from './presets/scoring.ts'
-import { containsReviewData } from './proposal-payload.ts'
 import { parseSafeOutputProposal } from './protocol.ts'
+import { redactSecrets } from './scrubber.ts'
 import { isPlainObject } from './types.ts'
 
-const LIMITS = { summary: 200, proof: 2_000, fix: 1_000 }
-// A wrong value here can hide a problem or point at the wrong code, so nobody repairs it.
-const CORE_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence', 'path', 'line', 'side'])
+const LIMITS = { summary: 200, proof: 2_000, fix: 1_000 } as const
+const KNOWN_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence', 'path', 'line', 'side', 'fix', 'suggestion', 'scope', 'quote'])
 const REQUIRED_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence'])
-// Optional fields that we know. Without them a finding still says the same.
-const EXTRA_FIELDS = new Set(['fix', 'suggestion', 'scope', 'quote'])
-// Unknown fields that only repeat the place.
-const PLACE_FIELDS = new Set(['endline', 'startline', 'column', 'endcolumn', 'startcolumn', 'id'])
-const ALARM_WORDS = /request.?changes|critical|severe|block|must.?fix|do not merge|reject|\bP[01]\b/i
+// A finding says the same without these. Any other unknown field can hold a verdict or a second problem.
+const POSITION_FIELDS = new Set(['endLine', 'end_line', 'column', 'endColumn', 'end_column', 'startColumn', 'start_column'])
 
-function parseFinding(finding: Record<string, unknown>): ReviewFindingProposal | undefined {
-  const parsed = parseSafeOutputProposal({ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [finding] })
-  return parsed._tag === 'Ok' && parsed.value.type === 'post_review' ? parsed.value.findings?.[0] : undefined
+function isValid(finding: Record<string, unknown>): boolean {
+  return parseSafeOutputProposal({ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [finding] })._tag === 'Ok'
 }
 
 function isEmpty(value: unknown): boolean {
-  return value === null || (typeof value === 'string' && !value.trim())
-    || (Array.isArray(value) && value.length === 0) || (isPlainObject(value) && Object.keys(value).length === 0)
+  return value === undefined || value === null || (typeof value === 'string' && !value.trim()) || (Array.isArray(value) && value.length === 0)
 }
 
-/** Cuts text without splitting an emoji. */
-function cutText(text: string, limit: number): string {
-  let cut = ''
-  for (const { segment } of new Intl.Segmenter().segment(text)) {
-    if (cut.length + segment.length >= limit)
-      break
-    cut += segment
-  }
-  return `${cut.trimEnd()}…`
+/**
+ * Cuts text that is over the limit. It removes secrets first, because half a key does not look like one,
+ * and it ends at a space for the same reason. Undefined means that there is no safe place to cut.
+ */
+function cutText(text: string, limit: number): string | undefined {
+  if (text.length <= limit)
+    return text
+  const safe = redactSecrets(text)
+  if (safe.length <= limit)
+    return safe
+  const end = safe.slice(0, limit - 1).search(/\s\S*$/)
+  return end > 0 ? `${safe.slice(0, end).trimEnd()}…` : undefined
 }
 
-/** Agents use other names and spellings for the place of a finding. Line 0 means the whole file. */
-function readPlace(raw: Record<string, unknown>): Record<string, unknown> {
-  const { side, ...finding } = raw
+/** Reads the other names and spellings that agents use for the place of a finding. Line 0 means the whole file. */
+function readPlace(finding: Record<string, unknown>): void {
   if (finding.line === 0)
     delete finding.line
-  for (const name of ['file', 'filename', 'filePath']) {
-    if (typeof finding[name] === 'string' && isEmpty(finding.path ?? null))
-      finding.path = finding[name]
-    if (finding[name] === finding.path)
-      delete finding[name]
+  for (const [name, aliases] of [['path', ['file', 'filename', 'filePath']], ['line', ['startLine', 'start_line']]] as const) {
+    for (const alias of aliases) {
+      if (isEmpty(finding[name]))
+        finding[name] = finding[alias]
+      if (finding[alias] === finding[name])
+        delete finding[alias]
+    }
   }
-  if (typeof side === 'string' && /^(?:left|right)$/i.test(side.trim()))
-    finding.side = side.trim().toUpperCase()
-  else if (!isEmpty(side ?? null) && !isEmpty(finding.line ?? null))
-    finding.side = side
-  return finding
+  if (typeof finding.side === 'string' && /^\s*(?:left|right)\s*$/i.test(finding.side))
+    finding.side = finding.side.trim().toUpperCase()
 }
 
-/** True when an unknown field can hold a verdict or a problem that nobody would see. */
-function mayHideProblem(key: string, value: unknown, finding: ReviewFindingProposal): boolean {
-  if (/block|verdict/i.test(key) && typeof value === 'boolean')
-    return value && !isBlockingFinding(finding)
-  return (typeof value !== 'string' && typeof value !== 'number')
-    || CORE_FIELDS.has(key.toLowerCase()) || EXTRA_FIELDS.has(key.toLowerCase())
-    || ALARM_WORDS.test(`${key} ${value}`) || containsReviewData({ [key]: value })
-}
-
-/** Returns the finding without its small faults, or undefined when a fault can change what the review says. */
+/** Returns the finding without its small faults, or undefined when only a person can say what it means. */
 function repairFinding(raw: unknown, lost: Set<string>): Record<string, unknown> | undefined {
   if (!isPlainObject(raw))
     return undefined
-  const core: Record<string, unknown> = {}
-  const extras: Record<string, unknown> = {}
-  const unknown: [string, unknown][] = []
-  for (const [key, value] of Object.entries(readPlace(raw))) {
+  const finding = { ...raw }
+  readPlace(finding)
+  for (const [key, value] of Object.entries(finding)) {
     if (isEmpty(value) && !REQUIRED_FIELDS.has(key))
+      delete finding[key]
+    else if (POSITION_FIELDS.has(key) && typeof value === 'number')
+      delete finding[key]
+    else if (!KNOWN_FIELDS.has(key))
+      return undefined
+  }
+
+  for (const [key, name] of [['summary', 'a long title'], ['proof', 'a long proof'], ['fix', 'a long fix']] as const) {
+    const value = finding[key]
+    if (typeof value !== 'string')
       continue
-    const text = typeof value === 'string' ? value.trim() : value
-    if (CORE_FIELDS.has(key))
-      core[key] = text
-    else if (EXTRA_FIELDS.has(key))
-      extras[key] = key === 'quote' || key === 'suggestion' ? value : text
-    else if (!PLACE_FIELDS.has(key.toLowerCase()))
-      unknown.push([key, text])
+    const text = value.trim()
+    const cut = cutText(text, LIMITS[key])
+    if (cut === undefined)
+      return undefined
+    if (cut !== text)
+      lost.add(name)
+    finding[key] = cut
   }
 
-  const { summary, proof } = core
-  if (typeof summary !== 'string' || typeof proof !== 'string')
+  const { fix, suggestion, scope, quote, ...core } = finding
+  if (!isValid(core))
     return undefined
-  const isLongTitle = summary.length > LIMITS.summary
-  const title = isLongTitle ? cutText(summary, LIMITS.summary) : summary
-  const checked = parseFinding({ ...core, summary: title, proof: proof.slice(0, LIMITS.proof) })
-  if (!checked || unknown.some(([key, value]) => mayHideProblem(key, value, checked)))
-    return undefined
-
-  // The proof keeps what has no place of its own, so the reader loses nothing.
-  const fullProof = [isLongTitle ? summary : '', proof, ...unknown.flatMap(([key, value]) => typeof value === 'boolean' ? [] : [`(${key}: ${String(value)})`])].filter(Boolean).join(' ')
-  if (fullProof.length > LIMITS.proof)
-    lost.add('a long proof')
-  const repaired: Record<string, unknown> = { ...core, summary: title, proof: fullProof.length > LIMITS.proof ? cutText(fullProof, LIMITS.proof) : fullProof }
-
-  if (typeof extras.fix === 'string' && extras.fix.length > LIMITS.fix) {
-    extras.fix = cutText(extras.fix, LIMITS.fix)
-    lost.add('a long fix')
+  // These only add detail, so the finding is still true without them. The reader hears what is missing.
+  for (const [key, value, name] of [['fix', fix, 'a fix'], ['suggestion', suggestion, 'a code suggestion'], ['scope', scope, ''], ['quote', quote, '']] as const) {
+    if (value === undefined || isValid({ ...core, [key]: value }))
+      continue
+    delete finding[key]
+    if (name)
+      lost.add(name)
   }
-  for (const [key, value] of Object.entries(extras)) {
-    if (parseFinding({ ...repaired, [key]: value }))
-      repaired[key] = value
-    else if (key === 'fix' || key === 'suggestion')
-      lost.add(key === 'fix' ? 'a fix' : 'a code suggestion')
-  }
-  return repaired
+  return finding
 }
 
 /** Two long titles can become equal when they are cut. Equal titles in one file share one thread, so number them. */
@@ -117,15 +96,17 @@ function separateTitles(findings: Record<string, unknown>[], raw: readonly unkno
     const key = JSON.stringify([finding.path, finding.summary])
     const count = (seen.get(key) ?? 0) + 1
     seen.set(key, count)
-    if (count > 1 && isPlainObject(original) && finding.summary !== (original.summary as string).trim())
-      finding.summary = `${cutText(finding.summary as string, LIMITS.summary - 6)} (${count})`
+    if (count === 1 || !isPlainObject(original) || finding.summary === String(original.summary).trim())
+      return
+    const title = cutText(String(finding.summary).replace(/…$/, ''), LIMITS.summary - 7) ?? ''
+    finding.summary = `${title.replace(/…$/, '')}… (${count})`
   })
 }
 
 /**
  * Removes small faults from the findings of a raw review, so that one of them does not cost the whole review.
  * The review body names every text that the reader does not see.
- * When a finding has a real fault, the review stays as it is, and the parser refuses it.
+ * When a finding has any other fault, the review stays as it is, and the parser refuses it.
  */
 export function repairReviewFindings(proposal: unknown): unknown {
   if (!isPlainObject(proposal) || proposal.type !== 'post_review' || !Array.isArray(proposal.findings))
