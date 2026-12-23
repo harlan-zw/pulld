@@ -69,7 +69,7 @@ function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, widt
     wrap(sentence(finding.summary), '  ', at ? '  ' : `  ${number}`),
     wrap(sentence(finding.proof), '  '),
     ...(finding.fix ? ['', wrap(`Fix: ${sentence(finding.fix)}`, '  ')] : []),
-    ...(finding.unconfirmed ? ['', wrap('The reviewer could not tell if this is fixed.', '  ')] : []),
+    ...(finding.unconfirmed ? ['', wrap('The reviewer could not tell if this is gone.', '  ')] : []),
   ].join('\n')
 }
 

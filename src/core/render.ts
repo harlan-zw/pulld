@@ -143,7 +143,7 @@ function problemBlock(report: ReviewReport, finding: ReportedFinding, index: num
     `${numbered ? `${index + 1}. ` : ''}**${sentence(finding.summary)}**`,
     `${indent}${escapeBlockStart(brief(finding.proof))}${location(report, finding)}`,
     finding.fix && `${indent}**Fix:** ${brief(finding.fix)}`,
-    finding.unconfirmed && `${indent}The reviewer could not tell if this is fixed.`,
+    finding.unconfirmed && `${indent}The reviewer could not tell if this is gone.`,
   ].filter(Boolean).join('  \n')
 }
 

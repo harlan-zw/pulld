@@ -33,7 +33,7 @@ describe('the review comment', () => {
   it('never says that a problem is fixed without a check', () => {
     for (const [name, text] of Object.entries(commentStates)) {
       if (!name.startsWith('fixed'))
-        expect(text.replace('could not tell if this is fixed', '')).not.toMatch(/\bfixed\b/i)
+        expect(text).not.toMatch(/\bfixed\b/i)
     }
   })
 
@@ -117,7 +117,7 @@ describe('the terminal text', () => {
 
   it('keeps a fixed problem apart from an open one', () => {
     const text = renderTerminalReview(terminalStates['still-open']!)
-    expect(text).toContain('could not tell if this is fixed.\n\nFixed: Anyone who can push')
+    expect(text).toContain('could not tell if this is gone.\n\nFixed: Anyone who can push')
   })
 
   it.each([40, 60, 200])('fits a window of %i columns', (width) => {
