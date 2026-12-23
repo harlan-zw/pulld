@@ -43,6 +43,7 @@ import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
 import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
+import { readGitHubCliLogin } from './github-server.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
@@ -343,7 +344,8 @@ export function parseReviewTarget(target: string | undefined): ParsedReviewTarge
     try {
       const parsedUrl = new URL(trimmed)
       const pathMatch = PR_PATH_PATTERN.exec(parsedUrl.pathname)
-      if (parsedUrl.protocol === 'https:' && parsedUrl.hostname && pathMatch?.[1] && pathMatch[2]) {
+      // The address of a pull request has no user part.
+      if (parsedUrl.protocol === 'https:' && parsedUrl.hostname && !parsedUrl.username && !parsedUrl.password && pathMatch?.[1] && pathMatch[2]) {
         const prNumber = Number.parseInt(pathMatch[2], 10)
         if (Number.isSafeInteger(prNumber) && prNumber > 0) {
           return {
@@ -527,13 +529,14 @@ interface LocalExecResult {
 async function defaultLocalExec(
   command: string,
   args: readonly string[],
-  options: OnboardExecOptions & { signal?: AbortSignal } = {},
+  options: OnboardExecOptions & { signal?: AbortSignal, env?: NodeJS.ProcessEnv } = {},
 ): Promise<LocalExecResult> {
   const maxOutputChars = options.maxOutputChars ?? MAX_EXEC_OUTPUT_CHARS
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.env ? { env: options.env } : {}),
       ...(command === 'git' ? { env: withExplicitGitFolders(gitDiffEnvironment(process.env)) } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -1270,11 +1273,12 @@ async function stagePullRequestCommit(input: {
   sha: string
   gitDir: string
   stagingDir: string
+  env: NodeJS.ProcessEnv
   signal: AbortSignal | undefined
 }): Promise<Result<void, TaskFailure>> {
-  const { cwd, url, sha, gitDir, stagingDir, signal } = input
+  const { cwd, url, sha, gitDir, stagingDir, env, signal } = input
   const local = await findCommitInCheckout(cwd, sha)
-  const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, ...(signal ? { signal } : {}) })
+  const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, env, ...(signal ? { signal } : {}) })
   if (source._tag === 'Err')
     return source
   return stageCommit(source.value, stagingDir, sha, signal)
@@ -1615,13 +1619,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
   const { signal } = options
+  const parsedTarget = parseReviewTarget(options.target)
+  const typedHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
+  let githubLogin = readGitHubCliLogin(typedHostname, true)
   const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
-    defaultLocalExec(command, args, { ...execOptions, ...(signal ? { signal } : {}) }))
+    defaultLocalExec(command, args, { ...execOptions, ...(command === 'gh' ? { env: githubLogin.env } : {}), ...(signal ? { signal } : {}) }))
   const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
   const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
   const cwd = root ?? initialCwd
 
-  const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   if (options.post && prNumber === undefined) {
     return err({
@@ -1637,7 +1643,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       message: 'This is a bare Git repository, so it has no files to review. Create a worktree of your branch, then start the review in that folder.',
     })
   }
-  let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
+  let githubHostname = typedHostname
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
   let baseSha: string | undefined
   let policyBaseSha: string | undefined
@@ -1729,6 +1735,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const detected = await detectOriginRepository(execFn, cwd)
       repository = detected?.repository
       githubHostname ??= detected?.hostname
+      githubLogin = readGitHubCliLogin(githubHostname, false)
     }
     if (!repository) {
       return err({
@@ -1742,6 +1749,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return prMetaRes
     if (prMetaRes.value.exitCode !== 0) {
       const detail = (prMetaRes.value.stderr || prMetaRes.value.stdout).trim() || `exit code ${prMetaRes.value.exitCode}`
+      if (githubLogin.unusedToken && /gh auth login|HTTP 401/.test(detail)) {
+        return err({
+          _tag: 'Authorization',
+          message: `${githubLogin.unusedToken} does not say which server it is for. Only if ${githubHostname} is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=${githubHostname}`,
+        })
+      }
       return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })
     }
     let parsedMeta: unknown
@@ -2240,7 +2253,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     try {
       await mkdir(trackedStagingDir, { recursive: true })
       const staged = pullRequestUrl && headSha
-        ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, signal: options.signal })
+        ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, env: githubLogin.env, signal: options.signal })
         : workspaceCommit
           ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit, options.signal)
           : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
