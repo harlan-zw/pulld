@@ -48,6 +48,10 @@ jobs:
         run: pnpm typecheck
       - name: Generate static site
         run: pnpm generate
+      - name: Check canonical URLs
+        run: |
+          grep -Fq '<link rel="canonical" href="https://pulld.dev/">' .output/public/index.html
+          grep -Fq '<link rel="canonical" href="https://pulld.dev/raw/">' .output/public/raw/index.html
       - name: Dry-run Cloudflare deploy
         run: pnpm exec cf deploy .output/public --dry-run
 
