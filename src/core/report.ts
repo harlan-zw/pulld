@@ -23,6 +23,8 @@ export interface FinishedReview {
   partial?: ReviewReport['partial']
   linesOnly?: boolean
   checks?: ReviewReport['checks']
+  /** The reviewer rates an older bug and a small remark apart, as Claude Code's own review does. */
+  ownReview?: boolean
   /** Set when the reviewer read only the lines that came after `since`. */
   newLines?: ReviewReport['newLines']
   /** What an earlier full review said about the change. */
@@ -44,7 +46,9 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     return quote ? { ...finding, quote } : finding
   }
   const listed = open.filter(isListedFollowUpFinding)
+  // Other reviewers call many small findings "existing", so there the word proves nothing.
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
+    || (input.ownReview === true && finding.scope === 'existing')
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
   const doubt = doubtAbout(review, open.some(isBlockingFinding))
   // A reviewer who saw only new lines can describe only those.

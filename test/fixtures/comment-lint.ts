@@ -8,7 +8,7 @@ const BANNED = [
   [/\b(?:Oops|Uh oh|Sorry|please note)\b/i, 'filler'],
 ] as const
 
-const FIRST_LINE = /^(?:🟢 \*\*(?:No problems found|Fixed\. No problems left)\.\*\*|🟡 \*\*(?:Please .+|No problems (?:found|left)(?:, but a check failed| so far\. Checks are still running)\.)\*\*|🔴 \*\*Fix \d+ problems? before you merge\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
+const FIRST_LINE = /^(?:🟢 \*\*(?:No problems found|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No problems (?:found|left)(?:, but a check failed| so far\. Checks are still running)\.)\*\*|🔴 \*\*Fix \d+ problems? before you merge\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
 
 /** What a reader sees before they open anything. Code, links and the label are not prose. */
 function visible(text: string): string {

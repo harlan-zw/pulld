@@ -37,6 +37,13 @@ describe('the report of a finished review', () => {
     expect(report.problems[0]!.quote).toBe('log(token)')
   })
 
+  it('asks a person to check an older bug, but only when the reviewer rates bugs and remarks apart', () => {
+    const older = { ...problem, id: '1', severity: 'medium' as const, confidence: 60, scope: 'existing' as const }
+    const remark = { ...problem, id: '2', severity: 'medium' as const, confidence: 60 }
+    expect(buildReviewReport({ ...base, open: [older, remark], ownReview: true })).toMatchObject({ possible: [{ id: '1' }], notes: [{ id: '2' }] })
+    expect(buildReviewReport({ ...base, open: [older, remark] })).toMatchObject({ possible: [], notes: [{ id: '1' }, { id: '2' }] })
+  })
+
   it('names the file that no reviewer can read as text', () => {
     expect(buildReviewReport(base)).toMatchObject({ unreadable: ['logo.png'], files: 2 })
   })

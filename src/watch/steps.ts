@@ -98,6 +98,7 @@ export function createReviewSteps({ cwd, exec, checkReady, runReview = runLocalR
       const { checks } = await readChecks(exec, cwd, repository, baseRef, headSha)
       if (!checks || checks.state === 'running')
         return ok(undefined)
+      let updated: string | undefined
       const written = await publish({
         exec,
         cwd,
@@ -109,11 +110,16 @@ export function createReviewSteps({ cwd, exec, checkReady, runReview = runLocalR
           // Somebody deleted the comment. A bare check result must not bring it back.
           if (current === undefined)
             throw new Error('The comment is gone.')
-          return updateChecks(current, checks) ?? current
+          updated = updateChecks(current, checks)
+          return updated ?? current
         },
       }).catch((error: unknown) => err<TaskFailure>({ _tag: 'Permanent', message: String(error) }))
       return written._tag === 'Ok'
-        ? ok({ outcome: checks.state === 'passed' ? 'clear' : 'look', headline: checksHeadline(headline.startsWith('No problems left'), checks.state) })
+        ? ok({
+            outcome: checks.state === 'passed' ? 'clear' : 'look',
+            // The comment also counts the optional notes, so take its first line.
+            headline: /\*\*(.+?)\*\*/.exec(updated ?? '')?.[1] ?? checksHeadline({ fixed: headline.startsWith('No problems left'), notes: 0 }, checks.state),
+          })
         : written
     },
   }

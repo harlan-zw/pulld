@@ -2,7 +2,7 @@ import type { FollowedProblem } from './follow.ts'
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { plural } from '../review-format.ts'
 import { plainText } from '../terminal-text.ts'
-import { describeCoverage, describeFailedCheck, FOLLOW_FAILED, reviewHeadline, reviewOutcome, stillThere } from './render.ts'
+import { describeCoverage, describeFailedCheck, FOLLOW_FAILED, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -107,13 +107,13 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
   const text = plainText([
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
-    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
+    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  ${whyPossible(finding)}`)),
     outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 && stillThere(report).length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
     ...[...stillThere(report), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')].map(problem => followedLines(problem, wrap)),
     report.followFailed && FOLLOW_FAILED,
     report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report.checks))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
     report.moved && wrap(sentence(report.moved)),
-    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
+    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}${problem.state === 'fixed' && problem.path && problem.proofLine ? ` See ${place({ ...problem, line: problem.proofLine })}.` : ''}`, '  ', '')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),
     [
       noTest && 'You changed code but no test file.',

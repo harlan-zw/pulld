@@ -17,8 +17,10 @@ import type {
   AgentBackend,
   ConcreteAgentBackend,
   JobSpec,
+  PriorCheck,
   ReviewFindingProposal,
   SafeOutputProposal,
+  ThreadCheck,
 } from './protocol.ts'
 import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
@@ -39,6 +41,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { reportChecks } from './core/checks.ts'
+import { confirmLines, EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt } from './core/earlier-check.ts'
 import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
 import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
@@ -47,11 +50,13 @@ import { renderTerminalReview } from './core/terminal.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
+import { readSafeWorkspaceTextFile } from './drivers/workspace-file.ts'
 import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential, watchClaudeLogin } from './local-readiness.ts'
+import { PROVIDER_TIER_MODELS } from './model-tier.ts'
 import { explainNewLines, findNewLines, hashReviewSettings, keepHigherRisk, keepWholeJudgement, WHOLE_PATCH_FILE } from './new-lines.ts'
 import { readPackageVersion } from './package-version.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
@@ -95,6 +100,8 @@ const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
+/** A small model mistypes ids of 64 characters. Twins with the same start get no answer. */
+const SHORT_ID_CHARS = 8
 const MAX_CI_API_PAGES = 10
 const CI_API_PAGE_SIZE = 100
 const GITHUB_COMPARE_MAX_FILES = 300
@@ -323,6 +330,8 @@ export interface LocalReviewResult extends ReviewBranding {
   findings: ReviewFindingProposal[]
   blockingCount: number
   followUpCount: number
+  /** The agent provider ran its own review. It gives no confidence, so never show one. */
+  ownReview?: true
   floor?: MergeRiskFloorResult
   assessment?: PullRequestAssessment
   usage?: Usage
@@ -2106,7 +2115,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
     ...(newLines ? { newLinesSince: newLines.since, wholeDiffFile: WHOLE_PATCH_FILE } : {}),
-    ...(toCheck.length > 0 ? { priorFindings: toCheck.map(priorFindingContext) } : {}),
+    ...(toCheck.length > 0 ? { priorFindings: toCheck.map(problem => ({ ...priorFindingContext(problem), fingerprint: problem.id.slice(0, SHORT_ID_CHARS) })) } : {}),
     ...(others?.threads.length ? { otherReviewers: threadContext(others, text => redactSecrets(text, { privateDetails })) } : {}),
   })
 
@@ -2193,7 +2202,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
     }))
 
-  const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
+  // The provider's own review finds more than our prompt. It cannot follow the repository's own review
+  // instructions or fill in the risk classification that a repository can require.
+  const ownReview = repoConfig.reviewPrompt === undefined && effectiveClassifierMode !== 'enforce'
+    ? selectedDriver.review
+    : undefined
+
+  const runPass = async (job: JobSpec, round: number, turn: Partial<Pick<DriverRunContext, 'model' | 'systemPrompt'>> = {}): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
       if (signal?.aborted)
         return stopped
@@ -2223,6 +2238,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         // The first prompt can ask for a classification, so it must also show its shape. The security turn asks for none.
         systemPrompt: buildDriverSystemPrompt(job, undefined, round === 1 && effectiveClassifierMode ? { classifierMode: effectiveClassifierMode } : {}),
         userPrompt: job.prompt,
+        ...turn,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
         onEvent: (event) => {
@@ -2235,8 +2251,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
+      const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
       const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
-      return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(() => {
+      return runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(() => {
         const clash = findClash?.()
         if (clash)
           warnings.push(clash)
@@ -2252,6 +2269,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
+  /** What a reviewer said about earlier problems. Missing when nobody answered, which is not the same as "cannot tell". */
+  let answers: { priorChecks: PriorCheck[], threadChecks: ThreadCheck[] } | undefined
 
   options.onStart?.(`Reviewing ${files.length} changed ${files.length === 1 ? 'file' : 'files'} with ${PROVIDER_NAMES[selectedDriver.id]}. This can take a few minutes.`)
   try {
@@ -2307,6 +2326,32 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         }
       }
     }
+    let answer = ownReview ? undefined : rawPostReview
+    const questions = { prNumber: driverPrNumber, own: toCheck.length > 0, others: Boolean(others?.threads.length) }
+    // "Gone" needs the whole files and a whole review, so do not pay for a question that nobody can answer.
+    if (ownReview && (questions.own || questions.others) && !partial && context !== 'diff_only' && !signal?.aborted
+      && !securityPassIncompleteReason && securityPassResult?._tag !== 'Err') {
+      const model = effectiveModel ?? PROVIDER_TIER_MODELS[selectedDriver.id].standard
+      const earlierCheck = await runPass(
+        { ...jobSpec, id: `${jobSpec.id}-earlier`, prompt: earlierCheckPrompt(questions) },
+        2,
+        { systemPrompt: EARLIER_CHECK_SYSTEM_PROMPT, ...(model ? { model } : {}) },
+      )
+      usage = mergeUsage(usage, earlierCheck._tag === 'Ok' ? earlierCheck.value.usage : earlierCheck.error.usage)
+      // The review itself is finished and paid for. Keep it.
+      if (earlierCheck._tag === 'Err')
+        warnings.push(`The earlier problems were not checked. ${redactSecrets(earlierCheck.error.message, { privateDetails })}`)
+      else
+        answer = earlierCheck.value.review
+    }
+    if (answer) {
+      const { priorChecks = [], threadChecks = [] } = scrubProposal(answer, { privateDetails }) as typeof answer
+      const read = (path: string) => readSafeWorkspaceTextFile(sandboxes.at(-1)!.paths.workspaceDir, path)
+      answers = {
+        priorChecks: await confirmLines(priorChecks, id => toCheck.find(problem => problem.id.startsWith(id))?.path, read),
+        threadChecks: await confirmLines(threadChecks, id => others?.threads.find(thread => thread.id === id)?.path, read),
+      }
+    }
   }
   finally {
     for (const prepared of sandboxes) {
@@ -2339,14 +2384,23 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   const raised = findings
-  const settle = (comment: string | undefined) => settleProblems({
-    before: readFinishedReview(comment ?? '')?.problems ?? [],
-    raised,
-    // A question without an answer is not a yes. Without a question, nobody looked.
-    checks: toCheck.length > 0 ? scrubbedProposal.priorChecks ?? [] : undefined,
-    ...(headSha ? { headSha } : {}),
-    partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
-  })
+  const settle = (comment: string | undefined) => {
+    const { open, closed } = settleProblems({
+      before: readFinishedReview(comment ?? '')?.problems ?? [],
+      raised,
+      // A question without an answer is not a yes. Without a question, nobody looked.
+      checks: toCheck.length > 0 ? answers?.priorChecks : undefined,
+      ...(headSha ? { headSha } : {}),
+      partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
+    })
+    return {
+      open,
+      closed: closed.map((problem) => {
+        const line = problem.state === 'fixed' && problem.commit === headSha && answers?.priorChecks.find(check => problem.id.startsWith(check.id))?.line
+        return line ? { ...problem, proofLine: line } : problem
+      }),
+    }
+  }
   // Earlier problems that are still open count for the result, like new ones.
   findings = [...raised, ...settle(commentBefore).open.slice(raised.length)]
 
@@ -2642,7 +2696,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const compose = (comment: string | undefined) => {
     const settled = settle(comment)
     const followed = others
-      ? settleThreads(others, scrubbedProposal.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: Boolean(unread) })
+      ? settleThreads(answers ? others : { ...others, threads: [] }, answers?.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: Boolean(unread) })
           .map(problem => ({ ...problem, problem: neutralizeGitHubMarkdown(redactSecrets(problem.problem, { privateDetails }), { mode: 'pr-body' }) }))
       : undefined
     const report = buildReviewReport({
@@ -2652,13 +2706,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...settled,
       files: files.length,
       diffText: sanitizedDiff,
+      ...(ownReview ? { ownReview: true } : {}),
       ...(unread ? { partial: unread } : {}),
       ...(context === 'diff_only' ? { linesOnly: true } : {}),
       ...(checks ? { checks } : {}),
       ...(newLines ? { newLines: { since: newLines.since, fullAt: newLines.fullAt }, ...(newLines.last.about ? { about: newLines.last.about } : {}) } : {}),
       ...(safePrTitle ? { title: safePrTitle } : {}),
-      ...(followed ? { followed, followedLeft: others!.left } : {}),
-      ...(followFailed ? { followFailed: true } : {}),
+      ...(followed ? { followed, followedLeft: answers ? others!.left : 0 } : {}),
+      ...(followFailed || (others?.threads.length && !answers) ? { followFailed: true } : {}),
       ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
     })
     const { header } = canonicalReview({
@@ -2749,6 +2804,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     findings,
     blockingCount,
     followUpCount,
+    ...(ownReview ? { ownReview: true as const } : {}),
     floor: effectiveFloor,
     assessment,
     ...(usage ? { usage } : {}),

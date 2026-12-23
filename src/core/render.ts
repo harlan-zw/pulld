@@ -142,7 +142,7 @@ export function reviewHeadline(report: ReviewReport): string {
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
-  return checksHeadline(fixed, report.checks?.state)
+  return checksHeadline({ fixed, notes: report.notes.length }, report.checks?.state)
 }
 
 const STATE_LABELS = { 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
@@ -168,25 +168,35 @@ function readLink({ repository, headSha, read }: ReviewReport): string {
   return read ? findingLocation(repository, headSha, read.path, read.line).replace(/:\d+`/, '`') || `\`${read.path}\`` : ''
 }
 
+/** What a green first line needs to know. A real bug can hide in a note, so the line counts them. */
+export interface CleanResult {
+  fixed: boolean
+  notes: number
+}
+
 /** The first line when only the checks can still change it. */
-export function checksHeadline(fixed: boolean, state: ReportedChecks['state'] | undefined): string {
+export function checksHeadline({ fixed, notes }: CleanResult, state: ReportedChecks['state'] | undefined): string {
   const result = fixed ? 'No problems left' : 'No problems found'
   if (state === 'failed')
     return `${result}, but a check failed.`
   if (state === 'running')
     return `${result} so far. ${CHECKS_RUNNING}`
-  return fixed ? 'Fixed. No problems left.' : 'No problems found.'
+  return `${fixed ? 'Fixed. No problems left.' : 'No problems found.'}${notes > 0 ? ` ${plural(notes, 'optional note')}.` : ''}`
 }
 
 /** Hidden places in a comment that still waits for its checks. `updateChecks` writes only there. */
-export const CHECKS_SPOTS = {
-  found: '<!-- pulld:checks:found -->',
-  left: '<!-- pulld:checks:left -->',
-  coverage: '<!-- pulld:checks:coverage -->',
-} as const
+export const CHECKS_COVERAGE_SPOT = '<!-- pulld:checks:coverage -->'
+export function checksHeadlineSpot({ fixed, notes }: CleanResult): string {
+  return `<!-- pulld:checks:${fixed ? 'left' : 'found'}:${notes} -->`
+}
 
 function fixedNow(report: ReviewReport): StoredProblem[] {
   return (report.earlier ?? []).filter(problem => problem.state === 'fixed' && problem.commit === report.headSha)
+}
+
+/** A serious finding is here because nobody could prove it. A smaller one is here because it is an older bug. */
+export function whyPossible(finding: ReviewFindingProposal): string {
+  return finding.severity === 'medium' && finding.scope === 'existing' ? 'It was there before this change.' : 'The reviewer could not confirm this.'
 }
 
 function isNote(problem: StoredProblem): boolean {
@@ -263,10 +273,10 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const here = at ? ` at ${at}` : ''
   const outcome = reviewOutcome(report)
   const earlier = report.earlier ?? []
-  const fixedLine = (problem: StoredProblem) => `~~${sentence(problem.summary)}~~ Fixed${here}.`
+  const fixedLine = (problem: StoredProblem) => `~~${sentence(problem.summary)}~~ Fixed${here}.${problem.proofLine ? location(report, { ...(problem.path ? { path: problem.path } : {}), line: problem.proofLine }) : ''}`
   const oldNotes = earlier.filter(problem => isNote(problem) && (problem.state !== 'fixed' || problem.commit === report.headSha))
   const checksText = describeChecks(report)
-  const coverage = `${describeReading(report, here)}${report.checks?.state === 'running' ? CHECKS_SPOTS.coverage : ''}${checksText ? ` ${checksText}` : ''}`
+  const coverage = `${describeReading(report, here)}${report.checks?.state === 'running' ? CHECKS_COVERAGE_SPOT : ''}${checksText ? ` ${checksText}` : ''}`
   const change = report.change ? brief(report.change, 35, 2) : ''
   // Next to a real problem, an uncertain one is only a note. It must still show.
   const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
@@ -282,11 +292,11 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
     ]
     const left = report.problems.length - Math.min(problems, report.problems.length)
     const body = [
-      `${DOTS[outcome]} **${reviewHeadline(report)}**${outcome === 'running' ? CHECKS_SPOTS[fixedNow(report).length > 0 ? 'left' : 'found'] : ''}`,
+      `${DOTS[outcome]} **${reviewHeadline(report)}**${outcome === 'running' ? checksHeadlineSpot({ fixed: fixedNow(report).length > 0, notes: report.notes.length }) : ''}`,
       ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
-      ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
+      ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} ${whyPossible(finding)}`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.suggestUpdate && UPDATE_HINT,
       stillThere(report).slice(0, MAX_STILL_THERE).map(problem => `**Still there:** ${followedLine(problem)}`).join('  \n'),
