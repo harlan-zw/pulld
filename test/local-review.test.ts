@@ -328,7 +328,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(sandboxedRefusal._tag).toBe('Err')
     if (sandboxedRefusal._tag === 'Err')
-      expect(sandboxedRefusal.error.message).toContain('--unsafe-no-sandbox')
+      expect(sandboxedRefusal.error.message).toMatch(/^Can't review yet\. (?!.*unsafe)/s)
     expect(driverInvokedWithoutSandbox).toBe(false)
 
     // 1. Driver emits prose only with no structured post_review -> fail closed (Err).
