@@ -6,9 +6,10 @@ import { isDeepStrictEqual } from 'node:util'
 import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
 import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
+import { readReviewAnswer } from '../review-answer.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
+import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
 import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
@@ -21,11 +22,11 @@ export async function finishAssistantTurn(
   messages: readonly string[],
 ): Promise<Result<DriverTurnResult>> {
   if (requiresReviewVerdict(context.job.trigger, context.job.allowedOutputs)) {
-    const final = reviewCandidates(turn.finalText, false, context.allowPartialReview)
+    const final = readReviewAnswer(turn.finalText, false, context.allowPartialReview)?.reviews ?? null
     for (const message of messages) {
       if (message.trim() === turn.finalText)
         continue
-      const earlier = reviewCandidates(message, true, context.allowPartialReview)
+      const earlier = readReviewAnswer(message, true, context.allowPartialReview)?.reviews ?? null
       if (earlier?.length === 0)
         continue
       if (earlier?.length !== 1 || !isDeepStrictEqual(earlier, final)) {
@@ -86,7 +87,7 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
 export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number, allowPartialReview = false): string | undefined {
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
-  const candidates = reviewCandidates(text, false, allowPartialReview)
+  const candidates = readReviewAnswer(text, false, allowPartialReview)?.reviews ?? null
   if (candidates === null)
     return 'The structured review was cut off or malformed. Inspect the review before continuing.'
   if (!review && !candidates.length)
