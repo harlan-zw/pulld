@@ -65,7 +65,7 @@ const CLEAN_LINES = ['No findings.', 'Code review found no issues.']
 // 2.1.352 and later take a second look at the change. When that fails, they repeat the first list under this line.
 const SECOND_LOOK_FAILED = 'Second look didn\'t finish.'
 // 2.1.352 and later remove small and older problems on some models, and then end with these words.
-const LEFT_OUT = { reply: 'No important findings. Tell the user in those words.', printed: 'No important findings.' }
+const LEFT_OUT = { reply: 'No important findings. Tell the user in those words.', printed: 'No important findings.', shown: 'No important problems. Claude left out smaller ones.' }
 
 /** Listed, but below the level that blocks. */
 const UNCHECKED_CONFIDENCE = 60
@@ -201,7 +201,7 @@ export function readFinishedReview(printed: string, { lastReply, hasReadPatch }:
       : [list, ...CLEAN_LINES].some(line => text === (before ? `${before}\n\n${line}` : line))
   const findings = items.flatMap(item => readFinding(item, workspaceDir) ?? [])
   return isConfirmed && findings.length === items.length
-    ? { findings, words: after ? 'No important problems. Claude left out smaller ones.' : '' }
+    ? { findings, words: after ? LEFT_OUT.shown : '' }
     : undefined
 }
 
@@ -235,6 +235,9 @@ export function readUnfinishedReview({ texts, lastReply, firstList }: ReviewTran
   const kept = final === undefined ? [] : readNewest([final])
   const words = (lastReply ?? (firstList === undefined ? '' : texts.at(-1)) ?? '')
     .replace(LIST, (block, list: string) => parseList(list) ? '' : block)
+    // The second sentence of this one is meant for Claude itself.
+    .replace(LEFT_OUT.reply, LEFT_OUT.shown)
+    .replace(/\n{3,}/g, '\n\n')
     .trim()
   return {
     findings: kept.length > 0 ? kept : readNewest(texts).map(finding => ({ ...finding, confidence: UNCHECKED_CONFIDENCE })),

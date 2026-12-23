@@ -204,6 +204,7 @@ describe('how a review ends', () => {
     it.each([
       ['words beside an empty list', `I read every file.\n\n${list()}`, `I read every file.\n\n${CLEAN}`, 'I read every file.'],
       ['a new line for a clean review', list(), 'All good.', 'All good.'],
+      ['words, and small problems that Claude Code left out', `I could not read src/b.ts.\n\n${list()}\n\nNo important findings. Tell the user in those words.`, 'I could not read src/b.ts.\n\nNo important findings.', 'I could not read src/b.ts.\n\nNo important problems. Claude left out smaller ones.'],
       ['a new sentence about small problems', `${list()}\n\nOnly small remarks were left out.`, 'Only small remarks were left out.', 'Only small remarks were left out.'],
     ])('says so for %s', async (_name, reply, result, words) => {
       const review = await read([said(reply), init, { ...success, result }])
