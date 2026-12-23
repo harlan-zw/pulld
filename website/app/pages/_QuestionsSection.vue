@@ -2,7 +2,7 @@
 const questions = [
   { q: 'Does it work on private repos?', a: 'Yes. You review a private pull request from your terminal with your own GitHub login. It costs nothing.' },
   { q: 'Can it review every pull request by itself?', a: 'Yes, through GitHub Actions and your machine. Our relay accepts public repos on personal accounts. For private or company repos, you run your own relay.', link: { label: 'Connect GitHub', to: 'https://github.com/harlan-zw/pulld/blob/main/docs/guides/connect-github.md' } },
-  { q: 'Can a pull request change its own rules?', a: 'No. Pulldemon reads your rules from the branch you merge into, not from the pull request.' },
+  { q: 'Can a pull request change its own rules?', a: 'No. A review from your terminal reads your rules from the branch you merge into, not from the pull request.' },
   { q: 'What happens when my AI provider reaches its limit?', a: 'The review stops and tells you. Wait for the reset, or choose another model.' },
   { q: 'Who makes this?', a: 'Harlan Wilton, who also makes Nuxt SEO and Unlighthouse. Pulldemon is open source, under the MIT license.', link: { label: 'harlanzw.com', to: 'https://harlanzw.com' } },
 ]
