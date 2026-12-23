@@ -1088,7 +1088,7 @@ describe('prepareJobSandbox', () => {
 
     const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' }, jobTmpDir)
     expect(seatbeltCmd.command).toBe('sandbox-exec')
-    expect(seatbeltCmd.args).toEqual(['-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
+    expect(seatbeltCmd.args).toEqual(['-D', 'PROGRAM=/usr/bin/true', '-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
     expect(seatbeltCmd.env.TMPDIR).toBe(jobTmpDir)
 
     const hostSocketFile = join(await mkdtemp(join(tmpdir(), 'pulld-docker-sock-')), 'tool-broker.sock')

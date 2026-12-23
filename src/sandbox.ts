@@ -1,4 +1,4 @@
-import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
+import type { DriverSandboxPaths, MacLogin, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
@@ -594,6 +594,8 @@ export interface SeatbeltOptions {
   env?: Record<string, string>
   unshareNet?: boolean
   homeDir?: string
+  /** Lets Apple's own `security` program, and nothing else, read the login Keychain. */
+  keychainLogin?: boolean
 }
 
 export const DOCKER_GUEST_WORKSPACE_DIR = '/pulld/workspace'
@@ -1124,6 +1126,19 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   }
   lines.push(')')
 
+  // Read only, so a job can never change or remove a login. The agent's file tools stay outside.
+  if (options.keychainLogin === true) {
+    lines.push(
+      '(allow file-read* (require-all',
+      '  (process-path "/usr/bin/security")',
+      `  (require-any (subpath "${escapeSeatbeltString(join(resolvedHome, 'Library/Keychains'))}") (subpath "/private/var/db/mds"))`,
+      '))',
+    )
+  }
+
+  // The program that a PATH link leads to. `buildSeatbeltCommand` names it for each command.
+  lines.push('(allow file-read* (subpath (param "PROGRAM")))')
+
   if (options.unshareNet === true)
     lines.push('(deny network*)')
 
@@ -1148,7 +1163,7 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
 /** Starts one program under the rules of a real job, so a passing check means that a review can start. */
 function seatbeltProbeArgs(): string[] {
   const nowhere = '/private/var/empty'
-  return ['-p', buildSeatbeltProfile({ workspaceDir: nowhere, agentConfigDir: nowhere, trustTier: 'untrusted' }), '/usr/bin/true']
+  return ['-D', 'PROGRAM=/usr/bin/true', '-p', buildSeatbeltProfile({ workspaceDir: nowhere, agentConfigDir: nowhere, trustTier: 'untrusted' }), '/usr/bin/true']
 }
 
 export function buildSeatbeltCommand(
@@ -1158,14 +1173,18 @@ export function buildSeatbeltCommand(
   env: Record<string, string>,
   jobTmpDir?: string,
 ): { command: string, args: string[], env: Record<string, string> } {
+  const program = findProgram(command, env.PATH)
+  const linked = program ? resolveLinkedProgram(program) : undefined
   const nextEnv: Record<string, string> = {
     ...env,
+    // A PATH entry such as `node_modules/.bin` would start programs from the change under review.
+    ...(env.PATH !== undefined ? { PATH: env.PATH.split(':').filter(isAbsolute).join(':') } : {}),
     // Claude Code ignores TMPDIR on macOS and writes to /tmp, which the job cannot reach.
     ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir), CLAUDE_CODE_TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
     command: 'sandbox-exec',
-    args: ['-f', resolve(profilePath), command, ...args],
+    args: ['-D', `PROGRAM=${linked?.files ?? '/usr/bin/true'}`, '-f', resolve(profilePath), linked?.target ?? command, ...args],
     env: nextEnv,
   }
 }
@@ -1732,6 +1751,8 @@ export interface PrepareSandboxOptions {
   requireSandbox?: boolean
   /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
   loginFile?: string
+  /** The person's own Claude login on macOS. The same rule applies. */
+  macLogin?: MacLogin
   baseTempDir?: string
   hostEnv?: NodeJS.ProcessEnv
   removeContainer?: (containerName: string) => Promise<boolean | void>
@@ -1983,6 +2004,12 @@ export async function prepareJobSandbox(
       message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
     })
   }
+  if (options.macLogin && (effectiveBackend !== 'seatbelt' || options.job.trustTier !== 'untrusted')) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Your own login on a Mac can enter only a Seatbelt sandbox whose agent has no shell.',
+    })
+  }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
     return err({
       _tag: 'Configuration',
@@ -2181,6 +2208,7 @@ export async function prepareJobSandbox(
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
         extraRoPaths: [guardNodePath],
+        keychainLogin: options.macLogin === 'keychain',
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
@@ -2226,6 +2254,7 @@ export async function prepareJobSandbox(
       guardScriptPath,
       guardNodePath,
       ...(options.loginFile ? { loginFile: options.loginFile } : {}),
+      ...(options.macLogin ? { macLogin: options.macLogin } : {}),
       mcpConfigPath,
       mcps,
       ...(wrapCommand ? { wrapCommand } : {}),

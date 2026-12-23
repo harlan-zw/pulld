@@ -162,7 +162,7 @@ describe('a review on your own Claude login', () => {
     const { cwd, env } = await signedIn({ login: null })
     const doctor = await runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     const review = await runLocalReview({ baseRef: 'main', cwd, env, platform: 'darwin', probeSandbox: () => true })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('only on Linux for now') } })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/could not check your Claude login\.[\s\S]*claude auth status/) } })
     expect(JSON.stringify([doctor, review])).not.toContain('not signed in')
   })
 

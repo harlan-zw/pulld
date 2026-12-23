@@ -38,6 +38,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { refreshMacLogin } from './mac-login.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -1907,7 +1908,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const login = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
     ? findClaudeLogin(env, platform)
     : undefined
-  const loginFile = login?._tag === 'Ok' ? login.value : undefined
+  const ownLogin = login?._tag === 'Ok' ? login.value : undefined
+  const macLogin = ownLogin && 'macLogin' in ownLogin ? ownLogin.macLogin : undefined
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
@@ -2034,7 +2036,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         snapshotArchive,
         sandboxBackend: sandbox.value,
         requireSandbox: options.unsafeNoSandbox !== true,
-        ...(loginFile ? { loginFile } : {}),
+        ...ownLogin,
       })
       if (prepared._tag === 'Err')
         return prepared
@@ -2068,8 +2070,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
     }
     const first = await attempt()
-    // Claude on the host can replace the login file during a review. A second mount picks up the new one.
-    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' ? attempt() : first
+    // A token does not change on its own, so trying it again cannot help.
+    if (!ownLogin || macLogin === 'token' || first._tag === 'Ok' || first.error._tag !== 'Authorization')
+      return first
+    if (macLogin === 'keychain')
+      await refreshMacLogin(env)
+    // Claude on the host can replace the login during a review. A second sandbox picks up the new one.
+    return attempt()
   }
 
   let rawPostReview: ReviewTurn['review']
@@ -2081,10 +2088,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Authorization' && loginFile) {
+      if (turnResult.error._tag === 'Authorization' && ownLogin) {
         return err({
           _tag: 'Authorization',
-          message: 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
+          message: macLogin === 'token'
+            ? 'The review stopped. Claude did not accept the token in CLAUDE_CODE_OAUTH_TOKEN.\n\nMake a new one and set it, then try again:\n  claude setup-token\n\nNo files changed.'
+            : 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
         })
       }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {

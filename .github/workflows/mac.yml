@@ -33,6 +33,17 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Run a job inside Seatbelt
         run: pnpm test:run test/seatbelt.test.ts
+      - name: Install Claude Code
+        if: success() || failure()
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Review with the real Claude Code and a fake login
+        if: success() || failure()
+        # No model runs. A local stand-in answers, and the login in the Keychain is made up.
+        run: claude --version && pnpm test:run test/claude-login.real.test.ts --testTimeout 120000
+        env:
+          PULLD_TEST_REAL_CLAUDE: '1'
       - name: Run the other tests
         if: success() || failure()
         # The automation examples are shell steps for Linux runners.

@@ -81,8 +81,7 @@ describe('which login may review a change', () => {
   it.each<[string, Partial<ReviewMachine>, string]>([
     ['CI', { ci: true }, 'CI'],
     ['root', { root: true }, 'root'],
-    ['a Mac sandbox', { sandbox: 'seatbelt' }, 'Linux'],
-    ['Docker', { sandbox: 'docker' }, 'Linux'],
+    ['Docker', { sandbox: 'docker' }, 'Docker'],
   ])('keeps your login out of %s', (_name, override, reason) => {
     for (const change of [ownEdits, pullRequest(ME)]) {
       const access = decideProviderAccess({ change, person, machine: { ...machine, ...override } })

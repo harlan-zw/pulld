@@ -4,6 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
 import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
@@ -103,6 +104,17 @@ function buildGuardSettingsJson(guardCommand: string, loginFile: string | undefi
       ],
     },
   })
+}
+
+/**
+ * Hands Claude the token that the person set, and a settings folder of its own.
+ * With that folder it never looks in the Keychain or in the home folder.
+ */
+export function macTokenEnv(source: NodeJS.ProcessEnv, sandbox: Pick<DriverRunContext['sandbox'], 'agentConfigDir' | 'sessionDir'>): Record<string, string> {
+  return {
+    CLAUDE_CODE_OAUTH_TOKEN: source.CLAUDE_CODE_OAUTH_TOKEN?.trim() ?? '',
+    CLAUDE_CONFIG_DIR: join(sandbox.sessionDir ?? sandbox.agentConfigDir, 'claude'),
+  }
 }
 
 function resolveMcpConfigArg(ctx: DriverRunContext): string {
@@ -238,7 +250,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       args.push('--resume', resumeSessionId.trim())
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
     const guardCommand = guardScriptPath ? formatGuardCommand(guardScriptPath, ctx.sandbox.guardNodePath) : undefined
-    if (ctx.sandbox.loginFile && !guardCommand)
+    if ((ctx.sandbox.loginFile || ctx.sandbox.macLogin) && !guardCommand)
       return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
     if (guardCommand)
       args.push('--settings', buildGuardSettingsJson(guardCommand, ctx.sandbox.loginFile))
@@ -253,6 +265,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       // The prompt can quote a stranger. Claude replaces "@/path" in it with that file, before any guard runs.
       CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
       CLAUDE_CODE_DISABLE_ATTACHMENTS: '1', // Versions before 2.1.299 know only this one.
+      ...(ctx.sandbox.macLogin === 'token' ? macTokenEnv(baseEnv, ctx.sandbox) : {}),
     }
 
     if (guardCommand) {

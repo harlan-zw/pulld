@@ -1,4 +1,4 @@
-import type { AgentDriver } from './drivers/types.ts'
+import type { AgentDriver, MacLogin } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
@@ -8,6 +8,7 @@ import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { checkMacLogin, explainMacLogin, findMacLogin } from './mac-login.ts'
 import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -57,7 +58,9 @@ export function detectLocalSandbox(options: {
   })
 }
 
-type ClaudeLogin = Result<string, { detail: string, command: string }>
+/** What `prepareJobSandbox` needs to let Claude Code use a person's own login. */
+type SandboxLogin = { loginFile: string } | { macLogin: MacLogin }
+type ClaudeLogin = Result<SandboxLogin, { detail: string, command: string }>
 
 function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
   const folder = env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), '.claude')
@@ -67,14 +70,16 @@ function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
     return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
   if ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())
     return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${file}` })
-  return ok(file)
+  return ok({ loginFile: file })
 }
 
 /**
- * Finds the file that holds a Claude login. Pulldemon checks that it exists and is private.
- * It never opens the file. Only the Claude program reads it, inside the sandbox.
+ * Finds a Claude login. On Linux, Pulldemon checks that the file exists and is private, and never opens it.
+ * On a Mac, `checkMacLogin` asks Claude Code. Only the Claude program reads the login, inside the sandbox.
  */
 export function findClaudeLogin(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): ClaudeLogin {
+  if (platform === 'darwin')
+    return ok({ macLogin: findMacLogin(env) })
   // Other systems keep the login elsewhere, so a missing file does not mean "signed out" there.
   return platform === 'linux'
     ? findLinuxClaudeLogin(env)
@@ -151,6 +156,15 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
   return createDefaultDrivers(options).map((driver) => {
     const detail = providerRequirement(driver.id, options)
+    if (!detail && driver.id === 'claude' && options.sandboxed && (options.platform ?? process.platform) === 'darwin') {
+      return {
+        ...driver,
+        probe: async () => {
+          const login = await checkMacLogin(options.env)
+          return { kind: 'claude', id: 'claude', ready: login._tag === 'Ok', detail: login._tag === 'Ok' ? 'Authenticated.' : login.error.detail }
+        },
+      }
+    }
     if (!detail)
       return driver
     return {
@@ -191,6 +205,10 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
   }
   if (requested === 'http')
     return { detail: unavailable, remedy: 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.' }
+
+  const macProblem = explainMacLogin(statuses.find(driver => driver.kind === 'claude')?.detail)
+  if (macProblem && (requested === 'auto' || requested === 'claude'))
+    return macProblem
 
   // Signing in is the shortest way to a review, so name only that when Claude Code is installed.
   if (sandboxed && access.planLogin._tag === 'Allowed' && (requested === 'auto' || requested === 'claude') && findProgram('claude', env.PATH)) {
