@@ -13,7 +13,7 @@ import { createCodexDriver } from '../src/drivers/codex.ts'
 import { runDoctor, runLocalReview } from '../src/index.ts'
 
 const canRunBwrap = spawnSync('bwrap', ['--unshare-net', '--ro-bind', '/', '/', 'true']).status === 0
-const realCodex = spawnSync('sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim()
+const realCodex = process.env.PULLD_TEST_CODEX ?? spawnSync('sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim()
 const cleanups: (() => Promise<unknown>)[] = []
 
 afterEach(async () => {
