@@ -363,7 +363,9 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 const WORKSPACE_DIR = ${JSON.stringify(resolvedWorkspace)}
 const READ_ONLY_DIRS = ${JSON.stringify(resolvedReadOnlyDirs)}
 const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob'])
+// A Grep pattern is text to look for, so only its path and glob choose files.
 const INSPECTED_FIELDS = ['file_path', 'path', 'pattern']
+const GREP_INSPECTED_FIELDS = ['path', 'glob']
 
 function getEffectiveHome() {
   return process.env.HOME && process.env.HOME.trim().length > 0 ? process.env.HOME : homedir()
@@ -424,7 +426,7 @@ catch {
 const toolName = payload && typeof payload === 'object' && typeof payload.tool_name === 'string' ? payload.tool_name : ''
 const toolInput = payload && typeof payload === 'object' ? payload.tool_input : null
 if (toolInput && typeof toolInput === 'object') {
-  for (const field of INSPECTED_FIELDS) {
+  for (const field of toolName === 'Grep' ? GREP_INSPECTED_FIELDS : INSPECTED_FIELDS) {
     const candidate = toolInput[field]
     if (typeof candidate === 'string' && candidate.trim().length > 0) {
       if (!isAllowedPath(toolName, candidate)) {
@@ -2078,6 +2080,8 @@ export async function prepareJobSandbox(
     await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
     await chmod(mcpConfigPath, 0o600)
 
+    // The guard must run even when `node` on PATH is missing or broken. A Docker image brings its own.
+    const guardNodePath = effectiveBackend === 'docker' ? 'node' : realpathSync(process.execPath)
     let wrapCommand: DriverSandboxPaths['wrapCommand']
     if (effectiveBackend === 'bwrap') {
       wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
@@ -2086,6 +2090,7 @@ export async function prepareJobSandbox(
           agentConfigDir,
           sessionDir,
           trustTier: options.job.trustTier,
+          extraRoBinds: [{ host: guardNodePath }],
         }, command, args, env)
     }
     else if (effectiveBackend === 'seatbelt') {
@@ -2104,6 +2109,7 @@ export async function prepareJobSandbox(
         tmpDir: jobTmpDir,
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
+        extraRoPaths: [guardNodePath],
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
@@ -2147,6 +2153,7 @@ export async function prepareJobSandbox(
       sessionDir,
       ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
+      guardNodePath,
       mcpConfigPath,
       mcps,
       ...(wrapCommand ? { wrapCommand } : {}),

@@ -27,6 +27,8 @@ export interface DriverSandboxPaths {
   gitBaseline?: WorkspaceGitBaseline
   /** Optional path to a generated PreToolUse / path-guard hook or settings JSON. */
   guardScriptPath?: string
+  /** Node.js program that runs the guard inside the sandbox. Defaults to `node` on PATH. */
+  guardNodePath?: string
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */

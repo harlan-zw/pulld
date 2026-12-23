@@ -4,7 +4,7 @@ import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protoc
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
@@ -34,6 +34,7 @@ import {
   parseSafeOutputProposal,
 } from '../src/protocol.ts'
 import { createReviewBudget } from '../src/review-budget.ts'
+import { createPathGuardHookScript } from '../src/sandbox.ts'
 import { err, ok } from '../src/types.ts'
 
 interface SpawnCall {
@@ -799,7 +800,7 @@ describe('claude driver', () => {
       },
     ])
 
-    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/test', SECRET_TOKEN: 'leaked' } })
+    const driver = createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/test', SECRET_TOKEN: 'leaked' } })
     const { ctx, events, pids } = makeContext({
       trustTier: 'untrusted',
       model: 'claude-sonnet-4-6',
@@ -863,6 +864,50 @@ describe('claude driver', () => {
     expect(resumeCall.args).toContain('--resume')
     expect(resumeCall.args).toContain('claude-sess-1')
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
+  })
+
+  it('runs only after its path guard refuses a forbidden path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-guard-check-'))
+    try {
+      const workspaceDir = join(dir, 'workspace')
+      await mkdir(workspaceDir)
+      const guardScriptPath = join(dir, 'path-guard.mjs')
+      await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir))
+      const openGuard = join(dir, 'open-guard.mjs')
+      await writeFile(openGuard, 'process.exit(0)\n')
+      const brokenNode = join(dir, 'node')
+      await writeFile(brokenNode, '#!/bin/sh\nexit 127\n', { mode: 0o755 })
+
+      const started = join(dir, 'started')
+      const binary = join(dir, 'claude')
+      await writeFile(binary, `#!/bin/sh\ncat >/dev/null\ntouch ${started}\necho '${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}'\n`, { mode: 0o755 })
+      // A broken `node` is first on PATH. Only the guard's full path to node matters.
+      const driver = createClaudeDriver({ binary, env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir } })
+      const run = (guard: { guardScriptPath: string, guardNodePath: string }) =>
+        driver.run(makeContext({ sandbox: { workspaceDir, agentConfigDir: dir, mcps: {}, ...guard } }).ctx)
+
+      for (const guard of [
+        { guardScriptPath, guardNodePath: brokenNode },
+        { guardScriptPath, guardNodePath: join(dir, 'missing-node') },
+        { guardScriptPath: openGuard, guardNodePath: process.execPath },
+      ]) {
+        const stopped = await run(guard)
+        expect(stopped).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('path guard') } })
+        expect(stopped).toMatchObject({ error: { message: expect.stringContaining(guard.guardNodePath.replace(homedir(), '~')) } })
+        expect(existsSync(started)).toBe(false)
+      }
+
+      // A daemon failure can reach a public log, so the message never names the home folder.
+      const hidden = await run({ guardScriptPath, guardNodePath: join(homedir(), 'missing-node') })
+      expect(hidden).toMatchObject({ error: { message: expect.stringContaining('~/missing-node') } })
+      expect(JSON.stringify(hidden)).not.toContain(homedir())
+
+      expect((await run({ guardScriptPath, guardNodePath: process.execPath }))._tag).toBe('Ok')
+      expect(existsSync(started)).toBe(true)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
