@@ -14,10 +14,9 @@ import type {
   ConcreteAgentBackend,
   JobSpec,
   ReviewFindingProposal,
-  SafeOutputProposal,
 } from './protocol.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
-import type { ReviewRiskFlag } from './review-format.ts'
+import type { PartialReview, ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
 import type { ReviewedChange } from './trust.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
@@ -39,6 +38,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, watchClaudeLogin } from './local-readiness.ts'
+import { takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -56,6 +56,7 @@ import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
   cleanFindingSummary,
+  describePartialReview,
   formatAttributionFooter,
   isListedFollowUpFinding,
   patchReleaseReviewFlag,
@@ -272,6 +273,8 @@ export interface LocalReviewResult extends ReviewBranding {
   ciStatus?: CiEvidenceStatus
   verdict: 'ready' | 'review' | 'blocked' | 'dismiss' | 'no_changes'
   riskFlag?: ReviewRiskFlag
+  /** Set when part of the answer could not be read. The verdict is never `ready` then. */
+  partial?: PartialReview
   summary: string
   worth?: number
   value?: number
@@ -1343,6 +1346,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   if (result.riskFlag?.reason && result.verdict === 'review')
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
+  if (result.partial)
+    lines.push('', `Partial review. ${describePartialReview(result.partial)}`)
+
   if (result.summary)
     lines.push('', result.summary)
 
@@ -2108,7 +2114,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? attempt() : first
   }
 
-  let rawPostReview: ReviewTurn['review']
+  // The two reviews are merged by title later, so take the mark from each of them first.
+  const unreadReasons: string[] = []
+  const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
+    const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
+    if (reason)
+      unreadReasons.push(reason)
+    return review
+  }
+
+  let scrubbedProposal: ReviewTurn['review']
   let usage: Usage | undefined
   let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
@@ -2137,9 +2152,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
       return turnResult
     }
-    rawPostReview = turnResult.value.review
+    scrubbedProposal = readReview(turnResult.value.review)
     usage = turnResult.value.usage
-    if (!hasBlockingReviewOutcome([rawPostReview])) {
+    if (!hasBlockingReviewOutcome([scrubbedProposal])) {
       securityPassDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files,
@@ -2177,7 +2192,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
 
-  const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
 
@@ -2186,13 +2200,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       securityPassIncompleteReason = `Dedicated security pass failed (${securityPassDecision.reasons.join(', ')}).`
     }
     else {
-      const scrubbedSec = scrubProposal(securityPassResult.value.review, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
+      const scrubbedSec = readReview(securityPassResult.value.review)
       const secFindings = sanitizeFindings(scrubbedSec.findings ?? [])
       findings = mergeFindingsPreferringStricter(findings, secFindings).findings
       if (scrubbedSec.event === 'REQUEST_CHANGES')
         effectiveEvent = 'REQUEST_CHANGES'
     }
   }
+  const partial: PartialReview | undefined = unreadReasons.length > 0 ? { reason: [...new Set(unreadReasons)].join(' ') } : undefined
 
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
@@ -2220,7 +2235,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ...(prHasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(changeDataIncompleteReason ? { binaryStatusUnknown: true } : {}),
         findings,
-        hasExplicitFindings: rawPostReview.findings !== undefined,
+        hasExplicitFindings: scrubbedProposal.findings !== undefined,
         blockingCount,
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
       })
@@ -2264,6 +2279,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || effectiveRisk._tag === 'Sensitive'
     || floor.hasProtectedPaths
     || floor.hasSensitivePaths
+    || Boolean(partial)
     || Boolean(enforceIncompleteReason)
     || Boolean(changeDataIncompleteReason)
     || Boolean(securityPassIncompleteReason)
@@ -2389,7 +2405,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   // Derive ONE single gated riskFlag and verdict shared by terminal stdout and --post GitHub comment.
   let riskFlag: ReviewRiskFlag | undefined
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
-    if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
+    if (partial) {
+      riskFlag = { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' }
+    }
+    else if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
       const release = !isFork && !prHasMergeConflicts && !changeDataIncompleteReason && !enforceIncompleteReason && !stalePrReason
         && !securityPassIncompleteReason && findings.length === 0
         ? patchReleaseReviewFlag(floor, scrubbedProposal)
@@ -2516,6 +2535,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
     ...(changesRequested ? { changesRequested: true } : {}),
     ...(riskFlag ? { riskFlag } : {}),
+    ...(partial ? { partial } : {}),
     ...(summaryNote ? { summaryNote } : {}),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -2577,6 +2597,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ciStatus,
     verdict,
     ...(riskFlag ? { riskFlag } : {}),
+    ...(partial ? { partial } : {}),
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
