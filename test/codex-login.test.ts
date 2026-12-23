@@ -134,8 +134,8 @@ esac
     expect(await run()).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'codex' } })
     expect(requests).toHaveLength(4)
     expect(requests[1]).toContain('+CHANGED-LINE')
-    // Some agents turn "@path" in a prompt into the text of that file.
-    expect(requests[0]).toContain('@~/.codex/auth.json')
+    // Some agents turn "@path" in a prompt into the text of that file, so the prompt has a space there.
+    expect(requests[0]).toContain('@ ~/.codex/auth.json')
     // Codex adds the whole text of a skill that a prompt names with a dollar sign.
     expect(requests[0]).toContain('private-notes')
     expect(requests[0]).not.toContain('PRIVATE-SKILL-TEXT')
