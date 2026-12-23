@@ -1,16 +1,17 @@
 # Choose whose changes you review
 
-An API key reviews your own changes by default. A local model reviews any change.
+Your Claude login and your API keys review your own changes. A local model reviews any change.
 
-| Whose change | API key | Local model |
-| --- | --- | --- |
-| Your own edits, or a pull request you opened from a branch of the same repository | Yes | Yes |
-| A pull request from an account in your `mine` list | Yes | Yes |
-| A pull request from a teammate, a bot or a fork | Only after you turn it on | Yes |
+| Whose change | Claude login | API key | Local model |
+| --- | --- | --- | --- |
+| Your own edits, or a pull request you opened from a branch of the same repository | Yes | Yes | Yes |
+| A pull request from an account in your `mine` list | Yes | Yes | Yes |
+| A pull request from a teammate or a bot | No | Only after you turn it on | Yes |
+| A pull request from a fork | Never | Only after you turn it on | Yes |
 
 ## Your settings
 
-Turn it on in your own profile, `~/.config/pulld/profile.yaml`.
+Change this in your own profile, `~/.config/pulld/profile.yaml`.
 Pulldemon never reads these settings from a repository.
 
 ```yaml
@@ -28,6 +29,7 @@ If an account in `mine` is renamed or deleted, remove it from the list. Someone 
 
 For a pull request, Pulldemon compares account ids with the account that is signed in to GitHub CLI.
 A pull request from a fork counts as a fork, also when the fork is yours.
+An agent that opens pull requests from your own account counts as you. Give it its own account if strangers can steer it.
 
 For a local review, Pulldemon asks Git where each commit came from.
 A commit counts as yours in these cases:
