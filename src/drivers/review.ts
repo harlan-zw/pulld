@@ -6,9 +6,10 @@ import { isDeepStrictEqual } from 'node:util'
 import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
 import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
+import { readReviewAnswer } from '../review-answer.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
+import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
 import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
@@ -21,11 +22,11 @@ export async function finishAssistantTurn(
   messages: readonly string[],
 ): Promise<Result<DriverTurnResult>> {
   if (requiresReviewVerdict(context.job.trigger, context.job.allowedOutputs)) {
-    const final = reviewCandidates(turn.finalText)
+    const final = readReviewAnswer(turn.finalText, false, context.allowPartialReview)?.reviews ?? null
     for (const message of messages) {
       if (message.trim() === turn.finalText)
         continue
-      const earlier = reviewCandidates(message, true)
+      const earlier = readReviewAnswer(message, true, context.allowPartialReview)?.reviews ?? null
       if (earlier?.length === 0)
         continue
       if (earlier?.length !== 1 || !isDeepStrictEqual(earlier, final)) {
@@ -58,14 +59,14 @@ function isEmptyResponseText(raw: string, logSummary = false): boolean {
   return /^\{\s*"proposals"\s*:\s*\[\s*\]\s*\}$/.test(fence?.[2]?.trim() ?? text)
 }
 
-function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean): ReviewResponse {
+function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean, allowPartialReview = false): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'report_harness_issue' || allowed.includes(p.type))
   if (turn.proposals.some(containsNestedProposals))
     return { _tag: 'Rejected', reason: 'Return one structured review. Do not embed proposals in comments.', proposals }
   // Local branches have no GitHub number. Some providers emit zero as a placeholder.
   const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
   if (!proposals.some(p => p.type === 'post_review')) {
-    const parsed = parseProposalsFromText(text, allowed)
+    const parsed = parseProposalsFromText(text, allowed, { allowPartialReview })
     if (parsed._tag === 'Extracted') {
       const supplied = new Set(proposals.map(p => p.type))
       proposals.push(...parsed.proposals.filter(p => !supplied.has(p.type)))
@@ -76,17 +77,17 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   const review = proposals.find(p => p.type === 'post_review')
   if (!review && !streamedFeedback && isEmptyResponseText(text) && turn.proposals.every(p => p.type === 'report_harness_issue'))
     return { _tag: 'Incomplete', reason: 'Return one post_review proposal. An empty proposals array cannot complete the review.', proposals }
-  const reason = reviewConflict(text, proposals, prNumber)
+  const reason = reviewConflict(text, proposals, prNumber, allowPartialReview)
   if (reason || !review)
     return { _tag: 'Rejected', reason: reason ?? 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
   return { _tag: 'Complete', review, proposals }
 }
 
 /** A patch verification round can omit the verdict. Any supplied verdict must be unambiguous. */
-export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number): string | undefined {
+export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number, allowPartialReview = false): string | undefined {
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
-  const candidates = reviewCandidates(text)
+  const candidates = readReviewAnswer(text, false, allowPartialReview)?.reviews ?? null
   if (candidates === null)
     return 'The structured review was cut off or malformed. Inspect the review before continuing.'
   if (!review && !candidates.length)
@@ -194,7 +195,7 @@ export async function runReviewTurn(
     const turn = result.value
     usage = mergeUsage(usage, turn.usage)
     const allowed = context.job.allowedOutputs
-    const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback)
+    const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback, context.allowPartialReview)
     if (response._tag === 'Complete') {
       const review = await locateFindings(response.review, patches, context)
       const proposals = response.proposals.map(p => p === response.review ? review : p)

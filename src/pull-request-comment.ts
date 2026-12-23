@@ -54,7 +54,7 @@ export interface ReviewComment {
   /** The branch that the review compared with. */
   baseRef: string
   /** The new text. It can depend on the comment that is there now, because another run may have changed it. */
-  body: string | ((current: string | undefined) => string)
+  body: (current: string | undefined) => string
 }
 
 type PullRequestRead = Omit<ReviewComment, 'headSha' | 'baseRef' | 'body'>
@@ -165,7 +165,7 @@ export async function publishReviewComment(input: ReviewComment): Promise<Result
   const { pullRequest, comment: current } = found.value
 
   const overviewMarker = formatOverviewMarker(prNumber)
-  const review = (typeof input.body === 'string' ? input.body : input.body(current?.body)).trimStart()
+  const review = input.body(current?.body).trimStart()
   const body = `${formatCliReviewMarker(prNumber)}\n${(review.startsWith(overviewMarker) ? review.slice(overviewMarker.length) : review).trimStart()}`
   const graphql = askGitHub(input)
   const written = current === undefined

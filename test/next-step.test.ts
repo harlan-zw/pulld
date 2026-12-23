@@ -191,6 +191,21 @@ describe('pulldemon without a command', () => {
     expect(commands(out)).toEqual(['npx pulldemon review'])
   })
 
+  it('explains a bare repository', async () => {
+    const { code, out } = await run([], github.server)
+    expect(code).toBe(0)
+    expect(out).toContain('This is a bare Git repository. Create a worktree of your branch.')
+    expect(commands(out)).toEqual(['npx pulldemon review'])
+  })
+
+  it('sees a changed submodule that a Git setting hides', async () => {
+    github.git(github.checkout, 'config', 'diff.ignoreSubmodules', 'all')
+    github.git(github.checkout, 'switch', '-qc', 'mine')
+    github.git(github.checkout, 'update-index', '--add', '--cacheinfo', `160000,${github.headSha},library`)
+    github.git(github.checkout, 'commit', '-qm', 'feat: library')
+    expect((await run([])).out).toContain('Review your changes:')
+  })
+
   it('still shows every command with --help', async () => {
     expect((await run(['--help'])).out).toContain('Usage:')
   })

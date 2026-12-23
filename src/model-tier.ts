@@ -50,6 +50,19 @@ export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier
   },
 }
 
+/**
+ * What to change before OpenCode can start with this model. A job that does not see the person's OpenCode settings
+ * needs a named model, because OpenCode would otherwise pick a provider that nobody chose, and send it the code.
+ */
+export function openCodeModelRemedy(model: string | undefined, seesOwnSettings = false): string | undefined {
+  const name = model?.trim()
+  if (!name)
+    return seesOwnSettings ? undefined : 'Set PULLD_OPENCODE_MODEL to a provider and model that you have a key for, such as "openai/gpt-5.5".'
+  return name.includes('/')
+    ? undefined
+    : `Name the provider of the OpenCode model "${name}" too, such as "openai/gpt-5.5", because several providers can offer the same model.`
+}
+
 export interface ResolveProviderModelOptions {
   model?: string
   tier?: ModelTier | string
