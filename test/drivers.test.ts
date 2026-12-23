@@ -1,6 +1,6 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
-import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protocol.ts'
+import type { DaemonDriverStatus, JobEventPayload, JobSpec, SafeOutputType } from '../src/protocol.ts'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -1054,20 +1054,66 @@ describe('claude driver', () => {
       expect(aborted.error.message).toContain('cancelled')
   })
 
+  const toolCall = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/rate-limit.ts' } }] } }
+  const inHours = (hours: number) => Math.floor(Date.now() / 1000) + hours * 3600
+  const reviewWithClaude = async (messages: unknown[], options: { stderr?: string, exitCode?: number, allowedOutputs?: SafeOutputType[] } = {}) => {
+    const { spawn } = createMockSpawn([{ exitCode: options.exitCode ?? 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`), ...(options.stderr ? { stderr: options.stderr } : {}) }])
+    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: options.allowedOutputs ?? ['post_review'] }) })
+    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+    return result._tag === 'Err' ? result.error : undefined
+  }
+
   it.each([
-    { feedback: false, expected: 'Capacity' },
-    { feedback: true, expected: 'Permanent' },
-  ])('handles a Claude quota notice after feedback=$feedback', async ({ feedback, expected }) => {
+    { after: 'nothing', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'feedback', allowedOutputs: ['post_review', 'comment'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], expected: 'Capacity' },
+    // A job that can write may have changed something. Never start it again.
+    { after: 'a tool call', allowedOutputs: ['post_review', 'propose_patch'], expected: 'Permanent' },
+  ] as const)('reports a Claude limit as $expected after $after with $allowedOutputs', async ({ after, allowedOutputs, expected }) => {
+    const resetsAt = inHours(5)
     const text = 'You have hit your weekly limit'
-    const messages = [
-      ...(feedback ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: inHours(1), rateLimitType: 'five_hour' } },
+      ...(after === 'feedback' ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+      ...(after === 'a tool call' ? [toolCall] : []),
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'seven_day' } },
       { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text }] } },
       { type: 'result', is_error: true, result: text, usage: { input_tokens: 12, output_tokens: 0 } },
-    ]
-    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: ['post_review'] }) })
-    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
-    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: expected, usage: { inputTokens: 12 } } })
+    ], { allowedOutputs: [...allowedOutputs] })
+    expect(error).toMatchObject({ _tag: expected, usage: { inputTokens: 12 } })
+    expect(error).toEqual(expected === 'Capacity'
+      ? expect.objectContaining({ limitConfirmed: true, retryAt: new Date(resetsAt * 1000).toISOString() })
+      : expect.not.objectContaining({ limitConfirmed: true }))
+  })
+
+  it.each([
+    ['no time', undefined],
+    ['zero', 0],
+    ['a time that has passed', inHours(-1)],
+    ['milliseconds', inHours(5) * 1000],
+    ['a time after a billing month', inHours(24 * 60)],
+  ])('confirms a limit without a reset time for %s', async (_name, resetsAt) => {
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } },
+      { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: 'You have hit your weekly limit' }] } },
+      { type: 'result', is_error: true, result: 'You have hit your weekly limit' },
+    ])
+    expect(error).toMatchObject({ _tag: 'Capacity', limitConfirmed: true })
+    expect(error?.retryAt).toBeUndefined()
+  })
+
+  it.each([
+    ['Node.js runs out of memory', [], 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n', 134],
+    ['the disk is full', [], 'Error: EDQUOT: disk quota exceeded, write\n', 1],
+    ['the budget of the operator is used up', [{ type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
+    ['the network drops beside a file about limits', [{ type: 'result', is_error: true, result: 'API Error: Connection error.' }], 'Error: ENOENT, open /workspace/src/rate-limit.ts\n', 1],
+    ['extra usage carries the review and Claude then crashes', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', overageStatus: 'allowed', isUsingOverage: true } }], 'FATAL ERROR: out of memory\n', 134],
+    ['extra usage carries the review and the budget is then used up', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', isUsingOverage: true } }, { type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
+  ])('never confirms a limit when %s', async (_name, messages, stderr, exitCode) => {
+    expect((await reviewWithClaude(messages, { stderr, exitCode }))?.limitConfirmed).toBeUndefined()
+    // After a tool call, only a confirmed limit may start the review again.
+    expect((await reviewWithClaude([toolCall, ...messages], { stderr, exitCode }))?._tag).not.toBe('Capacity')
   })
 
   it('classifies provider content-filter refusals as ContentPolicy without misclassifying network or flag errors', async () => {
@@ -1262,7 +1308,98 @@ describe('completed review messages', () => {
   })
 })
 
+describe('a finished review beside other text', () => {
+  const finding = { summary: 'Fee is charged twice', proof: 'Two calls.', severity: 'high', confidence: 90 }
+  const block = (findings: unknown[], event = 'APPROVE') =>
+    `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
+  const clean = block([])
+
+  async function read(finalText: string, earlier: string[] = []) {
+    const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
+    const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }) })
+    return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+  }
+
+  it.each([
+    'Checked `run({ ctx })`.',
+    // eslint-disable-next-line no-template-curly-in-string
+    'The mount uses `${loginFile}`.',
+    'No REQUEST_CHANGES needed.',
+    'There is no need to REQUEST_CHANGES.',
+    'It calls `emit({ value, event })`, then `if (a) { return }`.',
+    'The template shows {{ title }} and `open({ retries: 3 })`.',
+    'An open brace { never ends, and a 5" gap.',
+    'The API returns {"title":"New plans"}.',
+  ])('shows the review: %s', async (text) => {
+    expect(await read(`${text}\n${block([finding])}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(`${block([finding])}\n${text}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
+  })
+
+  it('shows a blocked review that explains its verdict in prose', async () => {
+    expect(await read(`I set REQUEST_CHANGES because the fee is wrong.\n${block([finding], 'REQUEST_CHANGES')}`))
+      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES', findings: [finding] } } })
+  })
+
+  // Each text can be a problem that the agent did not finish writing, or a second verdict.
+  it.each([
+    ['a finding that ends inside its title', '{"summary":"Auth is bypassed when the token'],
+    ['a finding that ends before its severity', '{"summary":"Auth is bypassed when the token is empty","path":"src/auth.ts",'],
+    ['a list of findings that ends early', '[{"summary":"Auth is bypassed","path":"src/auth.ts",'],
+    ['a review that ends after its type', '{"type":"post_review","prNumber":42,'],
+    ['a finding with unquoted keys', '{summary: "Auth is bypassed", severity: "high"}'],
+    ['a finding with unquoted keys that ends early', '{summary: "Auth is bypassed", path: "src/auth.ts",'],
+    ['a verdict with unquoted keys', '{type: "post_review", body: "Auth is bypassed"}'],
+    ['a finding with keys in backticks', '{`severity`: "high"}'],
+    ['escaped keys', '{"\\u0073everity":"high","x":'],
+    ['a review inside a JSON string', '"{\\"event\\":\\"REQUEST_CHANGES\\"}"'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a review that closes but does not parse', '{"type":"post_review","prNumber":42,"body":"Auth is bypassed",}'],
+    ['a review with a real line break in its text', '{"type":"post_review","prNumber":42,"body":"Auth is\nbypassed"}'],
+    ['a comment with a real line break in its text', '{"type":"comment","target":"pr","number":42,"body":"Do not merge.\nAuth is bypassed."}'],
+    ['a finding with capital keys', '{Summary: "Auth is bypassed", Severity: "high", Confidence: 95}'],
+    ['a finding with curly quotes', '{“summary”: “Auth is bypassed”}'],
+    ['a verdict in backticks', 'My verdict is `REQUEST_CHANGES`.'],
+    ['a verdict that sounds denied', 'Do not merge without REQUEST_CHANGES being resolved: auth is bypassed.'],
+    ['a verdict after "no"', 'No REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a verdict after a denied check', 'No auth check, so REQUEST_CHANGES.'],
+    ['a second block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+    ['a second finished review', block([finding], 'REQUEST_CHANGES')],
+    ['a finished finding', JSON.stringify(finding)],
+  ])('refuses a clean review beside %s', async (_name, text) => {
+    for (const answer of [`${clean}\n${text}`, `${text}\n${clean}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err' })
+  })
+
+  it.each([
+    ['a review that ends early', '{"type":"post_review","prNumber":42,'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+  ])('refuses a clean review after a message with %s', async (_name, text) => {
+    expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
+  })
+
+  it('refuses a review that was cut off, also after prose with braces', async () => {
+    const cutOff = block([finding]).slice(0, -30)
+    for (const answer of [cutOff, `Checked \`run({ ctx })\`.\n${cutOff}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review was cut off') } })
+  })
+})
+
 describe('codex driver', () => {
+  it.each([
+    ['the usage limit', { message: 'You’ve hit your usage limit. Upgrade to Pro, or try again in 3 hours.' }, '', true],
+    ['a limit code', { message: 'Rate limit reached.', code: 'rate_limit_exceeded' }, '', true],
+    ['a request that is too large', { message: 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', code: 'rate_limit_exceeded' }, '', undefined],
+    ['a network drop beside a file about limits', { message: 'stream disconnected before completion: network error' }, 'ERROR exec_command failed: sed src/rate-limit.ts\n', undefined],
+    ['a full context window', { message: 'Codex ran out of room. The input exceeded the token limit.' }, '', undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, error, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify({ type: 'turn.failed', error })}\n`], stderr }])
+    const result = await createCodexDriver({ spawn }).run(makeContext({}).ctx)
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('points sandbox authentication failures to the configured key instead of host login', async () => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stderr: '401 Unauthorized: invalid_api_key' }])
     const driver = createCodexDriver({ spawn, sandboxed: true, env: { OPENAI_API_KEY: 'fixture-only' } })
@@ -2235,6 +2372,16 @@ describe('opencode driver', () => {
 })
 
 describe('http driver', () => {
+  it.each([
+    ['You exceeded your current quota', true],
+    ['Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', undefined],
+  ])('confirms a limit for HTTP 429 only when waiting can help: %s', async (message, confirmed) => {
+    const fetch = async () => Response.json({ error: { message } }, { status: 429 })
+    const result = await createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch }).run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('probes unconfigured and Ollama/OpenAI endpoints, runs multi-round chat completions, and classifies errors', async () => {
     const unconfigured = createHttpDriver({ env: {} })
     const unconfiguredProbe = await unconfigured.probe()

@@ -3214,8 +3214,8 @@ describe('incomplete required security pass fails closed', () => {
     ['daemon_offline', 'No daemon is online', 'security'],
     ['daemon_busy', 'The daemon is busy', 'security'],
     ['deferred', 'The daemon deferred the security pass', 'security'],
-    ['provider_capacity', 'The agent provider reached its usage limit', 'security'],
-    ['provider_capacity', 'The agent provider reached its usage limit', 'primary'],
+    ['provider_capacity', 'An earlier review found a problem.', 'security'],
+    ['provider_capacity', 'An earlier review found a problem.', 'primary'],
     ['daemon_offline', 'no daemon online', 'comment'],
   ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
     const primary = pass === 'primary'
@@ -3330,7 +3330,7 @@ describe('incomplete required security pass fails closed', () => {
           }
           emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
           if (reason === 'provider_capacity' && (primary || currentJobNumber === 2)) {
-            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', message: 'Unavailable' })
+            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true, message: 'Unavailable' })
             return
           }
           if (currentJobNumber === 1) {
@@ -3381,14 +3381,17 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeAttempted).toBe(false)
     expect(threadResolveAttempted).toBe(false)
     const finalStatusComment = patchedComments.at(-1) ?? ''
-    const title = primary ? 'Review incomplete' : 'Security pass incomplete'
+    const title = primary ? 'Changes needed' : 'Security pass incomplete'
     if (res._tag === 'Ok')
       expect(res.value.followUpUsage?.security?.blockingOutcome).toBe(primary ? undefined : 'incomplete')
     if (primary) {
-      expect(finalStatusComment).toContain(title)
+      // The earlier review comes back, with its finding, the commit it read and a note.
+      expect(finalStatusComment).toContain('🟠 **Blocked** · 1 issue to fix before merge')
+      expect(finalStatusComment).toContain('Auth check bypassed on refresh token')
+      expect(finalStatusComment).toContain('pulld:reviewed-sha:1111111')
     }
     else {
-      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish: ')
+      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish')
       expect(finalStatusComment).toContain('Previous blocker · Auth check bypassed on refresh token')
       expect(finalStatusComment).toContain('An earlier review blocked this pull request. This review does not clear it.')
       expect(finalStatusComment).toContain('<sub>Previous: Blocked · 1 issue to fix before merge · V80</sub>')
@@ -3405,7 +3408,7 @@ describe('incomplete required security pass fails closed', () => {
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
     expect(finalStatusComment).toContain(message)
-    if (reason === 'partial_review')
+    if (reason === 'partial_review' || primary)
       expect(finalStatusComment).not.toContain('pulld:retry:')
     else
       expect(finalStatusComment).toContain(`<!-- pulld:retry:v1:${reason}:abcdef1234567890abcdef1234567890abcdef12:${baseSha}:main -->`)
