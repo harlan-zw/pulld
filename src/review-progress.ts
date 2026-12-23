@@ -56,12 +56,13 @@ export function trackReview({ provider, changedFiles, limitSec, isSecurityTurn =
 }
 
 /** On a terminal, one line that changes. In a log, one line a minute. */
-export function createProgressPrinter(write: (text: string) => void, { isTerminal, columns = 80 }: { isTerminal: boolean, columns?: number | undefined }) {
+export function createProgressPrinter(write: (text: string) => void, { isTerminal, columns }: { isTerminal: boolean, columns?: number | undefined }) {
+  const width = columns || 80
   let printedAt: number | undefined
   return {
     print(line: string): void {
       if (isTerminal) {
-        write(`\r\u001B[2K${line.length < columns ? line : `${line.slice(0, columns - 2)}…`}`)
+        write(`\r\u001B[2K${line.length < width ? line : `${line.slice(0, width - 2)}…`}`)
       }
       else if (printedAt === undefined || Date.now() - printedAt >= LOG_MS) {
         write(`${line}\n`)

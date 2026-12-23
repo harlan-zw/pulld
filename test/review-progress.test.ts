@@ -61,6 +61,9 @@ describe('what a person sees during a review', () => {
     const written: string[] = []
     createProgressPrinter(text => written.push(text), { isTerminal: true, columns: 12 }).print('Still reviewing: 5 s')
     expect(written).toEqual(['\r\u001B[2KStill revi…'])
+    // Some terminals do not know their width.
+    createProgressPrinter(text => written.push(text), { isTerminal: true, columns: 0 }).print('Still reviewing: 5 s')
+    expect(written.at(-1)).toBe('\r\u001B[2KStill reviewing: 5 s')
   })
 
   it('writes one line a minute to a log', () => {
