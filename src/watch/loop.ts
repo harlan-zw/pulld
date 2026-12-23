@@ -23,7 +23,11 @@ export interface WatchSteps {
 export type WatchEvent
   = | { _tag: 'PullRequest', pullRequest: WatchedPullRequest }
     | { _tag: 'Repository', repository: WatchedRepository }
-    | { _tag: 'Paused', reason: string, until: number, resetKnown: boolean }
+    | { _tag: 'Paused' }
+    /** Every review for today is used, and one more is waiting. */
+    | { _tag: 'DailyLimit' }
+    /** The first look at GitHub is done, so a quiet screen is not a broken one. */
+    | { _tag: 'FirstCheck', open: number }
     | { _tag: 'Woke', sleptMs: number }
 
 export type WatchEnd = { _tag: 'Stopped' } | { _tag: 'Ended' }
@@ -83,6 +87,8 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
   let running: { key: string, controller: AbortController, done: Promise<void> } | undefined
   /** Set when GitHub asks for fewer requests. It covers every repository. */
   let slowDown: { reason: string, retryAt: number } | undefined
+  let limitShownOn: string | undefined
+  let firstCheck = true
   let broken: { error: unknown } | undefined
   let wake = (): void => {}
 
@@ -99,10 +105,10 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     return progress._tag === 'Retrying' || progress._tag === 'Unposted' ? progress.retryAt : undefined
   }
 
-  const pause = (reason: string, resumeAt: number, resetKnown: boolean): void => {
-    state.pause = { reason, until: resumeAt, resetKnown }
+  const pause = (next: NonNullable<WatchState['pause']>): void => {
+    state.pause = next
     save(state)
-    onEvent?.({ _tag: 'Paused', ...state.pause })
+    onEvent?.({ _tag: 'Paused' })
   }
 
   const applySnapshot = (repository: WatchedRepository, found: OpenPullRequest[], now: number): void => {
@@ -176,9 +182,13 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       // Nothing is wrong with this pull request, so it keeps its attempts and its place for today.
       entry.attempts--
       state.today.started = Math.max(0, state.today.started - 1)
-      const resetsAt = failure._tag === 'Capacity' ? Date.parse(failure.retryAt ?? '') : Number.NaN
-      const resetKnown = resetsAt > now
-      pause(failure.message, resetKnown ? resetsAt + RESET_MARGIN_MS : now + (failure._tag === 'Capacity' ? LIMIT_WITHOUT_RESET_MS : LOGIN_RETRY_MS), resetKnown)
+      const resetsAt = Date.parse(failure.retryAt ?? '')
+      if (failure._tag === 'Authorization')
+        pause({ kind: 'login', reason: failure.message, until: now + LOGIN_RETRY_MS })
+      else if (resetsAt > now)
+        pause({ kind: 'limit', reason: failure.message, until: resetsAt + RESET_MARGIN_MS })
+      else
+        pause({ kind: 'limitWithoutReset', reason: failure.message, until: now + LIMIT_WITHOUT_RESET_MS })
       move(entry, { _tag: 'Waiting', pushedAt: now - QUIET_MS })
       return
     }
@@ -210,12 +220,14 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       if (answer._tag === 'Err')
         return handleReviewFailure(entry, answer.error)
       review = answer.value
+      // A push can land between the last check and the start. The review then covers that newer commit.
+      entry.headSha = review.headSha
       // Save it before the post, so a crash or an outage cannot lose a finished review.
       entry.progress = { _tag: 'Unposted', review, reason: 'The comment is on its way.', retryAt: Date.now(), tries }
       save(state)
     }
     const posted = await steps.post(request, review).catch(toFailure)
-    if (entry.headSha !== request.headSha || entry.progress._tag !== 'Unposted')
+    if (entry.headSha !== review.headSha || entry.progress._tag !== 'Unposted')
       return
     if (posted._tag === 'Ok')
       return move(entry, { _tag: 'Reviewed', result: review.result, at: Date.now(), ...(posted.value.url ? { commentUrl: posted.value.url } : {}) })
@@ -230,11 +242,20 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       delete state.pause
     if (state.today.date !== localDate(now))
       state.today = { date: localDate(now), started: 0 }
-    const mayReview = !state.pause && state.today.started < state.dailyLimit && !(until !== undefined && now >= until)
     const readable = new Set(state.repositories.filter(item => item.problem === undefined).map(item => item.name))
-    const next = state.pullRequests
-      .filter(entry => open.has(keyOf(entry)) && readable.has(entry.repository) && (dueAt(entry) ?? Infinity) <= now && (mayReview || entry.progress._tag === 'Unposted'))
-      .sort((a, b) => Number(b.progress._tag === 'Unposted') - Number(a.progress._tag === 'Unposted') || dueAt(b)! - dueAt(a)!)[0]
+    const due = state.pullRequests
+      .filter(entry => open.has(keyOf(entry)) && readable.has(entry.repository) && (dueAt(entry) ?? Infinity) <= now)
+      .sort((a, b) => dueAt(b)! - dueAt(a)!)
+    let next = due.find(entry => entry.progress._tag === 'Unposted')
+    if (!next && !state.pause && !(until !== undefined && now >= until)) {
+      if (state.today.started < state.dailyLimit) {
+        next = due[0]
+      }
+      else if (due.length > 0 && limitShownOn !== state.today.date) {
+        limitShownOn = state.today.date
+        onEvent?.({ _tag: 'DailyLimit' })
+      }
+    }
     if (!next)
       return
     const controller = new AbortController()
@@ -274,6 +295,9 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         await check(repository)
       if (signal.aborted)
         break
+      if (firstCheck)
+        onEvent?.({ _tag: 'FirstCheck', open: open.size })
+      firstCheck = false
       const checked = Date.now()
       startNext(checked)
       if (!running && until !== undefined && checked >= until) {

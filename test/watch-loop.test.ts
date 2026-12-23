@@ -214,6 +214,20 @@ describe('pulldemon watch: when a review starts', () => {
     expect(world.posts).toEqual([{ number: 1, headSha: sha('aa') }])
   })
 
+  it('pays once when a push lands just before the start, and the review covers it', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.reviewMs = 10 * SECOND
+    const { review } = world.steps
+    world.steps.review = (request) => {
+      world.push(1, 'bb')
+      return review({ ...request, headSha: sha('bb') })
+    }
+    const session = start()
+    await pass(HOUR)
+    expect(world.reviews).toHaveLength(1)
+    expect(session.state.pullRequests).toMatchObject([{ headSha: sha('bb'), progress: { _tag: 'Reviewed' } }])
+  })
+
   it('stops when the pull request closes, and says so', async () => {
     world.push(1, 'aa')
     const session = start()
@@ -309,7 +323,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(world.reviews).toHaveLength(1)
     expect(world.posts).toEqual([])
     expect(progress(session)).toMatchObject({ _tag: 'Waiting' })
-    expect(session.state.pause).toMatchObject({ reason: 'Claude reached its usage limit.', resetKnown: true })
+    expect(session.state.pause).toMatchObject({ kind: 'limit', reason: 'Claude reached its usage limit.' })
     expect(session.state.pause!.until).toBeGreaterThanOrEqual(resetsAt)
     // The limit used no review, so it does not count.
     expect(session.state.today.started).toBe(0)
@@ -340,7 +354,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     world.onReview = () => limited ? { _tag: 'Capacity', message: 'limit' } : undefined
     const session = start()
     await pass(10 * MINUTE)
-    expect(session.state.pause).toMatchObject({ resetKnown: false })
+    expect(session.state.pause).toMatchObject({ kind: 'limitWithoutReset' })
     await pass(80 * MINUTE)
     expect(world.reviews.length).toBeLessThanOrEqual(3)
     limited = false
@@ -353,7 +367,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     world.onReview = () => ({ _tag: 'Capacity', message: 'limit', retryAt: 'soon' })
     const session = start()
     await pass(3 * MINUTE)
-    expect(session.state.pause).toMatchObject({ resetKnown: false, until: START + 2 * MINUTE + 30 * MINUTE })
+    expect(session.state.pause).toMatchObject({ kind: 'limitWithoutReset', until: START + 2 * MINUTE + 30 * MINUTE })
   })
 
   it('pauses on a lost login, and goes on after the person signs in', async () => {
@@ -362,7 +376,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     world.onReview = () => signedIn ? undefined : { _tag: 'Authorization', message: 'Run claude auth login.' }
     const session = start()
     await pass(HOUR)
-    expect(session.state.pause).toMatchObject({ reason: 'Run claude auth login.' })
+    expect(session.state.pause).toMatchObject({ kind: 'login', reason: 'Run claude auth login.' })
     expect(progress(session)).toMatchObject({ _tag: 'Waiting' })
     signedIn = true
     await pass(30 * MINUTE)
@@ -431,6 +445,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     await pass(2 * HOUR)
     expect(world.reviews).toHaveLength(3)
     expect(session.state.today).toEqual({ date: '2026-12-24', started: 3 })
+    expect(session.log.filter(line => line === 'DailyLimit')).toHaveLength(1)
     await pass(12 * HOUR)
     expect(world.reviews).toHaveLength(5)
     expect(session.state.today).toEqual({ date: '2026-12-25', started: 2 })
