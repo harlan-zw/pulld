@@ -576,14 +576,15 @@ function isOutputTruncated(res: LocalExecResult): boolean {
   return res.stdoutTruncated === true || res.stdout.length >= MAX_EXEC_OUTPUT_CHARS
 }
 
-async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{ root?: string, isBare: boolean }> {
   const res = await safeExec(execFn, 'git', ['rev-parse', '--show-toplevel'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const top = res.value.stdout.trim()
     if (top.length > 0 && isAbsolute(top))
-      return resolve(top)
+      return { root: resolve(top), isBare: false }
   }
-  return undefined
+  // Git names its setting when it refuses a bare repository. See `withExplicitGitFolders`.
+  return { isBare: res._tag === 'Ok' && res.value.stderr.includes('safe.bareRepository') }
 }
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
@@ -1425,11 +1426,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
   const execFn = options.exec ?? defaultLocalExec
-  const cwd = await resolveGitRepoRoot(execFn, initialCwd) ?? initialCwd
+  const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
+  const cwd = root ?? initialCwd
 
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
+  // A pull request comes from GitHub. Every other review reads this folder.
+  if (isBare && prNumber === undefined) {
+    return err({
+      _tag: 'Configuration',
+      message: 'This is a bare Git repository, so it has no files to review. Create a worktree of your branch, then start the review in that folder.',
+    })
+  }
   let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
   let baseSha: string | undefined
@@ -2093,6 +2102,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         userPrompt: job.prompt,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
+        allowPartialReview: true,
         onEvent: (event) => {
           if (event.type === 'agent.log')
             options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
@@ -2119,8 +2129,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const unreadReasons: string[] = []
   const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
     const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
-    if (reason)
-      unreadReasons.push(reason)
+    if (reason) {
+      unreadReasons.push(neutralizeGitHubMarkdown(reason, { mode: 'pr-body' }))
+      options.onLog?.(`[pulld] Partial review: ${reason}`)
+    }
     return review
   }
 
