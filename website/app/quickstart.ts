@@ -6,6 +6,8 @@ export const firstReviewCommands = [
   reviewCommand,
 ].join('\n')
 export const pullRequestCommand = 'npx pulldemon review --pr 123'
+export const pluginCommand = 'claude plugin marketplace add harlan-zw/pulld && claude plugin install pulldemon@pulldemon'
+export const leftCommand = '/pulldemon:left 123'
 export const doctorCommand = 'npx pulldemon doctor'
 export const uiCommand = 'npx pulldemon ui'
 export const selfHostCommand = 'npx pulldemon relay deploy --dir ./relay --owners <github-login>'
