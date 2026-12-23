@@ -78,11 +78,14 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
       if (tool)
         seen.answers.push({ ...tool, refused: result.is_error === true, text: typeof result.content === 'string' ? result.content : JSON.stringify(result.content) })
     }
-    const useTools = (input.tools ?? []).length > 0 && results.length === 0 && tools.length > 0
+    // `/code-review` counts only when its reviewer opened the patch and got its lines, so it does that first.
+    const isOwnReview = body.includes('Review target: ')
+    const readPatch = isOwnReview ? [{ type: 'tool_use', id: 'toolu_patch', name: 'Read', input: { file_path: '.pulld-diff.patch' } }] : []
+    const useTools = (input.tools ?? []).length > 0 && results.length === 0 && readPatch.length + tools.length > 0
     const content = useTools
-      ? tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}`, name: tool.name, input: tool.input }))
+      ? [...readPatch, ...tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}`, name: tool.name, input: tool.input }))]
       // `/code-review` wants a plain list of problems. This one is empty.
-      : [{ type: 'text', text: body.includes('Review target: ') ? '[]' : finalText }]
+      : [{ type: 'text', text: isOwnReview ? '[]' : finalText }]
     const message = { id: 'msg_fake', type: 'message', role: 'assistant', model: input.model, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }
     const stopReason = useTools ? 'tool_use' : 'end_turn'
     if (!input.stream) {
