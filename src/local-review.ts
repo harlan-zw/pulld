@@ -2223,7 +2223,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       if (turnResult.error._tag === 'Authorization' && usedLogin) {
         return err({
           _tag: 'Authorization',
-          message: `The review stopped. ${usedLogin.name} did not accept your login.\n\nRun this, then try again:\n  ${usedLogin.command}\n\nNo files changed.`,
+          message: ownLogin && macLogin === 'token'
+            ? 'The review stopped. Claude did not accept the token in CLAUDE_CODE_OAUTH_TOKEN.\n\nMake a new one and set it, then try again:\n  claude setup-token\n\nNo files changed.'
+            : `The review stopped. ${usedLogin.name} did not accept your login.\n\nRun this, then try again:\n  ${usedLogin.command}\n\nNo files changed.`,
         })
       }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
