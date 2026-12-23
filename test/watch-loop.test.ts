@@ -556,6 +556,20 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(progress(session)).toMatchObject({ _tag: 'Reviewed', commentUrl: expect.any(String) })
   })
 
+  it('never blames one pull request for a login that locks again and again', async () => {
+    // For example a Mac Keychain, which locks after every sleep. The setup check finds it before a review starts.
+    const locked = { _tag: 'Authorization', message: 'Your Keychain is locked. Sign in to this Mac.', beforeStart: true } as const
+    const session = start()
+    for (let round = 1; round <= 5; round++) {
+      world.push(1, `a${round}`, { pushedAt: Date.now() - HOUR })
+      world.push(2, `b${round}`, { pushedAt: Date.now() - 2 * HOUR })
+      const until = Date.now() + 45 * MINUTE
+      world.onReview = number => number === 1 && Date.now() < until ? locked : undefined
+      await pass(75 * MINUTE)
+      expect(progress(session, 1)).toMatchObject({ _tag: 'Reviewed' })
+    }
+  })
+
   it('stops at the daily limit, and goes on the next day', async () => {
     for (let number = 1; number <= 5; number++)
       world.push(number, `a${number}`, { pushedAt: START - HOUR })
