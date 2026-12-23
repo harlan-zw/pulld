@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
 import { markPartialReview } from '../src/partial-review.ts'
-import { findingFingerprint, readFinishedReview, readReviewResult } from '../src/review-format.ts'
+import { createSafeOutputsPublisher } from '../src/publisher.ts'
+import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 
 const repository = 'acme/app'
 const base = { ref: 'main', sha: 'b'.repeat(40) }
@@ -268,6 +269,40 @@ describe('an earlier problem after a new push', () => {
     expect(comment).toContain('**The token is written to the log**')
     expect(comment).not.toMatch(/\bfixed\b/i)
     expect(threads[0]).toMatchObject({ isResolved: false })
+  })
+
+  it('lets a problem be fixed while its neighbour stays', () => {
+    const neighbour = { ...blocker, summary: 'Nobody checks the role', line: 44 }
+    const before = [blocker, neighbour].map(finding => ({ id: findingFingerprint(finding), ...finding, state: 'open' as const }))
+    const { open, closed } = settleProblems({ before, raised: [neighbour], checks: [{ id, answer: 'gone' }, { id: findingFingerprint(neighbour), answer: 'still there' }] })
+    expect(open).toMatchObject([{ summary: 'Nobody checks the role' }])
+    expect(closed).toMatchObject([{ id, state: 'fixed' }])
+  })
+
+  it('keeps the blocker through a review that is one text, and gives no approval', async () => {
+    const earlier = renderCanonicalReviewComment({ prNumber: 5, headSha: '1'.repeat(40), baseRef: 'main', findings: [blocker] })
+    let comment = ''
+    const approvals: unknown[] = []
+    const publisher = createSafeOutputsPublisher({
+      repository,
+      allowedOutputs: ['post_review'],
+      token: 'ghs_example_value',
+      headSha: '2'.repeat(40),
+      allowApprove: true,
+      fetch: async (input, init) => {
+        const { pathname } = new URL(String(input))
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+        if (init?.method === 'PATCH')
+          comment = body.body
+        if (pathname.endsWith('/reviews') && body.event === 'APPROVE')
+          approvals.push(body)
+        return Response.json(pathname.endsWith('/issues/5/comments') ? [{ id: 100, body: earlier, user: { login: 'github-actions[bot]' } }] : {})
+      },
+    })
+    const result = await publisher.publish({ type: 'post_review', prNumber: 5, event: 'APPROVE', body: 'Looks fine.', comments: [] })
+    expect(result).toMatchObject({ value: { uncheckedBlocker: true } })
+    expect(readReviewResult(comment)).toMatchObject({ result: 'review', problems: [{ id, state: 'not checked' }] })
+    expect(approvals).toEqual([])
   })
 
   it.each<[string, Partial<ReviewFindingProposal>]>([

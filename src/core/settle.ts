@@ -70,10 +70,14 @@ export function settleProblems(input: {
   headSha?: string
 }): SettledReview {
   const left = new Set(input.before)
+  // A finding with the words of a known problem is that problem, so it says nothing about its neighbour.
+  const unknown: ReviewFindingProposal[] = []
   const open = input.raised.map((finding): OpenFinding => {
     const problem = [...left].find(problem => sameWords(problem, finding))
     if (problem)
       left.delete(problem)
+    else
+      unknown.push(finding)
     return { ...finding, id: problem?.id ?? findingFingerprint(finding) }
   })
   const closed: StoredProblem[] = []
@@ -83,7 +87,7 @@ export function settleProblems(input: {
       continue
     }
     const { answer, line } = readAnswer(problem, input.checks) ?? {}
-    const doubtful = input.partial || (problem.path !== undefined && input.unread?.includes(problem.path)) || input.raised.some(finding => castsDoubt(problem, finding))
+    const doubtful = input.partial || (problem.path !== undefined && input.unread?.includes(problem.path)) || unknown.some(finding => castsDoubt(problem, finding))
     if (answer === 'gone' && !doubtful)
       closed.push({ ...problem, state: 'fixed', ...(input.headSha ? { commit: input.headSha } : {}) })
     // Doubt keeps a blocking problem open. An optional note may rest.

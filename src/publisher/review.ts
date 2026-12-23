@@ -1,9 +1,9 @@
 import type { StoredProblem } from '../core/result.ts'
-import type { SafeOutputProposal } from '../protocol.ts'
+import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
 import { readProblemMarker } from '../core/result.ts'
-import { settleProblems } from '../core/settle.ts'
+import { isUncheckedBlocker, settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { checkCommitRangeBinaryStatus, everyGitHubPullRequestFileHasTextPatch, hasAmbiguousZeroLinePullRequestFile, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
@@ -283,16 +283,18 @@ export async function publishPostReview(
   }
   // The mark can be dismissed like a finding, so look for it in everything that arrived.
   const partial = Boolean(options.partial) || isPartialReview(proposal.findings)
-  const settled = activeScopedFindings !== undefined
-    ? settleProblems({
-        before,
-        raised: activeScopedFindings,
-        checks: proposal.priorChecks,
-        partial,
-        ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
-        ...(options.headSha ? { headSha: options.headSha } : {}),
-      })
-    : undefined
+  const settle = (before: readonly StoredProblem[], raised: readonly ReviewFindingProposal[]) => settleProblems({
+    before,
+    raised,
+    checks: proposal.priorChecks,
+    partial,
+    ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
+    ...(options.headSha ? { headSha: options.headSha } : {}),
+  })
+  const settled = activeScopedFindings !== undefined ? settle(before, activeScopedFindings) : undefined
+  // A review without a list of findings, from an old release, says nothing about earlier problems.
+  const closedProblems = settled?.closed ?? settle(before, []).closed
+  const uncheckedBlocker = lostBlockers > 0 || closedProblems.some(isUncheckedBlocker)
 
   const effectiveRepairLineage = options.repairLineage !== undefined
     ? options.repairLineage
@@ -313,7 +315,7 @@ export async function publishPostReview(
         ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
         findings: settled.open,
-        closedProblems: settled.closed,
+        closedProblems,
         ...(lostBlockers > 0 ? { lostBlockers } : {}),
         suggestUpdate: options.outdatedReviewer === true
           && settled.closed.some(problem => problem.state === 'not checked')
@@ -353,6 +355,8 @@ export async function publishPostReview(
     ...(options.headSha ? { headSha: options.headSha } : {}),
     ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
     prNumber: proposal.prNumber,
+    closedProblems,
+    ...(lostBlockers > 0 ? { lostBlockers } : {}),
     event: proposal.event,
     body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' }),
     comments: proposal.comments.map(comment => ({
@@ -595,8 +599,8 @@ export async function publishPostReview(
       if (!thread)
         continue
       const { problem, comment } = thread
-      const { closed } = settleProblems({ before: [problem], raised: activeScopedFindings, checks: proposal.priorChecks, ...(options.unreadFiles ? { unread: options.unreadFiles } : {}) })
-      const fixed = closed[0]?.state === 'fixed'
+      const { closed } = settle(before.some(({ id }) => id === problem.id) ? before : [...before, problem], activeScopedFindings)
+      const fixed = closed.find(({ id }) => id === problem.id)?.state === 'fixed'
       if (!fixed && !dismissed?.has(problem.id))
         continue
       // We closed this thread before, so a person opened it again. Their word counts.
@@ -638,7 +642,7 @@ export async function publishPostReview(
     || hasZeroSignals
     || proposal.visionFit === 'Misaligned'
     || proposal.scopeFit === 'WrongPremise'
-  if (options.allowApprove === true && !options.partial && !options.notRead && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
+  if (options.allowApprove === true && !options.partial && !options.notRead && !uncheckedBlocker && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
     const approveRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
       method: 'POST',
       body: {
@@ -659,6 +663,7 @@ export async function publishPostReview(
     type: 'post_review',
     id: overviewId,
     ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : {}),
+    ...(uncheckedBlocker ? { uncheckedBlocker: true } : {}),
     ...(overviewUrl ? { url: overviewUrl } : {}),
     ...(reviewId !== undefined ? { reviewId } : {}),
     updated: overviewUpdated,

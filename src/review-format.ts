@@ -286,6 +286,9 @@ export interface CanonicalReviewInput extends ReviewBranding {
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
+  /** Problems of earlier reviews. This text says nothing about them. */
+  closedProblems?: readonly StoredProblem[]
+  lostBlockers?: number
   reviewContext?: string[]
   repository?: string
   headSha?: string
@@ -1588,7 +1591,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [], ...unclearedReview(input.partial, result) }),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers ? { lostBlockers: input.lostBlockers } : {}), ...unclearedReview(input.partial, result) }),
   ]
 
   const footer = formatSummaryFooter(input)
