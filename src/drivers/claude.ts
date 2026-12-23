@@ -276,7 +276,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
-    const effort = modelTierToEffort(ctx.job.modelTier)
+    // We measured the own review at this effort. A person's default can be much slower.
+    const effort = modelTierToEffort(ctx.job.modelTier) ?? (ownReview ? 'medium' : undefined)
     if (effort)
       args.push('--effort', effort)
     if (ctx.job.limits.maxTurns !== undefined)
