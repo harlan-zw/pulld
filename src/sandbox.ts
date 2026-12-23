@@ -920,6 +920,20 @@ const SEATBELT_SYSTEM_READ_SUBPATHS: readonly string[] = [
   '/private/var/db/timezone',
 ]
 
+/**
+ * System services that a program needs to find its user, resolve names and check certificates.
+ * Every other service is closed, because many of them act outside the sandbox for the program that asks.
+ */
+const SEATBELT_SERVICES: readonly string[] = [
+  'com.apple.SystemConfiguration.DNSConfiguration',
+  'com.apple.SystemConfiguration.configd',
+  'com.apple.bsd.dirhelper',
+  'com.apple.system.notification_center',
+  'com.apple.system.opendirectoryd.libinfo',
+  'com.apple.trustd',
+  'com.apple.trustd.agent',
+]
+
 function escapeSeatbeltString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
@@ -947,6 +961,7 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const allowedWriteSubpaths = new Set<string>(['/dev'])
   const allowedWriteLiterals = new Set<string>()
   const deniedWriteLiterals = new Set<string>()
+  const socketLiterals = new Set<string>()
   const metadataLiterals = new Set<string>([
     '/',
     resolvedHome,
@@ -1017,9 +1032,15 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   if (options.socketPath && options.socketPath.trim().length > 0) {
     const resolvedSock = resolve(options.socketPath)
     if (isPermittedHostPath(resolvedSock) && resolvedSock !== '/' && resolvedSock !== resolvedHome) {
-      allowedReadLiterals.add(resolvedSock)
-      allowedWriteLiterals.add(resolvedSock)
-      collectAncestorLiterals(resolvedSock, metadataLiterals)
+      // The socket does not exist yet, so follow links in its folder only.
+      const folder = dirname(resolvedSock)
+      const realSock = join(existsSync(folder) ? realpathSync(folder) : folder, basename(resolvedSock))
+      for (const sock of [resolvedSock, realSock]) {
+        allowedReadLiterals.add(sock)
+        allowedWriteLiterals.add(sock)
+        collectAncestorLiterals(sock, metadataLiterals)
+        socketLiterals.add(sock)
+      }
     }
   }
 
@@ -1055,12 +1076,32 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
 
   const lines: string[] = [
     '(version 1)',
-    '(allow default)',
-    '(deny signal)',
+    // Anything that this profile does not name stays closed: opening apps, mounting disks, changing settings.
+    '(deny default)',
+    '(allow process-exec*)',
+    '(allow process-fork)',
+    '(allow process-info* (target same-sandbox))',
     '(allow signal (target same-sandbox))',
-    '(allow signal (target self))',
+    '(allow sysctl-read)',
+    '(allow system-socket)',
+    '(allow ipc-posix-sem)',
+    '(allow ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center"))',
+    '(allow pseudo-tty)',
+    '(allow file-ioctl (subpath "/dev"))',
+    '(allow file-map-executable)',
+    '(allow mach-lookup',
+    ...SEATBELT_SERVICES.map(service => `  (global-name "${service}")`),
+    ')',
     '(deny file-read*)',
+    // The internet and this machine's ports. Local sockets lead to Docker or an SSH agent, so only DNS is open.
+    '(allow network-outbound (remote ip))',
+    '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
+    '(allow network-bind (local ip "localhost:*"))',
+    '(allow network-inbound (local ip "localhost:*"))',
   ]
+
+  for (const socket of socketLiterals)
+    lines.push(`(allow network-outbound (literal "${escapeSeatbeltString(socket)}"))`)
 
   lines.push('(allow file-read-metadata')
   for (const literal of metadataLiterals)
