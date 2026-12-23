@@ -56,6 +56,8 @@ On Linux, `npx pulldemon review --driver codex` runs the unmodified Codex progra
 Codex uses the login that you already have. The review counts toward the limits of your ChatGPT plan.
 The same rules decide whose changes may use it: your own, never a fork, never in CI, never as root.
 
+**When it is used.** Only for a review that you start yourself. OpenAI asks for an API key when a program runs Codex on its own.
+
 **Where the login stays.** Codex runs outside the Pulldemon sandbox and keeps its own login. No login enters a sandbox.
 OpenAI documents that `codex exec` [reuses your saved login](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation).
 

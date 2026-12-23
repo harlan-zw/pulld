@@ -157,6 +157,13 @@ esac
     expect(lines.join('\n')).toContain('Your own login works for "pulldemon review" only')
   })
 
+  // OpenAI asks for an API key when a program runs Codex without a person.
+  it('needs an API key when nobody started the review', async () => {
+    const { home, run } = await signedIn()
+    expect(await run({ unattended: true })).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Codex needs an API key here. Pulldemon uses your ChatGPT login only for a review that you start.') } })
+    expect(existsSync(join(home, 'exec-args'))).toBe(false)
+  })
+
   it.skipIf(!canRunBwrap)('runs one review at a time on one login', async () => {
     const { home, run } = await signedIn({ codex: fakeCodex('safe', `echo start >> "$HOME/log"; sleep 0.4; echo end >> "$HOME/log"\n${answer}`) })
     const logs: string[] = []

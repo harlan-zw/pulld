@@ -244,6 +244,8 @@ export interface LocalReviewOptions {
   probeSandbox?: (command: string, args: string[]) => boolean
   /** Optional Bubblewrap availability override (probed automatically when omitted). */
   bwrapAvailable?: boolean
+  /** Set by a program that starts reviews on its own, such as a watcher. */
+  unattended?: boolean
   /** Explicitly opt out of required OS filesystem isolation when unavailable. */
   unsafeNoSandbox?: boolean
   /** Set false to skip running an isolated second security turn (withholds Ready when security pass is required). */
@@ -1890,6 +1892,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     platform,
     reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
     sandboxed: sandbox.value !== 'none',
+    unattended: options.unattended === true,
     requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),

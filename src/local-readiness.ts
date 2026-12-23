@@ -90,6 +90,8 @@ interface LocalDriverOptions {
   sandboxed: boolean
   /** Which credentials may review this change. Comes from `decideProviderAccess`. */
   access: ProviderAccess
+  /** True when a program started the review and nobody waits for it. */
+  unattended?: boolean
   /** The command that a person typed, for messages that name the next one. */
   reviewCommand?: string
 }
@@ -137,6 +139,8 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
+  if (kind === 'codex' && credential === 'planLogin' && options.unattended)
+    return 'Codex needs an API key here. Pulldemon uses your ChatGPT login only for a review that you start.'
   // Codex keeps the login outside our sandbox. Its probe tests the sandbox for its commands.
   if (kind === 'codex' && credential === 'planLogin' && !findProgram('codex', env.PATH))
     return 'Codex is not installed.'
