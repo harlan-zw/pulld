@@ -7089,7 +7089,7 @@ describe('pulld action v1', () => {
       status: 'completed',
       conclusion: verdict === 'Ready' ? 'neutral' : 'failure',
       output: {
-        title: verdict === 'Ready' ? 'No reviewable changes since last review' : 'Changes needed',
+        title: verdict === 'Ready' ? 'Nothing new to review.' : 'Fix the problems of the last review.',
         summary: expect.stringContaining('Not read: `generated/schema.json` (ignored by this repository).'),
       },
     })
@@ -7285,7 +7285,7 @@ describe('pulld action v1', () => {
     expect(malformedCheckPatches[1]).toMatchObject({ conclusion: 'failure', output: { title: 'Not reviewed. The review stopped before it finished.' } })
     expect(malformedCommentPosts.some(body => body.includes(standalone))).toBe(false)
 
-    // Case 2: pr_review with protected path riskFlag (Delicate) + worth 4 (V80) -> title "Delicate · V80" + telemetry
+    // Case 2: pr_review with protected path riskFlag (Delicate) + worth 4 (V80) -> the first line of the comment + telemetry
     const delicateCheckPatches: Array<Record<string, unknown>> = []
     const fetchDelicate = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -7372,7 +7372,7 @@ describe('pulld action v1', () => {
       status: 'completed',
       conclusion: 'success',
       output: {
-        title: 'Delicate · V80',
+        title: 'Please read this change yourself. No problems found.',
       },
     })
     const delicateSummary = String((delicateCheckPatches[0]?.output as { summary?: string })?.summary ?? '')

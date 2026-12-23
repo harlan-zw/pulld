@@ -295,7 +295,7 @@ export async function publishPostReview(
     ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
     ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
   })
-  const overviewBody = renderReviewComment(options, proposal, { open: settled?.open ?? [], closed: closedProblems, lostBlockers }, {
+  const { body: overviewBody, title } = renderReviewComment(options, proposal, { open: settled?.open ?? [], closed: closedProblems, lostBlockers }, {
     header,
     suggestUpdate: options.outdatedReviewer === true
       && closedProblems.some(problem => problem.state === 'not checked')
@@ -580,6 +580,7 @@ export async function publishPostReview(
   return ok({
     type: 'post_review',
     id: overviewId,
+    title,
     ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : {}),
     ...(uncheckedBlocker ? { uncheckedBlocker: true } : {}),
     ...(overviewUrl ? { url: overviewUrl } : {}),

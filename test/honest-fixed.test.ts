@@ -606,7 +606,7 @@ describe('an earlier problem after a new push', () => {
   it('gives an unchecked blocker a neutral check that says so', async () => {
     const seen = await reviewPullRequest({ jobs: [reviewed([])], earlier: { commit: '1'.repeat(40), blocks: true } })
     expect(seen).toMatchObject({ check: 'neutral', jobFails: false, labels: ['pulld:needs-review'] })
-    expect(seen.checkText).toMatch(/^Earlier problem not checked\nThis review found no new blocking problem\. It did not check an earlier one/)
+    expect(seen.checkText).toMatch(/^Please check 1 earlier problem\.\nThis review found no new blocking problem\. It did not check an earlier one/)
     // The same change without an earlier blocker is green, so the setup can be green.
     expect(await reviewPullRequest({ jobs: [reviewed([])], earlier: { commit: '1'.repeat(40), blocks: false } })).toMatchObject({ check: 'success' })
   })

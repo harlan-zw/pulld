@@ -2035,7 +2035,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(missingBaseShaBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(missingBaseShaBlocked.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 18. Nested policy error on verified base commit merges fallback strictest-wins without discarding verified root protectedPaths.
@@ -2071,7 +2071,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(invalidNestedKeepsVerifiedRootProtections.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 19. Truncated PR file list marks policy unverified, fails check without reviewed-sha, and blocks automatic repair.
@@ -2111,7 +2111,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(truncatedFilesBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(truncatedFilesBlocked.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 20. Verified base commit disabling autoRepair overrides stale local branch autoRepair: true.
@@ -2182,7 +2182,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(headMismatchUnverified.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(headMismatchUnverified.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 22. Same-head review reuse never returns neutral when base policy is unverified.
@@ -2217,7 +2217,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(unverifiedSkipsReuse.jobCount).toBe(1)
     expect(unverifiedSkipsReuse.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 23. Automation `decision.verify` precedence is preserved when preflight reloads verified base policy without `verify`.
@@ -2349,7 +2349,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(failedRefreshBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(failedRefreshBlocked.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 25. Retired custom autoMergeLabel from stale branch policy does NOT survive verified base policy reload.
@@ -2545,7 +2545,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(forkContentsSymlink.res._tag).toBe('Ok')
     if (forkContentsSymlink.res._tag === 'Ok')
       expect(forkContentsSymlink.res.value.shouldFail).toBe(true)
-    expect(forkContentsSymlink.forkChecks.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Policy unverified' })
+    expect(forkContentsSymlink.forkChecks.at(-1)).toMatchObject({ conclusion: 'failure', title: 'The review rules of this repository could not be read.' })
 
     // 28. PR review without baseRef ignores hostile working-tree `.pulld.yaml` (prompt, agent, model) and uses verified base commit policy.
     const checkoutIsolationRepo = await makeTempDir('pulld-checkout-isolation-')
@@ -2842,7 +2842,7 @@ describe('structured post_review classification in observe mode', () => {
     if (preListRes._tag === 'Ok')
       expect(preListRes.value.shouldFail).toBe(true)
     expect(preListChecks.at(-1)?.conclusion).toBe('failure')
-    expect(preListChecks.at(-1)?.title).toBe('Policy unverified')
+    expect(preListChecks.at(-1)?.title).toBe('The review rules of this repository could not be read.')
 
     // 31. Repair run resolves commit-pinned layered folder policy so a touched folder's allowPushToPrBranch: false blocks direct PR branch pushes.
     const repairPolicyRepo = await makeTempDir('pulld-repair-folder-policy-')
@@ -3807,13 +3807,13 @@ describe('incomplete required security pass fails closed', () => {
     expect(resultOf(postedComments[0]).result).not.toBe('ready')
     expect(res).toMatchObject({ value: { shouldFail: false } })
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
-    expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
+    expect(completedCheckRuns.at(-1)?.title).toBe('Fix 1 problem before you merge.')
     expect(summary).toContain('Primary · claude · 100 in / 20 out')
     expect(summary).toContain('Security · claude · 300 in / 50 out')
     expect(summary).toContain('200 cached')
     expect(summary).toContain('Reported total · 400 in / 70 out')
-    expect(summary).toContain('This neutral check does not block merging.')
-    expect(summary).toContain('Review the findings')
+    expect(summary).toContain('This check does not block the merge.')
+    expect(summary).toContain('Push a fix, or say why the problem is fine.')
     expect(summary).toContain('allowPushToPrBranch')
     expect(summary).not.toContain('budget exhausted')
   })
@@ -3912,7 +3912,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeA).toBe(false)
     expect(postedA).toHaveLength(1)
     expect(resultOf(postedA[0]).result).not.toBe('ready')
-    expect(checksA.at(-1)?.title).toBe('Changes needed')
+    expect(checksA.at(-1)?.title).toBe('Please check that you want this change.')
     expect(checksA.at(-1)?.conclusion).toBe('failure')
     expect(resA).toMatchObject({ value: { shouldFail: true } })
   })

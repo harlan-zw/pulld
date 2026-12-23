@@ -1,6 +1,6 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
-import { agentName, describeCoverage, renderNotReviewed, renderReview, reviewOutcome } from '../src/core/render.ts'
+import { agentName, checkTitle, describeCoverage, renderNotReviewed, renderReview, reviewOutcome } from '../src/core/render.ts'
 import { renderTerminalReview } from '../src/core/terminal.ts'
 import { GITHUB_BODY_LIMIT } from '../src/review-format.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
@@ -79,6 +79,12 @@ describe('the review comment', () => {
     expect(describeCoverage({ ...empty, checks: { state: 'failed' } }, ' at x')).toBe('Read all 3 changed files at x.')
     expect(describeCoverage({ ...empty, linesOnly: true }, ' at x')).toBe('Read only the changed lines of 3 files at x. Tests not run.')
     expect(describeCoverage({ ...empty, files: 1 })).toBe('Read your uncommitted changes. Tests not run.')
+  })
+
+  it('gives our own check a title that stays true, without marks or a score', () => {
+    expect(checkTitle({ ...empty, checks: { state: 'running' } })).toBe('No problems found.')
+    expect(checkTitle({ ...empty, problems: [problem], checks: { state: 'failed' } })).toBe('Fix 1 problem before you merge.')
+    expect(checkTitle({ ...empty, read: { path: '.github/workflows/ci.yml', line: 3, reason: 'It publishes from CI.' } })).toBe('Please read ci.yml yourself. No problems found.')
   })
 
   it('keeps the change to two short sentences', () => {

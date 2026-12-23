@@ -2,7 +2,7 @@ import type { ReportedChecks } from '../core/render.ts'
 import type { SettledReview } from '../core/settle.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { SafePublisherOptions } from './types.ts'
-import { agentName, renderReview, renderReviewLabel } from '../core/render.ts'
+import { agentName, checkTitle, renderReview, renderReviewLabel } from '../core/render.ts'
 import { buildReviewReport } from '../core/report.ts'
 import { splitDiffFiles } from '../review-diff.ts'
 import { cleanDisclosureText, GITHUB_BODY_LIMIT, labelBrand, labelFooter, programName, sanitizeHttpsUrl } from '../review-format.ts'
@@ -31,7 +31,7 @@ function describeCaution(reason = ''): string {
 }
 
 /** The words under the hidden lines of our comment on a pull request. */
-export function renderReviewComment(options: SafePublisherOptions, proposal: Review, settled: Pick<SettledReview, 'open' | 'closed'> & { lostBlockers: number }, input: { header: string, suggestUpdate: boolean }): string {
+export function renderReviewComment(options: SafePublisherOptions, proposal: Review, settled: Pick<SettledReview, 'open' | 'closed'> & { lostBlockers: number }, input: { header: string, suggestUpdate: boolean }): { body: string, title: string } {
   const { facts = {}, riskFlag, partial, diffText } = options
   const clean = (text: string) => neutralizeGitHubMarkdown(text, { mode: 'pr-body' })
   const files = facts.files ?? splitDiffFiles(diffText ?? '').length
@@ -73,5 +73,6 @@ export function renderReviewComment(options: SafePublisherOptions, proposal: Rev
     brand: labelBrand(options),
     footer: [disclosure, labelFooter(options)].filter(Boolean).join(' · '),
   })
-  return `${input.header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - input.header.length - 100, controls: options.showControls ?? true, program: programName(options) })}`
+  const body = `${input.header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - input.header.length - 100, controls: options.showControls ?? true, program: programName(options) })}`
+  return { body, title: checkTitle(report) }
 }

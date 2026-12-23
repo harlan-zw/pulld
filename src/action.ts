@@ -3008,7 +3008,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           completed_at: new Date().toISOString(),
           ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
           output: {
-            title: blocked ? 'Changes needed' : 'No reviewable changes since last review',
+            title: blocked ? 'Fix the problems of the last review.' : 'Nothing new to review.',
             summary: message,
           },
         },
@@ -5096,7 +5096,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const published: PublishedOutput[] = []
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
   let uncheckedBlocker = false
-  let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
   let autoRepairSummary: AutoRepairRunSummary | undefined
   let skippedRepairReason: string | undefined
   let autoMergeUnsafeStateReason: string | undefined
@@ -5650,7 +5649,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           }
         })()
       : undefined
-    postReviewScoreBreakdown = reviewScoreBreakdown
 
     const rawMainProposals = finalProposals
       .filter(
@@ -6069,6 +6067,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
+    const title = published.findLast(item => item.type === 'post_review')?.title
     if (securityPassIncompleteReason) {
       if (!securityFailureStatusUpdated && !postReviewPublished && workingCommentId !== undefined) {
         await updateWorkingCommentStatus(planLimit?.status ?? securityStopped, securityCapacityReason)
@@ -6102,21 +6101,21 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (autoMergeUnsafeStateReason) {
         await completeCheckRun(
           'failure',
-          'Auto-merge rollback unconfirmed',
+          'Auto-merge may still be on.',
           autoMergeUnsafeStateReason,
         )
       }
       else if (basePolicyUnverifiedReason && trigger === 'pr_review') {
         await completeCheckRun(
           'failure',
-          'Policy unverified',
+          'The review rules of this repository could not be read.',
           `${basePolicyUnverifiedReason} ${rerunInstruction} once base policy can be verified.`,
         )
       }
       else if (partialReview) {
         await completeCheckRun(
           'failure',
-          'Review incomplete',
+          title ?? 'Please read the rest yourself.',
           [
             `${describePartialReview(partialReview)}${securityDiffIncompleteReason ? ' Read the files that were left out, or split the pull request.' : ''}`,
             ...listUnreadParts(partialReview),
@@ -6131,10 +6130,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         )
       }
       else if (postReviewGovernance?.changesRequested) {
-        await completeCheckRun('failure', 'Changes needed', 'The reviewer requested changes before merge.')
+        await completeCheckRun('failure', title ?? 'Please check that you want this change.', 'The reviewer asked for changes before the merge.')
       }
       else if (blocked) {
-        const summary = ['This neutral check does not block merging.']
+        const summary = ['This check does not block the merge.']
         if (autoRepairSummary) {
           const round = `Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds}`
           summary.push(autoRepairSummary.pushedToPrBranch
@@ -6145,30 +6144,24 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           summary.push(skippedRepairReason)
         }
         summary.push(autoRepairSummary?.pushedToPrBranch
-          ? 'Review the latest commit before merging.'
-          : 'Review the findings and push a fix or explain your decision.')
-        await completeCheckRun('neutral', 'Changes needed', summary.join(' '))
+          ? 'Look at the newest commit before you merge.'
+          : 'Push a fix, or say why the problem is fine.')
+        await completeCheckRun('neutral', title ?? 'Fix the problems before you merge.', summary.join(' '))
       }
       else if (uncheckedBlocker && postReviewPublished) {
-        await completeCheckRun('neutral', 'Earlier problem not checked', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge. A person must look, or start a new review.')
+        await completeCheckRun('neutral', title ?? 'Please check the earlier problem.', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge. A person must look, or start a new review.')
       }
       else if (postReviewGovernance?.riskFlag) {
-        const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
-        const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
         const safeRiskReason = postReviewGovernance.riskFlag.reason
           ? redactSecrets(
               postReviewGovernance.riskFlag.reason,
               actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
             )
           : undefined
-        const riskSummary = safeRiskReason
-          ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${safeRiskReason}`
-          : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
-        await completeCheckRun('success', `${riskWord}${valueSuffix}`, [riskSummary, notRead].filter(Boolean).join(' '))
+        await completeCheckRun('success', title ?? 'Please read this change yourself.', ['No problem blocks the merge.', safeRiskReason, notRead].filter(Boolean).join(' '))
       }
       else {
-        const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
-        await completeCheckRun('success', `Ready${valueSuffix}`, 'No blocking review findings found.')
+        await completeCheckRun('success', title ?? 'No problems found.', 'No problem blocks the merge.')
       }
     }
   }

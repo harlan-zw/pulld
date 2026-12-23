@@ -205,6 +205,11 @@ function followedDetails(report: ReviewReport): string {
   return lines.length > 0 ? `<details><summary>From other reviewers${summary ? `: ${summary}` : ''}</summary>\n\n${lines.join('\n')}\n\n</details>` : ''
 }
 
+/** The first line for the title of our own check. It leaves out the other checks, because nobody updates a title when they end. */
+export function checkTitle({ checks: _checks, ...report }: ReviewReport): string {
+  return reviewHeadline(report).replaceAll(/\[([^\]]*)\]\([^)]*\)/g, '$1').replaceAll('`', '')
+}
+
 /** Says what is missing. When another line comes first, it also says what to do about it. */
 export function describeLostAnswer(report: ReviewReport): string {
   const parts = (report.lostAnswer ?? []).map(sentence)
