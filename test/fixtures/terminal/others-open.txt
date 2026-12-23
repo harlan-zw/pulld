@@ -9,5 +9,5 @@ Please check 1 problem from another reviewer.
   Cannot tell: An old timer can clear a new preview. octocat,
     src/export.ts:70
 
-Covers all 27 changed files in pull request #175 at 96dd35d. Your tests
-were not run.
+Covers all 27 changed files in pull request #175 at 96dd35d. Your tests were
+not run.
