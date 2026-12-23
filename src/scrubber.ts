@@ -143,6 +143,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
                 summary: cleanBody(f.summary),
                 proof: cleanBody(f.proof),
                 ...(f.fix !== undefined ? { fix: cleanBody(f.fix) } : {}),
+                ...(f.quote !== undefined ? { quote: cleanBody(f.quote) } : {}),
                 ...(f.suggestion !== undefined ? { suggestion: cleanBody(f.suggestion) } : {}),
               })),
             }

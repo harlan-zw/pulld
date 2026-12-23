@@ -43,7 +43,7 @@ const installSpec = [
             Review a local change
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Use Node.js 24+, Bubblewrap on Linux or Seatbelt on macOS, and a compatible agent provider.
+            Use Node.js 24+, Linux with Bubblewrap, and a compatible agent provider. Macs are not supported yet.
             Sandboxed Codex and OpenCode require a local API key. Your provider receives your diff and review context.
             Pulldemon prints results in the terminal by default.
           </p>
@@ -60,10 +60,11 @@ const installSpec = [
 
         <section class="p-5 sm:p-6 space-y-2">
           <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
-            Public E2EE relay, self-host, and two-plane architecture
+            Public relay, encrypted snapshots, self-host, and two-plane architecture
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
             <li>GitHub login generates an X25519 key pair. GitHub Actions needs the PULLD_PUBLIC_KEY variable to encrypt snapshots before upload.</li>
+            <li>Only the snapshot is encrypted. The relay can read the rest of the job: the prompt, log lines, findings and proposed patches, which contain code.</li>
             <li>The review-only setup writes a workflow and sets PULLD_RELAY_URL and PULLD_PUBLIC_KEY via the GitHub CLI.</li>
             <li>Plane 1 (Zero-YAML reviews): Private GitHub App sends webhooks to your Cloudflare Relay (diff inspected on the relay side without snapshot E2EE). Local daemon dials out over WSS with zero open ports and zero workflow YAML per repo.</li>
             <li>Plane 2 (Verified patches and monitors): Reusable GitHub Actions workflows (pulld.yml@v0, monitors.yml@v0) sign in with OIDC (id-token: write), run verify inside Bubblewrap, and keep tool-secrets off your daemon.</li>
@@ -101,7 +102,7 @@ const installSpec = [
             <li>Layer 1: External forks run zero-checkout untrusted mode; base-branch .pulld.yaml and W·C·E verdict gates cannot be weakened by a PR.</li>
             <li>Layer 2: X25519 + AES-256-GCM snapshot E2EE, signed GitHub App webhooks, OIDC (id-token: write), and outbound WSS with zero open ports.</li>
             <li>Layer 3: Daemon profile blocks edits to protectedPaths and strips PULLD_DAEMON_TOKEN before spawning agent providers.</li>
-            <li>Layer 4: Linux systemd --user + per-job bwrap (--unshare-pid --tmpfs "$HOME"), macOS launchd + Seatbelt, or read-only Docker masks ~/.ssh, ~/.config/gh, ~/.config/pulld/e2ee.key, daemon.env, and local repos.</li>
+            <li>Layer 4: Linux systemd --user + per-job bwrap (--unshare-pid --tmpfs "$HOME"), or read-only Docker masks ~/.ssh, ~/.config/gh, ~/.config/pulld/e2ee.key, daemon.env, and local repos.</li>
           </ul>
         </section>
       </div>

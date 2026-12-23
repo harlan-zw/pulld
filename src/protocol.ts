@@ -181,6 +181,8 @@ export interface ReviewFindingProposal {
   confidence: number
   path?: string
   line?: number
+  /** Text of the cited line. The first review turn uses it to find the real line, then removes it. */
+  quote?: string
   side?: 'LEFT' | 'RIGHT'
   scope?: 'change' | 'existing' | 'unknown'
   suggestion?: string
@@ -332,6 +334,8 @@ export type JobEventPayload
     type: 'job.completed'
     status: JobTerminalStatus
     failureReason?: 'provider_capacity'
+    /** The provider itself reported the limit. Without this, the failure can be anything that mentions a limit. */
+    limitConfirmed?: true
     /** ISO time when the provider limit resets, when the provider reports one. */
     retryAt?: string
     message?: string
@@ -1181,6 +1185,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
           }
           if (f.line !== undefined && !isPositiveInt(f.line))
             return err({ _tag: 'Configuration', message: 'Review finding line must be a positive integer.' })
+          if (f.quote !== undefined && f.quote !== null && typeof f.quote !== 'string')
+            return err({ _tag: 'Configuration', message: 'Review finding quote must be a string.' })
           if (f.side !== undefined && f.side !== 'LEFT' && f.side !== 'RIGHT')
             return err({ _tag: 'Configuration', message: 'Review finding side must be LEFT or RIGHT.' })
           if (f.scope !== undefined && f.scope !== 'change' && f.scope !== 'existing' && f.scope !== 'unknown')
@@ -1195,6 +1201,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             confidence: f.confidence,
             ...(cleanPath !== undefined ? { path: cleanPath } : {}),
             ...(f.line !== undefined ? { line: f.line } : {}),
+            ...(typeof f.quote === 'string' && f.quote.trim() ? { quote: f.quote.slice(0, 1_000) } : {}),
             ...(f.side !== undefined ? { side: f.side } : {}),
             ...(f.scope !== undefined ? { scope: f.scope } : {}),
             ...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
@@ -1638,8 +1645,6 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         return err({ _tag: 'Configuration', message: 'Invalid job.completed status.' })
       if (raw.failureReason !== undefined && (raw.status !== 'failed' || raw.failureReason !== 'provider_capacity'))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed failure reason.' })
-      if (raw.retryAt !== undefined && (raw.failureReason === undefined || typeof raw.retryAt !== 'string' || !ISO_TIME.test(raw.retryAt)))
-        return err({ _tag: 'Configuration', message: 'Invalid job.completed retry time.' })
       if (raw.message !== undefined && (typeof raw.message !== 'string' || raw.message.length > 4096))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed message.' })
       let usage: Usage | undefined
@@ -1661,7 +1666,9 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
-        ...(raw.retryAt !== undefined ? { retryAt: raw.retryAt } : {}),
+        // These two only inform. A bad value must never cost a job its last event.
+        ...(raw.failureReason !== undefined && raw.limitConfirmed === true ? { limitConfirmed: true } : {}),
+        ...(raw.failureReason !== undefined && typeof raw.retryAt === 'string' && ISO_TIME.test(raw.retryAt) ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
       })

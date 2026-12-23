@@ -6,12 +6,14 @@ on:
   pull_request:
     paths:
       - 'website/**'
+      - 'docs/*.md'
       - relay/src/license-offer.ts
       - .github/workflows/deploy-website.yml
   push:
     branches: [main]
     paths:
       - 'website/**'
+      - 'docs/*.md'
       - relay/src/license-offer.ts
       - .github/workflows/deploy-website.yml
   workflow_dispatch: {}
@@ -48,6 +50,13 @@ jobs:
         run: pnpm typecheck
       - name: Generate static site
         run: pnpm generate
+      - name: Check canonical URLs
+        run: |
+          grep -Fq '<link rel="canonical" href="https://pulld.dev/">' .output/public/index.html
+          grep -Fq '<link rel="canonical" href="https://pulld.dev/raw/">' .output/public/raw/index.html
+          grep -Fq '<title>Page not found' .output/public/404.html
+      - name: Check links on the built pages
+        run: node scripts/check-links.ts
       - name: Dry-run Cloudflare deploy
         run: pnpm exec cf deploy .output/public --dry-run
 
@@ -97,3 +106,8 @@ jobs:
           grep -q "THE PR REVIEWER" <<< "$home_html"
           raw_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/raw)"
           grep -Fq ">Pulldemon /raw<" <<< "$raw_html"
+          sitemap="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/sitemap.xml)"
+          grep -o '<loc>[^<]*' <<< "$sitemap" | cut -c6- | while read -r url; do
+            # A new page can take a few seconds to reach every Cloudflare location.
+            curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 3 --output /dev/null "$url"
+          done

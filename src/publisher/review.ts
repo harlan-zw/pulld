@@ -286,6 +286,7 @@ export async function publishPostReview(
         ...(options.observeShadow ? { observeShadow: options.observeShadow } : {}),
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
         ...(options.partial ? { partial: options.partial } : {}),
+        ...(options.notRead ? { notRead: options.notRead } : {}),
       })
     : undefined
   const overviewBody = structured?.body ?? renderLegacyReviewComment({
@@ -306,6 +307,7 @@ export async function publishPostReview(
     ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
     ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
     ...(options.partial ? { partial: options.partial } : {}),
+    ...(options.notRead ? { notRead: options.notRead } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
     ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
@@ -616,7 +618,7 @@ export async function publishPostReview(
     || hasZeroSignals
     || proposal.visionFit === 'Misaligned'
     || proposal.scopeFit === 'WrongPremise'
-  if (options.allowApprove === true && !options.partial && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
+  if (options.allowApprove === true && !options.partial && !options.notRead && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
     const approveRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
       method: 'POST',
       body: {

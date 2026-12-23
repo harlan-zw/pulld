@@ -7,7 +7,7 @@ import type { RepoPulldConfig } from '../repo-policy.ts'
 import type { RepairLineageState, ReviewRiskFlag } from '../review-format.ts'
 import type { JsonObject, WorthTier } from '../types.ts'
 import { readFile } from 'node:fs/promises'
-import { isFinished } from '../core/result.ts'
+import { blocksMerge, isFinished } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { evaluateClassifierPolicy } from '../presets/classifier.ts'
 import { isLockfilePath, isProsePath, isTestFilePath } from '../presets/merge-risk.ts'
@@ -17,6 +17,7 @@ import { isTrustedMaintainerAuthor } from '../publisher.ts'
 import {
   cleanFindingSummary,
   extractStatusHeadline,
+  extractUnclearedHeadline,
   findingFingerprint,
   formatReviewFooter,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
@@ -315,11 +316,9 @@ export function extractEffectivePreviousHeadline(overviewBody: string): string |
   if (!headline)
     return undefined
   const review = readReviewResult(overviewBody)
-  if (review && !isFinished(review)) {
-    const prevMatch = PREVIOUS_HEADLINE_REGEX.exec(overviewBody)
-    return prevMatch?.[1]?.trim() || undefined
-  }
-  return headline
+  if (review && !isFinished(review))
+    return PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim() || undefined
+  return (blocksMerge(review) ? undefined : extractUnclearedHeadline(overviewBody)) ?? headline
 }
 
 export function renderDeterministicCommandReply(

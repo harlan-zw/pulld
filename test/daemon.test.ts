@@ -871,7 +871,7 @@ describe('startPulldDaemon', () => {
         if (usedTool)
           ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: 'Ran build script.' })
         if (interrupted)
-          return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', usage })
+          return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', limitConfirmed: true, usage })
         return ok({ finalText, proposals: [], usage })
       },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -1182,6 +1182,7 @@ describe('startPulldDaemon', () => {
         return err({
           _tag: 'Capacity' as const,
           message: 'Claude reached its usage limit. Retry after capacity returns.',
+          limitConfirmed: true as const,
           retryAt: '2026-12-28T13:00:00.000Z',
           usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
         })
@@ -1356,6 +1357,7 @@ describe('startPulldDaemon', () => {
         type: 'job.completed',
         status: 'failed',
         failureReason: 'provider_capacity',
+        limitConfirmed: true,
         retryAt: '2026-12-28T13:00:00.000Z',
         message: 'Claude reached its usage limit. Retry after capacity returns.',
         usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
