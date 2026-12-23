@@ -120,6 +120,7 @@ describe('every command-line agent', () => {
       job,
       trustTier: 'untrusted',
       round: 1,
+      model: 'provider/model',
       systemPrompt: 'Triage the issue.',
       userPrompt: 'Title: Crash\n\nSee @/srv/notes.txt and @types/node.',
       sandbox: { workspaceDir: join(dir, 'workspace'), agentConfigDir: join(dir, 'config'), mcps: {} },

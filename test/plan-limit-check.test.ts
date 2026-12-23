@@ -7,9 +7,10 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { reviewOutputs } from '../src/action/review-outputs.ts'
-import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { readFinishedReview, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 import { diffResponse } from './fixtures/diff.ts'
+import { rewordVisibleText } from './fixtures/reworded.ts'
 
 const headSha = 'a'.repeat(40)
 const baseSha = 'b'.repeat(40)
@@ -22,6 +23,8 @@ afterEach(() => rm(workspaceDir, { recursive: true, force: true }))
 interface Scenario {
   /** Commit of an earlier review, and whether it blocks. */
   earlier?: { commit: string, blocks: boolean }
+  /** Changes the earlier comment before the new review starts. */
+  edit?: (comment: string) => string
   policy?: string | null
   confirmed?: boolean
   autoMergeBy?: { login: string, type: string }
@@ -34,18 +37,18 @@ interface Scenario {
 }
 
 /** Runs one review that ends at a plan limit, on a fake GitHub, and returns what a person would see. */
-async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed = true, autoMergeBy, botName, firstPassDone, commentsFail, label }: Scenario) {
+async function reviewAtLimit({ earlier, edit = comment => comment, policy = 'preset: balanced\n', confirmed = true, autoMergeBy, botName, firstPassDone, commentsFail, label }: Scenario) {
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
     comment: earlier
-      ? renderCanonicalReviewComment({
+      ? edit(renderCanonicalReviewComment({
           repository: 'acme/app',
           prNumber: 7,
           headSha: earlier.commit,
           baseRef: 'main',
           reviewedBaseSha: baseSha,
           findings: earlier.blocks ? [{ summary: 'Login check is skipped', proof: 'Proof.', severity: 'high', confidence: 95, path: 'src/a.ts', line: 1 }] : [],
-        })
+        }))
       : '',
     check: undefined as string | undefined,
     labels: new Set(earlier?.blocks ? ['pulld:blocked'] : label ? [label] : []),
@@ -165,6 +168,18 @@ async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed
 
 const bot = { login: 'pulld-bot[bot]', type: 'Bot' }
 
+/** A later review that did not read everything, so it left the earlier blocker in place. */
+function followedByPartialReview(comment: string): string {
+  return renderCanonicalReviewComment({
+    repository: 'acme/app',
+    prNumber: 7,
+    headSha: '2'.repeat(40),
+    baseRef: 'main',
+    findings: [],
+    partial: { reason: 'The change is too large', previousBlocked: 'Blocked · 1 issue to fix before merge', previousReview: readFinishedReview(comment)! },
+  })
+}
+
 it.each<[string, Scenario]>([
   ['there is no earlier review', {}],
   ['the earlier review was ready', { earlier: { commit: '1'.repeat(40), blocks: false } }],
@@ -198,6 +213,27 @@ it.each<[string, Scenario, string]>([
   expect(seen).toMatchObject({ check: 'failure', jobFails: true })
   expect(seen.comment).toContain(reason)
   expect(seen.comment).not.toContain('does not block')
+})
+
+it.each([
+  ['its words changed', rewordVisibleText],
+  ['a partial review came after it', followedByPartialReview],
+  ['a partial review came after it and its words changed', (comment: string) => rewordVisibleText(followedByPartialReview(comment))],
+])('stays red behind an earlier blocker when %s', async (_name, edit) => {
+  const seen = await reviewAtLimit({ earlier: { commit: '1'.repeat(40), blocks: true }, edit })
+  expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
+})
+
+it('keeps the blocker through a partial review of its own', async () => {
+  const seen = await reviewAtLimit({
+    firstPassDone: true,
+    policy: 'preset: strict\nmergeRisk:\n  sensitivePaths: [src/a.ts]\n',
+    earlier: { commit: '1'.repeat(40), blocks: true },
+    edit: rewordVisibleText,
+  })
+  expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
+  expect(seen.comment).toContain('An earlier review blocked this pull request. This review does not clear it.')
+  expect(readFinishedReview(seen.comment)?.problems.map(problem => problem.summary)).toEqual(['Login check is skipped'])
 })
 
 it('keeps the blocked label when the earlier review cannot be read', async () => {

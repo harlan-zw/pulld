@@ -17,6 +17,7 @@ import {
   formatFindingMarker,
   formatOverviewMarker,
   hasRepairLineage,
+  isFixedThread,
   isListedFollowUpFinding,
   normalizeBranchRefName,
   renderInlineFindingComment,
@@ -35,8 +36,6 @@ import {
 } from './types.ts'
 
 const AI_DISCLOSURE_LINE_REGEX = /^\s*>\s*🤖\s*AI disclosure:/i
-const LEADING_PULLD_MARKER_LINE = /^<!--\s*pulld:[^>]+-->$/
-const RESOLVED_FINDING_LINE = /^🟢\s+\*\*Fixed in /u
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -154,17 +153,6 @@ function normalizeGraphqlAuthorLogin(author: Record<string, unknown> | null): st
   if (typename === 'Bot' && !trimmed.toLowerCase().endsWith('[bot]'))
     return `${trimmed}[bot]`
   return trimmed
-}
-
-function isResolvedFindingBody(body: string): boolean {
-  const lines = body.replaceAll('\r\n', '\n').split('\n')
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (trimmed === '' || LEADING_PULLD_MARKER_LINE.test(trimmed))
-      continue
-    return RESOLVED_FINDING_LINE.test(trimmed)
-  }
-  return false
 }
 
 function normalizeInlinePath(rawPath: string): string {
@@ -481,7 +469,7 @@ export async function publishPostReview(
               continue
             if (githubId(item.id) && resolvedRootCommentIds.has(item.id))
               continue
-            if (isResolvedFindingBody(item.body))
+            if (isFixedThread(item.body))
               continue
             const fingerprints = extractFindingFingerprints(item.body).filter(fp => !dismissed?.has(fp))
             const [fingerprint] = fingerprints
@@ -585,7 +573,7 @@ export async function publishPostReview(
       if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))
         continue
 
-      if (githubId(firstComment.databaseId) && !isResolvedFindingBody(firstComment.body)) {
+      if (githubId(firstComment.databaseId) && !isFixedThread(firstComment.body)) {
         const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
         if (resolvedBody !== firstComment.body) {
           const patched = await github.request('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
