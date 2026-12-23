@@ -1,0 +1,100 @@
+import type { AgentDriver } from '../src/drivers/types.ts'
+import type { LocalReviewResult } from '../src/local-review.ts'
+import type { ReviewFindingProposal } from '../src/protocol.ts'
+import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it } from 'vitest'
+import { runCli } from '../src/cli.ts'
+import { formatLocalReviewTerminalOutput } from '../src/local-review.ts'
+import { ok } from '../src/types.ts'
+
+const run = promisify(execFile)
+const dirs: string[] = []
+afterEach(async () => {
+  for (const dir of dirs.splice(0))
+    await rm(dir, { recursive: true, force: true })
+})
+
+const note: ReviewFindingProposal = { summary: 'The helper has no test', proof: 'No test covers it.', severity: 'medium', confidence: 80 }
+const possible: ReviewFindingProposal = { ...note, summary: 'The retry may never stop', severity: 'high', confidence: 65 }
+
+/** Reviews one small edit in a real repository, and prints what a person reads. */
+async function reviewEdit(findings: ReviewFindingProposal[], args: string[] = []) {
+  const cwd = await mkdtemp(join(tmpdir(), 'pulld-clean-review-'))
+  dirs.push(cwd)
+  const git = (...command: string[]) => run('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...command], { cwd })
+  await git('init', '-qb', 'main')
+  await writeFile(join(cwd, 'README.md'), 'one\n')
+  await git('add', '.')
+  await git('commit', '-qm', 'start')
+  await writeFile(join(cwd, 'README.md'), 'two\n')
+  const driver: AgentDriver = {
+    id: 'claude',
+    probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+    run: async ({ job }) => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: job.repo.prNumber!, event: 'COMMENT', body: '', comments: [], findings }] }),
+    resume: async () => { throw new Error('unused') },
+  }
+  const out: string[] = []
+  const code = await runCli(['review', '--unsafe-no-sandbox', ...args], { cwd, env: { ...process.env, HOME: cwd, XDG_CONFIG_HOME: cwd }, drivers: [driver], stdout: text => out.push(text), stderr: () => {} })
+  return { code, out: out.join('') }
+}
+
+describe('a local review that found nothing to fix', () => {
+  it('says so first, and never mentions checks that a local change does not have', async () => {
+    const { code, out } = await reviewEdit([])
+    expect(out).toMatch(/^No problems found\.\n/)
+    expect(out).not.toMatch(/Needs human review|CI|ci=|[Cc]hecks/)
+    expect(code).toBe(0)
+  })
+
+  it.each([
+    ['notes', [note, note], /^No problems found\. 2 optional notes\.\n/],
+    ['a possible problem', [possible, note], /^Please check 1 possible problem\.\n/],
+  ])('counts %s in the first line, because a real problem can hide there', async (_, findings, first) => {
+    expect((await reviewEdit(findings)).out).toMatch(first)
+  })
+
+  it('says nothing of the kind above a problem', async () => {
+    const { code, out } = await reviewEdit([{ ...note, severity: 'high', confidence: 95 }])
+    expect(out).toMatch(/^Blocked /)
+    expect(out).not.toContain('No problems found')
+    expect(code).toBe(1)
+  })
+
+  it('keeps the same JSON, and is still never ready without checks', async () => {
+    const { code, out } = await reviewEdit([], ['--json'])
+    const json = JSON.parse(out)
+    expect(json).toMatchObject({ verdict: 'review', ciStatus: 'missing', riskFlag: { label: 'CI unverified', reason: 'CI checks or required branch contexts are not verified for this diff.' } })
+    expect(json).not.toHaveProperty('reading')
+    expect(code).toBe(0)
+  })
+})
+
+describe('the first two lines of a clean review', () => {
+  const clean: LocalReviewResult = { status: 'reviewed', targetLabel: 'acme/app#7', prNumber: 7, preset: 'balanced', verdict: 'review', ciStatus: 'missing', summary: '', findings: [], blockingCount: 0, followUpCount: 0, renderedMarkdown: '' }
+  const ci = (label: string) => ({ kind: 'review' as const, label, reason: 'CI checks or required branch contexts are not verified for this diff.' })
+
+  it.each<[string, Partial<LocalReviewResult>, string]>([
+    ['the checks passed', { verdict: 'ready', ciStatus: 'passing' }, 'No problems found.\nChecks passed.\n'],
+    ['nobody could read the checks', { riskFlag: ci('CI unverified') }, 'No problems found.\nChecks are not confirmed.\n'],
+    ['a required check did not report yet', { ciStatus: 'pending', riskFlag: ci('CI pending') }, 'No problems found.\nChecks are not confirmed.\n'],
+    ['a check failed', { ciStatus: 'failing', riskFlag: ci('CI failing') }, 'No problems found, but a check failed.\n\n'],
+    ['a part was not read', { reading: { inPart: true }, riskFlag: { kind: 'review', label: 'incomplete diff', reason: 'The change is over 512 KB.' } }, 'No problems found in the part reviewed.\nChecks are not confirmed.\n'],
+    ['Claude left out smaller ones', { reading: { leftOutSmaller: true } }, 'No important problems found. Claude left out smaller ones.\nChecks are not confirmed.\n'],
+  ])('are plain when %s', (_, extra, lines) => {
+    expect(formatLocalReviewTerminalOutput({ ...clean, ...extra }).startsWith(lines)).toBe(true)
+  })
+
+  it('names each other reason for a person once', () => {
+    const text = formatLocalReviewTerminalOutput({ ...clean, riskFlag: { kind: 'delicate', label: 'protected paths', reason: '`ci.yml` is a protected path.' } })
+    expect(text.match(/Needs human review/g)).toHaveLength(1)
+    expect(formatLocalReviewTerminalOutput({ ...clean, riskFlag: ci('CI unverified') })).not.toContain('Needs human review')
+  })
+
+  it('claims nothing about an answer that we could not read in full', () => {
+    expect(formatLocalReviewTerminalOutput({ ...clean, partial: { reason: 'One finding could not be read' } })).not.toContain('No problems found')
+  })
+})

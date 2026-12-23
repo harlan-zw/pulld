@@ -285,6 +285,8 @@ export interface LocalReviewResult extends ReviewBranding {
   riskFlag?: ReviewRiskFlag
   /** Set when part of the answer could not be read. The verdict is never `ready` then. */
   partial?: PartialReview
+  /** What the first line needs to stay true: the reviewer saw only a part, or named only the important problems. */
+  reading?: { inPart?: true, leftOutSmaller?: true }
   summary: string
   worth?: number
   value?: number
@@ -1385,6 +1387,37 @@ function buildLocalReviewPrompt(input: {
 }
 
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
+const CHECKS_LINES: Record<CiEvidenceStatus, string> = {
+  passing: 'Checks passed.',
+  failing: 'A check failed.',
+  pending: 'Checks are not confirmed.',
+  missing: 'Checks are not confirmed.',
+}
+
+/** The first lines of a review that found nothing to fix. Without them, a person reads only why nobody can call it Ready. */
+function describeCleanReview(result: LocalReviewResult): string[] {
+  const { reading, prNumber, ciStatus = 'missing' } = result
+  if (result.verdict === 'blocked' || result.verdict === 'dismiss' || result.partial)
+    return []
+  const notes = result.findings.filter(isListedFollowUpFinding)
+  const possible = notes.filter(({ severity }) => severity === 'critical' || severity === 'high').length
+  // A local change has no checks yet.
+  const checks = prNumber === undefined ? [] : [CHECKS_LINES[ciStatus]]
+  if (possible > 0)
+    return [`Please check ${plural(possible, 'possible problem')}.`, ...checks, '']
+  const leftOut = !reading?.inPart && reading?.leftOutSmaller
+  const failed = prNumber !== undefined && ciStatus === 'failing'
+  return [
+    [
+      `No ${leftOut ? 'important ' : ''}problems found${reading?.inPart ? ' in the part reviewed' : ''}${failed ? ', but a check failed' : ''}.`,
+      leftOut && 'Claude left out smaller ones.',
+      notes.length > 0 && `${plural(notes.length, 'optional note')}.`,
+    ].filter(Boolean).join(' '),
+    ...(failed ? [] : checks),
+    '',
+  ]
+}
+
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
     const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
@@ -1414,10 +1447,12 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     metrics.push(`E=${result.easeFloor}/5`)
   if (result.risk)
     metrics.push(`risk=${result.risk}`)
-  if (result.ciStatus)
+  if (result.ciStatus && result.prNumber !== undefined)
     metrics.push(`ci=${result.ciStatus}`)
 
+  const clean = describeCleanReview(result)
   const lines: string[] = [
+    ...clean,
     `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
     `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
   ]
@@ -1431,7 +1466,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   else if (result.context === 'diff_only')
     lines.push('Diff and rules only. No repository files included.')
 
-  if (result.riskFlag?.reason && result.verdict === 'review')
+  // The second line says it already, or a local change has no checks at all.
+  const isAboutChecks = clean.length > 0 && result.riskFlag?.label.startsWith('CI ')
+  if (result.riskFlag?.reason && result.verdict === 'review' && !isAboutChecks)
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
   if (result.partial)
@@ -1471,9 +1508,6 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
       else if (f.proof)
         lines.push(`     Proof: ${f.proof.trim()}`)
     }
-  }
-  else if (result.verdict === 'ready') {
-    lines.push('', 'No blocking findings.')
   }
 
   if (followUps.length > 0) {
@@ -2754,6 +2788,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     verdict,
     ...(riskFlag ? { riskFlag } : {}),
     ...(partial ? { partial } : {}),
+    ...(changeDataIncompleteReason || builtFilesLine || securityPassIncompleteReason || enforceIncompleteReason ? { reading: { inPart: true as const } } : {}),
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),

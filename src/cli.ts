@@ -1047,7 +1047,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${plainJson(reviewRes.value)}\n`)
+        stdout(`${plainJson({ ...reviewRes.value, reading: undefined })}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
