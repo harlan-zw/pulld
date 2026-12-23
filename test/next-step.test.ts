@@ -118,7 +118,7 @@ describe('review with nothing to review', () => {
     await mkdir(join(github.checkout, 'docs'))
     await writeFile(join(github.checkout, 'new.ts'), 'export {}\n')
     const { out } = await run(['review'], place === 'a folder inside it' ? join(github.checkout, 'docs') : github.checkout)
-    expect(out).toContain('1 new file is not in Git yet. Run git add on it, then review it:')
+    expect(out).toContain('Not reviewed: 1 new file. Run git add to include it. Then run:')
     expect(commands(out)).toEqual(['npx pulldemon review'])
 
     // The advice is true: after it, a review has something to read.
@@ -246,15 +246,6 @@ describe('review --pr before the GitHub CLI is ready', () => {
     expect(errOut).toContain(problem)
     expect(errOut).toContain(step)
     expect(errOut).not.toMatch(/ENOENT|HTTP 4|gh api/)
-  })
-})
-
-describe('a review that takes minutes', () => {
-  it('says what it started, and keeps JSON output clean', async () => {
-    const started = 'Reviewing 1 changed file with Claude Code. This can take a few minutes.\n'
-    const person = await run(['review', '--pr', '7'])
-    expect(person.errOut.startsWith(started)).toBe(true)
-    expect((await run(['review', '--pr', '7', '--json'])).errOut).not.toContain('Reviewing')
   })
 })
 

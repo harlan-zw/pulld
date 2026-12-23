@@ -1310,7 +1310,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(secMismatch._tag).toBe('Ok')
     if (secMismatch._tag === 'Ok') {
       expect(secMismatch.value.verdict).toBe('review')
-      expect(secMismatch.value.riskFlag?.label).toBe('security review incomplete')
+      expect(secMismatch.value.partial?.reason).toBe('The security review did not finish. The answer was not complete.')
       expect(secMismatch.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
 
@@ -1353,7 +1353,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(await manifestReview(matchingDriver(false))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { label: 'patch release' } } })
     expect(await manifestReview(matchingDriver(true))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
-    expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
+    expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'review', label: 'partial review' } } })
   })
 
   it('keeps every login outside the sandbox when Git cannot say whose change it is', async () => {

@@ -67,6 +67,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   }
   let jobId = ''
   let started = 0
+  let readsPartialReview = true
   const repository = { full_name: 'acme/app' }
   const pull = (): JsonObject => ({
     number: 7,
@@ -111,6 +112,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       if (path === '/v1/jobs') {
         jobId = body.id
         started++
+        readsPartialReview &&= body.readsPartialReview === true
         return Response.json({ id: jobId, connectedWorkers: 1 }, { status: 201 })
       }
       if (path === '/graphql') {
@@ -165,5 +167,5 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   if (result._tag === 'Err')
     throw new Error(result.error.message)
   const value: ActionRunResult = result.value
-  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started }
+  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, readsPartialReview }
 }

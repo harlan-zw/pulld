@@ -87,6 +87,7 @@ import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDesc
 import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
+import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   formatServiceInstallText,
@@ -1025,8 +1026,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
+      const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY, columns: process.stderr.columns })
       const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
+        ...(progress ? { onProgress: progress.print } : {}),
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1037,12 +1040,15 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(command.driver ? { driver: command.driver } : {}),
         ...(command.model ? { model: command.model } : {}),
         ...(command.unsafeNoSandbox ? { unsafeNoSandbox: true } : {}),
-        ...(command.json ? {} : { onStart: (line: string) => stderr(`${line}\n`) }),
         cwd,
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      }), () => stderr('Stopping the review.\n'))
+      }), () => {
+        progress?.clear()
+        stderr('Stopping the review.\n')
+      })
+      progress?.clear()
       if (reviewRes._tag === 'Err' && stoppedBy) {
         stderr('Stopped.\n')
         return stopExitCode(stoppedBy)

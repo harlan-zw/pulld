@@ -4,6 +4,7 @@ import process from 'node:process'
 import { GIT_DIFF_NAMES } from './git-diff.ts'
 import { githubObject } from './github-auth.ts'
 import { detectDefaultBaseRef, formatNextStep, hasCommit, NO_COMMIT_STEP, readOriginRepository, resolveGitRepoRoot } from './local-review.ts'
+import { plural } from './review-format.ts'
 
 const REVIEW = 'npx pulldemon review'
 /** Compares with the last commit, for a project without a main branch. */
@@ -63,10 +64,8 @@ export async function findNextStep({ exec, cwd }: Project): Promise<NextStep> {
 
   const untracked = await read(project, 'git', ['ls-files', '--others', '--exclude-standard', '-z'])
   const newFiles = untracked?.exitCode === 0 ? untracked.stdout.split('\0').filter(Boolean).length : 0
-  if (newFiles === 1)
-    return { text: '1 new file is not in Git yet. Run git add on it, then review it:', command: review }
-  if (newFiles > 1)
-    return { text: `${newFiles} new files are not in Git yet. Run git add on them, then review them:`, command: review }
+  if (newFiles > 0)
+    return { text: `Not reviewed: ${plural(newFiles, 'new file')}. Run git add to include ${newFiles === 1 ? 'it' : 'them'}. Then run:`, command: review }
 
   const pullRequest = await findOwnPullRequest(project)
   if (pullRequest)
