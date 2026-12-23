@@ -146,6 +146,7 @@ export interface CliDeps {
   serviceFs?: ServiceFs
   /** The file of Pulldemon that a background service starts. */
   pulldBin?: string
+  nodeBin?: string
   /** The path that the person started. */
   startedFrom?: string
   wait?: (ms: number) => Promise<unknown>
@@ -616,6 +617,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     ...(deps.exec ? { exec: deps.exec } : {}),
     ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
     ...(deps.pulldBin ? { pulldBin: deps.pulldBin } : {}),
+    ...(deps.nodeBin ? { nodeBin: deps.nodeBin } : {}),
   }
 
   if (args[0] === 'service') {

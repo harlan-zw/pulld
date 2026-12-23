@@ -1012,16 +1012,17 @@ async function readInstalledChoices(platform: NodeJS.Platform, paths: ReturnType
 
 /**
  * An older version could install the service from a project. Such a service stops here, and says what to do.
- * A temporary copy still works, and our own guide led people there, so it only gets a warning.
+ * A temporary copy still works, and our own guide led people there, so it only gets a warning. The same goes
+ * for the tools of a project.
  */
-export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string }): Promise<Result<{ warning?: string }, TaskFailure>> {
+export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string, nodeBin?: string }): Promise<Result<{ warning?: string }, TaskFailure>> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   const paths = resolveDefaultPaths(env, options.homeDir)
   if (!await isServiceProcess(platform, env, paths, fs))
     return ok({})
   const found = findCopyProblem({
     program: options.pulldBin ?? resolveDefaultPulldBin(),
-    node: process.execPath,
+    node: options.nodeBin ?? process.execPath,
     env,
     command: installCommand(await readInstalledChoices(platform, paths, fs)),
     fromSource: env[FROM_SOURCE] === '1',
