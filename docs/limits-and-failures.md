@@ -14,13 +14,13 @@ What Pulldemon does not do, and what to try when a review fails.
 
 | Limit | What happens |
 | --- | --- |
-| A diff over 120,000 characters | Pulldemon marks the review incomplete |
+| A diff over 120,000 characters | Pulldemon reads the first part. The review asks you to read the rest |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
 | A first pass over 5 minutes | Pulldemon stops the review |
-| A security pass over 5 minutes | Pulldemon marks the review incomplete. Only some changes get this second pass |
+| A security pass over 5 minutes | The review says that the security check did not finish. Only some changes get this second pass |
 
-An incomplete review never says **Ready**.
+A review that missed a part never starts with `No problems found.`
 
 ## When a review fails
 
@@ -35,7 +35,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `No changes to review` | Run the command on the next line. It names your newest open pull request, or your last commit |
 | `The GitHub CLI is not signed in` | Run `gh auth login`, then try again |
 | `GitHub did not find pull request` | Check the number, and that you can open the pull request |
-| `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
+| `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but it cannot see the code around a change |
 | `The review was not posted` | The same line says why. If someone pushed during the review, run it again. The review itself is in your terminal |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
 | `HTTP turn timed out` | The model took over 5 minutes. Try a smaller change or a faster model |

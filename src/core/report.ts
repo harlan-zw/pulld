@@ -21,6 +21,7 @@ export interface FinishedReview {
   /** The whole change, before any limit cut it. */
   diffText: string
   partial?: ReviewReport['partial']
+  lostAnswer?: string
   linesOnly?: boolean
   checks?: ReviewReport['checks']
   /** Set when the reviewer read only the lines that came after `since`. */
@@ -67,6 +68,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
+    ...(input.lostAnswer ? { lostAnswer: input.lostAnswer } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),
