@@ -35,6 +35,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
+import { claudeReviewFolders } from './claude-environment.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
 import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
@@ -584,6 +585,8 @@ export interface BwrapOptions {
   writableAuthDirs?: ReadonlyArray<string>
   /** The person's own login file. Only this file is mounted, never the folder around it. */
   loginFile?: string
+  /** Mounts the login to read only, and opens the folders of `claudeReviewFolders` to write. */
+  loginIsReadOnly?: boolean
   unshareNet?: boolean
 }
 
@@ -715,7 +718,7 @@ function isCoveredByPathPrefix(candidate: string, prefix: string): boolean {
   return normCandidate === normPrefix || normCandidate.startsWith(`${normPrefix}/`)
 }
 
-function collectPermittedToolRoBinds(
+export function collectPermittedToolRoBinds(
   env: Record<string, string>,
   coveredPrefixes: readonly string[],
   protectedRoots: readonly string[],
@@ -793,7 +796,7 @@ export function findProgram(command: string, pathVar: string | undefined): strin
  * The real file behind a program link, and the files that it needs: its whole npm package folder, or
  * the one file that a native installer links to. Undefined when the program is not a link.
  */
-function resolveLinkedProgram(program: string): { target: string, files: string } | undefined {
+export function resolveLinkedProgram(program: string): { target: string, files: string } | undefined {
   const target = realpathSync(program)
   if (target === program || !isPermittedHostPath(target))
     return undefined
@@ -921,8 +924,13 @@ export function buildBwrapCommand(
     bwrapArgs.push('--ro-bind', linked.files, linked.files)
 
   // Writable, because a CLI that cannot save a refreshed login sends the old refresh token again.
-  if (loginFile)
+  if (loginFile && !options.loginIsReadOnly)
     bwrapArgs.push('--bind', loginFile, loginFile)
+  if (loginFile && options.loginIsReadOnly) {
+    bwrapArgs.push('--ro-bind', loginFile, loginFile)
+    for (const folder of claudeReviewFolders(resolvedAgentConfig).write.filter(folder => existsSync(folder)))
+      bwrapArgs.push('--bind', folder, folder)
+  }
 
   const nextEnv: Record<string, string> = { ...env }
   const pnpmHome = nextEnv.PNPM_HOME?.trim()
@@ -1855,8 +1863,12 @@ export interface PrepareSandboxOptions {
   sandboxBackend?: SandboxBackend
   dockerImage?: string
   requireSandbox?: boolean
+  /** The result of `canCloseFiles`, for a job without a sandbox of its own. */
+  closesFiles?: boolean
   /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
   loginFile?: string
+  /** For a caller that renews the login outside the sandbox. */
+  loginIsReadOnly?: boolean
   baseTempDir?: string
   hostEnv?: NodeJS.ProcessEnv
   removeContainer?: (containerName: string) => Promise<boolean | void>
@@ -1999,8 +2011,14 @@ export function alwaysHasShell(id: AgentBackend): boolean {
  * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.
  */
 export function resolveAgentTrustTier(job: JobSpec): TrustTier {
-  const isReview = job.trigger === 'pr_review' || (job.allowedOutputs.includes('post_review') && !job.allowedOutputs.includes('propose_patch'))
-  return !isReview && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
+  if (job.trustTier !== 'trusted' || job.trigger === 'pr_review')
+    return 'untrusted'
+  if (job.allowedOutputs.includes('propose_patch'))
+    return 'trusted'
+  // Without a patch, only a repair, a scheduled run or a brokered tool needs a shell. `pulld tool` runs in one.
+  const isAnswer = job.allowedOutputs.some(output => output === 'post_review' || output === 'reply_review_comment')
+  const needsShell = job.trigger === 'repair' || job.trigger === 'schedule' || (job.allowedTools?.length ?? 0) > 0
+  return !isAnswer && needsShell && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
 }
 
 /** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
@@ -2163,7 +2181,7 @@ export async function prepareJobSandbox(
     })
   }
   // An agent with a shell could read the login. Only Bubblewrap can mount the file alone.
-  if (options.loginFile && (effectiveBackend !== 'bwrap' || options.job.trustTier !== 'untrusted')) {
+  if (options.loginFile && (effectiveBackend !== 'bwrap' || resolveAgentTrustTier(options.job) !== 'untrusted')) {
     return err({
       _tag: 'Configuration',
       message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
@@ -2362,7 +2380,7 @@ export async function prepareJobSandbox(
           sessionDir,
           trustTier: options.job.trustTier,
           ...(runningNode ? { extraRoBinds: [{ host: runningNode, guest: BWRAP_GUARD_NODE_PATH }] } : {}),
-          ...(options.loginFile ? { loginFile: options.loginFile } : {}),
+          ...(options.loginFile ? { loginFile: options.loginFile, loginIsReadOnly: options.loginIsReadOnly === true } : {}),
         }, command, args, env)
     }
     else if (effectiveBackend === 'seatbelt') {
@@ -2426,9 +2444,10 @@ export async function prepareJobSandbox(
       ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
       ...(guardNodePath ? { guardNodePath } : {}),
-      ...(options.loginFile ? { loginFile: options.loginFile } : {}),
+      ...(options.loginFile ? { loginFile: options.loginFile, loginIsReadOnly: options.loginIsReadOnly === true } : {}),
       mcpConfigPath,
       mcps,
+      ...(options.closesFiles && !wrapCommand && resolveAgentTrustTier(options.job) === 'untrusted' ? { closesFiles: true } : {}),
       ...(wrapCommand ? { wrapCommand } : {}),
     }
 

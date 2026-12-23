@@ -4,7 +4,8 @@ import { realpathSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { DOCKER_GUEST_WORKSPACE_DIR } from '../sandbox.ts'
+import { closeFiles } from '../closed-files.ts'
+import { collectPermittedToolRoBinds, DOCKER_GUEST_WORKSPACE_DIR, findProgram, resolveLinkedProgram } from '../sandbox.ts'
 import { err, ok } from '../types.ts'
 
 /*
@@ -94,12 +95,33 @@ export function separateHome(ctx: DriverRunContext, env: Record<string, string>)
   }
 }
 
+/**
+ * Starts a program with all other files closed. It keeps what it needs to start: the program folders of this person,
+ * its own files, and the certificates that the settings name. `login` is the only login that it may see.
+ */
+export function closeOtherFiles(ctx: DriverRunContext, command: string, args: string[], env: Record<string, string>, { login, guardNodePath, write }: { login?: string, guardNodePath?: string, write: readonly string[] }): { command: string, args: string[] } {
+  const { workspaceDir, agentConfigDir } = ctx.sandbox
+  const program = findProgram(command, env.PATH)
+  return closeFiles({
+    run: [
+      // A program folder that surrounds the project or a login stays closed.
+      ...collectPermittedToolRoBinds(env, [], [workspaceDir, agentConfigDir, ...write, ...(login ? [login] : [])]),
+      ...(program ? [resolveLinkedProgram(program)?.files ?? program] : []),
+      ...(guardNodePath ? [guardNodePath] : []),
+    ],
+    read: [workspaceDir, agentConfigDir, ...[login, env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE, env.SSL_CERT_DIR].filter(path => path !== undefined)],
+    write,
+  }, command, args)
+}
+
 export async function prepareStart(
   ctx: DriverRunContext,
   command: string,
   args: string[],
   env: Record<string, string>,
   ownFiles: Record<string, string> = {},
+  /** Folders that the program writes to, also when all other files are closed. */
+  ownFolders: string[] = [],
 ): Promise<Result<StartCommand, TaskFailure>> {
   const { workspaceDir, wrapCommand } = ctx.sandbox
   if (ctx.trustTier === 'trusted')
@@ -120,6 +142,11 @@ export async function prepareStart(
   }))
   if (made._tag === 'Err')
     return made
+  if (ctx.sandbox.closesFiles) {
+    const tmp = join(startDir, 'tmp')
+    await Promise.all([tmp, ...ownFolders].map(folder => mkdir(folder, { recursive: true, mode: 0o700 })))
+    return ok({ ...closeOtherFiles(ctx, command, args, env, { write: [startDir, ...ownFolders] }), env: { ...env, TMPDIR: tmp }, cwd: startDir })
+  }
   if (!wrapCommand)
     return ok({ command, args, env, cwd: startDir })
   // Each sandbox enters the project before it starts a command, so leave it again.

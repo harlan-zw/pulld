@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { describeClosedFiles } from '../src/closed-files.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { createRefusals, readRefusal, refuseOpenCode } from '../src/job-refusal.ts'
@@ -2553,6 +2554,9 @@ describe('startPulldDaemon', () => {
     ['a repair', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a fix that a comment asks for', { trigger: 'issue_comment', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a scheduled run', { trigger: 'schedule', allowedOutputs: ['upsert_issue'] }, 'trusted'],
+    ['a manual run with a brokered tool', { trigger: 'manual', allowedOutputs: ['upsert_issue'] }, 'trusted'],
+    ['a comment on a failed CI run', { trigger: 'ci_failure', allowedOutputs: ['comment'], allowedTools: [] }, 'untrusted'],
+    ['a comment after a release', { trigger: 'post_release', allowedOutputs: ['comment'], allowedTools: [] }, 'untrusted'],
   ] as const)('gives write tools to work that writes, never to a review: %s', async (_name, job, tools) => {
     const ws = new MockWebSocket('ws://localhost')
     const rules = await mkdtemp(join(tmpdir(), 'pulld-review-tools-'))
@@ -2586,7 +2590,7 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       ws.receiveFromRelay({
         _tag: 'JobAssign',
-        job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], backend: 'auto', trustTier: 'trusted', allowedTools: ['pr-list'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+        job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], allowedTools: 'allowedTools' in job ? [] : ['pr-list'], backend: 'auto', trustTier: 'trusted', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       const isTrusted = tools === 'trusted'
@@ -2666,6 +2670,49 @@ describe('startPulldDaemon', () => {
     const refusals = createRefusals(job, 'untrusted')
     for (const sentence of [refusals.codex(), refusals.program('codex', false), refusals.model('codex')])
       expect(sentence).toContain(step)
+  })
+
+  it.runIf(process.platform === 'linux').each([
+    ['a review', { trigger: 'pr_review', trustTier: 'trusted', allowedOutputs: ['post_review'] }, true],
+    ['a repair, because it has a shell', { trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['comment', 'propose_patch'] }, false],
+  ] as const)('gives Claude the one login file in a sandbox for each job: %s', async (_name, job, hasLogin) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const home = await mkdtemp(join(tmpdir(), 'pulld-login-'))
+    const login = join(home, '.claude/.credentials.json')
+    await mkdir(join(home, '.claude'))
+    await writeFile(login, 'made up', { mode: 0o600 })
+    const sandboxes: DriverRunContext['sandbox'][] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-one-login',
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'bwrap',
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async (ctx) => {
+          sandboxes.push(ctx.sandbox)
+          return ok({ finalText: '', proposals: [{ type: 'comment', target: 'pr', number: 7, body: 'done' }] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env: { ...process.env, HOME: home },
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], backend: 'auto', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(sandboxes.map(sandbox => [sandbox.loginFile, sandbox.loginIsReadOnly])).toEqual([hasLogin ? [login, true] : [undefined, undefined]])
+      const { args } = sandboxes[0]!.wrapCommand!('claude', [], { PATH: '/usr/bin:/bin' })
+      expect(args.filter(arg => arg.startsWith(home))).toEqual(hasLogin ? [login, login] : [])
+    }
+    finally {
+      await handle.stop()
+      await rm(home, { recursive: true, force: true })
+    }
   })
 
   it('shows only a whole sentence of its own in a public comment', () => {
@@ -2748,6 +2795,7 @@ describe('startPulldDaemon', () => {
       profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
       drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
       controlSocketPath: socket,
+      closesFiles: outerSandbox === '1',
       env: { ...process.env, PULLD_OUTER_SANDBOX: outerSandbox },
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
@@ -2826,6 +2874,7 @@ describe('startPulldDaemon', () => {
       let status = ''
       expect(await runCli(['status', '--socket', socket], { env: { HOME: dir }, stdout: text => status += text })).toBe(0)
       expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready, not for changes from outside)`)
+      expect(status).toContain(describeClosedFiles(outerSandbox === '1'))
 
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })

@@ -59,6 +59,7 @@ import {
   RELAY_HELP_TEXT,
   SERVICE_HELP_TEXT,
 } from './cli-arguments.ts'
+import { canCloseFiles, describeClosedFiles } from './closed-files.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { requestControl } from './control.ts'
 import { findSecretHolder, hideStartSecrets, ignoreDebuggerSignal } from './daemon-start.ts'
@@ -199,6 +200,8 @@ function formatDaemonStatusCard(
     const modePart = local.mode ? ` · mode=${local.mode}` : ''
     lines.push(`Pulld Daemon: ${local.daemonId} (${connState} · pool=${local.pool}${modePart})`)
     lines.push(`Sandbox: ${local.sandboxBackend} · Uptime: ${formatDurationShort(local.uptimeSec)} · Active: ${local.activeJobs}/${local.maxConcurrency}`)
+    if (local.closesFiles !== undefined)
+      lines.push(describeClosedFiles(local.closesFiles))
     const providers = local.drivers.length > 0
       ? local.drivers.map((d) => {
           if (!d.ready)
@@ -1197,9 +1200,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Init': {
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-      // The profile also drives the background service, which cannot use a login yet.
-      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'In its default sandbox, the background service cannot use a login. It needs an API key or a local model.' }
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin } })
+      // The profile also drives the background service. Only on Linux can it give a review the one Claude login.
+      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'On this system, the background service cannot use a login. It needs an API key or a local model.' }
+      const isLinux = (deps.platform ?? process.platform) === 'linux'
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), ...(isLinux ? {} : { planLogin }) } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()
@@ -1355,6 +1359,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')
         : sandboxBackend
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
+      const closesFiles = sandboxBackend === 'none' && canCloseFiles(deps.platform)
+      if (sandboxBackend === 'none')
+        stdout(`[pulld] ${describeClosedFiles(closesFiles)}\n`)
       const holder = sandboxBackend === 'none' && outerSandbox && (deps.platform ?? process.platform) === 'linux' ? findSecretHolder(token) : undefined
       if (holder)
         stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --secrets-file, as docs/guides/sandbox.md shows.\n`)
@@ -1375,6 +1382,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         sandboxBackend,
         ...(dockerImage ? { dockerImage } : {}),
         requireSandbox: sandboxBackend !== 'none',
+        closesFiles,
         stateDir: daemonStateDir,
         ...(controlSocketPath ? { controlSocketPath } : {}),
         env,
