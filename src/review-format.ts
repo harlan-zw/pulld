@@ -77,7 +77,8 @@ const BLOCKING_LOCATION_PREFIX_REGEX = /^(\[`[^`]+`\]\(https:\/\/github\.com\/[^
 const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
 const LEADING_PULLD_MARKER_REGEX = /^<!--\s*pulld:[^>]+-->$/
 const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
-const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
+const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*(.+?)\*\*(\s+·.*)?$/u
+const STRUCK_STATUS_LINE_REGEX = /^~~(.+)~~(\s+·[^~]*)?$/
 export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
@@ -477,7 +478,9 @@ function readVisibleProblems(overviewBody: string): StoredProblem[] {
 
 /** What an inline comment without a hidden result says in its first line. Doubt counts as a blocker. */
 export function readVisibleFindingStatus(body: string): Pick<StoredProblem, 'summary' | 'severity' | 'confidence'> {
-  const [, summary = '', rest = ''] = body.split(/\r?\n/).map(line => FINDING_STATUS_LINE_REGEX.exec(line.trim())).find(match => match !== null) ?? []
+  const [, summary = '', rest = ''] = body.split(/\r?\n/)
+    .map(line => FINDING_STATUS_LINE_REGEX.exec(line.trim()) ?? STRUCK_STATUS_LINE_REGEX.exec(line.trim()))
+    .find(match => match !== null) ?? []
   const rating = /\b(critical|high|medium|low) · (\d{1,3})%/.exec(rest)
   return {
     summary: cleanFindingSummary(summary),

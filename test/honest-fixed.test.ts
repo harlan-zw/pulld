@@ -368,6 +368,18 @@ describe('an earlier problem after a new push', () => {
     expect(comment).toContain('- Not checked on this commit · The token is written to the log')
   })
 
+  it.each([
+    ['closed on silence', 'The token is written to the log', '🟢 **Fixed in [`e822923`](https://github.com/o/r/commit/e822923)**\n\n~~The token is written to the log~~ · `high · 95%`'],
+    ['left open, with stars in its title', 'The glob `src/**/*.ts` skips tests', '🟠 **The glob `src/**/*.ts` skips tests** · `high · 95%` · blocks merge'],
+    ['wrote in a way that we do not know', 'An earlier problem in src/login.ts', 'login() logs it.'],
+  ])('names the problem in a thread that release 0.26.0 %s', (_name, summary, words) => {
+    const body = `<!-- pulld:finding:${id} -->\n<!-- pulld:reviewed-sha:${'a'.repeat(40)} -->\n${words}\n\nlogin() logs it.`
+    const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+    const { problems } = recallProblems({ review: undefined, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
+    expect(problems).toMatchObject([{ id, summary, severity: 'high' }])
+    expect(problems[0]!.state).not.toBe('fixed')
+  })
+
   it.each<[string, PriorCheck[] | undefined, PriorCheck[]]>([
     ['the first pass says gone', [{ id, answer: 'gone' }], [{ id, answer: 'still there' }]],
     ['the first pass is silent', undefined, [{ id, answer: 'still there' }]],

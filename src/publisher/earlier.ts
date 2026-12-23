@@ -66,14 +66,18 @@ export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAutho
   const id = extractFindingFingerprints(body)[0]
   if (!login || !id || !isReviewAuthor({ user: { login } }, trustOptions))
     return
+  const path = typeof comment.path === 'string' ? comment.path.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '') : undefined
+  // Older threads show the problem only in words.
+  const problem = readProblemMarker(body) ?? { ...readVisibleFindingStatus(body), state: isFixedThread(body) ? 'fixed' as const : 'open' as const }
   return {
     id: thread.id,
     comment: { id: comment.databaseId, body },
     problem: {
-      // Older threads show the problem only in words.
-      ...(readProblemMarker(body) ?? { ...readVisibleFindingStatus(body), state: isFixedThread(body) ? 'fixed' : 'open' }),
+      ...problem,
       id,
-      ...(typeof comment.path === 'string' ? { path: comment.path.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '') } : {}),
+      // Our comment drops a problem without a title, and then nobody would check it.
+      summary: problem.summary || `An earlier problem${path ? ` in ${path}` : ''}`,
+      ...(path !== undefined ? { path } : {}),
       ...(typeof comment.line === 'number' ? { line: comment.line } : {}),
     },
   }
