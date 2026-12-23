@@ -5,6 +5,7 @@ import { existsSync, readlinkSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 
 /**
@@ -34,7 +35,9 @@ const REVIEW_SETTINGS = [
   'features.image_generation=false',
   'features.view_image=false',
   'features.shell_snapshot=false',
+  // "core" drops every key, and also the Git setting that our own environment holds.
   'shell_environment_policy.inherit="core"',
+  `shell_environment_policy.set={${Object.entries(withExplicitGitFolders({})).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(',')}}`,
   // The review prompt already holds the trusted rules.
   'project_doc_max_bytes=0',
   'skills.include_instructions=false',

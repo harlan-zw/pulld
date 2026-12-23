@@ -8,6 +8,7 @@ import { execFile, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
@@ -143,8 +144,20 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined): Result<never, TaskFailure> {
+/** Reads only the error that Codex reports for the turn. A request that is too large fails again after any wait. */
+function isCodexLimit(message: string, code: unknown): boolean {
+  return /^You(?:['’]ve)? (?:hit|reached) your\b/.test(message)
+    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !/too large/i.test(message))
+}
+
+function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  const limited = (): Result<never, TaskFailure> => {
+    const retryAt = readCodexRetryTime(diagnostic)
+    return err({ _tag: 'Capacity', message: 'Codex reached its usage limit. Retry after capacity returns.', ...(limitConfirmed ? { limitConfirmed } : {}), ...(retryAt ? { retryAt } : {}), ...withUsage })
+  }
+  if (limitConfirmed)
+    return limited()
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Codex refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
@@ -153,10 +166,8 @@ function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyN
       : 'Codex authentication failed. Run codex login, then retry.'
     return err({ _tag: 'Authorization', message, ...withUsage })
   }
-  if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|\b429\b/i.test(diagnostic)) {
-    const retryAt = readCodexRetryTime(diagnostic)
-    return err({ _tag: 'Capacity', message: 'Codex reached its usage limit. Retry after capacity returns.', ...(retryAt ? { retryAt } : {}), ...withUsage })
-  }
+  if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|\b429\b/i.test(diagnostic))
+    return limited()
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
     return err({ _tag: 'Transient', message: 'Codex could not complete the request. Retry the run.', ...withUsage })
   if (/unknown (?:option|flag|model)|invalid (?:option|flag|model|argument)|unrecognized option|unexpected argument|model.*(?:unavailable|not found|not exist)/i.test(diagnostic))
@@ -384,11 +395,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     args.push('-')
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
       ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
-    }
+    })
     const wrapped = wrapCommand
       ? wrapCommand(binary, args, env)
       : { command: binary, args, env }
@@ -410,6 +421,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     const assistantMessages: string[] = []
     let usage: Usage | undefined
     let isError = false
+    let limitConfirmed = false
     const errorLines: string[] = []
 
     const handleJsonlLine = (rawLine: string): void => {
@@ -471,6 +483,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
       if (parsed.type === 'turn.failed' || parsed.type === 'error') {
         isError = true
+        const failure = isPlainObject(parsed.error) ? parsed.error : parsed
+        limitConfirmed ||= isCodexLimit(typeof failure.message === 'string' ? failure.message.trim() : '', failure.code)
         if (typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
           errorLines.push(parsed.message.trim())
         }
@@ -608,7 +622,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyCodexFailure(diagnostic, usage, wrapCommand ? keyName : undefined)
+      return classifyCodexFailure(diagnostic, usage, wrapCommand ? keyName : undefined, limitConfirmed)
     }
 
     return finishAssistantTurn(ctx, {

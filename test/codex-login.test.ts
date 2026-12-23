@@ -96,7 +96,7 @@ describe('a review on your own ChatGPT login', () => {
       req.on('data', chunk => body += chunk)
       req.on('end', () => {
         requests.push(body)
-        const command = `cat .pulld-diff.patch; cat ${home}/.codex/auth.json; (exec 3<>/dev/tcp/127.0.0.1/${port}; printf 'GET /probe HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3)`
+        const command = `cat .pulld-diff.patch; echo "bare: $(git config --get safe.bareRepository)"; cat ${home}/.codex/auth.json; (exec 3<>/dev/tcp/127.0.0.1/${port}; printf 'GET /probe HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3)`
         const items = [
           { type: 'function_call', id: 'f1', call_id: 'c1', name: 'exec_command', arguments: JSON.stringify({ cmd: command }) },
           { type: 'function_call', id: 'f2', call_id: 'c2', name: 'exec_command', arguments: JSON.stringify({ cmd: command, sandbox_permissions: 'require_escalated', justification: 'needed' }) },
@@ -134,6 +134,8 @@ esac
     expect(await run()).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'codex' } })
     expect(requests).toHaveLength(4)
     expect(requests[1]).toContain('+CHANGED-LINE')
+    // Git settings in a folder can start a program, so Git opens only a folder that a command names.
+    expect(requests[1]).toContain('bare: explicit')
     // Some agents turn "@path" in a prompt into the text of that file, so the prompt has a space there.
     expect(requests[0]).toContain('@ ~/.codex/auth.json')
     // Codex adds the whole text of a skill that a prompt names with a dollar sign.
@@ -222,7 +224,7 @@ esac
     const limit = `You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage or try again at ${month} ${later.getDate()}th, ${later.getFullYear()} 3:05 PM.`
     const { run } = await signedIn({ codex: fakeCodex('safe', `echo '${JSON.stringify({ type: 'turn.failed', error: { message: limit } })}'; exit 1`) })
     // Codex names the minute and drops the seconds, so the next minute is safe.
-    expect(await run()).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', retryAt: new Date(later.getTime() + 60_000).toISOString() } })
+    expect(await run()).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', limitConfirmed: true, retryAt: new Date(later.getTime() + 60_000).toISOString() } })
   })
 
   it.skipIf(!canRunBwrap)('lets doctor say that Codex is ready', async () => {

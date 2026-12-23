@@ -56,8 +56,20 @@ body {
   overflow-x: clip;
 }
 
+/* The ring follows the surface behind the control, not the control's own text. */
+:root {
+  --focus-ring: var(--color-ink);
+}
+
+.pulld-band-dark,
+.pulld-instrument,
+.pulld-cli-dock,
+.bg-obsidian {
+  --focus-ring: var(--color-hazard);
+}
+
 :focus-visible {
-  outline: 2px solid currentColor;
+  outline: 3px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -335,34 +347,6 @@ pre {
     mix-blend-mode: multiply;
   }
 
-  .pulld-packet-right {
-    animation: pulld-flow-right 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
-
-  .pulld-packet-left {
-    animation: pulld-flow-left 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
-
-  .pulld-packet-down {
-    animation: pulld-flow-down 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
-
-  .pulld-packet-up {
-    animation: pulld-flow-up 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
-
-  .pulld-pulse-dot {
-    animation: pulld-pulse-ring 2s ease-in-out infinite;
-  }
-
-  .pulld-caret {
-    animation: pulld-blink 1.1s steps(1) infinite;
-  }
-
-  .pulld-mascot-pop {
-    animation: pulld-pop 280ms cubic-bezier(0.34, 1.56, 0.64, 1);
-  }
-
   /* rangi syntax tokens tuned for Pulldemon Obsidian */
   .shj-kwd {
     color: #F4C224;
@@ -401,103 +385,6 @@ pre {
   .shj-deleted,
   .shj-err {
     color: #FF9B8D;
-  }
-}
-
-@keyframes pulld-flow-right {
-  0% {
-    transform: translateX(-16px);
-    opacity: 0;
-  }
-  20% {
-    opacity: 1;
-  }
-  80% {
-    opacity: 1;
-  }
-  100% {
-    transform: translateX(44px);
-    opacity: 0;
-  }
-}
-
-@keyframes pulld-flow-left {
-  0% {
-    transform: translateX(44px);
-    opacity: 0;
-  }
-  20% {
-    opacity: 1;
-  }
-  80% {
-    opacity: 1;
-  }
-  100% {
-    transform: translateX(-16px);
-    opacity: 0;
-  }
-}
-
-@keyframes pulld-flow-down {
-  0% {
-    transform: translateY(-10px);
-    opacity: 0;
-  }
-  20% {
-    opacity: 1;
-  }
-  80% {
-    opacity: 1;
-  }
-  100% {
-    transform: translateY(26px);
-    opacity: 0;
-  }
-}
-
-@keyframes pulld-flow-up {
-  0% {
-    transform: translateY(26px);
-    opacity: 0;
-  }
-  20% {
-    opacity: 1;
-  }
-  80% {
-    opacity: 1;
-  }
-  100% {
-    transform: translateY(-10px);
-    opacity: 0;
-  }
-}
-
-@keyframes pulld-pulse-ring {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(1.35);
-  }
-}
-
-@keyframes pulld-blink {
-  0%, 49% {
-    opacity: 1;
-  }
-  50%, 100% {
-    opacity: 0;
-  }
-}
-
-@keyframes pulld-pop {
-  0% {
-    transform: scale(0.92) translateY(4px);
-  }
-  100% {
-    transform: scale(1) translateY(0);
   }
 }
 
