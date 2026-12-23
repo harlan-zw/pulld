@@ -58,13 +58,36 @@ Use `--base main` to choose the base branch explicitly.
 Pulldemon reads `.pulld.yaml` and trusted rules from the base commit.
 With `--json`, check `context` for `commit`, `working_tree` or `diff_only`.
 If Pulldemon cannot prepare repository files, it sends only the diff and review context.
-HTTP providers and reviews by pull request number or URL also use this smaller context.
+HTTP providers always use this smaller context.
 
 If your checkout has no changes, review the latest commit in a repository with at least two commits.
 
 ```bash
 npx pulldemon review --base HEAD~1
 ```
+
+## Review a pull request
+
+Sign in to the GitHub CLI with `gh auth login`. Then review a pull request by its number or URL.
+
+```bash
+npx pulldemon review --pr 123
+```
+
+Pulldemon reads whole files at the pull request's newest commit, so it can check code that the diff doesn't show.
+It uses your checkout if the commit is there. Otherwise it downloads the commit to a private temporary folder and deletes it after the review.
+Your checkout stays unchanged. Private repositories work through your GitHub CLI login.
+If the download takes over 60 seconds or 500 MB, Pulldemon reviews the diff alone, says so, and never marks the change Ready.
+
+Without `--post`, nothing goes to GitHub. To put the review on the pull request, add `--post`.
+
+```bash
+npx pulldemon review --pr 123 --post
+```
+
+The comment comes from the account that the GitHub CLI is signed in to.
+Pulldemon keeps one comment on each pull request. It edits that comment on the next review and leaves every other comment alone.
+If the pull request closes, changes its base branch or gets a newer commit during the review, Pulldemon prints the review and doesn't post it.
 
 ## Connect GitHub
 
