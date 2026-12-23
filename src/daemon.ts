@@ -1812,6 +1812,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     let localToolBroker: LocalToolBrokerHandle | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let totalUsage: Usage | undefined
+    let ruleFiles: string[] | undefined
     const completionState: { event: Extract<JobEventPayload, { type: 'job.completed' }> | null } = { event: null }
     let jobClaimed = false
     let claimedBackend: ConcreteAgentBackend | undefined
@@ -2039,7 +2040,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ? formatOperatorContextPrompt(await loadOperatorSandboxContext(paths.agentConfigDir, displayRoot))
           : ''
         // A driver escapes the user prompt only, and an agent program can read an @ here as a file name too.
-        const baseRules = escapeFileMentions(redactSecrets(await readBaseRules(job, paths.workspaceDir), scrubberOpts))
+        const rules = await readBaseRules(job, paths.workspaceDir)
+        // A program with write access reads the files of the project by itself, so nobody knows them.
+        ruleFiles = agentTrustTier === 'untrusted' ? rules.files : undefined
+        const baseRules = escapeFileMentions(redactSecrets(rules.text, scrubberOpts))
         return buildSystemPrompt(
           agentJob,
           clampedOutputs,
@@ -2544,7 +2548,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ...(claimedBackend !== undefined ? { backend: claimedBackend } : {}),
           ...(finalCompletion.message !== undefined ? { message: finalCompletion.message } : {}),
         })
-        emitJobEvent(job.id, finalCompletion, finalJobScrubber, entry.assignmentToken)
+        emitJobEvent(job.id, { ...finalCompletion, ...(ruleFiles && finalCompletion.status === 'succeeded' ? { ruleFiles } : {}) }, finalJobScrubber, entry.assignmentToken)
       }
       entry.doneResolve()
     }

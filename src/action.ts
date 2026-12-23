@@ -2944,6 +2944,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
   let terminalUsage: Usage | undefined
+  let ruleFiles: string[] | undefined
   let failureReason: ActionRunResult['failureReason']
   let limit: Pick<ActionRunResult, 'limitConfirmed' | 'retryAt'> = {}
   let earlierBlockedReview: string | undefined
@@ -3524,7 +3525,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   addActionPrivateDetail(relayAuthToken)
 
   // 2. Build and upload stripped snapshot unless skipped.
-  let snapshotRules: string[] = []
   let strippedEntries = 0
   let snapshotUrl: string | undefined
   let snapshotHeadVerified: boolean | undefined
@@ -3556,7 +3556,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       return built
     }
 
-    snapshotRules = built.value.ruleFiles
     strippedEntries = built.value.strippedFiles.length
     let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
     let uploadContentType = 'application/gzip'
@@ -4659,6 +4658,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         limit = { ...(event.limitConfirmed ? { limitConfirmed: true } : {}), ...(event.retryAt ? { retryAt: event.retryAt } : {}) }
         terminalMessage = event.message
         terminalUsage = event.usage
+        ruleFiles = event.ruleFiles
         log(`[pulld] system: Job completed with status "${event.status}"${event.message ? `: ${event.message}` : ''}.`)
         break
     }
@@ -5727,7 +5727,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           base: effectiveDiffBaseSha,
           files: reviewFiles,
           relatedWork,
-          rules: snapshotRules.filter(path => path !== '.pulld.yaml'),
+          rules: ruleFiles,
           policies: repoConfig.sourcePolicyFiles,
           limitations: [
             ...(textLeftOut ? [textLeftOut] : []),
