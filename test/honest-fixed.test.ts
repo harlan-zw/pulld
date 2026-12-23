@@ -7,6 +7,7 @@ import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
 import { readRenames, recallProblems } from '../src/publisher/earlier.ts'
+import { readReviewAnswer } from '../src/review-answer.ts'
 import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
 
@@ -366,6 +367,17 @@ describe('an earlier problem after a new push', () => {
     expect(pr.prompts[2]).toContain('priorFindings')
     expect(result).toBe('review')
     expect(comment).toContain('- Not checked on this commit · The token is written to the log')
+  })
+
+  it.each<[string, unknown, PriorCheck[] | undefined]>([
+    ['has a field that we do not know', [{ id, answer: 'gone', why: 'The log call is gone.' }], [{ id, answer: 'gone' }]],
+    ['is another word', [{ id, answer: 'probably gone' }, { id: 'b'.repeat(64), answer: 'gone' }], [{ id: 'b'.repeat(64), answer: 'gone' }]],
+    ['is not a list', 'all gone', undefined],
+  ])('keeps the review when an answer about an earlier problem %s', (_name, priorChecks, kept) => {
+    const review = { type: 'post_review', prNumber: 5, event: 'COMMENT', body: '', comments: [], findings: [note] }
+    const answer = readReviewAnswer(`\`\`\`json pulld-proposals\n${JSON.stringify({ proposals: [{ ...review, priorChecks }] })}\n\`\`\``)
+    expect(answer?.reviews).toMatchObject([{ findings: [{ summary: note.summary }] }])
+    expect(answer!.reviews[0]!.priorChecks).toEqual(kept)
   })
 
   it.each([
