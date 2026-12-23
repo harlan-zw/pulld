@@ -909,6 +909,41 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each(['trusted', 'untrusted'] as const)('puts the rules of the base in the prompt of a review that is %s', async (trustTier) => {
+    const ws = new MockWebSocket('ws://localhost')
+    let prompt = ''
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        prompt = ctx.systemPrompt
+        return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-rules',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ trustTier, allowedOutputs: ['post_review'], metadata: { webhookOrigin: true, trustedOverlay: { 'REVIEW.md': 'Never use ghp_1234567890abcdef1234567890abcdef1234.' } } }),
+      })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***.')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it.each(['budget', 'incomplete', 'recovered', 'with comments', 'disabled comments', 'raw comments', 'prior comment', 'recovered with comments', 'prose', 'backticks', 'stream only', 'stream before empty'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
     const ws = new MockWebSocket('ws://localhost')
     const mixed = scenario === 'with comments' || scenario === 'recovered with comments'
@@ -2618,41 +2653,6 @@ describe('startPulldDaemon', () => {
       )
       expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.status : undefined).toBe('failed')
       expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.message : '').toContain('gpt-6.2-sol')
-    }
-    finally {
-      await handle.stop()
-    }
-  })
-
-  it.each(['trusted', 'untrusted'] as const)('puts the rules of the base in the prompt of a review that is %s', async (trustTier) => {
-    const ws = new MockWebSocket('ws://localhost')
-    let prompt = ''
-    const driver: AgentDriver = {
-      id: 'claude',
-      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
-      run: async (ctx) => {
-        prompt = ctx.systemPrompt
-        return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
-      },
-      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
-    }
-    const handle = startPulldDaemon({
-      relayUrl: 'http://localhost:8787',
-      token: 'tok',
-      daemonId: 'daemon-rules',
-      profile: DEFAULT_DAEMON_PROFILE,
-      drivers: [driver],
-      createWebSocket: () => ws as unknown as WebSocket,
-    })
-    try {
-      ws.open()
-      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
-      ws.receiveFromRelay({
-        _tag: 'JobAssign',
-        job: makeJob({ trustTier, allowedOutputs: ['post_review'], metadata: { webhookOrigin: true, trustedOverlay: { 'REVIEW.md': 'Never use ghp_1234567890abcdef1234567890abcdef1234.' } } }),
-      })
-      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***.')
     }
     finally {
       await handle.stop()
