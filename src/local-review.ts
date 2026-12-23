@@ -66,6 +66,7 @@ import {
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { plainText } from './terminal-text.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -586,6 +587,18 @@ async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<s
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+/**
+ * Reads a patch. New versions of GitHub CLI refuse one with terminal codes, because they expect a terminal.
+ * This text goes to the agent, and `plainText` cleans everything that we print. Old versions do not know the option.
+ */
+async function readPatchViaGh(execFn: OnboardExecFn, cwd: string, path: string, hostname?: string): Promise<Result<LocalExecResult, TaskFailure>> {
+  const accept = ['-H', 'Accept: application/vnd.github.v3.diff']
+  const first = await safeExec(execFn, 'gh', ghApiArgs(path, hostname, accept), { cwd })
+  return first._tag === 'Ok' && first.value.exitCode !== 0 && first.value.stderr.includes('--allow-escape-sequences')
+    ? safeExec(execFn, 'gh', ghApiArgs(path, hostname, [...accept, '--allow-escape-sequences']), { cwd })
+    : first
 }
 
 async function detectOriginRepository(
@@ -1471,7 +1484,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
       lines.push('', plainAttribution)
   }
 
-  return `${lines.join('\n')}\n`
+  return `${plainText(lines.join('\n'))}\n`
 }
 
 /**
@@ -1636,7 +1649,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const comparePath = `repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
     const [compareJsonRes, compareDiffRes] = await Promise.all([
       safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname), { cwd }),
-      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname, ['-H', 'Accept: application/vnd.github.v3.diff']), { cwd }),
+      readPatchViaGh(execFn, cwd, comparePath, githubHostname),
     ])
     if (compareJsonRes._tag === 'Err')
       return compareJsonRes
