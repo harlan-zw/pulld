@@ -8,6 +8,7 @@ import { err, ok } from './types.ts'
 
 /** The folders in which npx, pnpm dlx, bunx and yarn dlx keep a copy for one run. */
 const TEMPORARY = /[\\/](?:_npx[\\/]|dlx[\\/]|dlx-|bunx-)/
+export const TEMPORARY_NPX = /[\\/]_npx[\\/]/
 /** The folders in which Yarn, pnpm and Bun keep global packages. They have a package.json, like a project. */
 const GLOBAL_FOLDER = /[\\/](?:yarn[\\/]global|pnpm[\\/]global(?:[\\/][^\\/]+){1,2}|\.bun[\\/]install[\\/]global)$/
 
@@ -112,6 +113,24 @@ export const explainCopyProblem = ({ problem, remedy }: CopyProblem): string => 
 export function checkInstalledCopy(options: InstalledCopyOptions): Result<undefined, TaskFailure> {
   const found = findCopyProblem(options)
   return found === undefined ? ok(undefined) : err({ _tag: 'Configuration', message: explainCopyProblem(found) })
+}
+
+export interface CopyPlace {
+  kind: 'global' | 'temporary' | 'project' | 'clone' | 'folder'
+  /** The folder of the package. */
+  folder: string
+}
+
+/** Where a copy of Pulldemon lives. `program` is its file `bin/pulld.mjs`. */
+export function describePlace(program: string, env: NodeJS.ProcessEnv): CopyPlace {
+  const file = realPlace(program)
+  const { inProject, isPackage, isGlobal } = locate(file, env, undefined)
+  const kind = TEMPORARY.test(file)
+    ? 'temporary'
+    : inProject
+      ? isPackage ? 'project' : 'clone'
+      : isGlobal ? 'global' : 'folder'
+  return { kind, folder: dirname(dirname(file)) }
 }
 
 export interface OwnCommands {

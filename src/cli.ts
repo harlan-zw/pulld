@@ -15,6 +15,7 @@ import type {
   OnboardRepoOptions,
   OnboardRepoResult,
 } from './onboard.ts'
+import type { OwnRelease } from './own-release.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, ToolDescriptor } from './protocol.ts'
 import type { PulldLoginReadyInfo } from './public-relay.ts'
@@ -75,13 +76,14 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
-import { describeOwnCommands } from './installed-copy.ts'
+import { describeOwnCommands, describePlace } from './installed-copy.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
+import { explainInstalledCopy, RELEASED_AT } from './own-release.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
@@ -108,6 +110,7 @@ import {
   createPulldToolRegistry,
   toToolDescriptor,
 } from './tools.ts'
+import { readReviewMachine } from './trust-facts.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export { runFleetDigest }
@@ -149,6 +152,8 @@ export interface CliDeps {
   pulldBin?: string
   /** The path that the person started. */
   startedFrom?: string
+  release?: OwnRelease
+  isTerminal?: boolean
   wait?: (ms: number) => Promise<unknown>
   prompt?: RelayDeployPromptFn
   now?: () => number
@@ -611,7 +616,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return 1
   }
 
-  const ownCommands = () => describeOwnCommands(deps.pulldBin ?? resolveDefaultPulldBin(), env)
+  const ownProgram = deps.pulldBin ?? resolveDefaultPulldBin()
+  const ownCommands = () => describeOwnCommands(ownProgram, env)
+  const ownRelease = async (): Promise<OwnRelease> => deps.release ?? { version: await readPackageVersion(), ...(RELEASED_AT ? { releasedAt: RELEASED_AT } : {}) }
   const serviceDeps = {
     env,
     ...(deps.platform ? { platform: deps.platform } : {}),
@@ -1007,8 +1014,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return 0
 
     case 'Version': {
-      const version = await readPackageVersion()
-      stdout(command.json ? `${JSON.stringify({ version })}\n` : `pulld ${version}\n`)
+      const release = await ownRelease()
+      stdout(command.json ? `${JSON.stringify(release)}\n` : `pulld ${release.version}\n`)
       return 0
     }
 
@@ -1035,6 +1042,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.checkSandbox ? { checkSandbox: deps.checkSandbox } : {}),
         ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
         ...(deps.pulldBin ? { program: deps.pulldBin } : {}),
+        release: await ownRelease(),
         cwd,
         fetch: fetchFn,
       })
@@ -1085,6 +1093,13 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
+        // The result can already say how to update. One line about it is enough.
+        const isWatched = (deps.isTerminal ?? process.stdout.isTTY === true) && !readReviewMachine(env, 'none').ci
+        const hint = isWatched && !stoppedBy && !reviewRes.value.updateHint
+          ? explainInstalledCopy(await ownRelease(), describePlace(ownProgram, env), env, (deps.now ?? Date.now)())
+          : undefined
+        if (hint)
+          stderr(`${hint}\n`)
       }
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)

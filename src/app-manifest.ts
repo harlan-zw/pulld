@@ -1,6 +1,7 @@
 import type { AddressInfo } from 'node:net'
 import type { AgentDriver } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
+import type { OwnRelease } from './own-release.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus } from './protocol.ts'
 import type { ServiceFs } from './service.ts'
@@ -14,8 +15,9 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
-import { describeOwnCommands } from './installed-copy.ts'
+import { describeOwnCommands, describePlace } from './installed-copy.ts'
 import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
+import { describeOwnCopy } from './own-release.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { alwaysHasShell } from './sandbox.ts'
 import { findServiceProblem, resolveDefaultPulldBin } from './service.ts'
@@ -112,7 +114,7 @@ export interface AppCreateResult {
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'skip'
 
 export interface DoctorCheck {
-  id: 'node' | 'drivers' | 'sandbox' | 'service' | 'relay'
+  id: 'version' | 'node' | 'drivers' | 'sandbox' | 'service' | 'relay'
   label: string
   status: DoctorCheckStatus
   detail: string
@@ -136,6 +138,7 @@ export interface RunDoctorOptions {
   fs?: ServiceFs
   /** Our own file, to name a command that works. */
   program?: string
+  release?: OwnRelease
   cwd?: string
   fetch?: typeof globalThis.fetch
 }
@@ -918,6 +921,9 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   const nodeVersion = options.nodeVersion ?? process.versions.node
   const fetchFn = options.fetch ?? globalThis.fetch
   const checks: DoctorCheck[] = []
+  const program = options.program ?? resolveDefaultPulldBin()
+  if (options.release)
+    checks.push({ id: 'version', label: 'Pulldemon', status: 'pass', detail: describeOwnCopy(options.release, describePlace(program, env)) })
 
   // 1. Node.js version check
   const major = parseNodeMajor(nodeVersion)
@@ -1066,7 +1072,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           })
         }
         else {
-          checks.push(describeRelayHealth(rawRelay, json, describeOwnCommands(options.program ?? resolveDefaultPulldBin(), env).pulldemon))
+          checks.push(describeRelayHealth(rawRelay, json, describeOwnCommands(program, env).pulldemon))
         }
       }
     }

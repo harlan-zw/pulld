@@ -1,6 +1,10 @@
+import { execFileSync } from 'node:child_process'
 import { defineBuildConfig } from 'obuild/config'
 
 let buildingActionBundle = false
+
+/** The day of the commit, so that the same commit always gives the same build. */
+const releasedAt = new Date(Number(execFileSync('git', ['show', '-s', '--format=%ct', 'HEAD'], { encoding: 'utf8' })) * 1000).toISOString().slice(0, 10)
 
 export default defineBuildConfig({
   entries: [
@@ -41,6 +45,9 @@ export default defineBuildConfig({
       if (buildingActionBundle) {
         // Inline `yaml` so GitHub Actions boots dist/action.mjs with zero npm install.
         config.external = [/^node:/]
+      }
+      else {
+        config.transform = { ...config.transform, define: { ...config.transform?.define, PULLDEMON_RELEASED_AT: JSON.stringify(releasedAt) } }
       }
     },
     rolldownOutput(output) {
