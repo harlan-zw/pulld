@@ -1,6 +1,6 @@
 import type { Scenario } from './fixtures/pull-request.ts'
 import { expect, it } from 'vitest'
-import { extractReviewedSha } from '../src/review-format.ts'
+import { extractReviewedSha, readFinishedReview } from '../src/review-format.ts'
 import { finding, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 
 const unread = '1 finding could not be read: "Auth is bypassed".'
@@ -38,6 +38,12 @@ it('still blocks when the reviewer asked for changes', async () => {
     expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
     expect(seen.comment).toContain('1 finding could not be read')
   }
+})
+
+it('does not clear an earlier blocker', async () => {
+  const seen = await reviewPullRequest({ jobs: [reviewed([], { unread })], earlier: { commit: '1'.repeat(40), blocks: true } })
+  expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
+  expect(readFinishedReview(seen.comment)?.problems.map(problem => problem.summary)).toEqual(['Login check is skipped'])
 })
 
 it('stays red when a plan limit then stops the security review', async () => {

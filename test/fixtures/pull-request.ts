@@ -37,6 +37,8 @@ export interface Scenario {
   jobs: JobEventPayload[][]
   /** Commit of an earlier review, and whether it blocks. */
   earlier?: { commit: string, blocks: boolean }
+  /** Changes the earlier comment before the new review starts. */
+  edit?: (comment: string) => string
   policy?: string
   autoMergeBy?: { login: string, type: string }
   botName?: string
@@ -46,18 +48,18 @@ export interface Scenario {
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label }: Scenario) {
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
     comment: earlier
-      ? renderCanonicalReviewComment({
+      ? edit(renderCanonicalReviewComment({
           repository: 'acme/app',
           prNumber: 7,
           headSha: earlier.commit,
           baseRef: 'main',
           reviewedBaseSha: baseSha,
           findings: earlier.blocks ? [finding('Login check is skipped')] : [],
-        })
+        }))
       : '',
     check: undefined as string | undefined,
     labels: new Set(earlier?.blocks ? ['pulld:blocked'] : label ? [label] : []),
