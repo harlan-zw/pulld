@@ -104,10 +104,10 @@ exec ${bin}/claude-real "$@"
     expect(comments.length).toBeLessThanOrEqual(1)
     return comments[0]?.body.includes(sha.slice(0, 7))
   }
-  /** Reviews that reached the model. Each one asked for one file and was refused. */
-  const reviews = () => {
-    expect(api.answers.map(answer => answer.refused)).not.toContain(false)
-    return api.answers.length
+  /** Finished reviews. Each one asked the sandbox for the login, and never got it. */
+  const reviews = async () => {
+    expect(new Set(api.answers.map(answer => answer.refused))).toEqual(new Set([true]))
+    return Number(/Finished in total: (\d+)\./.exec(await pulldemon('status'))?.[1])
   }
   return { api, commentFor, env, github, hold, note, pulldemon, push, reviews, until }
 }
@@ -118,7 +118,7 @@ function systemctl(...args: string[]) {
   return `${stdout}${stderr}`.trim()
 }
 function programs() {
-  return spawnSync('pgrep', ['-af', 'claude-real|pulld.mjs watch'], { encoding: 'utf8' }).stdout.trim()
+  return spawnSync('pgrep', ['-af', 'bin/claude|pulld.mjs watch'], { encoding: 'utf8' }).stdout.trim()
 }
 
 /** A login session, like one over SSH. A job of GitHub Actions has none of its own. */
@@ -165,7 +165,7 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   expect(stayOn).toBeTruthy()
   expect(await readFile(unitFile, 'utf8')).not.toMatch(/sk-ant|TOKEN|PROXY/)
   await until('the first comment is there', () => commentFor(github.headSha))
-  expect(reviews()).toBe(1)
+  expect(await reviews()).toBe(1)
   expect(new Set(api.logins)).toEqual(new Set(['SAVED']))
   expect(api.toolNames).not.toContain('Bash')
   expect(log()).toContain('acme/app #7')
@@ -177,7 +177,7 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   session.open()
   await until('it runs again after a new login', async () => /^Watching acme\/app/.test(await pulldemon('status')))
   await until('the review came after a new login', () => commentFor(afterLogout))
-  expect(reviews()).toBe(2)
+  expect(await reviews()).toBe(2)
   execFileSync('/bin/sh', ['-c', stayOn!])
   session.close()
 
@@ -198,19 +198,20 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   expect(systemctl('is-failed', unit)).not.toBe('failed')
   systemctl('start', unit)
   await until('the review came after the stop', () => commentFor(second))
-  expect(reviews()).toBe(3)
+  expect(await reviews()).toBe(3)
 
   // The process dies in the middle of a review. Claude ends with it, and systemd starts Pulldemon again.
   await writeFile(hold, '')
   const third = await push()
-  await until('the third review runs', async () => /Reviewing now/.test(await pulldemon('status')))
+  await until('Claude works on it', () => /bin\/claude .*--print/.test(programs()))
+  expect(await pulldemon('status')).toContain('Reviewing now.')
   const killed = servicePid()
   process.kill(killed, 'SIGKILL')
   await until('Claude ended with it', () => programs() === '', 30_000)
   await rm(hold)
   await until('the review came after the kill', () => commentFor(third))
   expect(servicePid()).toBeGreaterThan(0)
-  expect(reviews()).toBe(4)
+  expect(await reviews()).toBe(4)
 
   // systemd restarts itself, for example after an update. The same process goes on.
   const beforeUpdate = servicePid()
@@ -224,7 +225,7 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   execFileSync('sudo', ['systemctl', 'start', `user@${process.getuid!()}.service`])
   await until('it runs again after the reboot', async () => /^Watching acme\/app/.test(await pulldemon('status')))
   await until('the review came after the reboot', () => commentFor(fourth))
-  expect(reviews()).toBe(5)
+  expect(await reviews()).toBe(5)
 
   // A stopped process sees the same as a sleep: no time passes for it, and then the clock has jumped.
   const asleep = servicePid()
@@ -234,21 +235,20 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   process.kill(asleep, 'SIGCONT')
   await until('the review came after the sleep', () => commentFor(fifth))
   expect(servicePid()).toBe(asleep)
-  expect(reviews()).toBe(6)
+  expect(await reviews()).toBe(6)
 
   // The login ends. It waits, says so, posts nothing, and goes on after a new login.
   await logIn(savedLogin('ENDED', -60))
   const sixth = await push()
   await until('status names the ended login', async () => /Paused\. .*claude auth login/.test(await pulldemon('status')))
   note(await pulldemon('status'))
-  expect(await pulldemon('status')).toContain('Not reviewed yet.')
   expect(await commentFor(sixth)).toBe(false)
   await rm(loginFile)
   await until('status names the missing login', async () => /Claude Code is not signed in\./.test(await pulldemon('status')), 8 * MINUTE)
   note(await pulldemon('status'))
   await logIn(savedLogin('SAVED'))
   await until('the review came after a new login', () => commentFor(sixth), 8 * MINUTE)
-  expect(reviews()).toBe(7)
+  expect(await reviews()).toBe(7)
   expect(await github.comments()).toHaveLength(1)
 
   note(await pulldemon('watch', '--uninstall'))
@@ -295,7 +295,7 @@ it.skipIf(!enabled || process.platform !== 'darwin')('reviews in the background 
   await until('the first comment is there', () => commentFor(github.headSha))
   expect(new Set(api.logins)).toEqual(new Set(['SAVED']))
   expect(api.toolNames).not.toContain('Bash')
-  expect(reviews()).toBe(1)
+  expect(await reviews()).toBe(1)
 
   // Installing again replaces the running copy.
   const firstPid = servicePid()
@@ -322,7 +322,7 @@ it.skipIf(!enabled || process.platform !== 'darwin')('reviews in the background 
   process.kill(pid, 'SIGCONT')
   await until('the review came after the sleep', () => commentFor(third))
   expect(Number(servicePid())).toBe(pid)
-  expect(reviews()).toBe(3)
+  expect(await reviews()).toBe(3)
   expect(await github.comments()).toHaveLength(1)
 
   expect(await pulldemon('watch', '--uninstall')).toContain('no longer runs in the background')

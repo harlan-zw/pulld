@@ -1,10 +1,28 @@
 name: Background service
-# `pulldemon watch --install` on real machines, with the real Claude Code and a made-up login. No model runs.
-# It takes about 30 minutes, so it runs only when its own code changes, or on request.
+# `pulldemon watch --install` on real machines, with the real Claude Code, a made-up login and stand-ins
+# for GitHub and Anthropic. No model runs. The waits are real, so it takes about 30 minutes.
+# Not covered: a machine that really sleeps. Hosted Macs also run without System Integrity Protection.
 on:
   workflow_dispatch:
   push:
-    branches: [ci/watch-service]
+    branches: [main]
+    paths: &paths
+      - .github/workflows/watch-service.yml
+      - src/watch.ts
+      - src/watch/**
+      - src/service.ts
+      - src/sandbox.ts
+      - src/local-readiness.ts
+      - src/mac-login.ts
+      - src/drivers/claude*.ts
+      - test/watch-service.real.test.ts
+      - test/claude-login.real.test.ts
+      - test/fixtures/fake-anthropic.ts
+      - test/fixtures/fake-github.ts
+      - test/fixtures/own-keychain.ts
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: *paths
 permissions:
   contents: read
 concurrency:
@@ -12,6 +30,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   service:
+    # A draft changes often, and only a few Macs run at once.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     strategy:
       fail-fast: false
       matrix:
@@ -43,7 +63,8 @@ jobs:
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
           npm install --global "$RUNNER_TEMP"/pulldemon-*.tgz
       - name: Use the background service
-        run: claude --version && pnpm test:run test/claude-login.real.test.ts test/watch-service.real.test.ts --testTimeout 120000 --no-file-parallelism
+        # One file at a time, because both tests change the default Keychain of a Mac.
+        run: claude --version && pnpm test:run test/claude-login.real.test.ts test/watch-service.real.test.ts --no-file-parallelism --testTimeout 120000
         env:
           PULLD_TEST_REAL_CLAUDE: '1'
           PULLD_TEST_SERVICE: throwaway-machine
