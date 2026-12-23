@@ -101,7 +101,7 @@ npx pulldemon review --driver codex
 ```
 
 - Each review counts toward the limits of your ChatGPT plan.
-- If Claude Code is not installed, you can leave out `--driver codex`. The first line then says that your code goes to OpenAI.
+- If you do not use Claude Code, you can leave out `--driver codex`. The first line then says that your code goes to OpenAI.
 - If Claude Code is installed, Claude comes first. If it is not ready, the review stops, so add `--driver codex` to use Codex.
 - One review runs at a time. A second one waits for up to 10 minutes.
 - Your login stays with Codex. The commands that Codex runs cannot read it or use the network.

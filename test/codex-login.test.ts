@@ -196,9 +196,15 @@ esac
     ['is signed out', undefined, 'exit 0', 'Claude Code is not signed in.', 'claude auth login'],
     ['is too old', 'fixture', '[ "$1" = --version ] && echo "2.0.1 (Claude Code)" || { echo "error: unknown command" >&2; exit 1; }', 'Your Claude Code is too old to say if you are signed in.', 'claude update'],
     ['cannot start', 'fixture', 'exit 126', 'Claude Code cannot start. Install it again.', 'curl -fsSL https://claude.ai/install.sh | bash'],
-  ])('stops when Claude Code is installed but %s, and starts only when you name Codex', async (_name, login, program, cause, fix) => {
+    // A Git hook, an editor or cron can have a shorter PATH than your terminal.
+    ['is not on your PATH', 'fixture', undefined, 'Claude Code is not on your PATH.', 'curl -fsSL https://claude.ai/install.sh | bash'],
+    ['is in a folder that is not on your PATH', 'fixture', undefined, 'Claude Code is not on your PATH.', 'export PATH="$HOME/.local/bin:$PATH"', '.local/bin'],
+  ])('stops when you use Claude Code but it %s, and starts only when you name Codex', async (...[_name, login, program, cause, fix, folder]: [string, string | undefined, string | undefined, string, string, string?]) => {
     const { home, cwd, env, run } = await signedIn()
-    await writeFile(join(home, 'bin/claude'), `#!/bin/sh\n${program}\n`, { mode: 0o755 })
+    if (folder)
+      await mkdir(join(home, folder), { recursive: true })
+    if (program || folder)
+      await writeFile(join(home, folder ?? 'bin', 'claude'), `#!/bin/sh\n${program}\n`, { mode: 0o755 })
     if (login) {
       await mkdir(join(home, '.claude'))
       await writeFile(join(home, '.claude/.credentials.json'), login, { mode: 0o600 })
@@ -219,14 +225,15 @@ esac
     expect(existsSync(join(home, 'exec-args'))).toBe(false)
     const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: cause, remedy: expect.stringContaining(`\n  ${fix}\n\nTo use your ChatGPT login instead, run:\n  npx pulldemon review --driver codex\n`) })
+    expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: false, detail: cause })
     // The person's own order puts Codex first, so this is their choice.
     for (const choice of [{ driver: 'codex' }, { driver: undefined, profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex', 'claude'] } }])
       expect(await run(choice)).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
   })
 
-  it.skipIf(!canRunBwrap)('says that your code goes to OpenAI before it starts, when Claude Code is not installed', async () => {
+  it.skipIf(!canRunBwrap)('says that your code goes to OpenAI before it starts, when you have no Claude Code', async () => {
     const { home, cwd, env } = await signedIn()
-    const notice = 'Claude Code is not installed, so Codex does the review. Your code then goes to OpenAI, on your own plan.'
+    const notice = 'Pulldemon did not find Claude Code, so Codex does the review. Your code then goes to OpenAI, on your own plan.'
     const readStderr = async (...args: string[]) => {
       await rm(join(home, 'exec-args'), { force: true })
       const lines: string[] = []

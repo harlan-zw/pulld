@@ -316,7 +316,7 @@ describe('a review on your own Claude login', () => {
   })
 
   it('offers other ways when no provider is set up', async () => {
-    const { cwd, env } = await signedIn()
+    const { cwd, env } = await signedIn({ login: null })
     const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, PATH: '/usr/bin:/bin' }, bwrapAvailable: true })
     for (const step of ['claude auth login', 'npx pulldemon review --base main --driver http'])
       expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(`\n    ${step}\n`) } })

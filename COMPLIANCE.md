@@ -71,7 +71,7 @@ The same rules decide whose changes may use it: your own, never a fork, never in
 
 **When it is used.** Only for a review that you start yourself. OpenAI asks for an API key when a program runs Codex on its own.
 If Claude Code is installed but not ready, the review stops. Your code does not go to Codex instead, unless you add `--driver codex`.
-If Claude Code is not installed, Pulldemon uses Codex. It first says that your code goes to OpenAI.
+If Pulldemon finds no Claude Code and no Claude login file, it uses Codex. It first says that your code goes to OpenAI.
 
 **Where the login stays.** Codex runs outside the Pulldemon sandbox and keeps its own login. No login enters a sandbox.
 OpenAI documents that `codex exec` [reuses your saved login](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation).

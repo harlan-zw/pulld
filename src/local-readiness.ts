@@ -19,7 +19,7 @@ import { checkMacLogin } from './mac-login.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { blocksNestedSandbox, explainMissingSandbox } from './sandbox-help.ts'
 import { buildBwrapCommand, detectSandboxBackend, findProgram, seatbeltTrustTiers } from './sandbox.ts'
-import { checkClaude, checkOwnReview } from './setup-help.ts'
+import { checkClaude, checkOwnReview, explainMissingClaude } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -130,7 +130,7 @@ interface LocalDriverOptions {
   access: ProviderAccess
   /** The command that a person typed, for messages that name the next one. */
   reviewCommand?: string
-  /** The result of `checkClaude`, when Claude Code is installed and its login is allowed. */
+  /** What is wrong with Claude Code, or nothing. Only there when the person uses it and its login is allowed. */
   claude?: Promise<Result<void, SetupProblem>>
   /** True when OLLAMA_HOST is there, but nothing answers and nobody named a model. */
   ignoreOllama?: boolean
@@ -229,7 +229,7 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
     return
   if (kind !== 'claude')
     return 'The local review sandbox cannot use Antigravity host logins.'
-  return findProgram('claude', env.PATH) ? undefined : 'Claude Code is not installed.'
+  return options.claude || findProgram('claude', env.PATH) ? undefined : 'Pulldemon did not find Claude Code.'
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
@@ -379,6 +379,18 @@ function inOrder(drivers: readonly AgentDriver[], statuses: readonly DaemonDrive
   return drivers.flatMap(({ id }) => statuses.find(({ kind }) => kind === id) ?? [])
 }
 
+/** Asks the Claude Code of this person what is wrong with it. Undefined when nothing shows that they use it. */
+function askClaude(options: LocalDriverOptions & { needsOwnReview?: boolean }): Promise<Result<void, SetupProblem>> | undefined {
+  const { env, platform, sandboxed, needsOwnReview } = options
+  if (!findProgram('claude', env.PATH)) {
+    const missing = explainMissingClaude(env)
+    return missing && Promise.resolve(err(missing))
+  }
+  return onSeatbelt(options)
+    ? checkMacLogin(env).then(login => login._tag === 'Ok' && needsOwnReview ? checkOwnReview(env) : login)
+    : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, needsOwnReview)
+}
+
 export async function probeLocalReview(options: LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
@@ -396,13 +408,9 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   /** Says that another company than usual gets the code. Show it before anything is sent. */
   notice?: string
 }> {
-  const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
+  const { access, env, profile, repositoryAgent, sandboxed, signal } = options
   // The caller's own drivers do not ask Claude Code, so nobody would wait for its answer.
-  const claude = !options.drivers && access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
-    ? onSeatbelt(options)
-      ? checkMacLogin(env).then(login => login._tag === 'Ok' && options.needsOwnReview ? checkOwnReview(env) : login)
-      : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
-    : undefined
+  const claude = options.drivers || access.planLogin._tag === 'Refused' ? undefined : askClaude(options)
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => ['planLogin', 'chatGptLogin'].includes(providerCredential(kind, env, sandboxed))
   const requested = options.requested
@@ -440,7 +448,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
     return {
       statuses: inOrder(drivers, asked),
       selection: ok(selected),
-      ...(skipsClaude ? { notice: `Claude Code is not installed, so ${PROVIDER_LABELS[selected.id]} does the review.${plan ? ` ${plan.destination}` : ''}` } : {}),
+      ...(skipsClaude ? { notice: `Pulldemon did not find Claude Code, so ${PROVIDER_LABELS[selected.id]} does the review.${plan ? ` ${plan.destination}` : ''}` } : {}),
     }
   }
 
