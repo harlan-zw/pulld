@@ -119,6 +119,35 @@ console.log(JSON.stringify(name === 'agy' ? { event: 'result', result: { status:
     expect(['.cache', '.local/state'].map(path => existsSync(join(folder, 'home', path, 'opencode/planted')))).toEqual([!withoutLogin, !withoutLogin])
   })
 
+  it('renews an old Claude login before the review, and finishes that when somebody cancels the job', async () => {
+    const home = join(folder, 'home')
+    await mkdir(join(home, '.claude'), { recursive: true })
+    await writeFile(join(home, '.claude/.credentials.json'), 'old', { mode: 0o600 })
+    const program = join(folder, 'claude')
+    // Anthropic refuses the old login after half of this time. The new one is saved only at the end.
+    await writeFile(program, `#!${process.execPath}
+const { appendFileSync, writeFileSync } = require('node:fs')
+appendFileSync(${JSON.stringify(join(folder, 'calls'))}, process.argv.includes('auth') ? 'status ' : 'start ')
+if (process.argv.includes('auth')) console.log('{"loggedIn":true}')
+else process.stdin.on('data', text => String(text) === '/cost' && setTimeout(() => writeFileSync(${JSON.stringify(join(home, '.claude/.credentials.json'))}, 'new'), 400))
+`, { mode: 0o755 })
+    const controller = new AbortController()
+    const running = createClaudeDriver({ binary: program, env: { PATH: '/usr/bin:/bin', HOME: home } }).run({
+      job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, trigger: 'pr_review', trustTier: 'trusted', backend: 'claude', prompt: 'x', allowedOutputs: ['post_review'], limits: { timeoutSec: 20 } },
+      trustTier: 'untrusted',
+      round: 1,
+      systemPrompt: '',
+      userPrompt: '',
+      sandbox: { workspaceDir: folder, agentConfigDir: join(folder, 'agent-config'), mcps: {}, closesFiles: true },
+      signal: controller.signal,
+      onEvent: () => {},
+    })
+    setTimeout(() => controller.abort(), 200)
+    expect(await running).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('cancelled') } })
+    expect(await readFile(join(home, '.claude/.credentials.json'), 'utf8')).toBe('new')
+    expect(await readFile(join(folder, 'calls'), 'utf8')).toBe('start status ')
+  })
+
   it('shows Antigravity the project and its own folder, without which it does not start', async () => {
     expect(await startReview(createAgyDriver, 'agy', false)).toEqual(['antigravityLogin', 'project'])
   })
