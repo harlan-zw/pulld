@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
+import { UNCONFIRMED } from './partial-review.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -197,7 +198,10 @@ function partialReviewLines(partial: PartialReview | undefined, blocked: boolean
     ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
     : []
   const parts = listUnreadParts(partial)
-  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
+  const text = describePartialReview(partial)
+  // "Partial review. Claude finished" would contradict itself.
+  const headline = text.startsWith(UNCONFIRMED) ? `**${UNCONFIRMED}**${text.slice(UNCONFIRMED.length)}` : `${PARTIAL_REVIEW_LEAD} ${text}`
+  return [headline, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */

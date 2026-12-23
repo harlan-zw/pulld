@@ -8,10 +8,10 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
-import { markPartialReview } from '../partial-review.ts'
+import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, nameEarlyEnd, readFinishedReview, readUnfinishedReview, UNCONFIRMED } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, nameEarlyEnd, readFinishedReview, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -627,6 +627,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           : describeEarlyEnd(cause, firstList !== undefined), words)
       }
     }
+
+    if (ownReview && /unknown option/i.test(outcome.stderr))
+      return err({ _tag: 'Configuration', message: 'Your Claude Code is too old for this review. Run "claude update", then try again.' })
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')

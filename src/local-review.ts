@@ -35,7 +35,7 @@ import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/rout
 import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
-import { isEarlyEnd, UNCONFIRMED } from './drivers/claude-code-review.ts'
+import { isEarlyEnd } from './drivers/claude-code-review.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
@@ -44,7 +44,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
-import { takePartialMark } from './partial-review.ts'
+import { takePartialMark, UNCONFIRMED } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -276,7 +276,7 @@ export interface LocalReviewResult extends ReviewBranding {
   /** Problems that did not stop the review. The CLI prints them on stderr. */
   warnings?: string[]
   /** Set when Claude finished, but its last words are new to this version. A newer version can know them. */
-  updateCommand?: string
+  updateHint?: string
   status: 'reviewed' | 'no_changes'
   targetLabel: string
   repository?: string
@@ -1445,9 +1445,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
   if (result.partial)
-    lines.push('', `${result.updateCommand ? '' : 'Partial review. '}${describePartialReview(result.partial)}`)
-  if (result.updateCommand)
-    lines.push(`To update Pulldemon, run: ${result.updateCommand}`)
+    lines.push('', `${result.updateHint ? '' : 'Partial review. '}${describePartialReview(result.partial)}`)
+  if (result.updateHint)
+    lines.push(result.updateHint)
 
   if (result.summary)
     lines.push('', result.summary)
@@ -1997,6 +1997,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const safeDiffText = splitDiffFiles(reviewDiff.diff)
     .map(({ path, section }) => (path !== undefined && omittedFiles.includes(path) ? scrubToolText : redactSecrets)(section, { privateDetails }))
     .join('')
+  // Only what the reviewer gets takes time. Files that are left out, and generated files at the end, do not count.
+  const linesToRead = splitDiffFiles(safeDiffText)
+    .filter(({ path }) => path === undefined || !isGenerated(path))
+    .reduce((total, { section }) => total + (section.match(/^(?:\+(?!\+\+ )|-(?!-- ))/gm)?.length ?? 0), 0)
   const builtFilesLine = describeUnreadFiles(reviewDiff.skippedFiles, 'built file')
   const leftOutLine = reviewDiff.truncated || isCut
     ? describePartialReview({ reason: `The change is over ${MAX_PATCH_CHARS / 1024} KB`, omittedFiles })
@@ -2009,6 +2013,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const effectiveClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
     ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
+  // The provider's own review finds more than our prompt. It cannot follow the repository's own review
+  // instructions or fill in the risk classification that a repository can require.
+  const usesOwnReview = repoConfig.reviewPrompt === undefined && effectiveClassifierMode !== 'enforce'
   const classifierInstruction = effectiveClassifierMode !== undefined
     ? buildFourAxisClassifierPrompt(repoConfig.systemProfile, { mode: effectiveClassifierMode })
     : undefined
@@ -2051,6 +2058,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     platform,
     reviewCommand,
     sandboxed: sandbox.value !== 'none',
+    needsOwnReview: usesOwnReview,
     ...(options.driver ? { requested: options.driver } : {}),
     ...(repoConfig.agent ? { repositoryAgent: repoConfig.agent } : {}),
     ...(model !== undefined ? { model } : {}),
@@ -2099,7 +2107,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     allowedOutputs: ['post_review'],
     // The staged files hold only the rule files of the base commit.
     metadata: { instructionsFromBase: true },
-    limits: { timeoutSec: reviewTimeLimit(files.filter(({ path }) => !isGenerated(path) && !reviewDiff.skippedFiles.includes(path))) },
+    limits: { timeoutSec: reviewTimeLimit(linesToRead) },
   }
 
   const contextJson: JsonObject = {
@@ -2201,11 +2209,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(options.post && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
     }))
 
-  // The provider's own review finds more than our prompt. It cannot follow the repository's own review
-  // instructions or fill in the risk classification that a repository can require.
-  const ownReview = repoConfig.reviewPrompt === undefined && effectiveClassifierMode !== 'enforce'
-    ? selectedDriver.review
-    : undefined
+  const ownReview = usesOwnReview ? selectedDriver.review : undefined
 
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
     let tracker: ReviewTracker | undefined
@@ -2390,7 +2394,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
   const partial: PartialReview | undefined = unreadReasons.length > 0 ? { reason: [...new Set(unreadReasons)].join(' ') } : undefined
   const isOnlyUnconfirmed = unreadReasons.length > 0 && unreadReasons.every(reason => reason.startsWith(UNCONFIRMED))
-  const updateCommand = isOnlyUnconfirmed ? reviewCommand.replace('npx pulldemon', 'npx pulldemon@latest') : undefined
+  // npx keeps no installed program that a person could update.
+  const updateHint = !isOnlyUnconfirmed
+    ? undefined
+    : env.npm_command === 'exec'
+      ? 'To use the newest Pulldemon, write npx pulldemon@latest in place of npx pulldemon.'
+      : 'To update Pulldemon, run: npm install -g pulldemon@latest'
 
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
@@ -2591,7 +2600,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let riskFlag: ReviewRiskFlag | undefined
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
     if (partial) {
-      riskFlag = updateCommand
+      riskFlag = updateHint
         ? { kind: 'review', label: 'result not confirmed', reason: 'Read what Claude said below.' }
         : { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' }
     }
@@ -2821,7 +2830,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(postedUrl ? { postedUrl } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
-    ...(updateCommand ? { updateCommand } : {}),
+    ...(updateHint ? { updateHint } : {}),
     ...reviewBranding(resolvedLicense),
   })
 }

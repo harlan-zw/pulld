@@ -310,11 +310,13 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   requested?: AgentBackend
   /** The provider that the repository names. It never overrules the person's own choice, and never chooses their login. */
   repositoryAgent?: AgentBackend
+  /** Set when a review on Claude would use Claude Code's own review command. */
+  needsOwnReview?: boolean
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
   const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
   const claude = access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
-    ? checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined)
+    ? checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
     : undefined
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const statuses = await probeAllDrivers(drivers, signal)

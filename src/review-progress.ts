@@ -11,9 +11,8 @@ const LOG_MS = 60_000
 const count = (amount: number, noun: string): string => `${amount} ${noun}${amount === 1 ? '' : 's'}`
 
 /** Seconds that one review turn may take. A larger change gets more time, up to half an hour. */
-export function reviewTimeLimit(files: readonly { additions: number, deletions: number }[]): number {
-  const lines = files.reduce((total, file) => total + (file.additions + file.deletions || 0), 0)
-  return Math.min(BASE_MINUTES + Math.ceil(lines / LINES_PER_MINUTE), MAX_MINUTES) * 60
+export function reviewTimeLimit(changedLines: number): number {
+  return Math.min(BASE_MINUTES + Math.ceil(changedLines / LINES_PER_MINUTE), MAX_MINUTES) * 60
 }
 
 export function formatDuration(milliseconds: number): string {

@@ -37,9 +37,6 @@ export function isEarlyEnd(reason: string): boolean {
   return reason.includes(STILL_CHECKING) || reason.includes(SECOND_LOOK)
 }
 
-/** The reason when only the words around the result are new to us. The review did finish, so say that first. */
-export const UNCONFIRMED = 'Claude finished, but we could not confirm the result.'
-
 /** Names what ended a review. A person can post this, so it never repeats the notice, which can hold their time zone. */
 export function nameEarlyEnd(notice: string | undefined, kind: TaskFailure['_tag'] | undefined): string {
   if (kind === 'Capacity')

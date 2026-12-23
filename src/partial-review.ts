@@ -23,6 +23,9 @@ function findNotice(findings: Review['findings']): NonNullable<Review['findings'
     : undefined
 }
 
+/** The reason when only the words around the result are new to us. The review did finish, so say that first. */
+export const UNCONFIRMED = 'Claude finished, but we could not confirm the result.'
+
 export function isPartialReview(findings: Review['findings']): boolean {
   return findNotice(findings) !== undefined
 }

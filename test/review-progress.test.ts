@@ -6,22 +6,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
-import { describeEarlyEnd, UNCONFIRMED } from '../src/drivers/claude-code-review.ts'
+import { describeEarlyEnd } from '../src/drivers/claude-code-review.ts'
 import { runLocalReview } from '../src/local-review.ts'
-import { markPartialReview } from '../src/partial-review.ts'
+import { markPartialReview, UNCONFIRMED } from '../src/partial-review.ts'
 import { createProgressPrinter, reviewTimeLimit, trackReview } from '../src/review-progress.ts'
 
 afterEach(() => vi.useRealTimers())
 
 describe('how long a review may take', () => {
   it.each([
-    ['an empty change', [], 5],
-    ['a small change', [{ additions: 90, deletions: 10 }], 6],
-    ['a change of 1,260 lines', [{ additions: 1000, deletions: 14 }, { additions: 246, deletions: 0 }], 18],
-    ['a very large change', [{ additions: 90_000, deletions: 10_000 }], 30],
-    ['a file whose size GitHub does not say', [{ additions: Number.NaN, deletions: 0 }], 5],
-  ])('gives %s its own limit', (_name, files, minutes) => {
-    expect(reviewTimeLimit(files)).toBe(minutes * 60)
+    ['an empty change', 0, 5],
+    ['a small change', 100, 6],
+    ['a change of 1,260 lines', 1260, 18],
+    ['a very large change', 100_000, 30],
+  ])('gives %s its own limit', (_name, changedLines, minutes) => {
+    expect(reviewTimeLimit(changedLines)).toBe(minutes * 60)
   })
 })
 
@@ -139,7 +138,11 @@ describe('a long review', () => {
 
   it('counts only the files that a reviewer reads', async () => {
     const { cwd, env } = await checkout()
-    await writeFile(join(cwd, 'pnpm-lock.yaml'), Array.from({ length: 6000 }, (_, line) => `  dep-${line}: 1.0.${line}\n`).join(''))
+    const rows = (count: number, width = 5) => Array.from({ length: count }, (_, line) => `v${line} = ${'x'.repeat(width)}\n`).join('')
+    // A lock file is not worth the time. A file with keys, and one that is too long, never reach the reviewer.
+    await writeFile(join(cwd, 'pnpm-lock.yaml'), rows(6000))
+    await writeFile(join(cwd, '.env'), rows(900))
+    await writeFile(join(cwd, 'src/big.ts'), rows(12_000, 60))
     execFileSync('git', ['-C', cwd, 'add', '-A'])
     const { driver, limits } = reviewer(answer)
     await runLocalReview({ cwd, env, baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
@@ -188,18 +191,23 @@ describe('a long review', () => {
   it('names the version and the update when Claude finished with words that we do not know', async () => {
     const reason = `${UNCONFIRMED} This was Claude Code 2.1.357.`
     const { cwd, env } = await checkout()
-    const show = async (...flags: string[]) => {
+    const show = async (vars: Record<string, string>, ...flags: string[]) => {
       const out: string[] = []
       const { driver } = reviewer(markPartialReview({ ...answer, body: 'I read every file.', findings: [finding] }, reason))
-      const code = await runCli(['review', '--base', 'main', ...flags], { cwd, env, drivers: [driver], stdout: text => out.push(text), stderr: () => {}, platform: 'linux', probeSandbox: () => true })
+      const code = await runCli(['review', '--base', 'main', ...flags], { cwd, env: { ...env, ...vars }, drivers: [driver], stdout: text => out.push(text), stderr: () => {}, platform: 'linux', probeSandbox: () => true })
       return { code, out: out.join('') }
     }
-    const { code, out } = await show()
+    const { code, out } = await show({})
     expect(code).toBe(1)
-    expect(out).toContain(`${reason}\nTo update Pulldemon, run: npx pulldemon@latest review --base main\n\nI read every file.`)
+    expect(out).toContain(`${reason}\nTo update Pulldemon, run: npm install -g pulldemon@latest\n\nI read every file.`)
+    // npx keeps no installed program, so there is nothing to update. The line must not start a new review either.
+    expect((await show({ npm_command: 'exec' })).out).toContain(`${reason}\nTo use the newest Pulldemon, write npx pulldemon@latest in place of npx pulldemon.\n\nI read every file.`)
     expect(out).toContain('The session never ends')
     expect(out).not.toMatch(/Partial review|This review is partial|Ready/)
-    expect(JSON.parse((await show('--json')).out)).toMatchObject({ verdict: 'review', partial: { reason }, updateCommand: 'npx pulldemon@latest review --base main' })
+    const result = JSON.parse((await show({}, '--json')).out) as { renderedMarkdown: string }
+    expect(result).toMatchObject({ verdict: 'review', partial: { reason }, updateHint: 'To update Pulldemon, run: npm install -g pulldemon@latest' })
+    expect(result.renderedMarkdown).toContain(`**${UNCONFIRMED}** This was Claude Code 2.1.357.`)
+    expect(result.renderedMarkdown).not.toContain('Partial review')
   })
 
   it('says how far it got when it found nothing in time', async () => {
