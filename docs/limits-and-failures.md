@@ -28,10 +28,10 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | Message | Do this |
 | --- | --- |
 | `Local reviews require a working OS sandbox.` | Install Bubblewrap on Linux. On Ubuntu, install the package from `apt`, because Ubuntu blocks other copies |
-| `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
+| `No AI provider is set up.` | [Set up an AI model](first-review.md#what-you-need) |
+| `it may hold someone else's code` | If the work is all yours, run `git switch -c my-change`. Then review again |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
-| `Can't review yet` | Follow the steps under the message. It names the setting or the login to fix |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
 | `Refusing to post stale review` | Someone pushed during the review. Run it again |
 
