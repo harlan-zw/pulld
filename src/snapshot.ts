@@ -23,6 +23,28 @@ export const TRUSTED_REPO_RULE_FILES = [
 
 const TRUSTED_RULE_SET = new Set<string>(TRUSTED_REPO_RULE_FILES)
 
+/** Files and folders that a coding agent loads as instructions by itself, in any folder of a project. */
+const AGENT_INSTRUCTION_NAMES = new Set([
+  'agents.md',
+  'agents.override.md',
+  'claude.md',
+  'claude.local.md',
+  'gemini.md',
+  '.agents',
+  '.agent',
+])
+
+/**
+ * True for a file that can give an agent orders. A review takes these from the base commit or leaves them out,
+ * because the author of a change could otherwise tell the reviewer what to say. The patch still shows the change.
+ * Names ignore case, because some file systems do.
+ */
+export function isReviewInstructionPath(relativePath: string): boolean {
+  const segments = toPosixPath(relativePath).toLowerCase().split('/')
+  return segments.some(segment => AGENT_INSTRUCTION_NAMES.has(segment))
+    || (segments.length === 1 && TRUSTED_REPO_RULE_FILES.some(name => name.toLowerCase() === segments[0]))
+}
+
 const AGENT_CONFIG_DIR_NAMES = new Set([
   '.claude',
   '.codex',
