@@ -46,7 +46,7 @@ import { githubObject } from './github-auth.ts'
 import { readGitHubCliLogin } from './github-server.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
 import { findMacLogin, refreshMacLogin } from './mac-login.ts'
 import { takePartialMark, UNCONFIRMED } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
@@ -264,6 +264,8 @@ export interface LocalReviewOptions {
   probeSandbox?: (command: string, args: string[]) => boolean
   /** Optional Bubblewrap availability override (probed automatically when omitted). */
   bwrapAvailable?: boolean
+  /** Set by a program that starts reviews on its own, such as a watcher. */
+  unattended?: boolean
   /** Explicitly opt out of required OS filesystem isolation when unavailable. */
   unsafeNoSandbox?: boolean
   /** Set false to skip running an isolated second security turn (withholds Ready when security pass is required). */
@@ -2155,11 +2157,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     profilePath,
     change,
   )
-  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value) })
+  const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
+  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value, platform, options.unattended) })
   if (access.localModel._tag === 'Refused')
     return err({ _tag: 'Configuration', message: access.localModel.reason })
 
-  const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
   const model = options.model ?? repoConfig.model
   const reviewCommand = [
     'npx pulldemon review',
@@ -2368,7 +2370,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             return
           if (event.stream === 'tool')
             tracker?.onLook()
-          options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+          options.onLog?.(redactSecrets(`[pulld] ${event.stream}: ${event.summary}`, { privateDetails }))
         },
       })
     }
@@ -2435,12 +2437,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Authorization' && (loginFile || macLogin)) {
+      const refused = macLogin === 'token'
+        ? { cause: 'Claude did not accept the token in CLAUDE_CODE_OAUTH_TOKEN.', step: 'Make a new one and set it, then try again:\n  claude setup-token' }
+        : loginFile || macLogin
+          ? { cause: 'Claude did not accept your login.', step: 'Run this, then try again:\n  claude auth login' }
+          : selectedDriver.id === 'codex' && providerCredential('codex', env, sandbox.value !== 'none') === 'chatGptLogin'
+            ? { cause: 'Codex did not accept your login.', step: 'Run this, then try again:\n  codex login' }
+            : undefined
+      if (turnResult.error._tag === 'Authorization' && refused) {
         return err({
           _tag: 'Authorization',
-          message: macLogin === 'token'
-            ? 'The review stopped. Claude did not accept the token in CLAUDE_CODE_OAUTH_TOKEN.\n\nMake a new one and set it, then try again:\n  claude setup-token\n\nNo files changed.'
-            : 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
+          message: `The review stopped. ${refused.cause}\n\n${refused.step}\n\nNo files changed.`,
         })
       }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
