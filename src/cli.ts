@@ -1013,7 +1013,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
-      const reviewRes = await runLocalReview({
+      const { result: reviewRes, stoppedBy } = await runUntilStopped(stderr, signal => runLocalReview({
+        signal,
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1028,7 +1029,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      })
+      }))
+      if (stoppedBy) {
+        stderr('Stopped. The temporary files are deleted.\n')
+        return STOP_EXIT_CODES[stoppedBy]
+      }
       if (reviewRes._tag === 'Err')
         return emitError(reviewRes.error, command.json)
       if (reviewRes.value.licenseWarning)
@@ -2037,6 +2042,34 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
       return 0
     }
+  }
+}
+
+const STOP_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const
+type StopSignal = keyof typeof STOP_EXIT_CODES
+
+/** Lets a review delete its files before the program ends. A second signal ends the program at once. */
+async function runUntilStopped<T>(
+  stderr: (text: string) => void,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<{ result: T, stoppedBy?: StopSignal }> {
+  const controller = new AbortController()
+  let stoppedBy: StopSignal | undefined
+  const signals = Object.keys(STOP_EXIT_CODES) as StopSignal[]
+  const stopListening = () => signals.forEach(name => process.off(name, stop))
+  const stop = (name: StopSignal) => {
+    stopListening()
+    stoppedBy = name
+    stderr('Stopping the review.\n')
+    controller.abort()
+  }
+  signals.forEach(name => process.on(name, stop))
+  try {
+    const result = await run(controller.signal)
+    return { result, ...(stoppedBy ? { stoppedBy } : {}) }
+  }
+  finally {
+    stopListening()
   }
 }
 

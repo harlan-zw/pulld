@@ -74,7 +74,7 @@ export async function fakeGitHub(base: Files, change: Files) {
 
   git(root, 'init', '-q', '--bare', server)
   git(root, 'init', '-q', author)
-  const baseSha = await commit(base, 'chore: start')
+  const firstBase = await commit(base, 'chore: start')
   git(author, 'push', '-q', server, 'main')
   git(root, 'clone', '-q', server, checkout)
   git(checkout, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git')
@@ -85,8 +85,17 @@ export async function fakeGitHub(base: Files, change: Files) {
 
   const state: FakeGitHubState = { api: {}, diff: {}, credential: '' }
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
+  /** Commits many paths that share one content. They go straight into the index, so no file is written. */
+  const commitTree = async (content: string, paths: string[]) => {
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: author, input: content, encoding: 'utf8' }).trim()
+    execFileSync('git', ['update-index', '--index-info'], { cwd: author, input: paths.map(path => `100644 ${blob}\t${path}\n`).join('') })
+    git(author, 'commit', '-qm', 'chore: add many files')
+    const sha = git(author, 'rev-parse', 'HEAD')
+    git(author, 'push', '-qf', server, 'HEAD')
+    return sha
+  }
   /** Makes GitHub report `sha` as the newest commit of pull request 7. */
-  const openPullRequest = async (sha: string) => {
+  const openPullRequest = async (sha: string, baseSha = firstBase) => {
     const compare = `repos/acme/app/compare/${baseSha}...${sha}`
     const names = git(author, 'diff', '--name-only', baseSha, sha).split('\n')
     state.api['repos/acme/app/pulls/7'] = {
@@ -133,11 +142,12 @@ export async function fakeGitHub(base: Files, change: Files) {
     server,
     author,
     checkout,
-    baseSha,
+    baseSha: firstBase,
     headSha,
     state,
     save,
     commit,
+    commitTree,
     openPullRequest,
     git,
     env: { HOME: root, XDG_CONFIG_HOME: root } satisfies NodeJS.ProcessEnv,
