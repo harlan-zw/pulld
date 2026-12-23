@@ -23,6 +23,10 @@ export interface FinishedReview {
   partial?: ReviewReport['partial']
   linesOnly?: boolean
   checks?: ReviewReport['checks']
+  /** Set when the reviewer read only the lines that came after `since`. */
+  newLines?: ReviewReport['newLines']
+  /** What an earlier full review said about the change. */
+  about?: string
   /** The title of the pull request. A person has read it already. */
   title?: string
   moved?: string
@@ -43,7 +47,10 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
   const doubt = doubtAbout(review, open.some(isBlockingFinding))
-  const change = describesChange(review.body) && !repeatsTitle(review.body, input.title ?? '') ? review.body.trim() : undefined
+  // A reviewer who saw only new lines can describe only those.
+  const change = input.newLines
+    ? input.about
+    : describesChange(review.body) && !repeatsTitle(review.body, input.title ?? '') ? review.body.trim() : undefined
   const read = fileToRead(diffText)
   return {
     ...(input.repository ? { repository: input.repository } : {}),
@@ -57,6 +64,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
     files: input.files,
+    ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),

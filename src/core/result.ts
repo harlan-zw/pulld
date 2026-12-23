@@ -15,6 +15,14 @@ export interface ReviewResult {
   value?: number
   risk?: 'Contained' | 'Reviewable' | 'Sensitive'
   riskReasons?: string[]
+  /** What GitHub had said about the checks when this was written. */
+  checks?: 'passed' | 'failed' | 'running'
+  /** What the pull request does. A review that reads only new lines cannot know that, so it keeps this. */
+  about?: string
+  /** The last review that read the whole change, and how many smaller ones came after it. */
+  full?: { commit: string, since: number }
+  /** A hash of the rules, settings and model that reviewed. Another hash asks for a full review. */
+  settings?: string
   /** The run that writes this comment now. */
   runUrl?: string
   problems: StoredProblem[]
@@ -135,6 +143,10 @@ function parseFollowed(value: unknown): FollowedProblem | undefined {
   return { id, author, url, path, problem, state: 'gone', ...(typeof line === 'number' ? { line } : {}), ...(typeof commit === 'string' ? { commit } : {}) }
 }
 
+function isFullReview(value: unknown): value is { commit: string, since: number } {
+  return isRecord(value) && typeof value.commit === 'string' && /^[a-f\d]{40}$/i.test(value.commit) && Number.isSafeInteger(value.since) && Number(value.since) >= 0
+}
+
 function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
   if (!NAMES.has(value.result))
     return
@@ -146,6 +158,10 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(Number.isSafeInteger(value.value) ? { value: value.value as number } : {}),
     ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),
     ...(Array.isArray(value.riskReasons) ? { riskReasons: value.riskReasons.filter(reason => typeof reason === 'string') } : {}),
+    ...(value.checks === 'passed' || value.checks === 'failed' || value.checks === 'running' ? { checks: value.checks } : {}),
+    ...(typeof value.about === 'string' ? { about: value.about } : {}),
+    ...(isFullReview(value.full) ? { full: { commit: value.full.commit, since: value.full.since } } : {}),
+    ...(typeof value.settings === 'string' && /^[a-f\d]{64}$/.test(value.settings) ? { settings: value.settings } : {}),
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
     problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
     ...(Array.isArray(value.followed) ? { followed: value.followed.map(parseFollowed).filter(problem => problem !== undefined) } : {}),

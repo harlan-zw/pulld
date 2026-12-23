@@ -111,7 +111,7 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 && stillThere(report).length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
     ...[...stillThere(report), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')].map(problem => followedLines(problem, wrap)),
     report.followFailed && FOLLOW_FAILED,
-    report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
+    report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report.checks))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
     report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),

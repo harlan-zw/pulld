@@ -29,6 +29,8 @@ export interface ReviewReport {
   /** What the pull request does, in the words of the reviewer. */
   change?: string
   files: number
+  /** Set when this review read only the lines that came after `since`. */
+  newLines?: { since: string, fullAt: string }
   /** Changed files that nobody can read as text, such as an image. */
   unreadable?: readonly string[]
   /** The reviewer saw the changed lines and not the files around them. */
@@ -70,7 +72,7 @@ export interface ReviewLabel {
 export const FOLLOW_FAILED = 'The comments of other reviewers were not checked.'
 const MAX_STILL_THERE = 5
 const MAX_NAMED_FILES = 2
-const CHECKS_RUNNING = 'Checks are still running.'
+export const CHECKS_RUNNING = 'Checks are still running.'
 
 export function reviewOutcome(report: ReviewReport): ReviewOutcome {
   if (report.problems.length > 0)
@@ -140,12 +142,7 @@ export function reviewHeadline(report: ReviewReport): string {
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
-  const result = fixed ? 'No problems left' : 'No problems found'
-  if (report.checks?.state === 'failed')
-    return `${result}, but a check failed.`
-  if (report.checks?.state === 'running')
-    return `${result} so far. ${CHECKS_RUNNING}`
-  return fixed ? 'Fixed. No problems left.' : 'No problems found.'
+  return checksHeadline(fixed, report.checks?.state)
 }
 
 const STATE_LABELS = { 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
@@ -171,6 +168,23 @@ function readLink({ repository, headSha, read }: ReviewReport): string {
   return read ? findingLocation(repository, headSha, read.path, read.line).replace(/:\d+`/, '`') || `\`${read.path}\`` : ''
 }
 
+/** The first line when only the checks can still change it. */
+export function checksHeadline(fixed: boolean, state: ReportedChecks['state'] | undefined): string {
+  const result = fixed ? 'No problems left' : 'No problems found'
+  if (state === 'failed')
+    return `${result}, but a check failed.`
+  if (state === 'running')
+    return `${result} so far. ${CHECKS_RUNNING}`
+  return fixed ? 'Fixed. No problems left.' : 'No problems found.'
+}
+
+/** Hidden places in a comment that still waits for its checks. `updateChecks` writes only there. */
+export const CHECKS_SPOTS = {
+  found: '<!-- pulld:checks:found -->',
+  left: '<!-- pulld:checks:left -->',
+  coverage: '<!-- pulld:checks:coverage -->',
+} as const
+
 function fixedNow(report: ReviewReport): StoredProblem[] {
   return (report.earlier ?? []).filter(problem => problem.state === 'fixed' && problem.commit === report.headSha)
 }
@@ -180,7 +194,7 @@ function isNote(problem: StoredProblem): boolean {
 }
 
 /** Names the check that failed. A person opens it next. */
-export function describeFailedCheck({ checks }: ReviewReport): string {
+export function describeFailedCheck(checks: ReportedChecks | undefined): string {
   if (checks?.state !== 'failed')
     return ''
   // Whoever writes the workflow chooses the name. In a code span it cannot mention or link anything.
@@ -189,25 +203,37 @@ export function describeFailedCheck({ checks }: ReviewReport): string {
   return `${checks.url ? `[${name}](${checks.url})` : name} failed on this commit.`
 }
 
-/** `at` names the commit or the base. A person's own edits have neither. */
-export function describeCoverage(report: ReviewReport, at?: string): string {
-  const { files, partial, linesOnly, unreadable = [] } = report
+function describeReading(report: ReviewReport, at?: string): string {
+  const { files, partial, linesOnly, newLines, unreadable = [] } = report
+  const commit = (sha: string | undefined) => commitLink(report.repository, sha)
   const read = partial
     ? `Read part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
-    : linesOnly
-      ? `Read only the changed lines of ${plural(files, 'file')}${at ?? ''}.`
-      : unreadable.length > 0
-        ? `Read ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
-        : at === undefined ? 'Read your uncommitted changes.' : `Read ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
+    : newLines
+      ? `Read the new lines from ${commit(newLines.since)} to ${commit(report.headSha)}. The rest was read at ${commit(newLines.fullAt)}.`
+      : linesOnly
+        ? `Read only the changed lines of ${plural(files, 'file')}${at ?? ''}.`
+        : unreadable.length > 0
+          ? `Read ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
+          : at === undefined ? 'Read your uncommitted changes.' : `Read ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
   const left = [...partial?.omittedFiles ?? [], ...unreadable]
   const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
-    report.checks === undefined && 'Tests not run.',
-    report.checks?.state === 'passed' && 'Checks passed.',
-    report.checks?.state === 'running' && reviewOutcome(report) !== 'running' && CHECKS_RUNNING,
   ].filter(Boolean).join(' ')
+}
+
+function describeChecks(report: ReviewReport): string {
+  if (!report.checks)
+    return 'Tests not run.'
+  if (report.checks.state === 'running')
+    return reviewOutcome(report) === 'running' ? '' : CHECKS_RUNNING
+  return report.checks.state === 'passed' ? 'Checks passed.' : ''
+}
+
+/** `at` names the commit or the base. A person's own edits have neither. */
+export function describeCoverage(report: ReviewReport, at?: string): string {
+  return [describeReading(report, at), describeChecks(report)].filter(Boolean).join(' ')
 }
 
 function problemBlock(report: ReviewReport, finding: ReportedFinding, index: number, numbered: boolean): string {
@@ -239,6 +265,8 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const earlier = report.earlier ?? []
   const fixedLine = (problem: StoredProblem) => `~~${sentence(problem.summary)}~~ Fixed${here}.`
   const oldNotes = earlier.filter(problem => isNote(problem) && (problem.state !== 'fixed' || problem.commit === report.headSha))
+  const checksText = describeChecks(report)
+  const coverage = `${describeReading(report, here)}${report.checks?.state === 'running' ? CHECKS_SPOTS.coverage : ''}${checksText ? ` ${checksText}` : ''}`
   const change = report.change ? brief(report.change, 35, 2) : ''
   // Next to a real problem, an uncertain one is only a note. It must still show.
   const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
@@ -254,7 +282,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
     ]
     const left = report.problems.length - Math.min(problems, report.problems.length)
     const body = [
-      `${DOTS[outcome]} **${reviewHeadline(report)}**`,
+      `${DOTS[outcome]} **${reviewHeadline(report)}**${outcome === 'running' ? CHECKS_SPOTS[fixedNow(report).length > 0 ? 'left' : 'found'] : ''}`,
       ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
@@ -263,12 +291,12 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       report.suggestUpdate && UPDATE_HINT,
       stillThere(report).slice(0, MAX_STILL_THERE).map(problem => `**Still there:** ${followedLine(problem)}`).join('  \n'),
       readLine,
-      describeFailedCheck(report),
       report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
       report.followFailed && FOLLOW_FAILED,
       followedDetails(report),
-      [change && `**This change:** ${change}`, describeCoverage(report, here)].filter(Boolean).join('  \n'),
+      describeFailedCheck(report.checks),
+      [change && `**This change:** ${change}`, coverage].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [
         `<details><summary>${listed.length > 0 ? plural(listed.length, 'optional note') : 'Earlier notes'}</summary>`,
         noteLines.join('\n'),

@@ -14,6 +14,7 @@ const FIRST_LINE = /^(?:🟢 \*\*(?:No problems found|Fixed\. No problems left)\
 function visible(text: string): string {
   return text
     .replaceAll(/^<!--.*-->\n/gm, '')
+    .replaceAll(/<!--.*?-->/g, '')
     .replaceAll(/<details><summary>(.*?)<\/summary>.*?<\/details>/gs, '$1.')
     .replaceAll(/<sub>.*?<\/sub>/gs, '')
     .replaceAll(/\]\([^)]*\)/g, ']')

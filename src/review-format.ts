@@ -229,6 +229,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   closedProblems?: readonly StoredProblem[]
   /** Problems of other reviewers. The marker keeps those that are gone. */
   followed?: readonly FollowedProblem[]
+  /** What the next review needs to know. Nobody sees it. */
+  memory?: Pick<ReviewResult, 'about' | 'checks' | 'full' | 'settings'>
   /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
   suggestUpdate?: boolean
   showControls?: boolean
@@ -1385,6 +1387,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
       problems: [...[...blocking, ...listedFollowUps].map(storedProblem), ...(input.closedProblems ?? [])],
       ...(input.followed?.length ? { followed: [...input.followed] } : {}),
+      ...input.memory,
     }),
   ]
 

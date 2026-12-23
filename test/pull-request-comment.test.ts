@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
+import { updateChecks } from '../src/core/update-checks.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { findingFingerprint, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
@@ -155,6 +156,16 @@ describe('review --pr --post', () => {
       expect(posted!.body).toContain('Checks passed.')
       expect(posted!.body).not.toContain('still running')
       expect(readReviewResult(posted!.body)?.result).toBe('blocked')
+    })
+
+    it('takes the result of the checks later, without another review', async () => {
+      const { body } = await withChecks([{ name: 'CI / test', status: 'in_progress', conclusion: null }])
+      const passed = updateChecks(body, { state: 'passed' })!
+      expect(passed).toContain('🟢 **No problems found.**')
+      expect(passed).toContain('Checks passed.')
+      expect(passed).not.toContain('still running')
+      expect(readReviewResult(passed)).toMatchObject({ result: 'review', checks: 'passed', full: { commit: github.headSha, since: 0 } })
+      expect(updateChecks(body, { state: 'failed', name: 'CI / test' })).toContain('`CI / test` failed on this commit.')
     })
 
     it('does not wait for checks that do not exist', async () => {

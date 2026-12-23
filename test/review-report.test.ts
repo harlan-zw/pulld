@@ -73,6 +73,13 @@ describe('the report of a finished review', () => {
     expect(buildReviewReport({ ...base, review: { ...review, body }, title }).change).toBeUndefined()
   })
 
+  it('keeps the old description when it read only new lines', () => {
+    const newLines = { since: 'a'.repeat(40), fullAt: 'b'.repeat(40) }
+    const small = { ...base, newLines, review: { ...review, body: 'Renames one helper.' } }
+    expect(buildReviewReport({ ...small, about: 'The export runs in the background.' }).change).toBe('The export runs in the background.')
+    expect(buildReviewReport(small).change).toBeUndefined()
+  })
+
   it('keeps a change line that says more than the title', () => {
     const body = 'Exports no longer block the page. A failed export keeps the old file.'
     expect(buildReviewReport({ ...base, review: { ...review, body }, title: 'feat(export): run the export in the background' }).change).toBe(body)

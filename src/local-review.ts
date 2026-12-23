@@ -2533,6 +2533,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       findings: settled.open,
       closedProblems: settled.closed,
       followed: followed ?? goneBefore,
+      memory: {
+        ...(report.checks ? { checks: report.checks.state } : {}),
+        ...(report.change ? { about: report.change } : {}),
+        ...(headSha && !unread ? { full: { commit: headSha, since: 0 } } : {}),
+      },
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
       ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
