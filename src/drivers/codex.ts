@@ -32,6 +32,7 @@ const UNTRUSTED_SETTINGS = [
   'features.hooks=false',
   'features.plugins=false',
   'features.apps=false',
+  'web_search="disabled"',
 ]
 
 const CODEX_ENV_ALLOWLIST = new Set([

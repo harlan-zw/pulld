@@ -10,7 +10,7 @@ import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
-import { describeProjectFolder, prepareStart, relativeToProject } from './start-folder.ts'
+import { describeProjectFolder, prepareStart, privateFolders, relativeToProject } from './start-folder.ts'
 
 export interface AgyDriverOptions {
   binary?: string
@@ -21,6 +21,23 @@ export interface AgyDriverOptions {
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const PROBE_TIMEOUT_MS = 10_000
+
+/** An untrusted job runs as this agent, with our own list of tools. */
+const REVIEW_AGENT_NAME = 'pulldemon'
+const REVIEW_AGENT = {
+  [`.agents/agents/${REVIEW_AGENT_NAME}.md`]: [
+    '---',
+    `name: ${REVIEW_AGENT_NAME}`,
+    'description: Does the job that the message describes.',
+    'mainAgent: true',
+    'inheritCustomizations: false',
+    'inheritMcp: false',
+    'tools: [read_file]',
+    '---',
+    'Do the job that the message describes. You can read files, and you cannot run commands or change files.',
+    '',
+  ].join('\n'),
+}
 
 const AGY_ENV_ALLOWLIST = new Set([
   'HOME',
@@ -290,18 +307,18 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     ]
 
     if (ctx.trustTier === 'untrusted')
-      args.push('--mode', 'plan')
+      args.push('--mode', 'plan', '--agent', REVIEW_AGENT_NAME)
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--conversation', resumeSessionId.trim())
 
     // `agy --settings` validates against settings.json keys (it does not accept `mcpServers`).
-    // On untrusted jobs, enforce a session-only permission deny rule for all MCP tools.
+    // On untrusted jobs, session-only rules deny all MCP tools and the home folder.
     if (ctx.trustTier === 'untrusted') {
       const settingsPayload = {
         permissions: {
-          deny: ['mcp(*)'],
+          deny: ['mcp(*)', ...privateFolders(ctx, baseEnv.HOME).map(folder => `read_file(${folder})`)],
         },
       }
       const settingsPath = join(ctx.sandbox.agentConfigDir, 'agy-settings.json')
@@ -331,7 +348,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       ...sanitizeAgyEnv(baseEnv),
       ...toolBrokerEnv(ctx),
     }
-    const start = await prepareStart(ctx, binary, args, env)
+    const start = await prepareStart(ctx, binary, args, env, REVIEW_AGENT)
     if (start._tag === 'Err')
       return start
     const wrapped = start.value
@@ -341,6 +358,9 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     let failedResultText: string | undefined
     let usage: Usage | undefined
     let sawTerminalResult = false
+    let sawInit = false
+    let startedAgent: string | undefined
+    let stopTurn: (() => void) | undefined
     let isError = false
     let pendingResponseStepText = ''
     const textParts: string[] = []
@@ -373,8 +393,13 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       if (topCid.length > 0)
         sessionId = topCid
 
-      if (eventKind === 'init')
+      if (eventKind === 'init') {
+        sawInit = true
+        startedAgent = isPlainObject(parsed.init) && typeof parsed.init.agent === 'string' ? parsed.init.agent : undefined
+        if (ctx.trustTier === 'untrusted' && startedAgent !== REVIEW_AGENT_NAME)
+          stopTurn?.()
         return
+      }
 
       if (eventKind === 'step_update') {
         if (!isPlainObject(parsed.step_update))
@@ -505,6 +530,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       }
 
       const onAbort = (): void => stop('cancelled')
+      stopTurn = onAbort
       const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
       const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
       timeoutTimer.unref()
@@ -562,6 +588,12 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
 
     if (outcome._tag === 'Unavailable')
       return err({ _tag: 'Configuration', message: outcome.message })
+    // Only the review agent has our list of tools, so an answer from another agent does not count.
+    const wrongAgent = ctx.trustTier === 'untrusted' && startedAgent !== REVIEW_AGENT_NAME
+      ? err<TaskFailure>({ _tag: 'Configuration', message: 'Antigravity did not start the review agent, so nothing was reviewed. Update agy, then try again.' })
+      : undefined
+    if (sawInit && wrongAgent)
+      return wrongAgent
     if (outcome._tag === 'Stopped') {
       return outcome.reason === 'timeout'
         ? err({ _tag: 'Transient', message: 'Antigravity turn timed out.' })
@@ -581,6 +613,9 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
         ...(usage ? { usage } : {}),
       })
     }
+
+    if (wrongAgent)
+      return wrongAgent
 
     const streamedText = relativeToProject(ctx, textParts.join('').trim())
     return finishAssistantTurn(ctx, {

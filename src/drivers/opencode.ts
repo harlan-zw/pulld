@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
-import { describeProjectFolder, prepareStart, readOnlyProjectRule, relativeToProject } from './start-folder.ts'
+import { describeProjectFolder, prepareStart, readOnlyProjectRule, relativeToProject, separateHome } from './start-folder.ts'
 
 export interface OpenCodeDriverOptions {
   binary?: string
@@ -121,7 +121,8 @@ function buildOpenCodeConfigContent(ctx: DriverRunContext): string {
     mcp: trusted ? mapOpenCodeMcps(ctx.sandbox.mcps) : {},
     permission: trusted
       ? { edit: 'allow', bash: 'allow', webfetch: 'deny' }
-      : { edit: 'deny', bash: 'deny', webfetch: 'deny', external_directory: readOnlyProjectRule(ctx) },
+      // The last rule that matches wins. The first one also covers tools that a later version adds.
+      : { '*': 'deny', 'edit': 'deny', 'bash': 'deny', 'webfetch': 'deny', 'read': 'allow', 'glob': 'allow', 'grep': 'allow', 'external_directory': readOnlyProjectRule(ctx) },
   }
   return JSON.stringify(config)
 }
@@ -285,8 +286,12 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
 
+    const inheritedEnv = sanitizeOpenCodeEnv(baseEnv)
+    if (ctx.trustTier !== 'trusted')
+      delete inheritedEnv.OPENCODE_CONFIG_DIR
     const env: Record<string, string> = {
-      ...sanitizeOpenCodeEnv(baseEnv),
+      ...inheritedEnv,
+      ...separateHome(ctx, inheritedEnv),
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
       OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),

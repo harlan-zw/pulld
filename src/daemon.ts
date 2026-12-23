@@ -1460,9 +1460,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
   const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
   // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
-  // that fails inside an outer bwrap/container sandbox. Also honor any trustTiers declared by drivers.
+  // that fails inside an outer bwrap/container sandbox. Antigravity needs a home folder for each job.
+  // Also honor any trustTiers declared by drivers.
+  const needsJobSandbox = (id: ConcreteAgentBackend): boolean => inOuterSandbox && (id === 'codex' || id === 'agy')
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
-    if (id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox)
+    if (job.trustTier === 'untrusted' && needsJobSandbox(id))
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
     if (tiers !== undefined && !tiers.includes(job.trustTier))
@@ -1496,7 +1498,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
-        if (inOuterSandbox && probed.kind === 'codex') {
+        if (needsJobSandbox(probed.kind)) {
           const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
           return {
             ...probed,
@@ -1835,7 +1837,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
           finishWithStatus(
             'failed',
-            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon.`,
+            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon${needsJobSandbox(job.backend) ? ' inside PULLD_OUTER_SANDBOX=1' : ''}.`,
           )
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
@@ -1843,17 +1845,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (target && isDriverBlockedForJob(target, job)) {
             finishWithStatus(
               'failed',
-              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${job.trustTier} jobs on this daemon${inOuterSandbox && target === 'codex' ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
+              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${job.trustTier} jobs on this daemon${needsJobSandbox(target) ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
             )
           }
           else {
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
           }
         }
-        else if (job.backend === 'auto' && job.trustTier === 'untrusted' && inOuterSandbox && driverStatuses.get('codex')?.ready === true) {
+        else if (job.backend === 'auto' && job.trustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && needsJobSandbox(status.kind))) {
           finishWithStatus(
             'failed',
-            'No ready driver can run untrusted jobs inside PULLD_OUTER_SANDBOX=1 (codex skipped because its read-only sandbox requires nested namespaces; enable claude, agy, or opencode).',
+            'No ready driver can run untrusted jobs inside PULLD_OUTER_SANDBOX=1. Codex and Antigravity need a sandbox for each job. Enable claude or opencode.',
           )
         }
         else {

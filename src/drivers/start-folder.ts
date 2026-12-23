@@ -1,14 +1,14 @@
 import type { Result, TaskFailure } from '../types.ts'
 import type { DriverRunContext } from './types.ts'
 import { realpathSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { DOCKER_GUEST_WORKSPACE_DIR } from '../sandbox.ts'
 import { err, ok } from '../types.ts'
 
 /*
  * OpenCode and Antigravity treat the folder where they start as their own project.
- * An untrusted job starts them in an empty folder, so the repository is only something that they read.
+ * An untrusted job starts them in a folder that holds only our files, so the repository is only something that they read.
  */
 
 interface StartCommand {
@@ -18,13 +18,13 @@ interface StartCommand {
   cwd: string
 }
 
-/** The project folder on this machine. An agent can use the real path of a linked folder, such as /private/tmp on macOS. */
-function hostFolders(workspaceDir: string): string[] {
+/** A folder on this machine. An agent can use the real path of a linked folder, such as /private/tmp on macOS. */
+function hostFolders(folder: string): string[] {
   try {
-    return [...new Set([workspaceDir, realpathSync(workspaceDir)])]
+    return [...new Set([folder, realpathSync(folder)])]
   }
   catch {
-    return [workspaceDir]
+    return [folder]
   }
 }
 
@@ -37,7 +37,7 @@ function projectFolders({ sandbox }: DriverRunContext): string[] {
 export function describeProjectFolder(ctx: DriverRunContext): string {
   return ctx.trustTier === 'trusted'
     ? ''
-    : `\n\n## Project Folder\nThe project is in \`${projectFolders(ctx)[0]}\`. You start in another folder, which is empty. Use absolute paths to read or search the project. Paths in these instructions, and paths in your answer, are relative to the project.`
+    : `\n\n## Project Folder\nThe project is in \`${projectFolders(ctx)[0]}\`. You start in another folder. Use absolute paths to read or search the project. Paths in these instructions, and paths in your answer, are relative to the project.`
 }
 
 /** Makes paths in an answer relative to the project, because reviews and patches expect that. */
@@ -56,21 +56,58 @@ export function readOnlyProjectRule(ctx: DriverRunContext): Record<string, 'allo
   return { '*': 'deny', ...Object.fromEntries(allowed.map(path => [path, 'allow'] as const)) }
 }
 
+/** The home folder holds logins, so a job must not read it. A project inside the home folder stays readable. */
+export function privateFolders(ctx: DriverRunContext, home: string | undefined): string[] {
+  const folder = home?.trim()
+  if (!folder || !isAbsolute(folder))
+    return []
+  const homes = hostFolders(resolve(folder))
+  const isInside = hostFolders(ctx.sandbox.workspaceDir).some(project => homes.some(path => `${project}/`.startsWith(path === '/' ? path : `${path}/`)))
+  return isInside ? [] : homes
+}
+
+function startFolder(ctx: DriverRunContext): string {
+  return join(ctx.sandbox.agentConfigDir, 'start')
+}
+
+/** Without a sandbox around it, an untrusted job gets a home folder that has no settings. The folders with the login stay where they are. */
+export function separateHome(ctx: DriverRunContext, env: Record<string, string>): Record<string, string> {
+  const home = env.HOME?.trim()
+  if (ctx.trustTier === 'trusted' || ctx.sandbox.wrapCommand || !home)
+    return {}
+  return {
+    XDG_DATA_HOME: join(home, '.local/share'),
+    XDG_STATE_HOME: join(home, '.local/state'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+    ...env,
+    HOME: startFolder(ctx),
+    XDG_CONFIG_HOME: join(startFolder(ctx), '.config'),
+  }
+}
+
 export async function prepareStart(
   ctx: DriverRunContext,
   command: string,
   args: string[],
   env: Record<string, string>,
+  ownFiles: Record<string, string> = {},
 ): Promise<Result<StartCommand, TaskFailure>> {
-  const { workspaceDir, agentConfigDir, wrapCommand } = ctx.sandbox
+  const { workspaceDir, wrapCommand } = ctx.sandbox
   if (ctx.trustTier === 'trusted')
     return ok({ ...(wrapCommand?.(command, args, env) ?? { command, args, env }), cwd: workspaceDir })
 
-  // The agent cannot write to its config folder in a sandbox, so this folder stays empty.
-  const startDir = join(agentConfigDir, 'start')
-  const made = await mkdir(startDir, { recursive: true, mode: 0o700 }).then(() => ok(undefined), (error: unknown) => err<TaskFailure>({
+  // The agent cannot write to its config folder in a sandbox, so this folder keeps only our files.
+  const startDir = startFolder(ctx)
+  const prepare = async (): Promise<void> => {
+    await mkdir(startDir, { recursive: true, mode: 0o700 })
+    for (const [path, content] of Object.entries(ownFiles)) {
+      await mkdir(dirname(join(startDir, path)), { recursive: true, mode: 0o700 })
+      await writeFile(join(startDir, path), content, { mode: 0o600 })
+    }
+  }
+  const made = await prepare().then(() => ok(undefined), (error: unknown) => err<TaskFailure>({
     _tag: 'Transient',
-    message: `Failed to create an empty start folder: ${error instanceof Error ? error.message : String(error)}`,
+    message: `Failed to create the start folder: ${error instanceof Error ? error.message : String(error)}`,
   }))
   if (made._tag === 'Err')
     return made

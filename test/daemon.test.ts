@@ -2500,11 +2500,11 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it('routes untrusted auto jobs away from codex when PULLD_OUTER_SANDBOX=1 and fails fast on explicit untrusted codex', async () => {
+  it.each(['codex', 'agy'] as const)('routes untrusted auto jobs away from %s when PULLD_OUTER_SANDBOX=1 and fails fast when a job names it', async (blocked) => {
     const sockets: MockWebSocket[] = []
     const ranDrivers: Array<{ jobId: string, driver: string }> = []
 
-    const makeMockDriver = (id: 'codex' | 'claude'): AgentDriver => ({
+    const makeMockDriver = (id: 'codex' | 'agy' | 'claude'): AgentDriver => ({
       id,
       probe: async () => ({ kind: id, id, ready: true }),
       run: async (ctx) => {
@@ -2521,8 +2521,8 @@ describe('startPulldDaemon', () => {
       relayUrl: 'https://relay.example.com/',
       token: 'daemon-secret',
       daemonId: 'daemon-outer-sandbox',
-      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex', 'claude'], concurrency: 4 },
-      drivers: [makeMockDriver('codex'), makeMockDriver('claude')],
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
+      drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
       env: { ...process.env, PULLD_OUTER_SANDBOX: '1' },
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
@@ -2537,7 +2537,7 @@ describe('startPulldDaemon', () => {
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
 
-      // 1. Trusted auto job still uses codex (first in driverOrder).
+      // 1. Trusted auto job still uses it (first in driverOrder).
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
@@ -2549,7 +2549,7 @@ describe('startPulldDaemon', () => {
         }),
       })
 
-      // 2. Untrusted auto job skips codex and routes to claude.
+      // 2. Untrusted auto job skips it and routes to claude.
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
@@ -2561,12 +2561,12 @@ describe('startPulldDaemon', () => {
         }),
       })
 
-      // 3. Explicit untrusted codex job fails fast without invoking codex.
+      // 3. An untrusted job that names it fails fast without invoking it.
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
           id: 'job-outer-untrusted-codex',
-          backend: 'codex',
+          backend: blocked,
           trustTier: 'untrusted',
           allowedOutputs: ['comment'],
           limits: { timeoutSec: 30, maxVerifyRounds: 0 },
@@ -2594,10 +2594,10 @@ describe('startPulldDaemon', () => {
 
       const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
       const helloDrivers = hello?._tag === 'DaemonHello' ? hello.drivers : []
-      expect(helloDrivers.find(d => d.kind === 'codex')?.trustTiers).toEqual(['trusted'])
+      expect(helloDrivers.find(d => d.kind === blocked)?.trustTiers).toEqual(['trusted'])
       expect(helloDrivers.find(d => d.kind === 'claude')?.trustTiers).toBeUndefined()
 
-      expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: 'codex' })
+      expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })
       expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-codex')).toBe(false)
       expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-pinned')).toBe(false)

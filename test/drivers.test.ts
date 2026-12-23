@@ -1792,7 +1792,7 @@ describe('agy driver', () => {
       {
         pid: 33001,
         stdoutChunks: [
-          `${JSON.stringify({ event: 'init', conversation_id: 'conv-agy-99', init: { cwd: '/tmp/ws' } })}\n`,
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-agy-99', init: { cwd: '/tmp/ws', agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -1838,6 +1838,7 @@ describe('agy driver', () => {
       {
         pid: 33002,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'result',
             result: { conversation_id: 'conv-agy-99', status: 'SUCCESS', response: VALID_COMMENT_BLOCK },
@@ -1925,7 +1926,7 @@ describe('agy driver', () => {
       const untrustedStat = await stat(untrustedSettingsPath)
       expect(untrustedStat.mode & 0o777).toBe(0o600)
       expect(JSON.parse(await readFile(untrustedSettingsPath, 'utf8'))).toEqual({
-        permissions: { deny: ['mcp(*)'] },
+        permissions: { deny: expect.arrayContaining(['mcp(*)']) },
       })
       const untrustedStdin = JSON.parse(untrustedCall.stdinText.trim()) as { event: string, message: { content: string } }
       expect(untrustedStdin.event).toBe('user')
@@ -1975,7 +1976,7 @@ describe('agy driver', () => {
       {
         pid: 33010,
         stdoutChunks: [
-          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated' })}\n`,
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -2043,6 +2044,7 @@ describe('agy driver', () => {
       {
         pid: 33020,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'result',
             result: { conversation_id: 'conv-missing-status', response: VALID_COMMENT_BLOCK },
@@ -2052,6 +2054,7 @@ describe('agy driver', () => {
       {
         pid: 33021,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
