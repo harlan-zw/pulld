@@ -1,5 +1,7 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
+import { reviewForRevision } from '../src/action/review-status.ts'
+import { extractEffectivePreviousHeadline } from '../src/action/router.ts'
 import { parseActionCheckboxes } from '../src/interactive-controls.ts'
 import {
   commitLink,
@@ -995,6 +997,31 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     expect(legacyRiskFlagOverride).not.toContain('pulld:reviewed-sha:')
     expect(legacyRiskFlagOverride).toContain('Base commit policy could not be verified.')
     assertNoForbiddenDashes(legacyRiskFlagOverride)
+
+    // A partial review names what it left out in every state, and no renderer can call it Ready.
+    const partial = { reason: 'The diff is too large to review in full', omittedFiles: ['pnpm-lock.yaml', 'odd`name<!-- pulld:x -->.ts', ...Array.from({ length: 12 }, (_, i) => `i18n/${i}.json`)] }
+    const blocker = { severity: 'high' as const, confidence: 95, summary: 'Broken', proof: 'Proof.', path: 'src/a.ts', line: 1 }
+    for (const body of [
+      renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], autoMergeEnabled: true, partial }),
+      renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [blocker], partial }),
+      renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], riskFlag: { kind: 'delicate', label: 'protected path', reason: 'A protected path changed.' }, partial }),
+      renderLegacyReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, event: 'APPROVE', body: 'Fine.', partial }),
+    ]) {
+      expect(body).toContain('**Partial review.** The diff is too large to review in full. Left out: `pnpm-lock.yaml`, ')
+      expect(body).toContain('and 4 more files.')
+      expect(body).not.toMatch(/Ready|auto-merge|<!-- pulld:x|pulld:reviewed-sha:/)
+      expect(reviewForRevision(body, { headSha: SHA, base: 'main', baseSha: SHA })).toBe('incomplete')
+      assertNoForbiddenDashes(body)
+    }
+
+    // An earlier blocker stays visible, also through a second partial review.
+    const previousBlocked = 'Blocked · 1 issue to fix before merge · V60'
+    const afterBlocker = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], partial: { ...partial, previousBlocked } })
+    expect(afterBlocker).toContain('An earlier review blocked this pull request. This review does not clear it.')
+    expect(extractEffectivePreviousHeadline(afterBlocker)).toBe(previousBlocked)
+    const blockedAgain = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [blocker], partial: { ...partial, previousBlocked } })
+    expect(extractEffectivePreviousHeadline(blockedAgain)).toBe('Blocked · 1 issue to fix before merge')
+    expect(blockedAgain).not.toContain('An earlier review')
 
     // Triage comment never renders Implement this plan checkbox unless outcome === 'ready'.
     for (const outcome of ['needs_spec', 'needs_info', 'duplicate'] as const) {
