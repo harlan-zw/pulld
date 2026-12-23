@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { findInstructionOwner, isAgentProgram, isAgentSettingsName } from './agent-files.ts'
+import { isGitFolder, isGitHeadFile } from './git-folders.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { err, ok } from './types.ts'
 
@@ -302,6 +303,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
     const walk = async (currentDir: string): Promise<void> => {
       const entries = await readdir(currentDir, { withFileTypes: true })
       entries.sort((a, b) => a.name.localeCompare(b.name))
+      const gitFolder = isGitFolder(entries.map(entry => entry.name))
 
       for (const entry of entries) {
         const fullPath = join(currentDir, entry.name)
@@ -346,7 +348,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         if (!info.isFile())
           continue
 
-        if (isStrippedFileName(entry.name) || isAgentProgram(relPath) || DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(relPath) || info.size > maxFileBytes) {
+        if (isStrippedFileName(entry.name) || isAgentProgram(relPath) || (gitFolder && isGitHeadFile(entry.name)) || DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(relPath) || info.size > maxFileBytes) {
           strippedFiles.push(relPath)
           continue
         }
