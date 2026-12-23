@@ -68,7 +68,7 @@ npx pulldemon review --base HEAD~1
 
 ### Which reviewer runs
 
-With Claude Code, Pulldemon starts its built-in `/code-review`. It gives the review your files and the diff, with no shell.
+With Claude Code, Pulldemon starts its built-in `/code-review`. The review gets your files and the diff, but no shell.
 Every other provider gets Pulldemon's own prompt.
 Claude Code also gets that prompt when your `.pulld.yaml` sets `reviewPrompt` or `classifierMode: enforce`.
 
