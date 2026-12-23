@@ -1,6 +1,7 @@
 {
   "name": "pulldemon",
   "displayName": "Pulldemon",
+  "version": "0.1.0",
   "description": "See what is left before you merge. Checks every problem that reviewers raised against the newest commit of a GitHub pull request.",
   "author": {
     "name": "Harlan Wilton",

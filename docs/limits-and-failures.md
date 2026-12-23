@@ -8,7 +8,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- It does not run on a Mac yet, or on Windows without WSL2.
+- Macs are not supported yet. On Windows, it needs WSL2.
 
 ## Size limits
 
@@ -17,7 +17,8 @@ What Pulldemon does not do, and what to try when a review fails.
 | A diff over 120,000 characters | Pulldemon marks the review incomplete |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
-| A pass over 5 minutes | Pulldemon stops the review. A review has one or two passes |
+| A first pass over 5 minutes | Pulldemon stops the review |
+| A security pass over 5 minutes | Pulldemon marks the review incomplete. Only some changes get this second pass |
 
 An incomplete review never says **Ready**.
 
