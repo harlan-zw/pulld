@@ -8,6 +8,7 @@ import { normalizeBaseBranch } from '../publisher/types.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+import { plainPrompt } from './plain-prompt.ts'
 
 export type DriverEffortLevel = 'low' | 'medium' | 'high'
 
@@ -783,5 +784,5 @@ export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
     '```',
   )
 
-  return lines.join('\n')
+  return plainPrompt(lines.join('\n'))
 }
