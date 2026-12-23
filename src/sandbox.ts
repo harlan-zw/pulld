@@ -1739,7 +1739,7 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir 
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
     const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
-    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName) || isAgentProgram(relativePath)) {
+    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName.toLowerCase()) || isAgentProgram(relativePath)) {
       await rm(entryPath, { recursive: true, force: true })
       continue
     }

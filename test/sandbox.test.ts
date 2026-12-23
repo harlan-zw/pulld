@@ -1453,7 +1453,10 @@ describe('prepareJobSandbox', () => {
       '_agents/hooks.json',
       '_agent/rules/x.md',
       '.gemini/x.md',
+      '.Claude/x.md',
       'opencode.json',
+      'packages/a/OpenCode.json',
+      '.MCP.json',
     ]
     try {
       for (const path of [...hostile, 'packages/a/index.ts', 'docs/agent-guide.md']) {
