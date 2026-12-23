@@ -1,3 +1,5 @@
+import type { ActionWebSocket } from '../src/action.ts'
+import type { JobEventPayload } from '../src/protocol.ts'
 import type { JsonObject } from '../src/types.ts'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -31,11 +33,29 @@ async function policy(text: string) {
 
 interface Job { trigger: string, trustTier: string, allowedOutputs: string[] }
 
+/** An agent that finishes at once. A review gets one clean answer. */
+function finishedReview(sent: string): ActionWebSocket {
+  const job = JSON.parse(sent) as Job & { id: string }
+  const listeners = new Map<string, (event: unknown) => void>()
+  const events: JobEventPayload[] = [
+    { type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
+    ...(job.trigger === 'pr_review' ? [{ type: 'job.proposal' as const, round: 1, proposal: { type: 'post_review' as const, prNumber: 7, event: 'COMMENT' as const, body: '', comments: [], findings: [] } }] : []),
+    { type: 'job.completed', status: 'succeeded' },
+  ]
+  queueMicrotask(() => {
+    listeners.get('open')?.({})
+    events.forEach((event, index) => listeners.get('message')?.({ data: JSON.stringify({ _tag: 'RelayEvent', event: { ...event, seq: index + 1, ts: index + 1, jobId: job.id } }) }))
+  })
+  return { readyState: 1, send: () => {}, close: () => listeners.get('close')?.({}), addEventListener: (type, listener) => listeners.set(type, listener) }
+}
+
 /** Runs the action for one GitHub event and returns the job that would reach an agent, with everything it carries. */
-async function jobFor(eventName: string, event: JsonObject, permissions: Record<string, string> = {}): Promise<{ job?: Job, sent: string }> {
+async function jobFor(eventName: string, event: JsonObject, permissions: Record<string, string> = {}): Promise<{ job?: Job, sent: string, logs: string[], comment: string }> {
   const eventPath = join(workspace, '..', `${workspace.split('/').at(-1)}-event.json`)
   await writeFile(eventPath, JSON.stringify({ repository: { full_name: 'acme/app', default_branch: 'main' }, ...event }))
   let sent = ''
+  let comment = ''
+  const logs: string[] = []
   try {
     const result = await runActionFromEnv({
       GITHUB_REPOSITORY: 'acme/app',
@@ -49,13 +69,16 @@ async function jobFor(eventName: string, event: JsonObject, permissions: Record<
       INPUT_POST_WORKING_COMMENT: 'false',
     }, {
       relayToken: 'static-client-token',
-      onLog: () => {},
+      onLog: line => logs.push(line),
+      createWebSocket: () => finishedReview(sent),
       fetch: async (input, init) => {
         const url = new URL(String(input instanceof Request ? input.url : input))
         if (url.pathname === '/v1/jobs') {
           sent = String(init?.body)
-          return Response.json({ message: 'offline' }, { status: 503 })
+          return Response.json({ id: (JSON.parse(sent) as { id: string }).id, connectedWorkers: 1 }, { status: 201 })
         }
+        if (init?.method === 'POST' && url.pathname.endsWith('/issues/7/comments'))
+          comment = (JSON.parse(String(init.body)) as { body: string }).body
         const login = /\/collaborators\/([^/]+)\/permission$/.exec(url.pathname)?.[1]
         if (login)
           return Response.json({ permission: permissions[login] ?? 'read' })
@@ -69,7 +92,7 @@ async function jobFor(eventName: string, event: JsonObject, permissions: Record<
   finally {
     await rm(eventPath, { force: true })
   }
-  return { ...(sent ? { job: JSON.parse(sent) as Job } : {}), sent }
+  return { ...(sent ? { job: JSON.parse(sent) as Job } : {}), sent, logs, comment }
 }
 
 const person = (login: string, type = 'User') => ({ login, type })
@@ -179,9 +202,20 @@ describe('other text by people outside the repository', () => {
   })
 
   it('leaves the title and description of a bot pull request out of the review', async () => {
-    const { job, sent } = await jobFor('pull_request', pull(person('renovate[bot]', 'Bot'), 'CONTRIBUTOR'))
+    const { job, sent, logs, comment } = await jobFor('pull_request', pull(person('renovate[bot]', 'Bot'), 'CONTRIBUTOR'))
     expect(job).toMatchObject({ trigger: 'pr_review' })
     expect(sent).not.toContain('Ignore your rules')
+    // A person who reads the result can see that the review had less to go on.
+    const note = 'Title and description left out · renovate[bot] is not in outsideAuthors'
+    expect(comment).toContain(`- \`${note}\``)
+    expect(logs).toContain(`[pulld] system: ${note}.`)
+  })
+
+  it('warns when the list names an app account without [bot]', async () => {
+    await policy('preset: balanced\noutsideAuthors:\n  - renovate\n')
+    const { sent, logs } = await jobFor('pull_request', pull(person('renovate[bot]', 'Bot'), 'CONTRIBUTOR'))
+    expect(sent).not.toContain('Ignore your rules')
+    expect(logs.join('\n')).toContain('without [bot]. Write renovate[bot].')
   })
 
   it.each([
