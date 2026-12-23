@@ -920,6 +920,15 @@ describe('parseJobSpec', () => {
     expect(parseJobEventPayload({ ...event, failureReason: 'other' })._tag).toBe('Err')
   })
 
+  it('carries the proof and the reset time only with a provider limit, and never loses the last event over them', () => {
+    const event = { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity' }
+    const limit = { limitConfirmed: true, retryAt: '2026-12-28T13:00:00.000Z' }
+    expect(parseJobEventPayload({ ...event, ...limit })).toEqual({ _tag: 'Ok', value: { ...event, ...limit } })
+    expect(parseJobEventPayload({ type: 'job.completed', status: 'failed', ...limit })).toEqual({ _tag: 'Ok', value: { type: 'job.completed', status: 'failed' } })
+    for (const retryAt of [1_798_462_800, 'tomorrow', '+058961-01-01T00:00:00.000Z', '2026-12-28T13:00:00.000Z <b>'])
+      expect(parseJobEventPayload({ ...event, retryAt, limitConfirmed: 'yes' })).toEqual({ _tag: 'Ok', value: event })
+  })
+
   it('validates job.round_ready event payloads, ToolDescriptor.timeoutMs, and http backend', () => {
     const validRoundReady = parseJobEventPayload({ type: 'job.round_ready', round: 1, proposalCount: 2 })
     expect(validRoundReady).toEqual({
