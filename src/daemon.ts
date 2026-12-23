@@ -1898,7 +1898,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           else {
             const isReview = job.trigger === 'pr_review' || job.allowedOutputs.includes('post_review')
             const namesProgram = job.backend !== 'auto' || job.model?.trim()
-            const otherIsReady = namesProgram && [...driverStatuses.values()].some(({ kind, ready }) => ready && !lacksPermission(kind, job))
+            const otherIsReady = namesProgram && [...driverStatuses.values()].some(({ kind, ready }) => ready && !isDriverBlockedForJob(kind, job) && !lacksModel(kind, job))
             const steps = [
               hidesLogins(job) ? '' : 'A repair also needs a sandbox for each job, because its shell could open the login.',
               // This job names a program that needs the login, and another one could do the work.
