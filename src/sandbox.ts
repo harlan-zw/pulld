@@ -1988,7 +1988,7 @@ async function removeInstructionImports(workspaceDir: string, folder = ''): Prom
 }
 
 /** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
-function isPullRequestReview(job: JobSpec): boolean {
+export function isPullRequestReview(job: JobSpec): boolean {
   return job.repo.prNumber !== undefined && (job.trustTier === 'untrusted' || job.allowedOutputs.includes('post_review'))
 }
 

@@ -23,6 +23,7 @@ import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
+import { readBaseRules } from './base-rules.ts'
 import { startControlServer } from './control.ts'
 import {
   decodeSealedSnapshot,
@@ -32,6 +33,7 @@ import {
   openBytes,
   resolveDefaultE2eeKeyPath,
 } from './crypto.ts'
+import { escapeFileMentions } from './drivers/plain-prompt.ts'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
@@ -2042,21 +2044,23 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, job.trustTier)
-      const buildJobSystemPrompt = async (agentConfigDir: string, sandboxBackend: SandboxBackend): Promise<string> => {
+      const buildJobSystemPrompt = async ({ paths, sandboxBackend }: PreparedSandbox): Promise<string> => {
         const displayRoot = sandboxBackend === 'docker' ? DOCKER_GUEST_AGENT_CONFIG_DIR : undefined
-        const operatorExtraRules = job.trustTier === 'trusted'
-          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(agentConfigDir, displayRoot))
-          : undefined
+        const operatorRules = job.trustTier === 'trusted'
+          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(paths.agentConfigDir, displayRoot))
+          : ''
+        // A driver escapes the user prompt only, and an agent program can read an @ here as a file name too.
+        const baseRules = escapeFileMentions(redactSecrets(await readBaseRules(job, paths.workspaceDir), scrubberOpts))
         return buildSystemPrompt(
           job,
           clampedOutputs,
           clampedTools,
           clampedDescriptors,
           job.limits.maxToolCalls,
-          operatorExtraRules || undefined,
+          [operatorRules, baseRules].filter(Boolean).join('\n\n') || undefined,
         )
       }
-      let systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir, sandbox.sandboxBackend)
+      let systemPrompt = await buildJobSystemPrompt(sandbox)
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
@@ -2160,7 +2164,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
               entry.stopContainers = sandbox.stopContainers
               if (previous)
                 await cleanupSandboxWithRetry(previous, job.id, 'before review retry')
-              systemPrompt = await buildJobSystemPrompt(fresh.value.paths.agentConfigDir, fresh.value.sandboxBackend)
+              systemPrompt = await buildJobSystemPrompt(fresh.value)
               return ok(makeContext(round, activeModel))
             },
             onDiscard: async (diagnostics) => {
@@ -2233,7 +2237,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 sandbox = freshSandboxResult.value
                 entry.workspaceDir = sandbox.paths.workspaceDir
                 entry.stopContainers = sandbox.stopContainers
-                systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir, sandbox.sandboxBackend)
+                systemPrompt = await buildJobSystemPrompt(sandbox)
 
                 if (localToolBroker) {
                   const previousBroker = localToolBroker
