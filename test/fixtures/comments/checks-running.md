@@ -1,4 +1,4 @@
-🟡 **No problems found so far. Checks are still running.**<!-- pulld:checks:found -->
+🟡 **No problems found so far. Checks are still running.**<!-- pulld:checks:found:0 -->
 
 **This change:** The required check now fails when the `changes` job fails. Before, GitHub counted the skipped job as a pass.  
 Read both changed files at [`cd83b57`](https://github.com/harlan-zw/pulld/commit/cd83b57818cb599f8a92ddc7f9ca7f3e5f72c682).<!-- pulld:checks:coverage -->

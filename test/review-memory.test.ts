@@ -9,6 +9,7 @@ const headSha = 'c'.repeat(40)
 const failed: ReportedChecks = { state: 'failed', name: 'CI / test', url: 'https://github.com/acme/app/runs/2' }
 const report: ReviewReport = { repository: 'acme/app', headSha, problems: [], possible: [], notes: [], files: 3, checks: { state: 'running' }, change: 'The export runs in the background.' }
 const crash = { summary: 'It crashes', proof: 'No guard.', severity: 'high' as const, confidence: 95 }
+const note = { ...crash, summary: 'The helper has no test', severity: 'medium' as const, confidence: 80 }
 const fixed = { id: 'a'.repeat(64), severity: 'high' as const, confidence: 90, summary: 'It crashed', state: 'fixed' as const, commit: headSha }
 
 /** Our comment, as the review wrote it with these checks. */
@@ -26,7 +27,9 @@ function parts(body: string | undefined) {
 describe('the checks after a review', () => {
   it.each([
     ['nothing found', {}],
+    ['optional notes', { notes: [note, note] }],
     ['a fixed problem', { earlier: [fixed] }],
+    ['a fixed problem and a note', { earlier: [fixed], notes: [note] }],
     ['a problem to fix', { problems: [crash] }],
     ['a file to read', { read: { path: 'ci.yml', line: 2, reason: 'It publishes from CI.' } }],
     ['a partial review', { partial: { reason: 'It was too large to read in full' } }],

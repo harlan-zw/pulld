@@ -1,7 +1,7 @@
 import type { FollowedProblem } from './follow.ts'
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { plural } from '../review-format.ts'
-import { describeCoverage, describeFailedCheck, FOLLOW_FAILED, reviewHeadline, reviewOutcome, stillThere } from './render.ts'
+import { describeCoverage, describeFailedCheck, FOLLOW_FAILED, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -107,7 +107,7 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     color ? `\u001B[1;${COLORS[outcome]}m${headline}\u001B[0m` : headline,
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
-    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
+    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  ${whyPossible(finding)}`)),
     outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 && stillThere(report).length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
     ...[...stillThere(report), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')].map(problem => followedLines(problem, wrap)),
     report.followFailed && FOLLOW_FAILED,

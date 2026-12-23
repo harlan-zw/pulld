@@ -1,6 +1,8 @@
 import type { ReportedChecks } from './render.ts'
-import { CHECKS_RUNNING, CHECKS_SPOTS, checksHeadline, describeFailedCheck } from './render.ts'
+import { CHECKS_COVERAGE_SPOT, CHECKS_RUNNING, checksHeadline, describeFailedCheck } from './render.ts'
 import { formatResultMarker, readResultMarker } from './result.ts'
+
+const HEADLINE_SPOT = /<!-- pulld:checks:(found|left):(\d+) -->$/
 
 /**
  * Writes the result of the checks into a comment that still waited for them. No reviewer runs again.
@@ -15,21 +17,21 @@ export function updateChecks(body: string, checks: ReportedChecks): string | und
 
   const lines = body.split('\n')
   const marker = lines.findIndex(line => line.startsWith('<!-- pulld:result:'))
-  const coverage = lines.findIndex(line => line.includes(CHECKS_SPOTS.coverage))
+  const coverage = lines.findIndex(line => line.includes(CHECKS_COVERAGE_SPOT))
   if (marker < 0 || coverage < 0)
     return
-  const [read, after] = lines[coverage]!.split(CHECKS_SPOTS.coverage)
+  const [read, after] = lines[coverage]!.split(CHECKS_COVERAGE_SPOT)
   if (after !== '' && after !== ` ${CHECKS_RUNNING}`)
     return
   lines[coverage] = `${read}${checks.state === 'passed' ? ' Checks passed.' : ''}`
 
-  for (const [spot, fixed] of [[CHECKS_SPOTS.found, false], [CHECKS_SPOTS.left, true]] as const) {
-    const first = lines.findIndex(line => line.endsWith(spot))
-    if (first < 0)
-      continue
-    if (lines[first] !== `🟡 **${checksHeadline(fixed, 'running')}**${spot}`)
+  const first = lines.findIndex(line => HEADLINE_SPOT.test(line))
+  if (first >= 0) {
+    const [spot, kind, notes] = HEADLINE_SPOT.exec(lines[first]!)!
+    const result = { fixed: kind === 'left', notes: Number(notes) }
+    if (lines[first] !== `🟡 **${checksHeadline(result, 'running')}**${spot}`)
       return
-    lines[first] = `${checks.state === 'passed' ? '🟢' : '🟡'} **${checksHeadline(fixed, checks.state)}**`
+    lines[first] = `${checks.state === 'passed' ? '🟢' : '🟡'} **${checksHeadline(result, checks.state)}**`
   }
 
   lines[marker] = formatResultMarker({ ...stored, checks: checks.state })
