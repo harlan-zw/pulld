@@ -59,6 +59,6 @@ Skip credentials, private keys and environment files. Never display secret value
 Report concrete regressions with a changed line, triggering input and consequence.
 State the scope and any omissions. Omit Pulldemon scores and verdicts.
 
-See [local setup and scope](https://github.com/harlan-zw/pulld/blob/main/docs/guides/first-review.md#review-a-local-change),
+See [local setup and scope](https://github.com/harlan-zw/pulld/blob/main/docs/first-review.md),
 [0.25.1 context](https://github.com/harlan-zw/pulld/blob/v0.25.1/src/local-review.ts)
 and the [CLI output contract](https://github.com/harlan-zw/pulld/blob/main/src/cli.ts).
