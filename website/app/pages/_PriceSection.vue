@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { discordUrl } from '~/site'
 import { liveCheckoutUrl } from '../../../relay/src/license-offer'
 
 const section = useTemplateRef<HTMLElement>('section')
@@ -44,7 +45,7 @@ whenever(visible, () => execute(), { once: true })
             <span class="text-3xl">US$49 <span class="text-base font-semibold text-chalk/75">once, plus tax</span></span>
           </h3>
           <p class="text-chalk/75">
-            Removes our name and link. The line “Automated review” stays.
+            Removes our name, logo and link. The line “Automated review” stays.
           </p>
           <div class="flex flex-wrap items-center gap-x-6 gap-y-2">
             <a
@@ -55,9 +56,9 @@ whenever(visible, () => execute(), { once: true })
               Buy a key
             </a>
             <span v-else-if="status === 'success' || status === 'error'" class="font-bold text-hazard">Checkout is unavailable. Try again later.</span>
-            <NuxtLink to="/support/" class="inline-flex min-h-11 items-center font-bold underline underline-offset-4 hover:text-hazard">
-              Lost keys and refunds
-            </NuxtLink>
+            <a :href="discordUrl" class="inline-flex min-h-11 items-center font-bold underline underline-offset-4 hover:text-hazard">
+              Ask about a key
+            </a>
           </div>
         </div>
       </div>

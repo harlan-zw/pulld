@@ -3,14 +3,14 @@ import { leftCommand, pluginCommand, pullRequestCommand, reviewCommand, skillCom
 
 const review = {
   needs: ['Node.js 24 or later', 'Linux with Bubblewrap, or Windows with WSL2', 'An AI model on your machine, such as one in Ollama'],
-  guide: { label: 'Set up your first review', to: '/docs/first-review/' },
+  guide: { label: 'Set up your model', to: '/docs/first-review/#what-you-need' },
 }
 const plugin = {
   needs: ['Claude Code', 'The GitHub CLI', 'Node.js 20 or later'],
   guide: { label: 'Read about the plugin', to: '/docs/claude-code-plugin/' },
 }
 const ways = [
-  { label: 'My own change', text: 'Run this in a Git repository. The result stays in your terminal.', ...review },
+  { label: 'My own change', text: 'Set up your model first. Then run this in a Git repository. The result stays in your terminal.', ...review },
   { label: 'A pull request', text: 'Sign in to the GitHub CLI first. It works on public and private repos. Add --post to leave the result as a comment.', ...review },
   { label: 'From my coding agent', text: 'Install the skill in your project. Then paste this into a new chat.', ...review },
   { label: 'Before I merge', text: 'Install the Claude Code plugin. Then ask what is left. It checks every review comment against the newest commit, from people and bots.', ...plugin },
