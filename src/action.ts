@@ -6157,7 +6157,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
   else {
-    const refusal = readRefusal(terminalMessage)
+    const refusal = readRefusal(terminalMessage, jobSpec)
     await cleanupPreFlightFailure(
       requiresReview && finalStatus === 'failed'
         ? `🔴 **Review incomplete** · ${refusal ?? 'Check the job log. Re-run the workflow.'}`
