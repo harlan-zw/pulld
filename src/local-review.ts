@@ -485,7 +485,7 @@ interface LocalExecResult {
   stderrTruncated?: boolean
 }
 
-async function defaultLocalExec(
+export async function defaultLocalExec(
   command: string,
   args: readonly string[],
   options: { input?: string, cwd?: string } = {},
@@ -574,7 +574,7 @@ function isOutputTruncated(res: LocalExecResult): boolean {
   return res.stdoutTruncated === true || res.stdout.length >= MAX_EXEC_OUTPUT_CHARS
 }
 
-async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+export async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const res = await safeExec(execFn, 'git', ['rev-parse', '--show-toplevel'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const top = res.value.stdout.trim()
@@ -588,7 +588,7 @@ function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly stri
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
 }
 
-async function detectOriginRepository(
+export async function detectOriginRepository(
   execFn: OnboardExecFn,
   cwd: string,
 ): Promise<{ repository: string, hostname?: string } | undefined> {
@@ -629,7 +629,7 @@ async function detectOriginRepository(
   return undefined
 }
 
-async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+export async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const symRef = await safeExec(execFn, 'git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd })
   if (symRef._tag === 'Ok' && symRef.value.exitCode === 0 && symRef.value.stdout.trim())
     return symRef.value.stdout.trim()
@@ -1294,10 +1294,9 @@ function buildLocalReviewPrompt(input: {
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
-    const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
-      ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
-      : ''
-    return `No changes to review (${result.targetLabel}).\n${hint}`
+    return result.targetLabel === `${result.baseRef}..HEAD`
+      ? `No changes to review. This branch adds nothing to ${result.baseRef}, and you have no uncommitted edits.\n`
+      : `No changes to review (${result.targetLabel}).\n`
   }
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
@@ -1415,7 +1414,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
   const execFn = options.exec ?? defaultLocalExec
-  const cwd = await resolveGitRepoRoot(execFn, initialCwd) ?? initialCwd
+  const repoRoot = await resolveGitRepoRoot(execFn, initialCwd)
+  const cwd = repoRoot ?? initialCwd
 
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
@@ -1629,7 +1629,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (!resolvedBase) {
       return err({
         _tag: 'Configuration',
-        message: 'Cannot detect a default base branch (origin/HEAD, main, or master). Pass --base <ref> so policy and diff load from a trusted base commit.',
+        message: repoRoot === undefined
+          ? 'This folder is not a Git project. Go to your project folder, then run npx pulldemon review again.'
+          : 'Cannot find a main branch with a commit. Commit your work first, or name the branch to compare with: npx pulldemon review --base <branch>',
       })
     }
     baseRef = resolvedBase

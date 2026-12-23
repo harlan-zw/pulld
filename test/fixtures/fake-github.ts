@@ -15,6 +15,8 @@ export interface FakeComment {
 
 export interface FakeGitHubState {
   comments: FakeComment[]
+  /** Open pull requests of the signed-in account, newest first. Absent when GitHub CLI is not signed in. */
+  mine?: { number: number, title: string, isCrossRepository: boolean }[]
   /** When set, GitHub refuses each comment write with this text. */
   refuseWrites?: string
   /** GitHub API path to JSON answer. */
@@ -65,6 +67,14 @@ function graphql({ query, variables }) {
       pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) },
     },
   } } }
+}
+if (args[0] === 'pr' && args[1] === 'list' && args.includes('@me')) {
+  if (!state.mine) {
+    process.stderr.write('To get started with GitHub CLI, please run: gh auth login\\n')
+    process.exit(4)
+  }
+  process.stdout.write(JSON.stringify(state.mine))
+  process.exit(0)
 }
 if (args[1] === 'graphql') {
   process.stdout.write(JSON.stringify({ data: graphql(JSON.parse(readFileSync(0, 'utf8'))) }))
