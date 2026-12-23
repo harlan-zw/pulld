@@ -145,7 +145,9 @@ export function indexDiffLines(unifiedDiff: string): Map<string, DiffFile> {
       const path = newPath ?? oldPath
       file = null
       if (path !== null) {
-        file = byFile.get(path) ?? { deleted: newPath === null, lines: [] }
+        // A link that becomes a file is a deleted section and then a new one, for the same path.
+        file = byFile.get(path) ?? { deleted: true, lines: [] }
+        file.deleted &&= newPath === null
         byFile.set(path, file)
       }
       continue
@@ -196,7 +198,7 @@ export function parseAddedDiffLines(unifiedDiff: string): Map<string, Set<number
 
 // Agents change spacing when they copy code, so compare the text only.
 const comparableText = (text: string): string => text.replace(/\s+/g, ' ').trim()
-const MIN_PARTIAL_QUOTE_CHARS = 8
+const MIN_PARTIAL_QUOTE_CHARS = 3
 
 /**
  * Turns the line an agent cited into a source line. Agents that read the patch as a file
@@ -239,12 +241,13 @@ export function resolveFindingLine(
     let quoted = linesWhere(text => wanted.has(text))
     if (quoted.length === 0 && quote.length >= MIN_PARTIAL_QUOTE_CHARS)
       quoted = linesWhere(text => [...wanted].some(part => text.includes(part)))
-    if (quoted.length === 1)
+    // A quote that fits no line means that the number cannot be trusted either.
+    if (quoted.length < 2)
       return quoted[0]
-    if (quoted.length > 1 && cited !== undefined) {
-      const near = quoted.includes(cited) ? cited : citedRow ?? cited
-      return quoted.reduce((best, line) => Math.abs(line - near) < Math.abs(best - near) ? line : best)
-    }
+    if (cited === undefined)
+      return undefined
+    const near = quoted.includes(cited) ? cited : citedRow ?? cited
+    return quoted.reduce((best, line) => Math.abs(line - near) < Math.abs(best - near) ? line : best)
   }
 
   if (cited === undefined || changed.has(cited))

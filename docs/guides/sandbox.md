@@ -140,6 +140,7 @@ If your container runtime blocks nested `bwrap` user namespaces, `pulld start` e
 If you rely on the container itself for isolation, pass `-e PULLD_OUTER_SANDBOX=1`.
 To run per-job Docker isolation from a host daemon, pass `--sandbox docker --docker-image <image>`.
 The image must include your chosen agent provider CLI.
+For Claude, the image must also include `node` on its `PATH`. Pulldemon uses it to keep Claude inside the workspace, and stops the review without it.
 
 Create `~/.claude` and `~/.codex` on the host before starting Docker so those mounts stay owned by your user.
 Never mount host `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env` into the container.
