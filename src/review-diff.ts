@@ -18,12 +18,23 @@ export interface ReviewDiff {
 
 // A bundle costs a lot to read and says little. CI must check that it matches the source.
 const BUILT_FILES = new Set(['dist/action.mjs'])
-const DATA_FILE = /\.(?:arb|avif|csv|ftl|gif|ico|jpe?g|json5?|pdf|png|po|pot|properties|resx|strings|svg|tsv|webp|woff2?|xlf|xliff)$/i
-const CONFIG_JSON = /(?:^|\/)(?:\.[^/]*|[^/]*\.config|(?:composer|deno|lerna|nx|package|project|tsconfig|turbo|vercel|wrangler)[^/]*)\.json5?$/i
+const DATA_FILE = /\.(?:arb|avif|csv|ftl|gif|ico|jpe?g|json5?|pdf|png|po|pot|strings|svg|tsv|webp|woff2?|xlf|xliff)$/i
+// Tools read JSON config from the root folder and from hidden folders. These names count in every folder.
+const CONFIG_JSON = /^[^/]+\.json5?$|(?:^|\/)(?:[^/]*\.config|(?:angular|app|biome|composer|deno|devcontainer|firebase|hooks|knip|lerna|manifest|mcp|nest-cli|nx|package|plugin|project|renovate|settings|tasks|tsconfig|turbo|vercel|workspace|wrangler)[^/]*)\.json5?$/i
+const HIDDEN_PATH = /(?:^|\/)\./
 
 /** True for data that cannot run in CI or at install. Only an ignored data file can change without a new review. */
 export function isInertPath(path: string): boolean {
-  return DATA_FILE.test(path) && !CONFIG_JSON.test(path) && !isLockfilePath(path) && !matchesGlob(path, '**/dist/**')
+  return DATA_FILE.test(path) && !CONFIG_JSON.test(path) && !HIDDEN_PATH.test(path) && !isLockfilePath(path) && !matchesGlob(path, '**/dist/**')
+}
+
+/** True when a section changes only an ignored data file. A program, a link, a submodule or a second name that is not data needs a review. */
+export function isIgnoredDataChange(file: DiffFile, ignorePaths: readonly string[]): boolean {
+  const firstHunk = file.section.indexOf('\n@@ ')
+  const header = firstHunk < 0 ? file.section : file.section.slice(0, firstHunk)
+  return file.path !== undefined
+    && [file.path, file.oldPath ?? file.path].every(path => isInertPath(path) && ignorePaths.some(glob => matchesGlob(path, glob)))
+    && !/\n(?:(?:new|old|new file|deleted file) mode|index \S+) (?!100644)\d/.test(header)
 }
 
 /** Leaves built files out of a diff and returns their names. */
@@ -76,8 +87,15 @@ function diffSectionPaths(section: string): { path: string | undefined, oldPath:
   }
 }
 
+export interface DiffFile {
+  path: string | undefined
+  /** The old name of a renamed file. */
+  oldPath: string | undefined
+  section: string
+}
+
 /** Splits a unified diff into one section for each file. Only a newline starts a line in Git, so `^` is not safe here. */
-export function splitDiffFiles(diff: string): Array<{ path: string | undefined, oldPath: string | undefined, section: string }> {
+export function splitDiffFiles(diff: string): DiffFile[] {
   return diff.split(/(?<=^|\n)(?=diff --git )/).filter(Boolean).map(section => ({ ...diffSectionPaths(section), section }))
 }
 

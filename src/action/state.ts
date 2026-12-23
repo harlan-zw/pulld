@@ -21,7 +21,6 @@ import {
 } from '../github.ts'
 import { extractRelatedRefs } from '../markdown-neutralize.ts'
 import { isInsideAuthor } from '../outside-authors.ts'
-import { matchesGlob } from '../profile.ts'
 import { isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import {
   extractPatchPaths,
@@ -33,7 +32,7 @@ import {
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
-import { isGeneratedPath, isInertPath, leaveOutBuiltFiles, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
+import { isGeneratedPath, isIgnoredDataChange, leaveOutBuiltFiles, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
@@ -285,6 +284,9 @@ export function formatStatePromptInstructions(stateKey: string, stateIssue: Stat
   ].join('\n')
 }
 
+// Git settings on the machine, or a .gitmodules file, must not change what the reviewer reads.
+const GIT_DIFF = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '--submodule=short', '--ignore-submodules=none'] as const
+
 export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
 
 export async function isWorkspaceCheckedOutAtSha(
@@ -368,7 +370,7 @@ async function readGeneratedMarks(workspaceDir: string, baseRef: string, paths: 
 
 async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', ignorePaths?: readonly string[]): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
-    const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range], {
+    const diffOutcome = await execFileAsync('git', [...GIT_DIFF, range], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
@@ -396,7 +398,7 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
       const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks })
       if (!diffOutcome.maxBufferExceeded)
         return review
-      const names = await execFileAsync('git', ['diff', '--name-only', '-z', range], {
+      const names = await execFileAsync('git', ['diff', '--name-only', '--no-relative', '--ignore-submodules=none', '-z', range], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
@@ -486,7 +488,7 @@ export async function computeIncrementalReviewDiff(
   if (!isAncestor)
     return { _tag: 'Unavailable' }
   const ignorePaths = options?.ignorePaths ?? []
-  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..${targetRef}`], {
+  return execFileAsync('git', [...GIT_DIFF, `${sinceHeadSha}..${targetRef}`], {
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
@@ -494,10 +496,9 @@ export async function computeIncrementalReviewDiff(
     (r): IncrementalReviewDiffResult => {
       const { diff: readable, skippedFiles: builtFiles } = leaveOutBuiltFiles(r.stdout)
       const files = splitDiffFiles(readable)
-      const isSkipped = (path: string | undefined): path is string =>
-        path !== undefined && isInertPath(path) && ignorePaths.some(glob => matchesGlob(path, glob))
-      const skippedFiles = files.map(file => file.path).filter(isSkipped)
-      const diff = files.filter(file => !isSkipped(file.path)).map(file => file.section).join('')
+      const ignored = files.filter(file => isIgnoredDataChange(file, ignorePaths))
+      const skippedFiles = ignored.flatMap(file => file.path ?? [])
+      const diff = files.filter(file => !ignored.includes(file)).map(file => file.section).join('')
       if (diff.trim().length > 0)
         return { _tag: 'Diff', diff: diff.slice(0, 80_000), truncated: diff.length > 80_000, skippedFiles, builtFiles }
       // A built file runs code, so it needs a full review, which names it.

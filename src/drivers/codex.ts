@@ -6,6 +6,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
@@ -360,11 +361,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     args.push('-')
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
       ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
-    }
+    })
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
       : { command: binary, args, env }

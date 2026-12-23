@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -91,7 +91,7 @@ describe('fitting a pull request diff into the review limit', () => {
 describe('capturing the diff of a pull request', () => {
   const big = `${'  /pkg@1.0.0: { resolution: { integrity: sha512-xxxxxxxxxxxxxxxx } }\n'.repeat(4000)}`
 
-  async function pullRequest(base: Record<string, string>, head: Record<string, string>) {
+  async function pullRequest(base: Record<string, string>, head: Record<string, string>, change?: (repo: string, git: (...args: string[]) => string) => Promise<void>) {
     const repo = await mkdtemp(join(tmpdir(), 'pulld-fit-diff-'))
     tempDirs.push(repo)
     const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
@@ -106,6 +106,7 @@ describe('capturing the diff of a pull request', () => {
     }
     git('init', '-b', 'main')
     const baseSha = await commit({ 'src/app.ts': 'export const a = 1\n', ...base })
+    await change?.(repo, git)
     const headSha = await commit(head)
     const options = (ignorePaths?: string[]) => ({ headSha, ...(ignorePaths ? { ignorePaths } : {}) })
     return Object.assign(
@@ -137,10 +138,45 @@ describe('capturing the diff of a pull request', () => {
     expect(await push.sinceBase()).toMatchObject({ _tag: 'Diff', skippedFiles: [] })
   })
 
-  it.each(['dist/index.js', 'dist/data.json', 'pnpm-lock.yaml', 'generated/package-lock.json', 'generated/client.ts', 'generated/run', 'generated/package.json', 'generated/tsconfig.build.json', 'generated/.eslintrc.json', 'generated/a.test.ts.snap', 'generated/deploy.yml'])('reviews a push of %s, because it can run code', async (path) => {
+  it.each(['dist/index.js', 'dist/data.json', 'pnpm-lock.yaml', 'generated/package-lock.json', 'generated/client.ts', 'generated/run', 'generated/package.json', 'generated/tsconfig.build.json', 'generated/.eslintrc.json', 'generated/a.test.ts.snap', 'generated/deploy.yml', 'renovate.json', '.claude/settings.json', '.vscode/tasks.json', 'devcontainer.json', 'generated/.devcontainer/devcontainer.json', 'generated/hooks/hooks.json', 'generated/gradle-wrapper.properties'])('reviews a push of %s, because it can run code', async (path) => {
     const push = await pullRequest({}, { [path]: 'CHANGED\n' })
-    const since = await push.sinceBase(['generated/**', 'dist/**', '**/*.yaml'])
+    const since = await push.sinceBase(['**'])
     expect(since).toMatchObject({ _tag: 'Diff', diff: expect.stringContaining('CHANGED') })
+  })
+
+  it.each([
+    ['code is renamed to a data file', 'src/guard.ts', 'data/guard.json', 'Diff'],
+    ['a built file is renamed to a data file', 'dist/action.mjs', 'data/action.json', 'Diff'],
+    ['one data file is renamed to another', 'data/a.json', 'data/b.json', 'NoReviewableChanges'],
+  ] as const)('checks both names when %s', async (_case, from, to, expected) => {
+    const push = await pullRequest({ [from]: 'verify(token)\n' }, {}, async (repo, git) => {
+      await mkdir(dirname(join(repo, to)), { recursive: true })
+      git('mv', from, to)
+    })
+    expect((await push.sinceBase(['data/**', 'dist/**']))._tag).toBe(expected)
+  })
+
+  it.each([
+    ['a program', async (repo: string) => chmod(join(repo, 'data/a.json'), 0o755)],
+    ['a link', async (repo: string) => {
+      await rm(join(repo, 'data/a.json'))
+      await symlink('../src/app.ts', join(repo, 'data/a.json'))
+    }],
+  ])('reviews a data file that turns into %s', async (_case, change) => {
+    const push = await pullRequest({ 'data/a.json': '{}\n' }, {}, change)
+    expect((await push.sinceBase(['data/**']))._tag).toBe('Diff')
+  })
+
+  it('reads the same diff whatever Git settings the machine has', async () => {
+    const files = { 'src/app.ts': 'export const a = 2\n' }
+    const plain = await (await pullRequest({}, files))()
+    const odd = await pullRequest({}, files, async (_repo, git) => {
+      for (const [key, value] of [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.submodule', 'log'], ['diff.ignoreSubmodules', 'all'], ['color.ui', 'always']] as const)
+        git('config', key, value)
+    })
+    expect(await odd()).toEqual(plain)
+    expect(plain?.files).toEqual(['src/app.ts'])
+    expect(await odd.sinceBase()).toMatchObject({ _tag: 'Diff', diff: plain?.diff })
   })
 
   it('never reuses a result after a push of a built file', async () => {
