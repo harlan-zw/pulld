@@ -95,7 +95,7 @@ describe('pulldemon watch', () => {
 
     const { output, code } = cli(['status'])
     expect(await code).toBe(0)
-    expect(output.out).toMatch(/^Watching acme\/app\. Last check: just now\.\n\n {2}acme\/app #7 {2}feat: change\n {4}No problems found, just now\.\n\nReviews today: 1 of 20\. Finished in total: 1\.\nAutomatic reviews use Claude, .*\n$/)
+    expect(output.out).toMatch(/^Watching acme\/app\. Last check: just now\.\n\n {2}acme\/app #7 {2}feat: change\n {4}No problems found\. Reviewed just now\.\n\nReviews today: 1 of 20\. Finished in total: 1\.\nAutomatic reviews use Claude, .*\n$/)
 
     expect(await session.stop()).toBe(0)
     expect(session.output.out).toContain('Stopped. New commits wait until you start Pulldemon again.')

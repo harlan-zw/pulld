@@ -1,9 +1,9 @@
 import type { Result, TaskFailure } from '../types.ts'
 import type { OpenPullRequest, PollSnapshot } from './github.ts'
-import type { FinishedReview, Progress, WatchedPullRequest, WatchedRepository, WatchState } from './state.ts'
+import type { FinishedReview, Progress, ReviewResult, WatchedPullRequest, WatchedRepository, WatchState } from './state.ts'
 import { err } from '../types.ts'
 import { localDate, MAX_ATTEMPTS, pruneClosed, QUIET_MS } from './state.ts'
-import { compareTurns, dueAt, keepsProgress, LIMIT_WITHOUT_RESET_MS, LOGIN_RETRY_MS, POST_RETRY_MS, RETRY_MS, shortenWaits } from './turns.ts'
+import { compareTurns, dueAt, keepsProgress, LIMIT_WITHOUT_RESET_MS, LOGIN_RETRY_MS, POST_RETRY_MS, RECHECK_MS, RETRY_MS, shortenWaits } from './turns.ts'
 
 export interface ReviewRequest {
   repository: string
@@ -26,6 +26,8 @@ export type ReviewFailure = TaskFailure & {
 export interface WatchSteps {
   review: (request: ReviewRequest) => Promise<Result<FinishedReview, ReviewFailure>>
   post: (request: ReviewRequest, review: FinishedReview) => Promise<Result<{ url?: string }, TaskFailure>>
+  /** Writes the result of the checks into the comment. Undefined while they still run. No AI runs. */
+  recheck: (request: ReviewRequest, result: ReviewResult) => Promise<Result<ReviewResult | undefined, TaskFailure>>
 }
 
 export type WatchEvent
@@ -58,6 +60,7 @@ export const POLL_MS = MINUTE_MS
 const RESET_MARGIN_MS = MINUTE_MS
 const SLOW_DOWN_MS = 5 * MINUTE_MS
 const ASLEEP_MS = 5 * MINUTE_MS
+const DAY_MS = 24 * 60 * MINUTE_MS
 /** The first start finds every open pull request. Reviews of forgotten ones would use up the plan. */
 const OLD_DAYS = 7
 const OLD_REASON = `Its last push is more than ${OLD_DAYS} days old. Push a commit to get a review.`
@@ -109,7 +112,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       open.add(key)
       const known = state.pullRequests.find(entry => keyOf(entry) === key)
       const sameCommit = known?.headSha === item.headSha && known.baseRef === item.baseRef
-      const isOld = known ? sameCommit && known.progress._tag === 'Skipped' && known.progress.reason === OLD_REASON : !repository.known && now - item.pushedAt > OLD_DAYS * 24 * 60 * MINUTE_MS
+      const isOld = known ? sameCommit && known.progress._tag === 'Skipped' && known.progress.reason === OLD_REASON : !repository.known && now - item.pushedAt > OLD_DAYS * DAY_MS
       const skipReason = item.owner._tag === 'Excluded' ? item.owner.reason : item.draft ? 'It is a draft. Mark it ready to get a review.' : isOld ? OLD_REASON : undefined
       if (sameCommit && keepsProgress(known.progress, skipReason)) {
         known.title = item.title
@@ -203,7 +206,23 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       move(entry, { _tag: 'Retrying', reason: failure.message, retryAt: now + RETRY_MS[entry.attempts - 1]! })
   }
 
+  /** Looks if the checks of the repository finished. A review often ends before they do. */
+  const recheck = async (entry: WatchedPullRequest, request: ReviewRequest, progress: Extract<Progress, { _tag: 'Reviewed' }>): Promise<void> => {
+    const answer = await steps.recheck(request, progress.result).catch(toFailure)
+    if (entry.progress !== progress)
+      return
+    const { recheckAt: _recheckAt, ...reviewed } = progress
+    if (answer._tag === 'Ok' && answer.value)
+      return move(entry, { ...reviewed, result: answer.value })
+    // Long checks are asked for less often, and forgotten ones not at all.
+    const age = Date.now() - progress.at
+    entry.progress = age > DAY_MS ? reviewed : { ...reviewed, recheckAt: Date.now() + Math.min(Math.max(age / 2, RECHECK_MS[0]), RECHECK_MS[1]) }
+    save(state)
+  }
+
   const run = async (entry: WatchedPullRequest, request: ReviewRequest): Promise<void> => {
+    if (entry.progress._tag === 'Reviewed')
+      return recheck(entry, request, entry.progress)
     let tries = 0
     let review: FinishedReview
     if (entry.progress._tag === 'Unposted') {
@@ -236,7 +255,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     if (entry.headSha !== review.headSha || entry.progress._tag !== 'Unposted')
       return
     if (posted._tag === 'Ok')
-      return move(entry, { _tag: 'Reviewed', result: review.result, at: Date.now(), ...(posted.value.url ? { commentUrl: posted.value.url } : {}) })
+      return move(entry, { _tag: 'Reviewed', result: review.result, at: Date.now(), ...(posted.value.url ? { commentUrl: posted.value.url } : {}), ...(review.result.outcome === 'running' ? { recheckAt: Date.now() + RECHECK_MS[0] } : {}) })
     const retryAt = Math.max(Date.now() + POST_RETRY_MS[Math.min(tries, POST_RETRY_MS.length - 1)]!, Date.parse(posted.error.retryAt ?? '') || 0)
     move(entry, { _tag: 'Unposted', review, reason: posted.error.message, retryAt, tries: tries + 1 })
   }
@@ -252,7 +271,8 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     const due = state.pullRequests
       .filter(entry => open.has(keyOf(entry)) && readable.has(entry.repository) && (dueAt(entry) ?? Infinity) <= now)
       .sort(compareTurns)
-    let next = due.find(entry => entry.progress._tag === 'Unposted')
+    // These two use no plan, so no limit holds them back.
+    let next = due.find(entry => entry.progress._tag === 'Unposted') ?? due.find(entry => entry.progress._tag === 'Reviewed')
     if (!next && !state.pause && !(until !== undefined && now >= until)) {
       if (state.today.started < state.dailyLimit) {
         next = due[0]

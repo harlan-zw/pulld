@@ -1,3 +1,4 @@
+import type { ReportedChecks } from '../src/core/render.ts'
 import type { LocalReviewResult } from '../src/local-review.ts'
 import type { DaemonProfile } from '../src/profile.ts'
 import type { Result, TaskFailure } from '../src/types.ts'
@@ -6,6 +7,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
+import { renderReview } from '../src/core/render.ts'
+import { formatResultMarker } from '../src/core/result.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
 import { createReadyCheck } from '../src/watch/setup.ts'
@@ -68,10 +71,11 @@ describe('whose pull requests pulldemon watch reviews', () => {
   })
 })
 
+const CLEAR = { outcome: 'clear', headline: 'No problems found.' } as const
 const request: ReviewRequest = { repository: 'acme/app', number: 12, url: 'https://github.com/acme/app/pull/12', headSha: 'a'.repeat(40), baseRef: 'main', signal: new AbortController().signal }
 
 function result(changes: Partial<LocalReviewResult> = {}): LocalReviewResult {
-  return { status: 'reviewed', targetLabel: '', preset: 'balanced', verdict: 'ready', summary: '', findings: [], blockingCount: 0, followUpCount: 0, renderedMarkdown: 'body', headSha: request.headSha, baseSha: 'b'.repeat(40), ...changes } as LocalReviewResult
+  return { status: 'reviewed', outcome: 'clear', report: { problems: [], possible: [], notes: [], files: 1 }, targetLabel: '', preset: 'balanced', verdict: 'ready', summary: '', findings: [], blockingCount: 0, followUpCount: 0, renderedMarkdown: 'body', headSha: request.headSha, baseSha: 'b'.repeat(40), ...changes } as LocalReviewResult
 }
 
 function steps(answer: Result<LocalReviewResult, TaskFailure>, notReady?: { detail: string, remedy: string }) {
@@ -113,28 +117,26 @@ describe('the setup check of pulldemon watch', () => {
   })
 })
 
+/** Our own comment, as a review writes it while the checks run. */
+function renderedWithRunningChecks(): string {
+  const report = { problems: [], possible: [], notes: [], files: 1, repository: 'acme/app', headSha: request.headSha, checks: { state: 'running' as const } }
+  return `<!-- pulld:cli-review:pr-12 -->\n${formatResultMarker({ result: 'review', problems: [], checks: 'running' })}\n${renderReview(report, 'label')}`
+}
+
 describe('the review step of pulldemon watch', () => {
   it('reviews the pull request without posting, and passes the stop signal on', async () => {
     const { runReview, steps: { review } } = steps(ok(result()))
-    expect(await review(request)).toEqual(ok({ result: { _tag: 'Clear' }, headSha: request.headSha, baseSha: 'b'.repeat(40), body: 'body' }))
+    expect(await review(request)).toEqual(ok({ result: CLEAR, headSha: request.headSha, baseSha: 'b'.repeat(40), body: 'body' }))
     expect(runReview).toHaveBeenCalledWith(expect.objectContaining({ target: request.url, post: false, unattended: true, newLines: true, signal: request.signal, env: { PULLD_HTTP_MODEL: 'from the check' } }))
   })
 
-  it.each([
-    ['problems', { verdict: 'blocked', blockingCount: 2 }, { _tag: 'Problems', count: 2 }],
-    ['a request for changes with no listed problem', { verdict: 'blocked', blockingCount: 0 }, { _tag: 'Problems', count: 1 }],
-    ['a warning', { verdict: 'review', riskFlag: { kind: 'delicate', label: 'protected paths', reason: 'It changes who can deploy.' } }, { _tag: 'Look', reason: 'It changes who can deploy.' }],
-    ['a diff that was cut', { verdict: 'review', riskFlag: { kind: 'review', label: 'incomplete diff', reason: '2 files were too large.' } }, { _tag: 'Partial', reason: '2 files were too large.' }],
-    ['a missing security pass', { verdict: 'review', riskFlag: { kind: 'review', label: 'security review incomplete', reason: 'It failed.' } }, { _tag: 'Partial', reason: 'It failed.' }],
-    ['checks that still run', { verdict: 'review', riskFlag: { kind: 'review', label: 'CI pending', reason: 'CI checks are still pending.' } }, { _tag: 'Clear' }],
-    ['a dismissal', { verdict: 'dismiss' }, { _tag: 'Look', reason: 'The review says that this change should not merge.' }],
-  ] as [string, Partial<LocalReviewResult>, unknown][])('reads %s from the finished review', async (_name, changes, expected) => {
-    expect(await steps(ok(result(changes))).steps.review(request)).toMatchObject(ok({ result: expected }))
+  it('uses the words of the comment, without its links', async () => {
+    const report = { problems: [], possible: [], notes: [], files: 2, repository: 'acme/app', headSha: request.headSha, read: { path: 'release.yml', line: 3, reason: 'It can publish.' } }
+    expect(await steps(ok(result({ outcome: 'look', report }))).steps.review(request)).toMatchObject(ok({ result: { outcome: 'look', headline: 'Please read release.yml yourself. No problems found.' } }))
   })
 
-  it('never calls a partial review clear, whatever the flag says', async () => {
-    const partial = result({ verdict: 'review', context: 'diff_only', riskFlag: { kind: 'review', label: 'CI pending', reason: 'CI checks are still pending.' } })
-    expect(await steps(ok(partial)).steps.review(request)).toMatchObject(ok({ result: { _tag: 'Partial', reason: 'It could read only the diff, not the whole files.' } }))
+  it('does not call an empty pull request reviewed', async () => {
+    expect(await steps(ok(result({ status: 'no_changes', renderedMarkdown: '' }))).steps.review(request)).toEqual(err({ _tag: 'Permanent', message: 'It changes nothing.' }))
   })
 
   it('pays for nothing when this machine is not ready, and names the fix', async () => {
@@ -161,8 +163,59 @@ describe('the review step of pulldemon watch', () => {
 
   it('posts the saved review for the commit that it read', async () => {
     const { publish, steps: { post } } = steps(ok(result()))
-    const review = { result: { _tag: 'Clear' as const }, headSha: 'c'.repeat(40), baseSha: 'b'.repeat(40), body: 'saved' }
+    const review = { result: CLEAR, headSha: 'c'.repeat(40), baseSha: 'b'.repeat(40), body: 'saved' }
     expect(await post(request, review)).toEqual(ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1' }))
     expect(publish).toHaveBeenCalledWith(expect.objectContaining({ repository: 'acme/app', prNumber: 12, headSha: 'c'.repeat(40), baseRef: 'main', body: 'saved' }))
+  })
+
+  describe('after the checks of the repository', () => {
+    const waiting = { outcome: 'running', headline: 'No problems found so far. Checks are still running.' } as const
+    const stored = renderedWithRunningChecks()
+    function look(checks: ReportedChecks | undefined, current: string | undefined = stored) {
+      const bodies: string[] = []
+      const { recheck } = createReviewSteps({
+        cwd: '/',
+        exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+        checkReady: async () => ok({ env: {} }),
+        readChecks: async () => ({ checks }),
+        publish: async ({ body }) => {
+          bodies.push(typeof body === 'function' ? body(current) : body)
+          return ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1' })
+        },
+      })
+      return { bodies, answer: recheck(request, waiting) }
+    }
+
+    it('writes nothing while they run, or when GitHub gave no answer', async () => {
+      for (const checks of [{ state: 'running' }, undefined] as const) {
+        const { bodies, answer } = look(checks)
+        expect(await answer).toEqual(ok(undefined))
+        expect(bodies).toEqual([])
+      }
+    })
+
+    it('turns the comment green when they pass', async () => {
+      const { bodies, answer } = look({ state: 'passed' })
+      expect(await answer).toEqual(ok(CLEAR))
+      expect(bodies[0]).toContain('🟢 **No problems found.**')
+      expect(bodies[0]).not.toContain('still running')
+    })
+
+    it('names the check that failed', async () => {
+      const { bodies, answer } = look({ state: 'failed', name: 'test' })
+      expect(await answer).toEqual(ok({ outcome: 'look', headline: 'No problems found, but a check failed.' }))
+      expect(bodies[0]).toContain('`test` failed on this commit.')
+    })
+
+    it('never brings back a comment that somebody deleted', async () => {
+      const { recheck } = createReviewSteps({
+        cwd: '/',
+        exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+        checkReady: async () => ok({ env: {} }),
+        readChecks: async () => ({ checks: { state: 'passed' } }),
+        publish: async ({ body }) => ok({ url: typeof body === 'function' ? body(undefined) : body }),
+      })
+      expect(await recheck(request, waiting)).toMatchObject({ _tag: 'Err' })
+    })
   })
 })

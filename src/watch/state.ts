@@ -1,14 +1,11 @@
+import type { ReviewOutcome } from '../core/render.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 
-/** How a finished review ended. The comment on GitHub holds the detail. */
-export type ReviewResult
-  = | { _tag: 'Clear' }
-    | { _tag: 'Problems', count: number }
-    | { _tag: 'Look', reason: string }
-    | { _tag: 'Partial', reason: string }
+/** How a finished review ended, in the words of its comment. */
+export interface ReviewResult { outcome: ReviewOutcome, headline: string }
 
 export interface FinishedReview {
   result: ReviewResult
@@ -27,7 +24,8 @@ export type Progress
     /** The review is finished, but GitHub does not have the comment yet. */
     | { _tag: 'Unposted', review: FinishedReview, reason: string, retryAt: number, tries: number }
     /** `unposted` holds a review that ended after the pull request closed. It is posted if the pull request opens again. */
-    | { _tag: 'Reviewed', result: ReviewResult, at: number, commentUrl?: string, unposted?: FinishedReview }
+    /** `recheckAt` is set while the checks of the repository still run. The comment gets their result then. */
+    | { _tag: 'Reviewed', result: ReviewResult, at: number, commentUrl?: string, unposted?: FinishedReview, recheckAt?: number }
     | { _tag: 'NotReviewed', reason: string, at: number, cause: 'failed' | 'interrupted' | 'refused' | 'closed' }
     /** Pulldemon never tried, for example because it is a draft. */
     | { _tag: 'Skipped', reason: string }
@@ -133,7 +131,7 @@ const PROGRESS_FIELDS: Record<Progress['_tag'], (progress: Record<string, unknow
   Reviewing: progress => isTime(progress.startedAt),
   Retrying: progress => isTime(progress.retryAt) && isText(progress.reason),
   Unposted: progress => isTime(progress.retryAt) && isText(progress.reason) && isPlainObject(progress.review) && isText(progress.review.body),
-  Reviewed: progress => isTime(progress.at) && isPlainObject(progress.result),
+  Reviewed: progress => isTime(progress.at) && isPlainObject(progress.result) && isText(progress.result.headline),
   NotReviewed: progress => isTime(progress.at) && isText(progress.reason),
   Skipped: progress => isText(progress.reason),
 }

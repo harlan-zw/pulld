@@ -960,7 +960,7 @@ async function fetchRequiredContextsViaGh(
   return { _tag: 'Known', contexts, checks }
 }
 
-async function fetchPrCiStatusViaGh(
+export async function fetchPrCiStatusViaGh(
   execFn: OnboardExecFn,
   cwd: string,
   repository: string,
