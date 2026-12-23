@@ -2191,7 +2191,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (result._tag === 'Ok' || !result.error.message.includes('turn timed out.'))
       return result
     const notes = result.error.message.split('turn timed out.')[1]!.trim()
-    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Review fewer files at a time, or run the review again.${notes ? `\n\n${notes}` : ''}` })
+    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Run the review again, or review a smaller change.${notes ? `\n\n${notes}` : ''}` })
   }
 
   let rawPostReview: ReviewTurn['review']

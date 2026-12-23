@@ -45,7 +45,7 @@ export function trackReview({ provider, changedFiles, limitSec, isSecurityTurn =
     ? `Looking once more for security problems. This can take up to ${limitSec / 60} more minutes.`
     : `Reviewing ${count(changedFiles, 'changed file')} with ${provider}. This can take up to ${limitSec / 60} minutes.`)
   const timer = onProgress && setInterval(() => {
-    onProgress(`Still reviewing after ${formatDuration(Date.now() - startedAt)}.${progress() && ` ${progress()} so far.`}`)
+    onProgress(`Still reviewing: ${formatDuration(Date.now() - startedAt)} of up to ${limitSec / 60} min.${progress() && ` ${progress()}.`}`)
   }, UPDATE_MS)
   timer?.unref()
   return {
@@ -56,12 +56,12 @@ export function trackReview({ provider, changedFiles, limitSec, isSecurityTurn =
 }
 
 /** On a terminal, one line that changes. In a log, one line a minute. */
-export function createProgressPrinter(write: (text: string) => void, { isTerminal }: { isTerminal: boolean }) {
+export function createProgressPrinter(write: (text: string) => void, { isTerminal, columns = 80 }: { isTerminal: boolean, columns?: number | undefined }) {
   let printedAt: number | undefined
   return {
     print(line: string): void {
       if (isTerminal) {
-        write(`\r\u001B[2K${line}`)
+        write(`\r\u001B[2K${line.length < columns ? line : `${line.slice(0, columns - 2)}…`}`)
       }
       else if (printedAt === undefined || Date.now() - printedAt >= LOG_MS) {
         write(`${line}\n`)

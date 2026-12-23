@@ -1016,7 +1016,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
-      const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY })
+      const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY, columns: process.stderr.columns })
       const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
         ...(progress ? { onProgress: progress.print } : {}),

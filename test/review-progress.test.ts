@@ -34,13 +34,13 @@ describe('what a person sees during a review', () => {
     expect(lines).toEqual(['Reviewing 4 changed files with Claude Code. This can take up to 7 minutes.'])
 
     vi.advanceTimersByTime(5000)
-    expect(lines.at(-1)).toBe('Still reviewing after 5 s.')
+    expect(lines.at(-1)).toBe('Still reviewing: 5 s of up to 7 min.')
     review.onLook()
     vi.advanceTimersByTime(60_000)
-    expect(lines.at(-1)).toBe('Still reviewing after 1 min 5 s. Looked at the code 1 time so far.')
+    expect(lines.at(-1)).toBe('Still reviewing: 1 min 5 s of up to 7 min. Looked at the code 1 time.')
     review.onLook()
     vi.advanceTimersByTime(60_000)
-    expect(lines.at(-1)).toBe('Still reviewing after 2 min 5 s. Looked at the code 2 times so far.')
+    expect(lines.at(-1)).toBe('Still reviewing: 2 min 5 s of up to 7 min. Looked at the code 2 times.')
 
     review.stop()
     const count = lines.length
@@ -55,6 +55,12 @@ describe('what a person sees during a review', () => {
     printer.print('two')
     printer.clear()
     expect(written).toEqual(['\r\u001B[2Kone', '\r\u001B[2Ktwo', '\r\u001B[2K'])
+  })
+
+  it('never writes a line that wraps, because only its last row could be replaced', () => {
+    const written: string[] = []
+    createProgressPrinter(text => written.push(text), { isTerminal: true, columns: 12 }).print('Still reviewing: 5 s')
+    expect(written).toEqual(['\r\u001B[2KStill revi…'])
   })
 
   it('writes one line a minute to a log', () => {
@@ -139,7 +145,7 @@ describe('a long review', () => {
   it('says how far it got when it found nothing in time', async () => {
     const { driver } = reviewer('timed out')
     const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time. Review fewer files at a time, or run the review again.' } })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time. Run the review again, or review a smaller change.' } })
   })
 
   it('keeps --json free of progress', async () => {
