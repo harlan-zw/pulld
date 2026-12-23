@@ -1,9 +1,10 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
 import { agentName, renderReview, reviewOutcome } from '../src/core/render.ts'
+import { renderTerminalReview } from '../src/core/terminal.ts'
 import { GITHUB_BODY_LIMIT } from '../src/review-format.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
-import { commentStates } from './fixtures/comment-states.ts'
+import { commentStates, terminalStates } from './fixtures/comment-states.ts'
 
 const problem: ReviewFindingProposal = { summary: 'The token reaches the log', proof: 'login() passes it on.', severity: 'high', confidence: 95, path: 'src/login.ts', line: 4 }
 const empty = { repository: 'acme/app', headSha: 'a'.repeat(40), problems: [], possible: [], notes: [], files: 3 }
@@ -76,5 +77,26 @@ describe('the review comment', () => {
     ['http', 'qwen3', 'qwen3'],
   ])('names %s with %s as people do', (backend, model, name) => {
     expect(agentName(backend, model)).toBe(name)
+  })
+})
+
+describe('the terminal text', () => {
+  it.each(Object.entries(terminalStates))('%s follows the wording rules', async (name, input) => {
+    const text = renderTerminalReview(input)
+    expect(lintReviewText(text, 'terminal')).toEqual([])
+    expect(Math.max(...text.split('\n').filter(line => !line.includes('https://')).map(line => line.length))).toBeLessThanOrEqual(80)
+    await expect(text).toMatchFileSnapshot(`./fixtures/terminal/${name}.txt`)
+  })
+
+  it('cannot be tricked into moving the cursor or hiding text', () => {
+    const evil = { ...problem, summary: 'Hidden \u001B[2J\u001B[1A text', proof: 'a\rb', quote: '\u001B[8msecret', path: 'src/\u001B[0m.ts' }
+    const text = renderTerminalReview({ report: { ...empty, problems: [evil], notes: [evil] }, target: { kind: 'edits' } })
+    expect(text.includes('\u001B') || text.includes('\r')).toBe(false)
+  })
+
+  it('colours only the first line, and only when asked', () => {
+    const input = { report: { ...empty }, target: { kind: 'edits' as const } }
+    expect(renderTerminalReview(input)).not.toContain('\u001B')
+    expect(renderTerminalReview({ ...input, color: true }).split('\n')[0]).toBe('\u001B[1;32mNo problems found.\u001B[0m')
   })
 })

@@ -1,5 +1,6 @@
-import type { NotReviewed, ReviewLabel, ReviewReport } from '../../src/core/render.ts'
+import type { NotReviewed, ReportedFinding, ReviewLabel, ReviewReport } from '../../src/core/render.ts'
 import type { StoredProblem } from '../../src/core/result.ts'
+import type { TerminalReview } from '../../src/core/terminal.ts'
 import type { ReviewFindingProposal } from '../../src/protocol.ts'
 import { agentName, renderNotReviewed, renderReview, renderReviewLabel } from '../../src/core/render.ts'
 
@@ -58,6 +59,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'clean': [{ ...none, files: 10, headSha: 'bcba0f8352e52ef1e259e0d98357973255eca457', change: 'A clean patch release now gets a lighter label than a script change. The merge rules stay the same.' }, { runUrl: run(49688425968) }],
   'clean-workflow': [gate, { agent: 'Antigravity', runUrl: run(50933044036) }],
   'clean-check-failed': [{ ...gate, checksFailed: true }],
+  'clean-image': [{ ...app, change: 'The App now has a logo.', files: 3, unreadable: ['website/public/logo.png'] }],
   'look': [release, { agent: 'Codex', runUrl: 'https://github.com/harlan-zw/harlan-nuxt/actions/runs/48479500883' }],
   'paid-key': [release, { agent: 'Codex', brand: '' }],
   'one-problem': [{ ...heading, problems: [deploy] }],
@@ -74,7 +76,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'not-checked': [{ ...after, earlier: [old(deploy, 'not checked')], suggestUpdate: true }],
   'notes-only': [{ ...app, notes, earlier: [old(note('The retry has no test', 'src/retry.ts', 4), 'not raised')] }, { agent: 'Codex' }],
   // Samples. No real review showed these yet.
-  'possible': [{ ...gate, possible: [{ ...note('The check may pass when a job is cancelled', '.github/workflows/check.yml', 31), severity: 'high', confidence: 65 }] }],
+  'possible': [{ ...gate, possible: [{ ...note('The check may pass when a job is cancelled', '.github/workflows/check.yml', 31), proof: 'A cancelled job is neither a success nor a failure, and the check looks only for failures.', severity: 'high', confidence: 65 }] }],
   'doubt': [{ ...gate, doubt: 'The repository already has this check in `ci.yml`.' }],
   'partial': [{ ...gate, files: 214, partial: { reason: 'It was too large to read in full', omittedFiles: ['pnpm-lock.yaml', 'dist/action.mjs', 'src/locales/de.json', 'src/locales/fr.json'] } }],
 }
@@ -86,6 +88,29 @@ const pending: Record<string, NotReviewed & { repository?: string, headSha?: str
   'limit': { state: 'limit', plan: 'Claude', resets: '24 December at 23:00 UTC', ...waiting },
   'limit-unknown': { state: 'limit', ...waiting },
   'failed': { state: 'failed', ...waiting },
+}
+
+const edits: ReviewReport = { problems: [], possible: [], notes: [], files: 1 }
+const rows: ReportedFinding = {
+  summary: 'exportRows returns before the rows are written',
+  proof: 'forEach ignores the promises. A caller that closes the file next loses rows.',
+  fix: 'Keep the for...of loop with await, or return Promise.all(rows.map(write)).',
+  quote: '  rows.forEach(async row => write(row))',
+  severity: 'high',
+  confidence: 96,
+  path: 'src/export.ts',
+  line: 2,
+}
+
+export const terminalStates: Record<string, TerminalReview> = {
+  'one-problem': { report: { ...edits, problems: [rows] }, target: { kind: 'edits' } },
+  'clean': { report: edits, target: { kind: 'edits' }, noTest: true },
+  'clean-branch': { report: { ...edits, files: 4 }, target: { kind: 'branch', base: 'main' } },
+  'look': { report: release, target: { kind: 'pull request', number: 267 } },
+  'three-problems': { report: { ...app, problems: [key, rows, { summary: 'Two exports can write the same file', proof: 'Both use one fixed name.', severity: 'high', confidence: 90 }] }, target: { kind: 'pull request', number: 175 }, posted: { url: 'https://github.com/harlan-zw/pulld/pull/175#issuecomment-1', updated: true } },
+  'still-open': { report: { ...after, problems: [{ ...deploy, unconfirmed: true }], earlier: [old(key, 'fixed', after.headSha)] }, target: { kind: 'pull request', number: 193 } },
+  'possible': { report: { ...edits, possible: [{ ...rows, confidence: 65 }], notes: [notes[0]!] }, target: { kind: 'edits' } },
+  'partial': { report: { ...edits, files: 214, partial: { reason: 'It was too large to read in full', omittedFiles: ['pnpm-lock.yaml'] } }, target: { kind: 'branch', base: 'main' } },
 }
 
 export const commentStates: Record<string, string> = {

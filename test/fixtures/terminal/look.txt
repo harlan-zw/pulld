@@ -1,0 +1,6 @@
+Please read .github/workflows/release.yml:77 yourself. No problems found.
+
+It publishes from CI.
+
+Covers all 3 changed files in pull request #267 at 300dad5. Your tests were
+not run.

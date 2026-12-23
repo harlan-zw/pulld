@@ -22,12 +22,21 @@ export interface ReviewReport {
   /** What the pull request does, in the words of the reviewer. */
   change?: string
   files: number
+  /** Changed files that nobody can read as text, such as an image. */
+  unreadable?: readonly string[]
+  /** The reviewer saw the changed lines and not the files around them. */
+  linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
   partial?: { reason: string, omittedFiles?: readonly string[] }
   checksFailed?: boolean
 }
 
-export type ReportedFinding = ReviewFindingProposal & { unconfirmed?: boolean }
+export type ReportedFinding = ReviewFindingProposal & {
+  /** The reviewer could not tell if an earlier problem is gone. */
+  unconfirmed?: boolean
+  /** The changed line itself. */
+  quote?: string
+}
 export type ReviewOutcome = 'clear' | 'look' | 'problems' | 'partial'
 
 export interface ReviewLabel {
@@ -105,16 +114,20 @@ function isNote(problem: StoredProblem): boolean {
   return problem.severity === 'medium' || problem.severity === 'low'
 }
 
-export function describeCoverage(report: ReviewReport, at: string): string {
-  const { files, partial, checksFailed } = report
+/** `at` names the commit or the base. A person's own edits have neither. */
+export function describeCoverage(report: ReviewReport, at?: string): string {
+  const { files, partial, checksFailed, linesOnly, unreadable = [] } = report
   const read = partial
-    ? `Covers part of this change${at}. ${sentence(partial.reason)}`
-    : `Covers ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
-  const left = partial?.omittedFiles ?? []
+    ? `Covers part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
+    : unreadable.length > 0
+      ? `Covers ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
+      : at === undefined ? 'Covers your uncommitted changes.' : `Covers ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
+  const left = [...partial?.omittedFiles ?? [], ...unreadable]
   const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
+    linesOnly && 'It read the changed lines, not the whole files.',
     checksFailed && 'A check failed on this commit.',
     'Your tests were not run.',
   ].filter(Boolean).join(' ')
@@ -167,7 +180,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
-      ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}** The reviewer could not confirm this.${location(report, finding)}`)),
+      ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.suggestUpdate && UPDATE_HINT,
       readLine,
