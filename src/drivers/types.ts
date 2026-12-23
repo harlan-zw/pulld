@@ -62,6 +62,8 @@ export interface DriverRunContext {
 
 export interface DriverTurnResult {
   sessionId?: string
+  /** An earlier message held review data that was cut off or malformed. */
+  unreadReviewData?: boolean
   proposals: SafeOutputProposal[]
   finalText: string
   usage?: Usage

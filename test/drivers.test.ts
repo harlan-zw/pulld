@@ -1079,6 +1079,64 @@ describe('completed review messages', () => {
   })
 })
 
+describe('a finished review beside other text', () => {
+  const finding = { summary: 'Fee is charged twice', proof: 'Two calls.', severity: 'high', confidence: 90 }
+  const block = (findings: unknown[], event = 'APPROVE') =>
+    `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
+  const notice = expect.objectContaining({ summary: 'Part of this review could not be read' })
+
+  async function read(finalText: string, earlier: string[] = []) {
+    const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
+    const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }) })
+    return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+  }
+
+  const prose = [
+    'Checked `run({ ctx })`.',
+    // eslint-disable-next-line no-template-curly-in-string
+    'The mount uses `${loginFile}`.',
+    'No REQUEST_CHANGES needed.',
+    'It calls `emit({ value, event })`, then `if (a) { return }`.',
+    'An open brace { never ends.',
+    'The API returns {"title":"New plans"}.',
+  ]
+
+  it.each(prose)('shows the review and nothing else: %s', async (text) => {
+    for (const answer of [`${text}\n${block([finding])}`, `${block([finding])}\n${text}`]) {
+      expect(await read(answer)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+      expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
+    }
+  })
+
+  it.each([
+    ['a later block that was cut off', `${block([finding])}\n${block([finding, finding]).slice(0, -40)}`],
+    ['a later block that is not valid', `${block([finding])}\n${block([{ summary: 'No proof' }])}`],
+    ['a loose score', `${block([finding])}\n{"value":0}`],
+    ['a key from an unfinished verdict', `"event":"REQUEST_\n${block([finding])}`],
+  ])('shows a finished review, says that a part is missing, and approves nothing: %s', async (_name, answer) => {
+    const merge = { type: 'enable_auto_merge', prNumber: 42 }
+    const result = await read(answer.replace(']}\n```', `,${JSON.stringify(merge)}]}\n\`\`\``))
+    expect(result).toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', body: 'Part of this review could not be read. Run the review again.', findings: [finding, notice] } } })
+    if (result._tag === 'Ok')
+      expect(result.value.proposals).toEqual([result.value.review])
+  })
+
+  it('says that a part is missing when an earlier message was cut off', async () => {
+    expect(await read(block([]), [block([finding], 'REQUEST_CHANGES').slice(0, -30)]))
+      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', findings: [notice] } } })
+  })
+
+  it.each([
+    ['the only review was cut off', block([finding]).slice(0, -30)],
+    ['the only review was cut off after prose', `Checked \`run({ ctx })\`.\n${block([finding]).slice(0, -30)}`],
+    ['two finished reviews disagree', `${block([])}\n${block([finding], 'REQUEST_CHANGES')}`],
+    ['a finished finding sits outside the review', `${block([])}\n${JSON.stringify(finding)}`],
+  ])('refuses an answer when %s', async (_name, answer) => {
+    expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })
+  })
+})
+
 describe('codex driver', () => {
   it('points sandbox authentication failures to the configured key instead of host login', async () => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stderr: '401 Unauthorized: invalid_api_key' }])
