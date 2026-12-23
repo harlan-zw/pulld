@@ -1908,13 +1908,16 @@ async function projectHostPaths(
   }
 }
 
+/** A private place for the guard's Node.js. It is a mount, so a job cannot move or replace it or a folder above it. */
+const BWRAP_GUARD_NODE_PATH = '/run/pulld-guard-node'
+
 /** An upgrade can remove the Node.js file while the daemon runs. Then the guard uses `node` on PATH. */
-function findRunningNode(): string {
+function findRunningNode(): string | undefined {
   try {
     return realpathSync(process.execPath)
   }
   catch {
-    return 'node'
+    return undefined
   }
 }
 
@@ -2098,8 +2101,10 @@ export async function prepareJobSandbox(
     await chmod(mcpConfigPath, 0o600)
 
     // The guard must run even when `node` on PATH is missing or broken. A Docker image brings its own.
-    const guardNodePath = effectiveBackend === 'docker' ? 'node' : findRunningNode()
-    const guardNodeMounts = guardNodePath === 'node' ? [] : [guardNodePath]
+    const runningNode = effectiveBackend === 'docker' ? undefined : findRunningNode()
+    const guardNodePath = effectiveBackend === 'docker'
+      ? 'node'
+      : effectiveBackend === 'bwrap' && runningNode ? BWRAP_GUARD_NODE_PATH : runningNode
     let wrapCommand: DriverSandboxPaths['wrapCommand']
     if (effectiveBackend === 'bwrap') {
       wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
@@ -2108,7 +2113,7 @@ export async function prepareJobSandbox(
           agentConfigDir,
           sessionDir,
           trustTier: options.job.trustTier,
-          extraRoBinds: guardNodeMounts.map(host => ({ host })),
+          ...(runningNode ? { extraRoBinds: [{ host: runningNode, guest: BWRAP_GUARD_NODE_PATH }] } : {}),
         }, command, args, env)
     }
     else if (effectiveBackend === 'seatbelt') {
@@ -2127,7 +2132,7 @@ export async function prepareJobSandbox(
         tmpDir: jobTmpDir,
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
-        extraRoPaths: guardNodeMounts,
+        ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
@@ -2171,7 +2176,7 @@ export async function prepareJobSandbox(
       sessionDir,
       ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
-      guardNodePath,
+      ...(guardNodePath ? { guardNodePath } : {}),
       mcpConfigPath,
       mcps,
       ...(wrapCommand ? { wrapCommand } : {}),

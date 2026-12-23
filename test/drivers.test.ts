@@ -861,6 +861,7 @@ describe('claude driver', () => {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
         guardScriptPath: '/tmp/guard.mjs',
+        guardNodePath: '/opt/node',
         mcpConfigPath: '/tmp/should-not-use-when-untrusted.json',
         mcps: { site: { command: 'node', args: ['mcp.js'] } },
       },
@@ -909,7 +910,7 @@ describe('claude driver', () => {
       hooks: { PreToolUse: Array<{ matcher: string, hooks: Array<{ type: string, command: string }> }> }
     }
     expect(settings.hooks.PreToolUse[0]?.matcher).toBe('Read|Grep|Glob|Edit|Write')
-    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('node /tmp/guard.mjs')
+    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('/opt/node /tmp/guard.mjs')
 
     const resumeResult = await driver.resume(ctx, 'claude-sess-1', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
@@ -976,7 +977,16 @@ describe('claude driver', () => {
 
       // Some installs of Node.js need libraries beside them. Then a working `node` on PATH runs the guard.
       expect((await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, oddFolder))._tag).toBe('Ok')
-      expect(await readFile(started, 'utf8')).toContain(`"command":"node ${guardScriptPath}"`)
+      expect(await readFile(started, 'utf8')).toContain(JSON.stringify(`'${join(oddFolder, 'node').replaceAll('\'', '\'\\\'\'')}' ${guardScriptPath}`))
+
+      // The hook runs in the reviewed repository, so a relative PATH entry must not pick a program from it.
+      await mkdir(join(workspaceDir, 'bin'))
+      for (const file of ['node', 'bin/node'])
+        await writeFile(join(workspaceDir, file), '#!/bin/sh\necho "Blocked path outside workspace: /pulld-guard-check" >&2\nexit 2\n', { mode: 0o755 })
+      await rm(started)
+      for (const path of ['', './bin:', 'bin'])
+        expect(await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, `${dir}/none:${path}:${dir}`)).toMatchObject({ _tag: 'Err' })
+      expect(existsSync(started)).toBe(false)
       expect(await run({ guardScriptPath: openGuard, guardNodePath: join(dir, 'missing-node') }, oddFolder)).toMatchObject({ _tag: 'Err' })
     }
     finally {

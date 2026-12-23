@@ -3,6 +3,8 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
@@ -87,6 +89,11 @@ export async function checkPathGuard(
   })
 }
 
+/** The hook runs in the reviewed repository, so a relative PATH entry could pick a program from it. */
+function findNodeOnPath(path = ''): string | undefined {
+  return path.split(delimiter).filter(isAbsolute).map(folder => join(folder, 'node')).find(existsSync)
+}
+
 /** Picks a command that runs the guard. Some installs of Node.js work only through `node` on PATH. */
 async function findGuardCommand(
   guardScriptPath: string,
@@ -95,14 +102,17 @@ async function findGuardCommand(
   check: typeof checkPathGuard,
 ): Promise<Result<string, TaskFailure>> {
   const failures: string[] = []
-  for (const node of new Set([ctx.sandbox.guardNodePath ?? 'node', 'node'])) {
+  const { guardNodePath } = ctx.sandbox
+  // A Docker image names its own `node`. The PATH of this machine says nothing about it.
+  const nodes = guardNodePath === 'node' ? [guardNodePath] : [guardNodePath, findNodeOnPath(env.PATH)].filter(node => node !== undefined)
+  for (const node of new Set(nodes)) {
     const command = formatGuardCommand(guardScriptPath, node)
     const checked = await check(command, ctx.sandbox, env)
     if (checked._tag === 'Ok')
       return ok(command)
     failures.push(checked.error.message)
   }
-  return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ')}` })
+  return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
 }
 
 function buildGuardSettingsJson(guardCommand: string): string {

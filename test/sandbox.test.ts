@@ -2,7 +2,7 @@ import type { DaemonProfile } from '../src/profile.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -697,9 +697,11 @@ describe('prepareJobSandbox', () => {
     process.execPath = join(homedir(), 'removed-node')
     const result = await prepareJobSandbox({ job: makeJob({ backend: 'codex' }), profile: DEFAULT_DAEMON_PROFILE, bwrapAvailable: true })
       .finally(() => { process.execPath = execPath })
-    expect(result).toMatchObject({ _tag: 'Ok', value: { paths: { guardNodePath: 'node' } } })
-    if (result._tag === 'Ok')
+    expect(result._tag).toBe('Ok')
+    if (result._tag === 'Ok') {
+      expect(result.value.paths.guardNodePath).toBeUndefined()
       await result.value.cleanup()
+    }
   })
 
   it('unpacks tarball, strips hostile agent configs & git hooks, projects permitted rules, and enforces untrusted MCP empty set', async () => {
@@ -782,8 +784,9 @@ describe('prepareJobSandbox', () => {
       const wrapped = paths.wrapCommand!('claude', ['--version'], { PATH: '/usr/bin' })
       expect(wrapped.command).toBe('bwrap')
       expect(wrapped.args).toContain(workspaceDir)
-      // The guard's own Node.js is mounted, so it does not depend on `node` on PATH.
-      expect(wrapped.args).toContain(paths.guardNodePath)
+      // The guard's own Node.js has a private place, so no folder above it can be moved or replaced.
+      expect(paths.guardNodePath).toBe('/run/pulld-guard-node')
+      expect(wrapped.args.join(' ')).toContain(`--ro-bind ${realpathSync(process.execPath)} /run/pulld-guard-node`)
 
       await cleanup()
       expect(existsSync(workspaceDir)).toBe(false)
