@@ -10,7 +10,7 @@ import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODE_REVIEW_COMMAND, readCodeReview } from './claude-code-review.ts'
-import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
+import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -350,7 +350,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
-          limitConfirmed = true
+          limitConfirmed = !isMinuteLimit(JSON.stringify(parsed.message.content))
           errorLines.push('Claude rate limit')
           return
         }

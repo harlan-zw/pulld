@@ -17,7 +17,7 @@ import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitS
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
-import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
 vi.mock('cloudflare:workers', () => {
@@ -4504,6 +4504,66 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟠 Required checks failed' }),
     })
+  })
+
+  it.each([false, true])('gitHub App review with an unchecked earlier blocker (%s) is never ready', async (blockedBefore) => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const webhookSecret = 'whsec-unchecked'
+    const head = '5'.repeat(40)
+    const merge = '6'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const repo = { full_name: 'harlan-zw/pulld', default_branch: 'main' }
+    const pull = { number: 114, state: 'open', draft: false, changed_files: 1, base: { ref: 'main', sha: baseSha, repo }, head: { sha: head, repo }, merge_commit_sha: merge, labels: [] }
+    const earlier = renderCanonicalReviewComment({ repository: repo.full_name, prNumber: 114, headSha: '1'.repeat(40), baseRef: 'main', reviewedBaseSha: baseSha, findings: [{ summary: 'Fees are charged twice', proof: 'Two calls.', severity: 'high', confidence: 95, path: 'README.md', line: 1 }] })
+    let overview = ''
+    let check: unknown
+    const labels: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const { pathname } = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      const path = pathname.replace('/repos/harlan-zw/pulld', '')
+      if (path.endsWith('/installations/999/access_tokens'))
+        return Response.json({ token: 'ghs_unchecked', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' }, repositories: [{ full_name: repo.full_name }] }, { status: 201 })
+      if ((method === 'PATCH' && path === '/issues/comments/11401') || (method === 'POST' && path === '/issues/114/comments'))
+        overview = body.body
+      if (method === 'PATCH' && path === '/check-runs/114001')
+        check = body
+      if (method === 'POST' && path === '/issues/114/labels')
+        labels.push(...body.labels)
+      return Response.json(({
+        '/app': { id: 12345, slug: 'pulld-app' },
+        '/installation': { id: 999 },
+        '/graphql': { data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } }, f7: { text: 'preset: balanced\n', byteSize: 17, isBinary: false } } } },
+        '/pulls/114': pull,
+        [`/compare/${baseSha}...${head}`]: { files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+doc' }] },
+        '/rules/branches/main': [],
+        '/branches/main': { protection: { required_status_checks: { contexts: ['ci'] } } },
+        [`/commits/${head}/check-runs`]: { total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] },
+        [`/commits/${merge}/check-runs`]: { total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] },
+        [`/commits/${head}/status`]: { statuses: [] },
+        [`/commits/${merge}/status`]: { statuses: [] },
+        '/check-runs': { id: 114001 },
+        '/issues/114/comments': blockedBefore && method === 'GET' ? [{ id: 11401, user: { login: 'pulld-app[bot]' }, body: overview || earlier }] : method === 'GET' ? [] : { id: 11401 },
+      } as Record<string, unknown>)[path] ?? {})
+    })
+    const h = await createDoHarness({ PULLD_WEBHOOK_SECRET: webhookSecret, PULLD_APP_ID: '12345', PULLD_APP_PRIVATE_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() })
+    const daemon = await h.connectDaemon({ daemonId: 'daemon-unchecked', maxConcurrency: 1, drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const event = JSON.stringify({ action: 'opened', installation: { id: 999 }, repository: repo, sender: { login: 'harlan-zw', type: 'User' }, pull_request: pull })
+    expect((await h.fetch('/webhooks/github', { method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-github-delivery': 'deliv-unchecked', 'x-hub-signature-256': await signGitHubWebhookPayload(event, webhookSecret) }, body: event })).status).toBe(202)
+    await h.flushWaitUntil('default')
+    const job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')!.job
+    for (const item of [
+      { type: 'job.claimed', daemonId: 'daemon-unchecked', backend: 'claude' },
+      { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 114, event: 'APPROVE', body: 'ok', comments: [], findings: [], worth: 3, visionFit: 'Aligned', scopeFit: 'Focused' } },
+      { type: 'job.completed', status: 'succeeded' },
+    ] as const)
+      await daemon.send({ _tag: 'DaemonEvent', jobId: job.id, event: item })
+    await h.flushWaitUntil('default')
+
+    expect(readReviewResult(overview)?.result).toBe(blockedBefore ? 'review' : 'ready')
+    expect(labels.includes('pulld:ready')).toBe(!blockedBefore)
+    expect(check).toMatchObject({ conclusion: blockedBefore ? 'neutral' : 'success', output: expect.objectContaining({ title: blockedBefore ? '🟡 Human review required (earlier problem not checked)' : '🟢 Review complete' }) })
   })
 
   it('round 6 (3): enforces tenant rate limits and fallback budgets across all pools via owner-scoped quota DO', async () => {

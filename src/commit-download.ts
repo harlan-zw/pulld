@@ -4,6 +4,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
+import { withExplicitGitFolders } from './git-folders.ts'
 import { err, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -44,7 +45,7 @@ async function downloadedBytes(gitDir: string): Promise<number> {
 
 /** Reads a commit from the person's own checkout, when it is there in full. Git only reads. */
 export async function findCommitInCheckout(cwd: string, sha: string): Promise<CommitSource | undefined> {
-  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' }
+  const env = { ...withExplicitGitFolders(process.env), GIT_NO_REPLACE_OBJECTS: '1' }
   const git = (...args: string[]) => execFileAsync('git', args, { cwd, env }).then(() => true, () => false)
   // A partial clone would download the missing files into the checkout.
   if (await git('config', '--get-regexp', String.raw`^(extensions\.partialclone|remote\..*\.promisor)$`))

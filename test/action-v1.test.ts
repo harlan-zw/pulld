@@ -20,6 +20,7 @@ import {
   formatDismissedMarker,
   formatOverviewMarker,
   formatTriageMarker,
+  readReviewResult,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
   renderWorkingStatusComment,
@@ -5128,6 +5129,8 @@ describe('pulld action v1', () => {
       files: Array<Record<string, unknown>>
       gqlMode: 'ok' | 'forbidden'
       proposals: SafeOutputProposal[]
+      /** Our comment from an earlier review. */
+      earlier?: string
     }) => {
       const postedComments: string[] = []
       const patchedComments: string[] = []
@@ -5165,7 +5168,7 @@ describe('pulld action v1', () => {
           return new Response(JSON.stringify(
             postedComments.length > 0
               ? [{ id: 7001, body: postedComments.at(-1), user: { login: 'github-actions[bot]' } }]
-              : [],
+              : scenario.earlier ? [{ id: 7001, body: patchedComments.at(-1) ?? scenario.earlier, user: { login: 'github-actions[bot]' } }] : [],
           ), { status: 200 })
         }
         if (method === 'GET' && url.includes('/pulls/70/comments'))
@@ -5275,6 +5278,21 @@ describe('pulld action v1', () => {
       expect(gqlOkRun.res.value.published.map(p => p.type)).toEqual(['post_review', 'enable_auto_merge'])
     expect(gqlOkRun.gqlAutoMergeCalls).toBe(1)
     expect(gqlOkRun.patchedComments.at(-1)).toContain('🟢 **Ready** · auto-merge · V60')
+
+    // 4. The same change does not merge by itself while an earlier blocker is unchecked. An answer lets it.
+    const blocker = { summary: 'Fees are charged twice', proof: 'Two calls.', severity: 'high' as const, confidence: 95, path: 'src/util.ts', line: 3 }
+    const earlier = renderCanonicalReviewComment({ repository: 'harlan-zw/pulld', prNumber: 70, headSha: '1'.repeat(40), baseRef: 'main', findings: [blocker] })
+    const silentRun = await runScenario({ files: containedFiles, gqlMode: 'ok', proposals: cleanProposals, earlier })
+    expect(silentRun.gqlAutoMergeCalls).toBe(0)
+    expect(silentRun.logs.join('\n')).toContain('An earlier problem was not checked on this commit.')
+    expect(readReviewResult(silentRun.patchedComments.at(-1)!)).toMatchObject({ result: 'review', flag: 'earlier problem not checked' })
+    const [cleanReview, ...rest] = cleanProposals
+    const answeredRun = await runScenario({ files: containedFiles, gqlMode: 'ok', earlier, proposals: [{ ...cleanReview, priorChecks: [{ id: findingFingerprint(blocker), answer: 'gone' }] } as SafeOutputProposal, ...rest] })
+    expect(answeredRun.gqlAutoMergeCalls).toBe(1)
+    // A second pass that still sees it stops the merge again.
+    const carefulRun = await runScenario({ files: containedFiles, gqlMode: 'ok', earlier, proposals: [cleanReview!, { ...cleanReview, priorChecks: [{ id: findingFingerprint(blocker), answer: 'still there' }] } as SafeOutputProposal, ...rest] })
+    expect(carefulRun.gqlAutoMergeCalls).toBe(0)
+    expect(readReviewResult(carefulRun.patchedComments.at(-1)!)?.result).toBe('blocked')
   })
 
   it('forces draft: true and prepends warning on propose_patch when issue-to-PR drift guard triggers DemoteToSpec', async () => {
