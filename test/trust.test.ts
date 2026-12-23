@@ -1,10 +1,13 @@
 import type { ProviderAccess, ReviewedChange, ReviewMachine, TrustedPerson } from '../src/trust.ts'
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runLocalReview } from '../src/index.ts'
+import { DEFAULT_DAEMON_PROFILE, mergeDaemonProfile } from '../src/profile.ts'
+import { readPullRequestChange, readReviewMachine } from '../src/trust-facts.ts'
 import { decideProviderAccess } from '../src/trust.ts'
 
 const ME = 1
@@ -14,7 +17,8 @@ const MARIA = 4
 
 const person: TrustedPerson = { id: ME, mineIds: [AGENT], mineOnPublicRepos: false, allowKeyFor: [], profilePath: '/home/ana/.config/pulld/profile.yaml' }
 const machine: ReviewMachine = { sandbox: 'bwrap', ci: false, root: false }
-const ownBranch: ReviewedChange = { _tag: 'LocalChange', branch: 'feat/export', remote: 'origin', mergeRef: 'refs/heads/feat/export', fetchedFromPullRequest: false }
+const ownEdits: ReviewedChange = { _tag: 'LocalChange' }
+const unknownBranch: ReviewedChange = { _tag: 'LocalChange', unknownCommit: { sha: 'c'.repeat(40), tip: 'd'.repeat(40) } }
 
 function pullRequest(id: number, options: { bot?: boolean, fork?: boolean, publicRepo?: boolean } = {}): ReviewedChange {
   return {
@@ -38,9 +42,8 @@ const localOnly = { planLogin: false, apiKey: false, localModel: true }
 
 describe('which login may review a change', () => {
   it.each<[string, ReviewedChange, ReturnType<typeof allowed>]>([
-    ['your own edits', ownBranch, everything],
-    ['your own edits on a branch you never pushed', { _tag: 'LocalChange', branch: 'new', fetchedFromPullRequest: false }, everything],
-    ['your own edits on a branch that follows a local one', { _tag: 'LocalChange', branch: 'new', remote: '.', mergeRef: 'refs/heads/main', fetchedFromPullRequest: false }, everything],
+    ['your own edits', ownEdits, everything],
+    ['a local branch with a commit from somewhere else', unknownBranch, localOnly],
     ['your pull request', pullRequest(ME), everything],
     ['your pull request on a public repo', pullRequest(ME, { publicRepo: true }), everything],
     ['a pull request from an account in your "mine" list', pullRequest(AGENT, { bot: true }), everything],
@@ -50,10 +53,6 @@ describe('which login may review a change', () => {
     ['your own fork', pullRequest(ME, { fork: true }), localOnly],
     ['a fork from an account in your "mine" list', pullRequest(AGENT, { fork: true }), localOnly],
     ['a pull request with no known author', { _tag: 'PullRequest', fork: false, publicRepo: false }, localOnly],
-    ['a branch that follows a pull request ref', { ...ownBranch, mergeRef: 'refs/pull/12/head' }, localOnly],
-    ['a branch that follows another remote', { ...ownBranch, remote: 'https://github.com/stranger/app.git' }, localOnly],
-    ['a branch fetched from a pull request', { ...ownBranch, fetchedFromPullRequest: true }, localOnly],
-    ['a commit that is not on a branch', { _tag: 'LocalChange', fetchedFromPullRequest: false }, localOnly],
   ])('%s', (_name, change, expected) => {
     expect(allowed(decideProviderAccess({ change, person, machine }))).toEqual(expected)
   })
@@ -72,7 +71,7 @@ describe('which login may review a change', () => {
     ['forks', pullRequest(MARIA, { fork: true })],
   ] as const)('uses an API key for %s only after you turn it on', (scope, change) => {
     const off = decideProviderAccess({ change, person, machine })
-    expect(off.apiKey).toMatchObject({ _tag: 'Refused', reason: expect.stringContaining(`allowKeyFor: [${scope}]`) })
+    expect(off.apiKey).toMatchObject({ _tag: 'Refused', setting: expect.stringContaining(`allowKeyFor: [${scope}]`) })
     const on = decideProviderAccess({ change, person: { ...person, allowKeyFor: [scope] }, machine })
     expect(allowed(on)).toEqual({ planLogin: false, apiKey: true, localModel: true })
     const others = (['teammates', 'bots', 'forks'] as const).filter(name => name !== scope)
@@ -85,16 +84,19 @@ describe('which login may review a change', () => {
     ['a Mac sandbox', { sandbox: 'seatbelt' }, 'Linux'],
     ['Docker', { sandbox: 'docker' }, 'Linux'],
   ])('keeps your login out of %s', (_name, override, reason) => {
-    for (const change of [ownBranch, pullRequest(ME)]) {
+    for (const change of [ownEdits, pullRequest(ME)]) {
       const access = decideProviderAccess({ change, person, machine: { ...machine, ...override } })
       expect(allowed(access)).toEqual({ planLogin: false, apiKey: true, localModel: true })
       expect(access.planLogin).toMatchObject({ reason: expect.stringContaining(reason) })
     }
   })
 
-  it('without a sandbox, uses your login only for your own edits', () => {
+  it('without a sandbox, spends nothing on a change that is not yours', () => {
     const open: ReviewMachine = { ...machine, sandbox: 'none' }
-    expect(allowed(decideProviderAccess({ change: ownBranch, person, machine: open }))).toEqual(everything)
+    const generous = { ...person, allowKeyFor: ['teammates', 'bots', 'forks'] as const }
+    for (const change of [unknownBranch, pullRequest(MARIA), pullRequest(RENOVATE, { bot: true })])
+      expect(allowed(decideProviderAccess({ change, person: generous, machine: open }))).toEqual(localOnly)
+    expect(allowed(decideProviderAccess({ change: ownEdits, person, machine: open }))).toEqual(everything)
     expect(allowed(decideProviderAccess({ change: pullRequest(ME), person, machine: open }))).toEqual({ planLogin: false, apiKey: true, localModel: true })
     // A fork can be hostile, so nothing reviews one without a sandbox.
     expect(allowed(decideProviderAccess({ change: pullRequest(MARIA, { fork: true }), person: { ...person, allowKeyFor: ['forks'] }, machine: open })))
@@ -201,52 +203,104 @@ describe('a pull request review asks before it spends a credential', () => {
   })
 })
 
-describe('a local review asks whose branch it is', () => {
-  /** A checkout with uncommitted edits, and an `origin` that offers pull request 12. */
-  async function checkout() {
-    const model = await paidModel(1)
-    const cwd = join(model.home, 'app')
-    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', ...args], { cwd: model.home, stdio: 'pipe' })
-    git('init', '-q', '-b', 'main', cwd)
-    const inRepo = (...args: string[]) => git('-C', cwd, ...args)
-    await writeFile(join(cwd, 'README.md'), 'a\n')
-    inRepo('add', '.')
-    inRepo('commit', '-qm', 'init')
-    git('clone', '-q', '--bare', cwd, join(model.home, 'origin.git'))
-    inRepo('remote', 'add', 'origin', join(model.home, 'origin.git'))
-    inRepo('commit', '-q', '--allow-empty', '-m', 'their work')
-    inRepo('push', '-q', 'origin', 'main:refs/pull/12/head')
-    inRepo('reset', '-q', '--hard', 'HEAD~1')
-    const review = async () => {
-      await writeFile(join(cwd, 'README.md'), 'b\n')
-      return runLocalReview({ baseRef: 'main', cwd, env: { ...process.env, ...model.env, PATH: process.env.PATH }, profilePath: model.profilePath, bwrapAvailable: true })
-    }
-    return { ...model, git: inRepo, review }
+/** A checkout with uncommitted edits, and an `origin` that offers pull request 12. */
+async function checkout() {
+  const model = await paidModel(1)
+  const cwd = join(model.home, 'app')
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', ...args], { cwd: model.home, stdio: 'pipe' })
+  git('init', '-q', '-b', 'main', cwd)
+  const inRepo = (...args: string[]) => git('-C', cwd, ...args)
+  await writeFile(join(cwd, 'README.md'), 'a\n')
+  inRepo('add', '.')
+  inRepo('commit', '-qm', 'init')
+  git('clone', '-q', '--bare', cwd, join(model.home, 'origin.git'))
+  inRepo('remote', 'add', 'origin', join(model.home, 'origin.git'))
+  git('clone', '-q', join(model.home, 'origin.git'), 'stranger')
+  git('-C', join(model.home, 'stranger'), 'commit', '-q', '--allow-empty', '-m', 'their work')
+  git('-C', join(model.home, 'stranger'), 'push', '-q', 'origin', 'main:refs/pull/12/head')
+  const review = async () => {
+    await writeFile(join(cwd, 'README.md'), 'b\n')
+    return runLocalReview({ baseRef: 'main', cwd, env: { ...process.env, ...model.env, PATH: process.env.PATH }, profilePath: model.profilePath, bwrapAvailable: true })
   }
+  return { ...model, cwd, git: inRepo, review }
+}
 
-  it.each<[string, string[][]]>([
-    ['fetched from a pull request by name', [['fetch', '-q', 'origin', 'pull/12/head:pr-12'], ['switch', '-q', 'pr-12']]],
-    ['made from a fetched pull request', [['fetch', '-q', 'origin', 'pull/12/head'], ['switch', '-q', '-c', 'pr-12', 'FETCH_HEAD']]],
-    ['that follows a pull request', [['switch', '-q', '-c', 'x'], ['config', 'branch.x.remote', 'origin'], ['config', 'branch.x.merge', 'refs/pull/12/head']]],
-    ['that follows a fork', [['switch', '-q', '-c', 'x'], ['config', 'branch.x.remote', 'https://github.com/maria/app.git'], ['config', 'branch.x.merge', 'refs/heads/x']]],
-    ['moved onto a fetched pull request', [['switch', '-q', '-c', 'x'], ['fetch', '-q', 'origin', 'pull/12/head'], ['reset', '-q', '--hard', 'FETCH_HEAD']]],
-    ['that is only a detached commit', [['switch', '-q', '--detach']]],
-  ])('refuses a branch %s, until you say it is yours', async (_name, commands) => {
+describe('a local review asks whose branch it is', () => {
+  it('refuses a pull request that you checked out, until you say it is yours', async () => {
     const { git, review, calls } = await checkout()
-    for (const command of commands)
-      git(...command)
-    expect(await review()).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('git switch -c my-change') } })
+    git('fetch', '-q', 'origin', 'pull/12/head:pr-12')
+    git('switch', '-q', 'pr-12')
+    const refused = await review()
+    const command = refused._tag === 'Err' ? /git (config --add pulldemon\.mine [0-9a-f]{40})/.exec(refused.error.message)?.[1] : undefined
+    expect(command).toBeDefined()
     expect(calls).toEqual([])
 
-    git('switch', '-q', '-c', 'my-change')
+    git(...command!.split(' '))
     expect((await review())._tag).toBe('Ok')
   })
 
-  it('ignores commit messages that only mention a pull request', async () => {
+  it('reviews your own branch', async () => {
     const { git, review } = await checkout()
     git('switch', '-q', '-c', 'mine')
     git('commit', '-q', '--allow-empty', '-m', 'fix: read FETCH_HEAD and pull/12/head')
-    git('commit', '-q', '--allow-empty', '--amend', '-m', 'fix: read pull/12/head')
     expect((await review())._tag).toBe('Ok')
+  })
+})
+
+describe('without the sandbox', () => {
+  it('never spends a login or a key on a pull request that you checked out', async () => {
+    const { git, home, cwd } = await checkout()
+    git('fetch', '-q', 'origin', 'pull/12/head:pr-12')
+    git('switch', '-q', 'pr-12')
+    await writeFile(join(cwd, 'README.md'), 'b\n')
+    await writeFile(join(home, 'codex'), `#!/bin/sh\ntouch ${join(home, 'started')}\n`, { mode: 0o755 })
+    const env = { HOME: home, PATH: `${home}:/usr/bin:/bin`, CODEX_API_KEY: 'test-key' }
+    const profile = { ...DEFAULT_DAEMON_PROFILE, allowKeyFor: ['forks' as const] }
+    const review = await runLocalReview({ baseRef: 'main', driver: 'codex', cwd, env, profile, unsafeNoSandbox: true })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('only your own changes') } })
+    expect(existsSync(join(home, 'started'))).toBe(false)
+  })
+
+  it.each([
+    ['codex', 'OPENAI_API_KEY'],
+    ['opencode', 'OPENAI_API_KEY'],
+  ] as const)('counts %s with %s as a login, because it can prefer a stored login', async (driver, key) => {
+    const { env, home, profilePath } = await paidModel(12)
+    const own = { author: { id: ME, login: 'ana', type: 'User' } }
+    const review = await runLocalReview({ prNumber: 12, driver, cwd: home, env: { ...env, [key]: 'test-key' }, profilePath, unsafeNoSandbox: true, exec: github(own) })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('without --unsafe-no-sandbox') } })
+  })
+})
+
+describe('the facts that the gate reads', () => {
+  it.each([
+    ['CI', { CI: 'true' }, { ci: true }],
+    ['a CI value of 1', { CI: '1' }, { ci: true }],
+    ['GitHub Actions', { GITHUB_ACTIONS: 'true' }, { ci: true }],
+    ['a CI value that means no', { CI: 'false' }, { ci: false }],
+    ['your own machine', {}, { ci: false }],
+  ])('notices %s', (_name, env, expected) => {
+    expect(readReviewMachine(env, 'bwrap')).toMatchObject(expected)
+  })
+
+  it('notices root', () => {
+    const getuid = vi.spyOn(process, 'getuid')
+    expect(readReviewMachine({}, 'bwrap').root).toBe(false)
+    getuid.mockReturnValue(0)
+    expect(readReviewMachine({}, 'bwrap').root).toBe(true)
+  })
+
+  it('assumes a fork and a public repo when GitHub leaves out the facts', () => {
+    const user = { id: ME, login: 'ana', type: 'User' }
+    expect(readPullRequestChange({ user, base: {}, head: {} })).toMatchObject({ fork: true, publicRepo: true })
+    expect(readPullRequestChange({ user, base: { repo: { full_name: 'acme/app' } }, head: { repo: { full_name: 'Acme/App' } } })).toMatchObject({ fork: false, publicRepo: true })
+    expect(readPullRequestChange(null)).toMatchObject({ fork: true, publicRepo: true })
+  })
+
+  it('never takes trust settings from an override, which a plugin can supply', () => {
+    const merged = mergeDaemonProfile({ ...DEFAULT_DAEMON_PROFILE, mine: ['ana-agent'] }, { mine: ['maria'], mineOnPublicRepos: true, allowKeyFor: ['forks'] })
+    expect(merged.mine).toEqual(['ana-agent'])
+    expect(merged.mineOnPublicRepos).toBeUndefined()
+    expect(merged.allowKeyFor).toBeUndefined()
   })
 })
