@@ -1122,6 +1122,7 @@ describe('cli onboard command', () => {
         env: {},
         platform: 'linux',
         probeSandbox: () => false,
+        explainSandbox: () => ({ detail: 'Bubblewrap is installed, but something blocks it.', command: 'fix it' }),
         stdout: () => {},
         stderr: (chunk) => {
           errOut += chunk
@@ -1129,7 +1130,8 @@ describe('cli onboard command', () => {
       },
     )
     expect(failCode).toBe(1)
-    expect(errOut).toContain('No OS sandbox is available. Run "pulldemon doctor"')
+    // Bubblewrap can be there and still not start, so the daemon says what really failed.
+    expect(errOut).toContain('The daemon did not start. Bubblewrap is installed, but something blocks it.\n\nRun this, then try again:\n  fix it')
     expect(errOut).not.toContain('unsafe')
 
     let dockerErr = ''

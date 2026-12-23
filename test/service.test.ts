@@ -220,7 +220,8 @@ describe('pulld service builders and security invariants', () => {
     expect(unit).toContain('KillSignal=SIGTERM')
     expect(unit).toContain(`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`)
     expect(unit).toContain('Restart=always')
-    expect(unit).toContain('PrivateTmp=yes')
+    // On Ubuntu 24.04 and later this line stops every sandbox that the service starts.
+    expect(unit).not.toContain('PrivateTmp')
 
     // Must NOT wrap in outer bwrap, set PULLD_OUTER_SANDBOX=1, or set NoNewPrivileges=yes (which blocks per-job bwrap)
     expect(unit).not.toContain('/usr/bin/bwrap')

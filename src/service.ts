@@ -752,7 +752,8 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     `TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`,
     'Restart=always',
     'RestartSec=5',
-    'PrivateTmp=yes',
+    // No PrivateTmp: in a user unit it makes a user namespace, and Ubuntu 24.04 and later then block each sandbox that
+    // we start. It gave no private /tmp there. Each job has a private folder, and its own empty /tmp in the sandbox.
     '',
     '[Install]',
     'WantedBy=default.target',

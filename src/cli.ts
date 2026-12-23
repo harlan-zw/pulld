@@ -74,7 +74,7 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
-import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
+import { createLocalReviewDrivers, describeSandbox, ownEditsAccess } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
@@ -87,6 +87,7 @@ import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } f
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createProgressPrinter } from './review-progress.ts'
+import { explainMissingSandbox } from './sandbox-help.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   formatServiceInstallText,
@@ -136,6 +137,7 @@ export interface CliDeps {
   platform?: NodeJS.Platform
   checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
   probeSandbox?: (command: string, args: string[]) => boolean
+  explainSandbox?: typeof explainMissingSandbox
   openUrl?: (url: string) => void
   onAppCreateReady?: (info: AppCreateReadyInfo) => void
   onLoginReady?: (info: PulldLoginReadyInfo) => void
@@ -1352,8 +1354,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
-      if (sandboxRes._tag === 'Err')
-        return emitError(sandboxRes.error, command.json)
+      if (sandboxRes._tag === 'Err') {
+        const system = deps.platform ?? process.platform
+        if (system !== 'linux' || !['auto', 'bwrap'].includes(requestedSandbox))
+          return emitError(sandboxRes.error, command.json)
+        // Doctor runs in a terminal, and a service can fail for another reason, so say what went wrong right here.
+        const { detail, remedy, next = remedy } = describeSandbox((deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH))
+        return emitError({ _tag: 'Configuration', message: `The daemon did not start. ${detail}\n\n${next}` }, command.json)
+      }
 
       const sandboxBackend = sandboxRes.value
       const drivers = createDefaultDrivers({

@@ -41,7 +41,7 @@ const runThis = (command: string): string => `Run this, then try again:\n  ${com
 
 const describe = ({ detail, command }: SetupProblem): ReadinessFailure => ({ detail, remedy: `Run ${command}`, next: runThis(command) })
 
-function describeSandbox({ detail, command, note }: SandboxProblem): ReadinessFailure {
+export function describeSandbox({ detail, command, note }: SandboxProblem): ReadinessFailure {
   if (command && !note)
     return describe({ detail, command })
   const next = [command && runThis(command.replaceAll('\n', '\n  ')), note].filter(Boolean).join('\n\n')

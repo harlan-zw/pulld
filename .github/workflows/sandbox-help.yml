@@ -10,7 +10,9 @@ on:
       - src/sandbox-help.ts
       - src/sandbox.ts
       - src/local-readiness.ts
+      - src/service.ts
       - test/sandbox-help.real.test.ts
+      - test/service-sandbox.real.test.ts
       - test/fixtures/fake-anthropic.ts
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -51,3 +53,12 @@ jobs:
         run: pnpm test:run test/sandbox-help.real.test.ts
         env:
           PULLD_TEST_SANDBOX_HELP: throwaway-machine
+      - name: Start the sandbox inside our service
+        # A runner has no session of its own, so start the systemd of this person first.
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
+          pnpm test:run test/service-sandbox.real.test.ts
+        env:
+          PULLD_TEST_SERVICE_SANDBOX: '1'
