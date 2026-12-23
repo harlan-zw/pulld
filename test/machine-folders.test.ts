@@ -366,6 +366,21 @@ describe('the folders that stay', () => {
     }
   })
 
+  it('does not fail for a folder that this user cannot open', async () => {
+    const { home, repo } = await machine()
+    const closed = join(home, 'closed')
+    await mkdir(join(closed, 'node_modules/.bin'), { recursive: true })
+    await chmod(closed, 0o000)
+    const env = { HOME: home, PATH: [join(closed, 'node_modules/.bin'), '/usr/bin'].join(delimiter) }
+    try {
+      expect(keepMachineFolders(env, repo)).toEqual([])
+      expect(env.PATH).toContain('/usr/bin')
+    }
+    finally {
+      await chmod(closed, 0o755)
+    }
+  })
+
   it('changes nothing without a PATH, and does not fail when the folder is gone', async () => {
     const env: NodeJS.ProcessEnv = { HOME: '/home/ana' }
     expect(keepMachineFolders(env, '/no/such/folder')).toEqual([])

@@ -11,9 +11,12 @@ on:
       - src/sandbox.ts
       - src/local-readiness.ts
       - src/machine-folders.ts
+      - src/installed-copy.ts
+      - src/service.ts
       - test/sandbox-help.real.test.ts
       - test/fixtures/fake-anthropic.ts
       - test/machine-folders.test.ts
+      - test/installed-copy.test.ts
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths: *paths
@@ -53,7 +56,7 @@ jobs:
         run: pnpm test:run test/sandbox-help.real.test.ts
         env:
           PULLD_TEST_SANDBOX_HELP: throwaway-machine
-      - name: Review a pull request inside the sandbox
-        run: pnpm test:run test/machine-folders.test.ts
+      - name: Review a pull request inside the sandbox, and start a service
+        run: pnpm test:run test/machine-folders.test.ts test/installed-copy.test.ts
         env:
           PULLD_TEST_SANDBOX_HELP: throwaway-machine

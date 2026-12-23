@@ -1,12 +1,12 @@
 import type { ServiceFs } from '../src/service.ts'
-import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { checkInstalledCopy } from '../src/installed-copy.ts'
-import { SERVICE_LAUNCHD_LABEL } from '../src/service.ts'
+import { SERVICE_LAUNCHD_LABEL, SERVICE_SYSTEMD_UNIT } from '../src/service.ts'
 
 const roots: string[] = []
 
@@ -73,6 +73,30 @@ describe('a background service needs an installed copy', () => {
       const root = await home([program, ...files], [...repositories, ...more])
       expect(checkInstalledCopy({ program: join(root, program), env: { HOME: root }, command: 'pulldemon service install' })).toMatchObject({ _tag: 'Ok' })
     }
+  })
+})
+
+describe('node.js for the service', () => {
+  const program = `.npm-global/lib/${PROGRAM}`
+  const command = 'pulldemon service install'
+
+  it('is refused when it belongs to a project', async () => {
+    const node = 'code/app/node_modules/node/bin/node'
+    const root = await home([program, node, 'code/app/package.json'], ['code/app'])
+    expect(checkInstalledCopy({ program: join(root, program), node: join(root, node), env: { HOME: root }, command })).toEqual({
+      _tag: 'Err',
+      error: { _tag: 'Configuration', message: `This Node.js belongs to a project, so a background service would change with it.\n\nInstall Node.js for your user account, then try again:\n  ${command}` },
+    })
+  })
+
+  it.each([
+    ['nvm, which is a Git clone', '.nvm/versions/node/v24.0.0/bin/node', ['.nvm']],
+    ['Homebrew, which is a Git clone', 'opt/homebrew/Cellar/node/24.0.0/bin/node', ['opt/homebrew']],
+    ['pnpm', '.local/share/pnpm/nodejs/24.0.0/bin/node', []],
+    ['a global package', '.npm-global/lib/node_modules/node/bin/node', []],
+  ])('is accepted from %s', async (_name, node, repositories) => {
+    const root = await home([program, node], repositories)
+    expect(checkInstalledCopy({ program: join(root, program), node: join(root, node), env: { HOME: root }, command })).toMatchObject({ _tag: 'Ok' })
   })
 })
 
@@ -184,16 +208,29 @@ describe('the commands of the service', () => {
     }
     expect(await doctor(unit(`~/code/app/${PROGRAM}`))).toMatchObject({
       status: 'fail',
-      detail: expect.stringMatching(/^The background service starts .*\/code\/app\/.* That copy belongs to a project/),
+      detail: expect.stringMatching(/^The background service starts .*\/code\/app\/.* That copy of Pulldemon belongs to a project/),
       remedy: expect.stringContaining('pulldemon service install --force'),
     })
     expect(await doctor(unit(`~/.npm-global/lib/${PROGRAM}`))).toBeUndefined()
+    expect(await doctor(unit(`~/.npm-global/lib/${PROGRAM}`).replace(/["']?\/[^"' ]*(?: b)?\/node["']?/, '~/code/app/node_modules/node/bin/node'))).toMatchObject({ detail: expect.stringContaining('That Node.js belongs to a project') })
     expect(await doctor(unit('~/code/pulld/bin/pulld.mjs'))).toMatchObject({ remedy: expect.stringContaining('--from-source') })
     expect(await doctor(unit('~/code/pulld/bin/pulld.mjs', platform === 'darwin' ? 'export PULLD_SERVICE_FROM_SOURCE=1\n' : 'Environment="PULLD_SERVICE_FROM_SOURCE=1"\n'))).toBeUndefined()
   })
 
   it('doctor says nothing about a service that does not exist', async () => {
     expect((await run(['doctor'], { platform: 'linux' })).stdout).not.toContain('background service')
+  })
+
+  // It starts a real service. .github/workflows/sandbox-help.yml installs Pulldemon first, on a throwaway machine.
+  it.runIf(process.env.PULLD_TEST_SANDBOX_HELP === 'throwaway-machine')('systemd stops an older service, and a person can still start the same copy', async () => {
+    const root = await home(['code/app/package.json'], ['code/app'])
+    const program = join(root, 'code/app', PROGRAM)
+    await cp(join(execFileSync('npm', ['root', '--global'], { encoding: 'utf8' }).trim(), 'pulldemon'), join(root, 'code/app/node_modules/pulldemon'), { recursive: true })
+    const service = spawnSync('systemd-run', ['--user', '--wait', '--pipe', '--collect', `--unit=${SERVICE_SYSTEMD_UNIT}`, `--setenv=HOME=${root}`, process.execPath, program, 'start'], { encoding: 'utf8' })
+    expect(service.stderr).toContain(inProject + install('pulldemon service install --force'))
+    expect(service.status).not.toBe(0)
+    const person = spawnSync(process.execPath, [program, 'start'], { encoding: 'utf8', env: { ...process.env, HOME: root } })
+    expect(person.stderr).not.toContain('npm install --global')
   })
 
   // It starts a real job, so it runs only on a hosted Mac.

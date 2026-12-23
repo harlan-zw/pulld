@@ -959,6 +959,7 @@ export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBi
     return ok(undefined)
   return checkInstalledCopy({
     program: options.pulldBin ?? resolveDefaultPulldBin(),
+    node: process.execPath,
     env,
     command: reinstallCommand(platform, resolveDefaultPaths(env, options.homeDir), fs),
     fromSource: env[FROM_SOURCE] === '1',
@@ -966,16 +967,17 @@ export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBi
 }
 
 /** Looks at the service that is installed now, for `doctor`. */
-export async function findServiceProblem(options: ServiceCommonOptions = {}): Promise<{ program: string } & CopyProblem | undefined> {
+export async function findServiceProblem(options: ServiceCommonOptions = {}): Promise<CopyProblem | undefined> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   const paths = resolveDefaultPaths(env, options.homeDir)
   const file = platform === 'darwin' ? paths.launchdLauncherPath : paths.systemdServicePath
   // Without a readable file, there is no service to speak of.
   const text = fs.exists(file) ? await fs.readFile(file).catch(() => '') : ''
-  const start = /^(?:ExecStart=|exec )(?:"[^"]*"|'[^']*'|\S+) (?:"([^"]*)"|'([^']*)'|(\S+)) start /m.exec(text)
-  const program = start?.[1] ?? start?.[2] ?? start?.[3]
-  const found = program && findCopyProblem({ program, env, command: reinstallCommand(platform, paths, fs), fromSource: text.includes(`${FROM_SOURCE}=1`) })
-  return found ? { program, ...found } : undefined
+  const line = /^(?:ExecStart=|exec )(.* start )/m.exec(text)?.[1] ?? ''
+  const [node, program] = [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(([, ...quoted]) => quoted.find(part => part !== undefined))
+  return node !== undefined && program !== undefined
+    ? findCopyProblem({ program, node, env, command: reinstallCommand(platform, paths, fs), fromSource: text.includes(`${FROM_SOURCE}=1`) })
+    : undefined
 }
 
 export async function installDaemonService(options: InstallDaemonServiceOptions = {}): Promise<Result<ServiceInstallResult, TaskFailure>> {
@@ -1014,7 +1016,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
   const nodeBin = options.nodeBin ?? process.execPath
   const pulldBin = options.pulldBin ?? resolveDefaultPulldBin()
   const fromSource = options.fromSource === true
-  const copyRes = checkInstalledCopy({ program: pulldBin, env, command: 'pulldemon service install', fromSource })
+  const copyRes = checkInstalledCopy({ program: pulldBin, node: nodeBin, env, command: 'pulldemon service install', fromSource })
   if (copyRes._tag === 'Err')
     return copyRes
   const uid = resolveUserUid(options.uid)

@@ -58,13 +58,22 @@ export function realPlace(path: string): string {
   }
 }
 
+/** A worktree and a submodule have a file named `.git`. Git ignores a folder of that name without HEAD. */
+function isRepository(folder: string): boolean {
+  if (existsSync(join(folder, '.git/HEAD')))
+    return true
+  try {
+    return statSync(join(folder, '.git')).isFile()
+  }
+  catch {
+    // There is nothing here, or this user cannot read it.
+    return false
+  }
+}
+
 /** The repositories around a folder, the nearest first. Git never tracks a `.git` entry, so this border is stable. */
 function findRepositories(path: string): string[] {
-  return withParents(path).filter((folder) => {
-    const entry = statSync(join(folder, '.git'), { throwIfNoEntry: false })
-    // A worktree and a submodule have a file here. Git ignores a folder without HEAD.
-    return entry !== undefined && (entry.isFile() || existsSync(join(folder, '.git/HEAD')))
-  })
+  return withParents(path).filter(isRepository)
 }
 
 /** The repository around a path. A home folder that is a repository holds everything, so it is not a project. */

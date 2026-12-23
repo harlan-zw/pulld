@@ -983,7 +983,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'service',
       label: 'Background service',
       status: 'fail',
-      detail: `The background service starts ${service.program}. That copy${service.problem}`,
+      detail: `The background service starts ${service.file}. That ${service.problem}`,
       remedy: service.remedy,
     })
   }
