@@ -56,8 +56,8 @@ export interface WatchState {
   version: 1
   repositories: WatchedRepository[]
   pullRequests: WatchedPullRequest[]
-  /** No review starts before `until`. Holds plan limits and lost logins. */
-  pause?: { reason: string, until: number, resetKnown: boolean }
+  /** No review starts before `until`. */
+  pause?: { kind: 'limit' | 'limitWithoutReset' | 'login', reason: string, until: number }
   today: { date: string, started: number }
   dailyLimit: number
   /** Set when the trial date passed. */
