@@ -42,9 +42,15 @@ it('checks Seatbelt with the rules of a real job, not with open ones', () => {
 
 // Each job gets a home folder of its own, so keep the real one. The Keychain and the settings live there.
 const realHome = homedir()
-it('refuses an agent that has a shell', async () => {
-  const prepared = await prepareJobSandbox({ job: { ...job, trustTier: 'trusted' }, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt' })
-  expect(prepared).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('--sandbox docker') } })
+it.each<[string, Partial<JobSpec>]>([
+  ['a trusted job, because its agent has a shell', { trustTier: 'trusted' }],
+  ['Codex, because it always has a shell', { backend: 'codex' }],
+  ['Antigravity, because its driver does not close the shell', { backend: 'agy' }],
+  ['OpenCode, because nobody has run it here', { backend: 'opencode' }],
+  ['a job that does not name its agent', { backend: 'auto' }],
+])('refuses %s', async (_name, change) => {
+  const prepared = await prepareJobSandbox({ job: { ...job, ...change }, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt' })
+  expect(prepared).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringMatching(/^On a Mac, .*--sandbox docker\.$/) } })
 })
 
 /** Runs a program outside the sandbox, to prove that a way out exists before a test says that it is closed. */

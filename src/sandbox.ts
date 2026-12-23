@@ -943,6 +943,14 @@ const SEATBELT_SERVICES: readonly string[] = [
 ]
 
 /**
+ * Agents that can only read, search and find files in an untrusted review, checked on a Mac.
+ * Seatbelt has no rule for `kern.procargs2`, so any shell could read the environment of your other programs.
+ * Codex always has a shell, and Antigravity's driver does not close it. Nobody has run OpenCode here yet.
+ */
+const SEATBELT_AGENTS: ReadonlySet<string> = new Set(['claude', 'http'])
+export const SEATBELT_AGENTS_ONLY = 'On a Mac, Pulldemon reviews only with Claude or a local model for now, because macOS lets an agent with a shell read secrets from your other programs.'
+
+/**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.
  * `kern.proc` stays out, so a job cannot list your other programs.
  */
@@ -2033,13 +2041,8 @@ export async function prepareJobSandbox(
       message: 'Job execution requires an OS sandbox, but sandbox mode is "none". Enable bwrap, seatbelt, or docker.',
     })
   }
-  // Seatbelt has no rule for `kern.procargs2`, which returns the arguments and environment of any program you run.
-  if (effectiveBackend === 'seatbelt' && options.job.trustTier === 'trusted') {
-    return err({
-      _tag: 'Configuration',
-      message: 'On a Mac, Pulldemon runs only agents that have no shell. macOS lets a shell read the environment of your other programs. For jobs that need a shell, pass --sandbox docker.',
-    })
-  }
+  if (effectiveBackend === 'seatbelt' && (options.job.trustTier === 'trusted' || !SEATBELT_AGENTS.has(options.job.backend)))
+    return err({ _tag: 'Configuration', message: `${SEATBELT_AGENTS_ONLY} For other jobs, pass --sandbox docker.` })
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
     return err({
       _tag: 'Configuration',

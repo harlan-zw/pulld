@@ -6,7 +6,7 @@ import type { Result } from './types.ts'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
-import { detectSandboxBackend } from './sandbox.ts'
+import { detectSandboxBackend, SEATBELT_AGENTS_ONLY } from './sandbox.ts'
 import { err, ok } from './types.ts'
 
 export function localProfilePath(env: NodeJS.ProcessEnv): string {
@@ -47,6 +47,7 @@ interface LocalDriverOptions {
   env: NodeJS.ProcessEnv
   profile?: DaemonProfile
   model?: string
+  platform?: NodeJS.Platform
   sandboxed: boolean
 }
 
@@ -57,6 +58,8 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
       return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
     return
   }
+  if (sandboxed && kind !== 'claude' && (options.platform ?? process.platform) === 'darwin')
+    return SEATBELT_AGENTS_ONLY
   // Codex checks its own sandbox requirements in its probe.
   if (!sandboxed || kind === 'codex')
     return
@@ -102,6 +105,8 @@ export async function probeLocalReview(options: LocalDriverOptions & {
     ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`
     : requested === 'http'
       ? 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.'
-      : 'Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".'
+      : options.sandboxed && (options.platform ?? process.platform) === 'darwin'
+        ? 'Start Ollama and set PULLD_HTTP_MODEL. Then run "npx pulldemon review --driver http".'
+        : 'Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".'
   return { statuses, selection: err({ detail, remedy }) }
 }

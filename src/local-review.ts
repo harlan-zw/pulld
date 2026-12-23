@@ -1891,6 +1891,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const { selection } = await probeLocalReview({
     env,
     profile,
+    platform: sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform,
     sandboxed: sandbox.value !== 'none',
     requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
     ...(model !== undefined ? { model } : {}),
