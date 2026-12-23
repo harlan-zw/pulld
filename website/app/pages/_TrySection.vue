@@ -12,8 +12,8 @@ const ways = [
   {
     id: 'left',
     label: 'See what is left on a pull request',
-    text: 'Reviewers left comments. Someone says they are fixed. Ask Claude Code which ones still happen on the newest commit.',
-    needs: ['Claude Code and the GitHub CLI', 'Node.js 20 or later', 'Linux or a Mac'],
+    text: 'Start with the comments you already have. Ask Claude Code which problems still happen on the newest commit.',
+    needs: ['Claude Code', 'Git and the GitHub CLI, signed in with gh auth login', 'Node.js 20 or later', 'Linux or a Mac'],
     guide: { label: 'Read about the plugin', to: '/docs/claude-code-plugin/' },
   },
   {
@@ -58,11 +58,19 @@ const selected = ref<(typeof ways)[number]>(ways[0])
           <template v-if="selected.id === 'left'">
             <CommandLine :text="pluginCommand" />
             <p class="text-chalk/80">
-              Then type this in Claude Code, with the number of your pull request.
+              Then open Claude Code in your repository. Type this, with the number of your pull request.
             </p>
             <CommandLine :text="leftCommand" prompt />
+            <p class="text-chalk/80">
+              Claude Code sends the comments and the code to Anthropic, under your account. We receive nothing.
+            </p>
           </template>
-          <CommandLine v-else-if="selected.id === 'change'" :text="reviewCommand" />
+          <template v-else-if="selected.id === 'change'">
+            <CommandLine :text="reviewCommand" />
+            <p class="text-chalk/80">
+              Claude Code sends the change and the files it opens to Anthropic, under your account. We receive nothing.
+            </p>
+          </template>
           <CommandLine v-else-if="selected.id === 'model'" :text="localModelCommands" />
           <CommandLine v-else-if="selected.id === 'pull-request'" :text="pullRequestCommand" />
           <template v-else>
