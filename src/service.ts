@@ -7,7 +7,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkInstalledCopy, findCopyProblem } from './installed-copy.ts'
+import { checkInstalledCopy, explainCopyProblem, findCopyProblem, FROM_SOURCE_HINT } from './installed-copy.ts'
 import { redactSecrets } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -850,6 +850,8 @@ export interface InstallDaemonServiceOptions extends ServiceCommonOptions {
   fromSource?: boolean
   /** Where the person stands. */
   cwd?: string
+  /** The path that the person started. */
+  startedFrom?: string
   bwrapBin?: string
   useBwrap?: boolean
   cliDirs?: readonly string[]
@@ -892,6 +894,8 @@ export interface ServiceStatusResult {
   unitPath: string
   catchupInstalled: boolean
   detail: string
+  /** Why the service cannot stay as it is, and what to do. */
+  problem?: string
 }
 
 export interface ServiceRestartResult {
@@ -899,6 +903,7 @@ export interface ServiceRestartResult {
   platform: NodeJS.Platform
   manager: ServiceManagerKind
   commands: string[]
+  problem?: string
 }
 
 export interface ServiceLogsResult {
@@ -972,37 +977,90 @@ async function isServiceProcess(platform: NodeJS.Platform, env: NodeJS.ProcessEn
   return service !== undefined && await readOwnService(service, fs) !== ''
 }
 
-/** The command that sets up the same service again. It replaces the files, so it needs `--force`. */
-function reinstallCommand(platform: NodeJS.Platform, paths: ReturnType<typeof resolveDefaultPaths>, fs: ServiceFs): string {
-  const withCatchup = fs.exists(platform === 'darwin' ? paths.launchdCatchupPlistPath : paths.systemdCatchupServicePath)
-  return `pulldemon service install --force${withCatchup ? ' --with-catchup' : ''}`
+interface InstallChoices {
+  force?: boolean
+  relayUrl?: string
+  tokenFile?: string
+  mode?: ServiceMode
+  withCatchup?: boolean
 }
 
-/** An older version could install the service from a project. Such a service stops here, and says what to do. */
-export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string }): Promise<Result<undefined, TaskFailure>> {
+/** The command that a person can run to get this service. It keeps every option, so nothing gets lost on the way. */
+function installCommand({ force, relayUrl, tokenFile, mode, withCatchup }: InstallChoices): string {
+  const quote = (value: string): string => /^[\w./:@=+-]+$/.test(value) ? value : quoteShellSingle(value)
+  return [
+    'pulldemon service install',
+    force && '--force',
+    relayUrl && `--relay ${quote(relayUrl)}`,
+    tokenFile && `--token-file ${quote(tokenFile)}`,
+    mode === 'server' && '--mode server',
+    withCatchup && '--with-catchup',
+  ].filter(Boolean).join(' ')
+}
+
+/** The options of the service that is installed now. Empty without a service of ours, because `--force` would replace a person's own file. */
+async function readInstalledChoices(platform: NodeJS.Platform, paths: ReturnType<typeof resolveDefaultPaths>, fs: ServiceFs): Promise<InstallChoices> {
+  const [service = '', catchup = ''] = await Promise.all(describeOwnServices(platform, paths).map(own => readOwnService(own, fs)))
+  const relayUrl = /^(?:ExecStart=|exec ).* --relay ["']?([^\s"']+)/m.exec(service)?.[1]
+  return {
+    ...(service || catchup ? { force: true } : {}),
+    ...(relayUrl ? { relayUrl } : {}),
+    ...(service.includes(`${SYSTEMD_DESCRIPTION}server)`) ? { mode: 'server' } : {}),
+    ...(catchup ? { withCatchup: true } : {}),
+  }
+}
+
+/**
+ * An older version could install the service from a project. Such a service stops here, and says what to do.
+ * A temporary copy still works, and our own guide led people there, so it only gets a warning.
+ */
+export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string }): Promise<Result<{ warning?: string }, TaskFailure>> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   const paths = resolveDefaultPaths(env, options.homeDir)
   if (!await isServiceProcess(platform, env, paths, fs))
-    return ok(undefined)
-  return checkInstalledCopy({
+    return ok({})
+  const found = findCopyProblem({
     program: options.pulldBin ?? resolveDefaultPulldBin(),
     node: process.execPath,
     env,
-    command: reinstallCommand(platform, paths, fs),
+    command: installCommand(await readInstalledChoices(platform, paths, fs)),
     fromSource: env[FROM_SOURCE] === '1',
   })
+  if (found?.kind === 'project')
+    return err({ _tag: 'Configuration', message: explainCopyProblem(found) })
+  return ok(found ? { warning: explainCopyProblem(found) } : {})
 }
 
-/** Looks at the service that is installed now, for `doctor`. */
-export async function findServiceProblem(options: ServiceCommonOptions & { cwd?: string } = {}): Promise<CopyProblem | undefined> {
+/** The two files that a service file starts: Node.js and Pulldemon. */
+function readStartedFiles(text: string): (string | undefined)[] {
+  const plist = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>\s*<string>([^<]*)<\/string>/.exec(text)
+  if (plist)
+    return plist.slice(1)
+  const line = /^(?:ExecStart=|exec )(.*? (?:start|monitors)) /m.exec(text)?.[1] ?? ''
+  return [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(([, ...quoted]) => quoted.find(part => part !== undefined))
+}
+
+export interface ServiceProblem {
+  kind: CopyProblem['kind']
+  detail: string
+  remedy: string
+}
+
+/** Looks at the services that are installed now, for a person who asks about them. The worst problem comes first. */
+export async function findServiceProblem(options: ServiceCommonOptions & { cwd?: string } = {}): Promise<ServiceProblem | undefined> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   const paths = resolveDefaultPaths(env, options.homeDir)
-  const text = await readOwnService(describeOwnServices(platform, paths)[0]!, fs)
-  const line = /^(?:ExecStart=|exec )(.* start )/m.exec(text)?.[1] ?? ''
-  const [node, program] = [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(([, ...quoted]) => quoted.find(part => part !== undefined))
-  return node !== undefined && program !== undefined
-    ? findCopyProblem({ program, node, env, ...(options.cwd ? { cwd: options.cwd } : {}), command: reinstallCommand(platform, paths, fs), fromSource: text.includes(`${FROM_SOURCE}=1`) })
-    : undefined
+  const command = installCommand(await readInstalledChoices(platform, paths, fs))
+  const texts = await Promise.all(describeOwnServices(platform, paths).map(own => readOwnService(own, fs)))
+  const problems = texts.flatMap((text) => {
+    const [node, program] = readStartedFiles(text)
+    if (node === undefined || program === undefined)
+      return []
+    const isChosen = text.includes(`${FROM_SOURCE}=1`) || text.includes(`<key>${FROM_SOURCE}</key>`)
+    return findCopyProblem({ program, node, env, command, fromSource: isChosen, ...(options.cwd ? { cwd: options.cwd } : {}) }) ?? []
+  })
+  const found = problems.find(({ kind }) => kind === 'project') ?? problems[0]
+  return found && { kind: found.kind, detail: `The background service starts ${found.file}. That ${found.problem}`, remedy: found.remedy }
 }
 
 export async function installDaemonService(options: InstallDaemonServiceOptions = {}): Promise<Result<ServiceInstallResult, TaskFailure>> {
@@ -1040,12 +1098,29 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
   const profilePath = options.profilePath ? resolve(options.profilePath) : paths.profilePath
   const nodeBin = options.nodeBin ?? process.execPath
   const pulldBin = options.pulldBin ?? resolveDefaultPulldBin()
-  const copy = { program: pulldBin, node: nodeBin, env, command: 'pulldemon service install', ...(options.cwd ? { cwd: options.cwd } : {}) }
-  const copyRes = checkInstalledCopy({ ...copy, fromSource: options.fromSource === true })
+  const installedChoices = await readInstalledChoices(platform, paths, fs)
+  const copy = {
+    program: pulldBin,
+    ...(options.startedFrom ? { startedFrom: options.startedFrom } : {}),
+    node: nodeBin,
+    env,
+    command: installCommand({
+      ...installedChoices,
+      ...(force ? { force } : {}),
+      ...(validatedRelayUrl ? { relayUrl: validatedRelayUrl } : {}),
+      ...(tokenFilePath ? { tokenFile: tokenFilePath } : {}),
+      ...(options.mode === 'server' ? { mode } : {}),
+      ...(withCatchup ? { withCatchup } : {}),
+    }),
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+  }
+  const fromSource = options.fromSource === true
+  const copyRes = checkInstalledCopy({ ...copy, fromSource })
   if (copyRes._tag === 'Err')
     return copyRes
-  // The option means nothing for an installed copy.
-  const fromSource = options.fromSource === true && findCopyProblem(copy) !== undefined
+  // An installed copy would install itself, and not the clone that the person means.
+  if (fromSource && findCopyProblem(copy) === undefined)
+    return err({ _tag: 'Configuration', message: FROM_SOURCE_HINT })
   const uid = resolveUserUid(options.uid)
 
   const plannedFiles: PlannedServiceFile[] = []
@@ -1327,7 +1402,7 @@ export async function uninstallDaemonService(
   })
 }
 
-export async function getDaemonServiceStatus(options: ServiceCommonOptions = {}): Promise<Result<ServiceStatusResult, TaskFailure>> {
+export async function getDaemonServiceStatus(options: ServiceCommonOptions & { cwd?: string } = {}): Promise<Result<ServiceStatusResult, TaskFailure>> {
   const platform = options.platform ?? process.platform
   const managerRes = resolveServiceManager(platform)
   if (managerRes._tag === 'Err')
@@ -1344,6 +1419,8 @@ export async function getDaemonServiceStatus(options: ServiceCommonOptions = {})
   const catchupPath = manager === 'launchd' ? paths.launchdCatchupPlistPath : paths.systemdCatchupTimerPath
   const installed = fs.exists(unitPath)
   const catchupInstalled = fs.exists(catchupPath)
+  const found = await findServiceProblem(options)
+  const problem = found ? { problem: `${found.detail}\n\n${found.remedy}` } : {}
 
   if (manager === 'launchd') {
     const res = await Promise.resolve().then(() => exec('launchctl', ['print', `gui/${uid}/${SERVICE_LAUNCHD_LABEL}`])).then(ok, (error: unknown) => err<TaskFailure>({
@@ -1362,6 +1439,7 @@ export async function getDaemonServiceStatus(options: ServiceCommonOptions = {})
       unitPath,
       catchupInstalled,
       detail: redactSecrets(detail),
+      ...problem,
     })
   }
 
@@ -1381,17 +1459,24 @@ export async function getDaemonServiceStatus(options: ServiceCommonOptions = {})
     unitPath,
     catchupInstalled,
     detail: redactSecrets(detail),
+    ...problem,
   })
 }
 
 export async function restartDaemonService(
-  options: ServiceCommonOptions & { dryRun?: boolean } = {},
+  options: ServiceCommonOptions & { dryRun?: boolean, cwd?: string } = {},
 ): Promise<Result<ServiceRestartResult, TaskFailure>> {
   const platform = options.platform ?? process.platform
   const managerRes = resolveServiceManager(platform)
   if (managerRes._tag === 'Err')
     return managerRes
   const manager = managerRes.value
+
+  // A service from a project stops at start, so a restart would only end the one that runs.
+  const found = await findServiceProblem(options)
+  const problem = found && `${found.detail}\n\n${found.remedy}`
+  if (found?.kind === 'project')
+    return err({ _tag: 'Configuration', message: `Not restarted. ${problem}` })
 
   const exec = options.exec ?? defaultServiceExec
   const uid = resolveUserUid(options.uid)
@@ -1408,6 +1493,7 @@ export async function restartDaemonService(
       platform,
       manager,
       commands: formatted,
+      ...(problem ? { problem } : {}),
     })
   }
 
@@ -1427,6 +1513,7 @@ export async function restartDaemonService(
     platform,
     manager,
     commands: formatted,
+    ...(problem ? { problem } : {}),
   })
 }
 

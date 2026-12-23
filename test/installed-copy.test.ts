@@ -1,6 +1,6 @@
 import type { ServiceFs } from '../src/service.ts'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -66,6 +66,9 @@ describe('a background service needs an installed copy', () => {
     ['npm', `.npm-global/lib/${PROGRAM}`, [], []],
     ['pnpm', `.local/share/pnpm/global/5/node_modules/.pnpm/pulldemon@1.0.0/${PROGRAM}`, ['.local/share/pnpm/global/5/package.json'], []],
     ['Bun', `.bun/install/global/${PROGRAM}`, ['.bun/install/global/package.json'], []],
+    ['Yarn, with ~/.config in Git', `.config/yarn/global/${PROGRAM}`, ['.config/yarn/global/package.json'], ['.config']],
+    ['pnpm 11, with ~/.local/share in Git', `.local/share/pnpm/global/v11/91316-1a2b-0/node_modules/.pnpm/pulldemon@1.0.0/${PROGRAM}`, ['.local/share/pnpm/global/v11/91316-1a2b-0/package.json'], ['.local/share']],
+    ['pnpm, with ~/.local/share in Git', `.local/share/pnpm/global/5/${PROGRAM}`, ['.local/share/pnpm/global/5/package.json'], ['.local/share']],
     ['nvm, which is a Git clone', `.nvm/versions/node/v24.0.0/lib/${PROGRAM}`, ['.nvm/package.json'], ['.nvm']],
     ['Homebrew, which is a Git clone', `opt/homebrew/lib/${PROGRAM}`, [], ['opt/homebrew']],
     ['a folder of its own', `.local/share/pulldemon/${PROGRAM}`, ['.local/share/pulldemon/package.json'], []],
@@ -75,6 +78,31 @@ describe('a background service needs an installed copy', () => {
       const root = await home([program, ...files], [...repositories, ...more])
       expect(checkInstalledCopy({ program: join(root, program), env: { HOME: root }, command: 'pulldemon service install' })).toMatchObject({ _tag: 'Ok' })
     }
+  })
+})
+
+describe('a package store outside the project', () => {
+  const store = `.local/share/pnpm/store/v11/links/@/pulldemon/1.0.0/1a2b/${PROGRAM}`
+  const command = 'pulldemon service install'
+
+  it('is refused when the project started it', async () => {
+    const root = await home([store, 'code/app/package.json', '.local/share/pnpm/global/v11/1a2b/note'], ['code/app', '.nvm'])
+    const started = async (from: string) => {
+      const link = join(root, from, '../../..')
+      await mkdir(dirname(link), { recursive: true })
+      await symlink(join(root, store, '../..'), join(root, from, '../..'))
+      return checkInstalledCopy({ program: join(root, store), startedFrom: join(root, from), env: { HOME: root }, command })
+    }
+    await mkdir(join(root, 'code/app/node_modules'), { recursive: true })
+    await mkdir(join(root, '.local/share/pnpm/global/v11/1a2b/node_modules'), { recursive: true })
+    expect(await started(`code/app/${PROGRAM}`)).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: inProject + install(command) } })
+    expect(await started(`.local/share/pnpm/global/v11/1a2b/${PROGRAM}`)).toMatchObject({ _tag: 'Ok' })
+  })
+
+  it('looks only at the file that it started', async () => {
+    const root = await home([`.npm-global/lib/${PROGRAM}`, `code/app/${PROGRAM}`, '.nvm/versions/node/v24/bin/pulldemon'], ['code/app', '.nvm'])
+    for (const other of [`code/app/${PROGRAM}`, '.nvm/versions/node/v24/bin/pulldemon'])
+      expect(checkInstalledCopy({ program: join(root, `.npm-global/lib/${PROGRAM}`), startedFrom: join(root, other), env: { HOME: root }, command })).toMatchObject({ _tag: 'Ok' })
   })
 })
 
@@ -130,6 +158,24 @@ describe('node.js for the service', () => {
   })
 })
 
+describe('a Node.js that belongs to the system', () => {
+  it('names the installation that works without its rights', async () => {
+    const root = await home([`code/app/${PROGRAM}`, 'code/app/package.json', 'usr/bin/node', 'usr/lib/note'], ['code/app'])
+    const message = () => {
+      const refused = checkInstalledCopy({ program: join(root, `code/app/${PROGRAM}`), node: join(root, 'usr/bin/node'), env: { HOME: root }, command: 'pulldemon service install' })
+      return refused._tag === 'Err' ? refused.error.message : ''
+    }
+    expect(message()).not.toContain('EACCES')
+    await chmod(join(root, 'usr/lib'), 0o555)
+    try {
+      expect(message()).toContain('  pulldemon service install\n\nIf npm says EACCES, use this for the first command:\n  npm install --global --prefix ~/.local pulldemon')
+    }
+    finally {
+      await chmod(join(root, 'usr/lib'), 0o755)
+    }
+  })
+})
+
 describe('a clone of Pulldemon', () => {
   const clone = 'code/pulld/bin/pulld.mjs'
   const command = 'pulldemon service install'
@@ -139,7 +185,7 @@ describe('a clone of Pulldemon', () => {
     const copy = { program: join(root, clone), env: { HOME: root }, command }
     expect(checkInstalledCopy(copy)).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: inProject + install(command) } })
     expect(checkInstalledCopy({ ...copy, fromSource: false }))
-      .toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: `${inProject}${install(command)}\n\nTo run the service from your own clone of Pulldemon, add --from-source.` } })
+      .toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: `${inProject}${install(command)}\n\nTo run the service from your own clone of Pulldemon, run this inside it:\n  node bin/pulld.mjs service install --from-source` } })
     expect(checkInstalledCopy({ ...copy, fromSource: true })).toMatchObject({ _tag: 'Ok' })
   })
 
@@ -158,7 +204,7 @@ describe('a clone of Pulldemon', () => {
 
 describe('the commands of the service', () => {
   /** Runs a command from a copy in a project. `files` are the only files that the service code can see. */
-  async function run(args: string[], options: { platform: NodeJS.Platform, env?: NodeJS.ProcessEnv, files?: Record<string, string>, program?: string, cwd?: string }) {
+  async function run(args: string[], options: { platform: NodeJS.Platform, env?: NodeJS.ProcessEnv, files?: Record<string, string>, program?: string, cwd?: string, active?: boolean }) {
     const { program = `code/app/${PROGRAM}` } = options
     const root = await home([program, 'code/app/package.json'], ['code/app', 'code/pulld'])
     const changes: string[] = []
@@ -188,7 +234,7 @@ describe('the commands of the service', () => {
       serviceFs,
       exec: async (command) => {
         changes.push(command)
-        return { exitCode: 0, stdout: '', stderr: '' }
+        return { exitCode: 0, stdout: options.active === false ? 'activating' : 'active', stderr: '' }
       },
       stdout: (text) => { stdout += text },
       stderr: (text) => { stderr += text },
@@ -198,17 +244,17 @@ describe('the commands of the service', () => {
 
   it.each([[['service', 'install']], [['service', 'install', '--dry-run']], [['service', 'install', '--force']]])('%j changes nothing', async (args) => {
     for (const platform of ['linux', 'darwin'] as const)
-      expect(await run(args, { platform })).toEqual({ code: 1, stdout: '', stderr: `${inProject}${install('pulldemon service install')}\n`, changes: [], waits: [] })
+      expect(await run(args, { platform })).toEqual({ code: 1, stdout: '', stderr: `${inProject}${install(`pulldemon service install${args.includes('--force') ? ' --force' : ''}`)}\n`, changes: [], waits: [] })
   })
 
   const cgroup = (unit: string) => ({ '/proc/self/cgroup': `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n` })
 
   /** The files that `service install` writes, as every version since 0.24 wrote them. /HOME is the home folder. */
-  function installedFiles(platform: 'linux' | 'darwin', { program = `/HOME/code/app/${PROGRAM}`, node = '/usr/bin/node', fromSource = false, withCatchup = false } = {}): Record<string, string> {
-    const options = { homeDir: '/HOME', nodeBin: node, pulldBin: program, profilePath: '/HOME/.config/pulld/profile.yaml', envFilePath: '/HOME/.config/pulld/daemon.env', fromSource }
+  function installedFiles(platform: 'linux' | 'darwin', { program = `/HOME/code/app/${PROGRAM}` as string, node = '/usr/bin/node', fromSource = false, withCatchup = false, relayUrl = '', mode = 'laptop' as 'laptop' | 'server', catchupProgram = undefined as string | undefined } = {}): Record<string, string> {
+    const options = { homeDir: '/HOME', nodeBin: node, pulldBin: program, profilePath: '/HOME/.config/pulld/profile.yaml', envFilePath: '/HOME/.config/pulld/daemon.env', fromSource, mode, ...(relayUrl ? { relayUrl } : {}) }
     const [service, catchup] = platform === 'darwin'
-      ? [renderLaunchdLauncherScript(options), renderLaunchdCatchupPlist(options)]
-      : [renderSystemdService(options), renderSystemdCatchupService(options)]
+      ? [renderLaunchdLauncherScript(options), renderLaunchdCatchupPlist({ ...options, pulldBin: catchupProgram ?? program })]
+      : [renderSystemdService(options), renderSystemdCatchupService({ ...options, pulldBin: catchupProgram ?? program })]
     if (service._tag === 'Err' || catchup._tag === 'Err')
       throw new Error('The installer refused a path of this test.')
     return platform === 'darwin'
@@ -229,7 +275,7 @@ describe('the commands of the service', () => {
   it.each(['linux', 'darwin'] as const)('a service from a clone starts after the person chose it on %s', async (platform) => {
     const program = 'code/pulld/bin/pulld.mjs'
     const refused = await run(['service', 'install'], { platform, program })
-    expect(refused).toMatchObject({ code: 1, stderr: expect.stringContaining('add --from-source'), changes: [] })
+    expect(refused).toMatchObject({ code: 1, stderr: expect.stringContaining('service install --from-source'), changes: [] })
     const planned = await run(['service', 'install', '--from-source', '--with-catchup', '--dry-run', '--json'], { platform, program })
     const files = (JSON.parse(planned.stdout) as { plannedFiles: { content: string }[] }).plannedFiles.map(file => file.content)
     // Each file that starts Pulldemon carries the choice, so that the start does not refuse it.
@@ -240,7 +286,7 @@ describe('the commands of the service', () => {
 
     const service = platform === 'darwin' ? { XPC_SERVICE_NAME: 'dev.pulld.daemon' } : {}
     const seen = { ...cgroup('pulld-daemon.service'), ...installedFiles(platform, { program: `/HOME/${program}` }) }
-    expect((await run(['start'], { platform, program, files: seen, env: service })).stderr).toContain('add --from-source')
+    expect((await run(['start'], { platform, program, files: seen, env: service })).stderr).toContain('service install --from-source')
     expect((await run(['start'], { platform, program, files: seen, env: { ...service, PULLD_SERVICE_FROM_SOURCE: '1' } })).stderr).not.toContain('npm install --global')
   })
 
@@ -263,16 +309,78 @@ describe('the commands of the service', () => {
     expect(await doctor({ program: '/HOME/code/pulld/bin/pulld.mjs', fromSource: true })).toBeUndefined()
   })
 
+  it('keeps the options of the person in the command that it names', async () => {
+    const all = 'pulldemon service install --relay https://relay.example --mode server --with-catchup'
+    const asked = await run([...all.split(' ').slice(1), '--dry-run'], { platform: 'linux' })
+    expect(asked.stderr).toBe(`${inProject}${install(all)}\n`)
+    const token = await run(['service', 'install', '--token-file', 'my token'], { platform: 'linux', cwd: 'code/app' })
+    expect(token.stderr).toMatch(/pulldemon service install --token-file '\/.*\/code\/app\/my token'\n/)
+
+    // An installed service brings its own options, and needs --force.
+    const files = installedFiles('linux', { relayUrl: 'https://old.example', mode: 'server', withCatchup: true })
+    const stored = 'pulldemon service install --force --relay https://old.example --mode server --with-catchup'
+    expect((await run(['service', 'install'], { platform: 'linux', files })).stderr).toBe(`${inProject}${install(stored)}\n`)
+    expect((await run(['start'], { platform: 'linux', files: { ...files, ...cgroup('pulld-daemon.service') } })).stderr).toBe(`${inProject}${install(stored)}\n`)
+  })
+
   it.each([[['--dry-run']], [[]]])('says what the choice of a clone means: %j', async (more) => {
     const warning = 'Every branch that you check out in this clone becomes the service.'
     const chosen = ['service', 'install', '--from-source', ...more]
     expect((await run(chosen, { platform: 'linux', program: 'code/pulld/bin/pulld.mjs' })).stdout).toContain(warning)
-    expect((await run(chosen, { platform: 'linux', program: `.npm-global/lib/${PROGRAM}` })).stdout).not.toContain(warning)
+    // A global copy with this option would install itself, not the clone.
+    expect(await run(chosen, { platform: 'linux', program: `.npm-global/lib/${PROGRAM}` })).toMatchObject({ code: 1, stderr: 'To run the service from your own clone of Pulldemon, run this inside it:\n  node bin/pulld.mjs service install --from-source\n', changes: [] })
   })
 
   it('refuses to install from a global folder of the repository around the person', async () => {
     const program = `code/app/.venv/lib/${PROGRAM}`
     expect(await run(['service', 'install'], { platform: 'linux', program, cwd: 'code/app' })).toMatchObject({ code: 1, stderr: `${inProject}${installElsewhere('pulldemon service install')}\n`, changes: [] })
+  })
+
+  // Our own guide told people to install the service through npx, and it works until npm cleans its cache.
+  it.each(['linux', 'darwin'] as const)('a service from the npx cache keeps running and says it once on %s', async (platform) => {
+    const program = `.npm/_npx/1a2b/${PROGRAM}`
+    const files = installedFiles(platform, { program: `/HOME/${program}`, withCatchup: true })
+    const step = `${temporary}${install('pulldemon service install --force --with-catchup')}`
+    for (const [args, name] of [[['start'], 'pulld-daemon.service'], [['monitors', 'run'], 'pulld-monitors-catchup.service']] as const) {
+      const label = args[0] === 'start' ? 'dev.pulld.daemon' : 'dev.pulld.monitors-catchup'
+      const started = await run([...args], { platform, program, files: { ...files, ...cgroup(name) }, env: platform === 'darwin' ? { XPC_SERVICE_NAME: label } : {} })
+      expect(started.stderr.split(step)).toHaveLength(2)
+      // It goes on, and stops only because this test has no profile.
+      expect(started.stderr.length).toBeGreaterThan(args[0] === 'start' ? step.length + 2 : 0)
+      expect(started.waits).toEqual([])
+    }
+    const doctor = JSON.parse((await run(['doctor', '--json'], { platform, files })).stdout) as { checks: { id: string, status: string, detail: string }[] }
+    expect(doctor.checks.find(check => check.id === 'service')).toMatchObject({ status: 'warn', detail: expect.stringContaining('That copy of Pulldemon is temporary') })
+    expect(await run(['service', 'restart'], { platform, files })).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Restarted/), stderr: expect.stringContaining('That copy of Pulldemon is temporary') })
+  })
+
+  it('stops a service whose npx cache is inside a project', async () => {
+    const program = `code/app/.npm/_npx/1a2b/${PROGRAM}`
+    const files = { ...installedFiles('linux', { program: `/HOME/${program}` }), ...cgroup('pulld-daemon.service') }
+    expect(await run(['start'], { platform: 'linux', program, files })).toMatchObject({ code: 1, stderr: expect.stringContaining(inProject), waits: [60_000] })
+  })
+
+  it.each(['linux', 'darwin'] as const)('status and restart give the reason on %s', async (platform) => {
+    const files = installedFiles(platform)
+    const reason = /The background service starts .*\/code\/app\/.* That copy of Pulldemon belongs to a project.*\n\nInstall it.*\n {2}npm install --global pulldemon\n {2}pulldemon service install --force/
+    expect((await run(['service', 'status'], { platform, files, active: false })).stdout).toMatch(reason)
+    expect(JSON.parse((await run(['service', 'status', '--json'], { platform, files, active: false })).stdout)).toMatchObject({ problem: expect.stringMatching(reason) })
+    for (const more of [[], ['--dry-run']])
+      expect(await run(['service', 'restart', ...more], { platform, files })).toMatchObject({ code: 1, stdout: '', stderr: expect.stringMatching(reason), changes: [] })
+
+    const good = installedFiles(platform, { program: `/HOME/.npm-global/lib/${PROGRAM}` })
+    expect(await run(['service', 'restart'], { platform, files: good })).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Restarted/), stderr: '' })
+    expect((await run(['service', 'status'], { platform, files: good })).stdout).not.toContain('Problem')
+  })
+
+  it.each(['linux', 'darwin'] as const)('doctor reads the check after sleep too on %s', async (platform) => {
+    const files = installedFiles(platform, { program: `/HOME/.npm-global/lib/${PROGRAM}`, catchupProgram: `/HOME/code/app/${PROGRAM}`, withCatchup: true })
+    const { stdout } = await run(['doctor', '--json'], { platform, files })
+    expect((JSON.parse(stdout) as { checks: { id: string }[] }).checks.find(check => check.id === 'service')).toMatchObject({ status: 'fail', remedy: expect.stringContaining('--force --with-catchup') })
+  })
+
+  it('explains the choice of a clone in the help', async () => {
+    expect((await run(['service', '--help'], { platform: 'linux' })).stdout).toMatch(/--from-source .*own clone of Pulldemon\. Every branch that you check out there becomes the service\./)
   })
 
   it('leaves a service alone that a person wrote under our name', async () => {

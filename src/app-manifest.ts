@@ -983,8 +983,9 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     checks.push({
       id: 'service',
       label: 'Background service',
-      status: 'fail',
-      detail: `The background service starts ${service.file}. That ${service.problem}`,
+      // A temporary copy still works.
+      status: service.kind === 'project' ? 'fail' : 'warn',
+      detail: service.detail,
       remedy: service.remedy,
     })
   }

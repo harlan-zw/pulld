@@ -49,9 +49,24 @@ pulldemon service install
 pulldemon status
 ```
 
+If npm says `EACCES`, use `npm install --global --prefix ~/.local pulldemon` for the first command.
+
 Check that the daemon connects to the relay and your provider is ready.
 The service uses `systemd --user` on Linux.
 Keep this machine and your provider online for automatic reviews.
+
+### If you set up the service earlier
+
+An older service can start a copy from npx or from a project. Check yours:
+
+```bash
+npx pulldemon@latest doctor
+```
+
+If `doctor` names the background service, run the commands that it prints. They keep your settings in `~/.config/pulld`.
+
+- A service from npx keeps running, until npm cleans its cache.
+- A service from a project stops at its next start.
 
 ## 3. Preview and apply the workflow
 
