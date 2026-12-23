@@ -2,9 +2,8 @@ import type { AgentDriver } from '../src/drivers/types.ts'
 import type { LocalReviewOptions } from '../src/local-review.ts'
 import type { FakeGitHub } from './fixtures/fake-github.ts'
 import { createHash } from 'node:crypto'
-import { appendFile, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { downloadCommit } from '../src/commit-download.ts'
@@ -161,10 +160,11 @@ describe('review --pr reads whole files', () => {
   })
 
   it('leaves no copy of the code behind', async () => {
-    const leftovers = async () => (await readdir(tmpdir())).filter(name => name.startsWith('pulld-local-tracked-'))
-    const before = await leftovers()
-    await review()
-    expect((await leftovers()).filter(name => !before.includes(name))).toEqual([])
+    const temp = join(github.root, 'temp')
+    await mkdir(temp)
+    vi.stubEnv('TMPDIR', temp)
+    expect((await review()).review.context).toBe('commit')
+    expect(await readdir(temp)).toEqual([])
   })
 })
 
