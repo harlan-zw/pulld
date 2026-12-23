@@ -868,9 +868,9 @@ function buildFollowUpSection(
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
     const fp = findingFingerprint(finding)
+    // No Fix box until repairs land reliably. A ticked Fix box in an older comment still works.
     const controls = showControls
       ? [
-          `  ${formatActionCheckbox({ kind: 'fix', fingerprint: fp }, 'Fix')}`,
           `  ${formatActionCheckbox({ kind: 'file-issue', fingerprint: fp }, 'File issue')}`,
           `  ${formatActionCheckbox({ kind: 'dismiss', fingerprint: fp }, 'Dismiss')}`,
         ]
