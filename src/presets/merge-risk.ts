@@ -67,8 +67,16 @@ export interface MergeRiskFloorResult {
 
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 const LOCKFILE_PATH = /(?:^|\/)(?:pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|composer\.lock|Gemfile\.lock|poetry\.lock|uv\.lock)$/i
-const PROSE_FILE_PATTERN = /(?:^|\/)(?:[^/]+\.(?:md|mdx|txt)|LICENSE[^/]*|CHANGELOG[^/]*)$/i
-const NON_PROSE_TXT_PATTERN = /(?:^|\/)(?:requirements[^/]*\.txt|constraints[^/]*\.txt|CMakeLists\.txt)$/i
+/** `.mdx` is missing on purpose. It imports and runs code. */
+const TEXT_EXTENSION = /\.(?:md|txt)$/i
+/**
+ * A license or changelog without a text extension, such as `LICENSE-MIT` or `COPYING.LESSER`.
+ * The list is closed on purpose: `license.ts` is code, and `bin/LICENSE-check` can be a script.
+ * An unknown ending counts as code, because text skips the security pass and can merge without a test.
+ */
+const LICENSE_OR_CHANGELOG = /(?:^|\/)(?:LICEN[CS]E|COPYING|CHANGELOG)(?:[-_][A-Z\d][A-Z\d_-]*)?(?:\.\d+)*(?:\.(?:rst|adoc|APACHE|BSD|ISC|LESSER|LIB|MIT))?$/
+/** Text files that a build tool reads. */
+const BUILD_CONFIG_TXT = /(?:^|\/)(?:[^/]*(?:requirements|constraints)[^/]*|requirements\/(?:[^/]+\/)*[^/]+|CMakeLists|meson_options|conanfile)\.txt$/i
 
 export function isTestFilePath(path: string): boolean {
   return TEST_PATH.test(path)
@@ -86,10 +94,11 @@ export function isPureLockfile(file: PullRequestFile): boolean {
   return isLockfilePath(file.path) && (file.previousFilename === null || isLockfilePath(file.previousFilename))
 }
 
+/** True only for a file that people read. Such a file skips the security pass and needs no test. */
 export function isProsePath(path: string, extraProtectedPaths: readonly string[] = []): boolean {
-  if (isProtectedPath(path, extraProtectedPaths) || NON_PROSE_TXT_PATTERN.test(path))
+  if (isProtectedPath(path, extraProtectedPaths) || BUILD_CONFIG_TXT.test(path))
     return false
-  return PROSE_FILE_PATTERN.test(path)
+  return TEXT_EXTENSION.test(path) || LICENSE_OR_CHANGELOG.test(path)
 }
 
 function touchedPaths(file: PullRequestFile): string[] {
