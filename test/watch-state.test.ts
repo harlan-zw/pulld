@@ -44,7 +44,7 @@ describe('the saved state of pulldemon watch', () => {
     const state = createWatchState([REPO, 'acme/old'], 20, START)
     const reviewed = { title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewed' as const, result: { _tag: 'Clear' as const }, at: START } }
     state.pullRequests.push({ ...reviewed, repository: REPO, number: 1 }, { ...reviewed, repository: 'acme/old', number: 2 })
-    state.pause = { reason: 'limit', until: START + HOUR, resetKnown: true }
+    state.pause = { kind: 'limit', reason: 'limit', until: START + HOUR }
     state.today.started = 4
     writeWatchState(join(dir, 'deep', 'watch.json'), state)
     const saved = readWatchState(join(dir, 'deep', 'watch.json'))
@@ -55,7 +55,7 @@ describe('the saved state of pulldemon watch', () => {
 
   it('forgets an old plan limit and the count of an earlier day', () => {
     const state = createWatchState([REPO], 20, START)
-    state.pause = { reason: 'limit', until: START + HOUR, resetKnown: true }
+    state.pause = { kind: 'limit', reason: 'limit', until: START + HOUR }
     state.today.started = 20
     const resumed = resumeWatchState(state, [REPO], 20, START + 24 * HOUR)
     expect(resumed.pause).toBeUndefined()
