@@ -34,7 +34,7 @@ npx pulldemon review
 
 The result stays in your terminal. Nothing is posted.
 
-You need Node.js 24 and an AI model on your machine, such as one in Ollama. Linux also needs Bubblewrap.
+You need Node.js 24, Linux with Bubblewrap, and an AI model on your machine, such as one in Ollama.
 [Set up your first review](https://pulld.dev/docs/first-review/) takes you through it.
 
 To review a pull request, sign in to the GitHub CLI. Add `--post` to leave the result as a comment.
@@ -48,7 +48,7 @@ npx pulldemon review --pr 123
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
 - It cannot review while your machine is off.
-- It does not run on Windows without WSL2.
+- It does not run on a Mac yet, or on Windows without WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 

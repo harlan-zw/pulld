@@ -2,12 +2,22 @@
 import { headerLinks, repositoryUrl } from '~/site'
 
 const open = ref(false)
+const header = useTemplateRef<HTMLElement>('header')
+const menuButton = useTemplateRef<HTMLButtonElement>('menuButton')
+onClickOutside(header, () => open.value = false)
+
+function closeWithKeyboard() {
+  if (!open.value)
+    return
+  open.value = false
+  menuButton.value?.focus()
+}
 const route = useRoute()
 watch(() => route.fullPath, () => open.value = false)
 </script>
 
 <template>
-  <header class="relative z-20" @keydown.esc="open = false">
+  <header ref="header" class="relative z-20" @keydown.esc="closeWithKeyboard">
     <div class="pulld-wrap flex w-full items-center justify-between gap-4 pt-4 pb-1.5">
       <NuxtLink
         to="/"
@@ -29,6 +39,7 @@ watch(() => route.fullPath, () => open.value = false)
           GitHub
         </a>
         <button
+          ref="menuButton"
           type="button"
           class="pulld-pill-quiet md:hidden"
           aria-controls="site-menu"

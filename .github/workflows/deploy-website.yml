@@ -55,6 +55,8 @@ jobs:
           grep -Fq '<link rel="canonical" href="https://pulld.dev/">' .output/public/index.html
           grep -Fq '<link rel="canonical" href="https://pulld.dev/raw/">' .output/public/raw/index.html
           grep -Fq '<title>Page not found' .output/public/404.html
+      - name: Check links on the built pages
+        run: node scripts/check-links.ts
       - name: Dry-run Cloudflare deploy
         run: pnpm exec cf deploy .output/public --dry-run
 
