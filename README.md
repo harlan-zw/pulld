@@ -48,7 +48,7 @@ npx pulldemon review --pr 123
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
 - It cannot review while your machine is off.
-- It does not run on a Mac yet, or on Windows without WSL2.
+- Macs are not supported yet. On Windows, it needs WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 
