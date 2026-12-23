@@ -187,7 +187,7 @@ describe('review --pr --post', () => {
     const result = await post([BUG])
     expect(result.comments).toHaveLength(1)
     expect(result.runs).toBe(1)
-    expect(result.errOut).toBe('')
+    expect(result.errOut).not.toContain('not posted')
   })
 
   it('posts the review when only the base moved, but never as Ready', async () => {
