@@ -63,8 +63,13 @@ function uncheckedProblems(report: ReviewReport): StoredProblem[] {
   return (report.earlier ?? []).filter(problem => problem.state === 'not checked' && (problem.severity === 'critical' || problem.severity === 'high'))
 }
 
+/** Shows a tag as text. A stray one could fold away the rest of the comment. Code keeps its own characters. */
+function withoutTags(text: string): string {
+  return text.split(/(`[^`]*`)/).map((part, index) => index % 2 === 1 ? part : part.replaceAll(/<(?=[a-z/!?])/gi, '&lt;')).join('')
+}
+
 function sentence(text: string): string {
-  const clean = text.replaceAll(/\s+/g, ' ').trim()
+  const clean = withoutTags(text.replaceAll(/\s+/g, ' ').trim())
   return clean === '' || /[.!?]$/.test(clean) ? clean : `${clean}.`
 }
 
