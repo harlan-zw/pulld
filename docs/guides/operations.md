@@ -226,6 +226,50 @@ Linked passes and retries count with their original run, even after another push
 A repeated head can reflect a changed base or a requested review. Check the reason before skipping work.
 Provider and revision totals describe the same starts. Do not add the two sets of totals.
 
+## Set lanes and capacity
+
+Pulldemon separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
+
+- **`lanes.review`**: Fast, read-only pull request reviews (`allowMcps: false`, `skills: []`).
+- **`lanes.patch`**: Verified fixes, repairs, and monitor pull requests with concurrency limits, daily job caps, degraded-priority gates, and optional opt-in craft skills.
+
+```yaml
+mode: laptop # laptop | server (or init --mode review-only)
+relayUrl: https://relay.pulld.dev
+defaultAgent: auto
+driverOrder:
+  - claude
+  - codex
+  - opencode
+
+lanes:
+  review:
+    maxConcurrency: 2
+    allowMcps: false
+    skills: []
+  patch:
+    maxConcurrency: 1
+    maxJobsPerDay: 4
+    minPriorityWhenDegraded: 50
+    skills: []
+```
+
+Default lane budgets by `pulld init --mode`:
+
+| Mode | `lanes.review` | `lanes.patch` |
+| --- | --- | --- |
+| `review-only` | `maxConcurrency: 2` | `paused: true`, `maxJobsPerDay: 0` (`allowedLanes: [review]`) |
+| `laptop` | `maxConcurrency: 2` | `maxConcurrency: 1`, `maxJobsPerDay: 4`, `minPriorityWhenDegraded: 50` |
+| `server` | `maxConcurrency: 3` | `maxConcurrency: 2`, `maxJobsPerDay: 10`, `minPriorityWhenDegraded: 50` |
+
+Control the running daemon live over its `0600` local Unix control socket (or from `npx pulldemon ui`):
+
+```bash
+pulld status
+pulld pause patch      # accepts review, patch, or all
+pulld resume patch     # resumes paused lane
+```
+
 ## Manage the daemon service
 
 On Linux hosts running [examples/sandbox/pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service):

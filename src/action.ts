@@ -3687,6 +3687,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
     ...(effectivePrDiffTruncated ? { prDiffTruncated: true } : {}),
     ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
+    // The daemon removes every instruction file from a review archive that does not say this.
+    ...(snapshotUrl ? { instructionsFromBase: effectivePolicyBaseRef !== undefined } : {}),
     ...(fallbackPrContext !== undefined && baseMetadata?.prContext === undefined
       ? { prContext: fallbackPrContext }
       : {}),
