@@ -32,6 +32,8 @@ async function home(files: string[], repositories: string[]) {
 const PROGRAM = 'node_modules/pulldemon/bin/pulld.mjs'
 const temporary = 'This copy of Pulldemon is temporary, so a background service would lose it.'
 const inProject = 'This copy of Pulldemon belongs to a project, so a background service would change with it.'
+/** `npm install --global` in the same terminal would use the folder of the project again. */
+const installElsewhere = (command: string) => `\n\nOpen a new terminal in your home folder, then run:\n  npm install --global pulldemon\n  ${command}`
 const install = (command: string) => `\n\nInstall it, then try again:\n  npm install --global pulldemon\n  ${command}`
 
 describe('a background service needs an installed copy', () => {
@@ -86,7 +88,7 @@ describe('a global folder inside a repository', () => {
     const root = await home([program, 'code/app/src/index.ts', 'code/app/libs/shared/src/index.ts', 'other/note'], ['code/app', 'code/app/libs/shared', '.'])
     const check = (cwd: string) => checkInstalledCopy({ program: join(root, program), env: { HOME: root }, command, fromSource: true, cwd: join(root, cwd) })
     for (const cwd of ['code/app', 'code/app/src', 'code/app/libs/shared/src'])
-      expect(check(cwd)).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: inProject + install(command) } })
+      expect(check(cwd)).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: inProject + installElsewhere(command) } })
     expect(check('other')).toMatchObject({ _tag: 'Ok' })
   })
 
@@ -94,7 +96,7 @@ describe('a global folder inside a repository', () => {
     const [program, node] = [`.npm-global/lib/${PROGRAM}`, 'code/app/.tools/node/bin/node']
     const root = await home([program, node], ['code/app'])
     expect(checkInstalledCopy({ program: join(root, program), node: join(root, node), env: { HOME: root }, command, cwd: join(root, 'code/app') }))
-      .toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/^This Node\.js belongs to a project/) } })
+      .toMatchObject({ _tag: 'Err', error: { message: `This Node.js belongs to a project, so a background service would change with it.\n\nInstall Node.js for your user account. Then open a new terminal in your home folder and run:\n  ${command}` } })
   })
 
   it('stays accepted for nvm and Homebrew', async () => {
@@ -270,7 +272,7 @@ describe('the commands of the service', () => {
 
   it('refuses to install from a global folder of the repository around the person', async () => {
     const program = `code/app/.venv/lib/${PROGRAM}`
-    expect(await run(['service', 'install'], { platform: 'linux', program, cwd: 'code/app' })).toMatchObject({ code: 1, stderr: `${inProject}${install('pulldemon service install')}\n`, changes: [] })
+    expect(await run(['service', 'install'], { platform: 'linux', program, cwd: 'code/app' })).toMatchObject({ code: 1, stderr: `${inProject}${installElsewhere('pulldemon service install')}\n`, changes: [] })
   })
 
   it('leaves a service alone that a person wrote under our name', async () => {

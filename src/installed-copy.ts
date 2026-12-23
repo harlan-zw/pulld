@@ -36,11 +36,11 @@ const IN_PROJECT = 'belongs to a project, so a background service would change w
  * global packages in its `lib` folder. The person never stands in such a clone, but can stand in a project
  * that has a global folder of its own.
  */
-function locate(file: string, env: NodeJS.ProcessEnv, cwd: string | undefined): { inProject: boolean, isPackage: boolean, isHere: boolean } {
+function locate(file: string, env: NodeJS.ProcessEnv, cwd: string | undefined): { inProject: boolean, isPackage: boolean, isGlobal: boolean, isHere: boolean } {
   const owner = /^(.*?)[\\/]node_modules[\\/]/.exec(file)?.[1]
   const isGlobal = owner !== undefined && basename(owner) === 'lib' && !existsSync(join(owner, 'package.json'))
   const isHere = cwd !== undefined && isInSameProject(dirname(file), cwd, env)
-  return { inProject: isHere || (!isGlobal && findProjects(dirname(file), env).length > 0), isPackage: owner !== undefined, isHere }
+  return { inProject: isHere || (!isGlobal && findProjects(dirname(file), env).length > 0), isPackage: owner !== undefined, isGlobal, isHere }
 }
 
 /**
@@ -51,19 +51,20 @@ export function findCopyProblem({ program, node, command, env = process.env, fro
   // Node.js can come from an installer that is a Git clone, so another repository counts only with a package.
   const nodePlace = node === undefined ? undefined : locate(realPlace(node), env, cwd)
   const nodeProblem = node !== undefined && nodePlace?.inProject && (nodePlace.isPackage || nodePlace.isHere)
-    ? { file: node, problem: `Node.js ${IN_PROJECT}`, remedy: `Install Node.js for your user account, then try again:\n  ${command}` }
+    ? { file: node, problem: `Node.js ${IN_PROJECT}`, remedy: `Install Node.js for your user account${nodePlace.isPackage ? ', then try again:' : '. Then open a new terminal in your home folder and run:'}\n  ${command}` }
     : undefined
 
   const file = realPlace(program)
   const isTemporary = TEMPORARY.test(program) || TEMPORARY.test(file)
-  const { inProject, isPackage } = locate(file, env, cwd)
+  const { inProject, isPackage, isGlobal } = locate(file, env, cwd)
   const canChoose = !isTemporary && !isPackage && fromSource !== undefined
   if (!isTemporary && (!inProject || (canChoose && fromSource)))
     return nodeProblem
   return {
     file: program,
     problem: `copy of Pulldemon ${isTemporary ? 'is temporary, so a background service would lose it.' : IN_PROJECT}`,
-    remedy: `Install it, then try again:\n  npm install --global pulldemon\n  ${command}${canChoose ? '\n\nTo run the service from your own clone of Pulldemon, add --from-source.' : ''}`,
+    // In the same terminal, `npm install --global` would use the folder of the project again.
+    remedy: `${inProject && isGlobal ? 'Open a new terminal in your home folder, then run:' : 'Install it, then try again:'}\n  npm install --global pulldemon\n  ${command}${canChoose ? '\n\nTo run the service from your own clone of Pulldemon, add --from-source.' : ''}`,
   }
 }
 
