@@ -1092,10 +1092,13 @@ describe('a finished review beside other text', () => {
     `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
   const clean = block([])
 
-  async function read(finalText: string, earlier: string[] = []) {
+  async function read(finalText: string, earlier: string[] = [], logs: string[] = []) {
     const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
     const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }) })
+    const { ctx } = makeContext({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }),
+      onEvent: event => event.type === 'agent.log' && logs.push(event.summary),
+    })
     return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
   }
 
@@ -1149,6 +1152,42 @@ describe('a finished review beside other text', () => {
     ['a block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
   ])('refuses a clean review after a message with %s', async (_name, text) => {
     expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
+  })
+
+  // Each fault comes from a real answer, or from a field that our prompt does not name.
+  it.each<[string, unknown[], unknown[], string]>([
+    ['a title over the limit', [{ ...finding, summary: 'x'.repeat(230) }], [{ ...finding, summary: `${'x'.repeat(199)}…` }], 'Shortened "summary"'],
+    ['a field that nobody asked for', [{ ...finding, endLine: 12, category: 'bug' }], [finding], 'Ignored "endLine". Ignored "category"'],
+    ['empty optional fields', [{ ...finding, path: '', line: null, fix: ' ', suggestion: null, scope: '' }], [finding], ''],
+    ['a file finding on line 0', [{ ...finding, path: 'src/fee.ts', line: 0 }], [{ ...finding, path: 'src/fee.ts' }], ''],
+    ['a suggestion that we cannot show', [{ ...finding, suggestion: '```ts\nfee()\n```' }], [finding], 'Ignored "suggestion"'],
+    ['a blocking mark that agrees', [{ ...finding, blocking: true }, { ...finding, severity: 'low', blocking: false }], [finding, { ...finding, severity: 'low' }], 'Ignored "blocking"'],
+  ])('keeps every finding with %s', async (_name, sent, shown, note) => {
+    const events: string[] = []
+    expect(await read(block(sent), [], events)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: shown } } })
+    expect(events.filter(event => event.startsWith('Read the review'))).toEqual(note ? [`Read the review with small changes. ${note}.`] : [])
+  })
+
+  it('reads a raw tab in a string, and an empty list beside the review', async () => {
+    const quoted = { ...finding, fix: 'Call\tonce.' }
+    const answer = block([quoted])
+    expect(await read(answer.replace('Call\\tonce.', 'Call\tonce.'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+    expect(await read(answer.replace(/\}\n```$/, ',"comments":[]}\n```'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+  })
+
+  // These faults can change the verdict, so nobody may guess.
+  it.each<[string, Record<string, unknown>]>([
+    ['an unknown severity', { severity: 'urgent' }],
+    ['a severity that is not text', { severity: 1 }],
+    ['a confidence that is not a number', { confidence: 'high' }],
+    ['no confidence', { confidence: null }],
+    ['a line that is not a number', { path: 'src/fee.ts', line: '12' }],
+    ['a path outside the repository', { path: '../secret' }],
+    ['no title', { summary: '' }],
+    ['a blocking mark that disagrees', { severity: 'low', blocking: true }],
+    ['a verdict in an unknown field', { extra: { event: 'REQUEST_CHANGES' } }],
+  ])('refuses a finding with %s', async (_name, fault) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
   })
 
   it('refuses a review that was cut off, also after prose with braces', async () => {

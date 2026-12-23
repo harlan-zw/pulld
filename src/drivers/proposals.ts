@@ -2,9 +2,10 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
-import { containsNestedProposals, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
+import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
+import { repairReviewFindings } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
@@ -234,7 +235,7 @@ export function buildDriverSystemPrompt(
 export const MALFORMED_PROPOSALS_DIAGNOSTIC = 'Malformed pulld-proposals JSON; raw output suppressed from PR comments.'
 
 export type ProposalExtractionResult
-  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean, rejectedReasons?: string[] }
+  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean, repairs?: string[], rejectedReasons?: string[] }
     | { _tag: 'Empty', hadProposalsBlock: boolean, rejectedReasons?: string[] }
     | { _tag: 'Malformed', reason: string }
 
@@ -254,6 +255,12 @@ export function containsRawProposalsPayload(text: string): boolean {
   if (fenceMatch?.[2] !== undefined && RAW_PROPOSALS_LINE_REGEX.test(fenceMatch[2].trim()))
     return true
   return false
+}
+
+/** Agents copy code with real tabs into JSON strings. JSON allows only escaped ones. */
+function escapeRawControls(raw: string): string {
+  const escapes: Record<string, string> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' }
+  return raw.replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, string => string.replace(/[\t\n\r]/g, control => escapes[control]!))
 }
 
 function stripTrailingJsonCommas(raw: string): string {
@@ -360,24 +367,15 @@ function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[]
   if (!trimmed)
     return null
 
-  const strict = parseJsonSafely(trimmed)
-  if (isPlainObject(strict) && Array.isArray(strict.proposals))
-    return { proposals: strict.proposals, recovered: false, extraFields: Object.keys(strict).length > 1 }
-
-  const withoutTrailingCommas = stripTrailingJsonCommas(trimmed)
-  if (withoutTrailingCommas !== trimmed) {
-    const parsedNoTrailing = parseJsonSafely(withoutTrailingCommas)
-    if (isPlainObject(parsedNoTrailing) && Array.isArray(parsedNoTrailing.proposals))
-      return { proposals: parsedNoTrailing.proposals, recovered: true, extraFields: Object.keys(parsedNoTrailing).length > 1 }
+  const escaped = escapeRawControls(trimmed)
+  const withoutTrailingCommas = stripTrailingJsonCommas(escaped)
+  for (const json of [trimmed, escaped, withoutTrailingCommas, dropStrayClosingDelimiters(withoutTrailingCommas)]) {
+    const value = json === null ? null : parseJsonSafely(json)
+    if (isPlainObject(value) && Array.isArray(value.proposals)) {
+      const { proposals, ...extra } = value
+      return { proposals: value.proposals, recovered: json !== trimmed, extraFields: droppedReviewFields(extra, {}) }
+    }
   }
-
-  const balanced = dropStrayClosingDelimiters(withoutTrailingCommas)
-  if (balanced !== null) {
-    const parsedBalanced = parseJsonSafely(balanced)
-    if (isPlainObject(parsedBalanced) && Array.isArray(parsedBalanced.proposals))
-      return { proposals: parsedBalanced.proposals, recovered: true, extraFields: Object.keys(parsedBalanced).length > 1 }
-  }
-
   return null
 }
 
@@ -391,27 +389,6 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
   return { fencedBlocks, outside }
 }
 
-// Keep the same verdict vocabulary for decoded objects and incomplete messages.
-const reviewKeys = new Set([
-  'proposals',
-  'findings',
-  'event',
-  'classification',
-  'severity',
-  'confidence',
-  'proof',
-  'worth',
-  'value',
-  'valueSignals',
-  'visionFit',
-  'scopeFit',
-  'risk',
-  'architecture',
-  'decisions',
-  'needsHuman',
-  'hasUnverifiedAssumptions',
-  'breakGlass',
-])
 const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
 const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
 
@@ -430,26 +407,6 @@ function looksLikeReviewData(text: string, balanced: boolean): boolean {
 /** "No REQUEST_CHANGES needed" denies a veto. Any other mention can be one. */
 function statesVeto(text: string): boolean {
   return /\bREQUEST_CHANGES\b/i.test(text.replace(/\b(?:no|not|without)(?: (?:a|any|need to|need for|reason to))? `?REQUEST_CHANGES\b/gi, ''))
-}
-
-// A bare JSON example in prose is fine unless it contains a misplaced verdict.
-function containsReviewData(value: unknown): boolean {
-  const pending = [value]
-  while (pending.length > 0) {
-    const item = pending.pop()
-    if (isPlainObject(item)) {
-      if (item.type === 'post_review' || Object.keys(item).some(key => reviewKeys.has(key))) {
-        return true
-      }
-      for (const child of Object.values(item))
-        pending.push(child)
-    }
-    else if (Array.isArray(item)) {
-      for (const child of item)
-        pending.push(child)
-    }
-  }
-  return false
 }
 
 // Review callers must see rejected proposals too. The normal publication parser
@@ -502,10 +459,11 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
             return null
           continue
         }
-        const parsed = parseSafeOutputProposal(proposal)
+        const { proposal: repaired } = repairReviewFindings(proposal)
+        const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
-        if (droppedReviewFields(proposal, parsed.value))
+        if (droppedReviewFields(repaired, parsed.value))
           return null
         reviews.push(parsed.value)
       }
@@ -597,6 +555,7 @@ export function parseProposalsFromText(
     : undefined
   const validated: SafeOutputProposal[] = []
   const rejectedReasons: string[] = []
+  const repairs: string[] = []
 
   for (const item of extracted.proposals) {
     let candidate: unknown = item
@@ -606,7 +565,9 @@ export function parseProposalsFromText(
       candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const parsed = parseSafeOutputProposal(candidate)
+    const { proposal, notes } = repairReviewFindings(candidate)
+    repairs.push(...notes)
+    const parsed = parseSafeOutputProposal(proposal)
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -630,6 +591,7 @@ export function parseProposalsFromText(
     _tag: 'Extracted',
     proposals: validated,
     recovered: extracted.recovered,
+    ...(repairs.length > 0 ? { repairs } : {}),
     ...(rejectedReasons.length > 0 ? { rejectedReasons } : {}),
   }
 }
@@ -671,6 +633,8 @@ export async function extractDriverTurnProposals(
         summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
       })
     }
+    if (extracted.repairs)
+      ctx.onEvent({ type: 'agent.log', stream: 'system', summary: `Read the review with small changes. ${extracted.repairs.join('. ')}.` })
     if (extracted.rejectedReasons && extracted.rejectedReasons.length > 0) {
       ctx.onEvent({
         type: 'agent.log',
