@@ -197,13 +197,13 @@ import {
   formatDismissedMarker,
   formatReviewFooter,
   hasRepairLineage,
-  joinPartialReasons,
+  listUnreadParts,
   normalizeBranchRefName,
   readFinishedReview,
   readReviewResult,
   renderWorkingStatusComment,
 } from './review-format.ts'
-import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import {
   createBuiltinReadTools,
@@ -2943,6 +2943,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let failureReason: ActionRunResult['failureReason']
   let limit: Pick<ActionRunResult, 'limitConfirmed' | 'retryAt'> = {}
   let earlierBlockedReview: string | undefined
+  let earlierPartialReview: string | undefined
+  let partialOnThisCommit = false
   const followUpUsage: FollowUpUsage = {}
   let reportedHarnessIssues: HarnessIssueProposal[] = []
 
@@ -3059,6 +3061,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (blocksMerge(readReviewResult(existingOverview.body)))
         earlierBlockedReview = existingOverview.body
       previousReview = readFinishedReview(existingOverview.body)
+      const shown = readReviewResult(existingOverview.body)
+      // A run that stopped halfway keeps the earlier result inside its own.
+      partialOnThisCommit = [shown, shown?.previous].some(review => review?.failedCommit === options.headSha)
+      if (shown?.failedCommit === options.headSha)
+        earlierPartialReview = existingOverview.body
       priorRepairLineage = extractRepairLineage(existingOverview.body)
       if (hasRepairLineage(priorRepairLineage)) {
         effectiveContextJson = {
@@ -5093,12 +5100,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let securityPassIncompleteReason: string | undefined
   let securityCapacityReason: ReviewCapacityReason | undefined
   let partialReview: PartialReview | undefined
-  // Why part of an agent's answer is missing. The daemon sends each reason in the mark of a partial review.
+  // What is missing from an agent's answer. The daemon sends it in the mark of a partial review.
   const unreadParts: string[] = []
   const takeUnreadParts = (marked: Extract<SafeOutputProposal, { type: 'post_review' }>): typeof marked => {
     const { review, reason } = takePartialMark(marked)
-    if (reason)
-      unreadParts.push(redactSecrets(reason, { privateDetails: actionPrivateDetails }))
+    // The agent wrote these words, so they must not ping a person or close an issue.
+    for (const part of reason?.split('\n').filter(line => line.trim()) ?? [])
+      unreadParts.push(neutralizeGitHubMarkdown(redactSecrets(part, { privateDetails: actionPrivateDetails }), { mode: 'pr-body' }))
     return review
   }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
@@ -5120,6 +5128,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
       ['earlier_problem', blocked],
+      ['partial_review', partialOnThisCommit],
       ['unread_history', priorOverviewLookupFailed],
       ['unconfirmed', !reported.limitConfirmed],
       ['unread_policy', basePolicyUnverifiedReason !== undefined],
@@ -5363,15 +5372,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     if (postReviewProposal !== undefined && (securityDiffIncompleteReason || securityPassIncompleteReason || unreadParts.length > 0)
       && (!securityPassIncompleteReason || (postReviewProposal.findings !== undefined && !primaryHasUnstructuredReview))) {
       partialReview = {
-        reason: joinPartialReasons([
+        reason: [
           securityDiffIncompleteReason ? partialDiffReason : undefined,
-          unreadParts.length > 0 ? `${unreadParts.join(' ')} Run the review again.` : undefined,
+          unreadParts.length > 0 ? 'Part of the answer could not be read. Run the review again.' : undefined,
           securityPassIncompleteReason && !securityDiffIncompleteReason
             ? planLimit
               ? unreadParts.length > 0 ? 'The security review did not finish.' : planLimit.partialReason
               : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails })
             : undefined,
-        ]),
+        ].flatMap(reason => reason?.replace(/[.\s]+$/, '') ?? []).join('. '),
+        unreadParts,
+        ...(planLimit?.conclusion !== 'neutral' || unreadParts.length > 0 ? { failedCommit: options.headSha } : {}),
         omittedFiles: omittedDiffFiles,
         ...(previousReview && blocksMerge(previousReview) ? { previousBlocked: previousHeadline ?? 'Blocked', previousReview } : {}),
         ...reviewRetryFor(securityCapacityReason),
@@ -6054,7 +6065,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         await completeCheckRun(
           'failure',
           'Review incomplete',
-          `${describePartialReview(partialReview)}${securityDiffIncompleteReason ? ' Read the files that were left out, or split the pull request.' : ''}`,
+          [
+            `${describePartialReview(partialReview)}${securityDiffIncompleteReason ? ' Read the files that were left out, or split the pull request.' : ''}`,
+            ...listUnreadParts(partialReview),
+          ].join('\n'),
         )
       }
       else if (trigger === 'pr_review' && !postReviewPublished) {
@@ -6109,6 +6123,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       await updateWorkingCommentStatus(planLimit.comment, failureReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, planLimit))
       await completeCheckRun('failure', 'Changes needed', planLimit.summary)
       await reviewLabels?.set('pulld:blocked')
+    }
+    else if (planLimit.block === 'partial_review' && earlierPartialReview) {
+      await updateWorkingCommentStatus(planLimit.comment, failureReason, noteOnEarlierReview(earlierPartialReview, planLimit))
+      await completeCheckRun('failure', 'Review incomplete', planLimit.summary)
+      await reviewLabels?.set('pulld:needs-review')
     }
     else {
       await cleanupPreFlightFailure(planLimit.comment, 'Review incomplete', planLimit.summary, planLimit.conclusion, failureReason)
