@@ -6146,7 +6146,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         await completeCheckRun('neutral', 'Changes needed', summary.join(' '))
       }
       else if (uncheckedBlocker && postReviewPublished) {
-        await completeCheckRun('neutral', 'Earlier problem not checked', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge, so a person must look, or a new review.')
+        await completeCheckRun('neutral', 'Earlier problem not checked', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge. A person must look, or start a new review.')
       }
       else if (postReviewGovernance?.riskFlag) {
         const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'

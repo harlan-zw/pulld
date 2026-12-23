@@ -1536,7 +1536,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
-    ...(input.lostBlockers ? [`${plural(input.lostBlockers, 'problem')} of an earlier review ${input.lostBlockers === 1 ? 'is no longer in this comment, so nobody checked it again. If it is' : 'are no longer in this comment, so nobody checked them again. If they are'} repaired, delete this comment and start a new review.`, ''] : []),
+    ...(input.lostBlockers ? [`We lost ${input.lostBlockers === 1 ? '1 problem' : 'some problems'} of an earlier review and cannot tell if ${input.lostBlockers === 1 ? 'it was' : 'they were'} checked again. If every earlier problem is repaired, delete this comment and start a new review.`, ''] : []),
     ...(input.suggestUpdate ? ['Update Pulldemon where your reviews run. Then it checks earlier problems on each new commit.', ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
