@@ -28,22 +28,6 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: TEMPORARY facts about this machine
-        if: runner.os == 'Linux'
-        run: |
-          id; echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR DBUS=$DBUS_SESSION_BUS_ADDRESS XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
-          systemctl --version | head -1
-          loginctl list-sessions; loginctl show-user "$USER" || true; ls -la /run/user || true
-          systemctl --user is-system-running || true
-          loginctl enable-linger; echo "enable-linger: $?"
-          loginctl show-user "$USER" --property=Linger || true
-          timeout 5 tail -f /dev/null || true
-          systemctl --user is-system-running || true
-          systemctl --user show-environment || true
-          loginctl disable-linger; echo "disable-linger: $?"
-          timeout 15 tail -f /dev/null || true
-          loginctl show-user "$USER" || true
-          systemctl --user is-system-running || true
       - name: Install Bubblewrap
         if: runner.os == 'Linux'
         run: |

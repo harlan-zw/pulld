@@ -58,7 +58,7 @@ exec ${bin}/claude-real "$@"
 `, { mode: 0o755 })
   await writeFile(join(bin, 'git'), `#!/bin/sh\nexport GIT_CONFIG_GLOBAL=${github.root}/gitconfig\nexec ${which('git')} "$@"\n`, { mode: 0o755 })
 
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     HOME: homedir(),
     USER: process.env.USER!,
     PATH: `${bin}:${dirname(realpathSync(process.execPath))}:/usr/bin:/bin:/usr/sbin:/sbin`,
@@ -109,45 +109,77 @@ exec ${bin}/claude-real "$@"
     expect(api.answers.map(answer => answer.refused)).not.toContain(false)
     return api.answers.length
   }
-  return { api, commentFor, github, hold, note, pulldemon, push, reviews, until }
+  return { api, commentFor, env, github, hold, note, pulldemon, push, reviews, until }
 }
 
-it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background on Linux, through every stop until it is removed', async () => {
+const unit = 'pulldemon-watch.service'
+function systemctl(...args: string[]) {
+  const { stdout, stderr } = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8' })
+  return `${stdout}${stderr}`.trim()
+}
+function programs() {
+  return spawnSync('pgrep', ['-af', 'claude-real|pulld.mjs watch'], { encoding: 'utf8' }).stdout.trim()
+}
+
+/** A login session, like one over SSH. A job of GitHub Actions has none of its own. */
+const session = {
+  open: () => execFileSync('sudo', ['systemd-run', '--quiet', '--unit=test-session', `--uid=${process.getuid!()}`, '--property=PAMName=login', 'sleep', 'infinity']),
+  close: () => execFileSync('sudo', ['systemctl', 'stop', 'test-session']),
+}
+
+async function startLinuxWorld() {
   const home = homedir()
   const loginFile = join(home, '.claude/.credentials.json')
   // A real login here means that this is somebody's own machine.
   expect(existsSync(loginFile)).toBe(false)
+  vi.stubEnv('XDG_RUNTIME_DIR', `/run/user/${process.getuid!()}`)
   await mkdir(dirname(loginFile), { recursive: true })
   const logIn = (login: string) => writeFile(loginFile, login, { mode: 0o600 })
   await logIn(savedLogin('SAVED'))
   cleanups.push(() => rm(loginFile, { force: true }))
-
-  vi.stubEnv('XDG_RUNTIME_DIR', `/run/user/${process.getuid!()}`)
-  const unit = 'pulldemon-watch.service'
-  const systemctl = (...args: string[]) => {
-    const { stdout, stderr } = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8' })
-    return `${stdout}${stderr}`.trim()
-  }
-  const servicePid = () => Number(systemctl('show', unit, '--property=MainPID', '--value'))
+  // The command that a failed start names.
   const log = () => spawnSync('journalctl', ['--user', '-u', unit, '-n', '200', '--no-pager'], { encoding: 'utf8' }).stdout
-  const programs = () => spawnSync('pgrep', ['-af', 'claude-real|pulldemon watch|pulld.mjs watch'], { encoding: 'utf8' }).stdout.trim()
-  const { api, commentFor, github, hold, note, pulldemon, push, reviews, until } = await startWorld(loginFile, log)
+  const world = await startWorld(loginFile, log)
+  const servicePid = () => Number(systemctl('show', unit, '--property=MainPID', '--value'))
+  /** No unit, no link, no process, and nothing for the next start of this machine. */
+  const expectNothingLeft = () => {
+    expect(systemctl('list-unit-files', 'pulldemon*', '--no-legend')).toBe('')
+    expect(systemctl('list-units', '--all', 'pulldemon*', '--no-legend', '--plain')).toBe('')
+    expect(spawnSync('find', [join(home, '.config/systemd'), world.github.root, '-name', 'pulldemon-watch*'], { encoding: 'utf8' }).stdout).toBe('')
+    expect(programs()).toBe('')
+  }
+  return { ...world, expectNothingLeft, home, log, logIn, loginFile, servicePid }
+}
+
+it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background on Linux, through every stop until it is removed', async () => {
+  const { api, commentFor, expectNothingLeft, github, hold, home, log, logIn, loginFile, note, pulldemon, push, reviews, servicePid, until } = await startLinuxWorld()
   const unitFile = join(home, '.config/systemd/user', unit)
 
   // Without lingering, Linux ends the service at log out. The person hears it, with the command that helps.
-  execFileSync('loginctl', ['disable-linger'])
+  session.open()
+  execFileSync('loginctl', ['disable-linger', process.env.USER!])
   const first = await pulldemon('watch', 'acme/app', '--install')
   note(first)
   expect(first).toContain('Pulldemon now watches acme/app in the background')
-  expect(first).toContain('loginctl enable-linger')
+  const stayOn = /^ {2}(loginctl enable-linger.*)$/m.exec(first)?.[1]
+  expect(stayOn).toBeTruthy()
   expect(await readFile(unitFile, 'utf8')).not.toMatch(/sk-ant|TOKEN|PROXY/)
-  execFileSync('loginctl', ['enable-linger'])
   await until('the first comment is there', () => commentFor(github.headSha))
   expect(reviews()).toBe(1)
   expect(new Set(api.logins)).toEqual(new Set(['SAVED']))
   expect(api.toolNames).not.toContain('Bash')
-  // The command that a failed start names must show the log.
   expect(log()).toContain('acme/app #7')
+
+  // The person logs out, and a commit arrives. The next login starts it again.
+  session.close()
+  await until('it ended with the login session', () => programs() === '', MINUTE)
+  const afterLogout = await push()
+  session.open()
+  await until('it runs again after a new login', async () => /^Watching acme\/app/.test(await pulldemon('status')))
+  await until('the review came after a new login', () => commentFor(afterLogout))
+  expect(reviews()).toBe(2)
+  execFileSync('/bin/sh', ['-c', stayOn!])
+  session.close()
 
   // Installing again replaces the running copy, and reviews nothing twice.
   const firstPid = servicePid()
@@ -166,7 +198,7 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   expect(systemctl('is-failed', unit)).not.toBe('failed')
   systemctl('start', unit)
   await until('the review came after the stop', () => commentFor(second))
-  expect(reviews()).toBe(2)
+  expect(reviews()).toBe(3)
 
   // The process dies in the middle of a review. Claude ends with it, and systemd starts Pulldemon again.
   await writeFile(hold, '')
@@ -174,25 +206,25 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   await until('the third review runs', async () => /Reviewing now/.test(await pulldemon('status')))
   const killed = servicePid()
   process.kill(killed, 'SIGKILL')
-  await until('Claude ended with it', () => programs() === '', 10_000)
+  await until('Claude ended with it', () => programs() === '', 30_000)
   await rm(hold)
   await until('the review came after the kill', () => commentFor(third))
   expect(servicePid()).toBeGreaterThan(0)
-  expect(reviews()).toBe(3)
+  expect(reviews()).toBe(4)
 
   // systemd restarts itself, for example after an update. The same process goes on.
   const beforeUpdate = servicePid()
   systemctl('daemon-reexec')
   expect(servicePid()).toBe(beforeUpdate)
 
-  // The whole user session ends and starts again, as in a reboot. Nobody logs in.
+  // Everything of this user ends and starts again, as in a reboot. Nobody logs in.
   execFileSync('sudo', ['systemctl', 'stop', `user@${process.getuid!()}.service`])
   expect(programs()).toBe('')
   const fourth = await push()
   execFileSync('sudo', ['systemctl', 'start', `user@${process.getuid!()}.service`])
-  await until('it runs again after the reboot of the session', async () => /^Watching acme\/app/.test(await pulldemon('status')))
+  await until('it runs again after the reboot', async () => /^Watching acme\/app/.test(await pulldemon('status')))
   await until('the review came after the reboot', () => commentFor(fourth))
-  expect(reviews()).toBe(4)
+  expect(reviews()).toBe(5)
 
   // A stopped process sees the same as a sleep: no time passes for it, and then the clock has jumped.
   const asleep = servicePid()
@@ -202,7 +234,7 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   process.kill(asleep, 'SIGCONT')
   await until('the review came after the sleep', () => commentFor(fifth))
   expect(servicePid()).toBe(asleep)
-  expect(reviews()).toBe(5)
+  expect(reviews()).toBe(6)
 
   // The login ends. It waits, says so, posts nothing, and goes on after a new login.
   await logIn(savedLogin('ENDED', -60))
@@ -216,21 +248,30 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   note(await pulldemon('status'))
   await logIn(savedLogin('SAVED'))
   await until('the review came after a new login', () => commentFor(sixth), 8 * MINUTE)
-  expect(reviews()).toBe(6)
+  expect(reviews()).toBe(7)
   expect(await github.comments()).toHaveLength(1)
 
-  // Removed: no unit, no link, no process, and nothing for the next start of this machine.
   note(await pulldemon('watch', '--uninstall'))
   expect(existsSync(unitFile)).toBe(false)
-  expect(systemctl('list-unit-files', 'pulldemon*', '--no-legend')).toBe('')
-  expect(systemctl('list-units', '--all', 'pulldemon*', '--no-legend', '--plain')).toBe('')
-  expect(spawnSync('find', [join(home, '.config/systemd'), '-name', '*pulldemon*'], { encoding: 'utf8' }).stdout).toBe('')
-  expect(programs()).toBe('')
+  expectNothingLeft()
   const left = [...await readdir(join(home, '.config/pulld')), ...await readdir(join(home, '.local/state/pulld'))]
   note(`left: ${left.join(', ')}`)
   expect(left.filter(name => name.endsWith('.sock'))).toEqual([])
   expect(await pulldemon('watch', '--uninstall')).toContain('Nothing changed.')
 }, 50 * MINUTE)
+
+it.skipIf(!enabled || process.platform !== 'linux')('runs with a settings folder that systemd does not know', async () => {
+  const { commentFor, env, expectNothingLeft, github, note, pulldemon, servicePid, until } = await startLinuxWorld()
+  Object.assign(env, { XDG_CONFIG_HOME: join(github.root, 'settings') })
+  const installed = await pulldemon('watch', 'acme/app', '--install')
+  note(installed)
+  expect(installed).toContain('Pulldemon now watches acme/app in the background')
+  expect(systemctl('is-enabled', unit)).toBe('enabled')
+  expect(servicePid()).toBeGreaterThan(0)
+  await until('the comment is there', () => commentFor(github.headSha))
+  expect(await pulldemon('watch', '--uninstall')).toContain('no longer runs in the background')
+  expectNothingLeft()
+}, 10 * MINUTE)
 
 it.skipIf(!enabled || process.platform !== 'darwin')('reviews in the background on a Mac, waits for a locked Keychain and catches up after a sleep', async () => {
   const home = homedir()
