@@ -111,6 +111,14 @@ describe('why Claude Code is not ready', () => {
 })
 
 describe('why the sandbox is not ready', () => {
+  it('says what it means on a Mac when the next command finds no fault', () => {
+    // The command allows everything, so it can succeed while our own rules do not.
+    expect(explainMissingSandbox('darwin', undefined)).toEqual({
+      detail: 'macOS did not start a program in our sandbox. If the next command prints nothing, the fault is in our rules. Please tell us: https://github.com/harlan-zw/pulld/issues',
+      command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true',
+    })
+  })
+
   const linux = (programs: Record<string, string>, settings: Record<string, string> = {}, files: string[] = []) => explainMissingSandbox('linux', undefined, {
     find: name => programs[name],
     readSetting: name => settings[name],

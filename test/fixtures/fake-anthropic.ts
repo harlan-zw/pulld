@@ -44,7 +44,8 @@ function createCertificate(folder: string): { key: string, cert: string, certifi
   return { key: readFileSync(join(folder, 'api.key'), 'utf8'), cert: readFileSync(join(folder, 'api.pem'), 'utf8'), certificate: join(folder, 'ca.pem') }
 }
 
-export async function startFakeAnthropic(folder: string, tools: ToolRequest[], finalText: string): Promise<FakeAnthropic> {
+/** `endless` asks for the same tools again and again, so the review never ends by itself. */
+export async function startFakeAnthropic(folder: string, tools: ToolRequest[], finalText: string, { endless = false } = {}): Promise<FakeAnthropic> {
   const { key, cert, certificate } = createCertificate(folder)
   const seen: Omit<FakeAnthropic, 'proxy' | 'close'> = { certificate, logins: [], renewed: [], toolNames: new Set(), answers: [], otherHosts: [] }
 
@@ -74,9 +75,9 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
       if (tool)
         seen.answers.push({ ...tool, refused: result.is_error === true, text: typeof result.content === 'string' ? result.content : JSON.stringify(result.content) })
     }
-    const useTools = (input.tools ?? []).length > 0 && results.length === 0 && tools.length > 0
+    const useTools = (input.tools ?? []).length > 0 && (endless || results.length === 0) && tools.length > 0
     const content = useTools
-      ? tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}`, name: tool.name, input: tool.input }))
+      ? tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}_${seen.logins.length}`, name: tool.name, input: tool.input }))
       : [{ type: 'text', text: finalText }]
     const message = { id: 'msg_fake', type: 'message', role: 'assistant', model: input.model, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }
     const stopReason = useTools ? 'tool_use' : 'end_turn'

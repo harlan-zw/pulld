@@ -1,7 +1,7 @@
 import type { FakeAnthropic, ToolRequest } from './fixtures/fake-anthropic.ts'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
@@ -63,9 +63,9 @@ function useOwnKeychain() {
 /** Shows the message when a review stops, so a failed run on a far machine explains itself. */
 const outcome = (result: Awaited<ReturnType<typeof runLocalReview>>) => result._tag === 'Ok' ? result.value.status : result.error.message
 
-interface Setup { login?: { name: string, secondsLeft: number }, token?: string, tools?: (home: string, change: string) => ToolRequest[] }
+interface Setup { login?: { name: string, secondsLeft: number }, token?: string, tools?: (home: string, change: string) => ToolRequest[], endless?: boolean }
 
-async function setup({ login, token, tools }: Setup) {
+async function setup({ login, token, tools, endless }: Setup) {
   const root = realpathSync(await mkdtemp(join(tmpdir(), 'pulld-real-claude-')))
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   // The Keychain belongs to the real account, so a Mac keeps its own home folder.
@@ -100,7 +100,7 @@ async function setup({ login, token, tools }: Setup) {
   await mkdir(bin)
   const claude = execFileSync('/bin/sh', ['-c', 'command -v claude'], { encoding: 'utf8' }).trim()
   await symlink(realpathSync(claude), join(bin, 'claude'))
-  const api: FakeAnthropic = await startFakeAnthropic(bin, tools?.(home, change) ?? [], finalText)
+  const api: FakeAnthropic = await startFakeAnthropic(bin, tools?.(home, change) ?? [], finalText, { endless })
   cleanups.push(api.close)
   const path = `${bin}:${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`
   vi.stubEnv('PATH', path)
@@ -112,7 +112,7 @@ async function setup({ login, token, tools }: Setup) {
     NODE_EXTRA_CA_CERTS: api.certificate,
     ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}),
   }
-  return { api, env, readLogin, start: () => runLocalReview({ baseRef: 'main', cwd: change, env }) }
+  return { root, change, api, env, readLogin, start: () => runLocalReview({ baseRef: 'main', cwd: change, env }) }
 }
 
 describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
@@ -149,6 +149,41 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(api.renewed).toEqual(['EXPIRED'])
     expect(api.logins.at(-1)).toBe('RENEWED')
     expect(await readLogin()).toContain('FAKE-RENEWED')
+  })
+
+  it.each<[string, NodeJS.Signals | undefined]>([
+    ['Ctrl+C', 'SIGINT'],
+    ['a request to end', 'SIGTERM'],
+    ['a closed terminal', undefined],
+    ['a crash of Pulldemon', 'SIGKILL'],
+  ])('ends Claude, and its use of your plan, after %s', async (how, stopSignal) => {
+    const { root, change, api, env } = await setup({
+      login: { name: 'SAVED', secondsLeft: 86_400 },
+      tools: () => [{ name: 'Grep', input: { pattern: 'marker' } }],
+      endless: true,
+    })
+    const temporary = join(root, 'tmp')
+    await mkdir(temporary)
+    const command = [process.execPath, '--experimental-strip-types', join(import.meta.dirname, '../src/cli-entry.ts'), 'review', '--base', 'main', '--driver', 'claude']
+    // script(1) is a terminal of its own. When it dies, the system tells the programs in it that their terminal is gone.
+    const terminal = isMac ? ['script', '-q', '/dev/null', ...command] : ['script', '-qec', command.join(' '), '/dev/null']
+    const [program, ...args] = stopSignal ? command : terminal
+    const child = spawn(program!, args, { cwd: change, env: { ...env, TMPDIR: temporary }, stdio: 'ignore' })
+    const claudes = () => spawnSync('pgrep', ['-f', `${temporary}.*path-guard`], { encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean)
+    await vi.waitFor(() => expect(api.logins.length).toBeGreaterThan(4), { timeout: 60_000, interval: 100 })
+    expect(claudes().length).toBeGreaterThan(0)
+
+    child.kill(stopSignal ?? 'SIGKILL')
+    await vi.waitFor(() => expect(claudes(), how).toEqual([]), { timeout: 10_000, interval: 100 })
+    const wait = (milliseconds: number) => new Promise(done => setTimeout(done, milliseconds))
+    // One request can already be on its way.
+    await wait(500)
+    const asked = api.logins.length
+    await wait(3000)
+    expect(api.logins.length, how).toBe(asked)
+    // A crash leaves the folder, because nothing is there to delete it.
+    if (how !== 'a crash of Pulldemon')
+      expect(await readdir(temporary), how).toEqual([])
   })
 
   it.runIf(isMac)('uses the token that you set, and leaves the Keychain closed', async () => {

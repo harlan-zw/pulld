@@ -82,7 +82,7 @@ async function onMac(options: { inside?: State, outside?: State, token?: string,
     return { result, calls: (await readFile(join(bin, 'calls'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean) }
   }
   const doctor = () => runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-  return { start, doctor }
+  return { start, doctor, bin }
 }
 
 describe('your own Claude login on a Mac', () => {
@@ -149,12 +149,14 @@ describe('your own Claude login on a Mac', () => {
   })
 
   it('offers only agents that a Mac may start', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'pulld-mac-empty-'))
-    dirs.push(home)
-    const report = await runDoctor({ env: { HOME: home, PATH: home }, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-    const drivers = report.checks.find(check => check.id === 'drivers')
+    const { start, doctor, bin } = await onMac()
+    await rm(join(bin, 'claude'))
+    const { result } = await start()
+    const drivers = (await doctor()).checks.find(check => check.id === 'drivers')
     expect(drivers).toMatchObject({ status: 'fail', remedy: expect.stringContaining('OpenCode') })
-    expect(JSON.stringify(drivers)).not.toContain('Codex')
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Claude plan[\s\S]*A model on this machine[\s\S]*Install OpenCode/) } })
+    // Codex has a shell, with a key and with a ChatGPT login.
+    expect(JSON.stringify([drivers, result])).not.toMatch(/codex|chatgpt/i)
   })
 
   it('lets doctor say that this has only met a test login', async () => {

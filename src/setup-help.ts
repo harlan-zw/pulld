@@ -42,7 +42,7 @@ const THIS_SYSTEM = { find: findProgram, exists: existsSync, readSetting: readKe
 /** Tells a missing Bubblewrap from one that the system blocks. */
 export function explainMissingSandbox(platform: NodeJS.Platform, path: string | undefined, system = THIS_SYSTEM): SetupProblem {
   if (platform === 'darwin')
-    return { detail: 'The macOS sandbox does not start.', command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true' }
+    return { detail: 'macOS did not start a program in our sandbox. If the next command prints nothing, the fault is in our rules. Please tell us: https://github.com/harlan-zw/pulld/issues', command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true' }
   const program = system.find('bwrap', path)
   if (!program) {
     const install = INSTALL_BUBBLEWRAP.find(([manager]) => system.find(manager, path))

@@ -1,3 +1,4 @@
+import type { MacLogin } from '../src/drivers/types.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -78,15 +79,15 @@ const node = realpathSync(process.execPath)
 const onThrowawayMac = it.runIf(process.env.CI)
 
 /** A real job in a real sandbox, next to files that it must not reach. */
-async function startJob() {
+async function startJob(options: { macLogin?: MacLogin, home?: string } = {}) {
   const home = realpathSync(await mkdtemp(join(tmpdir(), 'pulld-seatbelt-')))
   cleanups.push(() => rm(home, { recursive: true, force: true }))
-  vi.stubEnv('HOME', home)
+  vi.stubEnv('HOME', options.home ?? home)
   await mkdir(join(home, '.ssh'))
   await writeFile(join(home, '.ssh/id_ed25519'), 'private key')
   await writeFile(join(home, 'notes.txt'), 'private notes')
 
-  const prepared = await prepareJobSandbox({ job, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', requireSandbox: true })
+  const prepared = await prepareJobSandbox({ job, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', requireSandbox: true, ...(options.macLogin ? { macLogin: options.macLogin } : {}) })
   if (prepared._tag === 'Err')
     throw new Error(prepared.error.message)
   cleanups.push(prepared.value.cleanup)
@@ -131,6 +132,26 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const inside = run('/usr/bin/security', ['find-generic-password', ...item, '-w'], { home: realHome })
     expect(inside.status).not.toBe(0)
     expect(inside.stdout).toBe('')
+  })
+
+  onThrowawayMac('lets one Apple program read the Keychain for a Claude login, and nothing change it', async () => {
+    const item = ['-s', 'pulldemon-login-entry']
+    const remove = () => outside('security', ['delete-generic-password', ...item])
+    remove()
+    cleanups.push(async () => remove())
+    const { run } = await startJob({ macLogin: 'keychain', home: realHome })
+    const inside = (command: string, args: string[]) => run(command, args, { home: realHome })
+    const read = ['find-generic-password', ...item, '-w']
+    outside('security', ['add-generic-password', '-a', 'pulldemon', ...item, '-w', 'a login'])
+
+    // This is what Claude Code needs, and why its reviewer has no shell.
+    expect(inside('/usr/bin/security', read)).toMatchObject({ status: 0, stdout: 'a login\n' })
+    const file = join(realHome, 'Library/Keychains/login.keychain-db')
+    expect(outside('/bin/cat', [file]).status).toBe(0)
+    expect(inside('/bin/cat', [file])).toMatchObject({ status: 1, stdout: '' })
+    expect(inside('/usr/bin/security', ['delete-generic-password', ...item]).status).not.toBe(0)
+    expect(inside('/usr/bin/security', ['add-generic-password', '-U', '-a', 'pulldemon', ...item, '-w', 'changed']).status).not.toBe(0)
+    expect(outside('security', read).stdout).toBe('a login\n')
   })
 
   it('writes only inside the job', async () => {
