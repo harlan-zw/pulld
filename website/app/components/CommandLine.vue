@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { useClipboard } from '@vueuse/core'
-import { reviewCommand } from '~/quickstart'
 
-const { text = reviewCommand, prompt = false } = defineProps<{ text?: string, prompt?: boolean }>()
+const { text, prompt = false } = defineProps<{ text: string, prompt?: boolean }>()
 const { copy, copied } = useClipboard({ legacy: true })
 const failed = ref(false)
 
@@ -17,12 +16,12 @@ async function copyText() {
 </script>
 
 <template>
-  <div class="pulld-cli-dock" :class="{ 'w-full justify-between rounded-xl py-3': text !== reviewCommand }">
-    <span v-if="!prompt" class="font-mono text-sm font-bold text-mint select-none" aria-hidden="true">$</span>
+  <div class="pulld-cli-dock" :class="{ 'w-full justify-between rounded-xl py-3': text.length > 40 }">
+    <span v-if="!prompt && !text.includes('\n')" class="font-mono text-sm font-bold text-mint select-none" aria-hidden="true">$</span>
     <component
       :is="prompt ? 'span' : 'code'"
-      class="min-w-0 text-chalk select-all wrap-anywhere"
-      :class="prompt ? 'text-base leading-snug' : 'font-mono text-sm'"
+      class="min-w-0 grow text-chalk select-all wrap-anywhere"
+      :class="prompt ? 'text-base leading-snug' : 'font-mono text-sm leading-relaxed whitespace-pre-line'"
     >{{ text }}</component>
     <button
       v-if="!failed"

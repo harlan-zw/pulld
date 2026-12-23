@@ -16,10 +16,10 @@ import { isTrustedMaintainerAuthor } from '../publisher.ts'
 import {
   cleanFindingSummary,
   extractStatusHeadline,
+  extractUnclearedHeadline,
   findingFingerprint,
   formatReviewFooter,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
-  PARTIAL_REVIEW_LEAD,
   patchReleaseReviewFlag,
 } from '../review-format.ts'
 import { neutralizeGitHubMarkdown, redactSecrets } from '../scrubber.ts'
@@ -321,10 +321,7 @@ export function extractEffectivePreviousHeadline(overviewBody: string): string |
   const previous = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)?.[1]?.trim() || undefined
   if (/^(?:Reviewing|Waiting|Deferred|Skipped|Error|Review incomplete|Security pass incomplete)\b/i.test(headline))
     return previous
-  // A partial review does not clear an earlier result.
-  if (previous && !isBlockingReviewHeadline(headline) && overviewBody.includes(`\n${PARTIAL_REVIEW_LEAD} `))
-    return previous
-  return headline
+  return (isBlockingReviewHeadline(headline) ? undefined : extractUnclearedHeadline(overviewBody)) ?? headline
 }
 
 export function renderDeterministicCommandReply(

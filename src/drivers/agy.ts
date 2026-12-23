@@ -5,6 +5,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
@@ -326,10 +327,10 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       })
     }
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...sanitizeAgyEnv(baseEnv),
       ...toolBrokerEnv(ctx),
-    }
+    })
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
       : { command: binary, args, env }
