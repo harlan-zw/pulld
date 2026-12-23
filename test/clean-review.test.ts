@@ -15,7 +15,7 @@ const run = promisify(execFile)
 const dirs: string[] = []
 afterEach(async () => {
   for (const dir of dirs.splice(0))
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
 const note: ReviewFindingProposal = { summary: 'The helper has no test', proof: 'No test covers it.', severity: 'medium', confidence: 80 }
@@ -25,7 +25,7 @@ const possible: ReviewFindingProposal = { ...note, summary: 'The retry may never
 async function reviewEdit(findings: ReviewFindingProposal[], args: string[] = []) {
   const cwd = await mkdtemp(join(tmpdir(), 'pulld-clean-review-'))
   dirs.push(cwd)
-  const git = (...command: string[]) => run('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...command], { cwd })
+  const git = (...command: string[]) => run('git', ['-c', 'maintenance.auto=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...command], { cwd })
   await git('init', '-qb', 'main')
   await writeFile(join(cwd, 'README.md'), 'one\n')
   await git('add', '.')
