@@ -1498,7 +1498,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         })
         // The relay then sends a job that needs a shell to another machine, not to this Mac.
         if (options.sandboxBackend === 'seatbelt') {
-          const allowed = seatbeltTrustTiers(probed.kind)
+          // This service has no way to hand a Claude login to the sandbox, so Claude would take a job and fail.
+          const allowed = probed.kind === 'claude' ? [] : seatbeltTrustTiers(probed.kind)
           return { ...probed, trustTiers: (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => allowed.includes(tier)) }
         }
         if (inOuterSandbox && probed.kind === 'codex') {
@@ -1831,12 +1832,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
       if (!activeDriver) {
-        const isBlockedHere = ({ kind, ready }: DaemonDriverStatus): boolean => ready && (job.backend === 'auto' || job.backend === kind) && isDriverBlockedForJob(kind, job)
-        // A Mac has one reason for every agent that it does not start, so it comes before the others.
-        if (options.sandboxBackend === 'seatbelt' && [...driverStatuses.values()].some(isBlockedHere)) {
+        const blocked = [...driverStatuses.values()].filter(({ kind, ready }) => ready && (job.backend === 'auto' || job.backend === kind) && isDriverBlockedForJob(kind, job))
+        // A Mac has its own reasons, so they come before the others.
+        if (options.sandboxBackend === 'seatbelt' && blocked.length > 0) {
+          const needsLogin = job.trustTier === 'untrusted' && blocked.every(({ kind }) => kind === 'claude')
           finishWithStatus(
             'failed',
-            `This Mac cannot run this ${job.trustTier} job, because ${SEATBELT_SHELL_REASON} Run the daemon with --sandbox docker, or on Linux.`,
+            `This Mac cannot run this ${job.trustTier} job, because ${needsLogin ? 'this service cannot use a Claude login in the macOS sandbox.' : SEATBELT_SHELL_REASON} Use a local model, or run the daemon with --sandbox docker.`,
           )
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {

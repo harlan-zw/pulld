@@ -961,7 +961,7 @@ export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secr
 
 /**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.
- * `kern.proc` stays out, so a job cannot list your other programs.
+ * `kern.proc` stays out, so no single call lists your other programs. A program can still try each process number.
  */
 const SEATBELT_SYSCTLS: readonly string[] = [
   'hw.',
@@ -983,6 +983,16 @@ const SEATBELT_SYSCTLS: readonly string[] = [
   'sysctl.proc_cputype',
   'vm.loadavg',
 ]
+
+/**
+ * Homebrew keeps the data and the settings of local databases beside its programs, so those folders are closed.
+ * Its Node.js does not start without the settings and certificates of OpenSSL.
+ */
+const SEATBELT_HOMEBREW_RULES: readonly string[] = ['/opt/homebrew', '/usr/local'].flatMap(root => [
+  `(deny file-read* (subpath "${root}/var") (subpath "${root}/etc"))`,
+  `(allow file-read* (literal "${root}/etc/openssl@3/openssl.cnf") (literal "${root}/etc/openssl@3/cert.pem")`,
+  `  (subpath "${root}/etc/openssl@3/certs") (subpath "${root}/etc/ca-certificates"))`,
+])
 
 /** Not `/dev/tty` or `/dev/ttys*`: those are your own terminals, with everything that you type. */
 const SEATBELT_DEVICE_RULES: readonly string[] = [
@@ -1176,6 +1186,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   for (const literal of allowedReadLiterals)
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
+
+  lines.push(...SEATBELT_HOMEBREW_RULES)
 
   // Defense-in-depth: keep high-value credential paths explicitly denied after allow rules.
   lines.push('(deny file-read*')

@@ -46,9 +46,9 @@ npx pulldemon status
 
 Check that the daemon connects to the relay and your provider is ready.
 The service uses `systemd --user` on Linux or `launchd` on macOS.
-On a Mac, a local model reviews every pull request. Another agent reviews only pull requests from forks.
-For your own pull requests that agent gets a shell, and macOS lets a shell read secrets from your other programs.
-To review those, run `npx pulldemon review` or run the daemon with `--sandbox docker`.
+On a Mac, use a local model for the service. Claude, Codex and Antigravity do not run in the service there.
+OpenCode with an API key can review only pull requests from forks on a Mac, and nobody has tried it yet.
+The reason is that macOS lets an agent with a shell read secrets from your other programs. For other agents, run the daemon with `--sandbox docker`.
 Keep this machine and your provider online for automatic reviews.
 
 ## 3. Preview and apply the workflow

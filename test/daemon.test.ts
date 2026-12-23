@@ -2652,19 +2652,20 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
       const tiers = hello?._tag === 'DaemonHello' ? Object.fromEntries(hello.drivers.map(driver => [driver.kind, driver.trustTiers])) : {}
-      expect(tiers).toEqual({ claude: ['untrusted'], opencode: ['untrusted'], http: ['trusted', 'untrusted'], codex: [], agy: [] })
+      expect(tiers).toEqual({ claude: [], opencode: ['untrusted'], http: ['trusted', 'untrusted'], codex: [], agy: [] })
 
       const refused = [
         { id: 'claude-trusted', backend: 'claude', trustTier: 'trusted' },
+        { id: 'claude-untrusted', backend: 'claude', trustTier: 'untrusted', reason: 'this service cannot use a Claude login in the macOS sandbox.' },
         { id: 'codex-untrusted', backend: 'codex', trustTier: 'untrusted' },
         { id: 'pinned-model', backend: 'auto', model: 'gpt-6.2-sol', trustTier: 'untrusted' },
         { id: 'pinned-claude', backend: 'auto', model: 'claude-opus-5-5', trustTier: 'trusted' },
       ] as const
       for (const job of refused) {
-        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ ...job, allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: job.id, backend: job.backend, trustTier: job.trustTier, ...('model' in job ? { model: job.model } : {}), allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
         const finished = () => ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === job.id && f.event.type === 'job.completed')
         await waitFor(() => finished() !== undefined)
-        expect(finished(), job.id).toMatchObject({ event: { status: 'failed', message: `This Mac cannot run this ${job.trustTier} job, because macOS lets an agent with a shell read secrets from your other programs. Run the daemon with --sandbox docker, or on Linux.` } })
+        expect(finished(), job.id).toMatchObject({ event: { status: 'failed', message: `This Mac cannot run this ${job.trustTier} job, because ${'reason' in job ? job.reason : 'macOS lets an agent with a shell read secrets from your other programs.'} Use a local model, or run the daemon with --sandbox docker.` } })
       }
     }
     finally {
