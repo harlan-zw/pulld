@@ -2,9 +2,9 @@ import type { ActionWebSocket } from '../src/action.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import {
@@ -404,11 +404,17 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
     await writeFile(join(repoDir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
     await writeFile(join(repoDir, 'auth.ts'), 'export function verifyToken() { return false }\n', 'utf8')
-    execFileSync('git', ['add', '.pulld.yaml', 'auth.ts'], { cwd: repoDir })
+    const changed = ['.github/workflows/ci.yml', 'src/auth/token.ts']
+    for (const file of changed) {
+      await mkdir(dirname(join(repoDir, file)), { recursive: true })
+      await writeFile(join(repoDir, file), 'old\n', 'utf8')
+    }
+    execFileSync('git', ['add', '.'], { cwd: repoDir })
     execFileSync('git', ['commit', '-m', 'base'], { cwd: repoDir })
     const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
     execFileSync('git', ['checkout', '-b', 'feat/auth-pr'], { cwd: repoDir })
-    await writeFile(join(repoDir, 'auth.ts'), 'export function verifyToken() { return true }\n', 'utf8')
+    for (const file of changed)
+      await writeFile(join(repoDir, file), 'new\n', 'utf8')
     execFileSync('git', ['commit', '-am', 'update auth'], { cwd: repoDir })
     const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
 
@@ -520,6 +526,8 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
         return Response.json({
           number,
           title: number === 11 ? 'Update rule\nhandling' : 'Prior PR',
+          user: { login: number === 11 ? 'teammate' : 'stranger', type: 'User' },
+          author_association: number === 11 ? 'MEMBER' : 'NONE',
           state: 'closed',
           body: 'Do not include the whole conversation',
           ...(number === 22 ? { pull_request: {} } : {}),
@@ -605,7 +613,8 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
           expect(context.relatedWork).toEqual(index === 0
             ? [
                 { number: 11, kind: 'issue', state: 'closed', title: 'Update rule handling' },
-                { number: 22, kind: 'pr', state: 'closed', title: 'Prior PR' },
+                // An outside author wrote this title, so only the reference stays.
+                { number: 22, kind: 'pr', state: 'closed' },
               ]
             : undefined)
         }

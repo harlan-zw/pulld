@@ -1,5 +1,6 @@
 import type { LocalReviewResult } from '../src/local-review.ts'
 import type { DaemonProfile } from '../src/profile.ts'
+import type { ReviewComment } from '../src/pull-request-comment.ts'
 import type { Result, TaskFailure } from '../src/types.ts'
 import type { ReviewRequest } from '../src/watch/loop.ts'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -76,7 +77,7 @@ function result(changes: Partial<LocalReviewResult> = {}): LocalReviewResult {
 
 function steps(answer: Result<LocalReviewResult, TaskFailure>, notReady?: { detail: string, remedy: string }) {
   const runReview = vi.fn(async () => answer)
-  const publish = vi.fn(async () => ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1', action: 'created' as const }))
+  const publish = vi.fn(async (_comment: ReviewComment) => ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1', action: 'created' as const }))
   return { runReview, publish, steps: createReviewSteps({ env: {}, cwd: '/', exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }), checkReady: async () => notReady ? err(notReady) : ok(undefined), runReview, publish }) }
 }
 
@@ -137,6 +138,14 @@ describe('the review step of pulldemon watch', () => {
     expect(await steps(ok(partial)).steps.review(request)).toMatchObject(ok({ result: { _tag: 'Partial', reason: 'It could read only the diff, not the whole files.' } }))
   })
 
+  it.each([
+    ['ran out of time', { partial: { reason: 'Time ran out after 30 minutes.' }, riskFlag: { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' } }, 'Time ran out after 30 minutes.'],
+    ['did not see every file', { reading: { inPart: true }, riskFlag: { kind: 'review', label: 'file not read', reason: '2 built files were not read.' } }, '2 built files were not read.'],
+    ['did not see every file, and the checks still run', { reading: { inPart: true }, riskFlag: { kind: 'review', label: 'CI pending', reason: 'CI checks are still pending.' } }, 'It could not read the whole change.'],
+  ] as [string, Partial<LocalReviewResult>, string][])('calls a review partial when it %s', async (_name, changes, reason) => {
+    expect(await steps(ok(result({ verdict: 'review', ...changes }))).steps.review(request)).toMatchObject(ok({ result: { _tag: 'Partial', reason } }))
+  })
+
   it('pays for nothing when this machine is not ready, and names the fix', async () => {
     const { runReview, steps: { review } } = steps(ok(result()), { detail: 'Claude Code is not signed in.', remedy: 'Run claude auth login.' })
     expect(await review(request)).toEqual(err({ _tag: 'Authorization', message: 'Claude Code is not signed in. Run claude auth login.', beforeStart: true }))
@@ -168,6 +177,7 @@ describe('the review step of pulldemon watch', () => {
     const { publish, steps: { post } } = steps(ok(result()))
     const review = { result: { _tag: 'Clear' as const }, headSha: 'c'.repeat(40), baseSha: 'b'.repeat(40), body: 'saved' }
     expect(await post(request, review)).toEqual(ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1' }))
-    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ repository: 'acme/app', prNumber: 12, headSha: 'c'.repeat(40), baseRef: 'main', body: 'saved' }))
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ repository: 'acme/app', prNumber: 12, headSha: 'c'.repeat(40), baseRef: 'main' }))
+    expect(publish.mock.calls[0]![0].body(undefined)).toBe('saved')
   })
 })

@@ -1,7 +1,9 @@
+import type { LimitBlock, PlanLimit } from './action/plan-limit.ts'
 import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
+import type { ReviewResult } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -23,7 +25,7 @@ import type {
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { ZeroTouchEventInput } from './repo-policy.ts'
-import type { ObserveShadowMarkerState, RepairLineageState, ReviewCapacityReason, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
+import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewCapacityReason, ReviewRetry, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { ArchitectureStatus, FourAxisClassification, JsonObject, Result, RiskLevel, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -33,6 +35,7 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
+import { describePlanLimit, noteOnEarlierReview, stopOwnAutoMerge } from './action/plan-limit.ts'
 import { refreshReviewLabel } from './action/refresh-label.ts'
 import { createReviewLabels } from './action/review-labels.ts'
 import { readPullRequestStatus } from './action/review-status.ts'
@@ -49,7 +52,6 @@ import {
   hasBlockingReviewOutcome,
   hasPulldStateMarker,
   inferTriggerFromEvent,
-  isBlockingReviewHeadline,
   isBotGitHubActor,
   isTrustedCheckboxEditor,
   isTrustedCommentAuthor,
@@ -102,6 +104,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
+import { blocksMerge } from './core/result.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -116,7 +119,10 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
+import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
+import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
+import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -129,7 +135,7 @@ import {
   PR_CONFORMANCE_DEFAULT_TEMPLATE,
   resolvePrConformanceAuthors,
 } from './pr-conformance.ts'
-import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
+import { BREAK_GLASS_INSTRUCTION, buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
@@ -175,10 +181,14 @@ import {
   loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
   resolveZeroTouchDefaults,
+  TRIAGE_TRIGGER_LABEL,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
+import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
 import {
   commitLink,
+  describePartialReview,
+  describeUnreadFiles,
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
   extractReviewedBaseRef,
@@ -188,7 +198,10 @@ import {
   formatDismissedMarker,
   formatReviewFooter,
   hasRepairLineage,
+  listUnreadParts,
   normalizeBranchRefName,
+  readFinishedReview,
+  readReviewResult,
   renderWorkingStatusComment,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
@@ -381,7 +394,13 @@ export interface ActionRunResult {
   status: JobTerminalStatus | 'neutral'
   neutralReason?: Exclude<ReviewCapacityReason, 'provider_capacity'> | 'relay_unconfigured' | 'no_op'
   failureReason?: 'provider_capacity'
+  /** The provider itself reported the limit. */
+  limitConfirmed?: true
+  /** ISO time when the provider limit resets, when the provider reports one. */
+  retryAt?: string
   deferredReason?: string
+  /** Says which text the review did not get, and why. */
+  textLeftOut?: string
   backend?: ConcreteAgentBackend
   model?: string
   message?: string
@@ -667,6 +686,8 @@ export function formatActionSummaryMarkdown(
   ]
   if (result.backend)
     lines.push(`| Backend | \`${result.backend}\`${result.model ? ` (\`${result.model}\`)` : ''} |`)
+  if (result.textLeftOut)
+    lines.push(`| Review context | ${result.textLeftOut} |`)
   if (result.verifyRounds.length > 0) {
     const passed = result.verifyRounds.filter(r => r.passed).length
     lines.push(`| Verify rounds | ${result.verifyRounds.length} (${passed} passed) |`)
@@ -818,7 +839,7 @@ async function readRelayError(
   return { code: rawCode, detail }
 }
 
-function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void> {
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted)
       return resolve()
@@ -830,6 +851,40 @@ function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void
     }
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+const SNAPSHOT_UPLOAD_RETRY_DELAYS_MS = [1_000, 3_000]
+
+/**
+ * A gateway can fail once, or time out after the relay stored the snapshot. The relay never replaces a stored
+ * snapshot, so each try needs its own address.
+ */
+async function uploadSnapshot(options: {
+  snapshotId: string
+  endpoint: (snapshotId: string) => string
+  send: (endpoint: string) => Promise<Response>
+  signal: AbortSignal | undefined
+  log: (message: string) => void
+}): Promise<Result<{ endpoint: string, response: Response }>> {
+  const signal = options.signal ?? new AbortController().signal
+  // A gateway that never answers can hold each try for minutes. Leave time to post a finished review.
+  const retryUntil = Date.now() + 120_000
+  for (let attempt = 0; ; attempt++) {
+    const endpoint = options.endpoint(attempt === 0 ? options.snapshotId : `${options.snapshotId}-${attempt + 1}`)
+    const sent = await Promise.resolve().then(() => options.send(endpoint)).then(ok, () => err<TaskFailure>({
+      _tag: 'Transient',
+      message: 'Failed to upload stripped snapshot to relay.',
+    }))
+    const status = sent._tag === 'Ok' ? sent.value.status : undefined
+    const delayMs = SNAPSHOT_UPLOAD_RETRY_DELAYS_MS[attempt]
+    if (delayMs !== undefined && Date.now() < retryUntil && !signal.aborted && (status === undefined || [502, 503, 504].includes(status))) {
+      options.log(`[pulld] system: Snapshot upload failed (${status === undefined ? 'network error' : `HTTP ${status}`}). Trying again in ${delayMs / 1000}s.`)
+      await waitForRetry(delayMs, signal)
+      if (!signal.aborted)
+        continue
+    }
+    return sent._tag === 'Ok' ? ok({ endpoint, response: sent.value }) : sent
+  }
 }
 
 async function registerRelayJob(options: {
@@ -869,7 +924,7 @@ async function registerRelayJob(options: {
       const retryAt = Date.now() + delayMs
       if (attempt === 0 && delayMs > 0 && retryAt < deadline) {
         options.log(`[pulld] system: GitHub could not verify the pull request. Retrying registration in ${retryAfter}s.`)
-        await waitForRegistrationRetry(delayMs, signal)
+        await waitForRetry(delayMs, signal)
         if (Date.now() < deadline)
           continue
       }
@@ -1160,6 +1215,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ? false
     : (options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
   let verifyForAutoRepair = options.verifyCommand?.trim() || (repoPolicyTrusted ? repoConfig.verify : undefined) || undefined
+  // Only the root policy on the base branch can let outside text in.
+  const outsideAuthors = repoPolicyTrusted ? repoConfig.outsideAuthors : undefined
   let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
     : (repoConfig.agent ?? options.agent ?? 'auto')
@@ -1242,6 +1299,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let effectivePriority = options.priority
   let effectiveContextJson: JsonObject | undefined = options.contextJson ? { ...options.contextJson } : undefined
   let forceFullReview = false
+  let outsideIssue = false
+  let textLeftOut: string | undefined
+  const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
   // Zero-LLM `@pulld` command router & 1-click checkbox router on `issue_comment` when prompt is empty.
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
@@ -1301,7 +1361,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
       }
       else if (control.kind === 'file-issue') {
-        const findingDetails = extractFindingSummaryByFingerprint(commentBody, control.fingerprint)
+        const findingDetails = extractFindingSummaryByFingerprint(commentBody, control.fingerprint, options.repository)
         const issueTitle = findingDetails
           ? `Follow-up: ${findingDetails.summary}`.slice(0, 256)
           : `Follow-up finding (${control.fingerprint.slice(0, 12)})`
@@ -1615,10 +1675,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (isBotGitHubActor(payloadSender))
         return returnNeutralNoOp('Ignoring issues event triggered by bot actor. Exiting neutrally.')
 
-      if (eventAction === 'opened') {
-        const issueUser = githubObject(payloadIssue?.user)
-        if (isBotGitHubActor(issueUser))
-          return returnNeutralNoOp('Ignoring issue opened by bot actor. Exiting neutrally.')
+      const issueUser = githubObject(payloadIssue?.user)
+      if (eventAction === 'opened' && isBotGitHubActor(issueUser))
+        return returnNeutralNoOp('Ignoring issue opened by bot actor. Exiting neutrally.')
+
+      const triageRequested = eventAction === 'labeled' && String(githubObject(eventPayload?.label)?.name).trim().toLowerCase() === TRIAGE_TRIGGER_LABEL
+      if (eventAction === 'opened' || triageRequested) {
+        const inside = await isInsideAuthor(payloadIssue ?? {}, authorSource)
+        if (inside._tag === 'Err' && !triageRequested && !allowsOutsideAuthor(outsideAuthors, issueUser?.login))
+          return returnNeutralNoOp(`Could not check whether the author belongs to the repository. ${inside.error.message} Re-run the workflow to try again.`)
+        outsideIssue = inside._tag === 'Err' || !inside.value
+        if (outsideIssue && !triageRequested && !allowsOutsideAuthor(outsideAuthors, issueUser?.login))
+          return returnNeutralNoOp(`The author is outside the repository. A maintainer can add the \`${TRIAGE_TRIGGER_LABEL}\` label to start triage.`)
       }
     }
     if (normalizedEventName === 'pull_request_review_comment' && effectivePrompt.length === 0) {
@@ -1797,8 +1865,26 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
+  if (
+    payloadPr && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target')
+    && (effectiveContextJson?.prTitle !== undefined || effectiveContextJson?.prBody !== undefined)
+    && !allowsOutsideAuthor(outsideAuthors, githubObject(payloadPr.user)?.login)
+    && !await isKnownInsideAuthor(payloadPr, authorSource)
+    // A label from a maintainer asks for this pull request, so its text comes with it.
+    && !(eventAction === 'labeled' && await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper))
+  ) {
+    const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson
+    effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
+    const login = String(githubObject(payloadPr.user)?.login ?? 'the author').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    textLeftOut = `Title and description left out · ${login} is not in outsideAuthors`
+    log(`[pulld] system: ${textLeftOut}.`)
+    if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
+      log(`[pulld] system: Warning: outsideAuthors lists this account without [bot]. Write ${login}.`)
+  }
+
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
-  let trustTier: TrustTier = isExternalFork ? 'untrusted' : (options.trustTier ?? 'trusted')
+  // Outside text never reaches an agent that can write.
+  let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
     payloadPr?.labels ?? resolvedCheckRunPr?.labels ?? (isPayloadPrComment ? payloadIssue?.labels : undefined),
   )
@@ -2181,6 +2267,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let allowImplicitOwnedPatchPrConformance = false
   const agentTrace: AgentTraceEntry[] = []
   let agentTraceBytes = 0
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
+  /** The mode that the job carries. Without one, the daemon does not show the format of a classification. */
+  const jobClassifierMode = (): ClassifierMode | undefined => trigger === 'pr_review'
+    && !isDedicatedSecurityPass
+    && allowedOutputs.includes('post_review')
+    && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
+    ? (repoConfig.classifierMode ?? 'observe')
+    : undefined
   const isPrPreFlight = trigger === 'pr_review'
     || (trigger === 'repair' && effectivePrNumber !== undefined)
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
@@ -2574,8 +2672,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           : {}),
       }
 
-      if (trigger === 'pr_review' && classifierDecision.breakGlassActive) {
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode: classifierDecision.mode })}`
+      if (trigger === 'pr_review' && classifierDecision.breakGlassActive && !isDedicatedSecurityPass) {
+        const mode = jobClassifierMode()
+        const instruction = mode
+          ? buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode })
+          : BREAK_GLASS_INSTRUCTION
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${instruction}`
       }
       if (trigger === 'pr_review' && securityDecision._tag === 'Run' && !options.isSecurityPass) {
         pendingSecurityPass = securityDecision
@@ -2831,6 +2933,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let lastReviewedSha: string | undefined
   let lastReviewedBaseRef: string | undefined
   let previousHeadline: string | undefined
+  let previousReview: ReviewResult | undefined
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
@@ -2842,6 +2945,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let model: string | undefined
   let terminalUsage: Usage | undefined
   let failureReason: ActionRunResult['failureReason']
+  let limit: Pick<ActionRunResult, 'limitConfirmed' | 'retryAt'> = {}
+  let earlierBlockedReview: string | undefined
+  let earlierPartialReview: string | undefined
+  let partialOnThisCommit = false
   const followUpUsage: FollowUpUsage = {}
   let reportedHarnessIssues: HarnessIssueProposal[] = []
 
@@ -2868,11 +2975,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (trigger === 'repair')
     await reviewLabels?.set('pulld:working')
 
-  const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string): Promise<Result<ActionRunResult>> => {
+  const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string, skippedFiles: readonly string[] = []): Promise<Result<ActionRunResult>> => {
     if (sinceSha !== options.headSha)
       await reviewLabels?.set(null)
-    const blocked = isBlockingReviewHeadline(previousHeadline)
-    const message = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
+    const blocked = blocksMerge(previousReview)
+    const verdict = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
+    const message = [verdict, describeUnreadFiles(skippedFiles, 'ignored by this repository')].filter(Boolean).join(' ')
     if (derivedAppAuth && !options.dryRun) {
       const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
         method: 'POST',
@@ -2902,11 +3010,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
-  const isDedicatedSecurityPass = Boolean(
-    options.isSecurityPass
-    || options.metadata?.securityPass === true
-    || options.metadata?.passType === 'security',
-  )
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
     const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
     let existingOverview: { id: number, body: string } | null = null
@@ -2959,6 +3062,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       lastReviewedSha = extractReviewedSha(existingOverview.body)
       lastReviewedBaseRef = extractReviewedBaseRef(existingOverview.body)
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
+      if (blocksMerge(readReviewResult(existingOverview.body)))
+        earlierBlockedReview = existingOverview.body
+      previousReview = readFinishedReview(existingOverview.body)
+      const shown = readReviewResult(existingOverview.body)
+      // A run that stopped halfway keeps the earlier result inside its own.
+      partialOnThisCommit = [shown, shown?.previous].some(review => review?.failedCommit === options.headSha)
+      if (shown?.failedCommit === options.headSha)
+        earlierPartialReview = existingOverview.body
       priorRepairLineage = extractRepairLineage(existingOverview.body)
       if (hasRepairLineage(priorRepairLineage)) {
         effectiveContextJson = {
@@ -2986,7 +3097,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const reviewBaseChanged = currentBaseSha && existingOverview
       && extractReviewedBaseSha(existingOverview.body) !== currentBaseSha
     const needsFreshEvidence = reviewBaseChanged
-      || (dismissedFingerprints.size > 0 && isBlockingReviewHeadline(previousHeadline))
+      || (dismissedFingerprints.size > 0 && blocksMerge(previousReview))
       || isDedicatedSecurityPass
       || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
       || repoConfig.classifierMode === 'enforce'
@@ -3009,11 +3120,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           && !mergeRiskFloor?.hasProtectedPaths
           && !mergeRiskFloor?.hasSensitivePaths
         ) {
-          return reusePreviousReview(lastReviewedSha, 'ignored_changes', `Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
+          return reusePreviousReview(lastReviewedSha, 'ignored_changes', `Only ignored data files changed since ${lastReviewedSha.slice(0, 7)}.`, incrementalResult.skippedFiles)
         }
         if (incrementalResult._tag === 'Diff') {
           const candidateIncrementalDiff = incrementalResult.diff
-          const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
+          const priorVerdictReady = previousReview?.result === 'ready'
           const intentDecision = classifyDeterministicIntentDelta({
             incrementalDiff: candidateIncrementalDiff,
             diffTruncated: incrementalResult.truncated,
@@ -3021,11 +3132,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             priorVerdictReady,
             priorOpenFindingsCount,
             hasHumanApprovalOrAutoMergeLabel: hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
-            ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
             ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
           })
-          if (intentDecision._tag === 'ShortCircuitReview' && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
-            return reusePreviousReview(lastReviewedSha, 'same_intent', `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
+          if (intentDecision._tag === 'ShortCircuitReview' && incrementalResult.builtFiles.length === 0 && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
+            return reusePreviousReview(lastReviewedSha, 'same_intent', `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`, incrementalResult.skippedFiles)
           }
           if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
@@ -3074,6 +3184,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(previousHeadline ? { previousHeadline } : {}),
+        ...(previousReview ? { previousReview } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
       })
       const [overviewMarker, ...overviewLines] = workingReview.split('\n')
@@ -3129,7 +3240,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
-  const updateWorkingCommentStatus = async (statusText: string, reason?: ReviewCapacityReason): Promise<void> => {
+  const reviewRetryFor = (reason: ReviewCapacityReason | undefined): { retry: ReviewRetry } | Record<string, never> =>
+    reason && requiresReviewVerdict(trigger, allowedOutputs) && verifiedReviewInputs && verifiedPolicyBaseSha && explicitPolicyBaseBranch
+    && /^[a-f0-9]{40}$/i.test(options.headSha)
+      ? { retry: { reason, headSha: options.headSha, baseSha: verifiedPolicyBaseSha, baseRef: explicitPolicyBaseBranch } }
+      : {}
+
+  const updateWorkingCommentStatus = async (statusText: string, reason?: ReviewCapacityReason, body?: string): Promise<void> => {
     if (workingCommentId === undefined || effectivePrNumber === undefined || workingRunMarker === undefined)
       return
     const commentPath = `${repoPath}/issues/comments/${workingCommentId}`
@@ -3143,17 +3260,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const currentBody = githubObject(current.value.data)?.body
     if (typeof currentBody !== 'string' || !currentBody.includes(workingRunMarker))
       return
-    const statusBody = renderWorkingStatusComment({
+    const statusBody = body ?? renderWorkingStatusComment({
       ...branding,
       prNumber: effectivePrNumber,
       statusText,
-      ...(reason && requiresReviewVerdict(trigger, allowedOutputs) && verifiedReviewInputs && verifiedPolicyBaseSha && explicitPolicyBaseBranch
-        && /^[a-f0-9]{40}$/i.test(options.headSha)
-        ? { retry: { reason, headSha: options.headSha, baseSha: verifiedPolicyBaseSha, baseRef: explicitPolicyBaseBranch } }
-        : {}),
+      ...reviewRetryFor(reason),
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
       ...(hasRepairLineage(priorRepairLineage) ? { repairLineage: priorRepairLineage } : {}),
       ...(previousHeadline ? { previousHeadline } : {}),
+      ...(previousReview ? { previousReview } : {}),
       ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
       ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
       ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
@@ -3255,6 +3370,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const MAX_METADATA_PR_DIFF_CHARS = 64_000
   const effectiveDiffBaseSha = verifiedPolicyBaseSha ?? verifiedPrBaseSha ?? verifiedPayloadBaseSha
   const needsReviewDiff = trigger === 'pr_review' || allowedOutputs.includes('post_review')
+  const { ignorePaths } = repoConfig.policy.mergeRisk
   let capturedDiff = preparedPatch
   if (!capturedDiff && options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff) {
     const pinned = generated?.pinned
@@ -3263,20 +3379,29 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       : await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
           ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
           headSha: options.headSha,
+          ...(ignorePaths ? { ignorePaths } : {}),
         })
   }
-  if (!capturedDiff && !willUploadSnapshot && allowedOutputs.includes('post_review') && hasGitHubAuth) {
+  // A shallow checkout has no base commit, so ask GitHub for the diff.
+  if (!capturedDiff && allowedOutputs.includes('post_review') && hasGitHubAuth) {
     capturedDiff = await fetchPullRequestDiffFromGitHub({
       repoPath,
       ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
       ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
       headSha: options.headSha,
+      ...(ignorePaths ? { ignorePaths } : {}),
       github: githubHelper,
       ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
       fetch: fetchFn,
       ...(options.signal ? { signal: options.signal } : {}),
     })
   }
+  // Only GitHub's own file list can confirm that a pull request changes nothing.
+  const changedPaths = completeFileList ? reviewFiles?.map(file => file.path) : undefined
+  if (capturedDiff && capturedDiff.files.length === 0 && changedPaths?.length !== 0)
+    capturedDiff = undefined
+  // The same list catches a file that the diff lacks for any reason.
+  const unlistedFiles = capturedDiff && changedPaths ? changedPaths.filter(path => !capturedDiff!.files.includes(path)) : []
   const diffText = capturedDiff?.diff
   const baseMetadata: JsonObject | undefined = options.metadata
     ? (isDedicatedSecurityPass && 'incremental' in options.metadata
@@ -3284,20 +3409,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         : options.metadata)
     : undefined
   const includeMetadataPrDiff = !willUploadSnapshot && allowedOutputs.includes('post_review') && capturedDiff !== undefined
-  const metadataPrDiffTruncated = includeMetadataPrDiff
-    ? (capturedDiff!.truncated || capturedDiff!.diff.length > MAX_METADATA_PR_DIFF_CHARS)
-    : (allowedOutputs.includes('post_review') && capturedDiff?.truncated === true)
-  const metadataPrDiff = includeMetadataPrDiff
-    ? (metadataPrDiffTruncated ? capturedDiff!.diff.slice(0, MAX_METADATA_PR_DIFF_CHARS) : capturedDiff!.diff)
-    : undefined
+  const isGenerated = (path: string): boolean => capturedDiff?.generatedFiles.includes(path) === true || isGeneratedPath(path, ignorePaths)
+  const fitDiff = (diff: string, maxChars: number) => fitReviewDiff(diff, maxChars, isGenerated)
+  const metadataFit = includeMetadataPrDiff ? fitDiff(capturedDiff!.diff, MAX_METADATA_PR_DIFF_CHARS) : undefined
+  const metadataPrDiffTruncated = allowedOutputs.includes('post_review')
+    && (capturedDiff?.truncated === true || metadataFit?.truncated === true)
+  const metadataPrDiff = metadataFit?.diff
   const fallbackDiffCap = 64 * 1024
   const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
     ? effectiveContextJson.diff
     : undefined
-  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
-  const contextDiff = rawContextDiff !== undefined
-    ? rawContextDiff.slice(0, fallbackDiffCap)
-    : undefined
+  const contextFit = rawContextDiff !== undefined ? fitDiff(rawContextDiff, fallbackDiffCap) : undefined
+  const contextDiff = contextFit?.diff
   const snapshotHasPinnedDiff = willUploadSnapshot && capturedDiff !== undefined
   const usesContextFallbackDiff = !snapshotHasPinnedDiff
     && metadataPrDiff === undefined
@@ -3307,17 +3430,31 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const effectivePrDiff = metadataPrDiff ?? (usesContextFallbackDiff ? contextDiff : undefined)
   const effectivePrDiffTruncated = metadataPrDiffTruncated
     || baseMetadata?.prDiffTruncated === true
-    || (usesContextFallbackDiff && contextDiffTruncated)
+    || (usesContextFallbackDiff && contextFit?.truncated === true)
   const hasExplicitMetadataPrDiff = typeof baseMetadata?.prDiff === 'string' && baseMetadata.prDiff.trim().length > 0
   const securityDiffTruncated = capturedDiff?.truncated === true || effectivePrDiffTruncated
+  const omittedDiffFiles = readingOrder([
+    ...unlistedFiles,
+    ...(capturedDiff?.omittedFiles ?? []),
+    ...(metadataFit?.omittedFiles ?? []),
+    ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
+  ], isGenerated)
+  const notRead = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff
     : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
   const securityDiffIncompleteReason = securityDiffTruncated
     ? 'PR diff was truncated; complete diff coverage is required for security review.'
-    : !securityDiffDelivered
+    : !securityDiffDelivered || unlistedFiles.length > 0
         ? 'Complete pinned PR diff could not be captured; complete diff coverage is required for security review.'
         : undefined
+  const partialDiffReason = securityDiffTruncated
+    ? 'The diff is too large to review in full'
+    : unlistedFiles.length > 0
+      ? 'The diff does not contain every changed file'
+      : willUploadSnapshot
+        ? 'The review had no diff to read. If the checkout is shallow, set `fetch-depth: 0` in the `actions/checkout` step'
+        : 'GitHub did not return the diff. Run the workflow again. If the pull request is very large, split it'
   if (isDedicatedSecurityPass && securityDiffIncompleteReason) {
     const failure: TaskFailure = {
       _tag: 'Permanent',
@@ -3355,6 +3492,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
       ...(/^[a-f\d]{40}$/i.test(options.headSha.trim()) ? { headSha: options.headSha.trim() } : {}),
       diffFile: '.pulld-diff.patch',
+      ...(capturedDiff!.omittedFiles.length > 0 ? { diffOmittedFiles: capturedDiff!.omittedFiles } : {}),
+      ...(capturedDiff!.skippedFiles.length > 0 ? { diffSkippedFiles: capturedDiff!.skippedFiles } : {}),
     }
   }
   if (incrementalDiffText)
@@ -3419,8 +3558,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     snapshotRules = built.value.ruleFiles
     strippedEntries = built.value.strippedFiles.length
-    const snapshotId = `snap-${jobId}`
-    const uploadEndpoint = `${relayBase}/v1/snapshots/${encodeURIComponent(snapshotId)}`
     let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
     let uploadContentType = 'application/gzip'
     if (encryptionPublicKey) {
@@ -3433,34 +3570,38 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       uploadBody = new Uint8Array(encodeSealedSnapshot(sealed.value))
       uploadContentType = 'application/octet-stream'
     }
-    const uploadRes = await Promise.resolve().then(() => fetchFn(uploadEndpoint, {
-      method: 'PUT',
-      headers: {
-        ...relayHeaders,
-        'content-type': uploadContentType,
-      },
-      body: uploadBody as BodyInit,
-      ...(options.signal ? { signal: options.signal } : {}),
-    })).then(ok, () => err<TaskFailure>({
-      _tag: 'Transient',
-      message: 'Failed to upload stripped snapshot to relay.',
-    }))
+    const uploadRes = await uploadSnapshot({
+      snapshotId: `snap-${jobId}`,
+      endpoint: id => `${relayBase}/v1/snapshots/${encodeURIComponent(id)}`,
+      send: endpoint => fetchFn(endpoint, {
+        method: 'PUT',
+        headers: {
+          ...relayHeaders,
+          'content-type': uploadContentType,
+        },
+        body: uploadBody as BodyInit,
+        ...(options.signal ? { signal: options.signal } : {}),
+      }),
+      signal: options.signal,
+      log,
+    })
     if (uploadRes._tag === 'Err') {
       await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', uploadRes.error.message)
       return uploadRes
     }
-    if (!uploadRes.value.ok) {
-      const detail = (await readRelayError(uploadRes.value, actionPrivateDetails))?.detail
+    const { endpoint: uploadEndpoint, response: uploadResponse } = uploadRes.value
+    if (!uploadResponse.ok) {
+      const detail = (await readRelayError(uploadResponse, actionPrivateDetails))?.detail
       const failure: TaskFailure = {
-        _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
+        _tag: uploadResponse.status >= 500 ? 'Transient' : uploadResponse.status === 401 || uploadResponse.status === 403 ? 'Authorization' : 'Permanent',
         message: detail
-          ? `Relay snapshot upload failed with HTTP ${uploadRes.value.status}: ${detail}`
-          : `Relay snapshot upload failed with HTTP ${uploadRes.value.status}.`,
+          ? `Relay snapshot upload failed with HTTP ${uploadResponse.status}: ${detail}`
+          : `Relay snapshot upload failed with HTTP ${uploadResponse.status}.`,
       }
       await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', failure.message)
       return err(failure)
     }
-    const uploadJson = await uploadRes.value.json().catch(() => null)
+    const uploadJson = await uploadResponse.json().catch(() => null)
     if (isPlainObject(uploadJson) && typeof uploadJson.snapshotUrl === 'string')
       snapshotUrl = uploadJson.snapshotUrl
     else if (isPlainObject(uploadJson) && typeof uploadJson.url === 'string')
@@ -3559,12 +3700,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     })
   }
 
-  const effectiveClassifierMode = trigger === 'pr_review'
-    && !isDedicatedSecurityPass
-    && allowedOutputs.includes('post_review')
-    && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
-    ? (repoConfig.classifierMode ?? 'observe')
-    : undefined
+  const effectiveClassifierMode = jobClassifierMode()
   const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
   const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
     ? {
@@ -3586,6 +3722,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
     ...(effectivePrDiffTruncated ? { prDiffTruncated: true } : {}),
     ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
+    // The daemon removes every instruction file from a review archive that does not say this.
+    ...(snapshotUrl ? { instructionsFromBase: effectivePolicyBaseRef !== undefined } : {}),
     ...(fallbackPrContext !== undefined && baseMetadata?.prContext === undefined
       ? { prContext: fallbackPrContext }
       : {}),
@@ -3635,6 +3773,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+    ...(allowedOutputs.includes('post_review') ? { readsPartialReview: true } : {}),
   }
 
   const registrationBody = JSON.stringify(jobSpec)
@@ -4517,6 +4656,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         progressProjector?.ingestEvent(event)
         terminalStatus = event.status
         failureReason = event.failureReason
+        limit = { ...(event.limitConfirmed ? { limitConfirmed: true } : {}), ...(event.retryAt ? { retryAt: event.retryAt } : {}) }
         terminalMessage = event.message
         terminalUsage = event.usage
         log(`[pulld] system: Job completed with status "${event.status}"${event.message ? `: ${event.message}` : ''}.`)
@@ -4809,7 +4949,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         { privateDetails: actionPrivateDetails },
       )
       await cleanupPreFlightFailure(
-        '🟠 **Blocked** · no compatible worker for this trust tier',
+        [
+          '🟠 **Blocked** · No connected daemon can run this job.',
+          ...(effectiveAgent === 'auto' && !effectiveModel ? [] : [chooseAnotherProgram({ backend: effectiveAgent, ...(effectiveModel ? { model: effectiveModel } : {}) })]),
+          trustTier === 'untrusted' ? 'Enable Claude Code, OpenCode or a local model on a daemon.' : 'Run "pulldemon status" on the daemon.',
+        ].join(' '),
         'Incompatible worker',
         incompatibleMessage,
         'failure',
@@ -4963,8 +5107,43 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && options.dedicatedSecurityPass !== false
     && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   let securityPassIncompleteReason: string | undefined
-  const providerCapacityMessage = 'The agent provider reached its usage limit'
   let securityCapacityReason: ReviewCapacityReason | undefined
+  let partialReview: PartialReview | undefined
+  // What is missing from an agent's answer. The daemon sends it in the mark of a partial review.
+  const unreadParts: string[] = []
+  const takeUnreadParts = (marked: Extract<SafeOutputProposal, { type: 'post_review' }>): typeof marked => {
+    const { review, reason } = takePartialMark(marked)
+    unreadParts.push(...readUnreadParts(reason, options.repository, { privateDetails: actionPrivateDetails }))
+    return review
+  }
+  // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
+  let planLimit: PlanLimit | undefined
+  const readOwnLogin = async (): Promise<string | undefined> => {
+    // The configured bot name is only a display name, so ask GitHub who we are.
+    if (derivedAppAuth) {
+      const app = await derivedAppAuth.identity(options.signal)
+      return app._tag === 'Ok' ? `${app.value.slug.replace(/\[bot\]$/i, '')}[bot]` : undefined
+    }
+    const user = await githubRest('read', '/user')
+    const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
+    return typeof login === 'string' ? login : 'github-actions[bot]'
+  }
+  const readPlanLimit = async (result: string, reported: typeof limit): Promise<PlanLimit> => {
+    const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
+      || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
+    // The label was set by the last finished review, so it still counts when the comments cannot be read.
+    const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+    const reasons: [LimitBlock, boolean][] = [
+      ['earlier_problem', blocked],
+      ['partial_review', partialOnThisCommit],
+      ['unread_history', priorOverviewLookupFailed],
+      ['unconfirmed', !reported.limitConfirmed],
+      ['unread_policy', basePolicyUnverifiedReason !== undefined],
+      ['policy', repoConfig.classifierMode === 'enforce'],
+      ['auto_merge', !merges],
+    ]
+    return describePlanLimit({ result, retryAt: reported.retryAt, block: reasons.find(([, applies]) => applies)?.[0] })
+  }
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
   const enforceReviewEvidenceRequired = trigger === 'pr_review'
@@ -4991,6 +5170,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
   }
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
+    // Take each mark before two reviews become one. A mark also sets the event, and nothing may read that as a request for changes.
+    finalProposals = finalProposals.map(proposal => proposal.type === 'post_review' ? takeUnreadParts(proposal) : proposal)
     const postReviewProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
     )
@@ -5150,8 +5331,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
               daemon_busy: 'The daemon is busy',
               daemon_offline: 'No daemon is online',
               deferred: 'The daemon deferred the security pass',
-              provider_capacity: providerCapacityMessage,
+              provider_capacity: 'The agent provider reached its usage limit',
             }[reason]
+            if (reason === 'provider_capacity')
+              planLimit = await readPlanLimit('Security pass incomplete', securityRes.value)
           }
           else {
             securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
@@ -5180,7 +5363,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           }
           else {
             const merged = scrubActionPostReview(
-              consolidatePrPostReviews([postReviewProposal, matchingSecReview], { allowLegacyProseClassification }).proposal,
+              consolidatePrPostReviews([postReviewProposal, takeUnreadParts(matchingSecReview)], { allowLegacyProseClassification }).proposal,
             )
             const idx = finalProposals.indexOf(postReviewProposal)
             if (idx >= 0)
@@ -5191,22 +5374,47 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
       }
     }
-    // Fail closed: when a required security pass is incomplete, complete the check as failed before any
-    // other publication and withhold all post_review and enable_auto_merge outputs.
-    if (securityPassIncompleteReason) {
-      postReviewProposal = undefined
-      await progressProjector?.stop()
-      if (workingCommentId !== undefined) {
-        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
-        securityFailureStatusUpdated = true
+    // Always post a finished review. When it does not cover the whole change, post it as partial:
+    // it shows its findings, never reads as Ready, and never merges. It fails the check unless a plan limit is the only cause.
+    if (postReviewProposal !== undefined && (securityDiffIncompleteReason || securityPassIncompleteReason || unreadParts.length > 0)
+      && (!securityPassIncompleteReason || (postReviewProposal.findings !== undefined && !primaryHasUnstructuredReview))) {
+      partialReview = {
+        reason: [
+          securityDiffIncompleteReason ? partialDiffReason : undefined,
+          unreadParts.length > 0 ? PARTIAL_ANSWER_REASON : undefined,
+          securityPassIncompleteReason && !securityDiffIncompleteReason
+            ? planLimit
+              ? unreadParts.length > 0 ? 'The security review did not finish.' : planLimit.partialReason
+              : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails })
+            : undefined,
+        ].flatMap(reason => reason?.replace(/[.\s]+$/, '') ?? []).join('. '),
+        unreadParts,
+        ...(planLimit?.conclusion !== 'neutral' || unreadParts.length > 0 ? { failedCommit: options.headSha } : {}),
+        omittedFiles: omittedDiffFiles,
+        ...(previousReview && blocksMerge(previousReview) ? { previousBlocked: previousHeadline ?? 'Blocked', previousReview } : {}),
+        ...reviewRetryFor(securityCapacityReason),
       }
-      securityFailureCheckCompleted = await completeCheckRun(
-        'failure',
-        'Security pass incomplete',
-        `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
-      )
     }
-    const autoMergeProposals = securityPassIncompleteReason
+    // Fail closed: complete the check as failed before any other publication, and withhold auto-merge.
+    if (securityPassIncompleteReason) {
+      await progressProjector?.stop()
+      if (!partialReview) {
+        postReviewProposal = undefined
+        if (workingCommentId !== undefined) {
+          await updateWorkingCommentStatus(planLimit?.comment ?? `🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
+          securityFailureStatusUpdated = true
+        }
+      }
+      // After a plan limit, the findings decide the check, so it completes with them.
+      if (!planLimit) {
+        securityFailureCheckCompleted = await completeCheckRun(
+          'failure',
+          'Security pass incomplete',
+          `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
+        )
+      }
+    }
+    const autoMergeProposals = securityPassIncompleteReason || partialReview
       ? []
       : finalProposals.filter(
           (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
@@ -5266,7 +5474,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         })
       : undefined
 
-    const governance = evaluatePostReviewGovernance({
+    const decided = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
       ...(allPrChangedPaths ? { allChangedPaths: allPrChangedPaths } : {}),
@@ -5288,6 +5496,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
+    // A file that nobody read can run code, so a person must look before the merge.
+    const governance: typeof decided = notRead && postReviewProposal
+      ? {
+          ...decided,
+          autoMergeAllowed: false,
+          autoMergeDenyReason: decided.autoMergeDenyReason ?? notRead,
+          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: 'file not read' } }),
+        }
+      : decided
     postReviewGovernance = governance
 
     // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
@@ -5296,6 +5513,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       enforceIncompleteReason = enforceIncompleteReason ?? governance.incompleteEnforceEvidenceReason
       log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
       postReviewProposal = undefined
+      partialReview = undefined
       await progressProjector?.stop()
       if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
@@ -5409,7 +5627,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           && proposal.type !== 'update_pr'
           && proposal.type !== 'report_harness_issue'
           && (!basePolicyUnverifiedReason || proposal.type !== 'propose_patch')
-          && ((!securityPassIncompleteReason && !enforceIncompleteReason) || proposal.type !== 'post_review'),
+          && (((!securityPassIncompleteReason || partialReview) && !enforceIncompleteReason) || proposal.type !== 'post_review'),
       )
       .map((proposal) => {
         if (proposal.type !== 'post_review')
@@ -5512,6 +5730,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           rules: snapshotRules.filter(path => path !== '.pulld.yaml'),
           policies: repoConfig.sourcePolicyFiles,
           limitations: [
+            ...(textLeftOut ? [textLeftOut] : []),
             ...(!completeFileList ? ['File list unverified'] : []),
             ...(securityDiffIncompleteReason ? [securityDiffTruncated ? 'Partial diff' : 'Pinned diff unavailable'] : []),
             ...(snapshotHeadVerified === false ? ['Workspace does not match the head commit'] : []),
@@ -5535,7 +5754,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
-        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
+        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
@@ -5543,6 +5762,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(extra.classifierSoftFloorApproved === true ? { classifierSoftFloorApproved: true } : {}),
         ...(extra.hasBinaryFiles === true ? { hasBinaryFiles: true } : {}),
         ...(basePolicyUnverifiedReason ? { omitReviewedShaMarker: true } : {}),
+        ...(partialReview ? { partial: partialReview } : {}),
+        ...(notRead ? { notRead } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,
@@ -5561,6 +5782,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
       if (publishRes._tag === 'Err') {
         if (securityPassIncompleteReason) {
+          if (!securityFailureStatusUpdated)
+            await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
           if (!securityFailureCheckCompleted) {
             await completeCheckRun(
               'failure',
@@ -5579,7 +5802,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           }
         }
         else {
-          await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
+          await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message, partialReview ? 'failure' : 'neutral')
         }
         if (securityPassIncompleteReason || enforceIncompleteReason)
           await reviewLabels?.set(null)
@@ -5791,18 +6014,26 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   await progressProjector?.stop()
 
+  const failsCheck = (): boolean => planLimit?.conclusion === 'failure'
+    || unreadParts.length > 0
+    || (!planLimit && (finalStatus === 'failed' || securityPassIncompleteReason !== undefined || partialReview !== undefined))
+    || postReviewGovernance?.changesRequested === true
+    || enforceIncompleteReason !== undefined
+    || autoMergeUnsafeStateReason !== undefined
+    || (basePolicyUnverifiedReason !== undefined && trigger === 'pr_review')
+
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
     if (securityPassIncompleteReason) {
-      if (!securityFailureStatusUpdated && workingCommentId !== undefined) {
-        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
+      if (!securityFailureStatusUpdated && !postReviewPublished && workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(planLimit?.comment ?? `🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
         securityFailureStatusUpdated = true
       }
       if (!securityFailureCheckCompleted) {
         await completeCheckRun(
-          'failure',
+          failsCheck() ? 'failure' : 'neutral',
           'Security pass incomplete',
-          `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
+          (unreadParts.length === 0 && planLimit?.summary) || `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
         )
       }
     }
@@ -5835,6 +6066,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           'failure',
           'Policy unverified',
           `${basePolicyUnverifiedReason} ${rerunInstruction} once base policy can be verified.`,
+        )
+      }
+      else if (partialReview) {
+        await completeCheckRun(
+          'failure',
+          'Review incomplete',
+          [
+            `${describePartialReview(partialReview)}${securityDiffIncompleteReason ? ' Read the files that were left out, or split the pull request.' : ''}`,
+            ...listUnreadParts(partialReview),
+          ].join('\n'),
         )
       }
       else if (trigger === 'pr_review' && !postReviewPublished) {
@@ -5875,7 +6116,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         const riskSummary = safeRiskReason
           ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${safeRiskReason}`
           : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
-        await completeCheckRun('success', `${riskWord}${valueSuffix}`, riskSummary)
+        await completeCheckRun('success', `${riskWord}${valueSuffix}`, [riskSummary, notRead].filter(Boolean).join(' '))
       }
       else {
         const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
@@ -5884,14 +6125,27 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
   else if (requiresReview && finalStatus === 'failed' && failureReason === 'provider_capacity') {
-    const detail = `${providerCapacityMessage}. Request a new review when capacity returns.`
-    await cleanupPreFlightFailure(`🔴 **Review incomplete** · ${detail}`, 'Review incomplete', detail, 'failure', failureReason)
+    planLimit = await readPlanLimit('Review incomplete', limit)
+    if (planLimit.block === 'earlier_problem') {
+      await updateWorkingCommentStatus(planLimit.comment, failureReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, planLimit))
+      await completeCheckRun('failure', 'Changes needed', planLimit.summary)
+      await reviewLabels?.set('pulld:blocked')
+    }
+    else if (planLimit.block === 'partial_review' && earlierPartialReview) {
+      await updateWorkingCommentStatus(planLimit.comment, failureReason, noteOnEarlierReview(earlierPartialReview, planLimit))
+      await completeCheckRun('failure', 'Review incomplete', planLimit.summary)
+      await reviewLabels?.set('pulld:needs-review')
+    }
+    else {
+      await cleanupPreFlightFailure(planLimit.comment, 'Review incomplete', planLimit.summary, planLimit.conclusion, failureReason)
+    }
   }
   else {
+    const refusal = readRefusal(terminalMessage, jobSpec)
     await cleanupPreFlightFailure(
       requiresReview && finalStatus === 'failed'
-        ? '🔴 **Review incomplete** · Check the job log. Re-run the workflow.'
-        : '⚪ **Error** · review job did not complete',
+        ? `🔴 **Review incomplete** · ${refusal ?? 'Check the job log. Re-run the workflow.'}`
+        : `⚪ **Error** · ${refusal ?? 'review job did not complete'}`,
       'Review incomplete',
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
       requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',
@@ -5902,8 +6156,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     jobId: effectiveJobId,
     status: finalStatus,
     ...(failureReason ? { failureReason } : {}),
+    ...limit,
     ...(backend ? { backend } : {}),
     ...(model ? { model } : {}),
+    ...(textLeftOut ? { textLeftOut } : {}),
     ...(terminalMessage ? { message: terminalMessage } : {}),
     ...(terminalUsage ? { usage: terminalUsage } : {}),
     ...(followUpUsage.security || followUpUsage.repair ? { followUpUsage } : {}),
@@ -5913,17 +6169,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(securityDiffTruncated ? { diffTruncated: true } : {}),
     ...(securityDiffIncompleteReason === undefined ? { diffComplete: true } : {}),
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
-    shouldFail: finalStatus === 'failed'
-      || postReviewGovernance?.changesRequested === true
-      || securityPassIncompleteReason !== undefined
-      || enforceIncompleteReason !== undefined
-      || autoMergeUnsafeStateReason !== undefined
-      || (basePolicyUnverifiedReason !== undefined && trigger === 'pr_review'),
+    shouldFail: failsCheck(),
   }
 
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
-    if (trigger === 'pr_review' && overview?.id && verifiedReviewInputs && (!result.shouldFail || postReviewGovernance?.changesRequested))
+    if (partialReview && overview)
+      await reviewLabels.set(partialReview.previousBlocked || overview.verdict === 'blocked' || overview.verdict === 'dismiss' ? 'pulld:blocked' : 'pulld:needs-review')
+    else if (trigger === 'pr_review' && overview?.id && verifiedReviewInputs && (!result.shouldFail || postReviewGovernance?.changesRequested))
       await reviewLabels.settle(overview.id, checkRunId)
     else
       await reviewLabels.set(null)
@@ -5934,7 +6187,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const sha = options.headSha
     const overview = published.find(item => item.type === 'post_review')
     if (!overview?.id || !overview.verdict || overview.blockingCount === undefined || securityPassIncompleteReason
-      || enforceIncompleteReason || autoMergeUnsafeStateReason || basePolicyUnverifiedReason || securityDiffIncompleteReason || !completeFileList) {
+      || enforceIncompleteReason || autoMergeUnsafeStateReason || basePolicyUnverifiedReason || securityDiffIncompleteReason || partialReview || !completeFileList) {
       result.review = { status: 'incomplete', reason: securityCapacityReason ?? 'partial_review', sha }
     }
     else {

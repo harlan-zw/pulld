@@ -16,12 +16,8 @@ export interface ReviewRequest {
 }
 
 export type ReviewFailure = TaskFailure & {
-  /** The AI provider itself reported the limit. Other failures can use the same words. */
-  limitConfirmed?: true
   /** This machine was not ready, so no review started. That is never the fault of one pull request. */
   beforeStart?: true
-  /** The review used all its time. Another try would cost as much, and most likely end the same way. */
-  outOfTime?: true
 }
 
 /** The two steps that this loop does not own. A failed post never repeats the review. */

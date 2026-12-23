@@ -30,9 +30,21 @@ export function readPullRequestChange(pullRequest: Record<string, unknown> | nul
   }
 }
 
+/** Reads the numeric id from GitHub's answer about one account. */
+export function readAccountId(answer: string | undefined): number | undefined {
+  try {
+    const id = githubObject(JSON.parse(answer ?? ''))?.id
+    return githubId(id) ? id : undefined
+  }
+  catch {
+    // Without a readable answer nobody counts as the author, so the change is not trusted.
+    return undefined
+  }
+}
+
 /** Finds out who runs the review. `mine` comes from their own profile, and GitHub turns each name into an id. */
 export async function readTrustedPerson(
-  readAccountId: (path: string) => Promise<number | undefined>,
+  findAccountId: (path: string) => Promise<number | undefined>,
   profile: DaemonProfile,
   profilePath: string,
   change: ReviewedChange,
@@ -45,10 +57,10 @@ export async function readTrustedPerson(
   // No account can make a fork or a local change yours, so do not ask GitHub.
   if (change._tag === 'LocalChange' || change.fork)
     return { ...settings, mineIds: [] }
-  const id = await readAccountId('user')
+  const id = await findAccountId('user')
   const mineIds = id !== undefined && id === change.author?.id
     ? []
-    : await Promise.all((profile.mine ?? []).map(login => readAccountId(`users/${encodeURIComponent(login)}`)))
+    : await Promise.all((profile.mine ?? []).map(login => findAccountId(`users/${encodeURIComponent(login)}`)))
   return {
     ...settings,
     ...(id !== undefined ? { id } : {}),
@@ -56,12 +68,13 @@ export async function readTrustedPerson(
   }
 }
 
-export function readReviewMachine(env: NodeJS.ProcessEnv, sandbox: ReviewMachine['sandbox'], unattended = false): ReviewMachine {
+export function readReviewMachine(env: NodeJS.ProcessEnv, sandbox: ReviewMachine['sandbox'], platform: NodeJS.Platform, unattended = false): ReviewMachine {
   const ci = env.CI?.trim().toLowerCase() ?? ''
   return {
     sandbox,
     ci: !['', '0', 'false'].includes(ci) || env.GITHUB_ACTIONS === 'true',
     root: process.getuid?.() === 0,
     unattended,
+    mac: platform === 'darwin',
   }
 }
