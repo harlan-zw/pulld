@@ -183,13 +183,13 @@ describe('buildStrippedSnapshot', () => {
 
   describe('files that an agent loads by itself', () => {
     /** Commits `base` on main, removes the paths in `removed`, then writes `head`. */
-    async function snapshotOf({ base, removed = [], head, baseRef }: { base: Record<string, string>, removed?: string[], head: Record<string, string>, baseRef?: string }) {
+    async function snapshotOf({ base, removed = [], head, baseRef }: { base: Record<string, string | { link: string }>, removed?: string[], head: Record<string, string>, baseRef?: string }) {
       const repo = await makeTempDir('pulld-snap-instructions-')
       const git = (...args: string[]) => execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo })
-      const write = async (files: Record<string, string>) => {
+      const write = async (files: Record<string, string | { link: string }>) => {
         for (const [path, content] of Object.entries(files)) {
           await mkdir(dirname(join(repo, path)), { recursive: true })
-          await writeFile(join(repo, path), content, 'utf8')
+          await (typeof content === 'string' ? writeFile(join(repo, path), content, 'utf8') : symlink(content.link, join(repo, path)))
         }
       }
       await git('init', '-b', 'main')
@@ -231,12 +231,14 @@ describe('buildStrippedSnapshot', () => {
           '_agent/rules/style.md': 'head',
           'AGENT\u017F.md': 'head',
           'packages/b/AGENTS\u200B.md': 'head',
+          'VI\u017FION.md': 'head',
+          'GLO\u00DFARY.md': 'head',
         },
         baseRef: 'main',
       })
       for (const path of ['AGENTS.md', 'packages/a/AGENTS.md', '.agents/skills/review/SKILL.md'])
         expect(await read(path), path).toBe('base')
-      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'AGENT\u017F.md', 'packages/b/AGENTS\u200B.md']) {
+      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'AGENT\u017F.md', 'packages/b/AGENTS\u200B.md', 'VI\u017FION.md', 'GLO\u00DFARY.md']) {
         expect(await read(path), path).toBeUndefined()
         expect(stripped).toContain(path)
       }
@@ -318,6 +320,31 @@ describe('buildStrippedSnapshot', () => {
         baseRef: 'main',
       })
       expect(await read('code')).toBe('now a file')
+    })
+
+    it('cannot stop the review when a folder takes their name', async () => {
+      const { read, stripped } = await snapshotOf({
+        base: { 'AGENTS.md': 'base', 'REVIEW.md': 'base', '.pulld.yaml': 'base', 'code/AGENTS.md': 'base', 'code/index.ts': 'old' },
+        removed: ['AGENTS.md', 'REVIEW.md', '.pulld.yaml', 'code/AGENTS.md'],
+        head: { 'AGENTS.md/note.txt': 'head', 'REVIEW.md/note.txt': 'head', '.pulld.yaml/note.txt': 'head', 'code/AGENTS.md/note.txt': 'head', 'code/index.ts': 'new' },
+        baseRef: 'main',
+      })
+      for (const path of ['AGENTS.md', 'REVIEW.md', '.pulld.yaml', 'code/AGENTS.md']) {
+        expect(await read(path), path).toBe('base')
+        expect(stripped).toContain(`${path}/`)
+      }
+      expect(await read('code/index.ts')).toBe('new')
+    })
+
+    it('are left out when the base has a link in their place', async () => {
+      // A link holds only the path of another file, so it has no rules.
+      const { read, rules } = await snapshotOf({
+        base: { 'AGENTS.md': 'base', 'CLAUDE.md': { link: 'my rules.md' }, 'my rules.md': 'old' },
+        head: { 'my rules.md': 'new' },
+        baseRef: 'main',
+      })
+      expect(await read('CLAUDE.md')).toBeUndefined()
+      expect(rules).toEqual(['AGENTS.md'])
     })
 
     it('stay as they are for a run without a base', async () => {
