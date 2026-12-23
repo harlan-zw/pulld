@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
@@ -26,7 +26,10 @@ afterEach(async () => {
 const shell = (command: string) => execFileSync('/bin/bash', ['-c', command], { encoding: 'utf8' }).trim()
 const which = (name: string) => realpathSync(shell(`command -v ${name}`))
 const show = (text: string) => process.stdout.write(`${text}\n`)
-const programsWithRules = () => new Set(Object.keys((JSON.parse(shell('sudo aa-status --json')) as { profiles: Record<string, string> }).profiles))
+const loadedRules = () => Object.keys((JSON.parse(shell('sudo aa-status --json')) as { profiles: Record<string, string> }).profiles).sort()
+/** The rules that AppArmor did not have before. */
+const newRules = (before: string[]) => loadedRules().filter(name => !before.includes(name))
+const ubuntu = () => shell('. /etc/os-release; echo $VERSION_ID')
 
 /** The lines below "Run this, then try again:", without a change. */
 function readCommand(text: string): string {
@@ -35,10 +38,10 @@ function readCommand(text: string): string {
   return command!
 }
 
-/** Pastes text into a new terminal session, and returns where it ends. */
-function paste(command: string, cwd: string): string {
+/** Pastes text into a new terminal session, types the answer to a question, and returns where the session ends. */
+function paste(command: string, cwd: string, answer = ''): string {
   show(`$ paste\n${command}`)
-  const { stdout, stderr } = spawnSync('bash', { cwd, input: `${command}echo "at $PWD"\n`, encoding: 'utf8' })
+  const { stdout, stderr } = spawnSync('bash', { cwd, input: `${command}${answer}echo "at $PWD"\n`, encoding: 'utf8' })
   show(`${stdout}${stderr}`)
   return stdout.trim().split('\n').at(-1)!
 }
@@ -107,10 +110,30 @@ async function startPerson() {
   return { cwd, expectReview, pulldemon, refusal }
 }
 
+/** Leaves only the rules that a start of the machine loads from the disk. */
+function restartRules(before: string[]): void {
+  for (const name of newRules(before))
+    spawnSync('sudo', ['tee', '/sys/kernel/security/apparmor/.remove'], { input: name })
+  shell('sudo systemctl restart apparmor')
+}
+
 describe.skipIf(!enabled)('a fresh Ubuntu', () => {
+  it.runIf(enabled && ubuntu() === '24.04')('is as before after the older steps of the guide and their undo', async () => {
+    const guide = await readFile(join(import.meta.dirname, '../docs/limits-and-failures.md'), 'utf8')
+    const undo = /undo them[^`]*```bash\n([^`]+)```/.exec(guide)![1]!
+    const before = loadedRules()
+    shell('sudo apt-get install -y apparmor-profiles && sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap && sudo systemctl reload apparmor')
+    const added = newRules(before)
+    show(`The older steps turned on: ${added.join(', ')}`)
+    expect(added).toEqual(expect.arrayContaining(['bwrap', 'dnsmasq', 'php-fpm', 'smbd']))
+    paste(undo, tmpdir(), 'y\n')
+    restartRules(before)
+    expect(loadedRules()).toEqual(before)
+  }, 300_000)
+
   it('gets to a first review with the printed commands alone', async () => {
     const { cwd, expectReview, refusal } = await startPerson()
-    const version = shell('. /etc/os-release; echo $VERSION_ID')
+    const version = ubuntu()
     const causes: string[] = []
     if (!existsSync('/usr/bin/bwrap')) {
       const text = await refusal()
@@ -122,14 +145,26 @@ describe.skipIf(!enabled)('a fresh Ubuntu', () => {
       const text = await refusal()
       causes.push('blocked')
       expect(text).toContain('AppArmor blocks it.')
-      const before = programsWithRules()
+      const before = loadedRules()
       expect(paste(readCommand(text), cwd)).toBe(`at ${cwd}`)
-      expect([...programsWithRules()].filter(name => !before.has(name)).sort()).toEqual(['bwrap', 'unpriv_bwrap'])
+      expect(newRules(before)).toEqual(['bwrap', 'unpriv_bwrap'])
       expect(shell('cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns')).toBe('1')
-      // A restart of the service, as after a restart of the machine, keeps it.
-      shell('sudo systemctl restart apparmor')
+      restartRules(before)
+      expect(newRules(before)).toEqual(['bwrap', 'unpriv_bwrap'])
     }
     show(`Ubuntu ${version}: ${causes.join(', then ') || 'nothing in the way'}`)
+    await expectReview()
+  }, 300_000)
+
+  it.runIf(enabled && ubuntu() === '26.04')('still works after an upgrade from 24.04, with the rule that a person copied there', async () => {
+    const { expectReview } = await startPerson()
+    const rule = shell('docker run --rm ubuntu:24.04 bash -c "apt-get update -qq && cd /tmp && apt-get download -qq apparmor-profiles && dpkg-deb -x apparmor-profiles_*.deb . && cat usr/share/apparmor/extra-profiles/bwrap-userns-restrict" 2>/dev/null')
+    expect(rule).toContain('profile bwrap /usr/bin/bwrap')
+    cleanups.push(() => shell('sudo rm /etc/apparmor.d/bwrap'))
+    spawnSync('sudo', ['tee', '/etc/apparmor.d/bwrap'], { input: `${rule}\n` })
+    // This is what a start of the machine does.
+    shell('sudo systemctl restart apparmor')
+    expect(shell('systemctl is-active apparmor')).toBe('active')
     await expectReview()
   }, 300_000)
 
