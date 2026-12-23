@@ -344,7 +344,8 @@ export function parseReviewTarget(target: string | undefined): ParsedReviewTarge
     try {
       const parsedUrl = new URL(trimmed)
       const pathMatch = PR_PATH_PATTERN.exec(parsedUrl.pathname)
-      if (parsedUrl.protocol === 'https:' && parsedUrl.hostname && pathMatch?.[1] && pathMatch[2]) {
+      // The address of a pull request has no user part.
+      if (parsedUrl.protocol === 'https:' && parsedUrl.hostname && !parsedUrl.username && !parsedUrl.password && pathMatch?.[1] && pathMatch[2]) {
         const prNumber = Number.parseInt(pathMatch[2], 10)
         if (Number.isSafeInteger(prNumber) && prNumber > 0) {
           return {
@@ -1751,7 +1752,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       if (githubLogin.unusedToken && /gh auth login|HTTP 401/.test(detail)) {
         return err({
           _tag: 'Authorization',
-          message: `${githubLogin.unusedToken} does not say which server it is for. If ${githubHostname} is your GitHub server, run this, then try again:\n  export GH_HOST=${githubHostname}`,
+          message: `${githubLogin.unusedToken} does not say which server it is for. Only if ${githubHostname} is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=${githubHostname}`,
         })
       }
       return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })

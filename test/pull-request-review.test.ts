@@ -391,8 +391,14 @@ describe.each(['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'])('%s', (name) =
     expect(await tokens()).toEqual(['enterprise'])
   })
 
-  it('goes to the server in the address that the person typed', async () => {
+  it.each([undefined, 'github.com'])('goes to the server in the address that the person typed, with GH_HOST %s', async (host) => {
+    vi.stubEnv('GH_HOST', host)
     expect(await tokens({ target: `${server}/pull/7` })).toEqual(['enterprise'])
+  })
+
+  it('goes only to the server in GH_HOST, also when the person typed another address', async () => {
+    vi.stubEnv('GH_HOST', 'github.example.com')
+    expect(await tokens({ target: `${server}/pull/7` })).toEqual(['none'])
   })
 
   it('says how to choose the server, but not for GitHub itself', async () => {
@@ -405,7 +411,7 @@ describe.each(['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'])('%s', (name) =
       github.git(github.checkout, 'remote', 'set-url', 'origin', `git@${host}:acme/app.git`)
       expect(await read()).toMatchObject({ _tag: 'Err', error: { message: expect.not.stringContaining('GH_HOST') } })
     }
-    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Authorization', message: `${name} does not say which server it is for. If git.example.org is your GitHub server, run this, then try again:\n  export GH_HOST=git.example.org` } })
+    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Authorization', message: `${name} does not say which server it is for. Only if git.example.org is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=git.example.org` } })
   })
 })
 

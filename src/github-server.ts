@@ -10,15 +10,16 @@ export interface GitHubCliLogin {
 }
 
 /**
- * GitHub CLI has one enterprise token for every server. It belongs to the server that the person chose, in GH_HOST
- * or in an address that they typed. The address of the checkout is no such choice. A login that GitHub CLI stored
- * names its own server, so that one always works.
+ * GitHub CLI has one enterprise token for every server. It belongs to the server that the person chose: the one in
+ * GH_HOST, or without that, the one in an address that they typed. The address of the checkout is no such choice.
+ * A login that GitHub CLI stored names its own server, so that one always works.
  */
 export function readGitHubCliLogin(server: string | undefined, isTyped: boolean): GitHubCliLogin {
   const unusedToken = ENTERPRISE_TOKENS.find(name => process.env[name])
   // GitHub's own servers have another token, so they never get this one.
   const isGitHub = server === 'github.com' || server?.endsWith('.ghe.com')
-  if (!unusedToken || !server || isGitHub || isTyped || server === process.env.GH_HOST?.trim().toLowerCase())
+  const chosen = process.env.GH_HOST?.trim().toLowerCase()
+  if (!unusedToken || !server || isGitHub || server === chosen || (isTyped && (!chosen || chosen === 'github.com')))
     return { env: process.env }
   return { env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !ENTERPRISE_TOKENS.includes(name))), unusedToken }
 }
