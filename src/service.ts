@@ -7,7 +7,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkInstalledCopy, explainCopyProblem, findCopyProblem, FROM_SOURCE_HINT } from './installed-copy.ts'
+import { checkInstalledCopy, explainCopyProblem, explainFromSource, findCopyProblem } from './installed-copy.ts'
 import { redactSecrets } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -1012,16 +1012,17 @@ async function readInstalledChoices(platform: NodeJS.Platform, paths: ReturnType
 
 /**
  * An older version could install the service from a project. Such a service stops here, and says what to do.
- * A temporary copy still works, and our own guide led people there, so it only gets a warning.
+ * A temporary copy still works, and our own guide led people there, so it only gets a warning. The same goes
+ * for the tools of a project.
  */
-export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string }): Promise<Result<{ warning?: string }, TaskFailure>> {
+export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string, nodeBin?: string }): Promise<Result<{ warning?: string }, TaskFailure>> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   const paths = resolveDefaultPaths(env, options.homeDir)
   if (!await isServiceProcess(platform, env, paths, fs))
     return ok({})
   const found = findCopyProblem({
     program: options.pulldBin ?? resolveDefaultPulldBin(),
-    node: process.execPath,
+    node: options.nodeBin ?? process.execPath,
     env,
     command: installCommand(await readInstalledChoices(platform, paths, fs)),
     fromSource: env[FROM_SOURCE] === '1',
@@ -1120,7 +1121,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     return copyRes
   // An installed copy would install itself, and not the clone that the person means.
   if (fromSource && findCopyProblem(copy) === undefined)
-    return err({ _tag: 'Configuration', message: FROM_SOURCE_HINT })
+    return err({ _tag: 'Configuration', message: explainFromSource(copy.command) })
   const uid = resolveUserUid(options.uid)
 
   const plannedFiles: PlannedServiceFile[] = []

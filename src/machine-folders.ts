@@ -10,7 +10,7 @@ const NAMED_PROGRAMS = ['claude', 'codex', 'opencode', 'agy', 'gh', 'git', 'node
 
 const SYSTEM_PATH = '/usr/bin:/bin'
 
-function findHome(env: NodeJS.ProcessEnv): string {
+export function findHome(env: NodeJS.ProcessEnv): string {
   if (env.HOME)
     return env.HOME
   try {

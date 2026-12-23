@@ -12,10 +12,11 @@ import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
+import { checkMacLogin } from './mac-login.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { explainMissingSandbox } from './sandbox-help.ts'
 import { detectSandboxBackend, findProgram, seatbeltTrustTiers } from './sandbox.ts'
-import { checkClaude } from './setup-help.ts'
+import { checkClaude, checkOwnReview } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -285,7 +286,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
       detail: requested === 'auto'
         ? 'No configured agent provider is ready for a local review.'
         : requested === 'http' && !problem ? 'You did not set up a local model.' : unavailable,
-      remedy: `Run "pulld review --driver ${alternative.kind}" or update your profile.`,
+      remedy: `Run "npx pulldemon review --driver ${alternative.kind}" or update your profile.`,
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
@@ -299,7 +300,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
-    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${onSeatbelt(options) ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${onSeatbelt(options) ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "npx pulldemon review --driver http".`,
     next: otherWays(options, reviewCommand),
   }
 }
@@ -317,7 +318,9 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
   // The caller's own drivers do not ask Claude Code, so nobody would wait for its answer.
   const claude = !options.drivers && access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
-    ? checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
+    ? onSeatbelt(options)
+      ? checkMacLogin(env).then(login => login._tag === 'Ok' && options.needsOwnReview ? checkOwnReview(env) : login)
+      : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
     : undefined
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const statuses = await probeAllDrivers(drivers, signal)
