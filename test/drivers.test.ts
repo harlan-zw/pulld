@@ -995,6 +995,36 @@ describe('claude driver', () => {
     }
   })
 
+  it('escapes the login path, and locks it without a sandbox too', async () => {
+    const { spawn, calls } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/a[dev]b\\c' } })
+    await driver.run(makeContext({ sandbox: { workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', mcps: {} } }).ctx)
+    const { args } = calls[0]!
+    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({ permissions: { deny: ['Read(//home/a?dev?b?c/.claude/.credentials.json)'] } })
+  })
+
+  it.each(['', 'a', 'ab'])('hides a token that the answer encodes after "%s"', async (before) => {
+    const encoded = Buffer.from(`${before}sk-ant-oat01-secret-secret`).toString('base64')
+    const { spawn } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: `Look: ${encoded}\n${VALID_COMMENT_BLOCK}` })}\n`] }])
+    const { ctx } = makeContext()
+    const turn = await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } }).run(ctx)
+    expect(turn).toMatchObject({ _tag: 'Ok', value: { finalText: expect.stringContaining('Look: [redacted]') } })
+  })
+
+  it('denies its own tools the login file, and never starts without a guard', async () => {
+    const { spawn, calls } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    const driver = createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/ana' } })
+    const sandbox = { workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', mcps: {}, loginFile: '/home/ana/.claude/.credentials.json' }
+
+    expect(await driver.run(makeContext({ sandbox }).ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+    expect(calls).toHaveLength(0)
+
+    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs', guardNodePath: '/opt/node' } }).ctx)
+    const { args, options } = calls[0]!
+    expect(options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
+    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({ permissions: { deny: ['Read(//home/ana/.claude/.credentials.json)'] } })
+  })
+
   it.each(['trusted', 'untrusted'] as const)('turns off file mentions in a %s prompt', async (trustTier) => {
     const { spawn, calls } = createMockSpawn([{ pid: 33333, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
     const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } })
