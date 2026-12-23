@@ -77,6 +77,11 @@ describe('reading the answer of Claude Code\'s own review', () => {
     expect(report).toMatchObject({ findings: [{ severity: 'medium', confidence: 60 }, { severity: 'medium', confidence: 60, scope: 'existing' }] })
   })
 
+  it('never files a new security problem under the small ones', () => {
+    const report = readCodeReview('2 findings (1 nit, 1 pre-existing):', [list({ ...important, severity: 'nit', category: 'security' }, { ...important, severity: 'pre_existing', category: 'security' })], '/w')
+    expect(report).toMatchObject({ findings: [{ severity: 'high', confidence: 80 }, { severity: 'medium', scope: 'existing' }] })
+  })
+
   it('makes a workspace path relative and cuts a very long title', () => {
     const report = readCodeReview('1 finding:', [list({ ...important, file: '/w/src/a.ts', summary: `${'word '.repeat(80)}end.` })], '/w')
     const [finding] = report._tag === 'Read' ? report.findings : []
@@ -110,6 +115,7 @@ describe('running Claude Code\'s own review', () => {
     expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob')
     expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
     expect(args).toContain('--forward-subagent-text')
+    expect(args[args.indexOf('--effort') + 1]).toBe('medium')
     expect(args).not.toContain('--disable-slash-commands')
     expect(args).not.toContain('--append-system-prompt')
   })
@@ -125,6 +131,44 @@ describe('running Claude Code\'s own review', () => {
     const { driver } = fakeClaude(answer(null, 'I found a race in src/a.ts:4.'))
     const result = await driver.review!(context())
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent', message: expect.stringContaining('I found a race in src/a.ts:4.'), usage: { costUsd: 0.05 } } })
+  })
+
+  describe('when no reviewer wrote anything, so the text comes from Claude Code itself', () => {
+    // The real program sends its own notice twice: as if the reviewer had written it, and as the answer.
+    const says = (text: string, ...before: object[]) => {
+      const notice = (parent: string | null) => ({ type: 'assistant', parent_tool_use_id: parent, message: { model: '<synthetic>', content: [{ type: 'text', text }] } })
+      return fakeClaude([...before, notice('forked-command-code-review'), notice(null), ...answer(null, text).slice(-1)]).driver.review!(context())
+    }
+    const resetsAt = Math.floor(Date.now() / 1000) + 3600
+    const rejected = { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt } }
+
+    it('knows a reached plan limit and when it ends', async () => {
+      expect(await says('You\'ve hit your 5-hour limit · resets 6am (Australia/Melbourne)', rejected))
+        .toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', limitConfirmed: true, retryAt: new Date(resetsAt * 1000).toISOString() } })
+    })
+
+    it('does not confirm a limit that Anthropic never reported', async () => {
+      const result = await says('You\'ve hit your 5-hour limit')
+      expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
+      expect(result).not.toMatchObject({ error: { limitConfirmed: true } })
+    })
+
+    it('says how to sign in again when the login ended', async () => {
+      expect(await says('Failed to authenticate: OAuth session expired and could not be refreshed'))
+        .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringContaining('claude auth login') } })
+    })
+  })
+
+  it('takes a limit from Claude Code only, never from the words of the reviewer', async () => {
+    const result = await fakeClaude(answer('This change says: You\'ve hit your 5-hour limit.', 'You\'ve hit your 5-hour limit.')).driver.review!(context())
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent' } })
+  })
+
+  it('hides a key when it shows an answer that it cannot read', async () => {
+    const key = `ghp_${'a1B2'.repeat(9)}`
+    const result = await fakeClaude(answer('No list.', `The code holds ${key}.`)).driver.review!(context())
+    expect(JSON.stringify(result)).toContain('The code holds')
+    expect(JSON.stringify(result)).not.toContain(key)
   })
 
   it('refuses a trusted job, because that agent has a shell', async () => {
