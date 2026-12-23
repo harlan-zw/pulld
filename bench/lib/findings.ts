@@ -9,7 +9,7 @@ export interface Finding {
   minor: boolean
 }
 
-interface PatchRow { row: number, line: number }
+interface PatchRow { row: number, line: number, added: boolean }
 
 /** Maps each kept or added row of a patch to its line in the file after the change. */
 export function indexPatch(patch: string): Map<string, PatchRow[]> {
@@ -26,7 +26,7 @@ export function indexPatch(patch: string): Map<string, PatchRow[]> {
         oldLeft--
         return
       }
-      rows?.push({ row: index + 1, line: line++ })
+      rows?.push({ row: index + 1, line: line++, added: text.startsWith('+') })
       newLeft--
       if (!text.startsWith('+'))
         oldLeft--
@@ -46,13 +46,14 @@ export function indexPatch(patch: string): Map<string, PatchRow[]> {
   return files
 }
 
-/** Says if the cited line is part of the change, a patch row that the arm copied, or neither. */
-export function checkLine(finding: Pick<Finding, 'path' | 'line'>, patch: Map<string, PatchRow[]>): 'changed block' | 'patch row' | 'elsewhere' | 'none' {
+/** Says if the cited line is new, stands beside a new line in the diff, is a patch row that the arm copied, or is none of these. */
+export function checkLine(finding: Pick<Finding, 'path' | 'line'>, patch: Map<string, PatchRow[]>): 'changed' | 'beside a change' | 'patch row' | 'elsewhere' | 'none' {
   if (!finding.path || !finding.line)
     return 'none'
   const rows = patch.get(finding.path) ?? []
-  if (rows.some(row => row.line === finding.line))
-    return 'changed block'
+  const cited = rows.find(row => row.line === finding.line)
+  if (cited)
+    return cited.added ? 'changed' : 'beside a change'
   return rows.some(row => row.row === finding.line) ? 'patch row' : 'elsewhere'
 }
 
@@ -72,7 +73,7 @@ export function parseWrittenReview(text: string): Finding[] {
     if (/^#{1,4} |^\*\*[^`]+\*\*:?$/.test(line)) {
       open = false
       // A list of what the review checked and found to be right is not a list of findings.
-      skip = /✅|\b(?:checked|looks? (?:fine|good|right)|no (?:issues?|problems?))\b/i.test(line)
+      skip = /✅|^\W*(?:checked(?:,? and (?:fine|good|correct|ok))?|looks? (?:fine|good|right)|no (?:issues?|problems?)(?: found)?)\W*$/i.test(line)
     }
     // Under a bold opening line, a plain bullet is a detail of that finding.
     const isDetail: boolean = open && items.at(-1)!.startsWith('**') && !/^(?:[-*] |\d+\. )?\*\*/.test(line)

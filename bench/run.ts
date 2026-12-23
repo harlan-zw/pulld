@@ -1,12 +1,11 @@
-import type { Arm, ArmResult, Effort } from './lib/arms.ts'
+import type { Arm, ArmResult, Effort, RunSetup } from './lib/arms.ts'
 import type { BenchCase } from './lib/cases.ts'
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { ARMS, runArm } from './lib/arms.ts'
-import { loadCases, pickCase, prepareCase } from './lib/cases.ts'
+import { ARMS, buildOf, runArm } from './lib/arms.ts'
+import { cleanGit, loadCases, pickCase, prepareCase } from './lib/cases.ts'
 import { checkLine, indexPatch } from './lib/findings.ts'
 
 const USAGE = `Runs one saved pull request through each reviewer and compares what they show.
@@ -17,10 +16,14 @@ const USAGE = `Runs one saved pull request through each reviewer and compares wh
   --arm <a,b>        ${ARMS.join(', ')}. Default: all.
   --model <name>     Default: claude-sonnet-5-5. Every arm uses the same one.
   --effort <level>   low, medium or high. Default: medium.
-  --max-starts <n>   Stop before this many agent starts. Default: 10.
+  --max-starts <n>   Stop before this many agent starts. Default: 8.
   --out <folder>     Default: .data/bench
   --dry-run          Prepare the checkout and stop before any agent starts.
 `
+
+function describeSetup({ model, effort, build }: RunSetup): string {
+  return [model, `${effort} effort`, build && `build ${build}`].filter(Boolean).join(', ')
+}
 
 /** Lines to print. Counts are raw. A person must decide which findings are right. */
 export function formatComparison(entry: BenchCase, results: readonly ArmResult[], patchText: string): string {
@@ -33,7 +36,7 @@ export function formatComparison(entry: BenchCase, results: readonly ArmResult[]
       result.status,
       String(result.findings.filter(finding => !finding.minor).length),
       String(result.findings.filter(finding => finding.minor).length),
-      `${places.filter(place => place === 'changed block').length} of ${places.length}`,
+      `${places.filter(place => place === 'changed').length} of ${places.length}`,
       `${Math.round(result.ms / 1000)}s`,
       result.costUsd === null ? '?' : `$${result.costUsd.toFixed(2)}`,
     ]
@@ -42,7 +45,7 @@ export function formatComparison(entry: BenchCase, results: readonly ArmResult[]
   const widths = table[0]!.map((_, column) => Math.max(...table.map(row => row[column]!.length)))
   lines.push(...table.map(row => row.map((cell, column) => cell.padEnd(widths[column]!)).join('  ').trimEnd()))
   for (const result of results) {
-    lines.push('', `## ${result.arm}`, ...(result.detail ? [result.detail] : []))
+    lines.push('', `## ${result.arm} (${describeSetup(result)})`, ...(result.detail ? [result.detail] : []))
     if (result.status === 'finished' && result.findings.length === 0)
       lines.push('Showed no problems.')
     lines.push(...result.findings.map((finding, index) => `${index + 1}. ${finding.path ?? 'no file'}${finding.line ? `:${finding.line}` : ''}  ${finding.text.slice(0, 220)}`))
@@ -60,7 +63,7 @@ async function main(): Promise<void> {
       'arm': { type: 'string', default: ARMS.join(',') },
       'model': { type: 'string', default: 'claude-sonnet-5-5' },
       'effort': { type: 'string', default: 'medium' },
-      'max-starts': { type: 'string', default: '10' },
+      'max-starts': { type: 'string', default: '8' },
       'out': { type: 'string', default: '.data/bench' },
       'dry-run': { type: 'boolean', default: false },
       'help': { type: 'boolean', default: false },
@@ -80,7 +83,7 @@ async function main(): Promise<void> {
   mkdirSync(join(workDir, 'runs'), { recursive: true })
   const entry = pickCase(loadCases(), values.pr)
   const repo = await prepareCase(entry, workDir)
-  const patch = execFileSync('git', ['-C', repo, 'diff', '-M', '--unified=3', 'main...HEAD'], { encoding: 'utf8', maxBuffer: 1 << 28 })
+  const patch = cleanGit(repo, 'diff', '-M', '--unified=3', 'main...HEAD')
   if (values['dry-run']) {
     process.stdout.write(`Ready: ${repo}\n`)
     return
@@ -89,8 +92,12 @@ async function main(): Promise<void> {
   let starts = 0
   for (const arm of arms) {
     const out = join(workDir, 'runs', `${entry.id}-${arm}`)
+    const setup = { model: values.model, effort: values.effort as Effort, build: buildOf(arm) }
     if (existsSync(`${out}.json`)) {
-      results.push(JSON.parse(readFileSync(`${out}.json`, 'utf8')) as ArmResult)
+      const saved = JSON.parse(readFileSync(`${out}.json`, 'utf8')) as ArmResult
+      if (saved.model !== setup.model || saved.effort !== setup.effort || saved.build !== setup.build)
+        throw new Error(`The saved run of ${arm} used ${describeSetup(saved)}. You asked for ${describeSetup(setup)}. Use another --out folder, or delete ${out}.json.`)
+      results.push(saved)
       console.error(`${arm}: using the saved run. Delete ${out}.json to run it again.`)
       continue
     }
@@ -100,7 +107,7 @@ async function main(): Promise<void> {
       break
     }
     console.error(`${arm}: running...`)
-    const result = await runArm(arm, repo, out, { workDir, model: values.model, effort: values.effort as Effort })
+    const result = await runArm(arm, repo, out, { workDir, ...setup })
     starts += result.starts
     results.push(result)
     if (result.status === 'limit') {

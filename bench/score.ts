@@ -52,6 +52,15 @@ export function countLabels(findings: readonly Judged[], labels: ReturnType<type
   const missing = findings.filter(finding => !labels.has(finding.id))
   if (missing.length)
     throw new Error(`${missing.length} findings have no label: ${missing.map(finding => finding.id).slice(0, 5).join(', ')}.`)
+  const known = new Set(findings.map(finding => finding.id))
+  const stray = [...labels.keys()].filter(id => !known.has(id))
+  if (stray.length)
+    throw new Error(`These labels fit no finding: ${stray.slice(0, 5).join(', ')}. Use the judge.txt of these runs.`)
+  for (const { id, entry } of findings) {
+    const { label, bugs } = labels.get(id)!
+    if (label === 'HIT' ? !bugs.length || bugs.some(bug => !entry.bugs.some(one => one.id === bug)) : bugs.length)
+      throw new Error(`The label of ${id} is wrong. A HIT needs a known bug of case ${entry.id}, and no other label has one.`)
+  }
   return ARMS.map((arm) => {
     const own = findings.filter(finding => finding.arm === arm).map(finding => labels.get(finding.id)!)
     const count = (label: Label) => own.filter(entry => entry.label === label).length
@@ -81,11 +90,11 @@ function main(): void {
     process.exitCode = 1
     return
   }
-  const bugs = cases.filter(entry => runs.some(run => run.entry === entry)).flatMap(entry => entry.bugs)
   for (const row of countLabels(findings, parseLabels(readFileSync(values.labels, 'utf8')))) {
     const own = runs.filter(run => run.result.arm === row.arm)
+    const bugs = own.flatMap(run => run.entry.bugs)
     if (own.length)
-      process.stdout.write(`${row.arm}: ${own.filter(run => run.result.status === 'finished').length} of ${own.length} finished. Known bugs ${row.bugs.size} of ${bugs.length}. Shown ${row.shown}: ${row.valid} other real, ${row.useless} useless, ${row.wrong} wrong.\n`)
+      process.stdout.write(`${row.arm}: ${own.filter(run => run.result.status === 'finished').length} of ${own.length} cases finished. Known bugs ${row.bugs.size} of ${bugs.length} in those cases. Shown ${row.shown}: ${row.valid} other real, ${row.useless} useless, ${row.wrong} wrong.\n`)
   }
 }
 

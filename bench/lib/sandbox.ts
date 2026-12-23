@@ -35,6 +35,14 @@ export function loginFile(env = process.env, now = Date.now()): string | undefin
   return file
 }
 
+/** Says if a text holds a token from the login or the API key. The caller must then save nothing. */
+export function holdsLogin(text: string, env = process.env): boolean {
+  const file = join(env.HOME ?? homedir(), '.claude', '.credentials.json')
+  const login = env.ANTHROPIC_API_KEY || !existsSync(file) ? '' : readFileSync(file, 'utf8')
+  const tokens = [env.ANTHROPIC_API_KEY ?? '', ...login.split('"')].filter(value => value.length >= 40 && !/\s/.test(value))
+  return tokens.some(token => text.includes(token.slice(0, 40)))
+}
+
 /**
  * Every arm runs in the same place: an empty home folder, a read-only checkout and no personal rules,
  * settings or tools. The login is one read-only file. Nothing else from the real home folder is there.

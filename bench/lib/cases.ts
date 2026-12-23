@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import process from 'node:process'
 
 export type Severity = 'critical' | 'high' | 'medium'
 
@@ -32,6 +33,12 @@ const NEUTRAL_GIT = {
   GIT_CONFIG_SYSTEM: '/dev/null',
 }
 
+/** Runs git on one folder only. A GIT_DIR from the caller would point it at another repository. */
+export function cleanGit(folder: string, ...args: string[]): string {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')))
+  return execFileSync('git', ['-C', folder, ...args], { env: { ...env, ...NEUTRAL_GIT }, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] })
+}
+
 export function loadCases(file = new URL('../cases.json', import.meta.url)): BenchCase[] {
   return JSON.parse(readFileSync(file, 'utf8')) as BenchCase[]
 }
@@ -54,8 +61,7 @@ export async function prepareCase(entry: BenchCase, workDir: string): Promise<st
     return repo
   rmSync(caseDir, { recursive: true, force: true })
   mkdirSync(repo, { recursive: true })
-  const env = { ...process.env, ...NEUTRAL_GIT }
-  const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { env, stdio: ['ignore', 'pipe', 'inherit'] })
+  const git = (...args: string[]) => cleanGit(repo, ...args)
   git('init', '-q', '-b', 'main')
   for (const [label, sha] of [['base', entry.base], ['head', entry.head]] as const) {
     const response = await fetch(`https://codeload.github.com/${entry.mirror}/tar.gz/${sha}`)

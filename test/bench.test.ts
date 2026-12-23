@@ -1,9 +1,12 @@
-import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
-import { readClaudeOutput, readPulldemonOutput } from '../bench/lib/arms.ts'
-import { loadCases, pickCase } from '../bench/lib/cases.ts'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import process from 'node:process'
+import { describe, expect, it, vi } from 'vitest'
+import { READ_ONLY_COMMANDS, readClaudeOutput, readPulldemonOutput } from '../bench/lib/arms.ts'
+import { cleanGit, loadCases, pickCase } from '../bench/lib/cases.ts'
 import { checkLine, indexPatch, parseWrittenReview } from '../bench/lib/findings.ts'
-import { loginFile } from '../bench/lib/sandbox.ts'
+import { holdsLogin, loginFile } from '../bench/lib/sandbox.ts'
 import { formatComparison } from '../bench/run.ts'
 import { countLabels, mixFindings, parseLabels } from '../bench/score.ts'
 
@@ -19,7 +22,7 @@ index 1111111..2222222 100644
  return one
 `
 const claude = (...events: object[]) => events.map(event => JSON.stringify(event)).join('\n')
-const pulldemon = (result: object, turns: object[] = [{ result: { _tag: 'Ok' } }]) => JSON.stringify({ result, turns, log: [], terminal: null })
+const pulldemon = (result: object, turns: object[] = [{ result: { _tag: 'Ok' } }], events: string[] = []) => JSON.stringify({ result, turns, events, log: [], terminal: null })
 const finding = { summary: 'Breaks', proof: 'When empty.', fix: 'Check it.', severity: 'medium', confidence: 80, path: 'src/a.ts', line: 41 }
 
 describe('bench: reading what a reviewer printed', () => {
@@ -58,8 +61,14 @@ describe('bench: reading what a reviewer printed', () => {
     expect(parseWrittenReview('1. `/work/repo/src/a.ts:41`: Breaks.')).toMatchObject([{ path: 'src/a.ts', line: 41, text: '`src/a.ts:41`: Breaks.' }])
   })
 
-  it('does not count what the review found to be right', () => {
+  it('leaves out what the review found to be right, but not a problem about a missing check', () => {
     expect(parseWrittenReview('## ✅ Checked\n\n- `src/a.ts:41`: the lock is held.')).toEqual([])
+    expect(parseWrittenReview('## Input is not checked\n\n- `src/a.ts:41`: any path is read.')).toMatchObject([{ line: 41 }])
+  })
+
+  it('says so when it cannot read a problem from the text', () => {
+    const raw = claude({ type: 'result', is_error: false, result: 'There is a race in the scanner.', modelUsage: {} })
+    expect(readClaudeOutput(raw)).toMatchObject({ status: 'unread', detail: expect.stringContaining('Could not read') })
   })
 
   it('counts only the Pulldemon findings that a person sees', () => {
@@ -89,6 +98,16 @@ describe('bench: stopping at a plan limit', () => {
     expect(readClaudeOutput(raw)).toMatchObject({ status: 'finished', findings: [{ line: 41 }] })
   })
 
+  it('sees the same warning in a Pulldemon run', () => {
+    const warning = JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed_warning', rateLimitType: 'five_hour' } })
+    expect(readPulldemonOutput(pulldemon({ _tag: 'Ok', value: { findings: [finding] } }, undefined, [warning]))).toMatchObject({ status: 'limit', findings: [] })
+  })
+
+  it('reads a run that was cut off in the middle of a line', () => {
+    expect(readClaudeOutput(`${claude({ type: 'system' })}\n{"type":"assis`)).toMatchObject({ status: 'failed' })
+    expect(readPulldemonOutput('{"result":{"_tag":"O')).toMatchObject({ status: 'failed' })
+  })
+
   it('stops when the first or the security turn of Pulldemon hits it', () => {
     const limit = { _tag: 'Err', error: { _tag: 'Capacity', message: 'Claude reached its usage limit.' } }
     expect(readPulldemonOutput(pulldemon(limit)).status).toBe('limit')
@@ -97,6 +116,16 @@ describe('bench: stopping at a plan limit', () => {
 })
 
 describe('bench: the login', () => {
+  it('notices a token in the output', () => {
+    const key = 'sk-test-'.padEnd(60, 'x')
+    expect(holdsLogin(`the key is ${key}.`, { ANTHROPIC_API_KEY: key })).toBe(true)
+    expect(holdsLogin('the key is hidden.', { ANTHROPIC_API_KEY: key })).toBe(false)
+  })
+
+  it('never allows a git command that can start another program', () => {
+    expect(READ_ONLY_COMMANDS.join(' ')).not.toMatch(/grep|difftool|Bash\(git:|Bash\(\*/)
+  })
+
   it('uses an API key without opening a login file', () => {
     expect(loginFile({ ANTHROPIC_API_KEY: 'test', HOME: '/nonexistent' })).toBeUndefined()
   })
@@ -108,11 +137,12 @@ describe('bench: the login', () => {
 
 describe('bench: comparing', () => {
   const entry = pickCase(loadCases(), '0')
-  const result = { arm: 'checkout' as const, status: 'finished' as const, starts: 1, ms: 8000, costUsd: 0.04, inputTokens: 1, outputTokens: 1, findings: [{ path: 'src/a.ts', line: 41, text: 'Breaks.', minor: false }] }
+  const result = { arm: 'checkout' as const, model: 'claude-sonnet-5-5', effort: 'medium' as const, build: 'abc1234', status: 'finished' as const, starts: 1, ms: 8000, costUsd: 0.04, inputTokens: 1, outputTokens: 1, findings: [{ path: 'src/a.ts', line: 41, text: 'Breaks.', minor: false }] }
 
   it('tells a source line from a row of the patch', () => {
     const patch = indexPatch(PATCH)
-    expect(checkLine({ path: 'src/a.ts', line: 42 }, patch)).toBe('changed block')
+    expect(checkLine({ path: 'src/a.ts', line: 42 }, patch)).toBe('changed')
+    expect(checkLine({ path: 'src/a.ts', line: 40 }, patch)).toBe('beside a change')
     expect(checkLine({ path: 'src/a.ts', line: 9 }, patch)).toBe('patch row')
     expect(checkLine({ path: 'src/a.ts', line: 300 }, patch)).toBe('elsewhere')
   })
@@ -130,7 +160,28 @@ describe('bench: comparing', () => {
     const labels = parseLabels(mixed.map(({ id }) => `${id} | HIT | 0.a`).join('\n'))
     const plain = countLabels(mixed, labels).find(row => row.arm === 'plain')!
     expect([plain.shown, plain.bugs.size]).toEqual([2, 1])
-    expect(() => countLabels(mixed, new Map())).toThrow('3 findings have no label')
+  })
+
+  it('refuses labels that would give a wrong total', () => {
+    const mixed = mixFindings([{ entry, result }])
+    const label = (line: string) => () => countLabels(mixed, parseLabels(line))
+    expect(() => countLabels(mixed, new Map())).toThrow('1 findings have no label')
+    expect(label(`${mixed[0]!.id} | HIT | -`)).toThrow('needs a known bug')
+    expect(label(`${mixed[0]!.id} | HIT | 3.a`)).toThrow('needs a known bug')
+    expect(label(`${mixed[0]!.id} | HIT | 0.a\nF000000 | VALID | -`)).toThrow('fit no finding')
+  })
+
+  it('works on its own folder when the caller has set GIT_DIR', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'pulld-bench-'))
+    vi.stubEnv('GIT_DIR', join(process.cwd(), '.git'))
+    try {
+      cleanGit(folder, 'init', '-q')
+      expect(cleanGit(folder, 'rev-parse', '--absolute-git-dir').trim()).toBe(join(realpathSync(folder), '.git'))
+    }
+    finally {
+      vi.unstubAllEnvs()
+      rmSync(folder, { recursive: true, force: true })
+    }
   })
 
   it('stays out of the npm package', () => {
