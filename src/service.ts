@@ -215,7 +215,7 @@ function validateServiceRelayUrl(raw: string): Result<string, TaskFailure> {
   return ok(trimmed.replace(/\/+$/, ''))
 }
 
-function validateSafeEnvPathVar(rawPath: string): Result<string, TaskFailure> {
+export function validateSafeEnvPathVar(rawPath: string): Result<string, TaskFailure> {
   const trimmed = rawPath.trim()
   // eslint-disable-next-line no-control-regex
   if (trimmed.length === 0 || /[\u0000-\u001F\u007F"'`$\\;<>&|]/.test(trimmed))
@@ -264,7 +264,7 @@ export function detectHostCliDirs(homeDir: string, fs: Pick<ServiceFs, 'exists'>
   return detected
 }
 
-function escapeXml(value: string): string {
+export function escapeXml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -277,14 +277,14 @@ function quoteShellSingle(value: string): string {
   return `'${value.replaceAll('\'', '\'\\\'\'')}'`
 }
 
-function quoteSystemdArg(value: string): string {
+export function quoteSystemdArg(value: string): string {
   const escapedSpecifiers = value.replaceAll('%', '%%')
   if (/^[\w./:@+=-]+$/.test(escapedSpecifiers))
     return escapedSpecifiers
   return `"${escapedSpecifiers.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
 }
 
-function quoteSystemdEnvAssignment(key: string, value: string): string {
+export function quoteSystemdEnvAssignment(key: string, value: string): string {
   const escaped = `${key}=${value}`.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')
   return `"${escaped}"`
 }
@@ -900,7 +900,7 @@ function resolveServiceManager(platform: NodeJS.Platform): Result<ServiceManager
   })
 }
 
-function resolveUserUid(uidOverride?: number): number {
+export function resolveUserUid(uidOverride?: number): number {
   if (uidOverride !== undefined)
     return uidOverride
   if (typeof process.getuid === 'function')
