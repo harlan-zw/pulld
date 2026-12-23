@@ -168,7 +168,7 @@ describe('the Keychain rule', () => {
   const options = { workspaceDir: '/w', agentConfigDir: '/c', trustTier: 'untrusted' as const, homeDir: '/Users/ana' }
 
   it('opens the Keychain to one Apple program, to read, and only when a review needs it', () => {
-    const rule = `(allow file-read* (require-all\n  (process-path "/usr/bin/security")\n  (require-any (subpath "/Users/ana/Library/Keychains") (subpath "/private/var/db/mds"))\n))`
+    const rule = `(allow file-read* (require-all\n  (process-path "/usr/bin/security")\n  (require-any (subpath "/Users/ana/Library/Keychains") (subpath "/private/var/db/mds")\n    (literal "/Users/ana/Library/Preferences/com.apple.security.plist"))\n))`
     const withLogin = buildSeatbeltProfile({ ...options, keychainLogin: true })
     expect(withLogin).toContain(rule)
     expect(withLogin.slice(withLogin.indexOf('(deny file-write*)'))).not.toContain('Keychains')
