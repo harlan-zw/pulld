@@ -28,3 +28,11 @@ export function hideHomeFolder(text: string): string {
 export function isContentPolicyRefusal(diagnostic: string): boolean {
   return CONTENT_POLICY_REFUSAL_RE.test(diagnostic)
 }
+
+/**
+ * True when a provider says that one request is too large, or that too much was sent in one minute.
+ * A very large change can reach such a limit alone and fails again after any wait, so it is no proof of a used-up plan.
+ */
+export function isMinuteLimit(text: string): boolean {
+  return /too large|per[ _-]?min|input_token_count/i.test(text)
+}

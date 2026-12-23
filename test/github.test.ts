@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer'
 import { generateKeyPairSync, verify } from 'node:crypto'
 import { createServer } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createGitHubAppAuth, createGitHubClient } from '../src/github.ts'
+import { createGitHubAppAuth, createGitHubClient, mapGitHubPullRequestFiles } from '../src/github.ts'
 
 const now = Date.parse('2026-10-21T00:00:00.000Z')
 const head = 'a'.repeat(40)
@@ -188,5 +188,9 @@ describe('gitHub App authentication', () => {
     const test = await fixture()
     expect(await test.client.request('acme/project', 'read', '/repos/acme/project/compare/../../private')).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
     expect(test.requests).toEqual([])
+  })
+
+  it('keeps every character of a file name, so that it can match the diff', () => {
+    expect(mapGitHubPullRequestFiles([{ filename: ' a.ts ', previous_filename: 'b.ts ', status: 'renamed' }])).toMatchObject([{ path: ' a.ts ', previousFilename: 'b.ts ' }])
   })
 })
