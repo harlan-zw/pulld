@@ -130,6 +130,14 @@ const MAX_LISTED_OMITTED_FILES = 10
 const PARTIAL_REVIEW_LEAD = '**Partial review.**'
 const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
 
+/** Joins as many whole reasons as fit in one line, so no sentence is cut. */
+export function joinPartialReasons(reasons: readonly (string | undefined)[]): string {
+  return reasons.filter(reason => reason !== undefined).map(cleanLine).reduce((line, reason) => {
+    const joined = line ? `${line.replace(/[.\s]+$/, '')}. ${reason}` : reason
+    return joined.length <= MAX_LINE_CHARS ? joined : line
+  }, '')
+}
+
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
   const files = [...new Set(partial.omittedFiles ?? [])].map(file => `\`${cleanLine(file).replaceAll('`', '')}\``)

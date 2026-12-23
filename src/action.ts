@@ -16,6 +16,7 @@ import type {
   JobTrigger,
   ModelTier,
   RelayToClientFrame,
+  ReviewFindingProposal,
   SafeOutputProposal,
   SafeOutputType,
   ToolDescriptor,
@@ -120,6 +121,7 @@ import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor } from './outside-authors.ts'
+import { takePartialNotice } from './partial-review.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -196,6 +198,7 @@ import {
   formatDismissedMarker,
   formatReviewFooter,
   hasRepairLineage,
+  joinPartialReasons,
   normalizeBranchRefName,
   renderWorkingStatusComment,
 } from './review-format.ts'
@@ -5077,6 +5080,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let securityPassIncompleteReason: string | undefined
   let securityCapacityReason: ReviewCapacityReason | undefined
   let partialReview: PartialReview | undefined
+  // Why part of an agent's answer is missing. The daemon sends each reason as an extra finding.
+  const unreadParts: string[] = []
+  const takeUnreadParts = <Review extends { findings?: ReviewFindingProposal[] }>(review: Review): Review => {
+    const { findings, reason } = takePartialNotice(review.findings ?? [])
+    if (!reason)
+      return review
+    unreadParts.push(redactSecrets(reason, { privateDetails: actionPrivateDetails }))
+    return { ...review, findings }
+  }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
   let planLimit: PlanLimit | undefined
   const readOwnLogin = async (): Promise<string | undefined> => {
@@ -5173,6 +5185,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (primaryIdx >= 0)
         finalProposals[primaryIdx] = scrubbedPrimary
       postReviewProposal = scrubbedPrimary
+    }
+
+    if (postReviewProposal) {
+      const readable = takeUnreadParts(postReviewProposal)
+      const index = finalProposals.indexOf(postReviewProposal)
+      if (index >= 0)
+        finalProposals[index] = readable
+      postReviewProposal = readable
     }
 
     // In enforce mode, require structured classification and findings from the primary review
@@ -5321,7 +5341,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           }
           else {
             const merged = scrubActionPostReview(
-              consolidatePrPostReviews([postReviewProposal, matchingSecReview], { allowLegacyProseClassification }).proposal,
+              consolidatePrPostReviews([postReviewProposal, takeUnreadParts(matchingSecReview)], { allowLegacyProseClassification }).proposal,
             )
             const idx = finalProposals.indexOf(postReviewProposal)
             if (idx >= 0)
@@ -5334,14 +5354,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
     // Always post a finished review. When it does not cover the whole change, post it as partial:
     // it shows its findings, never reads as Ready, and never merges. It fails the check unless a plan limit is the only cause.
-    if (postReviewProposal !== undefined && (securityDiffIncompleteReason || securityPassIncompleteReason)
+    if (postReviewProposal !== undefined && (securityDiffIncompleteReason || securityPassIncompleteReason || unreadParts.length > 0)
       && (!securityPassIncompleteReason || (postReviewProposal.findings !== undefined && !primaryHasUnstructuredReview))) {
       partialReview = {
-        reason: securityDiffIncompleteReason
-          ? partialDiffReason
-          : planLimit
-            ? planLimit.partialReason
-            : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails }),
+        reason: joinPartialReasons([
+          securityDiffIncompleteReason ? partialDiffReason : undefined,
+          unreadParts.length > 0 ? `Part of the answer could not be read. ${unreadParts.join(' ')} Run the review again.` : undefined,
+          securityPassIncompleteReason && !securityDiffIncompleteReason
+            ? planLimit
+              ? unreadParts.length > 0 ? 'The security review did not finish.' : planLimit.partialReason
+              : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails })
+            : undefined,
+        ]),
         omittedFiles: omittedDiffFiles,
         ...(previousHeadline && isBlockingReviewHeadline(previousHeadline) ? { previousBlocked: previousHeadline } : {}),
         ...reviewRetryFor(securityCapacityReason),
@@ -5967,6 +5991,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   await progressProjector?.stop()
 
   const failsCheck = (): boolean => planLimit?.conclusion === 'failure'
+    || unreadParts.length > 0
     || (!planLimit && (finalStatus === 'failed' || securityPassIncompleteReason !== undefined || partialReview !== undefined))
     || postReviewGovernance?.changesRequested === true
     || enforceIncompleteReason !== undefined
@@ -5984,7 +6009,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         await completeCheckRun(
           failsCheck() ? 'failure' : 'neutral',
           'Security pass incomplete',
-          planLimit?.summary ?? `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
+          (unreadParts.length === 0 && planLimit?.summary) || `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
         )
       }
     }
@@ -6023,7 +6048,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         await completeCheckRun(
           'failure',
           'Review incomplete',
-          `${describePartialReview(partialReview)} Read the files that were left out, or split the pull request.`,
+          `${describePartialReview(partialReview)}${securityDiffIncompleteReason ? ' Read the files that were left out, or split the pull request.' : ''}`,
         )
       }
       else if (trigger === 'pr_review' && !postReviewPublished) {
@@ -6129,7 +6154,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const sha = options.headSha
     const overview = published.find(item => item.type === 'post_review')
     if (!overview?.id || !overview.verdict || overview.blockingCount === undefined || securityPassIncompleteReason
-      || enforceIncompleteReason || autoMergeUnsafeStateReason || basePolicyUnverifiedReason || securityDiffIncompleteReason || !completeFileList) {
+      || enforceIncompleteReason || autoMergeUnsafeStateReason || basePolicyUnverifiedReason || securityDiffIncompleteReason || partialReview || !completeFileList) {
       result.review = { status: 'incomplete', reason: securityCapacityReason ?? 'partial_review', sha }
     }
     else {
