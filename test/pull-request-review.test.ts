@@ -7,7 +7,8 @@ import { appendFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { downloadCommit } from '../src/commit-download.ts'
+import { runCli } from '../src/cli.ts'
+import { downloadCommit, findCommitInCheckout } from '../src/commit-download.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
@@ -112,6 +113,37 @@ describe('review --pr reads whole files', () => {
     const { files, review: result } = await review()
     expect(result.context).toBe('commit')
     expect(files['AGENTS.md']?.trim()).toBe('Trusted rule.')
+  })
+
+  it('reviews a change with terminal codes, and never sends them to the terminal', async () => {
+    const code = '\u001B]0;owned\u0007\u001B[2J\u009B31m'
+    const sha = await github.commit({ [`.github/${code}.yml`]: `name: ${code}\n`, 'src/upload.ts': `export const clear = '${code}'\n` }, 'feat: add codes')
+    github.git(github.author, 'push', '-q', github.server, 'feature')
+    await github.openPullRequest(sha)
+    // GitHub sends the raw file name. Git prints a quoted one.
+    const compare = `repos/acme/app/compare/${github.baseSha}...${sha}`
+    github.state.api[compare] = { files: [`.github/${code}.yml`, 'src/upload.ts'].map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) }
+    await github.save()
+
+    const { files, review: result } = await review()
+    expect(files['.pulld-diff.patch']).toContain('export const clear')
+    expect(result.riskFlag?.reason).toContain('protected path')
+    for (const format of [[], ['--json']]) {
+      let printed = ''
+      const { driver } = readingAgent()
+      await runCli(['review', '--pr', '7', ...format], {
+        cwd: github.checkout,
+        env: github.env,
+        platform: 'linux',
+        probeSandbox: () => true,
+        drivers: [driver],
+        stdout: (text) => { printed += text },
+        stderr: (text) => { printed += text },
+      })
+      expect(printed).toContain('protected path')
+      // eslint-disable-next-line no-control-regex
+      expect(printed).not.toMatch(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/)
+    }
   })
 
   it('gives the agent no instructions that the pull request wrote', async () => {
@@ -224,13 +256,17 @@ describe('review --pr reads whole files', () => {
 })
 
 describe('a review that the person stops', () => {
-  /** Runs the real program, waits for `folder`, then sends the signal to that one process. */
-  async function stop(signal: 'SIGINT' | 'SIGTERM' | 'SIGHUP', folder: string) {
+  const program = [process.execPath, '--experimental-strip-types', join(import.meta.dirname, '../src/cli-entry.ts'), 'review', 'https://github.com/acme/app/pull/7', '--driver', 'codex', '--unsafe-no-sandbox', '--post']
+
+  /** Starts the real program with a stand-in agent that works for a minute, and waits until `folder` holds files. */
+  async function start({ folder = 'pulld-job-', command = program, agent = 'exec sleep 60', detached = false } = {}) {
     const temp = join(github.root, 'temp')
+    const starts = join(github.root, 'agent-starts')
     await mkdir(temp)
-    await writeFile(join(github.root, 'bin/codex'), `#!/bin/sh\ncase "$1" in --version|login) echo codex; exit 0;; esac\ncat > /dev/null\nexec sleep 60\n`, { mode: 0o755 })
-    const child = spawn(process.execPath, ['--experimental-strip-types', join(import.meta.dirname, '../src/cli-entry.ts'), 'review', 'https://github.com/acme/app/pull/7', '--driver', 'codex', '--unsafe-no-sandbox', '--post'], {
+    await writeFile(join(github.root, 'bin/codex'), `#!/bin/bash\ncase "$1" in --version|login) echo codex; exit 0;; esac\necho started >> '${starts}'\ncat > /dev/null\n${agent}\n`, { mode: 0o755 })
+    const child = spawn(command[0]!, command.slice(1), {
       cwd: github.checkout,
+      detached,
       // A short PATH, so that no real agent on this machine starts.
       env: { ...process.env, ...github.env, PATH: `${join(github.root, 'bin')}:/usr/bin:/bin`, TMPDIR: temp, CODEX_API_KEY: 'fixture', CI: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -241,20 +277,26 @@ describe('a review that the person stops', () => {
         output += text
       })
     }
-    const exited = new Promise<number | null>(done => child.on('exit', done))
+    const ended = new Promise<{ code: number | null, signal: string | null }>(done => child.on('exit', (code, signal) => done({ code, signal })))
     await vi.waitFor(async () => expect((await readdir(temp)).join(' '), output).toContain(folder), { timeout: 10_000, interval: 50 })
-    // A folder appears before its files do.
-    await new Promise(done => setTimeout(done, 300))
-    child.kill(signal)
-    return { code: await exited, left: await readdir(temp), output }
+    if (folder === 'pulld-job-')
+      await vi.waitFor(() => stat(starts), { timeout: 10_000, interval: 50 })
+    return {
+      child,
+      ended,
+      output: () => output,
+      left: () => readdir(temp),
+      agentStarts: async () => (await readFile(starts, 'utf8')).trim().split('\n').length,
+    }
   }
 
-  it.each([['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]] as const)('deletes the files after %s while the agent works', async (signal, code) => {
-    const result = await stop(signal, 'pulld-job-')
-    expect(result.left).toEqual([])
-    expect(result.code).toBe(code)
-    expect(result.output).toContain('Stopped')
-    expect((await github.calls()).filter(call => call.startsWith('pr '))).toEqual([])
+  // The program ends by the same signal, because only then does a shell stop its loop.
+  it.each(['SIGINT', 'SIGTERM', 'SIGHUP'] as const)('deletes the files after %s while the agent works', async (signal) => {
+    const review = await start()
+    review.child.kill(signal)
+    expect(await review.ended).toEqual({ code: null, signal })
+    expect(await review.left()).toEqual([])
+    expect(review.output()).toContain('Stopped')
   })
 
   it('deletes the files when it stops during the download', async () => {
@@ -262,11 +304,122 @@ describe('a review that the person stops', () => {
     await new Promise<void>(done => silent.listen(0, '127.0.0.1', done))
     const { port } = silent.address() as { port: number }
     await writeFile(join(github.root, 'gitconfig'), `[url "http://127.0.0.1:${port}/"]\n\tinsteadOf = https://github.com/\n`)
-    const result = await stop('SIGINT', 'pulld-local-tracked-')
+    const review = await start({ folder: 'pulld-local-tracked-' })
+    review.child.kill('SIGINT')
+    expect(await review.ended).toEqual({ code: null, signal: 'SIGINT' })
     silent.closeAllConnections()
     silent.close()
-    expect(result.left).toEqual([])
-    expect(result.code).toBe(130)
+    expect(await review.left()).toEqual([])
+  })
+
+  it('deletes the files when a launcher sends the same key press twice', async () => {
+    // This agent ignores the first request, so the cleanup is still busy when the second press arrives.
+    const review = await start({ agent: `trap '' TERM INT\nwhile true; do sleep 1; done` })
+    review.child.kill('SIGINT')
+    await new Promise(done => setTimeout(done, 30))
+    review.child.kill('SIGINT')
+    expect(await review.ended).toEqual({ code: null, signal: 'SIGINT' })
+    expect(await review.left()).toEqual([])
+  })
+
+  it('deletes the files when nobody reads its output any more', async () => {
+    const review = await start()
+    review.child.stdout.destroy()
+    review.child.stderr.destroy()
+    review.child.kill('SIGHUP')
+    expect(await review.ended).toEqual({ code: null, signal: 'SIGHUP' })
+    expect(await review.left()).toEqual([])
+  })
+
+  it('ends a shell loop, so that no other review starts', async () => {
+    const line = program.map(part => `'${part}'`).join(' ')
+    const loop = await start({ command: ['/bin/bash', '-c', `for turn in 1 2 3; do ${line}; done`], detached: true })
+    // Ctrl+C goes to every program of the terminal.
+    process.kill(-loop.child.pid!, 'SIGINT')
+    await loop.ended
+    expect(await loop.agentStarts()).toBe(1)
+    expect(await loop.left()).toEqual([])
+  })
+
+  it('ends at once when the person asks again', async () => {
+    // This work never ends by itself.
+    const script = `import { runUntilStopped } from ${JSON.stringify(join(import.meta.dirname, '../src/stop-signal.ts'))}
+      setInterval(() => {}, 1000)
+      console.log('ready')
+      await runUntilStopped(() => new Promise(() => {}), () => console.log('stopping'))`
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '--eval', script], { stdio: ['ignore', 'pipe', 'inherit'] })
+    const ended = new Promise(done => child.on('exit', (code, signal) => done({ code, signal })))
+    const nextLine = () => new Promise(done => child.stdout.once('data', done))
+    await nextLine()
+    await new Promise(done => setTimeout(done, 100))
+    const stopping = nextLine()
+    child.kill('SIGINT')
+    await stopping
+    await new Promise(done => setTimeout(done, 600))
+    expect(child.exitCode ?? child.signalCode).toBeNull()
+    child.kill('SIGINT')
+    expect(await ended).toEqual({ code: null, signal: 'SIGINT' })
+  })
+})
+
+describe.each(['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'])('%s', (name) => {
+  const server = 'https://git.example.org/acme/app'
+  beforeEach(() => {
+    vi.stubEnv(name, 'enterprise')
+    github.git(github.checkout, 'remote', 'set-url', 'origin', 'git@git.example.org:acme/app.git')
+  })
+  /** Every token that a review gave to GitHub CLI, also when it posts and when it downloads the commit. */
+  async function tokens(options: Partial<LocalReviewOptions> = {}) {
+    // Git asks for a login only after a refusal.
+    const locked = createServer((_request, response) => response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="GitHub"' }).end())
+    await new Promise<void>(done => locked.listen(0, '127.0.0.1', done))
+    const { port } = locked.address() as { port: number }
+    await appendFile(join(github.root, 'gitconfig'), `[url "http://127.0.0.1:${port}/"]\n\tinsteadOf = https://git.example.org/\n`)
+    await review({ post: true, ...options })
+    locked.closeAllConnections()
+    locked.close()
+    expect(await github.calls()).toContain('auth git-credential get')
+    return [...new Set(await github.tokens())]
+  }
+
+  it('stays here when only the checkout names the server', async () => {
+    expect(await tokens()).toEqual(['none'])
+  })
+
+  it('goes to the server in GH_HOST', async () => {
+    vi.stubEnv('GH_HOST', 'Git.Example.org')
+    expect(await tokens()).toEqual(['enterprise'])
+  })
+
+  it.each([undefined, 'github.com'])('goes to the server in the address that the person typed, with GH_HOST %s', async (host) => {
+    vi.stubEnv('GH_HOST', host)
+    expect(await tokens({ target: `${server}/pull/7` })).toEqual(['enterprise'])
+  })
+
+  it('goes only to the server in GH_HOST, also when the person typed another address', async () => {
+    vi.stubEnv('GH_HOST', 'github.example.com')
+    expect(await tokens({ target: `${server}/pull/7` })).toEqual(['none'])
+  })
+
+  it('says how to choose the server, but not for GitHub itself', async () => {
+    github.state.signedOut = true
+    await github.save()
+    const { driver } = readingAgent()
+    const read = () => runLocalReview({ prNumber: 7, cwd: github.checkout, env: github.env, bwrapAvailable: true, drivers: [driver] })
+    const result = await read()
+    for (const host of ['github.com', 'acme.ghe.com']) {
+      github.git(github.checkout, 'remote', 'set-url', 'origin', `git@${host}:acme/app.git`)
+      expect(await read()).toMatchObject({ _tag: 'Err', error: { message: expect.not.stringContaining('GH_HOST') } })
+    }
+    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Authorization', message: `${name} does not say which server it is for. Only if git.example.org is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=git.example.org` } })
+  })
+})
+
+describe('findCommitInCheckout', () => {
+  it('opens no folder that Git would only guess is a repository', async () => {
+    const folder = join(github.root, 'guessed')
+    expect(await downloadCommit({ url: 'https://github.com/acme/app.git', sha: github.headSha, gitDir: folder })).toMatchObject({ _tag: 'Ok' })
+    expect(await findCommitInCheckout(folder, github.headSha)).toBeUndefined()
   })
 })
 

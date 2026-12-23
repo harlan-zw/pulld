@@ -1129,8 +1129,8 @@ describe('cli onboard command', () => {
       },
     )
     expect(failCode).toBe(1)
-    expect(errOut).toContain('No OS sandbox is available')
-    expect(errOut).toContain('--unsafe-no-sandbox')
+    expect(errOut).toContain('No OS sandbox is available. Run "pulldemon doctor"')
+    expect(errOut).not.toContain('unsafe')
 
     let dockerErr = ''
     const dockerNoImageCode = await runCli(
@@ -1303,7 +1303,7 @@ describe('cli onboard command', () => {
     expect(optInJson.mode).toBe('server')
     expect(optInJson.includedSkills).toHaveLength(1)
     expect(optInJson.includedSkills[0]).toContain('ts-design-patterns')
-    expect(optInJson.includedSkills[0]).not.toContain('/pr')
+    expect(optInJson.includedSkills[0]).not.toMatch(/\/pr$/)
 
     const serverProfile = parseYaml(await readFile(join(dir, '.config', 'pulld', 'profile.yaml'), 'utf8')) as {
       mode: string
