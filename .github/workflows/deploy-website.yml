@@ -6,12 +6,14 @@ on:
   pull_request:
     paths:
       - 'website/**'
+      - 'docs/*.md'
       - relay/src/license-offer.ts
       - .github/workflows/deploy-website.yml
   push:
     branches: [main]
     paths:
       - 'website/**'
+      - 'docs/*.md'
       - relay/src/license-offer.ts
       - .github/workflows/deploy-website.yml
   workflow_dispatch: {}
@@ -52,6 +54,7 @@ jobs:
         run: |
           grep -Fq '<link rel="canonical" href="https://pulld.dev/">' .output/public/index.html
           grep -Fq '<link rel="canonical" href="https://pulld.dev/raw/">' .output/public/raw/index.html
+          grep -Fq '<title>Page not found' .output/public/404.html
       - name: Dry-run Cloudflare deploy
         run: pnpm exec cf deploy .output/public --dry-run
 
@@ -101,3 +104,7 @@ jobs:
           grep -q "THE PR REVIEWER" <<< "$home_html"
           raw_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/raw)"
           grep -Fq ">Pulldemon /raw<" <<< "$raw_html"
+          sitemap="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/sitemap.xml)"
+          grep -o '<loc>[^<]*' <<< "$sitemap" | cut -c6- | while read -r url; do
+            curl --fail --silent --show-error --retry 3 --output /dev/null "$url"
+          done

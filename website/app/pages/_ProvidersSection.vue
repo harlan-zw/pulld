@@ -518,7 +518,7 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
                 Sandbox guide →
               </a>
               <a
-                href="https://github.com/harlan-zw/pulld/blob/main/docs/guides/first-review.md"
+                href="/docs/first-review/"
                 target="_blank"
                 rel="noopener"
                 class="font-mono text-xs font-bold text-ink underline underline-offset-4 hover:text-vermilion-aa"
