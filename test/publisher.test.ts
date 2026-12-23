@@ -1441,6 +1441,7 @@ describe('createSafeOutputsPublisher', () => {
     const mintedAccesses: string[] = []
     const resolveTokensUsed: string[] = []
     const patchedCommentIds: string[] = []
+    const patchedBodies: string[] = []
 
     const mockAuth = {
       appId: 4579275,
@@ -1519,6 +1520,7 @@ describe('createSafeOutputsPublisher', () => {
       if (url.includes('/pulls/comments/') && method === 'PATCH') {
         const id = url.split('/').pop() ?? ''
         patchedCommentIds.push(id)
+        patchedBodies.push(String(JSON.parse(String(init?.body)).body))
         return new Response(JSON.stringify({ id: Number(id) }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
@@ -1548,8 +1550,11 @@ describe('createSafeOutputsPublisher', () => {
       expect(res.value).toMatchObject({ type: 'post_review', id: 440, resolvedThreads: 2 })
     expect(mintedAccesses).toContain('contents_write')
     expect(resolveTokensUsed).toEqual(['Bearer ghs_contents_write_token', 'Bearer ghs_contents_write_token'])
-    // Only the unmarked thread (801) gets its body rewritten; 802 keeps its original Fixed-in commit link.
-    expect(patchedCommentIds).toEqual(['801'])
+    // Only the unmarked thread (801) gets new words. 802 keeps its original Fixed-in commit link, and both remember that we closed them.
+    expect(patchedCommentIds).toEqual(['801', '802'])
+    expect(patchedBodies[0]).toContain(`Fixed in [\`${newSha.slice(0, 7)}\`]`)
+    expect(patchedBodies[1]).toContain(`Fixed in [\`${oldSha.slice(0, 7)}\`]`)
+    expect(patchedBodies.every(text => text.endsWith('\n<!-- pulld:thread-closed -->'))).toBe(true)
 
     // Review-only GitHub App (where contents_write mint fails) falls back cleanly to review access.
     const fallbackResolveTokens: string[] = []
@@ -2458,6 +2463,7 @@ describe('createSafeOutputsPublisher', () => {
     const postedInline: Array<{ path: string, line: number, body: string }> = []
     const resolvedThreadIds: string[] = []
     const patchedCommentIds: string[] = []
+    const patchedBodies: string[] = []
 
     const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
@@ -2521,6 +2527,7 @@ describe('createSafeOutputsPublisher', () => {
       }
       if (method === 'PATCH' && url.pathname.includes('/pulls/comments/')) {
         patchedCommentIds.push(url.pathname.split('/').at(-1) ?? '')
+        patchedBodies.push(String(body?.body))
         return new Response(JSON.stringify({ id: 1006 }), { status: 200 })
       }
       return new Response('{}', { status: 404 })
@@ -2645,8 +2652,10 @@ describe('createSafeOutputsPublisher', () => {
 
     // Dismissed finding's open bot thread was auto-resolved in Step 3.
     expect(resolvedThreadIds).toEqual(['PRRT_dismissed_open'])
-    // Dismissed is not fixed, so its text stays as it was.
-    expect(patchedCommentIds).toEqual([])
+    // Dismissed is not fixed, so its text stays as it was. Only a hidden line says that we closed it.
+    expect(patchedCommentIds).toEqual(['1006'])
+    expect(patchedBodies[0]).toMatch(/\n<!-- pulld:thread-closed -->$/)
+    expect(patchedBodies[0]).not.toMatch(/\bfixed\b/i)
   })
 
   it('lazily resolves derivedAppAuth.identity as fallback actorLogin and degrades gracefully if identity fails', async () => {
