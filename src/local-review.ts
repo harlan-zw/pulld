@@ -6,6 +6,7 @@ import type { TerminalReview } from './core/terminal.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { ReviewBranding } from './license.ts'
+import type { ReadCommand } from './local-origin.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -24,6 +25,7 @@ import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
 import type { TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
+import type { ReviewedChange } from './trust.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
@@ -49,7 +51,7 @@ import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential, watchClaudeLogin } from './local-readiness.ts'
 import { explainNewLines, findNewLines, hashReviewSettings, keepHigherRisk, keepWholeJudgement, WHOLE_PATCH_FILE } from './new-lines.ts'
 import { readPackageVersion } from './package-version.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
@@ -80,6 +82,8 @@ import {
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
+import { decideProviderAccess } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -274,6 +278,8 @@ export interface LocalReviewOptions {
   probeSandbox?: (command: string, args: string[]) => boolean
   /** Optional Bubblewrap availability override (probed automatically when omitted). */
   bwrapAvailable?: boolean
+  /** Set by a program that starts reviews on its own, such as a watcher. */
+  unattended?: boolean
   /** Explicitly opt out of required OS filesystem isolation when unavailable. */
   unsafeNoSandbox?: boolean
   /** Set false to skip running an isolated second security turn (withholds Ready when security pass is required). */
@@ -1500,6 +1506,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let checks: ReportedChecks | undefined
   let readBaseFile: BaseFileReader
   let pullRequestUrl: string | undefined
+  let change: ReviewedChange
+
+  const readCommand: ReadCommand = async (command, args) => {
+    const res = await safeExec(execFn, command, args, { cwd })
+    return res._tag === 'Ok' && res.value.exitCode === 0 ? res.value.stdout.trim() : undefined
+  }
 
   const fetchCompletePrFilesViaGh = async (
     repoSlug: string,
@@ -1606,6 +1618,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     // Always use the PR's actual target branch ref from GitHub for CI requirements and metadata.
     baseRef = prBaseRef
     isFork = derivePullRequestIsFork(prObj, repository)
+    change = readPullRequestChange(prObj)
     prDraft = prObj?.draft === true
     prHasMergeConflicts = typeof prObj?.mergeable_state === 'string'
       && prObj.mergeable_state.trim().toLowerCase() === 'dirty'
@@ -1705,6 +1718,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (headRes.value.exitCode !== 0 || !COMMIT_SHA_40_PATTERN.test(headSha))
       return err({ _tag: 'Configuration', message: `Cannot resolve review commit "${headSpec}".` })
     workspaceCommit = headSha
+    change = await readLocalChange(readCommand, headSpec)
     const resolvedBaseShaRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${baseSpec}^{commit}`], { cwd })
     if (resolvedBaseShaRes._tag === 'Err')
       return resolvedBaseShaRes
@@ -1863,7 +1877,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
-  const loaded = options.profile ? ok(options.profile) : await loadDaemonProfile(options.profilePath ?? localProfilePath(env))
+  const profilePath = options.profilePath ?? localProfilePath(env)
+  const loaded = options.profile ? ok(options.profile) : await loadDaemonProfile(profilePath)
   if (loaded._tag === 'Err')
     return loaded
   const profile = loaded.value
@@ -1956,19 +1971,38 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
+  const person = await readTrustedPerson(
+    async path => Number(await readCommand('gh', ghApiArgs(path, githubHostname, ['--jq', '.id']))) || undefined,
+    profile,
+    profilePath,
+    change,
+  )
+  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value, options.unattended) })
+  if (access.localModel._tag === 'Refused')
+    return err({ _tag: 'Configuration', message: access.localModel.reason })
+
+  const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
   const model = options.model ?? repoConfig.model
   const { selection } = await probeLocalReview({
     env,
     profile,
+    access,
+    platform,
+    reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
     sandboxed: sandbox.value !== 'none',
-    requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
+    ...(options.driver ? { requested: options.driver } : {}),
+    ...(repoConfig.agent ? { repositoryAgent: repoConfig.agent } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   })
   if (selection._tag === 'Err')
-    return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
+    return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
   const selectedDriver = selection.value
+  const login = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
+    ? findClaudeLogin(env, platform)
+    : undefined
+  const loginFile = login?._tag === 'Ok' ? login.value : undefined
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   // Our own comment on the pull request is the only memory. Without it, a review still runs.
   const readBefore = prNumber !== undefined && repository && !signal?.aborted
@@ -2169,6 +2203,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         snapshotArchive,
         sandboxBackend: sandbox.value,
         requireSandbox: options.unsafeNoSandbox !== true,
+        ...(loginFile ? { loginFile } : {}),
       })
       if (prepared._tag === 'Err')
         return prepared
@@ -2196,10 +2231,20 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         },
       })
     }
-    const initial = await freshContext()
-    if (initial._tag === 'Err')
-      return initial
-    return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+    const attempt = async (): Promise<Result<ReviewTurn>> => {
+      const initial = await freshContext()
+      if (initial._tag === 'Err')
+        return initial
+      const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
+      return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(() => {
+        const clash = findClash?.()
+        if (clash)
+          warnings.push(clash)
+      })
+    }
+    const first = await attempt()
+    // Claude on the host can replace the login file during a review. A second mount picks up the new one.
+    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? attempt() : first
   }
 
   let rawPostReview: ReviewTurn['review']
@@ -2212,6 +2257,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
+      const ownLogin = loginFile
+        ? { name: 'Claude', command: 'claude auth login' }
+        : selectedDriver.id === 'codex' && providerCredential('codex', env, sandbox.value !== 'none') === 'chatGptLogin'
+          ? { name: 'Codex', command: 'codex login' }
+          : undefined
+      if (turnResult.error._tag === 'Authorization' && ownLogin) {
+        return err({
+          _tag: 'Authorization',
+          message: `The review stopped. ${ownLogin.name} did not accept your login.\n\nRun this, then try again:\n  ${ownLogin.command}\n\nNo files changed.`,
+        })
+      }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
         return err({
           _tag: 'Authorization',

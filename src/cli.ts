@@ -22,6 +22,7 @@ import type { RelayDeployPromptFn } from './relay-deploy.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceFs } from './service.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
+import type { AccessDecision } from './trust.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
@@ -71,7 +72,7 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
-import { createLocalReviewDrivers } from './local-readiness.ts'
+import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
 import { defaultLocalExec, formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
@@ -1192,7 +1193,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Init': {
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true })
+      // The profile also drives the background service, which cannot use a login yet.
+      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'In its default sandbox, the background service cannot use a login. It needs an API key or a local model.' }
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin, chatGptLogin: planLogin } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()
