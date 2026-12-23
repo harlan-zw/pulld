@@ -73,7 +73,9 @@ With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, b
 `pulldemon status` shows which programs are not for reviews.
 
 With `PULLD_OUTER_SANDBOX=1`, all jobs share one home folder and one temporary folder. A review then starts with all other files closed.
-The agent program can open the project, its own login and the system folders. It cannot open the login of another program, your earlier sessions, the profile, or the files of another job.
+The agent program can open the project, the system folders and its own login. It cannot open the login of another program, the profile, or the files of another job.
+Claude Code also cannot open your earlier sessions. OpenCode and Antigravity can, because they keep them beside the login.
+The program can still see the command lines of other processes.
 This needs Linux with util-linux 2.40 or later, such as Ubuntu 26.04 or Debian 13. `pulldemon status` says if it works on your machine.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+

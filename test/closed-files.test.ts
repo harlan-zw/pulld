@@ -1,11 +1,12 @@
 import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { canCloseFiles, closeFiles } from '../src/closed-files.ts'
-import { createClaudeDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
+import { createAgyDriver, createClaudeDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
 import { ok } from '../src/types.ts'
 
 let folder: string
@@ -45,7 +46,7 @@ describe.runIf(canCloseFiles())('closeFiles', () => {
 
 describe.runIf(canCloseFiles())('a review with closed files', () => {
   /** A stand-in agent program. It tries to open each file that the prompt names, and answers with the ones that it could read. */
-  async function startReview(createDriver: typeof createClaudeDriver | typeof createOpenCodeDriver, name: string, withoutLogin: boolean): Promise<string[]> {
+  async function startReview(createDriver: typeof createClaudeDriver | typeof createOpenCodeDriver | typeof createAgyDriver, name: string, withoutLogin: boolean): Promise<string[]> {
     const home = join(folder, 'home')
     const files = {
       claudeLogin: '.claude/.credentials.json',
@@ -53,6 +54,7 @@ describe.runIf(canCloseFiles())('a review with closed files', () => {
       transcript: '.claude/projects/old.jsonl',
       codexLogin: '.codex/auth.json',
       openCodeLogin: '.local/share/opencode/auth.json',
+      antigravityLogin: '.gemini/oauth_creds.json',
       profile: '.config/pulld/profile.yaml',
     }
     for (const [file, path] of Object.entries(files)) {
@@ -66,7 +68,8 @@ describe.runIf(canCloseFiles())('a review with closed files', () => {
     const paths = [...Object.values(files).map(path => join(home, path)), join(job, 'workspace/a.ts'), join(folder, 'other/job.txt')]
     const program = join(job, 'bin', name)
     await writeFile(program, `#!${process.execPath}
-const { readFileSync, writeFileSync, renameSync } = require('node:fs')
+const { mkdirSync, readFileSync, writeFileSync, renameSync } = require('node:fs')
+const name = ${JSON.stringify(name)}
 const tryTo = action => { try { return action() } catch { return undefined } }
 const seen = ${JSON.stringify(paths)}.map(path => tryTo(() => readFileSync(path, 'utf8'))).filter(Boolean)
 const config = process.env.CLAUDE_CONFIG_DIR
@@ -75,8 +78,13 @@ if (config) {
   if (tryTo(() => { writeFileSync(config + '/.credentials.json', 'x'); return true }) || tryTo(() => { writeFileSync(config + '/new', 'x'); renameSync(config + '/new', config + '/.credentials.json'); return true })) seen.push('REPLACED')
   if (tryTo(() => { writeFileSync(config + '/projects/t', 'x'); return true })) seen.push('ownTranscript')
 }
+for (const kind of ['CACHE', 'STATE']) {
+  const own = process.env['XDG_' + kind + '_HOME'] + '/opencode'
+  if (name === 'opencode' && tryTo(() => { mkdirSync(own, { recursive: true }); writeFileSync(own + '/planted', 'x'); return true })) seen.push('own' + kind)
+}
 const text = '\`\`\`pulld-proposals\\n' + JSON.stringify({ proposals: [{ type: 'comment', target: 'issue', number: 1, body: seen.join(' ') }] }) + '\\n\`\`\`'
-console.log(JSON.stringify(${JSON.stringify(name)} === 'claude' ? { type: 'result', subtype: 'success', is_error: false, result: text, session_id: 's' } : { type: 'text', sessionID: 's', part: { text } }))
+if (name === 'agy') console.log(JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } }))
+console.log(JSON.stringify(name === 'agy' ? { event: 'result', result: { status: 'SUCCESS', response: text } } : name === 'claude' ? { type: 'result', subtype: 'success', is_error: false, result: text, session_id: 's' } : { type: 'text', sessionID: 's', part: { text } }))
 `, { mode: 0o755 })
     const driver = createDriver({ binary: program, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: home }, checkAuth: async () => ok({ authenticated: true }) } as never)
     const result = await driver.run({
@@ -103,9 +111,15 @@ console.log(JSON.stringify(${JSON.stringify(name)} === 'claude' ? { type: 'resul
   })
 
   it.each([
-    [false, ['openCodeLogin', 'project']],
-    [true, ['project']],
+    [false, ['openCodeLogin', 'project', 'ownCACHE', 'ownSTATE']],
+    [true, ['project', 'ownCACHE', 'ownSTATE']],
   ])('shows OpenCode the project, and its login only when the job may use it (without a login: %s)', async (withoutLogin, seen) => {
     expect(await startReview(createOpenCodeDriver, 'opencode', withoutLogin)).toEqual(seen)
+    // OpenCode starts programs from its cache. A change from outside must leave nothing there for the next job.
+    expect(['.cache', '.local/state'].map(path => existsSync(join(folder, 'home', path, 'opencode/planted')))).toEqual([!withoutLogin, !withoutLogin])
+  })
+
+  it('shows Antigravity the project and its own folder, without which it does not start', async () => {
+    expect(await startReview(createAgyDriver, 'agy', false)).toEqual(['antigravityLogin', 'project'])
   })
 })

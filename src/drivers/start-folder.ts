@@ -78,18 +78,22 @@ export function startFolder(ctx: DriverRunContext): string {
 
 /**
  * Without a sandbox around it, an untrusted job gets a home folder that has no settings.
- * The folder with the login stays where it is, or moves too when this job may not use a login.
+ * The folders of the program stay where they are, or move too when this job may not use a login.
  */
 export function separateHome(ctx: DriverRunContext, env: Record<string, string>): Record<string, string> {
   const home = env.HOME?.trim() || homedir()
   if (ctx.trustTier === 'trusted' || ctx.sandbox.wrapCommand)
     return {}
+  // OpenCode starts programs from its cache, so a job without a login also leaves nothing there for the next one.
+  const folders = (parent: string) => ({
+    XDG_DATA_HOME: join(parent, '.local/share'),
+    XDG_STATE_HOME: join(parent, '.local/state'),
+    XDG_CACHE_HOME: join(parent, '.cache'),
+  })
   return {
-    XDG_DATA_HOME: join(home, '.local/share'),
-    XDG_STATE_HOME: join(home, '.local/state'),
-    XDG_CACHE_HOME: join(home, '.cache'),
+    ...folders(home),
     ...env,
-    ...(ctx.withoutLogin ? { XDG_DATA_HOME: join(startFolder(ctx), '.local/share') } : {}),
+    ...(ctx.withoutLogin ? folders(startFolder(ctx)) : {}),
     HOME: startFolder(ctx),
     XDG_CONFIG_HOME: join(startFolder(ctx), '.config'),
   }
