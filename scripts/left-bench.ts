@@ -20,6 +20,11 @@ interface Pull { id: string, url: string, commit: string, time?: string, cases: 
 const answers = resolve('test/fixtures/left/answers')
 const { pulls } = JSON.parse(readFileSync('test/fixtures/left/cases.json', 'utf8')) as { pulls: Pull[] }
 
+/** A fingerprint of the rules, which stays the same when Git rewrites the commit. */
+function currentRules(): string {
+  return spawnSync('git', ['hash-object', 'plugins/pulldemon/skills/left/SKILL.md'], { encoding: 'utf8' }).stdout.slice(0, 12)
+}
+
 function run(target: string, model: string): void {
   const pull = pulls.find(item => item.id === target)
   const url = pull?.url ?? target
@@ -40,9 +45,8 @@ function run(target: string, model: string): void {
   ], { cwd: mkdtempSync(join(tmpdir(), 'left-bench-')), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...past } })
   const { result: answer, num_turns: turns, duration_ms: time, permission_denials: denied, modelUsage } = JSON.parse(result.stdout) as { result: string, num_turns: number, duration_ms: number, permission_denials: unknown[], modelUsage: Record<string, unknown> }
   if (pull) {
-    const rules = spawnSync('git', ['log', '-1', '--format=%h', '--', 'plugins/pulldemon/skills/left/SKILL.md'], { encoding: 'utf8' }).stdout.trim()
     mkdirSync(answers, { recursive: true })
-    writeFileSync(join(answers, `${pull.id}.${model}.md`), `<!-- rules: ${rules}, model: ${Object.keys(modelUsage).join(' ')} -->\n${answer}\n`)
+    writeFileSync(join(answers, `${pull.id}.${model}.md`), `<!-- rules: ${currentRules()}, model: ${Object.keys(modelUsage).join(' ')} -->\n${answer}\n`)
   }
   process.stdout.write(`${answer}\n\n[${turns} turns, ${Math.round(time / 1000)} s, ${denied.length} refused commands]\n`)
 }
@@ -80,7 +84,8 @@ function score(folder: string): void {
   for (const file of files) {
     const pull = pulls.find(item => file.startsWith(`${item.id}.`))!
     const answer = readFileSync(join(folder, file), 'utf8')
-    process.stdout.write(`${file} ${answer.match(/^<!--(.*)-->/)?.[1]?.trim() ?? ''}\n`)
+    const about = answer.match(/^<!--(.*)-->/)?.[1]?.trim() ?? 'no record of the rules'
+    process.stdout.write(`${file} · ${about.includes(`rules: ${currentRules()}`) ? 'current rules' : 'OLDER RULES'} · ${about}\n`)
     const items = read(answer)
     for (const known of pull.cases) {
       const found = [...new Set(items.filter(item => new RegExp(known.find, 'i').test(item.text)).map(item => item.answer))]
