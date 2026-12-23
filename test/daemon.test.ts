@@ -2665,7 +2665,7 @@ describe('startPulldDaemon', () => {
         ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: job.id, backend: job.backend, trustTier: job.trustTier, ...('model' in job ? { model: job.model } : {}), allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
         const finished = () => ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === job.id && f.event.type === 'job.completed')
         await waitFor(() => finished() !== undefined)
-        expect(finished(), job.id).toMatchObject({ event: { status: 'failed', message: `This Mac cannot run this ${job.trustTier} job, because ${'reason' in job ? job.reason : 'macOS lets an agent with a shell read secrets from your other programs.'} Use a local model, or run the daemon with --sandbox docker.` } })
+        expect(finished(), job.id).toMatchObject({ event: { status: 'failed', message: `This Mac cannot run this ${job.trustTier} job, because ${'reason' in job ? job.reason : 'macOS lets an agent with a shell read secrets from your other programs.'} Use a local model${job.id.includes('claude') ? '' : ', or run the daemon with --sandbox docker'}.` } })
       }
     }
     finally {

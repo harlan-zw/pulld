@@ -167,6 +167,9 @@ function findHttpModel({ env, profile, model }: LocalDriverOptions): string | un
 function findStoppedProvider(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): DaemonDriverStatus | undefined {
   const { access, env, profile, sandboxed } = options
   return statuses.find(({ kind, ready }) => {
+    // Nobody can fix an agent that a Mac refuses, so it is not a stopped one.
+    if (onSeatbelt(options) && !seatbeltTrustTiers(kind).includes('untrusted'))
+      return false
     if (ready || (requested === 'auto' ? profile?.driverOrder.includes(kind) === false : requested !== kind))
       return false
     const credential = providerCredential(kind, env, sandboxed)
@@ -287,7 +290,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
-    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Sign in to Claude Code, configure ${onSeatbelt(options) ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${onSeatbelt(options) ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
     next: otherWays(options, reviewCommand),
   }
 }

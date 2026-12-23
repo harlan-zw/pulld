@@ -1857,10 +1857,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         const candidates = [...driverStatuses.values()].filter(({ kind, ready }) => ready && (named === undefined || kind === named))
         // A Mac has its own reasons, so they come before the others.
         if (options.sandboxBackend === 'seatbelt' && candidates.length > 0 && candidates.every(({ kind }) => isDriverBlockedForJob(kind, job))) {
-          const needsLogin = job.trustTier === 'untrusted' && candidates.every(({ kind }) => kind === 'claude')
+          const onlyClaude = candidates.every(({ kind }) => kind === 'claude')
+          const reason = onlyClaude && job.trustTier === 'untrusted' ? 'this service cannot use a Claude login in the macOS sandbox.' : SEATBELT_SHELL_REASON
+          // A Docker sandbox has no Claude login either.
           finishWithStatus(
             'failed',
-            `This Mac cannot run this ${job.trustTier} job, because ${needsLogin ? 'this service cannot use a Claude login in the macOS sandbox.' : SEATBELT_SHELL_REASON} Use a local model, or run the daemon with --sandbox docker.`,
+            `This Mac cannot run this ${job.trustTier} job, because ${reason} Use a local model${onlyClaude ? '' : ', or run the daemon with --sandbox docker'}.`,
           )
         }
         else if (limited) {
