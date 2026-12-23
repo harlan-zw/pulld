@@ -31,7 +31,8 @@ npx pulldemon review
 
 Skip the first command if you are signed in. The review counts toward the limits of your Claude plan.
 Pulldemon finds Claude Code from its own installer, npm, nvm or fnm.
-Only the login file enters the sandbox, and the reviewer's tools cannot read it.
+From your Claude folder, only the login file enters the sandbox. The reviewer's tools cannot read it.
+If you also set up a local model or an API key, Pulldemon uses that first. To choose Claude, add `--driver claude`.
 Read [how Pulldemon handles your login](../../COMPLIANCE.md#your-own-claude-login-in-a-local-review) before you use it.
 
 For a local model, start Ollama and use the name of an installed model.

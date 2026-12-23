@@ -37,16 +37,22 @@ Claude Code uses the login that you already have. The review counts toward the l
 It never uses your login for a fork, in CI, or as root.
 A pull request from a teammate or a bot needs an API key or a local model.
 
-**What enters the sandbox.** The login file enters alone. Your settings, transcripts and other files stay outside.
+**When.** A model or an API key that you set up comes first. Pulldemon uses your Claude login when nothing else is ready, or when you name it with `--driver claude`.
+
+**What enters the sandbox.** From your Claude folder, only the login file enters. Your settings and transcripts stay outside.
 The file is writable, because Claude Code saves a new login there when the old one expires.
+The folders on your `PATH` and the files of Claude Code itself enter too, read only. The rest of your home folder stays outside.
 
 **What the reviewer can do.** It has three tools: read a file, search text and find files. It has no shell and no web access.
 Two locks keep those tools away from the login: a path guard from Pulldemon, and a rule inside Claude Code.
 Pulldemon tests the guard before every review. If the guard does not refuse a test path, Claude does not start.
+A mention of a file in the prompt stays plain text.
 
 **What remains.** Claude Code must hold your login to work. A flaw in that program could still expose it.
 The same file can also hold logins for tools that you connected to Claude Code.
+If Claude Code on your machine saves a new login during a review, the two copies can clash. Pulldemon warns you, and `claude auth login` fixes it.
 If you prefer to keep your login out of reviews, use an API key with Codex or a local model.
+With `--unsafe-no-sandbox`, Claude Code runs with your full access. Pulldemon then uses your login for your own local edits only.
 
 `pulldemon start` and the background service do not use this path.
 
