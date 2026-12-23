@@ -79,6 +79,16 @@ It uses your checkout if the commit is there. Otherwise it downloads the commit 
 Your checkout stays unchanged. Private repositories work through your GitHub CLI login.
 If the download takes over 60 seconds or 500 MB, Pulldemon reviews the diff alone, says so, and never marks the change Ready.
 
+Without `--post`, nothing goes to GitHub. To put the review on the pull request, add `--post`.
+
+```bash
+npx pulldemon review --pr 123 --post
+```
+
+The comment comes from the account that the GitHub CLI is signed in to.
+Pulldemon keeps one comment on each pull request. It edits that comment on the next review and leaves every other comment alone.
+If the pull request closes, changes its base branch or gets a newer commit during the review, Pulldemon prints the review and doesn't post it.
+
 ## Connect GitHub
 
 For automatic reviews, use a public repository you own personally.

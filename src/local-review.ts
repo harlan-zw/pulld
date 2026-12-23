@@ -2268,12 +2268,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         else if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
           stalePrReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
         }
-        else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
-          stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
-        }
         else if (baseRef && liveBaseRef && liveBaseRef !== baseRef) {
           stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
           postError = `Pull request #${prNumber} now targets ${liveBaseRef}. This review compared it with ${baseRef}.`
+        }
+        else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
+          stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
         }
         else if (mergeCommitSha && liveMergeSha?.toLowerCase() !== mergeCommitSha.toLowerCase()) {
           stalePrReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`

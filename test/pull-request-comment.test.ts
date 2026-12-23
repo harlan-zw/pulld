@@ -193,6 +193,19 @@ describe('review --pr --post', () => {
     expect(result.code).toBe(0)
   })
 
+  it('posts nothing when the pull request now targets another branch', async () => {
+    const result = await post([BUG], {
+      during: async () => {
+        Object.assign((github.state.api['repos/acme/app/pulls/7'] as { base: object }).base, { ref: 'next', sha: 'c'.repeat(40) })
+        await github.save()
+      },
+    })
+    expect(result.comments).toEqual([])
+    expect(result.out).toContain('counts bytes')
+    expect(result.errOut).toContain('now targets next')
+    expect(result.code).toBe(1)
+  })
+
   it('asks for a pull request before it runs an agent', async () => {
     const result = await post([], { args: ['--post'] })
     expect(result.runs).toBe(0)
