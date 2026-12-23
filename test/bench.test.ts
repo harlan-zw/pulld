@@ -54,6 +54,10 @@ describe('bench: reading what a reviewer printed', () => {
     expect(findings.map(entry => [entry.path, entry.line])).toEqual([['src/a.ts', 41], ['src/c.ts', undefined]])
   })
 
+  it('reads an absolute path as a path in the repository', () => {
+    expect(parseWrittenReview('1. `/work/repo/src/a.ts:41`: Breaks.')).toMatchObject([{ path: 'src/a.ts', line: 41, text: '`src/a.ts:41`: Breaks.' }])
+  })
+
   it('does not count what the review found to be right', () => {
     expect(parseWrittenReview('## ✅ Checked\n\n- `src/a.ts:41`: the lock is held.')).toEqual([])
   })

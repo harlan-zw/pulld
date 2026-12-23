@@ -1,3 +1,5 @@
+import { WORK_REPO } from './sandbox.ts'
+
 export interface Finding {
   path?: string
   line?: number
@@ -66,7 +68,7 @@ export function parseWrittenReview(text: string): Finding[] {
   const items: string[] = []
   let open = false
   let skip = false
-  for (const line of text.split('\n')) {
+  for (const line of text.replaceAll(`${WORK_REPO}/`, '').split('\n')) {
     if (/^#{1,4} |^\*\*[^`]+\*\*:?$/.test(line)) {
       open = false
       // A list of what the review checked and found to be right is not a list of findings.

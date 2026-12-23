@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { parseWrittenReview, shownFindings } from './findings.ts'
 import { sandboxCommand, WORK_REPO } from './sandbox.ts'
 
-export const ARMS = ['published', 'checkout', 'code-review', 'plain'] as const
+export const ARMS = ['published', 'checkout', 'checkout-prompt', 'code-review', 'plain'] as const
 export type Arm = typeof ARMS[number]
 export type Effort = 'low' | 'medium' | 'high'
 
@@ -109,7 +109,7 @@ function armCommand(arm: Arm, repo: string, options: { workDir: string, model: s
   const [index, drivers] = arm === 'published'
     ? ['node_modules/pulldemon/dist/index.mjs', 'node_modules/pulldemon/dist/drivers/index.mjs']
     : ['src/index.ts', 'src/drivers/index.ts']
-  return sandboxCommand({ repo, mounts: [{ host: root, guest: '/work/pulldemon' }, { host: lib, guest: '/work/lib' }] }, ['node', '/work/lib/pulldemon-child.mjs', `/work/pulldemon/${index}`, `/work/pulldemon/${drivers}`, options.model, TIERS[options.effort]])
+  return sandboxCommand({ repo, mounts: [{ host: root, guest: '/work/pulldemon' }, { host: lib, guest: '/work/lib' }] }, ['node', '/work/lib/pulldemon-child.mjs', `/work/pulldemon/${index}`, `/work/pulldemon/${drivers}`, options.model, TIERS[options.effort], ...(arm === 'checkout-prompt' ? ['prompt-only'] : [])])
 }
 
 /** Runs one arm on one checkout and saves everything it printed to `<out>.raw` before reading it. */
@@ -136,7 +136,7 @@ export async function runArm(arm: Arm, repo: string, out: string, options: { wor
   const ms = Date.now() - started
   writeFileSync(`${out}.raw`, raw)
   writeFileSync(`${out}.err`, errors)
-  const parsed = arm === 'published' || arm === 'checkout' ? readPulldemonOutput(raw) : readClaudeOutput(raw)
+  const parsed = arm === 'code-review' || arm === 'plain' ? readClaudeOutput(raw) : readPulldemonOutput(raw)
   const result: ArmResult = {
     arm,
     ms,

@@ -11,12 +11,13 @@ You need Linux, Bubblewrap, Node.js 24, and Claude Code with a login or `ANTHROP
 node bench/run.ts --pr 0
 ```
 
-It runs four reviewers, one at a time, with the same model, effort and checkout:
+It runs five reviewers, one at a time, with the same model, effort and checkout:
 
 | Name | Reviewer |
 | --- | --- |
 | `published` | The last Pulldemon release that we compare against |
 | `checkout` | Pulldemon from this folder |
+| `checkout-prompt` | The same, with the prompt that providers without a review of their own get |
 | `code-review` | Claude Code's `/code-review` |
 | `plain` | One plain sentence that asks for bugs |
 

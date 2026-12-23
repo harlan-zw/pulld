@@ -17,7 +17,7 @@ const USAGE = `Runs one saved pull request through each reviewer and compares wh
   --arm <a,b>        ${ARMS.join(', ')}. Default: all.
   --model <name>     Default: claude-sonnet-5-5. Every arm uses the same one.
   --effort <level>   low, medium or high. Default: medium.
-  --max-starts <n>   Stop before this many agent starts. Default: 8.
+  --max-starts <n>   Stop before this many agent starts. Default: 10.
   --out <folder>     Default: .data/bench
   --dry-run          Prepare the checkout and stop before any agent starts.
 `
@@ -60,7 +60,7 @@ async function main(): Promise<void> {
       'arm': { type: 'string', default: ARMS.join(',') },
       'model': { type: 'string', default: 'claude-sonnet-5-5' },
       'effort': { type: 'string', default: 'medium' },
-      'max-starts': { type: 'string', default: '8' },
+      'max-starts': { type: 'string', default: '10' },
       'out': { type: 'string', default: '.data/bench' },
       'dry-run': { type: 'boolean', default: false },
       'help': { type: 'boolean', default: false },
@@ -95,7 +95,7 @@ async function main(): Promise<void> {
       continue
     }
     // A review can start a second turn, for security.
-    if (starts + (arm === 'published' || arm === 'checkout' ? 2 : 1) > maxStarts) {
+    if (starts + (arm === 'code-review' || arm === 'plain' ? 1 : 2) > maxStarts) {
       console.error(`Stopped before ${arm}: --max-starts is ${maxStarts}.`)
       break
     }
