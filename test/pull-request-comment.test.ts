@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
+import { formatResultMarker } from '../src/core/result.ts'
 import { updateChecks } from '../src/core/update-checks.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
@@ -269,12 +270,30 @@ describe('review --pr --post', () => {
       expect(code).toBe(1)
     })
 
-    it('keeps its id when it comes back in other words', async () => {
+    it('keeps its id for ever, so a finding in other words beside it is a second problem', async () => {
       await post([BUG])
       await push()
-      const result = await post([{ ...BUG, summary: 'Another way to say it' }], { priorChecks: [{ id, answer: 'gone' }] })
-      expect(readReviewResult(result.comments[0]!.body)?.problems).toMatchObject([{ id, state: 'open', summary: 'Another way to say it' }])
-      expect(result.comments[0]!.body).not.toMatch(/fixed/i)
+      const reworded = { ...BUG, summary: 'Another way to say it' }
+      const result = await post([reworded], { priorChecks: [{ id, answer: 'gone' }] })
+      const { problems } = readReviewResult(result.comments[0]!.body)!
+      expect(problems.map(problem => [problem.id, problem.state]).sort()).toEqual([[id, 'open'], [findingFingerprint(reworded), 'open']].sort())
+      expect(result.comments[0]!.body).toContain('🔴 **Fix 2 problems before you merge.**')
+      expect(result.comments[0]!.body).not.toMatch(/\bfixed\b/i)
+    })
+
+    it('is never ready while nobody checked it', async () => {
+      await post([BUG])
+      await push()
+      const first = (await github.comments())[0]!
+      github.state.comments = [{ ...first, body: first.body.replace(/pulld:result:v1:\S+/, () => {
+        const stored = readReviewResult(first.body)!
+        return formatResultMarker({ ...stored, problems: [], lostBlockers: 2 }).slice('<!-- '.length, -' -->'.length)
+      }) }]
+      await github.save()
+      const { comments: [posted], out } = await post()
+      expect(readReviewResult(posted!.body)?.result).toBe('review')
+      expect(posted!.body).toContain('🟡 **Please check 2 earlier problems.**')
+      expect(out.replaceAll(/\s+/g, ' ')).toContain('2 problems of an earlier review are no longer in this comment, so nobody checked them again.')
     })
 
     it('is not lost when nobody could read the comment before the review', async () => {
