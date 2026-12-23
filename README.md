@@ -119,8 +119,8 @@ When `PULLD_PUBLIC_KEY` (`pulld_pk_v1.<key>`) is set as a repository or organiza
 
 - Your private key (`~/.config/pulld/e2ee.key`, `0600`) stays on your local machine and is blocked from agent sandboxes.
 - `https://relay.pulld.dev` cannot decrypt Plane 2 snapshots or access your local agent provider logins.
-- The relay can read the rest of each job: the pull request title, the changed file names, the agent's log lines and the review findings. It deletes a finished job after 24 hours.
-- Plane 1 GitHub App webhook reviews inspect the pull request diff on the relay and GitHub side without snapshot E2EE. Use Plane 2 with `PULLD_PUBLIC_KEY` or a self-hosted relay when you want end-to-end encrypted snapshots or zero third-party diff visibility.
+- The relay can read the rest of each job. That includes the prompt, the pull request title, the changed file names, log lines, test output, review findings and any proposed patch, which contains code. It deletes a finished job after 24 hours.
+- Plane 1 GitHub App webhook reviews inspect the pull request diff on the relay and GitHub side without snapshot E2EE. Use Plane 2 with `PULLD_PUBLIC_KEY` to encrypt snapshots. Host the relay yourself to keep every job off our relay.
 
 ### Self-host your own relay (1 command)
 
@@ -338,7 +338,7 @@ reviewers: [correctness, security]
 
 ## Features
 
-- 🔐 **Zero credential upload and Plane 2 snapshot E2EE:** Local agent provider logins stay on your machine. On Plane 2 GitHub Actions runs, `PULLD_PUBLIC_KEY` seals snapshots with X25519 + AES-256-GCM. The relay cannot decrypt a sealed snapshot. It can read job details and review findings.
+- 🔐 **Zero credential upload and Plane 2 snapshot E2EE:** Local agent provider logins stay on your machine. On Plane 2 GitHub Actions runs, `PULLD_PUBLIC_KEY` seals snapshots with X25519 + AES-256-GCM. The relay cannot decrypt a sealed snapshot. It can read the rest of the job, including proposed patches.
 - 🚀 Use the **public relay** for personal public repositories or [deploy your own](./relay/README.md) on Cloudflare.
 - 🖥️ **Loopback local web UI:** Run `npx pulldemon ui` (`127.0.0.1:4319`) to inspect lanes, agent providers, recent jobs, and pause or resume work live.
 - 🚦 **Execution lanes and capacity caps:** Separate `lanes.review` from `lanes.patch` with `maxConcurrency`, `maxJobsPerDay`, and `minPriorityWhenDegraded`, controlled via `pulld status`, `pause`, and `resume`.

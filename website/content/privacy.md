@@ -18,7 +18,8 @@ Our relay at `relay.pulld.dev` hands each review to your machine.
 | --- | --- |
 | Your files, encrypted for your machine. We cannot read them | 15 minutes after upload |
 | The repository name, the pull request title and the names of changed files | 24 hours after the review ends |
-| The log lines and findings of the review. They can quote a few lines of your code | 24 hours after the review ends |
+| The instructions, log lines and findings of the review. They can quote your code | 24 hours after the review ends |
+| With the full setup: test output and proposed fixes, which are code | 24 hours after the job ends |
 
 When you run `pulldemon login`, GitHub tells us your public account name and number. We use them to make a sign-in token for your machine.
 The relay does not store your GitHub password or access token.
