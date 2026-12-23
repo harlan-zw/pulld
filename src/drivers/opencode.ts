@@ -5,6 +5,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
@@ -289,7 +290,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     const inheritedEnv = sanitizeOpenCodeEnv(baseEnv)
     if (ctx.trustTier !== 'trusted')
       delete inheritedEnv.OPENCODE_CONFIG_DIR
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...inheritedEnv,
       ...separateHome(ctx, inheritedEnv),
       ...toolBrokerEnv(ctx),
@@ -297,7 +298,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
       // An untrusted job uses only our settings.
       ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true' }),
-    }
+    })
 
     const start = await prepareStart(ctx, binary, args, env)
     if (start._tag === 'Err')
