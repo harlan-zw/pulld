@@ -12,8 +12,9 @@ import type { SandboxBackend } from './sandbox.ts'
  * | A bot's                         | no         | if you turn it on | yes         |
  * | A fork                          | never      | if you turn it on | yes         |
  *
- * The caller must keep one more promise that this file cannot see. A login enters the sandbox only
- * for a reviewer with no shell, and only after its path guard refused a test path.
+ * The caller must keep one more promise that this file cannot see. An agent provider may use a login
+ * only when the reviewer's own tools cannot read it, and a test proves that before each review.
+ * A login enters the sandbox only for a reviewer with no shell.
  */
 
 /** Whose changes an API key may review, besides your own. */

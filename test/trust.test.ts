@@ -214,7 +214,9 @@ describe('a local review asks whose branch it is', () => {
     inRepo('commit', '-qm', 'init')
     git('clone', '-q', '--bare', cwd, join(model.home, 'origin.git'))
     inRepo('remote', 'add', 'origin', join(model.home, 'origin.git'))
+    inRepo('commit', '-q', '--allow-empty', '-m', 'their work')
     inRepo('push', '-q', 'origin', 'main:refs/pull/12/head')
+    inRepo('reset', '-q', '--hard', 'HEAD~1')
     const review = async () => {
       await writeFile(join(cwd, 'README.md'), 'b\n')
       return runLocalReview({ baseRef: 'main', cwd, env: { ...process.env, ...model.env, PATH: process.env.PATH }, profilePath: model.profilePath, bwrapAvailable: true })
@@ -227,6 +229,7 @@ describe('a local review asks whose branch it is', () => {
     ['made from a fetched pull request', [['fetch', '-q', 'origin', 'pull/12/head'], ['switch', '-q', '-c', 'pr-12', 'FETCH_HEAD']]],
     ['that follows a pull request', [['switch', '-q', '-c', 'x'], ['config', 'branch.x.remote', 'origin'], ['config', 'branch.x.merge', 'refs/pull/12/head']]],
     ['that follows a fork', [['switch', '-q', '-c', 'x'], ['config', 'branch.x.remote', 'https://github.com/maria/app.git'], ['config', 'branch.x.merge', 'refs/heads/x']]],
+    ['moved onto a fetched pull request', [['switch', '-q', '-c', 'x'], ['fetch', '-q', 'origin', 'pull/12/head'], ['reset', '-q', '--hard', 'FETCH_HEAD']]],
     ['that is only a detached commit', [['switch', '-q', '--detach']]],
   ])('refuses a branch %s, until you say it is yours', async (_name, commands) => {
     const { git, review, calls } = await checkout()
@@ -236,6 +239,14 @@ describe('a local review asks whose branch it is', () => {
     expect(calls).toEqual([])
 
     git('switch', '-q', '-c', 'my-change')
+    expect((await review())._tag).toBe('Ok')
+  })
+
+  it('ignores commit messages that only mention a pull request', async () => {
+    const { git, review } = await checkout()
+    git('switch', '-q', '-c', 'mine')
+    git('commit', '-q', '--allow-empty', '-m', 'fix: read FETCH_HEAD and pull/12/head')
+    git('commit', '-q', '--allow-empty', '--amend', '-m', 'fix: read pull/12/head')
     expect((await review())._tag).toBe('Ok')
   })
 })
