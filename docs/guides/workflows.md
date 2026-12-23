@@ -43,7 +43,7 @@ This single caller handles four event groups:
 | Event | Trigger | Default behavior |
 | --- | --- | --- |
 | `pull_request` | `pr_review` | Reviews same-repo non-draft pull requests and posts a live `Reviewing` placeholder. |
-| `issue_comment` | `issue_comment` | Responds to `@pulld` commands and checkbox edits from authorized users. |
+| `issue_comment` | `issue_comment` | Responds to commands that mention your GitHub App, and to checkbox edits, from authorized users. |
 | `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
 | `issues` | `issue_opened` | Triages a new issue when its author is an owner, member or collaborator. Other issues wait for the `pulld:triage` label. `ready` or `pulld:implement` from a maintainer starts an implementation. |
 
