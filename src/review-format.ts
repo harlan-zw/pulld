@@ -159,6 +159,14 @@ export function listUnreadParts({ unreadParts = [] }: PartialReview): string[] {
   ]
 }
 
+/** A partial review does not clear a blocker, so it keeps the result that the earlier comment holds. */
+export function keepEarlierBlocker(partial: PartialReview, earlierOverview: string | undefined): PartialReview {
+  const previousReview = earlierOverview === undefined ? undefined : readFinishedReview(earlierOverview)
+  return previousReview && blocksMerge(previousReview)
+    ? { ...partial, previousBlocked: extractStatusHeadline(earlierOverview!) ?? 'Blocked', previousReview }
+    : partial
+}
+
 const UNREAD_FILE_LABEL = 'file not read'
 
 /** Names files that a rule left out, in one line. */

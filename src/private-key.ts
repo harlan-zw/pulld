@@ -29,9 +29,11 @@ const MAX_KEY_CHARS = 64_000
 const MAX_GAP_CHARS = 400
 const MAX_HEADER_CHARS = 1_200
 const NEAR_CHARS = 80
+/** A line number before a line of a key can grow by this much. */
+const MAX_INDENT_CHANGE = 8
 
-/** The first bytes of a key give its type and length, so its first letters are always these. A diff puts a plus before them. */
-const KEY_START = /^\+?(?:MI[GI]|(?=.*[a-z])(?:M[A-P]|b3Bl)).{12}/
+/** The first bytes of a key give its type and length, so its first letters are always these. A diff puts a plus before them, and a colour a code such as `32m`. */
+const KEY_START = /^(?:\d{0,3}m)?\+?(?:MI[GI]|(?=.*[a-z])(?:M[A-P]|b3Bl)).{12}/
 
 const isMixed = (word: string) => /[a-z]/.test(word) && /[A-Z]/.test(word)
 
@@ -46,6 +48,8 @@ function findKeyLines(body: string, hasEnd: boolean): [start: number, end: numbe
   let last = 0
   /** The length of a full line of this key. */
   let width: number | undefined
+  /** The length of the text before that line. A log puts about the same text before each line. */
+  let indent = 0
   let hasShortLine = false
   for (const piece of body.matchAll(WORD_OR_LINE_END)) {
     if (piece[1] === undefined)
@@ -68,15 +72,18 @@ function findKeyLines(body: string, hasEnd: boolean): [start: number, end: numbe
     const isLastLine = !isFullLine && width !== undefined && (
       standsAlone
       || (hasEnd && body.length - end < MAX_GAP_CHARS && ENDS_KEY.test(body.slice(end)))
-      || (!GOES_ON.test(rest) && isMixed(word) && word.length >= 20 && (word.length >= 32 || /\d/.test(word)) && (hasEnd || gap.length <= NEAR_CHARS))
+      || (!GOES_ON.test(rest) && isMixed(word) && word.length >= 20 && (word.length >= 32 || /\d/.test(word)) && (hasEnd || gap.length <= Math.max(NEAR_CHARS, indent + MAX_INDENT_CHANGE)))
     )
     if (isFullLine || isLastLine) {
       lines.push([start, end])
       last = end
-      if (isFullLine)
+      if (isFullLine) {
         width = word.length
-      else
+        indent = gap.length
+      }
+      else {
         hasShortLine = true
+      }
     }
   }
   return lines

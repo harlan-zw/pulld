@@ -81,7 +81,7 @@ const installSpec = [
             <li>Execution lanes: ~/.config/pulld/profile.yaml splits fast read-only lanes.review from verified lanes.patch with maxConcurrency, maxJobsPerDay, minPriorityWhenDegraded, and optional opt-in craft skills.</li>
             <li>Local web UI: npx pulldemon ui starts a loopback-only dashboard at http://127.0.0.1:4319 with per-run bearer token auth to inspect lanes, agent providers, recent jobs, and pause or resume work.</li>
             <li>Built-in monitors (monitors.yml@v0): ci-review, dependency-updates (with package-release-notes), eval-review, security-audit, plus custom script: monitors with runner-scoped tool-secrets.</li>
-            <li>Laptop wake catch-up: pulld monitors run (or pulld service install --with-catchup) triggers only due workflows safely after wake.</li>
+            <li>Laptop wake catch-up: pulld monitors run triggers only due workflows safely after wake. The service can do this too: install Pulldemon first, then run pulldemon service install --with-catchup.</li>
           </ul>
         </section>
 
