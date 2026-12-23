@@ -1,7 +1,7 @@
 {
   "name": "pulldemon",
   "type": "module",
-  "version": "0.28.0",
+  "version": "0.28.1",
   "description": "Open source AI code review for GitHub pull requests, on your own machine. A self-hosted alternative to CodeRabbit and Greptile.",
   "homepage": "https://pulld.dev",
   "keywords": [
@@ -86,6 +86,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "prepack": "pnpm build",
+    "relay:files": "node scripts/relay-files.ts",
     "check": "pnpm lint && pnpm typecheck && pnpm test:run && pnpm build"
   },
   "dependencies": {

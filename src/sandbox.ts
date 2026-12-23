@@ -1,6 +1,6 @@
 import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
-import type { JobSpec, TrustTier } from './protocol.ts'
+import type { AgentBackend, JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -202,6 +202,10 @@ const FORBIDDEN_EXACT_DIRS = new Set<string>([
   '/sys',
   '/etc',
   '/var',
+  '/Users',
+  '/private',
+  '/private/tmp',
+  '/private/var',
 ])
 
 const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
@@ -210,6 +214,12 @@ const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
   '/etc',
   '/root',
   '/run',
+  // On macOS, /etc and /var are links into /private.
+  '/private/etc',
+  '/private/var/db',
+  '/private/var/root',
+  '/var/db',
+  '/var/root',
 ]
 
 const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
@@ -504,7 +514,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
       })
     }
-    if (probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+    if (probe('sandbox-exec', seatbeltProbeArgs()))
       return ok('seatbelt')
     return err({
       _tag: 'Configuration',
@@ -549,7 +559,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
     return ok('bwrap')
 
-  if (platform === 'darwin' && probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+  if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
     return ok('seatbelt')
 
   if (outerSandbox || unsafeNoSandbox)
@@ -568,6 +578,8 @@ export interface BwrapOptions {
   trustTier: TrustTier
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
+  /** The person's own login file. Only this file is mounted, never the folder around it. */
+  loginFile?: string
   unshareNet?: boolean
 }
 
@@ -756,7 +768,8 @@ function collectPermittedToolRoBinds(
       continue
     if (covered.some(prefix => isCoveredByPathPrefix(candidate, prefix)))
       continue
-    if (protectedRoots.some(root => isCoveredByPathPrefix(root, candidate)))
+    const realCandidate = realpathSync(candidate)
+    if (protectedRoots.some(root => isCoveredByPathPrefix(root, candidate) || isCoveredByPathPrefix(root, realCandidate)))
       continue
     binds.push(candidate)
     covered.push(candidate)
@@ -764,12 +777,33 @@ function collectPermittedToolRoBinds(
   return binds
 }
 
+/** Finds a program on PATH, the way a shell does. */
+export function findProgram(command: string, pathVar: string | undefined): string | undefined {
+  const candidates = isAbsolute(command)
+    ? [command]
+    : (pathVar ?? '').split(':').filter(isAbsolute).map(dir => join(dir, command))
+  return candidates.find(candidate => existsSync(candidate))
+}
+
+/**
+ * The real file behind a program link, and the files that it needs: its whole npm package folder, or
+ * the one file that a native installer links to. Undefined when the program is not a link.
+ */
+function resolveLinkedProgram(program: string): { target: string, files: string } | undefined {
+  const target = realpathSync(program)
+  if (target === program || !isPermittedHostPath(target))
+    return undefined
+  return { target, files: /^.*\/node_modules\/(?:@[^/]+\/)?[^/]+(?=\/)/.exec(target)?.[0] ?? target }
+}
+
 export function buildBwrapCommand(
   options: BwrapOptions,
   command: string,
   args: string[],
-  env: Record<string, string>,
+  hostEnv: Record<string, string>,
 ): { command: string, args: string[], env: Record<string, string> } {
+  // A relative PATH entry would point into the workspace, where the reviewed change can plant a program.
+  const env = hostEnv.PATH === undefined ? hostEnv : { ...hostEnv, PATH: hostEnv.PATH.split(':').filter(isAbsolute).join(':') }
   const resolvedWorkspace = resolve(options.workspaceDir)
   const resolvedAgentConfig = resolve(options.agentConfigDir)
   const resolvedHome = resolve(getEffectiveHome())
@@ -864,8 +898,27 @@ export function buildBwrapCommand(
     protectedRoots.push(resolvedSocket)
   }
 
-  for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots))
+  const loginFile = options.loginFile ? resolve(options.loginFile) : undefined
+  // Keeps a PATH folder that surrounds the login out of the sandbox, also when a link leads there.
+  if (loginFile)
+    protectedRoots.push(loginFile, existsSync(loginFile) ? realpathSync(loginFile) : loginFile)
+
+  for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots)) {
     bwrapArgs.push('--ro-bind', toolDir, toolDir)
+    coveredPrefixes.push(toolDir)
+  }
+
+  // The links on the way to a program can stay outside the sandbox, so start the real file.
+  const isCovered = (path: string): boolean => coveredPrefixes.some(prefix => isCoveredByPathPrefix(path, prefix))
+  const program = findProgram(command, env.PATH)
+  const isSystemProgram = program !== undefined && boundRoPrefixes.some(prefix => isCoveredByPathPrefix(program, prefix))
+  const linked = program && !isSystemProgram ? resolveLinkedProgram(program) : undefined
+  if (linked && !isCovered(linked.files) && !protectedRoots.some(root => isCoveredByPathPrefix(root, linked.files)))
+    bwrapArgs.push('--ro-bind', linked.files, linked.files)
+
+  // Writable, because a CLI that cannot save a refreshed login sends the old refresh token again.
+  if (loginFile)
+    bwrapArgs.push('--bind', loginFile, loginFile)
 
   const nextEnv: Record<string, string> = { ...env }
   const pnpmHome = nextEnv.PNPM_HOME?.trim()
@@ -875,7 +928,7 @@ export function buildBwrapCommand(
       nextEnv.PATH = [pnpmHome, ...pathEntries].join(':')
   }
 
-  bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
+  bwrapArgs.push('--chdir', resolvedWorkspace, '--', linked?.target ?? command, ...args)
 
   return {
     command: 'bwrap',
@@ -905,9 +958,97 @@ const SEATBELT_SYSTEM_READ_SUBPATHS: readonly string[] = [
   '/sbin',
   '/etc',
   '/private/etc',
-  '/dev',
   '/var/run',
   '/private/var/run',
+  // The system shell reads which shell to be, and every program reads the time zone.
+  '/private/var/select',
+  '/private/var/db/timezone',
+]
+
+/**
+ * System services that a program needs to find its user, resolve names and check certificates.
+ * Every other service is closed, because many of them act outside the sandbox for the program that asks.
+ */
+const SEATBELT_SERVICES: readonly string[] = [
+  'com.apple.SystemConfiguration.DNSConfiguration',
+  'com.apple.SystemConfiguration.configd',
+  'com.apple.bsd.dirhelper',
+  'com.apple.system.notification_center',
+  'com.apple.system.opendirectoryd.libinfo',
+  'com.apple.trustd',
+  'com.apple.trustd.agent',
+]
+
+/**
+ * The jobs that an agent may run under Seatbelt: only those that give it no shell.
+ * Seatbelt has no rule for `kern.procargs2`, so any shell could read the environment of your other programs.
+ */
+export function seatbeltTrustTiers(agent: AgentBackend): TrustTier[] {
+  switch (agent) {
+    // Pulldemon talks to the model itself, so there is no program with a shell.
+    case 'http':
+      return ['trusted', 'untrusted']
+    // Their shell is closed in an untrusted job, and open in a trusted one.
+    case 'claude':
+    case 'opencode':
+      return ['untrusted']
+    // Codex always has a shell, and the Antigravity driver never closes it. `auto` names no agent.
+    case 'codex':
+    case 'agy':
+    case 'auto':
+      return []
+  }
+}
+
+export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
+
+/**
+ * Facts about the machine that programs read when they start. A trailing dot means every name below it.
+ * `kern.proc` stays out, so no single call lists your other programs. A program can still try each process number.
+ */
+const SEATBELT_SYSCTLS: readonly string[] = [
+  'hw.',
+  'kern.argmax',
+  'kern.hostname',
+  'kern.maxfilesperproc',
+  'kern.maxproc',
+  'kern.ngroups',
+  'kern.osproductversion',
+  'kern.osrelease',
+  'kern.ostype',
+  'kern.osvariant_status',
+  'kern.osversion',
+  'kern.secure_kernel',
+  'kern.usrstack64',
+  'kern.version',
+  'machdep.cpu.',
+  'net.routetable.',
+  'sysctl.proc_cputype',
+  'vm.loadavg',
+]
+
+/**
+ * Homebrew keeps the data and the settings of local databases beside its programs, so those folders are closed.
+ * Its Node.js does not start without the settings and certificates of OpenSSL.
+ */
+function createHomebrewRules(): string[] {
+  return ['/opt/homebrew', '/usr/local'].flatMap(root => [
+    `(deny file-read* (subpath "${root}/var") (subpath "${root}/etc"))`,
+    `(allow file-read* (subpath "${root}/etc/ca-certificates")`,
+    // The folder name holds the version, such as `openssl@4`. Its `private` folder stays closed.
+    `  (regex #"^${root}/etc/openssl@[0-9.]+/(openssl[.]cnf|cert[.]pem|certs(/.*)?)$"))`,
+  ])
+}
+
+/** Not `/dev/tty` or `/dev/ttys*`: those are your own terminals, with everything that you type. */
+const SEATBELT_DEVICE_RULES: readonly string[] = [
+  '(allow file-read* (literal "/dev") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")',
+  '  (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd") (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd")',
+  '  (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  '(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  // A terminal that the job opened itself. macOS adds the extension when the job asks for a new one.
+  '(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
 ]
 
 function escapeSeatbeltString(value: string): string {
@@ -932,10 +1073,12 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const resolvedAgentConfig = resolve(options.agentConfigDir)
 
   const allowedReadSubpaths = new Set<string>(SEATBELT_SYSTEM_READ_SUBPATHS)
-  const allowedReadLiterals = new Set<string>()
-  const allowedWriteSubpaths = new Set<string>(['/dev'])
+  // macOS reads the root folder before any program starts. This shows its names, not what is in them.
+  const allowedReadLiterals = new Set<string>(['/'])
+  const allowedWriteSubpaths = new Set<string>()
   const allowedWriteLiterals = new Set<string>()
   const deniedWriteLiterals = new Set<string>()
+  const socketLiterals = new Set<string>()
   const metadataLiterals = new Set<string>([
     '/',
     resolvedHome,
@@ -1006,9 +1149,15 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   if (options.socketPath && options.socketPath.trim().length > 0) {
     const resolvedSock = resolve(options.socketPath)
     if (isPermittedHostPath(resolvedSock) && resolvedSock !== '/' && resolvedSock !== resolvedHome) {
-      allowedReadLiterals.add(resolvedSock)
-      allowedWriteLiterals.add(resolvedSock)
-      collectAncestorLiterals(resolvedSock, metadataLiterals)
+      // The socket does not exist yet, so follow links in its folder only.
+      const folder = dirname(resolvedSock)
+      const realSock = join(existsSync(folder) ? realpathSync(folder) : folder, basename(resolvedSock))
+      for (const sock of [resolvedSock, realSock]) {
+        allowedReadLiterals.add(sock)
+        allowedWriteLiterals.add(sock)
+        collectAncestorLiterals(sock, metadataLiterals)
+        socketLiterals.add(sock)
+      }
     }
   }
 
@@ -1044,12 +1193,33 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
 
   const lines: string[] = [
     '(version 1)',
-    '(allow default)',
-    '(deny signal)',
+    // Anything that this profile does not name stays closed: opening apps, mounting disks, changing settings.
+    '(deny default)',
+    '(allow process-exec*)',
+    '(allow process-fork)',
+    '(allow process-info* (target same-sandbox))',
     '(allow signal (target same-sandbox))',
-    '(allow signal (target self))',
+    '(allow sysctl-read',
+    ...SEATBELT_SYSCTLS.map(name => `  (${name.endsWith('.') ? 'sysctl-name-prefix' : 'sysctl-name'} "${name}")`),
+    ')',
+    '(allow system-socket)',
+    '(allow ipc-posix-sem)',
+    '(allow ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center"))',
+    '(allow pseudo-tty)',
+    '(allow file-map-executable)',
+    '(allow mach-lookup',
+    ...SEATBELT_SERVICES.map(service => `  (global-name "${service}")`),
+    ')',
     '(deny file-read*)',
+    // The internet and this machine's ports. Local sockets lead to Docker or an SSH agent, so only DNS is open.
+    '(allow network-outbound (remote ip))',
+    '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
+    '(allow network-bind (local ip "localhost:*"))',
+    '(allow network-inbound (local ip "localhost:*"))',
   ]
+
+  for (const socket of socketLiterals)
+    lines.push(`(allow network-outbound (literal "${escapeSeatbeltString(socket)}"))`)
 
   lines.push('(allow file-read-metadata')
   for (const literal of metadataLiterals)
@@ -1062,6 +1232,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   for (const literal of allowedReadLiterals)
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
+
+  lines.push(...createHomebrewRules())
 
   // Defense-in-depth: keep high-value credential paths explicitly denied after allow rules.
   lines.push('(deny file-read*')
@@ -1082,6 +1254,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
 
+  lines.push(...SEATBELT_DEVICE_RULES)
+
   if (deniedWriteLiterals.size > 0) {
     lines.push('(deny file-write*')
     for (const literal of deniedWriteLiterals)
@@ -1090,6 +1264,12 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   }
 
   return `${lines.join('\n')}\n`
+}
+
+/** Starts one program under the rules of a real job, so a passing check means that a review can start. */
+function seatbeltProbeArgs(): string[] {
+  const nowhere = '/private/var/empty'
+  return ['-p', buildSeatbeltProfile({ workspaceDir: nowhere, agentConfigDir: nowhere, trustTier: 'untrusted' }), '/usr/bin/true']
 }
 
 export function buildSeatbeltCommand(
@@ -1101,7 +1281,8 @@ export function buildSeatbeltCommand(
 ): { command: string, args: string[], env: Record<string, string> } {
   const nextEnv: Record<string, string> = {
     ...env,
-    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir) } : {}),
+    // Claude Code ignores TMPDIR on macOS and writes to /tmp, which the job cannot reach.
+    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir), CLAUDE_CODE_TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
     command: 'sandbox-exec',
@@ -1663,6 +1844,8 @@ export async function removeDockerContainer(
 }
 
 export interface PrepareSandboxOptions {
+  /** The agent that will run. Pass it when the job says `auto`. */
+  agent?: AgentBackend
   job: JobSpec
   profile: DaemonProfile
   snapshotArchive?: Buffer
@@ -1670,6 +1853,8 @@ export interface PrepareSandboxOptions {
   sandboxBackend?: SandboxBackend
   dockerImage?: string
   requireSandbox?: boolean
+  /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
+  loginFile?: string
   baseTempDir?: string
   hostEnv?: NodeJS.ProcessEnv
   removeContainer?: (containerName: string) => Promise<boolean | void>
@@ -1961,6 +2146,19 @@ export async function prepareJobSandbox(
       message: 'Job execution requires an OS sandbox, but sandbox mode is "none". Enable bwrap, seatbelt, or docker.',
     })
   }
+  // An agent with a shell could read the login. Only Bubblewrap can mount the file alone.
+  if (options.loginFile && (effectiveBackend !== 'bwrap' || options.job.trustTier !== 'untrusted')) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
+    })
+  }
+  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(options.job.trustTier)) {
+    return err({
+      _tag: 'Configuration',
+      message: `On a Mac, Pulldemon starts only agents that have no shell in this job, because ${SEATBELT_SHELL_REASON} For this job, pass --sandbox docker.`,
+    })
+  }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
     return err({
       _tag: 'Configuration',
@@ -2148,6 +2346,7 @@ export async function prepareJobSandbox(
           sessionDir,
           trustTier: options.job.trustTier,
           ...(runningNode ? { extraRoBinds: [{ host: runningNode, guest: BWRAP_GUARD_NODE_PATH }] } : {}),
+          ...(options.loginFile ? { loginFile: options.loginFile } : {}),
         }, command, args, env)
     }
     else if (effectiveBackend === 'seatbelt') {
@@ -2211,6 +2410,7 @@ export async function prepareJobSandbox(
       ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
       ...(guardNodePath ? { guardNodePath } : {}),
+      ...(options.loginFile ? { loginFile: options.loginFile } : {}),
       mcpConfigPath,
       mcps,
       ...(wrapCommand ? { wrapCommand } : {}),
