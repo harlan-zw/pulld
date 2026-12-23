@@ -38,7 +38,7 @@ Each problem gets one of three answers.
 | **Cannot tell** | The code alone does not settle it |
 | **Gone** | The code changed, and the answer names the line that stops the problem |
 
-This is a real answer, shortened, for [an earlier commit of unjs/unhead #1146](https://github.com/unjs/unhead/pull/1146). Someone had marked the second problem as fixed.
+This is a real answer, shortened to two of the four problems, for [an earlier commit of unjs/unhead #1146](https://github.com/unjs/unhead/pull/1146). Someone had marked the second problem as fixed.
 
 > **4 still there, 1 gone**
 >
@@ -56,13 +56,22 @@ It can be wrong. Read the line that it names before you merge something that mat
 ## What it does with your code
 
 - It only reads. It posts nothing, changes no files and never runs your project.
-- It uses your own GitHub login and your own Claude Code, and counts toward your Claude limits.
+- Claude Code sends the comments and the code that it reads to Anthropic, under your own account. It counts toward your Claude limits.
+- GitHub gets only read requests, with your own GitHub login.
 - It sends us nothing.
+- It checks the newest commit on GitHub. It does not check edits that you did not push.
 - If your checkout does not have the newest commit, it keeps a copy in your temporary folder.
 
 ## Update or remove it
 
 ```bash
+claude plugin marketplace update pulldemon
 claude plugin update pulldemon@pulldemon
+```
+
+To remove the plugin and the copy that Claude Code keeps, run these two commands.
+
+```bash
 claude plugin uninstall pulldemon@pulldemon
+claude plugin marketplace remove pulldemon
 ```
