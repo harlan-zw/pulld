@@ -35,7 +35,9 @@ const nameLogin = (text: string): string => /FAKE-([A-Z]+)/.exec(text)?.[1] ?? '
 
 function createCertificate(folder: string): { key: string, cert: string, certificate: string } {
   const openssl = (...args: string[]) => execFileSync('openssl', args, { cwd: folder, stdio: 'pipe' })
-  openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-keyout', 'ca.key', '-out', 'ca.pem', '-subj', '/CN=Pulldemon test', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign')
+  // A config of our own. OpenSSL 1.1 adds the same extensions again from its default one, and Claude refuses that.
+  writeFileSync(join(folder, 'ca.cnf'), '[req]\ndistinguished_name=name\nx509_extensions=ca\nprompt=no\n[name]\nCN=Pulldemon test\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n')
+  openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-keyout', 'ca.key', '-out', 'ca.pem', '-config', 'ca.cnf')
   openssl('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'api.key', '-out', 'api.csr', '-subj', '/CN=api.anthropic.com')
   writeFileSync(join(folder, 'names'), 'subjectAltName=DNS:*.anthropic.com,DNS:*.claude.com,DNS:claude.com,DNS:claude.ai\nextendedKeyUsage=serverAuth\n')
   openssl('x509', '-req', '-in', 'api.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '2', '-extfile', 'names', '-out', 'api.pem')
