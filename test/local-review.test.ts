@@ -41,6 +41,15 @@ function encodeBase64Content(text: string): string {
   })
 }
 
+/** Answers `gh api graphql` for a pull request without comments. Returns the body that the review posts. */
+function answerCommentCall(input: string | undefined, headSha: string, url: string) {
+  const { query, variables } = JSON.parse(input ?? '{}') as { query: string, variables: { body?: string } }
+  const data = query.startsWith('mutation')
+    ? { addComment: { commentEdge: { node: { url } } } }
+    : { repository: { pullRequest: { id: 'PR_1', state: 'OPEN', headRefOid: headSha, comments: { nodes: [], pageInfo: { hasPreviousPage: false } } } } }
+  return { body: variables.body ?? '', answer: { exitCode: 0, stdout: JSON.stringify({ data }), stderr: '' } }
+}
+
 describe('local-first pulld review helpers', () => {
   it('parses local diff, PR numbers, PR URLs, and git refs cleanly', () => {
     expect(parseReviewTarget(undefined)).toEqual({ _tag: 'LocalDiff' })
@@ -585,7 +594,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(starts).toBe(expectedStarts)
   })
 
-  it('pins PR compare diff to baseSha...headSha, scrubs secrets before --post, and fails closed if PR head moves', async () => {
+  it('pins PR compare diff to baseSha...headSha, scrubs secrets before --post, and posts nothing if PR head moves', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-pr-'))
     tempDirs.push(dir)
 
@@ -660,9 +669,10 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: encodeBase64Content('preset: balanced\n'), stderr: '' }
         return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
       }
-      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'comment') {
-        postedBody = opts?.input ?? ''
-        return { exitCode: 0, stdout: 'https://github.com/acme/app/pull/42#issuecomment-99\n', stderr: '' }
+      if (cmd === 'gh' && args[1] === 'graphql') {
+        const call = answerCommentCall(opts?.input, moveHeadOnSecondFetch ? MOVED_HEAD_SHA : HEAD_SHA, 'https://github.com/acme/app/pull/42#issuecomment-99')
+        postedBody = call.body
+        return call.answer
       }
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
@@ -756,7 +766,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
     requiredContextMode = 'passing'
 
-    // 2. If PR head moves during review, --post must fail closed and NOT post a comment.
+    // 2. If PR head moves during review, --post must NOT post a comment. The finished review stays visible.
     prFetchCount = 0
     moveHeadOnSecondFetch = true
     postedBody = ''
@@ -771,9 +781,8 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [leakyDriver],
       exec: makeGhExec(),
     })
-    expect(staleRes._tag).toBe('Err')
-    if (staleRes._tag === 'Err')
-      expect(staleRes.error.message).toContain('head commit moved')
+    expect(staleRes).toMatchObject({ _tag: 'Ok', value: { verdict: 'review', postError: expect.stringContaining('newer commit') } })
+    expect(staleRes).not.toHaveProperty('value.postedUrl')
     expect(postedBody).toBe('')
   })
 
@@ -813,8 +822,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
       expect(res.value.status).toBe('no_changes')
-      expect(formatLocalReviewTerminalOutput(res.value)).toContain('npx pulldemon review --base HEAD~1')
-      expect(formatLocalReviewTerminalOutput({ ...res.value, prNumber: 2 })).not.toContain('HEAD~1')
+      expect(formatLocalReviewTerminalOutput(res.value)).toContain('No changes to review')
     }
     expect(driverCalled).toBe(false)
   })
@@ -2080,7 +2088,13 @@ describe('local-first pulld review execution and security hardening', () => {
     let mode: 'merge_failing' | 'merge_missing' | 'merge_moved' | 'merge_passing' = 'merge_failing'
     let prFetchCount = 0
 
-    const makeExec = () => async (cmd: string, args: readonly string[]) => {
+    let postedBody = ''
+    const makeExec = () => async (cmd: string, args: readonly string[], opts?: { input?: string }) => {
+      if (cmd === 'gh' && args[1] === 'graphql') {
+        const call = answerCommentCall(opts?.input, HEAD_SHA, 'https://github.com/acme/app/pull/94#issuecomment-1')
+        postedBody = call.body
+        return call.answer
+      }
       if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
         return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
       if (cmd === 'git' && args[0] === 'remote')
@@ -2197,7 +2211,7 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(mergeMissingRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
 
-    // 3. Moved merge_commit_sha during review must withhold Ready on terminal and fail closed on --post.
+    // 3. Moved merge_commit_sha during review must withhold Ready on the terminal and in the posted comment.
     mode = 'merge_moved'
     prFetchCount = 0
     const mergeMovedRes = await runLocalReview({
@@ -2226,9 +2240,9 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [cleanDriver],
       exec: makeExec(),
     })
-    expect(mergeMovedPost._tag).toBe('Err')
-    if (mergeMovedPost._tag === 'Err')
-      expect(mergeMovedPost.error.message).toContain('test-merge commit moved')
+    expect(mergeMovedPost).toMatchObject({ _tag: 'Ok', value: { verdict: 'review', postAction: 'created' } })
+    expect(postedBody).toContain('test-merge commit moved')
+    expect(postedBody).not.toContain('🟢 **Ready**')
 
     // 4. Passing test-merge commit CI allows Ready.
     mode = 'merge_passing'
@@ -2798,7 +2812,6 @@ describe('local-first pulld review execution and security hardening', () => {
 
     const MERGE_SHA = '4444444444444444444444444444444444444444'
     const ghApiCalls: string[][] = []
-    let postArgs: string[] = []
 
     const parsed = parseReviewTarget('https://git.corp.example.com/acme/app/pull/88')
     expect(parsed).toEqual({
@@ -2837,11 +2850,13 @@ describe('local-first pulld review execution and security hardening', () => {
       bwrapAvailable: false,
       unsafeNoSandbox: true,
       drivers: [cleanDriver],
-      exec: async (cmd, args) => {
+      exec: async (cmd, args, opts) => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
           return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
         if (cmd === 'gh' && args[0] === 'api') {
           ghApiCalls.push([...args])
+          if (args[1] === 'graphql')
+            return answerCommentCall(opts?.input, HEAD_SHA, 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1').answer
           if (args[1] === 'repos/acme/app/pulls/88') {
             return {
               exitCode: 0,
@@ -2874,24 +2889,17 @@ describe('local-first pulld review execution and security hardening', () => {
           if (args[1]?.startsWith('repos/acme/app/contents/'))
             return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
         }
-        if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'comment') {
-          postArgs = [...args]
-          return { exitCode: 0, stdout: 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1\n', stderr: '' }
-        }
         return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
       },
     })
 
-    expect(res._tag).toBe('Ok')
-    expect(ghApiCalls.length).toBeGreaterThan(0)
+    expect(res).toMatchObject({ _tag: 'Ok', value: { postedUrl: 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1' } })
+    expect(ghApiCalls.filter(call => call[1] === 'graphql')).toHaveLength(2)
     for (const call of ghApiCalls) {
       const hostIdx = call.indexOf('--hostname')
       expect(hostIdx).toBeGreaterThan(-1)
       expect(call[hostIdx + 1]).toBe('git.corp.example.com')
     }
-    const repoIdx = postArgs.indexOf('-R')
-    expect(repoIdx).toBeGreaterThan(-1)
-    expect(postArgs[repoIdx + 1]).toBe('git.corp.example.com/acme/app')
   })
 
   it.each([
