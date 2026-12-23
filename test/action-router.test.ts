@@ -723,6 +723,7 @@ describe('real CI status and pulld:auto-merge governance', () => {
       }) as unknown as typeof globalThis.fetch
 
       const res = await runAction({
+        metadata: { prDiff: '+change' },
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,
@@ -832,6 +833,7 @@ describe('report_harness_issue handling in runAction', () => {
       }
 
       const res = await runAction({
+        metadata: { prDiff: '+change' },
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,
@@ -1135,6 +1137,7 @@ describe('report_harness_issue handling in runAction', () => {
       }) as unknown as typeof globalThis.fetch
 
       const res = await runAction({
+        metadata: { prDiff: '+change' },
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,

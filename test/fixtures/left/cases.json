@@ -1,0 +1,468 @@
+{
+  "note": "Real problems from public pull requests, with the answer that is right at one commit. The answers were written before the first run. \"either\" means that a careful reader can defend both, so it does not count.",
+  "pulls": [
+    {
+      "id": "theme-editor",
+      "url": "https://github.com/nuxt/ui/pull/7615",
+      "commit": "72295a95bece65ed438885b5f0568d2e3907f565",
+      "time": "2026-12-14T15:39:30Z",
+      "cases": [
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The panel calls the page address, not the dev server",
+          "proof": "plugins/theme-editor.ts:161 builds the address from the module origin",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399834",
+          "find": "origin|endpoint|dev server|backend"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "A write can erase an edit made while the request body arrives",
+          "proof": "plugins/theme-editor.ts:103 reads the body first, nothing waits before the write",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399862",
+          "find": "body|overwrit|newer contents|eras"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The editor stays broken after the stylesheet is renamed",
+          "proof": "plugins/theme-editor.ts:70 and 146 drop a path that no longer exists",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399881",
+          "find": "renam|theme-editor\\.ts:7\\d"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "A failed write crashes the panel instead of showing the reason",
+          "proof": "plugins/theme-editor.ts:34 always sends a reason",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399898",
+          "find": "fail\\(|error (?:response|answer)|write fail|crash|theme-editor\\.ts:3\\d"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "An answer from the server wipes text being typed",
+          "proof": "client.ts:225 skips inputs with unsaved text, and the palette list never changes at this commit",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399909",
+          "find": "typ(?:ing|ed)|pending|unsaved|focus|edits"
+        },
+        {
+          "answer": "either",
+          "saidFixed": true,
+          "problem": "An old timer clears a new radius preview",
+          "proof": "client.ts:260 cancels the last timer, but two saves in flight can still leave one behind",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399927",
+          "find": "timer|preview"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Choosing the default radius is not written",
+          "proof": "file.ts:113 keeps defaults",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399948",
+          "find": "0\\.25|default radius|stock"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "A bad header gives an error 500",
+          "proof": "file.ts:146 catches it and turns read-only",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399970",
+          "find": "header|null palette|500|read-only"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "A longer variable name counts as a conflict",
+          "proof": "file.ts:193 refuses a name with characters before it",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399988",
+          "find": "custom--|suffix|longer|complete (?:property )?name|prefix|counts as a radius conflict"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": true,
+          "problem": "A colour set directly on the page is not reported as a conflict",
+          "proof": "file.ts:193 looks for four names and none is a colour. Fixed one commit later in 6dd301eb",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915399988",
+          "find": "--ui-primary|--ui-<alias>|alias|direct(?:ly)? (?:colou?r|declar|--ui)"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "An import with its modifier on the next line is missed",
+          "proof": "stylesheet.ts:12 matches to the semicolon",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915400012",
+          "find": "modifier|next line|layer|split import"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": true,
+          "problem": "An import inside a block counts as a real link",
+          "proof": "stylesheet.ts:14 accepts any line that starts with the import, also inside @media. Fixed in b049ccd4",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915400030",
+          "find": "nested|@media|top-level|stylesheet\\.ts:(?:1[34]|2[4-7])\\b"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The new import lands inside a comment",
+          "proof": "stylesheet.ts:38 inserts at the semicolon",
+          "link": "https://github.com/nuxt/ui/pull/7615#discussion_r4915400041",
+          "find": "trailing|inside (?:a|the) comment|comment"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A palette that the app turned off can still be chosen, and the build breaks",
+          "proof": "file.ts:30 lists every palette of the package. Only in the review summary",
+          "link": "https://github.com/nuxt/ui/pull/7615#pullrequestreview-6333617732",
+          "find": "disabled|turned off|palettes? (?:that )?the app|indigo"
+        }
+      ]
+    },
+    {
+      "id": "docs-rewrite",
+      "url": "https://github.com/nuxt/ui/pull/7642",
+      "commit": "0646476daf9a80544f9ba424a918e40fa0c8c179",
+      "time": "2026-12-17T16:19:20Z",
+      "cases": [
+        {
+          "answer": "still there",
+          "saidFixed": true,
+          "problem": "The guide does not say to list components used in Markdown when prose is off",
+          "proof": "1.nuxt.md:506 names only runtime names and remote content. Fixed later in 9b6746ad",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214834",
+          "find": "markdown|prose"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The guide makes the warning look like a development fault",
+          "proof": "1.nuxt.md:506 and 2.vue.md:936 say the warning comes even when the CSS is there",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4964226321",
+          "find": "warning"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The guide does not say to copy backups back first",
+          "proof": "3.migration.md:101",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4964226341",
+          "find": "backup"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The callout exception is missing",
+          "proof": "3.migration.md:678",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214848",
+          "find": "callout"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The note no longer ties icon size to line height",
+          "proof": "3.migration.md:1240",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214863",
+          "find": "icon.?size|line height"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "One unsupported option blocks the whole table, and the guide does not say so",
+          "proof": "3.migration.md:1775",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4964226364",
+          "find": "whole table|every options? prop|unsupported option|variable"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Renamed getters are not listed as an exception",
+          "proof": "3.migration.md:1775",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4964395083",
+          "find": "getter|alias"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The advice about layout changes is gone",
+          "proof": "3.migration.md:2045",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214881",
+          "find": "carousel|layout|select"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Command palette padding is described wrongly",
+          "proof": "2.css-variables.md:608",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4964226372",
+          "find": "command ?palette"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "File upload exceptions are missing",
+          "proof": "2.css-variables.md:608",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4964226372",
+          "find": "file ?upload"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The gap exception for date and time inputs is missing",
+          "proof": "2.css-variables.md:610",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214903",
+          "find": "gap|inputdate|date"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Four spaces do not always nest a list item",
+          "proof": "3.lists-and-tables.md:74",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214918",
+          "find": "indent|nest|four spaces|lists-and-tables"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The guide does not say that the file name decides the icon first",
+          "proof": "5.code.md:111",
+          "link": "https://github.com/nuxt/ui/pull/7642#discussion_r4965214926",
+          "find": "filename|file name"
+        }
+      ]
+    },
+    {
+      "id": "stream-boundary",
+      "url": "https://github.com/unjs/unhead/pull/1146",
+      "commit": "23e965ecf812343576c7b2408d6cb04b12285742",
+      "time": "2026-11-23T23:57:00Z",
+      "cases": [
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A comment that ends with --!> is never seen as closed",
+          "proof": "patchBoundary.ts:2 knows only -->. Fixed later in 47aa6566",
+          "link": "https://github.com/unjs/unhead/pull/1146#discussion_r4673645638",
+          "find": "--!>"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A late update lands inside CDATA and never runs",
+          "proof": "patchBoundary.ts has no CDATA handling. The author declined it. Two reviewers",
+          "link": "https://github.com/unjs/unhead/pull/1146#discussion_r4673379546",
+          "find": "cdata"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A late update inside a template element is lost",
+          "proof": "patchBoundary.ts:2 does not list template",
+          "link": "https://github.com/unjs/unhead/pull/1146#discussion_r4673380035",
+          "find": "template"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": true,
+          "problem": "A late update can land inside an attribute in an SVG title",
+          "proof": "patchBoundary.ts:46 closes on any matching text, and server.ts:134 still writes quotes for a nonce. Fixed later in 383d66d3",
+          "link": "https://github.com/unjs/unhead/pull/1146#discussion_r4673362611",
+          "find": "svg|namespace|nonce|attribute"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "A large script stops every later update",
+          "proof": "patchBoundary.ts:60 keeps eleven characters and has no size limit. Two reviewers",
+          "link": "https://github.com/unjs/unhead/pull/1146#discussion_r4673366256",
+          "find": "large|256|size|unclassified"
+        }
+      ]
+    },
+    {
+      "id": "sidebar-peek",
+      "url": "https://github.com/nuxt/ui/pull/7661",
+      "commit": "5ee041d7232934d570c22438c8a5deff6dce8d4c",
+      "time": "2026-12-18T13:38:00Z",
+      "cases": [
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Focus during the hover delay does not open the preview at once",
+          "proof": "Sidebar.vue: focus replaces the pending timer",
+          "link": "https://github.com/nuxt/ui/pull/7661#discussion_r4977437547",
+          "find": "hover delay|pending hover|at once|immediately|150"
+        },
+        {
+          "answer": "either",
+          "saidFixed": true,
+          "problem": "The preview closes while its button has focus",
+          "proof": "Held for keyboard focus only. The author chose that for mouse focus",
+          "link": "https://github.com/nuxt/ui/pull/7661#discussion_r4977437552",
+          "find": "has focus|keeps? focus|focused|focus-visible|focusHolds"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Escape does not cancel a pending preview",
+          "proof": "Sidebar.vue: the Escape check also looks at the timer",
+          "link": "https://github.com/nuxt/ui/pull/7661#discussion_r4977524966",
+          "find": "escape"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": true,
+          "problem": "An open preview stays when the sidebar id is removed or changed",
+          "proof": "Sidebar.vue: nothing watches the id, so an open preview waits for another event. Fixed later in c2662bfe",
+          "link": "https://github.com/nuxt/ui/pull/7661#discussion_r4977645356",
+          "find": "`?id`?\\b"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Closing the sidebar leaves the preview open",
+          "proof": "Sidebar.vue closeSidebar clears the timer and the preview",
+          "link": "https://github.com/nuxt/ui/pull/7661#discussion_r4977396387",
+          "find": "close"
+        }
+      ]
+    },
+    {
+      "id": "page-logos",
+      "url": "https://github.com/nuxt/ui/pull/7654",
+      "commit": "ce281d2373734d5d46e52fcddcfd7ecd3ada6ae0",
+      "time": "2026-12-18T10:15:00Z",
+      "cases": [
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The logos title is no longer a heading",
+          "proof": "ThemeStudioViewLanding.vue:219 is an h2",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966857",
+          "find": "Landing.*(?:heading|h2)(?!.*weight)"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": true,
+          "problem": "The title ignores the chosen heading weight",
+          "proof": "ThemeStudioViewLanding.vue:219 still has a fixed weight. Fixed later in 360f0499",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966857",
+          "find": "Landing.*(?:weight|semibold)"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The example title is no longer a heading",
+          "proof": "3.migration.md:2411 is an h2",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966874",
+          "find": "migration\\.md.*(?:heading|h2)(?!.*(?:weight|font))"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": true,
+          "problem": "The example title ignores the heading font and weight",
+          "proof": "3.migration.md:2411 has a fixed weight and no heading font. Fixed later in 360f0499",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966874",
+          "find": "migration\\.md.*(?:weight|semibold|typograph|font)"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A use in Markdown is not reported",
+          "proof": "page-logos.ts did not change. The author declined it",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966886",
+          "find": "markdown|mdc"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A destructured name is not reported",
+          "proof": "page-logos.ts did not change. The author declined it",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966896",
+          "find": "destructur|namespace"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "An import from the #ui path is not reported",
+          "proof": "page-logos.ts did not change. The author declined it",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966907",
+          "find": "#ui"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A name in a template literal is not reported",
+          "proof": "page-logos.ts did not change. The author declined it",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966927",
+          "find": "template literal|template string"
+        },
+        {
+          "answer": "still there",
+          "saidFixed": false,
+          "problem": "A static is attribute is not reported",
+          "proof": "page-logos.ts did not change. The author declined it",
+          "link": "https://github.com/nuxt/ui/pull/7654#discussion_r4975966915",
+          "find": "static `?is|`is|is="
+        }
+      ]
+    },
+    {
+      "id": "timeout",
+      "url": "https://github.com/honojs/hono/pull/2615",
+      "commit": "60a6e5a802b6c2c2a416c5a04a8cc0292124d61d",
+      "cases": [
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The type has a misleading name",
+          "proof": "timeout/index.ts:5 has the new name",
+          "link": "https://github.com/honojs/hono/pull/2615#discussion_r1591914025",
+          "find": "factory|renam|name for"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "Older TypeScript setups cannot find the types",
+          "proof": "package.json:428 lists them",
+          "link": "https://github.com/honojs/hono/pull/2615#discussion_r1593401225",
+          "find": "typesVersions"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The type name has a typing error",
+          "proof": "timeout/index.ts:5 is spelled right, and the wrong spelling is nowhere",
+          "link": "https://github.com/honojs/hono/pull/2615#discussion_r1595420217",
+          "find": "typo|spell|Execption"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The error should be the second argument",
+          "proof": "timeout/index.ts:35",
+          "link": "https://github.com/honojs/hono/pull/2615#discussion_r1591113791",
+          "find": "second arg|exception"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The returned function has no name, so it is hard to debug",
+          "proof": "timeout/index.ts:37",
+          "link": "https://github.com/honojs/hono/pull/2615#discussion_r1591717786",
+          "find": "named function|anonymous|named"
+        },
+        {
+          "answer": "gone",
+          "saidFixed": true,
+          "problem": "The duration text parser is not needed",
+          "proof": "timeout/index.ts:34 takes a number, and the parser is nowhere",
+          "link": "https://github.com/honojs/hono/pull/2615#issuecomment-2096221782",
+          "find": "parseDuration|duration|unit"
+        }
+      ]
+    }
+  ]
+}

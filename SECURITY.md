@@ -12,12 +12,12 @@ Include:
 - The smallest steps that show the problem.
 
 Remove real tokens, keys and private code from your report.
-We aim to reply within three working days.
+Harlan reads every report himself and replies as soon as he can.
 
 ## Supported versions
 
-Security fixes go to the latest `pulldemon` release on npm and to the `v0` tag for GitHub Actions.
-Older releases get no fixes.
+Security fixes go into the next `pulldemon` release on npm. Older releases get no fixes.
+The `v0` tag for GitHub Actions moves by hand, after its own test. It can get a fix later than npm.
 
 ## Reports that help most
 
