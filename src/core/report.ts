@@ -73,6 +73,6 @@ function doubtAbout(review: Review, hasProblems: boolean): string | undefined {
 
 /** Some reviewers put their result here instead. The first line of the comment says that already. */
 function describesChange(body: string): boolean {
-  const result = /^(?:no|one|two|three|several|\d+)\b.*\b(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before merg(?:e|ing)|looks (?:good|clean|fine))\b/i
+  const result = /^(?:no|one|two|three|several|\d+) (?:.+ )?(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before merg(?:e|ing)|looks (?:good|clean|fine))\b/i
   return body.trim() !== '' && !result.test(body.trim())
 }
