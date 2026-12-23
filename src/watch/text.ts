@@ -8,6 +8,9 @@ const HOUR_MS = 60 * MINUTE_MS
 const DAY_MS = 24 * HOUR_MS
 const MAX_RESULTS = 10
 const MAX_TITLE = 60
+/** Which logins an automatic review may use. `src/trust.ts` holds the rule. */
+export const AI_RULE = 'Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.'
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 const count = (value: number, noun: string): string => `${value} ${noun}${value === 1 ? '' : 's'}`
@@ -143,6 +146,7 @@ export function formatWatchStatus(state: WatchState, { live, now }: { live: bool
     lines.push('', 'You have no open pull requests here.')
 
   lines.push('', `Reviews today: ${today.date === localDate(now) ? today.started : 0} of ${dailyLimit}.`)
+  lines.push(AI_RULE)
   const others = repositories.reduce((sum, item) => sum + item.others, 0)
   if (others > 0)
     lines.push(`Other people opened ${count(others, 'pull request')}. Pulldemon does not review ${others === 1 ? 'it' : 'those'}.`)

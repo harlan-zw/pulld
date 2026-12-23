@@ -109,6 +109,7 @@ Watching acme/app. Last check: 20 seconds ago.
     Not reviewed. It is a draft. Mark it ready to get a review.
 
 Reviews today: 7 of 20.
+Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.
 Other people opened 4 pull requests. Pulldemon does not review those.
 `)
   })
