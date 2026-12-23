@@ -86,6 +86,7 @@ describe('files that look like a Git folder', () => {
       job,
       trustTier: 'untrusted',
       round: 1,
+      model: 'provider/model',
       systemPrompt: 'Review.',
       userPrompt: 'Review.',
       signal: AbortSignal.timeout(20_000),
