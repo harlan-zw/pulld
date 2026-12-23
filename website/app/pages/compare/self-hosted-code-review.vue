@@ -112,9 +112,6 @@ const COLUMNS = [
           <dd><PlainText :text="reviewer.lookElsewhere" /></dd>
         </div>
       </dl>
-      <NuxtLink v-if="reviewer.id === 'claude-action'" to="/tools/claude-review-workflow-checker/" class="pulld-pill-outline mt-5">
-        Check your Claude workflow file
-      </NuxtLink>
       <NuxtLink v-if="reviewer.id === 'pulldemon'" to="/docs/first-review/" class="pulld-pill-outline mt-5">
         Run your first review
       </NuxtLink>

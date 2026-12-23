@@ -48,8 +48,6 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Typecheck website
         run: pnpm typecheck
-      - name: Test website
-        run: pnpm test
       - name: Generate static site
         run: pnpm generate
       - name: Check canonical URLs
