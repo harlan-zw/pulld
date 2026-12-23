@@ -37,6 +37,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { reportChecks } from './core/checks.ts'
+import { EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt } from './core/earlier-check.ts'
 import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
 import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
@@ -50,6 +51,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { PROVIDER_TIER_MODELS } from './model-tier.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -313,6 +315,8 @@ export interface LocalReviewResult extends ReviewBranding {
   findings: ReviewFindingProposal[]
   blockingCount: number
   followUpCount: number
+  /** The agent provider ran its own review. It gives no confidence, so never show one. */
+  ownReview?: true
   floor?: MergeRiskFloorResult
   assessment?: PullRequestAssessment
   usage?: Usage
@@ -2120,7 +2124,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
     }))
 
-  const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
+  // The provider's own review finds more than our prompt. It cannot follow the repository's own review
+  // instructions or fill in the risk classification that a repository can require.
+  const ownReview = repoConfig.reviewPrompt === undefined && effectiveClassifierMode !== 'enforce'
+    ? selectedDriver.review
+    : undefined
+
+  const runPass = async (job: JobSpec, round: number, turn: Partial<Pick<DriverRunContext, 'model' | 'systemPrompt'>> = {}): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
       if (signal?.aborted)
         return stopped
@@ -2149,6 +2159,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         // The first prompt can ask for a classification, so it must also show its shape. The security turn asks for none.
         systemPrompt: buildDriverSystemPrompt(job, undefined, round === 1 && effectiveClassifierMode ? { classifierMode: effectiveClassifierMode } : {}),
         userPrompt: job.prompt,
+        ...turn,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
         onEvent: (event) => {
@@ -2160,7 +2171,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const initial = await freshContext()
     if (initial._tag === 'Err')
       return initial
-    return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+    const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
+    return runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
   }
 
   let rawPostReview: ReviewTurn['review']
@@ -2168,6 +2180,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
+  let earlierCheck: Result<ReviewTurn> | undefined
 
   options.onStart?.(`Reviewing ${files.length} changed ${files.length === 1 ? 'file' : 'files'} with ${PROVIDER_NAMES[selectedDriver.id]}. This can take a few minutes.`)
   try {
@@ -2212,6 +2225,21 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         }
       }
     }
+    const questions = { prNumber: driverPrNumber, own: toCheck.length > 0, others: Boolean(others?.threads.length) }
+    // "Gone" needs the whole files and a whole review, so do not pay for a question that nobody can answer.
+    if (ownReview && (questions.own || questions.others) && !partial && context !== 'diff_only' && !signal?.aborted
+      && !securityPassIncompleteReason && securityPassResult?._tag !== 'Err') {
+      const model = effectiveModel ?? PROVIDER_TIER_MODELS[selectedDriver.id].standard
+      earlierCheck = await runPass(
+        { ...jobSpec, id: `${jobSpec.id}-earlier`, prompt: earlierCheckPrompt(questions) },
+        2,
+        { systemPrompt: EARLIER_CHECK_SYSTEM_PROMPT, ...(model ? { model } : {}) },
+      )
+      usage = mergeUsage(usage, earlierCheck._tag === 'Ok' ? earlierCheck.value.usage : earlierCheck.error.usage)
+      // The review itself is finished and paid for. Keep it.
+      if (earlierCheck._tag === 'Err')
+        warnings.push(`The earlier problems were not checked. ${redactSecrets(earlierCheck.error.message, { privateDetails })}`)
+    }
   }
   finally {
     for (const prepared of sandboxes) {
@@ -2242,12 +2270,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
 
+  // Nobody answered when the extra turn did not run or failed. That is not the same as "cannot tell".
+  const answers = ownReview
+    ? earlierCheck?._tag === 'Ok' ? scrubProposal(earlierCheck.value.review, { privateDetails }) as typeof scrubbedProposal : undefined
+    : scrubbedProposal
   const raised = findings
   const settle = (comment: string | undefined) => settleProblems({
     before: readFinishedReview(comment ?? '')?.problems ?? [],
     raised,
     // A question without an answer is not a yes. Without a question, nobody looked.
-    checks: toCheck.length > 0 ? scrubbedProposal.priorChecks ?? [] : undefined,
+    checks: toCheck.length > 0 && answers ? answers.priorChecks ?? [] : undefined,
     ...(headSha ? { headSha } : {}),
     partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
   })
@@ -2546,7 +2578,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const compose = (comment: string | undefined) => {
     const settled = settle(comment)
     const followed = others
-      ? settleThreads(others, scrubbedProposal.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: Boolean(unread) })
+      ? settleThreads(answers ? others : { ...others, threads: [] }, answers?.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: Boolean(unread) })
           .map(problem => ({ ...problem, problem: neutralizeGitHubMarkdown(redactSecrets(problem.problem, { privateDetails }), { mode: 'pr-body' }) }))
       : undefined
     const report = buildReviewReport({
@@ -2556,12 +2588,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...settled,
       files: files.length,
       diffText: sanitizedDiff,
+      ...(ownReview ? { ownReview: true } : {}),
       ...(unread ? { partial: unread } : {}),
       ...(context === 'diff_only' ? { linesOnly: true } : {}),
       ...(checks ? { checks } : {}),
       ...(safePrTitle ? { title: safePrTitle } : {}),
-      ...(followed ? { followed, followedLeft: others!.left } : {}),
-      ...(followFailed ? { followFailed: true } : {}),
+      ...(followed ? { followed, followedLeft: answers ? others!.left : 0 } : {}),
+      ...(followFailed || (others?.threads.length && !answers) ? { followFailed: true } : {}),
       ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
     })
     const { header } = canonicalReview({
@@ -2651,6 +2684,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     findings,
     blockingCount,
     followUpCount,
+    ...(ownReview ? { ownReview: true as const } : {}),
     floor: effectiveFloor,
     assessment,
     ...(usage ? { usage } : {}),
