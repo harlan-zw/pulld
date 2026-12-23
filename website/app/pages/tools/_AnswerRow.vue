@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { SourceId } from '~/workflow-checker/sources'
 import { SOURCES } from '~/workflow-checker/sources'
-import PlainText from './_PlainText.vue'
 
 type Mark = 'yes' | 'no' | 'unknown' | 'change' | 'broken'
 

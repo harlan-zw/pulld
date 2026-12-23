@@ -6,7 +6,6 @@ import { EXAMPLE } from '~/workflow-checker/example'
 import { CHECKED_ON, SOURCES } from '~/workflow-checker/sources'
 import AnswerRow from './_AnswerRow.vue'
 import CorrectedFile from './_CorrectedFile.vue'
-import PlainText from './_PlainText.vue'
 
 useSeoMeta({
   title: 'Claude Code review workflow checker for GitHub Actions',
@@ -238,6 +237,9 @@ const MISTAKES = [
         Pulldemon
       </NuxtLink>
       is our own reviewer. It is open source, and you run it yourself. You do not need it for this page.
+      <NuxtLink to="/compare/self-hosted-code-review/" class="font-semibold text-ink underline underline-offset-4">
+        See the other reviewers
+      </NuxtLink>
     </p>
   </div>
 </template>
