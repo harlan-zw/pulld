@@ -15,13 +15,19 @@ export interface WatchSettings {
 export const DEFAULT_DAILY_LIMIT = 20
 export const MAX_REPOSITORIES = 20
 
-export interface WatchPaths { settings: string, state: string, socket: string }
+export interface WatchPaths {
+  settings: string
+  /** The private key file. Only the person writes to it. */
+  keys: string
+  state: string
+  socket: string
+}
 
 export function watchPaths(env: NodeJS.ProcessEnv): WatchPaths {
   const home = env.HOME?.trim() || homedir()
   const config = join(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'pulld')
   const state = join(env.XDG_STATE_HOME?.trim() || join(home, '.local', 'state'), 'pulld')
-  return { settings: join(config, 'watch.json'), state: join(state, 'watch.json'), socket: join(state, 'watch.sock') }
+  return { settings: join(config, 'watch.json'), keys: join(config, 'watch.env'), state: join(state, 'watch.json'), socket: join(state, 'watch.sock') }
 }
 
 export function readWatchSettings(path: string): Result<WatchSettings | undefined, TaskFailure> {

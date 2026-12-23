@@ -1,8 +1,12 @@
+import type { Server } from 'node:http'
 import type { CliDeps } from '../src/cli.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
+import type { OnboardExecOptions } from '../src/onboard.ts'
 import type { TaskFailure } from '../src/types.ts'
 import type { FakeGitHub } from './fixtures/fake-github.ts'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parseCliArguments } from '../src/cli-arguments.ts'
@@ -48,14 +52,14 @@ const driver: AgentDriver = {
   resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
 }
 
-function cli(args: string[], signal?: AbortSignal, deps: CliDeps = {}) {
+function cli(args: string[], signal?: AbortSignal, { useRealPrograms, ...deps }: CliDeps & { useRealPrograms?: boolean } = {}) {
   const output = { out: '', err: '' }
   const code = runCli(args, {
     cwd: github.root,
     env: { ...github.env, USER: 'ana', XDG_STATE_HOME: join(github.root, 'state') },
     platform: 'linux',
     probeSandbox: () => true,
-    drivers: [driver],
+    ...(useRealPrograms ? {} : { drivers: [driver] }),
     ...(signal ? { signal } : {}),
     ...deps,
     stdout: (text) => { output.out += text },
@@ -323,6 +327,118 @@ Reviews stop when you log out of this machine. To keep them on, run:
     expect(output.out).toContain('ExecStart=/usr/bin/node /usr/lib/node_modules/pulldemon/bin/pulld.mjs watch')
     expect(ran).toEqual([])
     await expect(readFile(unit(), 'utf8')).rejects.toThrow('ENOENT')
+  })
+})
+
+describe('pulldemon watch with a key of your own', () => {
+  const SECRET = 'sk-proj-this-must-never-be-printed'
+  const keyFile = () => join(github.root, 'pulld', 'watch.env')
+  let model: Server
+  let sentKeys: (string | undefined)[]
+
+  beforeEach(async () => {
+    sentKeys = []
+    const answer = '```pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":7,"event":"COMMENT","body":"Checked.","worth":3,"value":60,"visionFit":"Aligned","scopeFit":"Focused","findings":[]}]}\n```'
+    model = createServer((request, response) => {
+      request.resume().on('end', () => {
+        sentKeys.push(request.headers.authorization)
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify(request.url!.includes('completions') ? { choices: [{ message: { role: 'assistant', content: answer }, finish_reason: 'stop' }] } : { data: [{ id: 'qwen3' }] }))
+      })
+    })
+    await new Promise<void>(resolve => model.listen(0, '127.0.0.1', resolve))
+    await mkdir(join(github.root, 'pulld'), { recursive: true })
+    await writeFile(join(github.root, 'pulld', 'profile.yaml'), 'defaultAgent: http\n')
+  })
+  afterEach(() => {
+    model.closeAllConnections()
+    model.close()
+  })
+  const address = () => `http://127.0.0.1:${(model.address() as { port: number }).port}`
+
+  /** Runs with the real AI programs of Pulldemon. The service manager is never called. */
+  function run(args: string[], terminal: NodeJS.ProcessEnv = {}, signal?: AbortSignal) {
+    const session = cli(['watch', ...args], signal, {
+      useRealPrograms: true,
+      env: { ...github.env, PATH: process.env.PATH, XDG_STATE_HOME: join(github.root, 'state'), ...terminal },
+      watchService: { nodeBin: '/usr/bin/node', pulldemonBin: '/usr/lib/node_modules/pulldemon/bin/pulld.mjs', uid: 1000 },
+      ...(args.includes('--install')
+        ? {
+            exec: async (command: string, argv: readonly string[], options?: OnboardExecOptions) => {
+              if (command === 'gh')
+                return runProgram(command, argv, options)
+              if (argv.includes('restart')) {
+                const controller = new AbortController()
+                // The service starts with none of the settings of the terminal.
+                const service = run([], {}, controller.signal)
+                running.push({ stop: async () => {
+                  controller.abort()
+                  return service.code
+                } })
+              }
+              return { exitCode: 0, stdout: '', stderr: '' }
+            },
+          }
+        : {}),
+    })
+    return session
+  }
+
+  it('names the file and the exact lines, then works from that file alone', async () => {
+    const terminal = { PULLD_HTTP_BASE_URL: address(), PULLD_HTTP_MODEL: 'qwen3', PULLD_HTTP_API_KEY: SECRET }
+    const refused = run(['acme/app', '--install'], terminal)
+    expect(await refused.code).toBe(1)
+    expect(refused.output.err).toBe(`Not installed yet. Your key works in this terminal, but a background service can't see it.
+
+Open this file in your editor. Only you can read it:
+  ${keyFile()}
+
+Add these lines, with your own value after each empty = sign:
+  PULLD_HTTP_BASE_URL=${address()}
+  PULLD_HTTP_API_KEY=
+  PULLD_HTTP_MODEL=qwen3
+
+Then run the same command again. Pulldemon never prints a value from this file, and never saves one anywhere else.
+`)
+    expect((await stat(keyFile())).mode & 0o777).toBe(0o600)
+    expect(existsSync(join(github.root, 'systemd'))).toBe(false)
+
+    await writeFile(keyFile(), `PULLD_HTTP_BASE_URL=${address()}\nPULLD_HTTP_API_KEY=${SECRET}\nPULLD_HTTP_MODEL=qwen3\n`)
+    sentKeys = []
+    const installed = run(['acme/app', '--install'])
+    expect(await installed.code).toBe(0)
+    await eventually(async () => (await github.comments()).length === 1)
+    expect(sentKeys.length).toBeGreaterThan(1)
+    expect(new Set(sentKeys)).toEqual(new Set([`Bearer ${SECRET}`]))
+
+    // The key is in the file of the person, and nowhere else.
+    const files = (await readdir(github.root, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name))
+    const texts = await Promise.all(files.map(path => readFile(path, 'utf8')))
+    expect(files.filter((_, index) => texts[index]!.includes(SECRET))).toEqual([keyFile()])
+    expect(installed.output.out + installed.output.err + refused.output.err).not.toContain(SECRET)
+  })
+
+  it('refuses a key file that others can open, and shows the reason in status', async () => {
+    await writeFile(keyFile(), `PULLD_HTTP_BASE_URL=${address()}\nPULLD_HTTP_API_KEY=${SECRET}\nPULLD_HTTP_MODEL=qwen3\n`)
+    await chmod(keyFile(), 0o644)
+    const setup = run(['acme/app', '--install'])
+    expect(await setup.code).toBe(1)
+    expect(setup.output.err).toBe(`Not installed. Other users on this machine can open ${keyFile()}, so Pulldemon does not use it. Run chmod 600 ${keyFile()}. If someone else uses this machine, make a new key too.\n`)
+
+    // The file can also open up later. Then the running service has nobody to tell, so status must say it.
+    await writeFile(join(github.root, 'pulld', 'watch.json'), '{"repositories":["acme/app"],"dailyLimit":20}')
+    const controller = new AbortController()
+    const service = run([], {}, controller.signal)
+    running.push({ stop: async () => {
+      controller.abort()
+      return service.code
+    } })
+    await eventually(() => service.output.out.includes('GitHub answers.'))
+    const status = cli(['status'])
+    expect(await status.code).toBe(0)
+    expect(status.output.out).toContain('so Pulldemon does not use it. Run chmod 600')
+    expect(await github.comments()).toHaveLength(0)
+    expect(sentKeys).toEqual([])
   })
 })
 

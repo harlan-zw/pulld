@@ -1,12 +1,13 @@
 import type { Result, TaskFailure } from '../types.ts'
 import type { InstalledWatchService, WatchServiceOptions } from './service.ts'
-import type { WatchCommandOptions } from './setup.ts'
+import type { ReadyAi, WatchCommandOptions } from './setup.ts'
 import { setTimeout as wait } from 'node:timers/promises'
 import { localProfilePath } from '../local-readiness.ts'
 import { loadDaemonProfile } from '../profile.ts'
 import { err, ok } from '../types.ts'
 import { readWatch } from '../watch.ts'
 import { createPullRequestPoller } from './github.ts'
+import { createKeyFile, keyFileLines } from './keys.ts'
 import { installWatchService, isWatchServiceInstalled, serviceEnvironment, uninstallWatchService, watchLogCommand } from './service.ts'
 import { watchPaths, writeWatchSettings } from './settings.ts'
 import { createReadyCheck, explainNotReady, readRequestedSettings, runProgram } from './setup.ts'
@@ -24,8 +25,28 @@ export interface InstallWatchOptions extends WatchCommandOptions {
 
 const refuse = (message: string): Result<never, TaskFailure> => err({ _tag: 'Configuration', message })
 
-/** Names what works in this terminal but not in the background. */
-async function checkBackground(options: InstallWatchOptions, repositories: string[]): Promise<Result<undefined, TaskFailure>> {
+/** Tells the person which file to fill in, and with which lines. No key is ever part of the text. */
+function explainKeyFile(path: string, { program, env }: ReadyAi): string {
+  const lines = keyFileLines(program, env)
+  if (lines.length === 0)
+    return 'Not installed. Reviews work in this terminal only, because of a setting that a background service can\'t see.\n\nKeep this terminal open instead:\n  npx pulldemon watch'
+  createKeyFile(path)
+  const needsKey = lines.some(line => line.endsWith('='))
+  return [
+    `Not installed yet. Your ${needsKey ? 'key works' : 'model works'} in this terminal, but a background service can't see ${needsKey ? 'it' : 'its settings'}.`,
+    '',
+    'Open this file in your editor. Only you can read it:',
+    `  ${path}`,
+    '',
+    `Add ${lines.length === 1 ? 'this line' : 'these lines'}${needsKey ? ', with your own value after each empty = sign' : ''}:`,
+    ...lines.map(line => `  ${line}`),
+    '',
+    'Then run the same command again. Pulldemon never prints a value from this file, and never saves one anywhere else.',
+  ].join('\n')
+}
+
+/** Checks what the background service will see, and names what works only in this terminal. */
+async function checkBackground(options: InstallWatchOptions, repositories: string[]): Promise<Result<ReadyAi, TaskFailure>> {
   const profile = await loadDaemonProfile(localProfilePath(options.env))
   if (profile._tag === 'Err')
     return profile
@@ -41,7 +62,7 @@ async function checkBackground(options: InstallWatchOptions, repositories: strin
   const here = await createReadyCheck(options, profile.value)()
   return here._tag === 'Err'
     ? refuse(`Not installed. ${explainNotReady(here.error)}`)
-    : refuse('Not installed. Reviews work in this terminal only, because of a key or a setting in this terminal.\n\nA background service can\'t see those. Sign in to Claude Code with claude auth login, or keep this terminal open:\n  npx pulldemon watch')
+    : refuse(explainKeyFile(watchPaths(options.env).keys, here.value))
 }
 
 /** Sets up the background service, and says that it runs only after the running watcher answered. */
