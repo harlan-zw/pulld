@@ -2,8 +2,8 @@ import type { ReviewFindingProposal } from '../protocol.ts'
 import type { FollowedProblem } from './follow.ts'
 import type { ReviewResult, StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
-import { isBlockingFinding } from '../presets/scoring.ts'
 import { formatActionCheckbox } from '../interactive-controls.ts'
+import { isBlockingFinding } from '../presets/scoring.ts'
 import { commitLink, describeLostBlockers, escapeBlockStart, findingLocation, GITHUB_BODY_LIMIT, plural, UPDATE_HINT } from '../review-format.ts'
 import { blocksMerge } from './result.ts'
 
@@ -286,7 +286,7 @@ function describeReading(report: ReviewReport, at?: string): string {
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
-    built.length > 0 && 'Pulldemon does not read built files.',
+    built.length > 0 && 'Built files are not read.',
   ].filter(Boolean).join(' ')
 }
 
@@ -325,7 +325,7 @@ export function renderReviewLabel({ agent, runUrl, policyUrl, brand, footer }: R
 const DOTS: Record<ReviewOutcome, string> = { clear: '🟢', running: '🟡', look: '🟡', partial: '🟡', problems: '🔴' }
 
 /** Everything below the hidden lines. `room` is what they leave of GitHub's limit. */
-export function renderReview(report: ReviewReport, label: string, options: { labelFirst?: boolean, room?: number, controls?: boolean } = {}): string {
+export function renderReview(report: ReviewReport, label: string, options: { labelFirst?: boolean, room?: number, controls?: boolean, program?: string | undefined } = {}): string {
   const at = commitLink(report.repository, report.headSha)
   const here = at ? ` at ${at}` : ''
   const outcome = reviewOutcome(report)
@@ -364,7 +364,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} ${whyPossible(finding)}${boxes(finding, '')}`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.lostBlockers && describeLostBlockers(report.lostBlockers),
-      report.suggestUpdate && UPDATE_HINT,
+      report.suggestUpdate && UPDATE_HINT.replace('Pulldemon', options.program ?? 'Pulldemon'),
       stillThere(report).slice(0, MAX_STILL_THERE).map(problem => `**Still there:** ${followedLine(problem)}`).join('  \n'),
       readLine,
       report.moved && sentence(report.moved),
@@ -398,7 +398,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
 }
 
 export interface NotReviewed {
-  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'limit' | 'skipped' | 'failed'
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'failed'
   /** What went wrong, in one sentence. */
   cause?: string
   /** Replaces the usual sentence about the merge, when there is a special reason. */
@@ -408,9 +408,11 @@ export interface NotReviewed {
   repository?: string
   headSha?: string
   runUrl?: string
+  /** What a person starts, when a paid key hides our name. */
+  program?: string | undefined
   /** Changed files, while a review runs. */
   files?: number
-  /** Whose plan reached its limit, and when it resets. */
+  /** Whose plan reached its limit. `resets` is when a new try makes sense. */
   plan?: string
   resets?: string
   /** The review check failed, so it can hold the merge. The text must never deny that. */
@@ -419,11 +421,10 @@ export interface NotReviewed {
   autoMergeMayBeOn?: boolean
 }
 
-function describeLast(last: ReviewResult | undefined): string {
-  if (!last || !blocksMerge(last))
-    return ''
-  const open = last.problems.filter(problem => problem.state !== 'fixed' && isBlockingFinding(problem)).length
-  return `The last review found ${open > 1 ? `${open} problems` : 'a problem'} to fix. ${open > 1 ? 'They count' : 'It counts'} until a new review checks ${open > 1 ? 'them' : 'it'}.`
+/** What the last finished review still asks for. */
+function lastFound(last: ReviewResult | undefined): string {
+  const open = (last?.problems ?? []).filter(problem => problem.state !== 'fixed' && isBlockingFinding(problem)).length
+  return open > 1 ? `${open} problems` : open === 1 || blocksMerge(last) ? 'a problem' : ''
 }
 
 /** The first line without the dot, for the title of a check. */
@@ -437,35 +438,40 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
   const commit = commitLink(input.repository, input.headSha)
   const again = (text: string) => runUrl ? `[${text}](${runUrl})` : text
   const forCommit = commit ? `To get a review of ${commit}, ` : 'To get a review, '
+  const found = lastFound(input.last)
   const effect = [
-    input.effect ?? (input.blocks ? 'The review check fails until a review finishes.' : 'This review will not block your merge.'),
+    input.effect ?? (input.blocks
+      ? `The review check fails until a review finishes.${found && ` The last review found ${found} to fix.`}`
+      : `This review will not block your merge${found && `, but the last one found ${found} to fix`}.`),
     input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
   ].filter(Boolean).join(' ')
   const lines = {
     reviewing: [
       'Reviewing now.',
       `${files ? `Reading ${plural(files, 'changed file')}` : 'Reading the change'}${commit ? ` at ${commit}` : ''}. This comment updates when the review ends.`,
+      found && `The last review found ${found} to fix.`,
     ],
     waiting: [
       'Not reviewed yet. The machine that runs reviews here is offline.',
       effect,
-      `${forCommit}start Pulldemon on that machine. Then ${again('run it again')}.`,
+      `${forCommit}start ${input.program ?? 'Pulldemon'} on that machine. Then ${again('run it again')}.`,
     ],
     busy: ['Not reviewed yet. The machine that runs reviews here is busy.', effect, `${forCommit}${again('run it again')} later.`],
+    spent: ['Not reviewed yet. The reviews for today are used up.', effect, `${forCommit}${again('run it again')} tomorrow.`],
     paused: ['Not reviewed yet. Reviews are paused here.', effect, `${forCommit}turn reviews on. Then ${again('run it again')}.`],
     limit: [
       `Not reviewed. The ${plan ? `${plan} plan` : 'plan'} that runs reviews here reached its limit.`,
-      `${resets ? `The limit resets on ${resets}.` : 'Pulldemon does not know when it resets.'} ${effect}`,
+      `${resets ? `The limit resets on ${resets}.` : 'The time of the reset is not known.'} ${effect}`,
       `${forCommit}${again('run it again')} after the reset.`,
     ],
-    skipped: ['Not reviewed. Nobody needs this review any more.', input.cause ? sentence(input.cause) : ''],
+    skipped: ['Not reviewed. Nobody needs this review any more.', [input.cause && sentence(input.cause), effect].filter(Boolean).join(' ')],
     failed: [
       'Not reviewed. The review stopped before it finished.',
       `${input.cause ? `${sentence(input.cause)} This is not a fault in your code.` : 'This is a fault in the review, not in your code.'} ${effect}`,
-      `${again('Run it again')}.${runUrl ? ` If it stops again, the [logs](${runUrl}) show the cause.` : ''}`,
+      `${again('Run it again')}${resets ? ` after ${resets}` : ''}.${runUrl ? ` If it stops again, the [logs](${runUrl}) show the cause.` : ''}`,
     ],
   }[state]
-  return [`⚪ **${lines[0]}**`, ...lines.slice(1), describeLast(input.last), label].filter(Boolean).join('\n\n')
+  return [`⚪ **${lines[0]}**`, ...lines.slice(1), label].filter(Boolean).join('\n\n')
 }
 
 const AGENTS: Record<string, string> = { agy: 'Antigravity', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' }

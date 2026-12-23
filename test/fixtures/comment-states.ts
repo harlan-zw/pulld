@@ -114,6 +114,12 @@ const pending: Record<string, NotReviewed> = {
   'busy': { state: 'busy', ...waiting },
   'paused': { state: 'paused', ...waiting },
   'failed': { state: 'failed', ...waiting },
+  'spent': { state: 'spent', ...waiting },
+  'skipped': { state: 'skipped', cause: 'The pull request has changed since. Its newest commit needs its own review.', ...waiting },
+  'failed-tool': { state: 'failed', cause: 'A tool setting of this repository does not work.', blocks: true, ...waiting },
+  'github-down': { state: 'failed', cause: 'GitHub could not confirm this pull request.', resets: '15 December at 11:06 UTC', blocks: true, ...waiting },
+  'waiting-after-problem': { state: 'waiting', last: { result: 'blocked', problems: [old(deploy, 'open')] }, ...waiting },
+  'limit-after-problem': { state: 'limit', effect: 'The last review found a problem, so the review check fails until a review finishes.', blocks: true, ...waiting },
   'failed-check': { state: 'failed', blocks: true, ...waiting },
 }
 

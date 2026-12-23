@@ -19,6 +19,7 @@ import {
   formatDismissedMarker,
   formatOverviewMarker,
   formatTriageMarker,
+  readFinishedReview,
   readReviewResult,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
@@ -258,12 +259,13 @@ describe('pulld action v1', () => {
     expect(result, result._tag === 'Err' ? result.error.message : undefined).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true, published: [] } })
     if (mixed)
       expect(conclusion).toBe('failure')
-    expect(body).toContain('Review incomplete')
+    expect(body).toContain('⚪ **Not reviewed. The review stopped before it finished.**')
+    expect(body).toContain('The review check fails until a review finishes.')
     if (scenario === 'diagnostic') {
       expect(result).toMatchObject({ value: { proposals: [{ type: 'report_harness_issue', summary: expect.stringContaining('Missing tool') }] } })
       expect(JSON.stringify(result)).not.toContain('private-fixture-dir')
     }
-    expect(body).toContain('Re-run the workflow')
+    expect(body).toContain('Run it again')
     expect(body).toContain(`pulld:reviewed-sha:${previousSha}`)
     expect(body).not.toContain(`pulld:reviewed-sha:${headSha}`)
   })
@@ -2245,7 +2247,7 @@ describe('pulld action v1', () => {
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
     const review = { repository: 'owner/repo', headSha: scenario === 'old head' ? merge : sha, prNumber: 47 }
     const body = ['cancelled', 'running', 'different run head', 'cancelled job', 'busy'].includes(scenario)
-      ? renderWorkingStatusComment({ ...review, runUrl, ...(scenario === 'busy' ? { statusText: '⚪ **Waiting** · Pulld daemon busy.' } : {}) })
+      ? renderWorkingStatusComment({ ...review, runUrl, ...(scenario === 'busy' ? { status: { result: 'waiting' as const, state: 'busy' as const } } : {}) })
       : renderCanonicalReviewComment({
           ...review,
           baseRef: base.ref,
@@ -2637,15 +2639,14 @@ describe('pulld action v1', () => {
 
     // 1. Placeholder was first patched to Reviewing (with run link + Previous headline), then cleaned up to Waiting on offline!
     expect(patchedBodies).toHaveLength(2)
-    expect(patchedBodies[0]).toContain('⚪ **Reviewing**')
-    expect(patchedBodies[0]).toContain('[view run](https://github.com/harlan-zw/pulld/actions/runs/999)')
-    expect(patchedBodies[0]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
+    expect(patchedBodies[0]).toContain('⚪ **Reviewing now.**')
+    expect(patchedBodies[0]).toContain('[logs](https://github.com/harlan-zw/pulld/actions/runs/999)')
+    expect(patchedBodies[0]).toContain('The last review found a problem to fix.')
 
-    expect(patchedBodies[1]).toContain('⚪ **Waiting** · no daemon online')
-    expect(patchedBodies[1]?.match(/Pulldemon/g)).toHaveLength(1)
-    expect(patchedBodies[1]).toContain('Re-run the workflow')
+    expect(patchedBodies[1]).toContain('⚪ **Not reviewed yet. The machine that runs reviews here is offline.**')
+    expect(patchedBodies[1]).toContain('start Pulldemon on that machine. Then [run it again](https://github.com/harlan-zw/pulld/actions/runs/999).')
     expect(patchedBodies[1]).toContain(`<!-- pulld:reviewed-sha:${reviewedSha} -->`)
-    expect(patchedBodies[1]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
+    expect(patchedBodies[1]).toContain('This review will not block your merge, but the last one found a problem to fix.')
 
     // 2. Prompt and .pulld-context.json received incremental review diff since reviewedSha
     expect(submittedMetadata?.incremental).toBe(true)
@@ -3231,7 +3232,7 @@ describe('pulld action v1', () => {
     expect(overview).not.toContain('pulld:reviewed-sha:')
     expect(parentJobsPosted).toBe(1)
     expect(checkRuns.at(-1)?.conclusion).toBe('failure')
-    expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
+    expect(checkRuns.at(-1)?.title).toBe('The security check did not finish.')
   })
 
   it('requires a complete pinned diff for dedicated security passes without falsely blocking complete >64KiB snapshot diffs', async () => {
@@ -4708,8 +4709,8 @@ describe('pulld action v1', () => {
     })
     expect(errRes._tag).toBe('Err')
     expect(patchedComments[0]).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
-    expect(patchedComments[0]).toContain('⚪ **Reviewing**')
-    expect(patchedComments[1]).toContain('⚪ **Error**')
+    expect(patchedComments[0]).toContain('⚪ **Reviewing now.**')
+    expect(patchedComments[1]).toContain('The review service did not take this review. This is not a fault in your code. The review check fails until a review finishes.')
     expect(patchedComments[1]).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
     expect(checkRunUpdates[1]).toMatchObject({ method: 'PATCH', body: { status: 'completed', conclusion: 'neutral' } })
     // Empty incremental diff (headSha === lastReviewedSha) must not add incremental review prompt note
@@ -4741,7 +4742,7 @@ describe('pulld action v1', () => {
       },
     })
     expect(zeroProposalRes).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
-    expect(patchedComments[1]).toContain('🔴 **Review incomplete**')
+    expect(patchedComments[1]).toContain('⚪ **Not reviewed. The review stopped before it finished.**')
 
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))
@@ -6763,10 +6764,10 @@ describe('pulld action v1', () => {
     })
 
     it.each([
-      { seconds: '5', attempts: 2, retry: 'Rerun the workflow after 2026-12-15 11:05:44 UTC.' },
-      { seconds: '2638', attempts: 1, retry: 'Rerun the workflow after 2026-12-15 11:49:32 UTC.' },
-      { seconds: '9'.repeat(20), attempts: 1, retry: 'Rerun the workflow later.' },
-    ])('marks the current commit unreviewed when GitHub stays unavailable ($seconds)', async ({ seconds, attempts, retry }) => {
+      { seconds: '5', attempts: 2, when: 'after 15 December at 11:06 UTC' },
+      { seconds: '2638', attempts: 1, when: 'after 15 December at 11:50 UTC' },
+      { seconds: '9'.repeat(20), attempts: 1, when: undefined },
+    ])('marks the current commit unreviewed when GitHub stays unavailable ($seconds)', async ({ seconds, attempts, when }) => {
       vi.useFakeTimers()
       vi.setSystemTime(new Date('2026-12-15T11:05:34Z'))
       const register = vi.fn(async () => unavailable(seconds))
@@ -6810,13 +6811,11 @@ describe('pulld action v1', () => {
       expect(register).toHaveBeenCalledTimes(attempts)
       expect(await result).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient', message: expect.stringContaining('[github_unavailable]') } })
       expect(conclusion).toBe('failure')
-      expect(body).toContain('**Review incomplete**')
-      expect(body).toContain('GitHub could not verify the pull request')
-      expect(body).toContain('`aaaaaaa`')
-      expect(body).toContain(retry)
-      expect(body).toContain('<sub>Previous: Blocked</sub>')
+      expect(body).toContain('GitHub could not confirm this pull request. This is not a fault in your code.')
+      expect(body).toContain(when ? `Run it again ${when}.` : 'Run it again.')
+      expect(readFinishedReview(body)?.result).toBe('blocked')
       expect(body).toContain(`<!-- pulld:reviewed-sha:${previousSha} -->`)
-      expect(checkSummary).toContain(retry)
+      expect(checkSummary).toContain(`Rerun the workflow ${when ?? 'later'}.`)
       expect(`${body} ${checkSummary}`).not.toContain('Try later.')
     })
 
@@ -7160,7 +7159,7 @@ describe('pulld action v1', () => {
       status: 'completed',
       conclusion: 'failure',
       output: {
-        title: 'Review incomplete',
+        title: 'Not reviewed. The review stopped before it finished.',
       },
     })
     const skippedSummary = String((skippedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
@@ -7265,7 +7264,7 @@ describe('pulld action v1', () => {
       status: 'completed',
       conclusion: 'failure',
       output: {
-        title: 'Review incomplete',
+        title: 'Not reviewed. The review stopped before it finished.',
       },
     })
     const malformedSummary = String((malformedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
@@ -7273,7 +7272,7 @@ describe('pulld action v1', () => {
 
     const standalone = '{"type":"post_review","prNumber":92,"event":"REQUEST_CHANGES","comments":[],"findings":[]}'
     await runMalformed(standalone)
-    expect(malformedCheckPatches[1]).toMatchObject({ conclusion: 'failure', output: { title: 'Review incomplete' } })
+    expect(malformedCheckPatches[1]).toMatchObject({ conclusion: 'failure', output: { title: 'Not reviewed. The review stopped before it finished.' } })
     expect(malformedCommentPosts.some(body => body.includes(standalone))).toBe(false)
 
     // Case 2: pr_review with protected path riskFlag (Delicate) + worth 4 (V80) -> title "Delicate · V80" + telemetry
@@ -8453,7 +8452,7 @@ export default async function () {
     })
     expect(prToolFailRes._tag).toBe('Err')
     expect(statusBodies.some(b => b.includes('Reviewing'))).toBe(true)
-    expect(statusBodies.some(b => b.includes('invalid tool configuration'))).toBe(true)
+    expect(statusBodies.some(b => b.includes('A tool setting of this repository does not work.'))).toBe(true)
 
     // 5. End-to-end co-located automation tool + toolDescriptors + validationError does not burn maxToolCalls
     let postedJobSpec: Record<string, unknown> | undefined
@@ -9786,7 +9785,7 @@ export default async function () {
       expect(resultOf(liveCommentBody)).toMatchObject({ result: 'ready' })
     }
     else {
-      expect(commentEdits).toEqual([expect.stringContaining('Review incomplete')])
+      expect(commentEdits).toEqual([expect.stringContaining('Not reviewed. The review stopped before it finished.')])
     }
     if (hasApp)
       expect(checkProgress).toEqual(expect.arrayContaining([expect.stringContaining('Claimed by claude')]))
@@ -10113,6 +10112,6 @@ export default async function () {
 
     const finalPatch = checkRunPatches.at(-1)
     expect(finalPatch?.conclusion).toBe('neutral')
-    expect((finalPatch?.output as Record<string, unknown> | undefined)?.title).toBe('Deferred (daily_budget)')
+    expect((finalPatch?.output as Record<string, unknown> | undefined)?.title).toBe('Not reviewed yet. The reviews for today are used up.')
   })
 })

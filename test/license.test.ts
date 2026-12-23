@@ -198,7 +198,16 @@ describe('review summary attribution footer', () => {
     const branding = reviewBranding(resolvePulldLicense({ envKey: token.value, publicKeyPem: keys.publicKeyPem }))
     for (const body of [
       renderWorkingStatusComment({ prNumber: 12, headSha: 'a'.repeat(40), ...branding }),
-      renderWorkingStatusComment({ prNumber: 12, statusText: 'Waiting', ...branding }),
+      renderWorkingStatusComment({ prNumber: 12, status: { result: 'waiting', state: 'waiting' }, ...branding }),
+    ]) {
+      expect(body.match(/<a href=/g)).toHaveLength(1)
+      expect(body).toContain('Automated review by <a href="https://acme.test/review?a=1&amp;b=2"><img src="https://acme.test/agent.svg"')
+      expect(body).toContain('Acme &amp; Co</a>')
+      expect(body).not.toContain('start Pulldemon')
+      expect(body).not.toContain('pulld.dev')
+      expect(body).not.toContain('Pulldemon')
+    }
+    for (const body of [
       renderCanonicalReviewComment({ prNumber: 12, findings: [], ...branding }),
       renderLegacyReviewComment({ prNumber: 12, event: 'COMMENT', body: 'Ready.', ...branding }),
     ]) {
@@ -225,9 +234,12 @@ describe('review summary attribution footer', () => {
   })
 
   it('signs each free summary once, without advertising in inline findings', () => {
+    for (const status of [undefined, { result: 'waiting' as const, state: 'waiting' as const }]) {
+      const body = renderWorkingStatusComment({ prNumber: 12, headSha: 'b'.repeat(40), ...(status ? { status } : {}) })
+      expect(body.match(/href="https:\/\/pulld\.dev"/g)).toHaveLength(1)
+      expect(body.split('\n').at(-1)).toMatch(/^<sub>Automated review by .*mark-color\.svg.* Pulldemon<\/a><\/sub>$/)
+    }
     const reviews = [
-      renderWorkingStatusComment({ prNumber: 12, headSha: 'b'.repeat(40) }),
-      renderWorkingStatusComment({ prNumber: 12, statusText: 'Waiting' }),
       renderCanonicalReviewComment({ prNumber: 12, findings: [] }),
       renderLegacyReviewComment({ prNumber: 12, event: 'COMMENT', body: 'Ready.' }),
     ]

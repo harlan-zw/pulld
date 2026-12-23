@@ -950,6 +950,11 @@ export function labelBrand(options: ReviewBranding): string {
   return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14"').replaceAll(/<\/?strong>/g, '')
 }
 
+/** What to call the program in a sentence. Nothing means our own name, which a paid key can hide. */
+export function programName({ hideBranding, reviewBrand }: ReviewBranding): string | undefined {
+  return hideBranding ? (reviewBrand && isReviewBrand(reviewBrand) ? reviewBrand.name : 'the review program') : undefined
+}
+
 export const DEFAULT_ATTRIBUTION_FOOTER = brandLink(PULLDEMON)
 
 export interface AttributionFooterOptions extends ReviewBranding {
@@ -1409,6 +1414,7 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
     formatResultMarker({ result, problems: [], ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
     renderNotReviewed({
       ...status,
+      program: programName(input),
       ...(input.repository ? { repository: input.repository } : {}),
       ...(input.headSha ? { headSha: input.headSha } : {}),
       ...(runUrl ? { runUrl } : {}),

@@ -145,7 +145,7 @@ describe('fleet evidence', () => {
   it('keeps a retry when every visible word changes', async () => {
     const body = renderWorkingStatusComment({
       prNumber: 31,
-      statusText: '⚪ **Waiting** · no daemon online.',
+      status: { result: 'waiting', state: 'waiting' },
       retry: { headSha: head.sha, baseSha: base.sha, baseRef: base.ref, reason: 'daemon_offline' },
     })
     expect((await scan(rewordVisibleText(body))).retryablePrs).toMatchObject([{ prNumber: 31, reason: 'daemon_offline' }])

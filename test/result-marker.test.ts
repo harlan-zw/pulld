@@ -139,7 +139,7 @@ describe('the stored review result', () => {
     expect(readReviewResult(rewordVisibleText(running))).toMatchObject({ result: 'reviewing', runUrl: 'https://github.com/acme/app/actions/runs/12' })
     expect(readFinishedReview(rewordVisibleText(running))).toEqual(finished)
 
-    const failed = renderWorkingStatusComment({ prNumber: 7, statusText: '🔴 **Review incomplete** · Try again.', previousReview: readFinishedReview(running)! })
+    const failed = renderWorkingStatusComment({ prNumber: 7, status: { result: 'incomplete', state: 'failed' }, previousReview: readFinishedReview(running)! })
     expect(readFinishedReview(failed)).toEqual(finished)
     // A problem from an earlier commit is not a problem of this run.
     expect(readReviewResult(running)?.problems).toEqual([])
@@ -154,7 +154,7 @@ describe('the stored review result', () => {
 
   it('retries a review that ran out of capacity', () => {
     const retry = { headSha: revision.headSha, baseSha: revision.baseSha, baseRef: 'main', reason: 'provider_capacity' as const }
-    const body = renderWorkingStatusComment({ prNumber: 7, statusText: '🔴 **Review incomplete** · Plan limit.', retry })
+    const body = renderWorkingStatusComment({ prNumber: 7, status: { result: 'incomplete', state: 'limit' }, retry })
     expect(reviewRetryForRevision(rewordVisibleText(body), retry)).toEqual(retry)
     expect(reviewRetryForRevision(rewordVisibleText(body).replace(/^<!-- pulld:result:.*\n/m, ''), retry)).toBeUndefined()
   })

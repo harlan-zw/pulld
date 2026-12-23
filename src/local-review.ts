@@ -80,6 +80,7 @@ import {
   labelBrand,
   labelFooter,
   patchReleaseReviewFlag,
+  programName,
   readFinishedReview,
   UNCHECKED_PROBLEM_LABEL,
 } from './review-format.ts'
@@ -2730,7 +2731,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(unread ?? lostAnswer ? { partial: unread ?? { reason: lostAnswer! } } : {}),
     })
     // The comment comes from a person's own account, so the label comes first. Nobody should think that they wrote it.
-    const text = `${header}\n${renderReview(report, label, { labelFirst: true, room: GITHUB_BODY_LIMIT - header.length - 100 })}`
+    const text = `${header}\n${renderReview(report, label, { labelFirst: true, room: GITHUB_BODY_LIMIT - header.length - 100, program: programName(branding) })}`
     return { report, markdown: redactSecrets(text, { privateDetails }) }
   }
   const { report, markdown: renderedMarkdown } = compose(commentBefore)

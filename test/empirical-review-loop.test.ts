@@ -1540,7 +1540,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(proseConsolidation.postedComments).toHaveLength(0)
     expect(proseConsolidation.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // No verdict can borrow a classification from another verdict.
@@ -1564,7 +1564,7 @@ describe('structured post_review classification in observe mode', () => {
         ],
       })
       expect(mixed.res).toMatchObject({ _tag: 'Ok', value: { shouldFail: true } })
-      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Review incomplete' })
+      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Not reviewed. The review stopped before it finished.' })
       expect(mixed.autoMergeGraphqlCalls).toBe(0)
       expect(mixed.postedComments).toHaveLength(0)
     }
@@ -1595,7 +1595,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(legacyApproveNoFindings.postedComments).toHaveLength(0)
     expect(legacyApproveNoFindings.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // 6. Missing PR file list (undefined mergeRiskFloor) or empty proposals list fails enforce check closed.
@@ -1624,7 +1624,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(missingFloor.postedComments).toHaveLength(0)
     expect(missingFloor.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     const noProposals = await runEnforceCase({
@@ -1639,7 +1639,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(noProposals.postedComments).toHaveLength(0)
     expect(noProposals.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // 7. Primary review without classification fails before merging security pass (security pass cannot backfill classification).
@@ -1686,7 +1686,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(missingPrimaryClass.postedComments).toHaveLength(0)
     expect(missingPrimaryClass.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // 8. Patchless file with unknown binary status blocks relaxation and withholds Ready in enforce mode.
@@ -3238,7 +3238,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Review incomplete')
+    expect(finalCheck?.title).toBe('Not reviewed. The review stopped before it finished.')
   })
 
   it.each([
@@ -3246,8 +3246,8 @@ describe('incomplete required security pass fails closed', () => {
     ['daemon_offline', 'No daemon is online', 'security'],
     ['daemon_busy', 'The daemon is busy', 'security'],
     ['deferred', 'The daemon deferred the security pass', 'security'],
-    ['provider_capacity', 'An earlier review found a problem.', 'security'],
-    ['provider_capacity', 'An earlier review found a problem.', 'primary'],
+    ['provider_capacity', 'The last review found a problem, so the review check fails until a review finishes.', 'security'],
+    ['provider_capacity', 'The last review found a problem, so the review check fails until a review finishes.', 'primary'],
     ['daemon_offline', 'no daemon online', 'comment'],
   ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
     const primary = pass === 'primary'
@@ -3416,7 +3416,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeAttempted).toBe(false)
     expect(threadResolveAttempted).toBe(false)
     const finalStatusComment = patchedComments.at(-1) ?? ''
-    const title = primary ? 'Changes needed' : 'Security pass incomplete'
+    const title = primary ? 'Fix the problems of the last review.' : 'The security check did not finish.'
     if (res._tag === 'Ok')
       expect(res.value.followUpUsage?.security?.blockingOutcome).toBe(primary ? undefined : 'incomplete')
     if (primary) {
@@ -3428,7 +3428,7 @@ describe('incomplete required security pass fails closed', () => {
     else {
       expect(finalStatusComment).toContain('🟡 **Please check 1 earlier problem. This review did not read everything.**')
       expect(finalStatusComment).toContain('Not checked on this commit: Auth check bypassed on refresh token.')
-      expect(finalStatusComment).toMatch(/Read part of this change at \S+\. The security review did not finish/)
+      expect(finalStatusComment).toMatch(/Read part of this change at \S+\. The security check did not finish/)
     }
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(resultOf(finalStatusComment).result).not.toBe('ready')
@@ -3441,7 +3441,8 @@ describe('incomplete required security pass fails closed', () => {
     if (reason === 'partial_review')
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
-    expect(finalStatusComment).toContain(message)
+    // The comment is for everyone, so it gives the reason in plain words. The check keeps the detail.
+    expect(finalStatusComment).toContain({ daemon_offline: 'because the machine that runs reviews here is offline', daemon_busy: 'because the machine that runs reviews here is busy', deferred: 'because the machine that runs reviews here put it off' }[reason as string] ?? (reason === 'provider_capacity' ? message : 'The security check did not finish.'))
     if (reason === 'partial_review' || primary)
       expect(finalStatusComment).not.toContain('pulld:retry:')
     else
@@ -3575,7 +3576,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeAttempted).toBe(false)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Security pass incomplete')
+    expect(finalCheck?.title).toBe('The security check did not finish.')
 
     // Advancing the live PR base commit between the primary pass and the dedicated security pass must also fail closed.
     await writeFile(join(repoDir, 'README.md'), '# updated base\n', 'utf8')
@@ -3651,7 +3652,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCount).toBe(2)
     expect(autoMergeAttempted).toBe(false)
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('failure')
-    expect(completedCheckRuns.at(-1)?.title).toBe('Security pass incomplete')
+    expect(completedCheckRuns.at(-1)?.title).toBe('The security check did not finish.')
   })
 
   it.each(['blocker', 'veto', 'clean'] as const)('reports the security pass outcome after merging duplicate reviews (%s)', async (outcome) => {
@@ -4013,7 +4014,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCountB).toBe(2)
     expect(checksB).toHaveLength(1)
     expect(checksB[0]?.conclusion).toBe('failure')
-    expect(checksB[0]?.title).toBe('Security pass incomplete')
+    expect(checksB[0]?.title).toBe('The security check did not finish.')
 
     // Case C: combining a worth: 5 (human sign-off required) primary review with a worth: 3 review preserves worth: 5
     let jobIdC = ''

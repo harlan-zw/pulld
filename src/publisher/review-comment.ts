@@ -5,7 +5,7 @@ import type { SafePublisherOptions } from './types.ts'
 import { agentName, renderReview, renderReviewLabel } from '../core/render.ts'
 import { buildReviewReport } from '../core/report.ts'
 import { splitDiffFiles } from '../review-diff.ts'
-import { cleanDisclosureText, GITHUB_BODY_LIMIT, labelBrand, labelFooter, sanitizeHttpsUrl } from '../review-format.ts'
+import { cleanDisclosureText, GITHUB_BODY_LIMIT, labelBrand, labelFooter, programName, sanitizeHttpsUrl } from '../review-format.ts'
 import { neutralizeGitHubMarkdown } from '../scrubber.ts'
 
 /** What only the caller knows about the change. The comment tells a person what was read. */
@@ -73,5 +73,5 @@ export function renderReviewComment(options: SafePublisherOptions, proposal: Rev
     brand: labelBrand(options),
     footer: [disclosure, labelFooter(options)].filter(Boolean).join(' · '),
   })
-  return `${input.header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - input.header.length - 100, controls: options.showControls ?? true })}`
+  return `${input.header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - input.header.length - 100, controls: options.showControls ?? true, program: programName(options) })}`
 }

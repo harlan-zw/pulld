@@ -1,6 +1,6 @@
 ⚪ **Not reviewed. The plan that runs reviews here reached its limit.**
 
-Pulldemon does not know when it resets. This review will not block your merge.
+The time of the reset is not known. This review will not block your merge.
 
 To get a review of [`c980e87`](https://github.com/harlan-zw/pulld/commit/c980e870db9953862ad3bd75720bdd0770dadb0e), [run it again](https://github.com/harlan-zw/pulld/actions/runs/50630363665) after the reset.
 
