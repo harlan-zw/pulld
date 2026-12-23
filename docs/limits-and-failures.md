@@ -14,7 +14,7 @@ What Pulldemon does not do, and what to try when a review fails.
 | Limit | What happens |
 | --- | --- |
 | A diff over 120,000 characters | Pulldemon marks the review incomplete |
-| A diff over 64,000 characters, with a local model | Use OpenCode for that change |
+| A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
 | A review over 5 minutes | Pulldemon stops it |
 
@@ -27,7 +27,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | Message | Do this |
 | --- | --- |
 | `Local reviews require a working OS sandbox.` | Install Bubblewrap on Linux. On Ubuntu, install the package from `apt`, because Ubuntu blocks other copies |
-| `No configured agent provider is ready for a local review.` | Set up one of the [AI models](first-review.md#what-you-need) |
+| `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |

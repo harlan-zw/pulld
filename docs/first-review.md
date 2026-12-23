@@ -7,11 +7,9 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 - Node.js 24 or later, and a Git repository.
 - On Linux: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
 - On macOS: nothing more. Pulldemon uses the sandbox that macOS includes.
-- One AI model. Pick one below.
+- An AI model on your machine. The steps below use [Ollama](https://ollama.com).
 
-### Use a model on your machine
-
-Start [Ollama](https://ollama.com) and name a model that you have installed.
+Start Ollama and name a model that you have installed.
 
 ```bash
 export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
@@ -20,16 +18,7 @@ export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 
 Your code stays on your machine. The model reads the change and your rule files, such as `AGENTS.md`. It cannot open other files.
 
-### Use OpenCode with an API key
-
-Install [OpenCode](https://opencode.ai) and set the key for your model provider. For example:
-
-```bash
-export OPENAI_API_KEY=your-key
-```
-
-`ANTHROPIC_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` and `OPENROUTER_API_KEY` work too.
-The model can read the other files in your repository. Your provider bills you for each review.
+Pulldemon can also use Codex or OpenCode with an API key. Run `doctor` to see what is ready.
 
 ## Check your setup
 
