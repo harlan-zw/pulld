@@ -37,6 +37,7 @@ npx pulldemon review
 
 The result stays in your terminal. Nothing is posted.
 Pulldemon runs Claude Code on the plan you already pay for. Your plan's limits still apply.
+Claude Code sends the change and the files it opens to Anthropic, under your account. We receive nothing.
 
 No Claude plan? [Use a model on your own machine](https://pulld.dev/docs/first-review/#use-a-model-on-your-machine).
 
@@ -48,14 +49,17 @@ npx pulldemon review --pr 123
 
 ### See what is left on a pull request
 
-Reviewers left comments, and someone says they are fixed. This Claude Code plugin checks each one against the newest commit.
+Start with the comments you already have. This Claude Code plugin checks each problem against the newest commit.
+
+You need Claude Code, Git, Node.js 20, and the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`. It works on Linux and on a Mac.
 
 ```bash
 claude plugin marketplace add harlan-zw/pulld
 claude plugin install pulldemon@pulldemon
 ```
 
-Then type `/pulldemon:left 123` in Claude Code, with the number of your pull request.
+Then open Claude Code in your repository. Type `/pulldemon:left 123`, with the number of your pull request.
+Claude Code sends the comments and the code to Anthropic, under your account. We receive nothing.
 [See a real answer](https://pulld.dev/docs/claude-code-plugin/#read-the-answer).
 
 ## What it does not do
