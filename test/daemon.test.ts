@@ -2680,7 +2680,7 @@ describe('startPulldDaemon', () => {
   it.runIf(process.platform === 'linux').each([
     ['a review', { trigger: 'pr_review', trustTier: 'trusted', allowedOutputs: ['post_review'] }, true],
     ['a repair, because it has a shell', { trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['comment', 'propose_patch'] }, false],
-  ] as const)('gives Claude the one login file in a sandbox for each job: %s', async (_name, job, hasLogin) => {
+  ] as const)('gives Claude the one login file in a sandbox for each job only when it cannot start a shell: %s', async (_name, job, hasLogin) => {
     const ws = new MockWebSocket('ws://localhost')
     const home = await mkdtemp(join(tmpdir(), 'pulld-login-'))
     const login = join(home, '.claude/.credentials.json')
@@ -2698,7 +2698,7 @@ describe('startPulldDaemon', () => {
         probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
         run: async (ctx) => {
           sandboxes.push(ctx.sandbox)
-          return ok({ finalText: '', proposals: [{ type: 'comment', target: 'pr', number: 7, body: 'done' }] })
+          return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
         },
         resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
       }],
@@ -2710,9 +2710,13 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], backend: 'auto', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      expect(sandboxes.map(sandbox => [sandbox.loginFile, sandbox.loginIsReadOnly])).toEqual([hasLogin ? [login, true] : [undefined, undefined]])
-      const { args } = sandboxes[0]!.wrapCommand!('claude', [], { PATH: '/usr/bin:/bin' })
-      expect(args.filter(arg => arg.startsWith(home))).toEqual(hasLogin ? [login, login] : [])
+      expect(sandboxes.map(sandbox => [sandbox.loginFile, sandbox.loginIsReadOnly])).toEqual(hasLogin ? [[login, true]] : [])
+      if (hasLogin)
+        expect(sandboxes[0]!.wrapCommand!('claude', [], { PATH: '/usr/bin:/bin' }).args.filter(arg => arg.startsWith(home))).toEqual([login, login])
+      // To sign in again would not help, so the answer names what does.
+      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(hasLogin
+        ? { status: 'succeeded' }
+        : { status: 'failed', message: 'This job has a shell, so it gets no Claude login. Use Codex or OpenCode with an API key, or a local model.' })
     }
     finally {
       await handle.stop()
@@ -3754,8 +3758,8 @@ describe('startPulldDaemon', () => {
     const sockets: MockWebSocket[] = []
 
     const driver: AgentDriver = {
-      id: 'claude',
-      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
       run: async (ctx: DriverRunContext) => {
         expect(ctx.sandbox.gitBaseline).toBeDefined()
         expect(existsSync(join(ctx.sandbox.workspaceDir, '.git'))).toBe(false)
@@ -3808,6 +3812,7 @@ describe('startPulldDaemon', () => {
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
+          backend: 'codex',
           id: 'job-autodiff-v1',
           trustTier: 'trusted',
           allowedOutputs: ['propose_patch'],
@@ -3833,6 +3838,7 @@ describe('startPulldDaemon', () => {
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
+          backend: 'codex',
           id: 'job-autodiff-01',
           trustTier: 'trusted',
           allowedOutputs: ['propose_patch'],
@@ -5232,8 +5238,8 @@ describe('startPulldDaemon', () => {
     let capturedSystemPrompt = ''
     const sockets: MockWebSocket[] = []
     const driver: AgentDriver = {
-      id: 'claude',
-      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
       run: async (ctx) => {
         capturedSystemPrompt = ctx.systemPrompt
         return ok({ sessionId: 's-docker-skill', finalText: 'ok', proposals: [] })
@@ -5268,6 +5274,7 @@ describe('startPulldDaemon', () => {
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
+          backend: 'codex',
           id: 'job-docker-skill-1',
           trustTier: 'trusted',
           allowedOutputs: ['comment'],

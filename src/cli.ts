@@ -209,7 +209,8 @@ function formatDaemonStatusCard(
       ? local.drivers.map((d) => {
           if (!d.ready)
             return `${d.id} (unavailable)`
-          const limit = d.reviews === false ? ', not for reviews' : d.outsideChanges === false ? ', not for changes from outside' : ''
+          const limits = [...(d.repairs === false ? ['repairs'] : []), d.reviews === false ? 'reviews' : d.outsideChanges === false ? 'changes from outside' : ''].filter(Boolean)
+          const limit = limits.length > 0 ? `, not for ${limits.join(' or ')}` : ''
           return `${d.id} (${d.cooldownRemainingSec > 0 ? `cooldown ${d.cooldownRemainingSec}s` : 'ready'}${limit})`
         }).join(', ')
       : 'none'

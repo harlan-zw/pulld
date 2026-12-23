@@ -143,6 +143,8 @@ export interface DaemonControlDriverStatus {
   reviews: boolean
   /** False when the program can only use the plan login of the owner, which is not for changes from outside the repository. */
   outsideChanges: boolean
+  /** False when a sandbox for each job hides the login from a program with a shell. */
+  repairs: boolean
 }
 
 export interface DaemonControlRecentJob {
@@ -1489,12 +1491,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const access = decideDaemonAccess(job, effectiveProfile)
     return id !== 'http' && access.planLogin._tag === 'Refused' && (!hidesLogins(job) || access[providerCredential(id, env, true)]._tag === 'Refused')
   }
+  /** In a sandbox for each job, only a program without a shell gets the Claude login. Claude Code takes no key here. */
+  const lacksClaudeLogin = (id: ConcreteAgentBackend, job: JobSpec): boolean => id === 'claude' && hasOwnSandbox && resolveAgentTrustTier(job) === 'trusted'
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
-    return (tiers !== undefined && !tiers.includes(agentTier)) || lacksPermission(id, job)
+    return (tiers !== undefined && !tiers.includes(agentTier)) || lacksPermission(id, job) || lacksClaudeLogin(id, job)
   }
 
   /** OpenCode refuses a job without a usable model, so another program should get it. */
@@ -1910,6 +1914,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             ].filter(Boolean)
             finishWithStatus('cancelled', `[pulld:deferred:outside_change] ${[isReview ? 'Not reviewed.' : 'Not started.', planLogin.reason, ...steps].join(' ')}`)
           }
+        }
+        else if (candidates.some(({ kind }) => lacksClaudeLogin(kind, job))) {
+          finishWithStatus('failed', refusals.noLogin())
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus('failed', refusals.codex())
@@ -2835,6 +2842,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           cooldownRemainingSec,
           reviews: st?.trustTiers?.includes('untrusted') ?? true,
           outsideChanges: id === 'http' || providerCredential(id, env, true) !== 'planLogin',
+          repairs: !(id === 'claude' && hasOwnSandbox),
         }
       })
     return {
