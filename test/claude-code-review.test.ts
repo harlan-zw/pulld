@@ -206,6 +206,23 @@ describe('running Claude Code\'s own review', () => {
       expect(await driver.review!(short)).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } })
     }, 10_000)
 
+    it('stops at once when the person stops it, also while it waits for the answer', async () => {
+      const { driver } = fakeClaude([], { hangs: 'for ever' })
+      const stop = new AbortController()
+      const short = { ...context(), signal: stop.signal }
+      short.job.limits.timeoutSec = 0.1
+      setTimeout(() => stop.abort(), 1200)
+      const startedAt = Date.now()
+      expect(await driver.review!(short)).toEqual({ _tag: 'Err', error: { _tag: 'Permanent', message: 'Claude turn was cancelled.' } })
+      expect(Date.now() - startedAt).toBeLessThan(4000)
+    }, 10_000)
+
+    it('never cuts a key in half, because the rest would still show', async () => {
+      const key = `ghp_${'a1B2c3D4e5'.repeat(4).slice(0, 36)}`
+      const result = await runOutOfTime(`${'word '.repeat(1595)}${key}`)
+      expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.not.stringMatching(/ghp_[a-z0-9]/i) } })
+    })
+
     it('shows its notes when they are not a list', async () => {
       expect(await runOutOfTime('src/a.ts drops the last row.')).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out. Its notes so far:\n\nsrc/a.ts drops the last row.' } })
     })

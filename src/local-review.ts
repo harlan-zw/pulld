@@ -32,6 +32,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
+import { TIME_RAN_OUT } from './drivers/claude-code-review.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { withExplicitGitFolders } from './git-folders.ts'
@@ -2187,12 +2188,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (initial._tag === 'Err')
       return initial
     const tracker = trackReview({ provider, changedFiles: files.length, limitSec: job.limits.timeoutSec, isSecurityTurn: round > 1, onProgress: options.onProgress })
+    effectiveSignal.addEventListener('abort', tracker.stop, { once: true })
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
     const result = await runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(tracker.stop)
-    if (result._tag === 'Ok' || !result.error.message.includes('turn timed out.'))
+    if (result._tag === 'Ok')
       return result
-    const notes = result.error.message.split('turn timed out.')[1]!.trim()
-    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Run the review again, or review a smaller change.${notes ? `\n\n${notes}` : ''}` })
+    // This can hold text of the agent, which can repeat a key from the code.
+    const message = redactSecrets(result.error.message, { privateDetails })
+    const [, notes] = message.split('turn timed out.')
+    if (notes === undefined)
+      return err({ ...result.error, message })
+    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Run the review again, or review a smaller change.${notes && `\n\n${notes.trim()}`}` })
   }
 
   // The two reviews are merged by title later, so take the mark from each of them first.
@@ -2234,7 +2240,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
       if (securityPassDecision._tag === 'Run') {
         // A first turn that ran out of time is partial already. A second one would only cost more time.
-        const ranOutOfTime = unreadReasons.some(reason => reason.startsWith('Time ran out'))
+        const ranOutOfTime = unreadReasons.some(reason => reason.includes(TIME_RAN_OUT))
         if (options.dedicatedSecurityPass === false || ranOutOfTime) {
           securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
         }

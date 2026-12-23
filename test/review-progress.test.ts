@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { TIME_RAN_OUT } from '../src/drivers/claude-code-review.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { createProgressPrinter, reviewTimeLimit, trackReview } from '../src/review-progress.ts'
@@ -106,7 +107,7 @@ const finding: ReviewFindingProposal = { summary: 'The session never ends.', pro
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 const answer: Review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [] }
 
-function reviewer(review: Review | 'timed out') {
+function reviewer(review: Review | string) {
   const limits: number[] = []
   const driver: AgentDriver = {
     id: 'claude',
@@ -114,8 +115,8 @@ function reviewer(review: Review | 'timed out') {
     run: async ({ job, onEvent }) => {
       limits.push(job.limits.timeoutSec)
       onEvent({ type: 'agent.log', stream: 'tool', summary: 'Read: /w/src/auth/session.ts' })
-      return review === 'timed out'
-        ? { _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } }
+      return typeof review === 'string'
+        ? { _tag: 'Err', error: { _tag: 'Transient', message: review } }
         : { _tag: 'Ok', value: { finalText: '', proposals: [review] } }
     },
     resume: async () => ({ _tag: 'Err', error: { _tag: 'Permanent', message: 'unused' } }),
@@ -136,22 +137,44 @@ describe('a long review', () => {
   })
 
   it('shows what it found when time runs out, starts no other turn, and exits with 1', async () => {
-    const { driver, limits } = reviewer(markPartialReview({ ...answer, findings: [finding] }, 'Time ran out while Claude was still checking these problems.'))
+    const { driver, limits } = reviewer(markPartialReview({ ...answer, findings: [finding] }, TIME_RAN_OUT))
     const { cwd, env } = await checkout()
     const out: string[] = []
     const errors: string[] = []
     const code = await runCli(['review', '--base', 'main'], { cwd, env, drivers: [driver], stdout: text => out.push(text), stderr: text => errors.push(text), platform: 'linux', probeSandbox: () => true })
     expect(code).toBe(1)
     expect(limits).toHaveLength(1)
-    expect(out.join('')).toContain('Partial review. Time ran out while Claude was still checking these problems.')
+    expect(out.join('')).toContain(`Partial review. ${TIME_RAN_OUT}`)
     expect(out.join('')).toContain('The session never ends')
     expect(errors.join('')).toContain('Reviewing 1 changed file with Claude Code.')
   })
 
   it('says how far it got when it found nothing in time', async () => {
-    const { driver } = reviewer('timed out')
+    const { driver } = reviewer('Claude turn timed out.')
     const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
     expect(review).toMatchObject({ _tag: 'Err', error: { message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time. Run the review again, or review a smaller change.' } })
+  })
+
+  it.each(['Claude turn timed out. Its notes so far:', 'Claude Code gave an answer that Pulldemon could not read:'])('never prints a key from the text after "%s"', async (cause) => {
+    const key = `ghp_${'a1B2c3D4e5'.repeat(4).slice(0, 36)}`
+    const { driver } = reviewer(`${cause}\n\nsrc/a.ts holds ${key}.`)
+    const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('src/a.ts holds') } })
+    expect(JSON.stringify(review)).not.toContain(key)
+  })
+
+  it('says nothing more after the person stops it', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const stop = new AbortController()
+    const lines: string[] = []
+    const { driver } = reviewer(answer)
+    const run: AgentDriver['run'] = async (ctx) => {
+      stop.abort()
+      vi.advanceTimersByTime(30_000)
+      return driver.run(ctx)
+    }
+    await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, signal: stop.signal, drivers: [{ ...driver, run }], onProgress: line => lines.push(line) })
+    expect(lines).toHaveLength(1)
   })
 
   it('keeps --json free of progress', async () => {

@@ -9,8 +9,9 @@ import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview } from '../partial-review.ts'
+import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, readCodeReview, readUnfinishedReview } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, readCodeReview, readUnfinishedReview, TIME_RAN_OUT } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -28,6 +29,9 @@ const MAX_STDERR_BYTES = 65_536
 const MAX_SHOWN_ANSWER_CHARS = 8000
 /** How long Claude gets to print what its reviewer found, after we ask it to stop. It needs well under a second. */
 const STOP_ANSWER_MS = 5000
+
+/** Text of the agent for a person. Keys go first, because a cut can leave a part of one that no pattern knows. */
+const toShownText = (text: string): string => redactSecrets(text).trim().slice(0, MAX_SHOWN_ANSWER_CHARS)
 
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -485,8 +489,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       }
 
       const stop = (reason: 'cancelled' | 'timeout'): void => {
-        if (stopped || settled)
+        // A person who stops the review does not wait for the answer that we asked Claude for.
+        if (settled || stopped === 'cancelled' || (stopped && reason !== 'cancelled'))
           return
+        clearTimeout(killTimer)
+        clearTimeout(finishTimer)
         stopped = reason
         // Claude keeps the messages of its own reviewer until the end. When asked to stop, it prints them all.
         if (ownReview && reason === 'timeout') {
@@ -569,10 +576,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       const findings = readUnfinishedReview(reviewerTexts, ctx.sandbox.workspaceDir)
       if (findings.length > 0) {
         const review = { type: 'post_review' as const, prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT' as const, body: '', findings, comments: [] }
-        return ok({ finalText: '', proposals: [markPartialReview(review, 'Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing.')] })
+        return ok({ finalText: '', proposals: [markPartialReview(review, TIME_RAN_OUT)] })
       }
-      const notes = reviewerTexts.at(-1)?.trim() ?? ''
-      return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes.slice(0, MAX_SHOWN_ANSWER_CHARS)}` : ''}` })
+      const notes = toShownText(reviewerTexts.at(-1) ?? '')
+      return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes}` : ''}` })
     }
 
     if (outcome.exitCode !== 0 || isError) {
@@ -584,7 +591,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       const printed = resultText ?? ''
       const answer = readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir)
       if (answer._tag === 'Unreadable') {
-        const text = (printed || reviewerTexts.at(-1) || 'No answer.').trim().slice(0, MAX_SHOWN_ANSWER_CHARS)
+        const text = toShownText(printed || reviewerTexts.at(-1) || 'No answer.')
         return err({ _tag: 'Permanent', message: `Claude Code finished, but Pulldemon could not read its list of problems. Its answer:\n\n${text}`, ...(usage ? { usage } : {}) })
       }
       return ok({

@@ -19,6 +19,9 @@ const KINDS = {
   pre_existing: { severity: 'medium', confidence: 60, scope: 'existing' },
 } as const satisfies Record<string, Pick<ReviewFindingProposal, 'severity' | 'confidence' | 'scope'>>
 
+/** Why a review that ran out of time is partial. */
+export const TIME_RAN_OUT = 'Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing.'
+
 /** Listed, but below the level that blocks. */
 const UNCHECKED_CONFIDENCE = 60
 
