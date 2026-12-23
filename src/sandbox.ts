@@ -912,7 +912,6 @@ const SEATBELT_SYSTEM_READ_SUBPATHS: readonly string[] = [
   '/sbin',
   '/etc',
   '/private/etc',
-  '/dev',
   '/var/run',
   '/private/var/run',
   // The system shell reads which shell to be, and every program reads the time zone.
@@ -932,6 +931,42 @@ const SEATBELT_SERVICES: readonly string[] = [
   'com.apple.system.opendirectoryd.libinfo',
   'com.apple.trustd',
   'com.apple.trustd.agent',
+]
+
+/**
+ * Facts about the machine that programs read when they start. A trailing dot means every name below it.
+ * Never add `kern.procargs2`. It returns the arguments and environment of any program that you run.
+ */
+const SEATBELT_SYSCTLS: readonly string[] = [
+  'hw.',
+  'kern.argmax',
+  'kern.hostname',
+  'kern.maxfilesperproc',
+  'kern.maxproc',
+  'kern.ngroups',
+  'kern.osproductversion',
+  'kern.osrelease',
+  'kern.ostype',
+  'kern.osvariant_status',
+  'kern.osversion',
+  'kern.secure_kernel',
+  'kern.usrstack64',
+  'kern.version',
+  'machdep.cpu.',
+  'net.routetable.',
+  'sysctl.proc_cputype',
+  'vm.loadavg',
+]
+
+/** Not `/dev/tty` or `/dev/ttys*`: those are your own terminals, with everything that you type. */
+const SEATBELT_DEVICE_RULES: readonly string[] = [
+  '(allow file-read* (literal "/dev") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")',
+  '  (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd") (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd")',
+  '  (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  '(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  // A terminal that the job opened itself. macOS adds the extension when the job asks for a new one.
+  '(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
 ]
 
 function escapeSeatbeltString(value: string): string {
@@ -958,7 +993,7 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const allowedReadSubpaths = new Set<string>(SEATBELT_SYSTEM_READ_SUBPATHS)
   // macOS reads the root folder before any program starts. This shows its names, not what is in them.
   const allowedReadLiterals = new Set<string>(['/'])
-  const allowedWriteSubpaths = new Set<string>(['/dev'])
+  const allowedWriteSubpaths = new Set<string>()
   const allowedWriteLiterals = new Set<string>()
   const deniedWriteLiterals = new Set<string>()
   const socketLiterals = new Set<string>()
@@ -1082,12 +1117,13 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
     '(allow process-fork)',
     '(allow process-info* (target same-sandbox))',
     '(allow signal (target same-sandbox))',
-    '(allow sysctl-read)',
+    '(allow sysctl-read',
+    ...SEATBELT_SYSCTLS.map(name => `  (${name.endsWith('.') ? 'sysctl-name-prefix' : 'sysctl-name'} "${name}")`),
+    ')',
     '(allow system-socket)',
     '(allow ipc-posix-sem)',
     '(allow ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center"))',
     '(allow pseudo-tty)',
-    '(allow file-ioctl (subpath "/dev"))',
     '(allow file-map-executable)',
     '(allow mach-lookup',
     ...SEATBELT_SERVICES.map(service => `  (global-name "${service}")`),
@@ -1133,6 +1169,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   for (const literal of allowedWriteLiterals)
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
+
+  lines.push(...SEATBELT_DEVICE_RULES)
 
   if (deniedWriteLiterals.size > 0) {
     lines.push('(deny file-write*')
