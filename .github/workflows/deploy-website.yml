@@ -94,6 +94,6 @@ jobs:
         run: |
           set -euo pipefail
           home_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/)"
-          grep -q "STOP PAYING" <<< "$home_html"
+          grep -q "THE PR REVIEWER" <<< "$home_html"
           raw_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/raw)"
           grep -Fq ">Pulldemon /raw<" <<< "$raw_html"

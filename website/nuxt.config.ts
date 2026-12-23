@@ -39,7 +39,7 @@ export default defineNuxtConfig({
           content: 'Review changes in your terminal with your own agent provider. Connect GitHub for automatic pull request reviews and optional monitors.',
         },
         { name: 'theme-color', content: '#F2EFE8' },
-        { property: 'og:title', content: 'Pulldemon | Stop paying for PR bots.' },
+        { property: 'og:title', content: 'Pulldemon | The PR reviewer you own.' },
         {
           property: 'og:description',
           content: 'See a real finding and fix. Try a review in your terminal before connecting GitHub.',

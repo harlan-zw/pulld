@@ -7,8 +7,8 @@ Canonical user-visible copy for `pulldemon.*`.
 
 | Asset | Exact String | Surface |
 | --- | --- | --- |
-| Hero H1 | `STOP PAYING FOR PR BOTS.` | Landing hero poster (2 lines) |
-| Hero Subhead | `Review changes in your terminal. Use your own agent provider. Connect GitHub when you’re ready.` | Landing hero beside Line 1 |
+| Hero H1 | `THE PR REVIEWER YOU OWN.` | Landing hero poster (2 lines) |
+| Hero Subhead | `Open source and free on private repos. It runs on your machine.` | Landing hero beside Line 1 |
 | Primary CTA | `Run first review` | Hero primary dark pill |
 | Secondary CTA | `See the sandbox` | Hero secondary light pill |
 | Quickstart Command | `npx pulldemon review` | First review, closing dock, `/raw` |
