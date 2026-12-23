@@ -181,7 +181,8 @@ describe('pulldemon watch', () => {
     const notReady: AgentDriver = { ...driver, probe: async () => ({ kind: 'claude', id: 'claude', ready: false, detail: 'Claude Code is not signed in.' }) }
     const setup = cli(['watch', 'acme/app'], undefined, { drivers: [notReady] })
     expect(await setup.code).toBe(1)
-    expect(setup.output.err).toMatch(/^Can't watch yet\. /)
+    // A person at a terminal gets the exact steps, on lines of their own.
+    expect(setup.output.err).toMatch(/^Can't watch yet\. [^\n]+\n\n[^\n]+:\n\n? {2}/)
     const status = cli(['status'])
     expect(await status.code).toBe(1)
 
