@@ -584,7 +584,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       return err({ _tag: 'Configuration', message: outcome.message })
     if (outcome._tag === 'Stopped') {
       return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'Codex turn timed out.' })
+        ? err({ _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
         : err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
     }
 
