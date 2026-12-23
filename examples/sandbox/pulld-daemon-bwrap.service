@@ -9,10 +9,12 @@
 # Prerequisites:
 #   1. Install bubblewrap (`sudo apt-get install -y bubblewrap`).
 #   2. Sign in for the daemon. It has its own login, in folders of its own:
-#        install -d -m 700 ~/.local/share/pulld/agents/claude ~/.local/share/pulld/agents/codex
+#        install -d -m 700 ~/.local/share/pulld ~/.local/share/pulld/agents/claude ~/.local/share/pulld/agents/codex
 #        CLAUDE_CONFIG_DIR=~/.local/share/pulld/agents/claude claude auth login
 #        CODEX_HOME=~/.local/share/pulld/agents/codex codex login
 #      Skip the line of a program that you do not use.
+#      Use these folders only for the sign-in. Do not start Claude Code or Codex with them.
+#      To sign in again, stop the unit and delete the folder first. See "Sign in again" in docs/guides/sandbox.md.
 #   3. Run `pulld init --relay <relay-url>` to create ~/.config/pulld/profile.yaml.
 #   4. Create ~/.config/pulld/daemon.env with PULLD_RELAY_URL and PULLD_DAEMON_TOKEN.
 #
@@ -41,7 +43,8 @@ Environment=XDG_STATE_HOME=%h/.local/state
 Environment=CLAUDE_CONFIG_DIR=%h/.claude
 # Outer bwrap provides host isolation; disable Codex's nested sandbox for trusted jobs.
 Environment=PULLD_OUTER_SANDBOX=1
-Environment=PATH=%h/.local/share/pnpm:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# pnpm 11 and later keep their commands in the folder bin.
+Environment=PATH=%h/.local/share/pnpm/bin:%h/.local/share/pnpm:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 ExecStart=/bin/sh -c 'exec /usr/bin/bwrap "$$@" 3<%h/.config/pulld/daemon.env' sh \
   --unshare-pid \
@@ -61,6 +64,7 @@ ExecStart=/bin/sh -c 'exec /usr/bin/bwrap "$$@" 3<%h/.config/pulld/daemon.env' s
   --tmpfs /tmp \
   --tmpfs %h \
   --ro-bind-try %h/.local/bin %h/.local/bin \
+  --ro-bind-try %h/.local/lib/node_modules %h/.local/lib/node_modules \
   --ro-bind-try %h/.local/share/pnpm %h/.local/share/pnpm \
   --ro-bind-try %h/.local/share/claude %h/.local/share/claude \
   --ro-bind-try %h/.config/pulld/profile.yaml %h/.config/pulld/profile.yaml \
