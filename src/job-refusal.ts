@@ -1,10 +1,11 @@
 import type { JobSpec, TrustTier } from './protocol.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { VALID_CONCRETE_BACKENDS } from './protocol.ts'
+import { UNKNOWN_ORIGIN } from './trust.ts'
 
 /*
  * The sentences for a job that no program of the daemon may run. Each one names the next step.
- * The Action shows them in a public comment, so it accepts only a sentence that this file can make for the same job.
+ * The Action shows them in a public comment, so it accepts only a sentence that this file knows for the same job.
  */
 
 export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
@@ -73,7 +74,11 @@ export function readRefusal(message: string | undefined, job: Job): string | und
     return undefined
   // The daemon names the model of its own settings here, so take the name out of the text first.
   const model = /^OpenCode was not started\. Name the provider of the OpenCode model "([a-z\d][\w.:-]{0,80})" too,/i.exec(message)?.[1]
-  const isOurs = listRefusals(job).includes(message) || message === refuseOpenCode(undefined) || (model !== undefined && !/^www\./i.test(model) && message === refuseOpenCode(model))
-  // The model comes from the workflow or the repository, and a comment must not turn it into a link.
-  return isOurs ? message.replace(/[\r\n<>`@|[\]()]+/g, ' ').replace(/https?:\/\/|www\./gi, '') : undefined
+  const isOurs = [...listRefusals(job), ...Object.values(UNKNOWN_ORIGIN)].includes(message) || message === refuseOpenCode(undefined) || (model !== undefined && !/^www\./i.test(model) && message === refuseOpenCode(model))
+  return isOurs ? plainSentence(message) : undefined
+}
+
+/** A sentence can name a model or a login from the workflow or the repository. A comment must not turn it into a link. */
+export function plainSentence(message: string): string {
+  return message.replace(/[\r\n<>`@|()]+|\[(?!bot\])|(?<!\[bot)\]/g, ' ').replace(/https?:\/\/|www\./gi, '')
 }

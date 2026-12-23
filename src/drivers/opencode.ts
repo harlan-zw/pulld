@@ -524,7 +524,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       return err({ _tag: 'Configuration', message: outcome.message })
     if (outcome._tag === 'Stopped') {
       return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'OpenCode turn timed out.' })
+        ? err({ _tag: 'Transient', outOfTime: true, message: 'OpenCode turn timed out.' })
         : err({ _tag: 'Permanent', message: 'OpenCode turn was cancelled.' })
     }
 

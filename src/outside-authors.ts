@@ -10,8 +10,10 @@ export type OutsideAuthors = boolean | readonly string[]
 const LOGIN = /^[a-z\d][a-z\d-]{0,38}(?:\[bot\])?$/
 
 export function parseOutsideAuthors(value: unknown): OutsideAuthors | undefined {
-  if (typeof value === 'boolean')
-    return value
+  return typeof value === 'boolean' ? value : parseLogins(value)
+}
+
+export function parseLogins(value: unknown): string[] | undefined {
   if (!Array.isArray(value) || value.length > 100)
     return
   const logins = value.map(login => typeof login === 'string' ? login.trim().toLowerCase() : '')

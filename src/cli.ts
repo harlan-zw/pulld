@@ -43,6 +43,7 @@ import {
   runGitHubAppCreate,
 } from './app-manifest.ts'
 import { loadRepoToolModule } from './automation.ts'
+import { readOriginWithoutEvent } from './change-origin.ts'
 import {
   CLI_HELP_TEXT,
   DIGEST_HELP_TEXT,
@@ -87,6 +88,7 @@ import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDesc
 import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
+import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   formatServiceInstallText,
@@ -212,6 +214,8 @@ function formatDaemonStatusCard(
         }).join(', ')
       : 'none'
     lines.push(`Providers: ${providers}`)
+    if (local.planLoginNotFor?.length)
+      lines.push(`Plan login: not for changes from ${local.planLoginNotFor.join(', ')}`)
     if (local.reviewBudget) {
       const budget = local.reviewBudget
       lines.push(`Review budget preview · ${budget.starts} provider starts across ${budget.runs} runs on this daemon`)
@@ -1022,8 +1026,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
+      const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY, columns: process.stderr.columns })
       const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
+        ...(progress ? { onProgress: progress.print } : {}),
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1038,7 +1044,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      }), () => stderr('Stopping the review.\n'))
+      }), () => {
+        progress?.clear()
+        stderr('Stopping the review.\n')
+      })
+      progress?.clear()
       if (reviewRes._tag === 'Err' && stoppedBy) {
         stderr('Stopped.\n')
         return stopExitCode(stoppedBy)
@@ -1679,6 +1689,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         limits: {
           timeoutSec: command.timeoutSec ?? 900,
         },
+        metadata: readOriginWithoutEvent({ prNumber: command.prNumber, issueNumber: command.issueNumber, trigger: command.trigger, atTerminal: env.GITHUB_ACTIONS !== 'true' }),
       }
 
       const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
