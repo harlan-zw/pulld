@@ -121,6 +121,11 @@ export function formatWatchStatus(state: WatchState, { live, now }: { live: bool
     lines.push('Pulldemon is not running on this machine. New commits wait.', '', 'Start it:', '  npx pulldemon watch')
   }
 
+  if (live && state.pause && state.pause.until > now) {
+    const { kind, reason } = state.pause
+    lines.push('', kind === 'limit' ? `Paused until ${formatTime(state.pause.until, now)}. ${firstSentence(reason)}` : `Paused. ${explainPause(state.pause, now, String)}`)
+  }
+
   const broken = live ? repositories.filter(item => item.problem) : []
   if (broken.length > 0)
     lines.push('', 'Not watched now:', ...broken.map(({ name, problem }) => `  ${name}  ${sentence(problem!.reason)}${problem!.retryAt ? ` Next try at ${formatTime(problem!.retryAt, now)}.` : ''}`))
@@ -152,7 +157,7 @@ export function formatWatchEvent(event: WatchEvent, state: WatchState, now: numb
       const { repository, number, headSha, progress } = event.pullRequest
       const name = `${repository} #${number}`
       if (progress._tag === 'Waiting')
-        return line(`${name}  Found commit ${headSha.slice(0, 7)}. ${describeWait({ ...event.pullRequest, progress }, state, now)}`)
+        return line(`${name}  Found commit ${headSha.slice(0, 7)}. ${describeWait({ ...event.pullRequest, progress }, state, now).replace(/^Waiting\. /, '')}`)
       if (progress._tag === 'Reviewing')
         return line(`${name}  Reviewing ${headSha.slice(0, 7)}.`)
       if (progress._tag === 'Reviewed' && progress.commentUrl)

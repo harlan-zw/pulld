@@ -73,6 +73,13 @@ describe('pulldemon status while watching', () => {
       .toBe('Waiting for GitHub to answer.')
   })
 
+  it('shows a pause at the top, also when no pull request waits', () => {
+    const top = (pause: WatchState['pause']): string => formatWatchStatus(stateWith([], pause ? { pause } : {}), { live: true, now: NOW }).split('\n')[2]!
+    expect(top({ kind: 'limit', reason: 'Claude reached its usage limit. Retry after capacity returns.', until: NOW + HOUR })).toBe('Paused until 15:00. Claude reached its usage limit.')
+    expect(top({ kind: 'login', reason: 'Claude Code is not signed in. Run claude auth login.', until: NOW + HOUR })).toBe('Paused. Claude Code is not signed in. Run claude auth login. Next try at 15:00.')
+    expect(top({ kind: 'limit', reason: 'Old.', until: NOW - HOUR })).toBe('You have no open pull requests here.')
+  })
+
   it('names the review that runs first', () => {
     const text = formatWatchStatus(stateWith([EVERY_PROGRESS.due!, EVERY_PROGRESS.reviewing!]), { live: true, now: NOW })
     expect(text).toContain('Waiting for the review of #2 to finish.')
