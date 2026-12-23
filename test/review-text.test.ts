@@ -1,6 +1,6 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
-import { agentName, renderReview, reviewOutcome } from '../src/core/render.ts'
+import { agentName, renderNotReviewed, renderReview, reviewOutcome } from '../src/core/render.ts'
 import { renderTerminalReview } from '../src/core/terminal.ts'
 import { GITHUB_BODY_LIMIT } from '../src/review-format.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
@@ -33,7 +33,7 @@ describe('the review comment', () => {
   it('never says that a problem is fixed without a check', () => {
     for (const [name, text] of Object.entries(commentStates)) {
       if (!name.startsWith('fixed'))
-        expect(text.replace('could not tell if this is fixed', '')).not.toMatch(/\bfixed\b/i)
+        expect(text).not.toMatch(/\bfixed\b/i)
     }
   })
 
@@ -57,6 +57,22 @@ describe('the review comment', () => {
     const moved = 'The base branch got new commits during this review'
     expect(renderReview({ ...empty, ...extra, moved }, '')).toContain(`${moved}.`)
     expect(renderTerminalReview({ report: { ...empty, ...extra, moved }, target: { kind: 'pull request', number: 4 } })).toContain('The base branch got new commits during this review.')
+  })
+
+  it.each(['waiting', 'busy', 'paused', 'limit', 'failed'] as const)('says the truth about the merge when the review is %s', (state) => {
+    const free = renderNotReviewed({ state }, 'label')
+    const held = renderNotReviewed({ state, blocks: true }, 'label')
+    expect(free).toContain('This review will not block your merge.')
+    expect(held).not.toContain('will not block')
+    expect(held).toContain('The review check fails until a review finishes.')
+    expect(lintReviewText(free, 'comment')).toEqual([])
+    expect(lintReviewText(held, 'comment')).toEqual([])
+  })
+
+  it('warns when a commit without a review could merge by itself', () => {
+    const text = renderNotReviewed({ state: 'limit', blocks: true, autoMergeMayBeOn: true }, 'label')
+    expect(text).toContain('Auto-merge may still be on. Turn it off before you merge.')
+    expect(lintReviewText(text, 'comment')).toEqual([])
   })
 
   it('fits GitHub\'s limit and says what it left out', () => {
@@ -97,6 +113,27 @@ describe('the terminal text', () => {
     expect(lintReviewText(text, 'terminal')).toEqual([])
     expect(Math.max(...text.split('\n').filter(line => !line.includes('https://')).map(line => line.length))).toBeLessThanOrEqual(80)
     await expect(text).toMatchFileSnapshot(`./fixtures/terminal/${name}.txt`)
+  })
+
+  it('keeps a fixed problem apart from an open one', () => {
+    const text = renderTerminalReview(terminalStates['still-open']!)
+    expect(text).toContain('could not tell if this is gone.\n\nFixed: Anyone who can push')
+  })
+
+  it.each([40, 60, 200])('fits a window of %i columns', (width) => {
+    for (const state of Object.values(terminalStates)) {
+      for (const line of renderTerminalReview({ ...state, width }).split('\n')) {
+        // A path or a link stays whole, so a person can copy it.
+        if (line.trim().includes(' ') && !/^\s*(?:\d+\. )?\S[^\s/]*\/\S+$/.test(line))
+          expect(line.length).toBeLessThanOrEqual(Math.min(width, 76) + 1)
+      }
+    }
+  })
+
+  it('shows when it cut a line of code', () => {
+    const input = terminalStates['one-problem']!
+    expect(renderTerminalReview({ ...input, width: 40 })).toContain('\n    rows.forEach(async row => write(row…\n')
+    expect(renderTerminalReview(input)).toContain('\n    rows.forEach(async row => write(row))\n')
   })
 
   it('cannot be tricked into moving the cursor or hiding text', () => {

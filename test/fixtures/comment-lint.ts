@@ -46,7 +46,7 @@ export function lintReviewText(raw: string, kind: 'comment' | 'terminal'): strin
   const limit = 60 + problems * 45
   if (countWords(text) > limit)
     faults.push(`${countWords(text)} words, limit ${limit}`)
-  if (first.startsWith('⚪') && !first.includes('Reviewing now') && !text.includes('will not block your merge'))
+  if (first.startsWith('⚪') && !first.includes('Reviewing now') && !/will not block your merge|check fails until a review finishes/.test(text))
     faults.push('does not say whether it blocks the merge')
   return faults
 }

@@ -52,6 +52,8 @@ export interface ReviewLabel {
   policyUrl?: string
   /** The link and mark after "by". Empty for a paid key. */
   brand: string
+  /** The words of a key holder. */
+  footer?: string
 }
 
 const MAX_STILL_THERE = 5
@@ -172,15 +174,16 @@ function problemBlock(report: ReviewReport, finding: ReportedFinding, index: num
     `${numbered ? `${index + 1}. ` : ''}**${sentence(finding.summary)}**`,
     `${indent}${escapeBlockStart(brief(finding.proof))}${location(report, finding)}`,
     finding.fix && `${indent}**Fix:** ${brief(finding.fix)}`,
-    finding.unconfirmed && `${indent}The reviewer could not tell if this is fixed.`,
+    finding.unconfirmed && `${indent}The reviewer could not tell if this is gone.`,
   ].filter(Boolean).join('  \n')
 }
 
-export function renderReviewLabel({ agent, runUrl, policyUrl, brand }: ReviewLabel): string {
+export function renderReviewLabel({ agent, runUrl, policyUrl, brand, footer }: ReviewLabel): string {
   return `<sub>${[
     `Automated review${brand ? ` by ${brand}` : ''}${agent ? ` with ${agent}` : ''}`,
     runUrl && `[logs](${runUrl})`,
     policyUrl && `[AI policy](${policyUrl})`,
+    footer,
   ].filter(Boolean).join(' · ')}</sub>`
 }
 
@@ -245,38 +248,55 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   return text
 }
 
-export type NotReviewed
-  = | { state: 'reviewing', files?: number }
-    | { state: 'waiting' }
-    | { state: 'limit', plan?: string, resets?: string }
-    | { state: 'failed' }
+export interface NotReviewed {
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'limit' | 'failed'
+  repository?: string
+  headSha?: string
+  runUrl?: string
+  /** Changed files, while a review runs. */
+  files?: number
+  /** Whose plan reached its limit, and when it resets. */
+  plan?: string
+  resets?: string
+  /** The review check failed, so it can hold the merge. The text must never deny that. */
+  blocks?: boolean
+  /** Nobody could confirm that GitHub will not merge this commit by itself. */
+  autoMergeMayBeOn?: boolean
+}
 
 /** Grey is about us, never about the code. It always names the cause, the effect and one action. */
-export function renderNotReviewed(input: NotReviewed & { repository?: string, headSha?: string, runUrl?: string }, label: string): string {
+export function renderNotReviewed(input: NotReviewed, label: string): string {
+  const { state, files, plan, resets, runUrl } = input
   const commit = commitLink(input.repository, input.headSha)
-  const again = (text: string) => input.runUrl ? `[${text}](${input.runUrl})` : text
+  const again = (text: string) => runUrl ? `[${text}](${runUrl})` : text
   const forCommit = commit ? `To get a review of ${commit}, ` : 'To get a review, '
+  const effect = [
+    input.blocks ? 'The review check fails until a review finishes.' : 'This review will not block your merge.',
+    input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
+  ].filter(Boolean).join(' ')
   const lines = {
-    reviewing: () => [
+    reviewing: [
       'Reviewing now.',
-      `${input.state === 'reviewing' && input.files ? `Reading ${plural(input.files, 'changed file')}` : 'Reading the change'}${commit ? ` at ${commit}` : ''}. This comment updates when the review ends.`,
+      `${files ? `Reading ${plural(files, 'changed file')}` : 'Reading the change'}${commit ? ` at ${commit}` : ''}. This comment updates when the review ends.`,
     ],
-    waiting: () => [
+    waiting: [
       'Not reviewed yet. The machine that runs reviews here is offline.',
-      'This review will not block your merge.',
+      effect,
       `${forCommit}start Pulldemon on that machine. Then ${again('run it again')}.`,
     ],
-    limit: () => [
-      `Not reviewed. The ${input.state === 'limit' && input.plan ? `${input.plan} plan` : 'plan'} that runs reviews here reached its limit.`,
-      `${input.state === 'limit' && input.resets ? `The limit resets on ${input.resets}.` : 'Pulldemon does not know when it resets.'} This review will not block your merge.`,
+    busy: ['Not reviewed yet. The machine that runs reviews here is busy.', effect, `${forCommit}${again('run it again')} later.`],
+    paused: ['Not reviewed yet. Reviews are paused here.', effect, `${forCommit}turn reviews on. Then ${again('run it again')}.`],
+    limit: [
+      `Not reviewed. The ${plan ? `${plan} plan` : 'plan'} that runs reviews here reached its limit.`,
+      `${resets ? `The limit resets on ${resets}.` : 'Pulldemon does not know when it resets.'} ${effect}`,
       `${forCommit}${again('run it again')} after the reset.`,
     ],
-    failed: () => [
+    failed: [
       'Not reviewed. The review stopped before it finished.',
-      'This is a fault in the review, not in your code. This review will not block your merge.',
-      `${again('Run it again')}.${input.runUrl ? ` If it stops again, the [logs](${input.runUrl}) show the cause.` : ''}`,
+      `This is a fault in the review, not in your code. ${effect}`,
+      `${again('Run it again')}.${runUrl ? ` If it stops again, the [logs](${runUrl}) show the cause.` : ''}`,
     ],
-  }[input.state]()
+  }[state]
   return [`⚪ **${lines[0]}**`, ...lines.slice(1), label].join('\n\n')
 }
 

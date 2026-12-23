@@ -579,6 +579,12 @@ export async function watchJobStream(options: {
   })
 }
 
+/** Colour and width only for a person at a real terminal. A log or a pipe gets plain text. */
+function terminalWindow(env: NodeJS.ProcessEnv): { color?: boolean, width?: number } {
+  const { isTTY, columns } = process.stdout
+  return isTTY ? { color: !env.NO_COLOR && env.TERM !== 'dumb', ...(columns ? { width: columns } : {}) } : {}
+}
+
 export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? process.env
   const cwd = deps.cwd ?? process.cwd()
@@ -1019,7 +1025,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
-      const reviewRes = await runLocalReview({
+      const { result: reviewRes, stoppedBy } = await runUntilStopped(stderr, signal => runLocalReview({
+        signal,
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1035,7 +1042,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      })
+      }))
+      if (reviewRes._tag === 'Err' && stoppedBy) {
+        stderr('Stopped.\n')
+        return STOP_EXIT_CODES[stoppedBy]
+      }
       if (reviewRes._tag === 'Err')
         return emitError(reviewRes.error, command.json)
       if (reviewRes.value.licenseWarning)
@@ -1049,11 +1060,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (command.json)
         stdout(`${JSON.stringify({ ...reviewRes.value, ...(nextStep ? { nextStep } : {}) })}\n`)
       else
-        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value)}${nextStep ? `\n${formatNextStep(nextStep)}` : ''}`)
-      if (reviewRes.value.postError) {
+        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value, terminalWindow(env))}${nextStep ? `\n${formatNextStep(nextStep)}` : ''}`)
+      if (reviewRes.value.postError)
         stderr(`The review was not posted. ${reviewRes.value.postError}\n`)
+      // A review that finished before the stop still prints. The exit code still says that it was stopped.
+      if (stoppedBy)
+        return STOP_EXIT_CODES[stoppedBy]
+      if (reviewRes.value.postError)
         return 1
-      }
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
     }
 
@@ -2049,6 +2063,34 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
       return 0
     }
+  }
+}
+
+const STOP_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const
+type StopSignal = keyof typeof STOP_EXIT_CODES
+
+/** Lets a review delete its files before the program ends. A second signal ends the program at once. */
+async function runUntilStopped<T>(
+  stderr: (text: string) => void,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<{ result: T, stoppedBy?: StopSignal }> {
+  const controller = new AbortController()
+  let stoppedBy: StopSignal | undefined
+  const signals = Object.keys(STOP_EXIT_CODES) as StopSignal[]
+  const stopListening = () => signals.forEach(name => process.off(name, stop))
+  const stop = (name: StopSignal) => {
+    stopListening()
+    stoppedBy = name
+    stderr('Stopping the review.\n')
+    controller.abort()
+  }
+  signals.forEach(name => process.on(name, stop))
+  try {
+    const result = await run(controller.signal)
+    return { result, ...(stoppedBy ? { stoppedBy } : {}) }
+  }
+  finally {
+    stopListening()
   }
 }
 

@@ -6,7 +6,11 @@ import { findingFingerprint } from '../review-format.ts'
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 
 /** A finding with the id from the first time we raised it. */
-export type OpenFinding = ReviewFindingProposal & { id: string }
+export type OpenFinding = ReviewFindingProposal & {
+  id: string
+  /** It stays open because the reviewer could not tell. */
+  unconfirmed?: boolean
+}
 
 export interface SettledReview {
   open: OpenFinding[]
@@ -72,7 +76,7 @@ export function settleProblems(input: {
       closed.push({ ...problem, state: 'fixed', ...(input.headSha ? { commit: input.headSha } : {}) })
     // Doubt keeps a blocking problem open. An optional note may rest.
     else if (answer === 'still there' || (answer !== undefined && isBlockingFinding(problem)))
-      open.push(asFinding(problem, check?.line))
+      open.push({ ...asFinding(problem, check?.line), ...(answer === 'still there' ? {} : { unconfirmed: true }) })
     else
       closed.push({ ...problem, state: answer === undefined ? 'not checked' : 'not raised' })
   }
@@ -97,12 +101,23 @@ export function openProblems(review: ReviewResult | undefined, dismissed: Readon
   return (review?.problems ?? []).filter(problem => problem.state !== 'fixed' && !dismissed.has(problem.id))
 }
 
+/** What the reviewer gets to know about an earlier problem. */
+export function priorFindingContext(problem: StoredProblem) {
+  return {
+    fingerprint: problem.id,
+    ...(problem.path ? { path: problem.path } : {}),
+    ...(problem.line !== undefined ? { line: problem.line } : {}),
+    summary: problem.summary,
+    ...(problem.why ? { proof: problem.why } : {}),
+  }
+}
+
 /** Adds the earlier problems that are still open, so the merge rules see them too. */
 export function withOpenProblems(review: Review, before: readonly StoredProblem[]): Review {
   if (!review.findings || !review.priorChecks)
     return review
   const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks })
-  return { ...review, findings: open.map(({ id: _id, ...finding }) => finding) }
+  return { ...review, findings: open.map(({ id: _id, unconfirmed: _unconfirmed, ...finding }) => finding) }
 }
 
 /** Asks the reviewer about each earlier problem. The answers come back in `priorChecks`. */

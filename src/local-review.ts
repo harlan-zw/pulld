@@ -1,5 +1,7 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
 import type { CommitSource } from './commit-download.ts'
+import type { ReviewOutcome, ReviewReport } from './core/render.ts'
+import type { TerminalReview } from './core/terminal.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { ReviewBranding } from './license.ts'
@@ -20,6 +22,7 @@ import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
+import type { TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
@@ -32,6 +35,10 @@ import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
+import { agentName, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
+import { buildReviewReport } from './core/report.ts'
+import { openProblems, PRIOR_CHECK_INSTRUCTION, priorFindingContext, settleProblems } from './core/settle.ts'
+import { renderTerminalReview } from './core/terminal.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
@@ -47,25 +54,25 @@ import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
   resolvePullRequestValue,
-  sanitizeConfidence,
-  sortReviewFindings,
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
-import { publishReviewComment } from './pull-request-comment.ts'
+import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
+import { publishReviewComment, readReviewComment } from './pull-request-comment.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
-  cleanFindingSummary,
-  formatAttributionFooter,
+  canonicalReview,
+  GITHUB_BODY_LIMIT,
   isListedFollowUpFinding,
+  labelBrand,
+  labelFooter,
   patchReleaseReviewFlag,
-  plural,
-  renderCanonicalReviewComment,
+  readFinishedReview,
 } from './review-format.ts'
-import { prepareJobSandbox } from './sandbox.ts'
+import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
-import { buildStrippedSnapshot, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -91,8 +98,11 @@ const PROVIDER_NAMES: Record<ConcreteAgentBackend, string> = {
   http: 'your HTTP provider',
 }
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
-const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
-const ROOT_TRUSTED_RULE_SET = new Set<string>(TRUSTED_RULE_FILES)
+const TOO_LARGE = 'It was too large to read in full'
+const HOLDS_SECRETS = 'Files that can hold secrets were left out'
+
+/** Rules that the review reads from the base commit, most useful first. Every other instruction file is left out. */
+const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const satisfies readonly (typeof TRUSTED_REPO_RULE_FILES)[number][]
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -281,6 +291,11 @@ export interface LocalReviewResult extends ReviewBranding {
   model?: string
   ciStatus?: CiEvidenceStatus
   verdict: 'ready' | 'review' | 'blocked' | 'dismiss' | 'no_changes'
+  /** What a person has to do: nothing, read or check something, fix problems, or read the rest. */
+  outcome?: ReviewOutcome
+  /** The facts behind the text. */
+  report?: ReviewReport
+  noTest?: boolean
   riskFlag?: ReviewRiskFlag
   summary: string
   worth?: number
@@ -497,11 +512,12 @@ interface LocalExecResult {
 export async function defaultLocalExec(
   command: string,
   args: readonly string[],
-  options: { input?: string, cwd?: string } = {},
+  options: { input?: string, cwd?: string, signal?: AbortSignal } = {},
 ): Promise<LocalExecResult> {
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -1090,9 +1106,10 @@ interface CommitFile {
 }
 
 // Read raw blobs in bounded batches. A checkout could run Git filters or change bytes.
-async function writeCommitFiles(source: CommitSource, stagingDir: string, files: CommitFile[]) {
+async function writeCommitFiles(source: CommitSource, stagingDir: string, files: CommitFile[], signal?: AbortSignal) {
   const batch = execFileAsync('git', ['cat-file', '--batch'], {
     ...source,
+    ...(signal ? { signal } : {}),
     encoding: 'buffer',
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 10 * 1024 * 1024,
@@ -1115,14 +1132,14 @@ async function writeCommitFiles(source: CommitSource, stagingDir: string, files:
   }
 }
 
-async function stageCommit(source: CommitSource, stagingDir: string, sha: string) {
+async function listCommitFiles(source: CommitSource, sha: string, signal?: AbortSignal): Promise<CommitFile[]> {
   const { stdout } = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', sha], {
     ...source,
+    ...(signal ? { signal } : {}),
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 32 * 1024 * 1024,
   })
   const files: CommitFile[] = []
-  let bytes = 0
   for (const entry of stdout.split('\0')) {
     const match = /^100(?:644|755) blob ([\da-f]{40}) +(\d+)\t(.+)$/s.exec(entry)
     if (!match)
@@ -1132,19 +1149,57 @@ async function stageCommit(source: CommitSource, stagingDir: string, sha: string
     if (!oid || !path || size > MAX_SNAPSHOT_FILE_BYTES || path.includes('\\') || path.includes('\uFFFD')
       || path.split('/').some(part => !part || part === '.' || part === '..')
       || isStrippedSnapshotPath(path) || isSensitiveCredentialPath(path)
-      || isRepoPulldConfigPath(path) || ROOT_TRUSTED_RULE_SET.has(path)) {
+      || isRepoPulldConfigPath(path) || isReviewInstructionPath(path)) {
       continue
     }
     files.push({ path, oid, size })
-    bytes += size
-    if (bytes >= 8 * 1024 * 1024 || files.length >= 1024) {
-      await writeCommitFiles(source, stagingDir, files)
-      files.length = 0
-      bytes = 0
-    }
   }
-  if (files.length)
-    await writeCommitFiles(source, stagingDir, files)
+  return files
+}
+
+/** Says why the sandbox would refuse these files. Many small paths can share one large content, so it counts each path. */
+function findSizeProblem(files: readonly CommitFile[]): string | undefined {
+  const folders = new Set<string>()
+  let bytes = 0
+  for (const { path, size } of files) {
+    bytes += size
+    if (bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES)
+      return `The files of the repository are over ${MAX_SNAPSHOT_UNCOMPRESSED_BYTES / 1024 / 1024} MB.`
+    // Stops at the limit, because deep paths could hold millions of folders.
+    for (let folder = posix.dirname(path); folder !== '.' && !folders.has(folder); folder = posix.dirname(folder)) {
+      if (folders.add(folder).size + files.length > MAX_SNAPSHOT_ENTRIES)
+        break
+    }
+    if (folders.size + files.length > MAX_SNAPSHOT_ENTRIES)
+      return `The repository has over ${MAX_SNAPSHOT_ENTRIES.toLocaleString('en-US')} files and folders.`
+  }
+  return undefined
+}
+
+/** Writes the files of one commit. It checks their number and size first, so a hostile commit cannot fill the disk. */
+async function stageCommit(source: CommitSource, stagingDir: string, sha: string, signal?: AbortSignal): Promise<Result<void, TaskFailure>> {
+  const unreadable = err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' })
+  const files = await listCommitFiles(source, sha, signal).catch(() => undefined)
+  if (!files)
+    return unreadable
+  const problem = findSizeProblem(files)
+  if (problem)
+    return err({ _tag: 'Capacity', message: problem })
+
+  let batch: CommitFile[] = []
+  let bytes = 0
+  for (const [index, file] of files.entries()) {
+    batch.push(file)
+    bytes += file.size
+    if (bytes < 8 * 1024 * 1024 && batch.length < 1024 && index < files.length - 1)
+      continue
+    const written = await writeCommitFiles(source, stagingDir, batch, signal).then(() => true, () => false)
+    if (!written)
+      return unreadable
+    batch = []
+    bytes = 0
+  }
+  return ok(undefined)
 }
 
 /** Stages the files of a pull request. Reads them from the checkout when they are there, and downloads them otherwise. */
@@ -1161,8 +1216,7 @@ async function stagePullRequestCommit(input: {
   const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, ...(signal ? { signal } : {}) })
   if (source._tag === 'Err')
     return source
-  return stageCommit(source.value, stagingDir, sha).then(ok, () =>
-    err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' }))
+  return stageCommit(source.value, stagingDir, sha, signal)
 }
 
 /**
@@ -1196,7 +1250,7 @@ async function stageTrackedLocalWorkspace(options: {
     if (segments.some(seg => seg === '' || seg === '.' || seg === '..' || seg === '.git'))
       continue
     // Never stage working-tree copies of repo policy or root rule files; base-pinned copies are written below.
-    if (isRepoPulldConfigPath(relPath) || ROOT_TRUSTED_RULE_SET.has(relPath))
+    if (isRepoPulldConfigPath(relPath) || isReviewInstructionPath(relPath))
       continue
     if (isSensitiveCredentialPath(relPath) || isStrippedSnapshotPath(relPath))
       continue
@@ -1215,6 +1269,12 @@ async function stageTrackedLocalWorkspace(options: {
     await copyFile(realFilePath, destPath)
   }
   return ok(undefined)
+}
+
+async function isArchiveRefused(folder: string, archive: Buffer): Promise<boolean> {
+  const path = join(folder, 'check.tar.gz')
+  await writeFile(path, archive)
+  return (await inspectTarArchiveSafety(path))._tag === 'Err'
 }
 
 async function packMinimalStrippedArchive(input: {
@@ -1276,7 +1336,7 @@ function buildLocalReviewPrompt(input: {
     '- "event": "APPROVE" | "COMMENT" | "REQUEST_CHANGES"',
     '- "worth": 0..5, "value": 0..100, "visionFit": "Aligned" | "Reconsider" | "Misaligned", "scopeFit": "Focused" | "BatchedFollowUp" | "ScopeCreep" | "WrongPremise"',
     '- "findings": array of { summary, proof, fix?, severity: "critical"|"high"|"medium"|"low", confidence: 0..100, path?, line?, suggestion? }',
-    '- "body": concise 1-2 sentence summary (empty string if clean)',
+    '- "body": one or two short plain sentences that say what the change does. Never put the result, a finding or a score there',
     'Report only concrete, diff-verified defects. Do not fabricate issues.',
   ]
 
@@ -1312,116 +1372,26 @@ function buildLocalReviewPrompt(input: {
 }
 
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
-export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
+/** The text for a person in a terminal. `window` holds what the terminal can show. */
+export function formatLocalReviewTerminalOutput(result: LocalReviewResult, window: Partial<Pick<TerminalReview, 'color' | 'width'>> = {}): string {
   if (result.status === 'no_changes') {
     return result.targetLabel === `${result.baseRef}..HEAD`
       ? `No changes to review. This branch adds nothing to ${result.baseRef}, and you have no uncommitted edits.\n`
       : `No changes to review (${result.targetLabel}).\n`
   }
 
-  const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
-    ready: 'Ready',
-    review: result.riskFlag?.kind === 'delicate' ? 'Delicate' : 'Review',
-    blocked: 'Blocked',
-    dismiss: 'Dismissal recommended',
-    no_changes: 'No changes',
-  }
-
-  const metrics: string[] = []
-  if (result.value !== undefined)
-    metrics.push(`W/V=${result.value}`)
-  else if (result.worth !== undefined)
-    metrics.push(`W=${result.worth}/5`)
-  if (result.findings.length > 0) {
-    const topConfidence = Math.max(...result.findings.map(f => sanitizeConfidence(f.confidence)))
-    metrics.push(`C=${topConfidence}%`)
-  }
-  if (result.easeFloor !== undefined)
-    metrics.push(`E=${result.easeFloor}/5`)
-  if (result.risk)
-    metrics.push(`risk=${result.risk}`)
-  if (result.ciStatus)
-    metrics.push(`ci=${result.ciStatus}`)
-
-  const lines: string[] = [
-    `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
-    `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
-  ]
-
-  if (result.reviewContext)
-    lines.push('Review context', ...result.reviewContext)
-  else if (result.context === 'commit')
-    lines.push(`Files from ${result.headSha?.slice(0, 7)}. Local edits excluded.`)
-  else if (result.context === 'working_tree')
-    lines.push('Tracked working tree files included.')
-  else if (result.context === 'diff_only')
-    lines.push('Diff and rules only. No repository files included.')
-
-  if (result.riskFlag?.reason && result.verdict === 'review')
-    lines.push(`Needs human review: ${result.riskFlag.reason}`)
-
-  if (result.summary)
-    lines.push('', result.summary)
-
-  const blocking = sortReviewFindings(
-    result.findings.filter(isBlockingFinding).map(f => ({
-      finding: f,
-      severity: f.severity,
-      confidence: f.confidence,
-      path: f.path ?? '',
-      line: f.line ?? 0,
-    })),
-  ).map(entry => entry.finding)
-
-  const followUps = sortReviewFindings(
-    result.findings.filter(isListedFollowUpFinding).map(f => ({
-      finding: f,
-      severity: f.severity,
-      confidence: f.confidence,
-      path: f.path ?? '',
-      line: f.line ?? 0,
-    })),
-  ).map(entry => entry.finding)
-
-  if (blocking.length > 0) {
-    lines.push('', `Blocking findings (${blocking.length}):`)
-    for (let i = 0; i < blocking.length; i++) {
-      const f = blocking[i]!
-      const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  ${i + 1}. [${f.severity} ${sanitizeConfidence(f.confidence)}%] ${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
-      if (f.fix)
-        lines.push(`     Fix: ${f.fix.trim()}`)
-      else if (f.proof)
-        lines.push(`     Proof: ${f.proof.trim()}`)
-    }
-  }
-  else if (result.verdict === 'ready') {
-    lines.push('', 'No blocking findings.')
-  }
-
-  if (followUps.length > 0) {
-    lines.push('', `Follow-ups (${plural(followUps.length, 'note')}):`)
-    for (const f of followUps) {
-      const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  - [${f.severity} ${sanitizeConfidence(f.confidence)}%] ${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
-    }
-  }
-
-  if (result.postedUrl)
-    lines.push('', `${result.postAction === 'updated' ? 'Updated' : 'Posted'} review comment: ${result.postedUrl}`)
-
-  const attribution = formatAttributionFooter(options)
-  if (attribution) {
-    const plainAttribution = options.hideBranding && options.reviewBrand
-      ? `Reviewed locally via ${options.reviewBrand.name} · ${options.reviewBrand.url}`
-      : options.customFooter
-        ? attribution.replace(/<[^>]+>/g, '').trim()
-        : 'Reviewed locally via Pulldemon · https://pulld.dev'
-    if (plainAttribution)
-      lines.push('', plainAttribution)
-  }
-
-  return `${lines.join('\n')}\n`
+  if (!result.report)
+    return ''
+  return renderTerminalReview({
+    report: result.report,
+    target: result.prNumber !== undefined
+      ? { kind: 'pull request', number: result.prNumber }
+      : result.targetLabel === 'working tree' ? { kind: 'edits' } : { kind: 'branch', base: result.baseRef ?? result.targetLabel },
+    ...(result.noTest ? { noTest: true } : {}),
+    ...(result.hideBranding ? { footer: result.reviewBrand ? `${result.reviewBrand.name} ${result.reviewBrand.url}` : labelFooter(result) } : {}),
+    ...(result.postedUrl ? { posted: { url: result.postedUrl, updated: result.postAction === 'updated' } } : {}),
+    ...window,
+  })
 }
 
 /**
@@ -1433,7 +1403,10 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
 export async function runLocalReview(options: LocalReviewOptions = {}): Promise<Result<LocalReviewResult, TaskFailure>> {
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
-  const execFn = options.exec ?? defaultLocalExec
+  const { signal } = options
+  const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
+    defaultLocalExec(command, args, { ...execOptions, ...(signal ? { signal } : {}) }))
+  const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
   const repoRoot = await resolveGitRepoRoot(execFn, initialCwd)
   const cwd = repoRoot ?? initialCwd
 
@@ -1461,6 +1434,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let files: PullRequestFile[] = []
   let hasBinaryFiles = false
   let changeDataIncompleteReason: string | undefined
+  let partial: ReviewReport['partial']
+  /** `cause` is for a person. `detail` is for the merge rules and the log. */
+  const markIncomplete = (cause: string, detail: string, omittedFiles?: readonly string[]) => {
+    changeDataIncompleteReason ??= detail
+    partial ??= { reason: cause, ...(omittedFiles ? { omittedFiles } : {}) }
+  }
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
@@ -1606,7 +1585,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
 
     if (isOutputTruncated(compareJsonRes.value) || isOutputTruncated(compareDiffRes.value))
-      changeDataIncompleteReason = `PR #${prNumber} diff or metadata output was truncated before review.`
+      markIncomplete(TOO_LARGE, `PR #${prNumber} diff or metadata output was truncated before review.`)
 
     let compareObj: Record<string, unknown> | null = null
     if (!isOutputTruncated(compareJsonRes.value)) {
@@ -1628,7 +1607,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       if (paged.rawFiles.length > rawFiles.length)
         rawFiles = paged.rawFiles
       if (!paged.complete)
-        changeDataIncompleteReason ??= paged.reason ?? `PR #${prNumber} file list is incomplete.`
+        markIncomplete('GitHub did not send every changed file', paged.reason ?? `PR #${prNumber} file list is incomplete.`)
     }
 
     files = mapGitHubPullRequestFiles(rawFiles)
@@ -1743,7 +1722,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     files = collected.value.files
     hasBinaryFiles = collected.value.hasBinaryFiles
     if (collected.value.truncated)
-      changeDataIncompleteReason = 'Local git diff output was truncated before review.'
+      markIncomplete(TOO_LARGE, 'Local git diff output was truncated before review.')
 
     // If committed branch diff is empty, inspect unstaged + staged working tree diff against HEAD.
     if (diffText.trim().length === 0 && !isExplicitRange) {
@@ -1756,7 +1735,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         files = wtCollected.value.files
         hasBinaryFiles = wtCollected.value.hasBinaryFiles
         if (wtCollected.value.truncated)
-          changeDataIncompleteReason = 'Working tree git diff output was truncated before review.'
+          markIncomplete(TOO_LARGE, 'Working tree git diff output was truncated before review.')
         if (headSha && COMMIT_SHA_40_PATTERN.test(headSha))
           baseSha = headSha
         targetLabel = 'working tree'
@@ -1879,7 +1858,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
   if (credentialTouchedPaths.size > 0) {
     const omittedList = [...credentialTouchedPaths]
-    changeDataIncompleteReason ??= `Credential filtering omitted ${omittedList.length} changed ${omittedList.length === 1 ? 'file' : 'files'} from review (${omittedList.slice(0, 3).join(', ')}).`
+    markIncomplete(HOLDS_SECRETS, `Credential filtering omitted ${omittedList.length} changed ${omittedList.length === 1 ? 'file' : 'files'} from review (${omittedList.slice(0, 3).join(', ')}).`, omittedList)
   }
 
   const safeDiffText = unstrippedCredentialDetected && sanitizedDiff.trim().length > 0
@@ -1896,7 +1875,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }))
 
   if (safeDiffText.length > MAX_DIFF_CHARS)
-    changeDataIncompleteReason ??= `Diff exceeds the ${MAX_DIFF_CHARS}-character review limit.`
+    markIncomplete(TOO_LARGE, `Diff exceeds the ${MAX_DIFF_CHARS}-character review limit.`)
 
   const effectiveClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
     ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
@@ -1934,6 +1913,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
   const selectedDriver = selection.value
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
+  // Our own comment on the pull request is the only memory. Without it, a review still runs.
+  const readBefore = prNumber !== undefined && repository && !signal?.aborted
+    ? await readReviewComment({ exec: execFn, cwd, repository, ...(githubHostname ? { hostname: githubHostname } : {}), prNumber })
+    : ok(undefined)
+  const commentBefore = readBefore._tag === 'Ok' ? readBefore.value : undefined
+  const toCheck = openProblems(readFinishedReview(commentBefore ?? ''))
+
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
     prNumber: driverPrNumber,
@@ -1946,7 +1932,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     floor,
     rules: safeRules,
     files,
-  })
+  }) + (toCheck.length > 0 ? `\n\nUse the exact summary from priorFindings in \`.pulld-context.json\` for any finding that is still open.\n${PRIOR_CHECK_INSTRUCTION}` : '')
 
   const effectiveModel = model ?? profile.models[selectedDriver.id]
   const repoParts = repository?.split('/') ?? ['local', 'workspace']
@@ -1981,6 +1967,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(omittedPaths.length > 0 ? { omittedCredentialFiles: omittedPaths } : {}),
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
+    ...(toCheck.length > 0 ? { priorFindings: toCheck.map(priorFindingContext) } : {}),
   }
 
   let snapshotArchive: Buffer | undefined
@@ -1995,9 +1982,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const staged = pullRequestUrl && headSha
         ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, signal: options.signal })
         : workspaceCommit
-          ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit).then(ok, () =>
-              err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' }))
+          ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit, options.signal)
           : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      if (signal?.aborted)
+        return stopped
       if (staged._tag === 'Ok') {
         for (const rule of safeRules)
           await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
@@ -2006,20 +1994,24 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           contextJson,
           extraFiles: { '.pulld-diff.patch': safeDiffText },
         })
-        if (builtSnapshot._tag === 'Ok') {
+        // The sandbox checks each archive. Ask it now, because a refusal there would end the review.
+        const refused = builtSnapshot._tag === 'Ok' && await isArchiveRefused(trackedTempRoot, builtSnapshot.value.archive)
+        if (builtSnapshot._tag === 'Ok' && !refused) {
           const touchedSet = new Set(touchedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
           const strippedChangedCreds = builtSnapshot.value.strippedFiles.filter(
             p => touchedSet.has(p) && isSensitiveCredentialPath(p),
           )
           if (strippedChangedCreds.length > 0) {
-            changeDataIncompleteReason ??= `Credential filtering omitted ${strippedChangedCreds.length} changed ${strippedChangedCreds.length === 1 ? 'file' : 'files'} from review (${strippedChangedCreds.slice(0, 3).join(', ')}).`
+            markIncomplete(HOLDS_SECRETS, `Credential filtering omitted ${strippedChangedCreds.length} changed ${strippedChangedCreds.length === 1 ? 'file' : 'files'} from review (${strippedChangedCreds.slice(0, 3).join(', ')}).`, strippedChangedCreds)
           }
           strippedEntries = builtSnapshot.value.strippedFiles.length
           snapshotArchive = builtSnapshot.value.archive
           context = workspaceCommit || !isLocalBranchReview ? 'commit' : 'working_tree'
         }
         else {
-          missingFilesReason = 'Could not pack the repository files.'
+          missingFilesReason = builtSnapshot._tag === 'Err' && builtSnapshot.error._tag === 'Capacity'
+            ? `The files of the repository are over ${MAX_SNAPSHOT_BYTES / 1024 / 1024} MB when packed.`
+            : 'The files of the repository do not fit in the sandbox.'
         }
       }
       else {
@@ -2029,10 +2021,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     finally {
       // A stopped download can still write for a moment.
       await rm(trackedTempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
-        options.onLog?.(`Could not delete the temporary copy at ${trackedTempRoot}.`)
+        warnings.push(`Could not delete the temporary copy of the repository at ${trackedTempRoot}.`)
       })
     }
   }
+  if (signal?.aborted)
+    return stopped
   if (missingFilesReason)
     warnings.push(`${DIFF_ONLY_REASON} ${missingFilesReason}`)
   if (!snapshotArchive) {
@@ -2059,6 +2053,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
+      if (signal?.aborted)
+        return stopped
       const prepared = await prepareJobSandbox({
         job,
         profile: { ...profile, mcps: {}, repoMcps: {} },
@@ -2155,6 +2151,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
 
+  // A person who stopped the review does not want its comment.
+  if (signal?.aborted)
+    return stopped
+
   const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
@@ -2171,6 +2171,18 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         effectiveEvent = 'REQUEST_CHANGES'
     }
   }
+
+  const raised = findings
+  const settle = (comment: string | undefined) => settleProblems({
+    before: readFinishedReview(comment ?? '')?.problems ?? [],
+    raised,
+    // A question without an answer is not a yes. Without a question, nobody looked.
+    checks: toCheck.length > 0 ? scrubbedProposal.priorChecks ?? [] : undefined,
+    ...(headSha ? { headSha } : {}),
+    partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
+  })
+  // Earlier problems that are still open count for the result, like new ones.
+  findings = [...raised, ...settle(commentBefore).open.slice(raised.length)]
 
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
@@ -2234,8 +2246,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const changesRequested = effectiveEvent === 'REQUEST_CHANGES'
 
   // Refresh live PR commit binding and CI requirements right before reporting Ready (and before --post).
+  // `movedReason` says that this review no longer describes the pull request exactly.
+  let movedReason: string | undefined
   let stalePrReason: string | undefined
-  let postError: string | undefined
   const hasNonCiBlocker = isHardReject
     || blockingCount > 0
     || changesRequested
@@ -2253,21 +2266,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
     const verifyPrRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
-    if (verifyPrRes._tag === 'Err') {
-      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
-    }
-    else if (verifyPrRes.value.exitCode !== 0) {
-      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
-    }
-    else {
+    movedReason = `Could not check PR #${prNumber} again after the review.`
+    if (verifyPrRes._tag === 'Ok' && verifyPrRes.value.exitCode === 0) {
       let livePrObj: Record<string, unknown> | null = null
       try {
         livePrObj = githubObject(JSON.parse(verifyPrRes.value.stdout))
       }
       catch {
-        stalePrReason = `Live PR #${prNumber} refresh returned invalid JSON.`
+        // `movedReason` already says that the check failed.
       }
       if (livePrObj) {
+        movedReason = undefined
         const liveHeadSha = typeof githubObject(livePrObj.head)?.sha === 'string'
           ? String(githubObject(livePrObj.head)?.sha).trim()
           : ''
@@ -2286,20 +2295,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           && livePrObj.mergeable_state.trim().toLowerCase() === 'dirty'
 
         if (livePrObj.state !== 'open') {
-          stalePrReason = `PR #${prNumber} is no longer open.`
+          movedReason = `PR #${prNumber} is no longer open.`
         }
         else if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
-          stalePrReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
+          movedReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
         }
         else if (baseRef && liveBaseRef && liveBaseRef !== baseRef) {
-          stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
-          postError = `Pull request #${prNumber} now targets ${liveBaseRef}. This review compared it with ${baseRef}. To review it again, run npx pulldemon review --pr ${prNumber} --post`
+          movedReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
         }
         else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
-          stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
+          movedReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
         }
         else if (mergeCommitSha && liveMergeSha?.toLowerCase() !== mergeCommitSha.toLowerCase()) {
-          stalePrReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
+          movedReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
         }
         else {
           if (liveDraft || prDraft)
@@ -2312,6 +2320,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
   }
+  stalePrReason ??= movedReason
 
   const assessment = assessPullRequest({
     changesRequested,
@@ -2429,6 +2438,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ? 'review'
         : 'ready'
 
+  // Another reason can hold the headline, so a posted review also says this in its text.
   const resolvedLicense = resolvePulldLicense({
     ...(effectiveEnvLicenseKey ? { envKey: effectiveEnvLicenseKey } : {}),
     ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
@@ -2450,42 +2460,59 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(strippedEntries ? [`Snapshot entries omitted · ${strippedEntries}`] : []),
     ],
   })
-  const rawRenderedMarkdown = renderCanonicalReviewComment({
-    reviewContext: inputs,
-    ...(repository ? { repository } : {}),
-    ...(headSha ? { headSha } : {}),
-    ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
-    ...(baseRef ? { baseRef } : {}),
-    prNumber: driverPrNumber,
-    findings,
-    ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
-    ...(resolvedValue ? { value: resolvedValue.value } : {}),
-    ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
-    ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
-    ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
-    ...(changesRequested ? { changesRequested: true } : {}),
-    ...(riskFlag ? { riskFlag } : {}),
-    ...(summaryNote ? { summaryNote } : {}),
-    backend: selectedDriver.id,
-    ...(effectiveModel ? { model: effectiveModel } : {}),
-    ...reviewBranding(resolvedLicense),
-    showControls: false,
-    scoreBreakdown: {
+  const unread: ReviewReport['partial'] = partial
+    ?? (securityPassIncompleteReason
+      ? { reason: 'The security check did not finish' }
+      : enforceIncompleteReason ? { reason: 'The reviewer left out an answer that this repository requires' } : undefined)
+  const agent = agentName(selectedDriver.id, effectiveModel)
+  const branding = reviewBranding(resolvedLicense)
+  const label = renderReviewLabel({ ...(agent ? { agent } : {}), brand: labelBrand(branding), footer: labelFooter(branding) })
+  /** `comment` is what our comment says now. Another run may have changed it since this review began. */
+  const compose = (comment: string | undefined) => {
+    const settled = settle(comment)
+    const report = buildReviewReport({
+      ...(repository ? { repository } : {}),
+      ...(headSha ? { headSha } : {}),
+      review: { ...scrubbedProposal, event: effectiveEvent, body: summaryNote },
+      ...settled,
+      files: files.length,
+      diffText: sanitizedDiff,
+      ...(unread ? { partial: unread } : {}),
+      ...(context === 'diff_only' ? { linesOnly: true } : {}),
+      checks: ciStatus,
+      ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
+    })
+    const { header } = canonicalReview({
+      ...(repository ? { repository } : {}),
+      ...(headSha ? { headSha } : {}),
+      ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
+      ...(baseRef ? { baseRef } : {}),
+      prNumber: driverPrNumber,
+      findings: settled.open,
+      closedProblems: settled.closed,
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
-      easeFloor: effectiveFloor.easeFloor,
-      risk: effectiveRisk._tag,
-      ...(effectiveFloor.reasons.length > 0 ? { riskReasons: [...effectiveFloor.reasons] } : {}),
-      preset: repoConfig.policy.name,
-      backend: selectedDriver.id,
-      ...(effectiveModel ? { model: effectiveModel } : {}),
-    },
-  })
-  const renderedMarkdown = redactSecrets(rawRenderedMarkdown, { privateDetails })
+      ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
+      ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
+      ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
+      ...(changesRequested ? { changesRequested: true } : {}),
+      ...(riskFlag ? { riskFlag } : {}),
+      scoreBreakdown: {
+        risk: effectiveRisk._tag,
+        riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })),
+      },
+      ...(unread ? { partial: unread } : {}),
+    })
+    // The comment comes from a person's own account, so the label comes first. Nobody should think that they wrote it.
+    const text = `${header}\n${renderReview(report, label, { labelFirst: true, room: GITHUB_BODY_LIMIT - header.length - 100 })}`
+    return { report, markdown: redactSecrets(text, { privateDetails }) }
+  }
+  const { report, markdown: renderedMarkdown } = compose(commentBefore)
 
   // The review is finished and paid for. A problem with the comment must never hide it.
   let posted: PublishedReviewComment | undefined
-  if (options.post && !postError && prNumber !== undefined && repository && headSha) {
+  let postError: string | undefined
+  if (options.post && prNumber !== undefined && repository && headSha && baseRef) {
     const comment = {
       exec: execFn,
       cwd,
@@ -2493,15 +2520,20 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(githubHostname ? { hostname: githubHostname } : {}),
       prNumber,
       headSha,
-      body: renderedMarkdown,
+      baseRef,
+      body: (current: string | undefined) => current === commentBefore ? renderedMarkdown : compose(current).markdown,
     }
     let published = await publishReviewComment(comment)
-    if (published._tag === 'Err' && published.error._tag === 'Transient')
+    if (published._tag === 'Err' && published.error._tag === 'Transient' && !signal?.aborted)
       published = await publishReviewComment(comment)
-    if (published._tag === 'Ok')
+    if (published._tag === 'Ok') {
       posted = published.value
-    else
-      postError = redactSecrets(published.error.message, { privateDetails })
+    }
+    else {
+      postError = signal?.aborted
+        ? 'It was stopped before GitHub confirmed the comment.'
+        : redactSecrets(published.error.message, { privateDetails })
+    }
   }
 
   return ok({
@@ -2519,6 +2551,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(effectiveModel ? { model: effectiveModel } : {}),
     ciStatus,
     verdict,
+    outcome: reviewOutcome(report),
+    report,
+    noTest: floor.testFiles === 0 && floor.prodFiles > 0,
     ...(riskFlag ? { riskFlag } : {}),
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
@@ -2536,6 +2571,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(options.post && postError ? { postError } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
-    ...reviewBranding(resolvedLicense),
+    ...branding,
   })
 }
