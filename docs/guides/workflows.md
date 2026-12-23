@@ -67,7 +67,7 @@ outsideAuthors: # only these logins
 Triage of an outside issue has no write tools. It can post one triage comment and set the matching label.
 
 The same setting covers the title and description of pull requests by bots and outside authors.
-By default, a review reads the changes but leaves that text out. A maintainer can add `pulld:review` or comment `@pulld review` to include it for one pull request.
+By default, a review reads the changes but leaves that text out. A maintainer can include it for one pull request: add the `pulld:review` label, or ask your GitHub App for a review in a comment.
 List your own agent here if it opens pull requests and you want the reviewer to read its descriptions.
 
 Workflows created before 0.28 filter labels themselves. Add `pulld:triage` beside `pulld:implement` in the `if:` line of your workflow, or copy the [example](../../examples/workflows/pulld.yml) again.
