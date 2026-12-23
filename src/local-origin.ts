@@ -12,7 +12,8 @@ export interface UnknownCommit {
 
 const MAX_NEW_COMMITS = 1000
 const MAX_LOG_ENTRIES = 200
-const MAX_HOPS = 3
+const MAX_SEARCHES = 10
+const MAX_DEPTH = 4
 const MAX_GIT_CALLS = 400
 
 const lines = (output: string | undefined): string[] => (output ?? '').split('\n').map(line => line.trim()).filter(Boolean)
@@ -134,10 +135,14 @@ export async function findUnknownCommit(readCommand: ReadCommand, headSpec: stri
     for (const entry of log.reverse()) {
       const sha = entry.slice(0, entry.indexOf(' '))
       const action = entry.slice(sha.length + 1)
-      const base: string | undefined = /^(?:rebase|pull)\b.*\(finish\): .* onto ([0-9a-f]{40,64})$/.exec(action)?.[1]
+      // Git writes "<command>: <text>". The text can be a commit subject, which a stranger chose.
+      const command = action.split(': ', 1)[0]!
+      const text = action.slice(command.length + 2)
+      const base: string | undefined = /^(?:rebase|pull)\b.* \(finish\)$/.test(command) ? /^\S+ onto ([0-9a-f]{40,64})$/.exec(text)?.[1] : undefined
       // Git can remove a step from the middle of a log, so check that an amended commit replaced the one before it.
-      const isOwn: boolean = /^(?:commit \(merge\)|revert): |^(?:merge|pull)\b.*: Merge made by /.test(action)
-        || (previous !== undefined && action.startsWith('commit (amend): ') && await readParents(sha) === await readParents(previous))
+      const isOwn: boolean = /^(?:commit \(merge\)|revert)$/.test(command)
+        || (/^(?:merge|pull)\b/.test(command) && !/ \(\w+\)$/.test(command) && text.startsWith('Merge made by '))
+        || (previous !== undefined && command === 'commit (amend)' && await readParents(sha) === await readParents(previous))
       const isKnown: boolean = base && previous
         ? await prove(base, seen) === undefined && await copiesKnownCommits(previous, sha, base)
         : await prove(sha, seen, isOwn ? sha : undefined) === undefined
@@ -149,19 +154,27 @@ export async function findUnknownCommit(readCommand: ReadCommand, headSpec: stri
 
   /** Looks for proof in the places that hold the unknown commit. Returns it when there is none. */
   const prove = async (sha: string, seen: ReadonlySet<string>, own?: string): Promise<string | undefined> => {
+    const find = async (commit: string, folder: string): Promise<string[]> =>
+      lines(await read('git', ['for-each-ref', '--format=%(refname)', `--contains=${commit}`, '--count=10', folder]))
     let unknown = await firstUnknown(sha, own)
-    for (let hop = 0; unknown && hop < MAX_HOPS && seen.size <= MAX_HOPS; hop++) {
-      const places = lines(await read('git', ['for-each-ref', '--format=%(refname)', `--contains=${unknown}`, '--count=10', 'refs/heads', ...(main ? [`refs/remotes/${main}`] : [])]))
+    for (let search = 0; unknown && search < MAX_SEARCHES && seen.size < MAX_DEPTH; search++) {
+      // One branch of the main remote that holds everything settles it. A local log can be long, so it comes last.
+      const places = [
+        ...(main ? [...(search === 0 ? await find(sha, `refs/remotes/${main}`) : []), ...await find(unknown, `refs/remotes/${main}`)] : []),
+        ...await find(unknown, 'refs/heads'),
+      ]
+      const before = unknown
       for (const ref of places.filter(place => !seen.has(place))) {
         if (ref.startsWith('refs/heads/'))
           await followLog(ref, new Set([...seen, ref]))
         else if (main && !await holdsOtherCode(read, main, ref) && !await lostItsLog(read, ref))
           trusted.push(...lines(await readCommit(read, ref)))
+        unknown = await firstUnknown(sha, own)
+        if (unknown !== before)
+          break
       }
-      const next = await firstUnknown(sha, own)
-      if (next === unknown)
+      if (unknown === before)
         break
-      unknown = next
     }
     return unknown
   }

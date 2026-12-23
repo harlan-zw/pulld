@@ -1,14 +1,13 @@
-<!-- rules: a494b86, model: claude-opus-5-5, reviewer names removed -->
+<!-- rules: ed8ce278f59b, model: claude-opus-5-5 -->
 **4 still there, 1 gone** · [unjs/unhead#1146](https://github.com/unjs/unhead/pull/1146) at `23e965e`
-Only a code scanner has read the newest commit. The last reviews read `da0e50f`, 4 commits behind.
 
 **Still there**
-1. `packages/unhead/src/stream/patchBoundary.ts:2` A comment closed by `--!>` or `<!-->` is never seen as closed. Line 50 only clears on `-->`, so all later patches and body tags can be dropped.
-2. `packages/unhead/src/stream/server.ts:556` A patch can still land inside an SVG `title` attribute value. Quotes are escaped, but with a nonce, `nonce="…"` (line 134) ends the app's value and breaks its markup.
-3. `packages/unhead/src/stream/patchBoundary.ts:2` A patch inside SVG CDATA becomes text and the head update is lost. The scanner has no CDATA token, and the author declined to fix this.
-4. `packages/unhead/src/stream/patchBoundary.ts:52` A patch inside `<template>` never runs, so the update is lost. Nothing tracks open templates.
+1. `packages/unhead/src/stream/patchBoundary.ts:52` Text-element rules still ignore the namespace, so in `<svg><title>` the scanner trusts a `</title>` inside an `alt` value. The patch lands in the attribute. The "no quotes" fix fails with a nonce: `server.ts:556` writes `nonce="…"`, which ends the attribute and shows the script as text.
+2. `packages/unhead/src/stream/patchBoundary.ts:2` A comment that ends with `--!>` is never seen as closed. Every later patch waits, and at the end `wrapStream` skips the patch and the streamed body tags (`server.ts:610`).
+3. `packages/unhead/src/stream/patchBoundary.ts:52` A patch can still go inside `<template>`. Nothing tracks templates, and `renderStreamUpdates` clears the entries, so the head update is lost.
+4. `packages/unhead/src/stream/patchBoundary.ts:2` A patch can still go inside SVG CDATA, where it turns into text. The author declined this because it only loses one head update.
 
 **Gone**
-- `packages/unhead/src/stream/patchBoundary.ts:23` A large split script stopped all later updates. The cap was removed, and an 11-character tail now finds `</script>`.
+- `packages/unhead/src/stream/patchBoundary.ts:23` A large split script no longer blocks later updates. The size cap is removed, and state is now carried in an 11-character tail.
 
-**Next:** make the scanner treat `--!>` and `<!-->` as comment ends in `packages/unhead/src/stream/patchBoundary.ts:2`.
+**Next:** stop patches from landing inside SVG/MathML `title`/`style`. Or check that the `nonce="…"` quotes in `server.ts:556` cannot end an app attribute.
