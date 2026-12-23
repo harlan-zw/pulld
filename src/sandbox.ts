@@ -2208,7 +2208,7 @@ export async function prepareJobSandbox(
       await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
       const seatbeltProfilePath = join(agentConfigDir, 'seatbelt.sb')
       const hostStringEnv: Record<string, string> = {}
-      for (const [k, v] of Object.entries(process.env)) {
+      for (const [k, v] of Object.entries(options.hostEnv ?? process.env)) {
         if (v !== undefined)
           hostStringEnv[k] = v
       }
