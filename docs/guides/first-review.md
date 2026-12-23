@@ -60,7 +60,8 @@ With `--json`, check `context` for `commit`, `working_tree` or `diff_only`.
 If Pulldemon cannot prepare repository files, it sends only the diff and review context.
 HTTP providers always use this smaller context.
 
-If your checkout has no changes, review the latest commit in a repository with at least two commits.
+If nothing changed, Pulldemon starts no review. It names one next command: your newest open pull request, or your latest commit.
+You can also ask for the latest commit yourself, in a repository with at least two commits.
 
 ```bash
 npx pulldemon review --base HEAD~1

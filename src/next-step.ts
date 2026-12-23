@@ -62,7 +62,9 @@ export async function findNextStep(project: Project): Promise<NextStep> {
   const previous = await read(project, 'git', ['rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}'])
   if (previous?.exitCode === 0)
     return { ...note, text: 'Review your latest commit:', command: 'npx pulldemon review --base HEAD~1' }
-  return { ...note, text: 'Change a file, then review it:', command: 'npx pulldemon review' }
+  return newFiles > 0
+    ? { text: 'Run git add on your new files, then review them:', command: 'npx pulldemon review' }
+    : { text: 'Change a file, then review it:', command: 'npx pulldemon review' }
 }
 
 async function hasChanges(project: Project): Promise<boolean> {

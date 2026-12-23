@@ -83,6 +83,13 @@ const GITHUB_COMPARE_MAX_FILES = 300
 const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
+const PROVIDER_NAMES: Record<ConcreteAgentBackend, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  agy: 'Antigravity',
+  http: 'your HTTP provider',
+}
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
 const ROOT_TRUSTED_RULE_SET = new Set<string>(TRUSTED_RULE_FILES)
@@ -251,6 +258,8 @@ export interface LocalReviewOptions {
   dedicatedSecurityPass?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
+  /** Receives one line when the agent starts, because a review can take minutes. */
+  onStart?: (line: string) => void
 }
 
 export interface LocalReviewResult extends ReviewBranding {
@@ -586,6 +595,17 @@ export async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Pr
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+/** Turns a failure of GitHub CLI into one next step. */
+function explainPullRequestReadFailure(detail: string, repository: string, prNumber: number): TaskFailure {
+  if (detail.includes('ENOENT'))
+    return { _tag: 'Configuration', message: 'Can\'t review yet. A pull request review needs the GitHub CLI.\n\nInstall it from https://cli.github.com, then run:\n  gh auth login' }
+  if (/gh auth login|HTTP 401/.test(detail))
+    return { _tag: 'Authorization', message: 'Can\'t review yet. The GitHub CLI is not signed in.\n\nRun this, then try again:\n  gh auth login' }
+  if (/HTTP 404/.test(detail))
+    return { _tag: 'Permanent', message: `GitHub did not find pull request #${prNumber} in ${repository}. Check the number. If the repository is private, check that your GitHub login can read it.` }
+  return { _tag: 'Permanent', message: `Could not read pull request #${prNumber} from GitHub: ${detail}` }
 }
 
 export async function detectOriginRepository(
@@ -1520,10 +1540,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
     const prMetaRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     if (prMetaRes._tag === 'Err')
-      return prMetaRes
+      return err(explainPullRequestReadFailure(prMetaRes.error.message, repository, prNumber))
     if (prMetaRes.value.exitCode !== 0) {
       const detail = (prMetaRes.value.stderr || prMetaRes.value.stdout).trim() || `exit code ${prMetaRes.value.exitCode}`
-      return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })
+      return err(explainPullRequestReadFailure(detail, repository, prNumber))
     }
     let parsedMeta: unknown
     try {
@@ -2083,6 +2103,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
 
+  options.onStart?.(`Reviewing ${files.length} changed ${files.length === 1 ? 'file' : 'files'} with ${PROVIDER_NAMES[selectedDriver.id]}. This can take a few minutes.`)
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {

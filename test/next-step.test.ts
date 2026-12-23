@@ -90,9 +90,15 @@ describe('review with nothing to review', () => {
 
   it('explains why a new file is not in the review', async () => {
     await writeFile(join(github.checkout, 'new.ts'), 'export {}\n')
-    const { out } = await run(['review'])
-    expect(out).toContain('1 new file is not in Git yet')
-    expect(out).toContain('git add')
+    const alone = await run(['review'])
+    expect(alone.out).toContain('Run git add on your new files')
+    expect(commands(alone.out)).toEqual(['npx pulldemon review'])
+
+    github.state.mine = [{ number: 12, title: 'Add export', isCrossRepository: false }]
+    await github.save()
+    const beside = await run(['review'])
+    expect(beside.out).toContain('1 new file is not in Git yet. Run git add first to include it.')
+    expect(commands(beside.out)).toEqual(['npx pulldemon review --pr 12'])
   })
 
   it('gives the same step to a program', async () => {
@@ -111,6 +117,43 @@ describe('review with nothing to review', () => {
     expect(code).toBe(1)
     expect(errOut).toContain('not a Git project')
     expect(errOut).not.toContain('--base')
+  })
+})
+
+describe('review --pr before the GitHub CLI is ready', () => {
+  it.each([
+    ['is missing', { stderr: '', missing: true }, 'needs the GitHub CLI', 'https://cli.github.com'],
+    ['is not signed in', { stderr: 'To get started with GitHub CLI, please run:  gh auth login', missing: false }, 'not signed in', '  gh auth login'],
+    ['has an old login', { stderr: 'gh: Bad credentials (HTTP 401)', missing: false }, 'not signed in', '  gh auth login'],
+    ['cannot see the pull request', { stderr: 'gh: Not Found (HTTP 404)', missing: false }, 'did not find pull request #12 in acme/app', 'private'],
+  ])('says what to do when it %s', async (_case, { stderr, missing }, problem, step) => {
+    let errOut = ''
+    const code = await runCli(['review', '--pr', '12'], {
+      cwd: github.checkout,
+      env: github.env,
+      stderr: (text) => { errOut += text },
+      stdout: () => {},
+      exec: async (command) => {
+        if (command === 'gh' && missing)
+          throw new Error('spawn gh ENOENT')
+        return command === 'gh'
+          ? { exitCode: 1, stdout: '', stderr }
+          : { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+      },
+    })
+    expect(code).toBe(1)
+    expect(errOut).toContain(problem)
+    expect(errOut).toContain(step)
+    expect(errOut).not.toMatch(/ENOENT|HTTP 4|gh api/)
+  })
+})
+
+describe('a review that takes minutes', () => {
+  it('says what it started, and keeps JSON output clean', async () => {
+    const started = 'Reviewing 1 changed file with Claude Code. This can take a few minutes.\n'
+    const person = await run(['review', '--pr', '7'])
+    expect(person.errOut.startsWith(started)).toBe(true)
+    expect((await run(['review', '--pr', '7', '--json'])).errOut).not.toContain('Reviewing')
   })
 })
 

@@ -1030,6 +1030,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(command.driver ? { driver: command.driver } : {}),
         ...(command.model ? { model: command.model } : {}),
         ...(command.unsafeNoSandbox ? { unsafeNoSandbox: true } : {}),
+        ...(command.json ? {} : { onStart: (line: string) => stderr(`${line}\n`) }),
         cwd,
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
