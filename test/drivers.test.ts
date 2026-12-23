@@ -1186,6 +1186,117 @@ describe('completed review messages', () => {
   })
 })
 
+describe('a finished review beside other text', () => {
+  const finding = { summary: 'Fee is charged twice', proof: 'Two calls.', severity: 'high', confidence: 90 }
+  const block = (findings: unknown[], event = 'APPROVE') =>
+    `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
+  const clean = block([])
+
+  async function read(finalText: string, earlier: string[] = [], logs: string[] = []) {
+    const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
+    const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }),
+      onEvent: event => event.type === 'agent.log' && logs.push(event.summary),
+    })
+    return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+  }
+
+  it.each([
+    'Checked `run({ ctx })`.',
+    // eslint-disable-next-line no-template-curly-in-string
+    'The mount uses `${loginFile}`.',
+    'No REQUEST_CHANGES needed.',
+    'There is no need to REQUEST_CHANGES.',
+    'It calls `emit({ value, event })`, then `if (a) { return }`.',
+    'The template shows {{ title }} and `open({ retries: 3 })`.',
+    'An open brace { never ends, and a 5" gap.',
+    'The API returns {"title":"New plans"}.',
+  ])('shows the review: %s', async (text) => {
+    expect(await read(`${text}\n${block([finding])}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(`${block([finding])}\n${text}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
+  })
+
+  it('shows a blocked review that explains its verdict in prose', async () => {
+    expect(await read(`I set REQUEST_CHANGES because the fee is wrong.\n${block([finding], 'REQUEST_CHANGES')}`))
+      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES', findings: [finding] } } })
+  })
+
+  // Each text can be a problem that the agent did not finish writing, or a second verdict.
+  it.each([
+    ['a finding that ends inside its title', '{"summary":"Auth is bypassed when the token'],
+    ['a finding that ends before its severity', '{"summary":"Auth is bypassed when the token is empty","path":"src/auth.ts",'],
+    ['a list of findings that ends early', '[{"summary":"Auth is bypassed","path":"src/auth.ts",'],
+    ['a review that ends after its type', '{"type":"post_review","prNumber":42,'],
+    ['a finding with unquoted keys', '{summary: "Auth is bypassed", severity: "high"}'],
+    ['a finding with unquoted keys that ends early', '{summary: "Auth is bypassed", path: "src/auth.ts",'],
+    ['a verdict with unquoted keys', '{type: "post_review", body: "Auth is bypassed"}'],
+    ['a finding with keys in backticks', '{`severity`: "high"}'],
+    ['escaped keys', '{"\\u0073everity":"high","x":'],
+    ['a review inside a JSON string', '"{\\"event\\":\\"REQUEST_CHANGES\\"}"'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a verdict in backticks', 'My verdict is `REQUEST_CHANGES`.'],
+    ['a verdict after a denied check', 'No auth check, so REQUEST_CHANGES.'],
+    ['a second block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+    ['a second finished review', block([finding], 'REQUEST_CHANGES')],
+    ['a finished finding', JSON.stringify(finding)],
+  ])('refuses a clean review beside %s', async (_name, text) => {
+    for (const answer of [`${clean}\n${text}`, `${text}\n${clean}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err' })
+  })
+
+  it.each([
+    ['a review that ends early', '{"type":"post_review","prNumber":42,'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+  ])('refuses a clean review after a message with %s', async (_name, text) => {
+    expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
+  })
+
+  // Each fault comes from a real answer, or from a field that our prompt does not name.
+  it.each<[string, unknown[], unknown[], string]>([
+    ['a title over the limit', [{ ...finding, summary: 'x'.repeat(230) }], [{ ...finding, summary: `${'x'.repeat(199)}…` }], 'Shortened "summary"'],
+    ['a field that nobody asked for', [{ ...finding, endLine: 12, category: 'bug' }], [finding], 'Ignored "endLine". Ignored "category"'],
+    ['empty optional fields', [{ ...finding, path: '', line: null, fix: ' ', suggestion: null, scope: '' }], [finding], ''],
+    ['a file finding on line 0', [{ ...finding, path: 'src/fee.ts', line: 0 }], [{ ...finding, path: 'src/fee.ts' }], ''],
+    ['a suggestion that we cannot show', [{ ...finding, suggestion: '```ts\nfee()\n```' }], [finding], 'Ignored "suggestion"'],
+    ['a blocking mark that agrees', [{ ...finding, blocking: true }, { ...finding, severity: 'low', blocking: false }], [finding, { ...finding, severity: 'low' }], 'Ignored "blocking"'],
+  ])('keeps every finding with %s', async (_name, sent, shown, note) => {
+    const events: string[] = []
+    expect(await read(block(sent), [], events)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: shown } } })
+    expect(events.filter(event => event.startsWith('Read the review'))).toEqual(note ? [`Read the review with small changes. ${note}.`] : [])
+  })
+
+  it('reads a raw tab in a string, and an empty list beside the review', async () => {
+    const quoted = { ...finding, fix: 'Call\tonce.' }
+    const answer = block([quoted])
+    expect(await read(answer.replace('Call\\tonce.', 'Call\tonce.'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+    expect(await read(answer.replace(/\}\n```$/, ',"comments":[]}\n```'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+  })
+
+  // These faults can change the verdict, so nobody may guess.
+  it.each<[string, Record<string, unknown>]>([
+    ['an unknown severity', { severity: 'urgent' }],
+    ['a severity that is not text', { severity: 1 }],
+    ['a confidence that is not a number', { confidence: 'high' }],
+    ['no confidence', { confidence: null }],
+    ['a line that is not a number', { path: 'src/fee.ts', line: '12' }],
+    ['a path outside the repository', { path: '../secret' }],
+    ['no title', { summary: '' }],
+    ['a blocking mark that disagrees', { severity: 'low', blocking: true }],
+    ['a verdict in an unknown field', { extra: { event: 'REQUEST_CHANGES' } }],
+  ])('refuses a finding with %s', async (_name, fault) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
+  })
+
+  it('refuses a review that was cut off, also after prose with braces', async () => {
+    const cutOff = block([finding]).slice(0, -30)
+    for (const answer of [cutOff, `Checked \`run({ ctx })\`.\n${cutOff}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review was cut off') } })
+  })
+})
+
 describe('codex driver', () => {
   it('points sandbox authentication failures to the configured key instead of host login', async () => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stderr: '401 Unauthorized: invalid_api_key' }])
