@@ -258,7 +258,7 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
   const homebrew = ['/opt/homebrew', '/usr/local'].find(root => existsSync(join(root, 'bin/brew')))
   onThrowawayMac('cannot read the data and settings that Homebrew keeps for your databases', async () => {
     const { run } = await startJob()
-    for (const folder of ['var', 'etc']) {
+    for (const folder of ['var', 'etc', 'etc/openssl@4/private']) {
       const path = join(homebrew!, folder, 'pulldemon-test/customers.db')
       cleanups.push(() => rm(dirname(path), { recursive: true, force: true }))
       await mkdir(dirname(path), { recursive: true })

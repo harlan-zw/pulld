@@ -990,8 +990,9 @@ const SEATBELT_SYSCTLS: readonly string[] = [
  */
 const SEATBELT_HOMEBREW_RULES: readonly string[] = ['/opt/homebrew', '/usr/local'].flatMap(root => [
   `(deny file-read* (subpath "${root}/var") (subpath "${root}/etc"))`,
-  `(allow file-read* (literal "${root}/etc/openssl@3/openssl.cnf") (literal "${root}/etc/openssl@3/cert.pem")`,
-  `  (subpath "${root}/etc/openssl@3/certs") (subpath "${root}/etc/ca-certificates"))`,
+  `(allow file-read* (subpath "${root}/etc/ca-certificates")`,
+  // The folder name holds the version, such as `openssl@4`. Its `private` folder stays closed.
+  `  (regex #"^${root}/etc/openssl@[0-9.]+/(openssl[.]cnf|cert[.]pem|certs(/.*)?)$"))`,
 ])
 
 /** Not `/dev/tty` or `/dev/ttys*`: those are your own terminals, with everything that you type. */
