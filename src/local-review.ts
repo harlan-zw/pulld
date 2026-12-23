@@ -2176,7 +2176,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           if (event.type !== 'agent.log')
             return
           if (event.stream === 'tool')
-            tracker.onTool(event.summary)
+            tracker.onLook()
           options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
         },
       })
@@ -2190,9 +2190,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const result = await runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(tracker.stop)
     if (result._tag === 'Ok' || !result.error.message.includes('turn timed out.'))
       return result
-    const opened = `${provider} had opened ${plural(tracker.openedFiles(), 'file')} and listed no problem yet.`
     const notes = result.error.message.split('turn timed out.')[1]!.trim()
-    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes. ${opened} Review fewer files at a time, or run the review again.${notes ? `\n\n${notes}` : ''}` })
+    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Review fewer files at a time, or run the review again.${notes ? `\n\n${notes}` : ''}` })
   }
 
   let rawPostReview: ReviewTurn['review']

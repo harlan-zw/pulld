@@ -33,17 +33,14 @@ describe('what a person sees during a review', () => {
     const review = start(line => lines.push(line))
     expect(lines).toEqual(['Reviewing 4 changed files with Claude Code. This can take up to 7 minutes.'])
 
-    review.onTool('Read: /tmp/job/workspace/.pulld-diff.patch')
-    review.onTool('Read: /tmp/job/workspace/src/a.ts')
-    review.onTool('Read: /tmp/job/workspace/src/a.ts')
-    review.onTool('Grep: /tmp/job/workspace/src')
-    vi.advanceTimersByTime(65_000)
-    expect(lines.at(-1)).toBe('Still reviewing after 1 min 5 s. Opened 1 file so far.')
-
-    review.onTool('Read: /tmp/job/workspace/src/b.ts')
+    vi.advanceTimersByTime(5000)
+    expect(lines.at(-1)).toBe('Still reviewing after 5 s.')
+    review.onLook()
     vi.advanceTimersByTime(60_000)
-    expect(lines.at(-1)).toBe('Still reviewing after 2 min 5 s. Opened 2 files so far.')
-    expect(review.openedFiles()).toBe(2)
+    expect(lines.at(-1)).toBe('Still reviewing after 1 min 5 s. Looked at the code 1 time so far.')
+    review.onLook()
+    vi.advanceTimersByTime(60_000)
+    expect(lines.at(-1)).toBe('Still reviewing after 2 min 5 s. Looked at the code 2 times so far.')
 
     review.stop()
     const count = lines.length
@@ -142,7 +139,7 @@ describe('a long review', () => {
   it('says how far it got when it found nothing in time', async () => {
     const { driver } = reviewer('timed out')
     const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: 'Time ran out after 8 minutes. Claude Code had opened 1 file and listed no problem yet. Review fewer files at a time, or run the review again.' } })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time. Review fewer files at a time, or run the review again.' } })
   })
 
   it('keeps --json free of progress', async () => {

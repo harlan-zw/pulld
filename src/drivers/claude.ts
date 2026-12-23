@@ -25,6 +25,8 @@ export interface ClaudeDriverOptions {
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const MAX_SHOWN_ANSWER_CHARS = 8000
+/** How long Claude gets to print what its reviewer found, after we ask it to stop. It needs well under a second. */
+const STOP_ANSWER_MS = 5000
 
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -259,7 +261,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       '--strict-mcp-config',
       '--mcp-config',
       resolveMcpConfigArg(ctx),
-      ownReview ? '--forward-subagent-text' : '--disable-slash-commands',
+      ...(ownReview ? ['--forward-subagent-text', '--include-hook-events', '--input-format', 'stream-json'] : ['--disable-slash-commands']),
       '--setting-sources',
       '',
       '--tools',
@@ -322,6 +324,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const textDeltas: string[] = []
     const errorLines: string[] = []
 
+    let onResult: (() => void) | undefined
+
     const handleNdjsonLine = (rawLine: string): void => {
       const trimmed = rawLine.trim()
       if (!trimmed)
@@ -339,6 +343,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
       if (typeof parsed.session_id === 'string' && parsed.session_id.trim().length > 0)
         sessionId = parsed.session_id.trim()
+
+      // The only sign of work during its own review: the path guard runs before each look at the code.
+      if (ownReview && parsed.subtype === 'hook_started' && parsed.hook_event === 'PreToolUse' && typeof parsed.hook_name === 'string') {
+        ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: truncateSummary(parsed.hook_name.replace('PreToolUse:', '')) })
+        return
+      }
 
       if (parsed.type === 'rate_limit_event') {
         // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
@@ -362,7 +372,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'thought', summary: truncateSummary(block.thinking) })
           }
-          else if (block.type === 'tool_use' && typeof block.name === 'string' && block.name.trim().length > 0) {
+          else if (block.type === 'tool_use' && !(ownReview && parsed.parent_tool_use_id) && typeof block.name === 'string' && block.name.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
           else if (block.type === 'text' && typeof block.text === 'string') {
@@ -390,6 +400,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       }
 
       if (parsed.type === 'result') {
+        onResult?.()
         const parsedUsage = parseClaudeUsage(parsed)
         if (parsedUsage)
           usage = parsedUsage
@@ -457,10 +468,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         resolveOutcome(result)
       }
 
-      const stop = (reason: 'cancelled' | 'timeout'): void => {
-        if (stopped || settled)
-          return
-        stopped = reason
+      const writeLine = (line: object): void => {
+        child.stdin?.write(`${JSON.stringify(line)}\n`)
+      }
+
+      const kill = (reason: 'cancelled' | 'timeout'): void => {
         killProcessGroup(child, 'SIGTERM')
         killTimer = setTimeout(killProcessGroup, 100, child, 'SIGKILL')
         killTimer.unref()
@@ -471,6 +483,20 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         finishTimer.unref()
       }
 
+      const stop = (reason: 'cancelled' | 'timeout'): void => {
+        if (stopped || settled)
+          return
+        stopped = reason
+        // Claude keeps the messages of its own reviewer until the end. When asked to stop, it prints them all.
+        if (ownReview && reason === 'timeout') {
+          writeLine({ type: 'control_request', request_id: 'time-ran-out', request: { subtype: 'interrupt' } })
+          killTimer = setTimeout(kill, STOP_ANSWER_MS, reason)
+          killTimer.unref()
+          return
+        }
+        kill(reason)
+      }
+
       const onAbort = (): void => stop('cancelled')
       const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
       const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
@@ -478,7 +504,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ctx.signal.addEventListener('abort', onAbort, { once: true })
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
-        if (stopped)
+        if (stopped && !(ownReview && stopped === 'timeout'))
           return
         const decoded = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
         lineBuffer += decoded
@@ -521,10 +547,17 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         }
       })
 
-      if (ctx.signal.aborted)
+      if (ctx.signal.aborted) {
         stop('cancelled')
-      else
+      }
+      else if (ownReview) {
+        // Input stays open, so that we can ask Claude to stop. It exits when we close it.
+        onResult = () => child.stdin?.end()
+        writeLine({ type: 'user', message: { role: 'user', content: prompt } })
+      }
+      else {
         child.stdin?.end(prompt)
+      }
     })
 
     if (outcome._tag === 'Unavailable')

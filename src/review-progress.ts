@@ -23,10 +23,10 @@ export function formatDuration(milliseconds: number): string {
 }
 
 export interface ReviewTracker {
-  /** Takes the log line of one tool call, such as `Read: src/a.ts`. */
-  onTool: (summary: string) => void
-  /** How many files of the repository the reviewer has opened. */
-  openedFiles: () => number
+  /** The reviewer read a file or searched the code. */
+  onLook: () => void
+  /** What the reviewer has done so far, such as `Looked at the code 14 times`. Empty when we saw nothing. */
+  progress: () => string
   stop: () => void
 }
 
@@ -39,22 +39,18 @@ export function trackReview({ provider, changedFiles, limitSec, isSecurityTurn =
   onProgress?: ((line: string) => void) | undefined
 }): ReviewTracker {
   const startedAt = Date.now()
-  const opened = new Set<string>()
+  let looks = 0
+  const progress = (): string => looks > 0 ? `Looked at the code ${count(looks, 'time')}` : ''
   onProgress?.(isSecurityTurn
     ? `Looking once more for security problems. This can take up to ${limitSec / 60} more minutes.`
     : `Reviewing ${count(changedFiles, 'changed file')} with ${provider}. This can take up to ${limitSec / 60} minutes.`)
   const timer = onProgress && setInterval(() => {
-    onProgress(`Still reviewing after ${formatDuration(Date.now() - startedAt)}. Opened ${count(opened.size, 'file')} so far.`)
+    onProgress(`Still reviewing after ${formatDuration(Date.now() - startedAt)}.${progress() && ` ${progress()} so far.`}`)
   }, UPDATE_MS)
   timer?.unref()
   return {
-    onTool(summary) {
-      const path = /^Read: (.+)$/.exec(summary)?.[1]
-      // Our own files hold the change itself. They say nothing about how far the reviewer got.
-      if (path && !/(?:^|\/)\.pulld-[^/]*$/.test(path))
-        opened.add(path)
-    },
-    openedFiles: () => opened.size,
+    onLook: () => { looks++ },
+    progress,
     stop: () => clearInterval(timer),
   }
 }

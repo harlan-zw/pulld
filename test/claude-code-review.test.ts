@@ -24,17 +24,39 @@ const important = {
 }
 const list = (...items: object[]) => `Findings:\n\n\`\`\`json\n${JSON.stringify(items, null, 2)}\n\`\`\``
 
-function fakeClaude(events: object[], options: { hangs?: boolean } = {}) {
-  const calls: { args: string[], stdin: string }[] = []
+/**
+ * Acts as Claude Code 2.1.292 to 2.1.357 does. During its own review it prints only task and hook events.
+ * The messages of its reviewer all arrive when the review ends, or when we ask it to stop.
+ */
+function fakeClaude(events: object[], options: { hangs?: 'until asked to stop' | 'for ever' } = {}) {
+  const calls: { args: string[], stdin: string, wasAskedToStop: boolean }[] = []
   const spawn = ((_command: string, args: string[]) => {
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true })
-    const call = { args, stdin: '' }
+    const call = { args, stdin: '', wasAskedToStop: false }
     calls.push(call)
-    child.stdin.on('data', (chunk: Buffer) => call.stdin += chunk.toString())
+    const print = (...lines: object[]) => child.stdout.write(lines.map(line => `${JSON.stringify(line)}\n`).join(''))
+    const isOwnReview = args.includes('--input-format')
+    child.stdin.on('data', (chunk: Buffer) => {
+      call.stdin += chunk.toString()
+      if (!isOwnReview)
+        return
+      const message = JSON.parse(chunk.toString()) as { type: string, message?: { content: string }, request?: { subtype: string } }
+      if (message.type === 'user') {
+        call.stdin = message.message!.content
+        print({ type: 'system', subtype: 'task_started' }, { type: 'system', subtype: 'hook_started', hook_event: 'PreToolUse', hook_name: 'PreToolUse:Read' })
+        if (!options.hangs)
+          print(...events)
+      }
+      else if (message.request?.subtype === 'interrupt') {
+        call.wasAskedToStop = true
+        if (options.hangs === 'until asked to stop')
+          print(...events, { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[ede_diagnostic]'] })
+      }
+    })
     child.stdin.on('end', () => {
-      child.stdout.write(events.map(event => `${JSON.stringify(event)}\n`).join(''))
-      if (!options.hangs)
-        child.stdout.end(() => setImmediate(() => child.emit('close', 0)))
+      if (!isOwnReview)
+        print(...events)
+      child.stdout.end(() => setImmediate(() => child.emit('close', 0)))
     })
     return child
   }) as unknown as NonNullable<Parameters<typeof createClaudeDriver>[0]>['spawn']
@@ -140,10 +162,12 @@ describe('running Claude Code\'s own review', () => {
   describe('when time runs out', () => {
     const nested = (text: string) => ({ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'text', text }] } })
     const runOutOfTime = async (...texts: string[]) => {
-      const { driver } = fakeClaude(texts.map(nested), { hangs: true })
+      const { calls, driver } = fakeClaude(texts.map(nested), { hangs: 'until asked to stop' })
       const short = context()
       short.job.limits.timeoutSec = 0.2
-      return driver.review!(short)
+      const result = await driver.review!(short)
+      expect(calls[0]!.wasAskedToStop).toBe(true)
+      return result
     }
 
     it('keeps the problems that the reviewer listed so far, as a partial review that never blocks', async () => {
@@ -169,9 +193,23 @@ describe('running Claude Code\'s own review', () => {
       expect(await runOutOfTime(...texts)).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } })
     })
 
+    it('stops a Claude that does not answer', async () => {
+      const { driver } = fakeClaude([], { hangs: 'for ever' })
+      const short = context()
+      short.job.limits.timeoutSec = 0.2
+      expect(await driver.review!(short)).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } })
+    }, 10_000)
+
     it('shows its notes when they are not a list', async () => {
       expect(await runOutOfTime('src/a.ts drops the last row.')).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out. Its notes so far:\n\nsrc/a.ts drops the last row.' } })
     })
+  })
+
+  it('reports each look at the code while it works, and once only', async () => {
+    const seen: string[] = []
+    const { driver } = fakeClaude([{ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/a.ts' } }] } }, ...answer(list(), 'No findings.')])
+    await driver.review!({ ...context(), onEvent: event => event.type === 'agent.log' && event.stream === 'tool' && seen.push(event.summary) })
+    expect(seen).toEqual(['Read'])
   })
 
   it('refuses a trusted job, because that agent has a shell', async () => {
