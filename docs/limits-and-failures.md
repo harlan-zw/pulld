@@ -28,6 +28,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 
 | Message | Do this |
 | --- | --- |
+| `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `Bubblewrap is not installed.` | Install it: `sudo apt install bubblewrap` |
 | `Bubblewrap, the sandbox for reviews, is installed, but AppArmor blocks it.` | Follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `The sandbox for reviews can't start inside this container.` | Run the review on the machine itself |
