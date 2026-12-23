@@ -381,10 +381,8 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
                 : ''
         if (message.trim().length > 0)
           errorLines.push(message.trim())
-        // The status code comes from the provider's answer. A request that is too large fails again after any wait.
-        const data = isPlainObject(parsed.error) && isPlainObject(parsed.error.data) ? parsed.error.data : undefined
-        if (data?.statusCode !== undefined)
-          limitConfirmed = data.statusCode === 429 && !/too large/i.test(message)
+        // OpenCode calls a used-up plan `provider.quota`. A request that is too large, or too many in one minute, has another type.
+        limitConfirmed = isPlainObject(parsed.error) && parsed.error.type === 'provider.quota' && parsed.error.status === 429
       }
     }
 

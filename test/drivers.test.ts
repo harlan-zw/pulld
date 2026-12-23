@@ -2304,15 +2304,24 @@ describe('agy driver', () => {
 })
 
 describe('opencode driver', () => {
-  const apiError = (statusCode: number, message: string) => ({ type: 'error', error: { name: 'APIError', data: { message, statusCode, isRetryable: true } } })
+  // This shape is recorded from OpenCode 2.0.27, against a local server that answers with an error.
+  const providerError = (type: string, status: number, message: string, code: string | number) => ({
+    type: 'error',
+    timestamp: 1798046936073,
+    sessionID: 'ses_d5c0d153effehNdzLAvLWANtR7',
+    error: { type, message, status, response: { body: JSON.stringify({ error: { message, code } }) } },
+  })
+  const usedUp = providerError('provider.quota', 429, 'You have hit your usage limit', 'usage_limit_reached')
 
   it.each([
-    ['HTTP 429 from the provider', [apiError(429, 'Too many requests')], '', true],
-    ['a request that is too large', [apiError(429, 'Request too large on tokens per min (TPM)')], '', undefined],
-    ['another HTTP error that mentions a limit', [apiError(500, 'rate limit service failed')], '', undefined],
-    ['another HTTP error after a limit', [apiError(429, 'Too many requests'), apiError(401, 'Unauthorized')], '', undefined],
-    ['text without a status', [{ type: 'error', message: 'usage limit reached' }], '', undefined],
-    ['a log line that mentions 429', [apiError(500, 'failed')], 'statusCode: 429\n', undefined],
+    ['a used-up plan', [usedUp], '', true],
+    ['a request that is too large', [providerError('provider.invalid-request', 429, 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 90000', 'rate_limit_exceeded')], '', undefined],
+    ['too many requests in one minute', [providerError('provider.rate-limit', 429, 'Rate limit reached for requests per min (RPM)', 'rate_limit_exceeded')], '', undefined],
+    ['an account without credits', [providerError('provider.quota', 402, 'Insufficient credits. Add more to continue.', 402)], '', undefined],
+    ['another error after a limit', [usedUp, { type: 'error', message: 'crash' }], '', undefined],
+    ['text that mentions a limit', [{ type: 'error', message: 'usage limit reached' }], '', undefined],
+    ['a message that holds the event', [{ type: 'error', message: JSON.stringify(usedUp) }], '', undefined],
+    ['a log line that holds the event', [{ type: 'error', message: 'crash' }], `${JSON.stringify(usedUp)}\n`, undefined],
   ])('reports limitConfirmed only for proof from the provider: %s', async (_name, events, stderr, confirmed) => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: events.map(event => `${JSON.stringify(event)}\n`), stderr }])
     const result = await createOpenCodeDriver({ spawn }).run(makeContext({}).ctx)
