@@ -1,5 +1,5 @@
 import type { ActionRunResult, ActionWebSocket } from '../src/action.ts'
-import type { JobEventPayload, ReviewFindingProposal } from '../src/protocol.ts'
+import type { JobEventPayload, ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { reviewOutputs } from '../src/action/review-outputs.ts'
+import { markPartialReview } from '../src/partial-review.ts'
 import { readReviewResult } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 
@@ -46,7 +47,7 @@ const problem: ReviewFindingProposal = { summary: 'The value is wrong', proof: '
 /** One pull request on a fake GitHub that keeps its comment and labels between runs. */
 function pullRequest() {
   const state = { comment: '', jobs: 0, labels: new Set<string>(), check: undefined as string | undefined, refuseEdit: false }
-  async function push(options: { findings?: ReviewFindingProposal[], limit?: 'review' | 'security', dismissed?: boolean } = {}) {
+  async function push(options: { findings?: ReviewFindingProposal[], limit?: 'review' | 'security', dismissed?: boolean, unread?: string } = {}) {
     const headSha = git('rev-parse', 'feature')
     const base = { ref: 'main', sha: git('rev-parse', 'main') }
     const pr = () => ({
@@ -139,11 +140,12 @@ function pullRequest() {
           close: () => listeners.get('close')?.({}),
           addEventListener: (type, listener) => listeners.set(type, listener),
         }
+        const review: Extract<SafeOutputProposal, { type: 'post_review' }> = { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: options.findings ?? [] }
         const events: JobEventPayload[] = options.limit === (state.jobs - jobsBefore === 1 ? 'review' : 'security')
           ? [{ type: 'job.claimed', daemonId: 'd1', backend: 'claude' }, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true }]
           : [
               { type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
-              { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: options.findings ?? [] } },
+              { type: 'job.proposal', round: 1, proposal: options.unread ? markPartialReview(review, options.unread) : review },
               { type: 'job.completed', status: 'succeeded' },
             ]
         queueMicrotask(() => {
@@ -236,6 +238,15 @@ describe('a push that leaves the change the same', () => {
     expect(state.comment).toContain('makes the same change')
     expect(state.comment).not.toContain('The newest review stopped.')
     expect([...state.labels]).toEqual(['pulld:blocked'])
+  })
+
+  it('never reuses a review that could only be read in part', async () => {
+    const { state, push } = pullRequest()
+    await push({ unread: 'One finding could not be read.' })
+    expect([...state.labels]).toEqual(['pulld:needs-review'])
+    await rebaseOnto({ 'other.ts': 'b\n' })
+    expect((await push()).reviewed).toBe(true)
+    expect([...state.labels]).toEqual(['pulld:ready'])
   })
 
   it.each(['review', 'security'] as const)('never reuses a result when the %s pass did not finish', async (limit) => {

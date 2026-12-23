@@ -22,6 +22,7 @@ import type { RelayDeployPromptFn } from './relay-deploy.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceFs } from './service.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
+import type { AccessDecision } from './trust.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
@@ -72,7 +73,7 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
-import { createLocalReviewDrivers } from './local-readiness.ts'
+import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
@@ -92,6 +93,8 @@ import {
   restartDaemonService,
   uninstallDaemonService,
 } from './service.ts'
+import { endByStopSignal, runUntilStopped, stopExitCode } from './stop-signal.ts'
+import { plainJson, plainText } from './terminal-text.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -590,7 +593,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const fetchFn = deps.fetch ?? globalThis.fetch
 
   const emitError = (failure: TaskFailure, json: boolean): number => {
-    stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
+    stderr(`${json ? plainJson({ _tag: 'Err', error: failure }) : plainText(failure.message)}\n`)
     return 1
   }
 
@@ -1013,7 +1016,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
-      const reviewRes = await runLocalReview({
+      const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
+        signal,
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1028,20 +1032,27 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      })
+      }), () => stderr('Stopping the review.\n'))
+      if (reviewRes._tag === 'Err' && stoppedBy) {
+        stderr('Stopped.\n')
+        return stopExitCode(stoppedBy)
+      }
       if (reviewRes._tag === 'Err')
         return emitError(reviewRes.error, command.json)
       if (reviewRes.value.licenseWarning)
         stderr(`${reviewRes.value.licenseWarning}\n`)
       for (const warning of reviewRes.value.warnings ?? [])
-        stderr(`${warning}\n`)
+        stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${JSON.stringify(reviewRes.value)}\n`)
+        stdout(`${plainJson(reviewRes.value)}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
+      // A review that finished before the stop still prints. The exit code still says that it was stopped.
+      if (stoppedBy)
+        return stopExitCode(stoppedBy)
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
 
@@ -1184,7 +1195,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Init': {
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true })
+      // The profile also drives the background service, which cannot use a login yet.
+      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'In its default sandbox, the background service cannot use a login. It needs an API key or a local model.' }
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()
@@ -2043,6 +2056,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   try {
     process.exitCode = await runCli(argv)
+    await endByStopSignal(process.exitCode)
   }
   catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error)
