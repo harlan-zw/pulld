@@ -41,6 +41,7 @@ import {
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
+import { isPartialReview } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -2279,8 +2280,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const workspaceDiff = await ensureWorkspaceDiff()
           if (workspaceDiff) {
             const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo })
-            if (reparsed._tag === 'Extracted' && reparsed.proposals.length > effectiveProposals.length) {
-              effectiveProposals = reparsed.proposals
+            // Only the patch was missing. The review was already checked, so never replace it with the raw one.
+            const patches = reparsed._tag === 'Extracted' ? reparsed.proposals.filter(p => p.type === 'propose_patch') : []
+            const isPartial = effectiveProposals.some(p => p.type === 'post_review' && isPartialReview(p.findings))
+            if (reparsed._tag === 'Extracted' && patches.length > 0 && !isPartial) {
+              effectiveProposals = [...effectiveProposals, ...patches]
               if (reparsed.rejectedReasons && reparsed.rejectedReasons.length > 0) {
                 const warning = `Dropped ${reparsed.rejectedReasons.length} invalid proposal(s): ${reparsed.rejectedReasons.join('; ')}`
                 log(warning)
