@@ -3,7 +3,7 @@ import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
 import { parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
-import { readReviewAnswer } from '../../src/review-answer.ts'
+import { asksForClassification, readReviewAnswer, reviewFormat } from '../../src/review-answer.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 
 const TRUSTED_OVERLAY_ALLOWLIST = new Set<string>(TRUSTED_RULE_FILES)
@@ -112,9 +112,12 @@ function buildFallbackSystemPrompt(spec: JobSpec): string {
     spec.repo.prNumber !== undefined ? `Pull Request: #${spec.repo.prNumber}` : '',
     spec.repo.issueNumber !== undefined ? `Issue: #${spec.repo.issueNumber}` : '',
     `Allowed outputs: ${allowed}. Never propose patches or file edits.`,
-    spec.allowedOutputs.includes('post_review')
-      ? 'For post_review, you MUST include an explicit "findings" array (use [] when there are no findings).'
-      : '',
+    ...(spec.allowedOutputs.includes('post_review')
+      ? [
+          `- post_review: ${reviewFormat(asksForClassification(spec.metadata?.classifierMode))}`,
+          'For post_review, you MUST include an explicit "findings" array (use [] when there are no findings).',
+        ]
+      : []),
     'Return your final structured output inside a single fenced block:',
     '```json pulld-proposals',
     '{ "proposals": [ ... ] }',
