@@ -120,11 +120,17 @@ export function withOpenProblems(review: Review, before: readonly StoredProblem[
   return { ...review, findings: open.map(({ id: _id, unconfirmed: _unconfirmed, ...finding }) => finding) }
 }
 
+/** What the three answers mean. The same for our own problems and for those of others. */
+export const CHECK_RULES = [
+  '"gone" only when you read the lines that now stop the fault, or searched for the faulty code and found nothing. Follow the original failure through the new code, then try the next closest case.',
+  '"still there" when the fault can still happen, or when only part of it was fixed.',
+  '"cannot tell" for everything else. It needs a run, a live service or a setting that you cannot see.',
+  'A new test, a commit title, a resolved thread or a reply that says fixed proves nothing. One wrong "gone" does more harm than ten "cannot tell".',
+]
+
 /** Asks the reviewer about each earlier problem. The answers come back in `priorChecks`. */
 export const PRIOR_CHECK_INSTRUCTION = [
   'Then check every entry in priorFindings against the newest commit and answer each one in `priorChecks` on your post_review: `"priorChecks":[{"id":"<fingerprint>","answer":"gone"|"still there"|"cannot tell","line":<int>}]`.',
-  '"gone" only when you read the lines that now stop the fault, or searched for the faulty code and found nothing. Follow the original failure through the new code, then try the next closest case.',
-  '"still there" when the fault can still happen, or when only part of it was fixed. Report it in findings too, with the same summary.',
-  '"cannot tell" for everything else. It needs a run, a live service or a setting that you cannot see.',
-  'A new test, a commit title, a resolved thread or a reply that says fixed proves nothing. One wrong "gone" does more harm than ten "cannot tell".',
+  // This exact text was tried on 47 problems with known answers. Try it again after a change.
+  ...CHECK_RULES.map(rule => rule.startsWith('"still there"') ? `${rule} Report it in findings too, with the same summary.` : rule),
 ].join('\n')

@@ -1,6 +1,10 @@
+import type { OpenThread } from '../src/core/follow.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
-import type { PriorCheck, ReviewFindingProposal } from '../src/protocol.ts'
+import type { PriorCheck, ReviewFindingProposal, ThreadCheck } from '../src/protocol.ts'
+import type { PullThreads } from '../src/pull-request-threads.ts'
 import type { FakeComment, FakeGitHub } from './fixtures/fake-github.ts'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
@@ -207,6 +211,83 @@ describe('review --pr --post', () => {
 
     it('asks nothing on a first review', async () => {
       expect((await post([BUG])).prompts.join('\n')).not.toContain('priorChecks')
+    })
+  })
+
+  describe('problems of other reviewers', () => {
+    const thread = (id: string, author: string, text: string): OpenThread => ({ id, author, text, url: `https://github.com/acme/app/pull/7#discussion_r${id}`, path: 'src/upload.ts', line: 1, replies: [] })
+    const threads = [thread('1', 'review-bot', 'The limit is never checked.'), thread('2', 'octocat', 'This retries for ever.'), thread('3', 'octocat', 'Nice!')]
+    const review = async (threadChecks: ThreadCheck[] | undefined, collect: () => Promise<PullThreads> = async () => ({ author: 'someone', threads })) => {
+      const prompts: string[] = []
+      const context: string[] = []
+      const result = await runLocalReview({
+        prNumber: 7,
+        post: true,
+        followProblems: true,
+        collectThreads: collect,
+        cwd: github.checkout,
+        env: github.env,
+        bwrapAvailable: true,
+        drivers: [{
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+          run: async ({ userPrompt, sandbox }) => {
+            prompts.push(userPrompt)
+            context.push(await readFile(join(sandbox.workspaceDir, '.pulld-context.json'), 'utf8'))
+            return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [], ...(threadChecks ? { threadChecks } : {}) }] })
+          },
+          resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        }],
+      })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      github.state.comments = await github.comments()
+      return { body: github.state.comments.at(-1)!.body, prompt: prompts.join('\n'), context: context.join('\n'), result: result.value }
+    }
+
+    it('says for each one if it is gone, still there two commits later, and writes only our own comment', async () => {
+      const theirs = comment('I maintain this.', { viewerDidAuthor: false })
+      github.state.comments.push(theirs)
+      await github.save()
+      const first = await review([{ id: '1', answer: 'gone', problem: 'The limit is never checked' }, { id: '2', answer: 'still there', problem: 'The retry never stops' }, { id: '3', answer: 'not a problem' }])
+      expect(first.context).toContain('This retries for ever.')
+      expect(first.prompt).toContain('threadChecks')
+      for (const name of ['one', 'two'])
+        await github.openPullRequest(await github.commit({ [`src/${name}.ts`]: 'export {}\n' }, `feat: ${name}`))
+      const later = await review([{ id: '2', answer: 'still there', problem: 'The retry never stops' }])
+      expect(later.context).not.toContain('The limit is never checked.')
+      expect(later.body).toContain('🟡 **Please check 1 problem from another reviewer.**')
+      expect(later.body).toContain('**Still there:** The retry never stops. See [octocat](https://github.com/acme/app/pull/7#discussion_r2).')
+      expect(later.body).toContain('- **Gone:** The limit is never checked.')
+      expect(later.body).toContain('- **Cannot tell:** A comment without text.')
+      expect(later.result.verdict).not.toBe('blocked')
+      expect(github.state.comments[0]).toEqual(theirs)
+      expect(github.state.comments).toHaveLength(2)
+      const calls = await github.calls()
+      expect(calls.filter(call => /-X|--method|-f |-F |resolve|\/replies|^pr /.test(call))).toEqual([])
+    })
+
+    it('reviews anyway, and says so, when nobody can read their comments', async () => {
+      const { body, result } = await review(undefined, () => Promise.reject(new Error('HTTP 502')))
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(body).toContain('The comments of other reviewers were not checked.')
+      expect(result.warnings?.join(' ')).toContain('HTTP 502')
+    })
+
+    // The newest comment goes first, so the start of the key comes before its end.
+    it('survives comments that together look like one secret', async () => {
+      const split = [thread('1', 'stranger', '-----END PRIVATE KEY-----'), thread('2', 'stranger', '-----BEGIN PRIVATE KEY-----')]
+      const { context, result } = await review([{ id: '1', answer: 'not a problem' }, { id: '2', answer: 'not a problem' }], async () => ({ author: 'someone', threads: split }))
+      expect(result.status).toBe('reviewed')
+      expect((JSON.parse(context) as { otherReviewers: unknown[] }).otherReviewers).toHaveLength(2)
+    })
+
+    it('needs a pull request', async () => {
+      expect(await runLocalReview({ followProblems: true, cwd: github.checkout, env: github.env })).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('--follow needs a pull request') } })
+    })
+
+    it('stays out of the way without the option', async () => {
+      expect((await post()).prompts.join('\n')).not.toContain('threadChecks')
     })
   })
 

@@ -20,6 +20,8 @@ export interface ReviewReport {
   followed?: readonly FollowedProblem[]
   /** Their threads that did not fit in this review. */
   followedLeft?: number
+  /** GitHub did not return their comments. */
+  followFailed?: boolean
   /** The one file that a person should read. */
   read?: FileToRead
   /** Why the change itself may be wrong. */
@@ -56,6 +58,7 @@ export interface ReviewLabel {
   footer?: string
 }
 
+export const FOLLOW_FAILED = 'The comments of other reviewers were not checked.'
 const MAX_STILL_THERE = 5
 const MAX_NAMED_FILES = 2
 
@@ -223,6 +226,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       readLine,
       report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
+      report.followFailed && FOLLOW_FAILED,
       followedDetails(report),
       [change && `**This change:** ${change}`, describeCoverage(report, here)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [

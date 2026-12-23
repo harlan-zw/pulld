@@ -11,7 +11,7 @@ const headSha = 'c'.repeat(40)
 function thread(id: number, extra: Partial<OpenThread> = {}): OpenThread {
   return {
     id: String(id),
-    author: 'other-bot',
+    author: 'other-bot[bot]',
     url: `https://github.com/acme/app/pull/5#discussion_r${id}`,
     path: 'src/login.ts',
     line: 42,
@@ -45,8 +45,19 @@ describe('problems that other reviewers raised', () => {
 
   it('uses the words of the check, or the first real sentence of the comment', () => {
     const settled = settleThreads({ threads: [thread(1), thread(2)], left: 0 }, [{ id: '1', answer: 'still there', problem: 'The log shows the token', line: 51 }], { headSha })
-    expect(settled).toMatchObject([{ problem: 'The log shows the token', line: 51 }, { problem: 'Potential issue' }])
+    expect(settled).toMatchObject([{ problem: 'The log shows the token', line: 51 }, { problem: 'The token is written to the log.' }])
     expect(settleThreads({ threads: [thread(3)], left: 0 }, [{ id: '3', answer: 'not a problem' }])).toEqual([])
+  })
+
+  it.each([
+    ['[image] Major · Functional Correctness · Quick win\n\n**Close the stream before you return.**\n\nThe reader waits.', 'Close the stream before you return.'],
+    ['CodeQL / Bad HTML filtering regexp\n\nThis expression does not match upper case script tags.', 'This expression does not match upper case script tags.'],
+    ['P1 **Retry never stops**', 'Retry never stops'],
+    ['Should this be `<=`?', 'Should this be <=?'],
+    ['```ts\nconst a = 1\n```\nThis constant is never read by anything.', 'This constant is never read by anything.'],
+    ['👍', 'A comment without text'],
+  ])('finds the problem in %j when no check gave shorter words', (text, problem) => {
+    expect(settleThreads({ threads: [thread(1, { text })], left: 0 }, undefined)[0]!.problem).toBe(problem)
   })
 
   it('says it for each problem, two commits later', () => {
@@ -57,7 +68,7 @@ describe('problems that other reviewers raised', () => {
     const text = renderReview({ ...report, followed: second, followedLeft: 2 }, '')
     expect(text).toMatch(/^🟡 \*\*Please check 1 problem from another reviewer\.\*\*/u)
     expect(text).toContain('**Still there:** A timeout sends the email twice. See [other-bot](https://github.com/acme/app/pull/5#discussion_r2)')
-    expect(text).toContain('- **Cannot tell:** Potential issue.')
+    expect(text).toContain('- **Cannot tell:** The token is written to the log.')
     expect(text).toContain('- **Gone:** The token reaches the log.')
     expect(text).toContain('2 older comments were not checked.')
     // A name with an at sign would notify that person on every review.
@@ -70,7 +81,7 @@ describe('problems that other reviewers raised', () => {
     const open = settleThreads({ threads: [thread(1)], left: 0 }, [{ id: '1', answer: 'still there' }], { headSha })
     const own = { summary: 'It crashes', proof: 'x', severity: 'high' as const, confidence: 95 }
     expect(renderReview({ ...report, problems: [own], followed: open }, '')).toMatch(/^🔴 \*\*Fix 1 problem before you merge\.\*\*[\s\S]+\*\*Still there:\*\*/u)
-    expect(renderTerminalReview({ report: { ...report, followed: open }, target: { kind: 'pull request', number: 5 } })).toContain('Still there: Potential issue. other-bot, src/login.ts:42')
+    expect(renderTerminalReview({ report: { ...report, followed: open }, target: { kind: 'pull request', number: 5 } })).toContain('Still there: The token is written to the log. other-bot,')
   })
 
   it('removes a secret that a check repeats', () => {

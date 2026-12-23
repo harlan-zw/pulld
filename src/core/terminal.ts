@@ -1,6 +1,6 @@
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { plural } from '../review-format.ts'
-import { describeCoverage, reviewHeadline, reviewOutcome, stillThere } from './render.ts'
+import { describeCoverage, FOLLOW_FAILED, reviewHeadline, reviewOutcome, stillThere } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -100,6 +100,7 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     (report.followed ?? []).length > 0 && [...stillThere(report), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')]
       .map(problem => wrap(`${{ 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' }[problem.state]}: ${sentence(problem.problem)} ${problem.author}, ${place(problem)}`, '    ', '  '))
       .join('\n'),
+    report.followFailed && FOLLOW_FAILED,
     report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),

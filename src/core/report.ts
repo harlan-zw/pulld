@@ -24,6 +24,9 @@ export interface FinishedReview {
   linesOnly?: boolean
   checks?: 'passing' | 'failing' | 'pending' | 'missing' | 'unknown'
   moved?: string
+  followed?: ReviewReport['followed']
+  followedLeft?: number
+  followFailed?: boolean
 }
 
 /** Turns a finished review into the few facts that a person needs. */
@@ -57,6 +60,9 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks === 'failing' ? { checksFailed: true } : {}),
     ...(input.moved ? { moved: input.moved } : {}),
+    ...(input.followed?.length ? { followed: input.followed } : {}),
+    ...(input.followedLeft ? { followedLeft: input.followedLeft } : {}),
+    ...(input.followFailed ? { followFailed: true } : {}),
   }
 }
 

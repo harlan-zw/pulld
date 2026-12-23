@@ -1,3 +1,4 @@
+import type { FollowedProblem } from './core/follow.ts'
 import type { ReviewResult, ReviewResultName, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
@@ -226,6 +227,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   commands?: readonly string[]
   /** Earlier problems that are no longer open, with the reason. */
   closedProblems?: readonly StoredProblem[]
+  /** Problems of other reviewers. The marker keeps those that are gone. */
+  followed?: readonly FollowedProblem[]
   /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
   suggestUpdate?: boolean
   showControls?: boolean
@@ -1381,6 +1384,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
       problems: [...[...blocking, ...listedFollowUps].map(storedProblem), ...(input.closedProblems ?? [])],
+      ...(input.followed?.length ? { followed: [...input.followed] } : {}),
     }),
   ]
 

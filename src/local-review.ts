@@ -1,5 +1,6 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
 import type { CommitSource } from './commit-download.ts'
+import type { OpenThread, ThreadsToCheck } from './core/follow.ts'
 import type { ReviewOutcome, ReviewReport } from './core/render.ts'
 import type { TerminalReview } from './core/terminal.ts'
 import type { ReviewTurn } from './drivers/review.ts'
@@ -35,7 +36,8 @@ import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
-import { agentName, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
+import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
+import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
 import { openProblems, PRIOR_CHECK_INSTRUCTION, priorFindingContext, settleProblems } from './core/settle.ts'
 import { renderTerminalReview } from './core/terminal.ts'
@@ -59,6 +61,7 @@ import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from 
 import { loadDaemonProfile } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { publishReviewComment, readReviewComment } from './pull-request-comment.ts'
+import { collectPullThreads } from './pull-request-threads.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
@@ -246,6 +249,9 @@ export interface LocalReviewOptions {
   target?: string
   baseRef?: string
   prNumber?: number
+  /** Also check the problems that other reviewers and people raised, until each one is gone. It never writes in their threads. */
+  followProblems?: boolean
+  collectThreads?: (url: string) => Promise<{ author: string, threads: OpenThread[] }>
   post?: boolean
   preset?: PresetBucket | string
   driver?: AgentBackend
@@ -1418,6 +1424,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       message: '--post needs a pull request. Run npx pulldemon review --pr <number> --post.',
     })
   }
+  if (options.followProblems && prNumber === undefined) {
+    return err({
+      _tag: 'Configuration',
+      message: '--follow needs a pull request. Run npx pulldemon review --pr <number> --follow.',
+    })
+  }
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
   let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
@@ -1920,6 +1932,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const commentBefore = readBefore._tag === 'Ok' ? readBefore.value : undefined
   const toCheck = openProblems(readFinishedReview(commentBefore ?? ''))
 
+  // Problems of other reviewers cost plan time on every review, so a person turns this on.
+  const goneBefore = readFinishedReview(commentBefore ?? '')?.followed ?? []
+  let others: ThreadsToCheck | undefined
+  let followFailed = false
+  if (options.followProblems && prNumber !== undefined && repository && !signal?.aborted) {
+    await (options.collectThreads ?? collectPullThreads)(`https://${githubHostname ?? 'github.com'}/${repository}/pull/${prNumber}`)
+      .then(({ author, threads }) => { others = threadsToCheck(threads, author, goneBefore) })
+      .catch((error: unknown) => {
+        followFailed = true
+        warnings.push(`${FOLLOW_FAILED} ${redactSecrets(error instanceof Error ? error.message : String(error), { privateDetails })}`)
+      })
+  }
+
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
     prNumber: driverPrNumber,
@@ -1932,7 +1957,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     floor,
     rules: safeRules,
     files,
-  }) + (toCheck.length > 0 ? `\n\nUse the exact summary from priorFindings in \`.pulld-context.json\` for any finding that is still open.\n${PRIOR_CHECK_INSTRUCTION}` : '')
+  }) + (others?.threads.length ? `\n\n${FOLLOW_INSTRUCTION}` : '') + (toCheck.length > 0 ? `\n\nUse the exact summary from priorFindings in \`.pulld-context.json\` for any finding that is still open.\n${PRIOR_CHECK_INSTRUCTION}` : '')
 
   const effectiveModel = model ?? profile.models[selectedDriver.id]
   const repoParts = repository?.split('/') ?? ['local', 'workspace']
@@ -1968,6 +1993,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
     ...(toCheck.length > 0 ? { priorFindings: toCheck.map(priorFindingContext) } : {}),
+    ...(others?.threads.length ? { otherReviewers: threadContext(others, text => redactSecrets(text, { privateDetails })) } : {}),
   }
 
   let snapshotArchive: Buffer | undefined
@@ -2470,6 +2496,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   /** `comment` is what our comment says now. Another run may have changed it since this review began. */
   const compose = (comment: string | undefined) => {
     const settled = settle(comment)
+    const followed = others
+      ? settleThreads(others, scrubbedProposal.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: Boolean(unread) })
+          .map(problem => ({ ...problem, problem: neutralizeGitHubMarkdown(redactSecrets(problem.problem, { privateDetails }), { mode: 'pr-body' }) }))
+      : undefined
     const report = buildReviewReport({
       ...(repository ? { repository } : {}),
       ...(headSha ? { headSha } : {}),
@@ -2480,6 +2510,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(unread ? { partial: unread } : {}),
       ...(context === 'diff_only' ? { linesOnly: true } : {}),
       checks: ciStatus,
+      ...(followed ? { followed, followedLeft: others!.left } : {}),
+      ...(followFailed ? { followFailed: true } : {}),
       ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
     })
     const { header } = canonicalReview({
@@ -2490,6 +2522,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       prNumber: driverPrNumber,
       findings: settled.open,
       closedProblems: settled.closed,
+      followed: followed ?? goneBefore,
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
       ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
