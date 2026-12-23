@@ -244,7 +244,8 @@ It runs without a checkout, relay or agent. It never posts a comment or requests
 
 ## Check a pull request without another review
 
-If the full workflow handles comments, a maintainer can post `@pulld status` on the pull request.
+If the full workflow handles comments and publishes with your own GitHub App, a maintainer can mention the App on the pull request.
+For an App named `your-app`, post `@your-app status`.
 Pulldemon checks the current commit, the base branch, the review and CI once.
 It replies with the commit, the verdict, the CI result and the next step.
 It leaves labels, checks and the original review unchanged. It makes no agent call.
@@ -253,7 +254,7 @@ If the review still says Reviewing, Pulldemon checks the linked workflow run for
 If GitHub limits read access, Pulldemon reports what it could verify.
 When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
 
-Use `@pulld configuration` for repository settings. On an issue, `@pulld status` still shows settings.
+Use `@your-app configuration` for repository settings. On an issue, `@your-app status` still shows settings.
 
 ## Next steps
 
