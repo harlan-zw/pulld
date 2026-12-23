@@ -1,3 +1,4 @@
+import type { Progress } from '../src/watch/state.ts'
 import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,7 +19,43 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+const waiting = { repository: REPO, number: 1, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 0, progress: { _tag: 'Waiting', pushedAt: START } }
+
 describe('the saved state of pulldemon watch', () => {
+  it.each([
+    ['cut text', '{"version":1'],
+    ['another version', JSON.stringify({ ...createWatchState([REPO], 20, START), version: 2 })],
+    ['an empty entry', JSON.stringify({ ...createWatchState([REPO], 20, START), pullRequests: [null] })],
+    ['an entry without a commit', JSON.stringify({ ...createWatchState([REPO], 20, START), pullRequests: [{ ...waiting, headSha: undefined }] })],
+    ['a progress that nobody knows', JSON.stringify({ ...createWatchState([REPO], 20, START), pullRequests: [{ ...waiting, progress: { _tag: 'Dancing' } }] })],
+    ['a progress without its time', JSON.stringify({ ...createWatchState([REPO], 20, START), pullRequests: [{ ...waiting, progress: { _tag: 'Waiting' } }] })],
+    ['a repository without a name', JSON.stringify({ ...createWatchState([REPO], 20, START), repositories: [{}] })],
+    ['a broken count', JSON.stringify({ ...createWatchState([REPO], 20, START), today: {} })],
+    ['a broken pause', JSON.stringify({ ...createWatchState([REPO], 20, START), pause: { until: 'soon' } })],
+  ])('calls a file damaged instead of failing later: %s', (_name, text) => {
+    const path = join(dir, 'watch.json')
+    writeFileSync(path, text)
+    expect(readWatchState(path)).toEqual({ _tag: 'Err', error: { _tag: 'Permanent', message: `${path} is damaged.` } })
+  })
+
+  it('reads every kind of progress back', () => {
+    const path = join(dir, 'watch.json')
+    const review = { result: { _tag: 'Clear' as const }, headSha: 'a', baseSha: 'b', body: 'text' }
+    const all: Progress[] = [
+      { _tag: 'Waiting', pushedAt: 1 },
+      { _tag: 'Reviewing', startedAt: 1 },
+      { _tag: 'Retrying', reason: 'x', retryAt: 1 },
+      { _tag: 'Unposted', review, reason: 'x', retryAt: 1, tries: 1 },
+      { _tag: 'Reviewed', result: review.result, at: 1 },
+      { _tag: 'NotReviewed', reason: 'x', at: 1, cause: 'failed' },
+      { _tag: 'Skipped', reason: 'x' },
+    ]
+    const state = createWatchState([REPO], 20, START)
+    state.pullRequests = all.map((progress, index) => ({ ...waiting, number: index + 1, progress }))
+    writeWatchState(path, state)
+    expect(readWatchState(path)).toEqual({ _tag: 'Ok', value: state })
+  })
+
   it('starts an interrupted review again at once', () => {
     const state = createWatchState([REPO], 20, START)
     state.pullRequests.push({ repository: REPO, number: 1, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewing', startedAt: START } })
@@ -58,6 +95,12 @@ describe('the saved state of pulldemon watch', () => {
     const resumed = resumeWatchState(saved._tag === 'Ok' ? saved.value! : state, [REPO, 'acme/new'], 5, START + MINUTE)
     expect(resumed).toMatchObject({ dailyLimit: 5, finished: 31, today: { started: 4 }, pause: { until: START + HOUR }, pullRequests: [{ number: 1, progress: { _tag: 'Reviewed' } }] })
     expect(resumed.repositories.map(repository => repository.name)).toEqual([REPO, 'acme/new'])
+  })
+
+  it.each(['login', 'limitWithoutReset'] as const)('tries again at once after a restart, because the person may have fixed it: %s', (kind) => {
+    const state = createWatchState([REPO], 20, START)
+    state.pause = { kind, reason: 'Run claude auth login.', until: START + 15 * MINUTE }
+    expect(resumeWatchState(state, [REPO], 20, START + MINUTE).pause).toBeUndefined()
   })
 
   it('forgets an old plan limit and the count of an earlier day', () => {

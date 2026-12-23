@@ -23,6 +23,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   readlink,
   realpath,
   rm,
@@ -33,9 +34,11 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
+import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
+import { isReviewInstructionPath } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const TRUSTED_OVERLAY_RULE_FILES = new Set<string>(TRUSTED_RULE_FILES)
@@ -222,17 +225,7 @@ const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
   '/etc/ld.so.cache',
 ]
 
-const STRIPPED_WORKSPACE_ENTRIES = new Set<string>([
-  '.claude',
-  '.codex',
-  '.opencode',
-  '.gemini',
-  '.mcp.json',
-  'opencode.json',
-  'opencode.jsonc',
-  '.gitmodules',
-  '.env',
-])
+const STRIPPED_WORKSPACE_ENTRIES = new Set<string>(['.gitmodules', '.env'])
 
 function normalizePosix(value: string): string {
   const replaced = value.replace(/\\/g, '/')
@@ -1782,22 +1775,26 @@ async function verifyNoEscapingSymlinks(
   return ok(undefined)
 }
 
-async function stripUntrustedWorkspaceArtifacts(currentDir: string): Promise<void> {
+async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir = ''): Promise<void> {
   const entries = await readdir(currentDir)
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
-    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName)) {
+    const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
+    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName.toLowerCase()) || isAgentSettingsName(entryName)) {
       await rm(entryPath, { recursive: true, force: true })
       continue
     }
     const info = await lstat(entryPath)
-    if (!info.isDirectory())
+    if (!info.isDirectory()) {
+      if (isAgentProgram(relativePath))
+        await rm(entryPath, { force: true })
       continue
+    }
     if (entryName === '.git') {
       await rm(join(entryPath, 'hooks'), { recursive: true, force: true })
       continue
     }
-    await stripUntrustedWorkspaceArtifacts(entryPath)
+    await stripUntrustedWorkspaceArtifacts(entryPath, relativePath)
   }
 }
 
@@ -1823,6 +1820,36 @@ async function applyNoSnapshotPrDiff(
   }
 }
 
+async function removeInstructionFiles(workspaceDir: string, folder = ''): Promise<void> {
+  for (const entry of await readdir(join(workspaceDir, folder), { withFileTypes: true })) {
+    const path = folder ? `${folder}/${entry.name}` : entry.name
+    if (isReviewInstructionPath(path))
+      await rm(join(workspaceDir, path), { recursive: true, force: true })
+    else if (entry.isDirectory())
+      await removeInstructionFiles(workspaceDir, path)
+  }
+}
+
+async function removeInstructionImports(workspaceDir: string, folder = ''): Promise<void> {
+  for (const entry of await readdir(join(workspaceDir, folder), { withFileTypes: true })) {
+    const path = folder ? `${folder}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      await removeInstructionImports(workspaceDir, path)
+    }
+    else if (isReviewInstructionPath(path) && path.toLowerCase().endsWith('.md')) {
+      const text = await readFile(join(workspaceDir, path), 'utf8')
+      const plain = withoutInstructionImports(text)
+      if (plain !== text)
+        await writeFile(join(workspaceDir, path), plain)
+    }
+  }
+}
+
+/** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
+function isPullRequestReview(job: JobSpec): boolean {
+  return job.repo.prNumber !== undefined && (job.trustTier === 'untrusted' || job.allowedOutputs.includes('post_review'))
+}
+
 async function applyTrustedWebhookOverlays(
   workspaceDir: string,
   metadata: JobSpec['metadata'],
@@ -1835,9 +1862,8 @@ async function applyTrustedWebhookOverlays(
 
   const rawOverlay = isPlainObject(metadata.trustedOverlay) ? metadata.trustedOverlay : undefined
 
-  // Wipe untrusted root rule files from the extracted PR head before writing base-pinned overlays.
-  for (const ruleFile of TRUSTED_OVERLAY_RULE_FILES)
-    await rm(join(workspaceDir, ruleFile), { recursive: true, force: true })
+  // The archive holds the PR head. Remove its instruction files before writing the base-pinned ones.
+  await removeInstructionFiles(workspaceDir)
 
   // Prevent PR head tarballs from planting forged review context artifacts.
   await rm(join(workspaceDir, '.pulld-diff.patch'), { recursive: true, force: true })
@@ -1848,7 +1874,7 @@ async function applyTrustedWebhookOverlays(
       if (!TRUSTED_OVERLAY_RULE_FILES.has(name) || typeof content !== 'string')
         continue
       const targetPath = join(workspaceDir, name)
-      await writeFile(targetPath, content.slice(0, MAX_TRUSTED_OVERLAY_FILE_CHARS), { mode: 0o444 })
+      await writeFile(targetPath, withoutInstructionImports(content.slice(0, MAX_TRUSTED_OVERLAY_FILE_CHARS)), { mode: 0o444 })
       await chmod(targetPath, 0o444)
     }
   }
@@ -2100,6 +2126,12 @@ export async function prepareJobSandbox(
         return symlinkCheck
 
       await stripUntrustedWorkspaceArtifacts(workspaceDir)
+      if (isPullRequestReview(options.job)) {
+        // An archive from an older Action can hold the instructions of the pull request, and nothing in it says so.
+        if (options.job.metadata?.instructionsFromBase !== true)
+          await removeInstructionFiles(workspaceDir)
+        await removeInstructionImports(workspaceDir)
+      }
 
       // Preserve action-generated .pulld-diff.patch and .pulld-context.json across both trusted and
       // fork/untrusted reviews (buildStrippedSnapshot strips repo-committed copies before writing
