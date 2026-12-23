@@ -20,11 +20,12 @@ afterEach(async () => {
 })
 
 const proposal = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'saw FILES', comments: [], findings: [] }
-const answer = JSON.stringify({
-  type: 'result',
-  is_error: false,
-  result: `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\``,
-})
+const modelAnswer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\``
+/** What Claude Code's own review prints: the list of its reviewer, then the text for a person. */
+const claudeAnswer = [
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify([{ file: 'README.md', line: 1, summary: 'saw FILES', failure_scenario: 'Open the file.', severity: 'important' }])}\n\`\`\`` }] } },
+  { type: 'result', is_error: false, result: '1 finding:' },
+].map(event => JSON.stringify(event)).join('\n')
 
 /**
  * Stands in for Claude Code. It reports every file that it can see in the home folder,
@@ -42,7 +43,7 @@ esac
 files=$(cd "$HOME" && find . -type f | sort | tr '\\n' ' ')
 echo refreshed > "$login"
 cat <<'ANSWER' | sed "s|FILES|$files|"
-${answer.replaceAll('$', '\\$')}
+${claudeAnswer}
 ANSWER
 `
 
@@ -124,7 +125,7 @@ describe('a review on your own Claude login', () => {
   ])('works with a %s install, and shows Claude nothing else in your home folder', async (install, program) => {
     const { cwd, env, login } = await signedIn({ install })
     const review = await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })
-    expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', summary: `saw ${['.claude/.credentials.json', ...program].map(file => `./${file}`).join(' ')}` } })
+    expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', findings: [{ summary: `saw ${['.claude/.credentials.json', ...program].map(file => `./${file}`).join(' ')}` }] } })
     // Claude refreshes a login while it works. The new one must reach your own file.
     expect(await readFile(login, 'utf8')).toBe('refreshed\n')
   })
@@ -178,7 +179,7 @@ describe('a review on your own Claude login', () => {
     const model = { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/v1/models')
       ? Response.json({ data: [{ id: 'local' }] })
-      : Response.json({ choices: [{ message: { role: 'assistant', content: JSON.parse(answer).result } }] }))
+      : Response.json({ choices: [{ message: { role: 'assistant', content: modelAnswer } }] }))
     expect(await runLocalReview({ baseRef: 'main', cwd, env: model, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
 
     await writeFile(join(home, '.local/bin/codex'), '#!/bin/sh\necho codex 1\n', { mode: 0o755 })
@@ -230,7 +231,7 @@ describe('a review on your own Claude login', () => {
     const { cwd, env } = await signedIn()
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/v1/models')
       ? Response.json({ data: [{ id: 'local' }] })
-      : Response.json({ choices: [{ message: { role: 'assistant', content: JSON.parse(answer).result } }] }))
+      : Response.json({ choices: [{ message: { role: 'assistant', content: modelAnswer } }] }))
     const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }, unsafeNoSandbox: true })
     expect(review).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
   })
@@ -243,7 +244,7 @@ describe('a review on your own Claude login', () => {
     git('commit', '-qm', 'chore: choose an agent')
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/v1/models')
       ? Response.json({ data: [{ id: 'local' }] })
-      : Response.json({ choices: [{ message: { role: 'assistant', content: JSON.parse(answer).result } }] }))
+      : Response.json({ choices: [{ message: { role: 'assistant', content: modelAnswer } }] }))
     const model = { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }
     expect(await runLocalReview({ baseRef: 'main', cwd, env: model, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
   })

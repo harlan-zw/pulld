@@ -185,7 +185,8 @@ describe('choosing the reviewer for a local review', () => {
   async function reviewWith(settings: string | null) {
     const cwd = mkdtempSync(join(tmpdir(), 'pulld-own-review-'))
     dirs.push(cwd)
-    const git = (...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', ...args])
+    // Git's own cleanup after a commit still writes files while the test removes the folder.
+    const git = (...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-c', 'maintenance.auto=false', ...args])
     git('init', '-q', '-b', 'main')
     writeFileSync(join(cwd, 'checkin.ts'), 'export const open = false\n')
     if (settings)
