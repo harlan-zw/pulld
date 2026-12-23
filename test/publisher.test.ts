@@ -1384,6 +1384,25 @@ describe('createSafeOutputsPublisher', () => {
     expect(patchedComments[0]?.body).toContain('~~Fixed null crash~~')
     expect(patchedComments[0]?.body).not.toContain('blocks merge')
 
+    // A partial review did not check every earlier finding, so it closes no thread and approves nothing.
+    resolvedThreadIds.length = 0
+    patchedComments.length = 0
+    const partialRes = await createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      allowApprove: true,
+      partial: { reason: 'The diff is too large to review in full', omittedFiles: ['pnpm-lock.yaml'], previousBlocked: 'Blocked · 1 issue to fix before merge' },
+      fetch: mockFetch,
+      graphql: mockGraphql,
+    }).publish({ type: 'post_review', prNumber: 33, event: 'APPROVE', body: '', comments: [], findings: [] })
+    expect(partialRes).toMatchObject({ _tag: 'Ok', value: { type: 'post_review', verdict: 'review' } })
+    expect(resolvedThreadIds).toEqual([])
+    expect(patchedComments).toEqual([])
+    expect(vi.mocked(mockFetch).mock.calls.some(([url]) => String(url).endsWith('/reviews'))).toBe(false)
+
     // GraphQL error must never fail review publication.
     const failingGraphqlPublisher = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
@@ -2147,7 +2166,7 @@ describe('createSafeOutputsPublisher', () => {
     // Dismissed finding is absent from overview and inline threads.
     expect(overviewBody).not.toContain('Dismissed blocking alert')
     // Default showControls: true renders 1-click checkboxes under folded follow-ups.
-    expect(overviewBody).toContain(`  - [ ] Fix <!-- pulld:action:fix:${followUpFp} -->`)
+    expect(overviewBody).not.toContain('pulld:action:fix:')
     expect(overviewBody).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${followUpFp} -->`)
     expect(overviewBody).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${followUpFp} -->`)
 
