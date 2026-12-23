@@ -43,6 +43,7 @@ import {
   runGitHubAppCreate,
 } from './app-manifest.ts'
 import { loadRepoToolModule } from './automation.ts'
+import { readOriginWithoutEvent } from './change-origin.ts'
 import {
   CLI_HELP_TEXT,
   DIGEST_HELP_TEXT,
@@ -1673,8 +1674,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         limits: {
           timeoutSec: command.timeoutSec ?? 900,
         },
-        // A person at a terminal asks for this. In a workflow, nobody can tell where the change comes from.
-        metadata: env.GITHUB_ACTIONS === 'true' ? { changeFromInside: null, changeAuthors: null } : { changeFromInside: true, changeAuthors: [] },
+        metadata: readOriginWithoutEvent({ prNumber: command.prNumber, issueNumber: command.issueNumber, trigger: command.trigger, atTerminal: env.GITHUB_ACTIONS !== 'true' }),
       }
 
       const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()

@@ -98,17 +98,18 @@ describe('a job without an event of GitHub', () => {
   it.each<[string, Record<string, string>, JsonObject]>([
     ['at a terminal', { INPUT_PR_NUMBER: '7' }, inside],
     ['in a workflow, for a pull request', { INPUT_PR_NUMBER: '7', GITHUB_ACTIONS: 'true' }, { changeFromInside: null }],
-    ['in a workflow, for no pull request and no issue', { GITHUB_ACTIONS: 'true' }, { changeFromInside: true }],
+    ['in a workflow, without a target', { GITHUB_ACTIONS: 'true' }, { changeFromInside: null }],
   ])('says where the change comes from: the Action %s', async (_, env, origin) => {
     expect((await act('workflow_dispatch', undefined, done, env)).jobs).toEqual([expect.objectContaining({ metadata: expect.objectContaining(origin) })])
   })
 
-  it.each<[string, Record<string, string>, JsonObject]>([
+  it.each<[string, Record<string, string>, JsonObject, string[]?]>([
     ['at a terminal', {}, inside],
     ['in a workflow', { GITHUB_ACTIONS: 'true' }, { changeFromInside: null, changeAuthors: null }],
-  ])('says where the change comes from: pulldemon submit %s', async (_, env, metadata) => {
+    ['in a workflow, without a target', { GITHUB_ACTIONS: 'true' }, inside, []],
+  ])('says where the change comes from: pulldemon submit %s', async (_, env, metadata, target = ['--pr', '7']) => {
     const jobs: JsonObject[] = []
-    const code = await runCli(['submit', '--relay', 'https://relay.example.com', '--token', 'token', '--repo', 'acme/app', '--prompt', 'Look.', '--outputs', 'comment', '--pr', '7'], {
+    const code = await runCli(['submit', '--relay', 'https://relay.example.com', '--token', 'token', '--repo', 'acme/app', '--prompt', 'Look.', '--outputs', 'comment', ...target], {
       env: { HOME: '/nowhere', ...env },
       stdout: () => {},
       stderr: () => {},

@@ -1,4 +1,5 @@
 import type { GitHubRestHelper } from './github.ts'
+import type { JobTrigger } from './protocol.ts'
 import type { JsonObject } from './types.ts'
 import { githubObject } from './github-auth.ts'
 import { isInsideAuthor } from './outside-authors.ts'
@@ -38,6 +39,21 @@ function isSameRepository(head: unknown, base: { fullName: string, id?: unknown 
   if (typeof repository.id === 'number' && typeof base.id === 'number')
     return repository.id === base.id
   return typeof repository.full_name === 'string' && repository.full_name.toLowerCase() === base.fullName.toLowerCase()
+}
+
+/**
+ * For a job without an event of GitHub. A person at a terminal asks for the owner's own work.
+ * In a workflow, a job for a pull request or an issue can hold the words of anybody, and nobody can tell.
+ */
+export function readOriginWithoutEvent({ prNumber, issueNumber, trigger, atTerminal }: {
+  prNumber: number | undefined
+  issueNumber: number | undefined
+  trigger: JobTrigger | undefined
+  atTerminal: boolean
+}): ChangeOrigin {
+  return atTerminal || (prNumber === undefined && issueNumber === undefined && trigger !== 'ci_failure')
+    ? { changeFromInside: true, changeAuthors: [] }
+    : { changeFromInside: null, changeAuthors: null }
 }
 
 export async function readChangeOrigin({ eventName, event, repository, owner, repoPath, prNumber, github }: ChangeQuestion): Promise<ChangeOrigin> {

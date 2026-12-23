@@ -106,7 +106,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
-import { readChangeOrigin } from './change-origin.ts'
+import { readChangeOrigin, readOriginWithoutEvent } from './change-origin.ts'
 import { blocksMerge } from './core/result.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -1888,13 +1888,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
   const changeOrigin: ChangeOrigin = eventPayload
     ? await readChangeOrigin({ eventName: normalizedEventName, event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, github: hasGitHubAuth ? githubHelper : undefined })
-    // A follow-up run gets no event, so the first run says it. Nobody else's text is in a run without a target.
-    : {
-        changeFromInside: typeof options.metadata?.changeFromInside === 'boolean'
-          ? options.metadata.changeFromInside
-          : effectivePrNumber === undefined && options.issueNumber === undefined && options.trigger !== 'ci_failure' ? true : null,
-        changeAuthors: Array.isArray(options.metadata?.changeAuthors) ? options.metadata.changeAuthors.filter(login => typeof login === 'string') : null,
-      }
+    // A follow-up run gets no event, so the first run says it.
+    : options.metadata?.changeFromInside === undefined
+      ? readOriginWithoutEvent({ prNumber: effectivePrNumber, issueNumber: options.issueNumber, trigger: options.trigger, atTerminal: false })
+      : {
+          changeFromInside: typeof options.metadata.changeFromInside === 'boolean' ? options.metadata.changeFromInside : null,
+          changeAuthors: Array.isArray(options.metadata.changeAuthors) ? options.metadata.changeAuthors.filter(login => typeof login === 'string') : null,
+        }
   // Outside text never reaches an agent that can write.
   let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
@@ -6939,9 +6939,9 @@ export async function runActionFromEnv(
       return err({ _tag: 'Configuration', message: 'metadata-json must be a JSON object.' })
     metadata = parsedMetadata as JsonObject
   }
-  // A person at a terminal asks for this run. In a workflow, a missing event proves nothing.
-  if (!eventPayload && env.GITHUB_ACTIONS !== 'true' && metadata?.changeFromInside === undefined)
-    metadata = { ...metadata, changeFromInside: true, changeAuthors: [] }
+  // GitHub gives every run an event, so a workflow without one proves nothing. A person at a terminal has none.
+  if (!eventPayload && metadata?.changeFromInside === undefined)
+    metadata = { ...metadata, ...(env.GITHUB_ACTIONS === 'true' ? { changeFromInside: null, changeAuthors: null } : { changeFromInside: true, changeAuthors: [] }) }
 
   let explicitTrigger: JobTrigger | undefined
   if (overrides.trigger !== undefined) {
