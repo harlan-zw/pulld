@@ -3390,6 +3390,8 @@ describe('incomplete required security pass fails closed', () => {
     else {
       expect(finalStatusComment).toContain('**Partial review.** The security review did not finish: ')
       expect(finalStatusComment).toContain('Previous blocker · Auth check bypassed on refresh token')
+      expect(finalStatusComment).toContain('An earlier review blocked this pull request. This review does not clear it.')
+      expect(finalStatusComment).toContain('<sub>Previous: Blocked · 1 issue to fix before merge · V80</sub>')
     }
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(finalStatusComment).not.toContain('Ready')

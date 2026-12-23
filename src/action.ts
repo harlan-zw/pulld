@@ -177,7 +177,7 @@ import {
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { fitReviewDiff, isGeneratedPath } from './review-diff.ts'
+import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
 import {
   commitLink,
   describePartialReview,
@@ -3272,7 +3272,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(ignorePaths ? { ignorePaths } : {}),
         })
   }
-  if (!capturedDiff && !willUploadSnapshot && allowedOutputs.includes('post_review') && hasGitHubAuth) {
+  // A shallow checkout has no base commit, so ask GitHub for the diff.
+  if (!capturedDiff && allowedOutputs.includes('post_review') && hasGitHubAuth) {
     capturedDiff = await fetchPullRequestDiffFromGitHub({
       repoPath,
       ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
@@ -3315,11 +3316,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     || (usesContextFallbackDiff && contextFit?.truncated === true)
   const hasExplicitMetadataPrDiff = typeof baseMetadata?.prDiff === 'string' && baseMetadata.prDiff.trim().length > 0
   const securityDiffTruncated = capturedDiff?.truncated === true || effectivePrDiffTruncated
-  const omittedDiffFiles = [
+  const omittedDiffFiles = readingOrder([
     ...(capturedDiff?.omittedFiles ?? []),
     ...(metadataFit?.omittedFiles ?? []),
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
-  ]
+  ], path => isGeneratedPath(path, ignorePaths))
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff
     : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
@@ -3328,6 +3329,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     : !securityDiffDelivered
         ? 'Complete pinned PR diff could not be captured; complete diff coverage is required for security review.'
         : undefined
+  const partialDiffReason = securityDiffTruncated
+    ? 'The diff is too large to review in full'
+    : willUploadSnapshot
+      ? 'The review had no diff to read. If the checkout is shallow, set `fetch-depth: 0` in the `actions/checkout` step'
+      : 'GitHub did not return the diff. Run the workflow again. If the pull request is very large, split it'
   if (isDedicatedSecurityPass && securityDiffIncompleteReason) {
     const failure: TaskFailure = {
       _tag: 'Permanent',
@@ -5205,13 +5211,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
     // Always post a finished review. When it does not cover the whole change, post it as partial:
     // it shows its findings, never reads as Ready, never merges and always fails the check.
-    if (postReviewProposal !== undefined && (securityDiffTruncated || securityPassIncompleteReason)
+    if (postReviewProposal !== undefined && (securityDiffIncompleteReason || securityPassIncompleteReason)
       && (!securityPassIncompleteReason || (postReviewProposal.findings !== undefined && !primaryHasUnstructuredReview))) {
       partialReview = {
-        reason: securityDiffTruncated
-          ? 'The diff is too large to review in full'
+        reason: securityDiffIncompleteReason
+          ? partialDiffReason
           : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails }),
         omittedFiles: omittedDiffFiles,
+        ...(previousHeadline && isBlockingReviewHeadline(previousHeadline) ? { previousBlocked: previousHeadline } : {}),
         ...reviewRetryFor(securityCapacityReason),
       }
     }
@@ -5961,7 +5968,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
     if (partialReview && overview)
-      await reviewLabels.set(overview.verdict === 'blocked' || overview.verdict === 'dismiss' ? 'pulld:blocked' : 'pulld:needs-review')
+      await reviewLabels.set(partialReview.previousBlocked || overview.verdict === 'blocked' || overview.verdict === 'dismiss' ? 'pulld:blocked' : 'pulld:needs-review')
     else if (trigger === 'pr_review' && overview?.id && verifiedReviewInputs && (!result.shouldFail || postReviewGovernance?.changesRequested))
       await reviewLabels.settle(overview.id, checkRunId)
     else

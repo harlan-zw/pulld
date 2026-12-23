@@ -1394,7 +1394,7 @@ describe('createSafeOutputsPublisher', () => {
       headSha,
       identity: { actorLogin: 'harlan-github-agent[bot]' },
       allowApprove: true,
-      partial: { reason: 'The diff is too large to review in full', omittedFiles: ['pnpm-lock.yaml'] },
+      partial: { reason: 'The diff is too large to review in full', omittedFiles: ['pnpm-lock.yaml'], previousBlocked: 'Blocked · 1 issue to fix before merge' },
       fetch: mockFetch,
       graphql: mockGraphql,
     }).publish({ type: 'post_review', prNumber: 33, event: 'APPROVE', body: '', comments: [], findings: [] })
