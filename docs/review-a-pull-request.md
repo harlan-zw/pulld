@@ -19,10 +19,19 @@ Run this in the repository. Replace `123` with the number of the pull request.
 npx pulldemon review --pr 123
 ```
 
+To review someone else's change, you do not need to check out the branch. Stay on your own branch and run the command above.
+
 You can also paste the address of the pull request.
 
 ```bash
 npx pulldemon review https://github.com/owner/repo/pull/123
+```
+
+If you have already checked out another person's branch, install Pulldemon once, and start it without `npx`:
+
+```bash
+npm install --global pulldemon
+pulldemon review
 ```
 
 Your AI agent can open whole files at the newest commit of the pull request, so it can check code that the diff does not show. A model that you connect through `PULLD_HTTP_BASE_URL` gets only the diff.
