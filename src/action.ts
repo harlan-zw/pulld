@@ -105,7 +105,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { blocksMerge } from './core/result.ts'
-import { openProblems, PRIOR_CHECK_INSTRUCTION, withOpenProblems } from './core/settle.ts'
+import { openProblems, PRIOR_CHECK_INSTRUCTION, priorFindingContext, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -2950,15 +2950,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     let priorOpenFindingsCount = 0
     previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
     const priorFindings = new Map<string, JsonObject>()
-    for (const problem of openProblems(previousReview, dismissedFingerprints)) {
-      priorFindings.set(problem.id, {
-        fingerprint: problem.id,
-        ...(problem.path ? { path: problem.path } : {}),
-        ...(problem.line !== undefined ? { line: problem.line } : {}),
-        summary: problem.summary,
-        ...(problem.why ? { proof: problem.why } : {}),
-      })
-    }
+    for (const problem of openProblems(previousReview, dismissedFingerprints))
+      priorFindings.set(problem.id, priorFindingContext(problem))
     if (priorFindingsRes._tag === 'Ok') {
       priorOpenFindingsCount = priorFindingsRes.value.length
       for (const entry of priorFindingsRes.value) {

@@ -1,11 +1,11 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
-import type { ReviewFindingProposal } from '../src/protocol.ts'
+import type { PriorCheck, ReviewFindingProposal } from '../src/protocol.ts'
 import type { FakeComment, FakeGitHub } from './fixtures/fake-github.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
 import { runLocalReview } from '../src/local-review.ts'
-import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { findingFingerprint, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
@@ -41,14 +41,24 @@ function comment(body: string, options: Partial<FakeComment> = {}): FakeComment 
 }
 
 /** Runs the real command with a stand-in agent that reports `findings`. */
-async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void> } = {}) {
+async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, priorChecks?: readonly PriorCheck[] | undefined, hideCommentsUntilPost?: boolean } = {}) {
   let runs = 0
+  const prompts: string[] = []
+  if (options.hideCommentsUntilPost) {
+    github.state.refuseReads = 'Bad Gateway (HTTP 502)'
+    await github.save()
+  }
   const driver: AgentDriver = {
     id: 'claude',
     probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
-    run: async ({ job }) => {
+    run: async ({ job, userPrompt }) => {
       runs++
+      prompts.push(userPrompt)
       await options.during?.()
+      if (options.hideCommentsUntilPost) {
+        delete github.state.refuseReads
+        await github.save()
+      }
       return ok({
         finalText: '',
         proposals: [{
@@ -62,6 +72,7 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
           visionFit: 'Aligned',
           scopeFit: 'Focused',
           findings,
+          ...(options.priorChecks ? { priorChecks: [...options.priorChecks] } : {}),
         }],
       })
     },
@@ -78,7 +89,7 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
     stdout: (text) => { out += text },
     stderr: (text) => { errOut += text },
   })
-  return { code, out, errOut, runs, comments: await github.comments() }
+  return { code, out, errOut, runs, prompts, comments: await github.comments() }
 }
 
 describe('review --pr --post', () => {
@@ -137,6 +148,66 @@ describe('review --pr --post', () => {
     // One comment. No inline comments, no review, no closed threads.
     const writes = (await github.calls()).filter(call => /-X|--method|-f |-F /.test(call) || call.startsWith('pr '))
     expect(writes).toEqual([])
+  })
+
+  describe('an earlier problem', () => {
+    const id = findingFingerprint(BUG)
+    const push = async () => {
+      // Saving writes the whole state, so take over what the first review posted.
+      github.state.comments = await github.comments()
+      const sha = await github.commit({ 'src/other.ts': 'export const more = true\n' }, 'feat: more')
+      await github.openPullRequest(sha)
+      return sha
+    }
+
+    it.each([
+      ['is silent', undefined],
+      ['cannot tell', [{ id, answer: 'cannot tell' }]],
+      ['says that it is still there', [{ id, answer: 'still there' }]],
+    ] as const)('stays open when the reviewer %s', async (_, priorChecks) => {
+      await post([BUG])
+      await push()
+      const result = await post([], { priorChecks })
+      const { body } = result.comments[0]!
+      expect(result.comments).toHaveLength(1)
+      expect(body).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(body).toContain('counts bytes')
+      expect(`${body}${result.out}`).not.toMatch(/fixed/i)
+      expect(readReviewResult(body)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
+      expect(result.code).toBe(1)
+      expect(result.prompts.join('\n')).toContain('priorChecks')
+    })
+
+    it('is fixed only after a check on the new commit', async () => {
+      await post([BUG])
+      const sha = await push()
+      const result = await post([], { priorChecks: [{ id, answer: 'gone' }] })
+      expect(result.comments[0]!.body).toContain('🟢 **Fixed. No problems left.**')
+      expect(result.comments[0]!.body).toContain(`Fixed at [\`${sha.slice(0, 7)}\`]`)
+      expect(result.out).toMatch(/^Fixed\. No problems left\.\n/)
+      expect(result.code).toBe(0)
+    })
+
+    it('keeps its id when it comes back in other words', async () => {
+      await post([BUG])
+      await push()
+      const result = await post([{ ...BUG, summary: 'Another way to say it' }], { priorChecks: [{ id, answer: 'gone' }] })
+      expect(readReviewResult(result.comments[0]!.body)?.problems).toMatchObject([{ id, state: 'open', summary: 'Another way to say it' }])
+      expect(result.comments[0]!.body).not.toMatch(/fixed/i)
+    })
+
+    it('is not lost when nobody could read the comment before the review', async () => {
+      await post([BUG])
+      await push()
+      const result = await post([], { hideCommentsUntilPost: true })
+      expect(result.comments[0]!.body).toContain('🟡 **Please check 1 earlier problem.**')
+      expect(result.comments[0]!.body).toContain('Not checked on this commit:')
+      expect(result.comments[0]!.body).not.toMatch(/fixed/i)
+    })
+
+    it('asks nothing on a first review', async () => {
+      expect((await post([BUG])).prompts.join('\n')).not.toContain('priorChecks')
+    })
   })
 
   it('finds its comment under a long conversation', async () => {

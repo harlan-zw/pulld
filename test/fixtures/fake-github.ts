@@ -21,6 +21,8 @@ export interface FakeGitHubState {
   mine?: { number: number, title: string, isCrossRepository: boolean }[]
   /** When set, GitHub refuses each comment write with this text. */
   refuseWrites?: string
+  /** Every question about the pull request's comments fails with this message. */
+  refuseReads?: string
   /** How long GitHub takes to answer a write. */
   writeDelayMs?: number
   /** How many writes to refuse. Absent means all of them. */
@@ -86,6 +88,10 @@ if (args[0] === 'pr' && args[1] === 'list' && args.includes('@me')) {
   }
   process.stdout.write(JSON.stringify(state.mine))
   process.exit(0)
+}
+if (args[1] === 'graphql' && state.refuseReads) {
+  process.stderr.write('gh: ' + state.refuseReads + '\\n')
+  process.exit(1)
 }
 if (args[1] === 'graphql') {
   process.stdout.write(JSON.stringify({ data: graphql(JSON.parse(readFileSync(0, 'utf8'))) }))

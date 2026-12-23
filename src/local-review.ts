@@ -37,7 +37,7 @@ import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/rout
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { agentName, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
-import { settleProblems } from './core/settle.ts'
+import { openProblems, PRIOR_CHECK_INSTRUCTION, priorFindingContext, settleProblems } from './core/settle.ts'
 import { renderTerminalReview } from './core/terminal.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
@@ -58,7 +58,7 @@ import {
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
-import { publishReviewComment } from './pull-request-comment.ts'
+import { publishReviewComment, readReviewComment } from './pull-request-comment.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
@@ -68,6 +68,7 @@ import {
   labelBrand,
   labelFooter,
   patchReleaseReviewFlag,
+  readFinishedReview,
 } from './review-format.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
@@ -1912,6 +1913,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
   const selectedDriver = selection.value
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
+  // Our own comment on the pull request is the only memory. Without it, a review still runs.
+  const readBefore = prNumber !== undefined && repository && !signal?.aborted
+    ? await readReviewComment({ exec: execFn, cwd, repository, ...(githubHostname ? { hostname: githubHostname } : {}), prNumber })
+    : ok(undefined)
+  const commentBefore = readBefore._tag === 'Ok' ? readBefore.value : undefined
+  const toCheck = openProblems(readFinishedReview(commentBefore ?? ''))
+
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
     prNumber: driverPrNumber,
@@ -1924,7 +1932,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     floor,
     rules: safeRules,
     files,
-  })
+  }) + (toCheck.length > 0 ? `\n\nUse the exact summary from priorFindings in \`.pulld-context.json\` for any finding that is still open.\n${PRIOR_CHECK_INSTRUCTION}` : '')
 
   const effectiveModel = model ?? profile.models[selectedDriver.id]
   const repoParts = repository?.split('/') ?? ['local', 'workspace']
@@ -1959,6 +1967,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(omittedPaths.length > 0 ? { omittedCredentialFiles: omittedPaths } : {}),
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
+    ...(toCheck.length > 0 ? { priorFindings: toCheck.map(priorFindingContext) } : {}),
   }
 
   let snapshotArchive: Buffer | undefined
@@ -2162,6 +2171,18 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         effectiveEvent = 'REQUEST_CHANGES'
     }
   }
+
+  const raised = findings
+  const settle = (comment: string | undefined) => settleProblems({
+    before: readFinishedReview(comment ?? '')?.problems ?? [],
+    raised,
+    // A question without an answer is not a yes. Without a question, nobody looked.
+    checks: toCheck.length > 0 ? scrubbedProposal.priorChecks ?? [] : undefined,
+    ...(headSha ? { headSha } : {}),
+    partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
+  })
+  // Earlier problems that are still open count for the result, like new ones.
+  findings = [...raised, ...settle(commentBefore).open.slice(raised.length)]
 
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
@@ -2443,46 +2464,50 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ?? (securityPassIncompleteReason
       ? { reason: 'The security check did not finish' }
       : enforceIncompleteReason ? { reason: 'The reviewer left out an answer that this repository requires' } : undefined)
-  const settled = settleProblems({ before: [], raised: findings, checks: undefined })
-  const report = buildReviewReport({
-    ...(repository ? { repository } : {}),
-    ...(headSha ? { headSha } : {}),
-    review: { ...scrubbedProposal, event: effectiveEvent, body: summaryNote },
-    ...settled,
-    files: files.length,
-    diffText: sanitizedDiff,
-    ...(unread ? { partial: unread } : {}),
-    ...(context === 'diff_only' ? { linesOnly: true } : {}),
-    checks: ciStatus,
-    ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
-  })
-  const { header } = canonicalReview({
-    ...(repository ? { repository } : {}),
-    ...(headSha ? { headSha } : {}),
-    ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
-    ...(baseRef ? { baseRef } : {}),
-    prNumber: driverPrNumber,
-    findings: settled.open,
-    closedProblems: settled.closed,
-    ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
-    ...(resolvedValue ? { value: resolvedValue.value } : {}),
-    ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
-    ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
-    ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
-    ...(changesRequested ? { changesRequested: true } : {}),
-    ...(riskFlag ? { riskFlag } : {}),
-    scoreBreakdown: {
-      risk: effectiveRisk._tag,
-      riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })),
-    },
-    ...(unread ? { partial: unread } : {}),
-  })
   const agent = agentName(selectedDriver.id, effectiveModel)
   const branding = reviewBranding(resolvedLicense)
   const label = renderReviewLabel({ ...(agent ? { agent } : {}), brand: labelBrand(branding), footer: labelFooter(branding) })
-  // The comment comes from a person's own account, so the label comes first. Nobody should think that they wrote it.
-  const rawRenderedMarkdown = `${header}\n${renderReview(report, label, { labelFirst: true, room: GITHUB_BODY_LIMIT - header.length - 100 })}`
-  const renderedMarkdown = redactSecrets(rawRenderedMarkdown, { privateDetails })
+  /** `comment` is what our comment says now. Another run may have changed it since this review began. */
+  const compose = (comment: string | undefined) => {
+    const settled = settle(comment)
+    const report = buildReviewReport({
+      ...(repository ? { repository } : {}),
+      ...(headSha ? { headSha } : {}),
+      review: { ...scrubbedProposal, event: effectiveEvent, body: summaryNote },
+      ...settled,
+      files: files.length,
+      diffText: sanitizedDiff,
+      ...(unread ? { partial: unread } : {}),
+      ...(context === 'diff_only' ? { linesOnly: true } : {}),
+      checks: ciStatus,
+      ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
+    })
+    const { header } = canonicalReview({
+      ...(repository ? { repository } : {}),
+      ...(headSha ? { headSha } : {}),
+      ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
+      ...(baseRef ? { baseRef } : {}),
+      prNumber: driverPrNumber,
+      findings: settled.open,
+      closedProblems: settled.closed,
+      ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
+      ...(resolvedValue ? { value: resolvedValue.value } : {}),
+      ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
+      ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
+      ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
+      ...(changesRequested ? { changesRequested: true } : {}),
+      ...(riskFlag ? { riskFlag } : {}),
+      scoreBreakdown: {
+        risk: effectiveRisk._tag,
+        riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })),
+      },
+      ...(unread ? { partial: unread } : {}),
+    })
+    // The comment comes from a person's own account, so the label comes first. Nobody should think that they wrote it.
+    const text = `${header}\n${renderReview(report, label, { labelFirst: true, room: GITHUB_BODY_LIMIT - header.length - 100 })}`
+    return { report, markdown: redactSecrets(text, { privateDetails }) }
+  }
+  const { report, markdown: renderedMarkdown } = compose(commentBefore)
 
   // The review is finished and paid for. A problem with the comment must never hide it.
   let posted: PublishedReviewComment | undefined
@@ -2496,7 +2521,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       prNumber,
       headSha,
       baseRef,
-      body: renderedMarkdown,
+      body: (current: string | undefined) => current === commentBefore ? renderedMarkdown : compose(current).markdown,
     }
     let published = await publishReviewComment(comment)
     if (published._tag === 'Err' && published.error._tag === 'Transient' && !signal?.aborted)

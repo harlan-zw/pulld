@@ -101,6 +101,17 @@ export function openProblems(review: ReviewResult | undefined, dismissed: Readon
   return (review?.problems ?? []).filter(problem => problem.state !== 'fixed' && !dismissed.has(problem.id))
 }
 
+/** What the reviewer gets to know about an earlier problem. */
+export function priorFindingContext(problem: StoredProblem) {
+  return {
+    fingerprint: problem.id,
+    ...(problem.path ? { path: problem.path } : {}),
+    ...(problem.line !== undefined ? { line: problem.line } : {}),
+    summary: problem.summary,
+    ...(problem.why ? { proof: problem.why } : {}),
+  }
+}
+
 /** Adds the earlier problems that are still open, so the merge rules see them too. */
 export function withOpenProblems(review: Review, before: readonly StoredProblem[]): Review {
   if (!review.findings || !review.priorChecks)
