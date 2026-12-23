@@ -3214,11 +3214,14 @@ describe('incomplete required security pass fails closed', () => {
     ['daemon_offline', 'No daemon is online', 'security'],
     ['daemon_busy', 'The daemon is busy', 'security'],
     ['deferred', 'The daemon deferred the security pass', 'security'],
-    ['provider_capacity', 'The agent provider reached its usage limit', 'security'],
-    ['provider_capacity', 'The agent provider reached its usage limit', 'primary'],
+    ['provider_capacity', 'The limit resets on 28 December at 13:00 UTC.', 'security'],
+    ['provider_capacity', 'The limit resets on 28 December at 13:00 UTC.', 'primary'],
+    ['provider_capacity', 'Turn it off before you merge.', 'primary', 'stuck auto-merge'],
     ['daemon_offline', 'no daemon online', 'comment'],
-  ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
+  ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass, stuck?: 'stuck auto-merge') => {
     const primary = pass === 'primary'
+    // A plan limit says nothing about the change. The check is grey and the job is green.
+    const limited = reason === 'provider_capacity' && !stuck
     const repoDir = await makeStrictPulldRepo()
     const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let lastJobId = ''
@@ -3253,6 +3256,7 @@ describe('incomplete required security pass fails closed', () => {
           state: 'open',
           base: { ref: 'main', sha: baseSha },
           head: { ref: 'feat/token', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
+          ...(stuck ? { node_id: 'PR_8', auto_merge: { enabled_by: { login: 'pulld-bot[bot]' } } } : {}),
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.includes('/pulls/8/files')) {
@@ -3330,7 +3334,7 @@ describe('incomplete required security pass fails closed', () => {
           }
           emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
           if (reason === 'provider_capacity' && (primary || currentJobNumber === 2)) {
-            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', message: 'Unavailable' })
+            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', retryAt: '2099-12-28T13:00:00.000Z', message: 'Unavailable' })
             return
           }
           if (currentJobNumber === 1) {
@@ -3374,7 +3378,7 @@ describe('incomplete required security pass fails closed', () => {
     }
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
-      expect(res.value.shouldFail).toBe(true)
+      expect(res.value.shouldFail).toBe(!limited)
       expect(res.value.published.some(item => item.type === 'post_review')).toBe(!primary)
     }
     expect(jobCount).toBe(primary ? 1 : 2)
@@ -3388,14 +3392,14 @@ describe('incomplete required security pass fails closed', () => {
       expect(finalStatusComment).toContain(title)
     }
     else {
-      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish: ')
+      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish')
       expect(finalStatusComment).toContain('Previous blocker · Auth check bypassed on refresh token')
     }
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(finalStatusComment).not.toContain('Ready')
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
-    expect(finalCheck?.conclusion).toBe('failure')
+    expect(finalCheck?.conclusion).toBe(limited ? 'neutral' : 'failure')
     expect(finalCheck?.title).toBe(title)
     if (!primary)
       expect(finalCheck?.summary).toContain('Security pass incomplete')
@@ -3403,6 +3407,7 @@ describe('incomplete required security pass fails closed', () => {
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
     expect(finalStatusComment).toContain(message)
+    expect(finalStatusComment.includes('This limit does not block your merge.')).toBe(limited)
     if (reason === 'partial_review')
       expect(finalStatusComment).not.toContain('pulld:retry:')
     else
