@@ -45,7 +45,7 @@ export interface InstalledWatchService {
   commands: string[]
   /**
    * Linux ends the services of a user at log out, unless this command ran once. Absent when nothing is needed.
-   * It names the user, because without a name it fails in a terminal that has no login session, as on WSL2.
+   * It names the user, because without a name it fails in a terminal that has no login session, such as a job runner.
    */
   lingerCommand?: string
 }
