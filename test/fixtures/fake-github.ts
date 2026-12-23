@@ -19,6 +19,8 @@ export interface FakeGitHubState {
   mine?: { number: number, title: string, isCrossRepository: boolean }[]
   /** When set, GitHub refuses each comment write with this text. */
   refuseWrites?: string
+  /** How many writes to refuse. Absent means all of them. */
+  refusals?: number
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -37,7 +39,9 @@ appendFileSync(join(__dirname, 'calls.log'), args.join(' ') + '\\n')
 const pick = (object, names) => Object.fromEntries(names.map(name => [name, object[name]]))
 function graphql({ query, variables }) {
   if (query.startsWith('mutation')) {
-    if (state.refuseWrites) {
+    if (state.refuseWrites && state.refusals !== 0) {
+      state.refusals = state.refusals === undefined ? undefined : state.refusals - 1
+      writeFileSync(join(__dirname, 'state.json'), JSON.stringify(state))
       process.stderr.write('gh: ' + state.refuseWrites + '\\n')
       process.exit(1)
     }

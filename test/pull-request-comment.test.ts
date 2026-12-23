@@ -160,6 +160,7 @@ describe('review --pr --post', () => {
     expect(result.comments).toEqual([])
     expect(result.out).toContain('Checked the upload limit.')
     expect(result.errOut).toContain('no longer open')
+    expect(result.errOut).not.toContain('npx pulldemon')
     expect(result.code).toBe(1)
   })
 
@@ -178,6 +179,15 @@ describe('review --pr --post', () => {
       postError: expect.stringContaining('issue is locked'),
       renderedMarkdown: expect.stringContaining('counts bytes'),
     })
+  })
+
+  it('tries once more when GitHub fails, and runs the agent only once', async () => {
+    Object.assign(github.state, { refuseWrites: 'Something went wrong while executing your query.', refusals: 1 })
+    await github.save()
+    const result = await post([BUG])
+    expect(result.comments).toHaveLength(1)
+    expect(result.runs).toBe(1)
+    expect(result.errOut).toBe('')
   })
 
   it('posts the review when only the base moved, but never as Ready', async () => {
