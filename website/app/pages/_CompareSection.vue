@@ -23,7 +23,7 @@ const rows: CompareRow[] = [
   },
   {
     dimension: 'Sandbox and lanes',
-    pulldemon: 'Per-job bwrap, Seatbelt, or Docker isolation. Base-pinned .pulld.yaml plus separate review and patch lanes with daily caps.',
+    pulldemon: 'Per-job bwrap or Docker isolation. Base-pinned .pulld.yaml plus separate review and patch lanes with daily caps.',
     hosted: 'Shared multi-tenant cloud runtime with hosted prompt and policy defaults.',
   },
   {

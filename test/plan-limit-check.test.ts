@@ -9,6 +9,7 @@ import { runAction } from '../src/action.ts'
 import { reviewOutputs } from '../src/action/review-outputs.ts'
 import { renderCanonicalReviewComment } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
+import { diffResponse } from './fixtures/diff.ts'
 
 const headSha = 'a'.repeat(40)
 const baseSha = 'b'.repeat(40)
@@ -88,6 +89,9 @@ async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed
     fetch: async (input, init) => {
       const path = new URL(String(input instanceof Request ? input.url : input)).pathname.replace('/repos/acme/app', '')
       const method = init?.method ?? 'GET'
+      const diff = diffResponse(String(input), init, 'src/a.ts')
+      if (diff)
+        return diff
       const body = init?.body ? JSON.parse(String(init.body)) : {}
       if (path === '/v1/jobs') {
         jobId = body.id
