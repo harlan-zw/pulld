@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
+import { isPartialReview } from './partial-review.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -768,12 +769,15 @@ export function extractStatusHeadline(overviewBody: string): string | undefined 
   return undefined
 }
 
-/** The stored result, or what the visible words meant when an older release wrote the comment. */
+/**
+ * The stored result, or what the visible words meant when an older release wrote the comment.
+ * A person can edit those words. Known words that block win over a softer result, and never the other way.
+ */
 export function readReviewResult(overviewBody: string): ReviewResult | undefined {
   const stored = readResultMarker(overviewBody)
-  if (stored)
-    return stored
   const review = resultFromWords(extractStatusHeadline(overviewBody))
+  if (stored)
+    return review && blocksMerge(review) && !blocksMerge(stored) ? { ...stored, result: review.result } : stored
   if (!review)
     return
   const finished = isFinished(review)
@@ -1417,7 +1421,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
-      problems: [...[...blocking, ...listedFollowUps].map(storedProblem), ...(input.closedProblems ?? [])],
+      // The mark of a partly read review is about the review, not about the code.
+      problems: [...[...blocking, ...listedFollowUps].filter(finding => !isPartialReview([finding])).map(storedProblem), ...(input.closedProblems ?? [])],
       ...unclearedReview(input.partial, verdict),
     }),
   ]
@@ -1660,9 +1665,9 @@ export function renderInlineFindingComment(
 
 /** True when we already wrote on this inline comment that its problem is fixed. */
 export function isFixedThread(body: string): boolean {
-  const stored = readProblemMarker(body)
-  if (stored)
-    return stored.state === 'fixed'
+  // Release 0.26.0 changes only the words, so either sign counts.
+  if (readProblemMarker(body)?.state === 'fixed')
+    return true
   const visible = body.split(/\r?\n/).map(line => line.trim()).find(line => line !== '' && !LEADING_PULLD_MARKER_REGEX.test(line))
   return visible !== undefined && RESOLVED_HEADER_LINE_REGEX.test(visible)
 }

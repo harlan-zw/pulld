@@ -29,6 +29,8 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
       changesRequested: scenario.startsWith('blocked'),
     }),
   }
+  if (scenario === 'edited to blocked')
+    comment.body = comment.body.replace('🟢 **Ready**', '🟠 **Blocked**')
   if (scenario.endsWith('new words'))
     comment.body = rewordVisibleText(comment.body)
   const response = await runActionFromEnv({
@@ -123,6 +125,7 @@ describe('review label refresh after CI', () => {
     ['missing association', 'pulld:blocked', 'pulld:ready'],
     ['merge failed', 'pulld:ready', 'pulld:blocked'],
     ['blocked', 'pulld:needs-review', 'pulld:blocked'],
+    ['edited to blocked', 'pulld:needs-review', 'pulld:blocked'],
     ['ready, new words', 'pulld:needs-review', 'pulld:ready'],
     ['blocked, new words', 'pulld:needs-review', 'pulld:blocked'],
     ['pending', 'pulld:ready', 'pulld:needs-review'],
