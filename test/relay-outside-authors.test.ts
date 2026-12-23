@@ -9,7 +9,7 @@ const base = 'b'.repeat(40)
 const person = (login: string) => ({ login, type: 'User' })
 
 /** Sends one GitHub delivery through the relay and says whether it would start an agent, and with what. */
-async function delivery(eventName: string, payload: JsonObject, options: { policy?: string, permissions?: Record<string, string | number>, policyStatus?: number } = {}) {
+async function delivery(eventName: string, payload: JsonObject, options: { policy?: string, permissions?: Record<string, string | number>, policyStatus?: number, policyError?: boolean } = {}) {
   const event = classifyWebhookEvent({ eventName, payload: { repository: { full_name: 'acme/app', default_branch: 'main' }, ...payload } })
   if (event._tag !== 'TriageIssue' && event._tag !== 'CommentCommand' && event._tag !== 'ReviewPr' && event._tag !== 'ReviewCommentReply')
     return undefined
@@ -37,7 +37,10 @@ async function delivery(eventName: string, payload: JsonObject, options: { polic
         const files = Object.entries(variables).flatMap(([key, value]) => key.startsWith('e') && value.endsWith(':.pulld.yaml') && options.policy
           ? [[`f${key.slice(1)}`, { text: options.policy, byteSize: options.policy.length, isBinary: false }]]
           : [])
-        return Response.json({ data: { repository: { defaultBranchRef: { name: 'main', target: { oid: base } }, ...Object.fromEntries(files) } } })
+        return Response.json({
+          data: { repository: { defaultBranchRef: { name: 'main', target: { oid: base } }, ...Object.fromEntries(files) } },
+          ...(options.policyError ? { errors: [{ type: 'SERVICE_UNAVAILABLE', message: 'Something went wrong.' }] } : {}),
+        })
       }
       if (init?.method === 'POST' || init?.method === 'PATCH')
         writes.push(pathname)
@@ -121,6 +124,7 @@ describe('the GitHub App route', () => {
   it('names the login and the way in, and never repeats words by the author', async () => {
     const seen = await delivery('issues', issue('opened', 'NONE'))
     expect(seen).toMatchObject({ reason: 'stranger opened #7 from outside the repository. Add the label pulld:triage, or list the login in outsideAuthors.' })
+    expect(await delivery('pull_request', fork('NONE'))).toMatchObject({ reason: 'stranger changed pull request #7 from outside the repository. Ask for a review in a comment, or list the login in outsideAuthors.' })
   })
 
   it('tries again later when GitHub does not answer, so no maintainer loses a label or a command', async () => {
@@ -129,6 +133,8 @@ describe('the GitHub App route', () => {
     expect(await delivery('issues', labeled, { permissions: { maintainer: 502 } })).toEqual(retry)
     expect(await delivery('issue_comment', comment('teammate', 'NONE'), { permissions: { teammate: 502 } })).toEqual(retry)
     expect(await delivery('issues', issue('opened', 'NONE'), { policyStatus: 502 })).toEqual(retry)
+    // GitHub can answer 200 with an error in place of the file. That is not the same as "no policy".
+    expect(await delivery('issues', issue('opened', 'NONE'), { policyError: true })).toEqual(retry)
     // GitHub answers 404 for an account that is no collaborator.
     expect(await delivery('issues', issue('opened', 'NONE'), { permissions: { stranger: 404 } })).toEqual(skipped)
   })

@@ -1320,7 +1320,7 @@ async function isInvited(
   return outsideAuthors._tag === 'Err' ? outsideAuthors : ok(allowsOutsideAuthor(outsideAuthors.value, item.user?.login))
 }
 
-/** One line for the log and the stored delivery, with the way in. Never contains words by the author. */
+/** One line for the stored delivery, with the way in. Never contains words by the author. */
 function describeSkip(event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>): string {
   const login = event._tag === 'TriageIssue' || event._tag === 'ReviewPr' ? event.authored?.user?.login : event.actor
   const name = String(login ?? 'The author').replace(/[^\w[\] -]/g, '').slice(0, 64)
@@ -1331,7 +1331,7 @@ function describeSkip(event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' 
       ? `${String(event.actor).slice(0, 64)} added pulld:triage to #${event.issueNumber} and cannot push to the repository.`
       : `${name} opened #${event.issueNumber} from outside the repository. Add the label pulld:triage, or list the login in outsideAuthors.`
   }
-  return `${name} changed a pull request from outside the repository. Ask for a review in a comment, or list the login in outsideAuthors.`
+  return `${name} changed pull request ${event._tag === 'ReviewPr' ? `#${event.prNumber} ` : ''}from outside the repository. Ask for a review in a comment, or list the login in outsideAuthors.`
 }
 
 export async function preparePlane1WebhookJob(options: {
@@ -1379,6 +1379,8 @@ export async function preparePlane1WebhookJob(options: {
       if (files._tag === 'Err')
         return files
       const text = files.value.files[PULLD_CONFIG_FILENAME]
+      if (text === undefined && files.value.hadPartialErrors)
+        return err({ _tag: 'Transient', message: `GitHub did not return ${PULLD_CONFIG_FILENAME} from the default branch.` })
       // A policy that cannot be parsed lets nobody in.
       const policy = text === undefined ? undefined : parseRepoPulldConfigYaml(text)
       return ok(policy?._tag === 'Ok' ? policy.value.outsideAuthors : undefined)
