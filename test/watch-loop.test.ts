@@ -522,6 +522,18 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(progress(session)).toMatchObject({ _tag: 'NotReviewed', cause: 'refused' })
   })
 
+  it('pays once for a review that ran out of time, and reads the next commit as usual', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.onReview = () => world.reviews.length <= 1 ? { _tag: 'Transient', message: 'Time ran out after 30 minutes.', outOfTime: true } : undefined
+    const session = start()
+    await pass(5 * HOUR)
+    expect(world.reviews).toHaveLength(1)
+    expect(progress(session)).toMatchObject({ _tag: 'NotReviewed', cause: 'failed', reason: 'Time ran out after 30 minutes.' })
+    world.push(1, 'bb')
+    await pass(HOUR)
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed' })
+  })
+
   it('keeps a finished review when GitHub is down, and pays for it once', async () => {
     let down = true
     world.push(1, 'aa', { pushedAt: START - HOUR })
