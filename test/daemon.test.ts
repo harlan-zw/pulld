@@ -2621,6 +2621,7 @@ describe('startPulldDaemon', () => {
     ['a change from inside, in an untrusted workflow', { trustTier: 'untrusted', metadata: { changeFromInside: true, changeAuthors: ['ana'] } }, {}, 'claude', false, undefined],
     ['a scheduled run', { trigger: 'schedule', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, metadata: {} }, { CODEX_API_KEY: 'key' }, 'claude', false, undefined],
     ['a change from outside, with a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true, undefined],
+    ['a repair of a change from outside, by a program that can do it without a shell', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'], metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { CODEX_API_KEY: 'key', OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true, undefined],
     ['a change from outside, without a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, {}, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
     ['a change from outside, in a workflow that names Claude', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model. Set "agent: auto" in the workflow and in .pulld.yaml.'],
     ['a change from outside, in a workflow that names Claude, with a key only for Codex, which has a shell', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { CODEX_API_KEY: 'key' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
@@ -2644,7 +2645,7 @@ describe('startPulldDaemon', () => {
         probe: async () => ({ kind: id, id, ready: true }),
         run: async (ctx) => {
           runs.push({ program: id, withoutLogin: ctx.withoutLogin === true })
-          return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+          return ok({ finalText: '', proposals: [ctx.job.allowedOutputs.includes('post_review') ? { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] } : { type: 'comment', target: 'pr', number: 7, body: 'Done.' }] })
         },
         resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
       })),

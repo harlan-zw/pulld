@@ -96,7 +96,7 @@ PULLD_OPENCODE_MODEL=openai/gpt-5.5
 ```
 
 A local model works too. Then start the service again.
-A repair also needs a sandbox for each job, because its shell could open your login.
+A job for a change from outside gets no shell. So a repair can write a patch, but it cannot run the tests itself.
 
 ### Without a key or a local model
 

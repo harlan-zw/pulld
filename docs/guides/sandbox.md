@@ -64,7 +64,7 @@ EOF
 ### What each job may do
 
 - **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
-- **An answer to a comment only reads too.**
+- **An answer to a comment only reads too.** So does each job for a change from outside the repository, also a repair that you ask for.
 - **Other trusted jobs keep a shell** when they may change files, run on a schedule, or use a brokered tool. A repair is one.
 
 Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
