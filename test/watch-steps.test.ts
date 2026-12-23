@@ -139,7 +139,7 @@ describe('the review step of pulldemon watch', () => {
 
   it('pays for nothing when this machine is not ready, and names the fix', async () => {
     const { runReview, steps: { review } } = steps(ok(result()), { detail: 'Claude Code is not signed in.', remedy: 'Run claude auth login.' })
-    expect(await review(request)).toEqual(err({ _tag: 'Authorization', message: 'Claude Code is not signed in. Run claude auth login.' }))
+    expect(await review(request)).toEqual(err({ _tag: 'Authorization', message: 'Claude Code is not signed in. Run claude auth login.', beforeStart: true }))
     expect(runReview).not.toHaveBeenCalled()
   })
 
