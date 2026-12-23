@@ -2,13 +2,11 @@ import type { DaemonDriverStatus, SafeOutputType } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { randomUUID } from 'node:crypto'
-import { lstat, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { validateGuardPath } from '../sandbox.ts'
 import { redactSecrets, scrubProposal } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt } from './proposals.ts'
+import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
 export interface HttpDriverOptions {
   baseUrl?: string
@@ -29,28 +27,6 @@ const PROBE_TIMEOUT_MS = 5_000
 const MAX_HTTP_WORKSPACE_CONTEXT_CHARS = 120_000
 const MAX_HTTP_CONTEXT_JSON_CHARS = 16_000
 const MAX_HTTP_PATCH_CHARS = 64_000
-
-async function readSafeWorkspaceTextFile(
-  workspaceDir: string,
-  relPath: string,
-  maxChars?: number,
-): Promise<string | null> {
-  if (!validateGuardPath(workspaceDir, relPath))
-    return null
-  const fullPath = join(workspaceDir, relPath)
-  const info = await lstat(fullPath).catch(() => null)
-  if (!info || info.isSymbolicLink() || !info.isFile())
-    return null
-  const buf = await readFile(fullPath).catch(() => null)
-  if (!buf || buf.includes(0))
-    return null
-  const text = buf.toString('utf8')
-  if (text.trim().length === 0)
-    return null
-  if (maxChars === undefined || text.length <= maxChars)
-    return text
-  return `${text.slice(0, maxChars)}\n...[truncated]`
-}
 
 async function buildHttpWorkspaceContext(
   workspaceDir: string,

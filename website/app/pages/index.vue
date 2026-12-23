@@ -23,7 +23,7 @@ useSchemaOrg([
   defineSoftwareApp({
     name: 'Pulldemon',
     applicationCategory: 'DeveloperApplication',
-    operatingSystem: 'Linux, macOS',
+    operatingSystem: 'Linux',
     offers: { price: 0, priceCurrency: 'USD' },
   }),
 ])
