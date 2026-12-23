@@ -520,6 +520,8 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
         return Response.json({
           number,
           title: number === 11 ? 'Update rule\nhandling' : 'Prior PR',
+          user: { login: number === 11 ? 'teammate' : 'stranger', type: 'User' },
+          author_association: number === 11 ? 'MEMBER' : 'NONE',
           state: 'closed',
           body: 'Do not include the whole conversation',
           ...(number === 22 ? { pull_request: {} } : {}),
@@ -605,7 +607,8 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
           expect(context.relatedWork).toEqual(index === 0
             ? [
                 { number: 11, kind: 'issue', state: 'closed', title: 'Update rule handling' },
-                { number: 22, kind: 'pr', state: 'closed', title: 'Prior PR' },
+                // An outside author wrote this title, so only the reference stays.
+                { number: 22, kind: 'pr', state: 'closed' },
               ]
             : undefined)
         }
