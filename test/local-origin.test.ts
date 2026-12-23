@@ -228,7 +228,7 @@ describe('code that may be someone else\'s', () => {
     git('fetch', '-q', join(root, 'maria'), 'y:y')
     git('switch', '-q', 'y')
     const unknown = await check()
-    expect(unknown).toMatchObject({ count: 2, first: expect.stringMatching(/^[0-9a-f]{7} {2}Fix the parser and more .*… {2}\(Maria\[31m Lopez\)$/) })
+    expect(unknown).toMatchObject({ count: 2, first: expect.stringMatching(/^[0-9a-f]{7} {2}"Fix the parser and more .*…" by "Maria\[31m Lopez"$/) })
     expect(unknown!.first.length).toBeLessThan(110)
   })
 
