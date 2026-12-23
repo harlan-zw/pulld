@@ -122,8 +122,8 @@ async function findGuardCommand(
 
 function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
   return JSON.stringify({
-    // A second lock on the login, inside Claude itself. The path is a pattern there, so escape its brackets.
-    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '\\$&')})`] },
+    // A second lock on the login, inside Claude itself. The path is a pattern there, so "?" stands for its special characters.
+    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '?')})`] },
     ...(guardCommand
       ? {
           hooks: {
