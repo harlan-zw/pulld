@@ -75,11 +75,11 @@ import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
-import { defaultLocalExec, formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
+import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
-import { findNextStep, formatNextStep, startScreen } from './next-step.ts'
+import { findNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
@@ -1060,7 +1060,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (command.json)
         stdout(`${plainJson({ ...reviewRes.value, ...(nextStep ? { nextStep } : {}) })}\n`)
       else
-        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value)}${nextStep ? `\n${formatNextStep(nextStep)}` : ''}`)
+        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value)}${nextStep ? `\n${formatNextStep(nextStep)}\n` : ''}`)
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.
