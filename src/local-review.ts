@@ -1863,6 +1863,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const isLocalBranchReview = prNumber === undefined
   const driverPrNumber = prNumber ?? LOCAL_BRANCH_SYNTHETIC_PR_NUMBER
+  if (options.unsafeNoSandbox === true && isFork) {
+    return err({
+      _tag: 'Configuration',
+      message: `Refusing --unsafe-no-sandbox for PR #${prNumber}: the change comes from a fork. Run the review again without the flag.`,
+    })
+  }
   const sandbox = detectLocalSandbox(options)
   if (sandbox._tag === 'Err') {
     return err({
