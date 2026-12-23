@@ -25,13 +25,11 @@
               <span class="block">It runs on your machine.</span>
             </p>
             <div class="notch-actions flex flex-wrap items-center gap-2.5">
-              <a href="#first-review" class="pulld-pill-ink">
-                <span class="size-2 rounded-full bg-mint inline-block" aria-hidden="true" />
-                Run first review
+              <a href="#examples" class="pulld-pill-ink">
+                See a real review
               </a>
-              <a href="#sandbox" class="pulld-pill-outline">
-                See the sandbox
-                <UIcon name="i-lucide-arrow-right" class="size-3.5" aria-hidden="true" />
+              <a href="#try" class="pulld-pill-outline">
+                Run a review
               </a>
             </div>
           </div>

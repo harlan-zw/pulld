@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import ClosingSection from './_ClosingSection.vue'
-import CompareSection from './_CompareSection.vue'
-import FirstReview from './_FirstReview.vue'
+import CodeSection from './_CodeSection.vue'
 import HeroStage from './_HeroStage.vue'
-import HowItWorksSection from './_HowItWorksSection.vue'
-import LicenseSection from './_LicenseSection.vue'
-import PolicyWorkbench from './_PolicyWorkbench.vue'
-import ProvidersSection from './_ProvidersSection.vue'
-import SandboxSection from './_SandboxSection.vue'
+import KnowSection from './_KnowSection.vue'
+import PriceSection from './_PriceSection.vue'
+import QuestionsSection from './_QuestionsSection.vue'
+import RealReview from './_RealReview.vue'
+import TrySection from './_TrySection.vue'
 
 definePageMeta({ layout: false })
 useSeoMeta({
@@ -32,16 +31,15 @@ useSchemaOrg([
 <template>
   <div class="min-h-screen bg-chalk text-ink">
     <HeroStage />
-
     <main>
-      <FirstReview />
-      <HowItWorksSection />
-      <SandboxSection />
-      <PolicyWorkbench />
-      <ProvidersSection />
-      <CompareSection />
-      <LicenseSection />
+      <RealReview />
+      <TrySection />
+      <CodeSection />
+      <KnowSection />
+      <PriceSection />
+      <QuestionsSection />
       <ClosingSection />
     </main>
+    <SiteFooter />
   </div>
 </template>

@@ -1,4 +1,5 @@
 export const reviewCommand = 'npx pulldemon review'
+export const pullRequestCommand = 'npx pulldemon review --pr 123'
 export const doctorCommand = 'npx pulldemon doctor'
 export const uiCommand = 'npx pulldemon ui'
 export const selfHostCommand = 'npx pulldemon relay deploy --dir ./relay --owners <github-login>'
