@@ -6,7 +6,7 @@ import type { FakeGitHub, Files } from './fixtures/fake-github.ts'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { formatResultMarker } from '../src/core/result.ts'
+import { formatResultMarker, readResultMarker } from '../src/core/result.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { findNewLines, keepHigherRisk, MAX_SMALL_REVIEWS } from '../src/new-lines.ts'
 import { findingFingerprint, readReviewResult } from '../src/review-format.ts'
@@ -132,6 +132,27 @@ describe('a small review never makes an earlier result cleaner', () => {
     const small = await review({ priorChecks: [{ id, answer: 'gone' }] })
     expect(isSmall(small)).toBe(true)
     expect(small.stored).toMatchObject({ problems: [{ id, state: 'fixed' }] })
+  })
+
+  it.each([
+    ['is silent', undefined],
+    ['cannot tell', [{ id, answer: 'cannot tell' }]],
+  ] as [string, PriorCheck[] | undefined][])('asks again about a problem that nobody checked last time, and stays unclear when the reviewer %s', async (_name, priorChecks) => {
+    await review({ findings: [BUG], event: 'REQUEST_CHANGES' })
+    await push({ 'src/second.ts': lines('second') })
+    // The last review got no answer, for example from a reviewer that does not know the question.
+    const [comment] = github.state.comments
+    const last = readResultMarker(comment!.body)!
+    comment!.body = comment!.body.replace(/<!-- pulld:result:v1:.* -->/, formatResultMarker({ ...last, result: 'review', problems: last.problems.map(problem => ({ ...problem, state: 'not checked' })) }))
+    await github.save()
+
+    const small = await review({ ...(priorChecks ? { priorChecks } : {}) })
+    expect(isSmall(small)).toBe(true)
+    expect(small.turn.context).toMatchObject({ priorFindings: [{ fingerprint: id }] })
+    expect(small.value.outcome).not.toBe('clear')
+    expect(small.value.verdict).not.toBe('ready')
+    expect(small.stored?.problems.map(problem => problem.id)).toEqual([id])
+    expect(small.stored?.problems[0]!.state).not.toBe('fixed')
   })
 
   it('reads everything again when the last reviewer asked for changes and named no problem', async () => {
