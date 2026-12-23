@@ -120,6 +120,8 @@ describe('why Claude Code is not ready', () => {
       resume: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'unused' } }),
     }
     expect(await refusal({ drivers: [slow] })).toBe('Time ran out after 6 minutes, before Claude Code listed any problem.\n\nTry again, or review a smaller change:\n  npx pulldemon review --base main\n\nNo files changed.')
+    // Without the agent that the person chose, the same command could send the code to another company.
+    expect(await refusal({ drivers: [slow], driver: 'claude', model: 'opus 4' })).toContain('  npx pulldemon review --base main --driver claude --model \'opus 4\'\n')
   })
 
   it('keeps what you typed in the next command', async () => {

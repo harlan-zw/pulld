@@ -38,6 +38,8 @@ login="$HOME/.claude/.credentials.json"
 if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
 if [ "$1" = --help ]; then echo '--forward-subagent-text --include-hook-events'; exit 0; fi
 read -r request
+# This one renews an old login before the review. It asks no model.
+[ "$request" = /cost ] && exit 0
 case "$(cat "$login")" in
   *refuse*) echo ' tried' >> "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *stale*) echo fresh > "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;

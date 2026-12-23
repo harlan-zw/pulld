@@ -5,7 +5,7 @@ import type { Result } from './types.ts'
 import { execFile } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { claudeEnvironment } from './claude-environment.ts'
-import { readClaudeLoginState } from './claude-readiness.ts'
+import { readClaudeLoginState, withoutNetwork } from './claude-readiness.ts'
 import { macTokenEnv } from './drivers/claude.ts'
 import { DEFAULT_DAEMON_PROFILE } from './profile.ts'
 import { prepareJobSandbox } from './sandbox.ts'
@@ -96,7 +96,7 @@ export async function checkMacLogin(env: NodeJS.ProcessEnv, isLocked = isKeychai
   const { paths, cleanup } = prepared.value
   try {
     const claudeEnv = { ...claudeEnvironment(env), ...(macLogin === 'token' ? macTokenEnv(env, paths) : {}) } as Record<string, string>
-    const wrapped = paths.wrapCommand?.('claude', ['auth', 'status', '--json'], claudeEnv)
+    const wrapped = paths.wrapCommand?.('claude', ['auth', 'status', '--json'], withoutNetwork(claudeEnv))
     const loggedIn = wrapped && readLoggedIn(await runProgram({ ...wrapped, cwd: paths.workspaceDir }))
     if (loggedIn === true)
       return ok(undefined)
@@ -110,18 +110,4 @@ export async function checkMacLogin(env: NodeJS.ProcessEnv, isLocked = isKeychai
   finally {
     await cleanup()
   }
-}
-
-/**
- * Lets Claude Code renew its own login, outside the sandbox, where it can save the new one.
- * The sandbox can only read the Keychain. `/cost` starts Claude Code without asking a model.
- */
-export async function refreshMacLogin(env: NodeJS.ProcessEnv): Promise<void> {
-  await runProgram({
-    command: 'claude',
-    args: ['--print', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', ''],
-    env: claudeEnvironment(env),
-    cwd: tmpdir(),
-    input: '/cost',
-  })
 }

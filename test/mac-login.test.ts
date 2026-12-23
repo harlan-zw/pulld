@@ -42,6 +42,8 @@ place=outside; [ -n "$SANDBOXED" ] && place=inside
 state=$(cat "$folder/$place")
 if [ "$1" = auth ]; then
   echo "$place auth" >> "$folder/calls"
+  # With a network, this question starts to renew an old login and does not wait for the new one.
+  [ "$HTTPS_PROXY" = http://127.0.0.1:9 ] || echo "auth with a network" >> "$folder/calls"
   [ "$state" = silent ] && { echo 'Something broke'; exit 1; }
   [ "$state" = yes ] || [ "$state" = expired ] || [ "$state" = endless ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"loggedIn":true}'; exit 0; }
   echo '{"loggedIn":false}'; exit 1
