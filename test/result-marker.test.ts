@@ -178,6 +178,38 @@ describe('the stored review result', () => {
     expect(readReviewResult(comment())?.partial).toBeUndefined()
   })
 
+  it('never stores ready when a file was not read', () => {
+    const notRead = 'Not read: `dist/action.mjs` (built file).'
+    for (const body of [
+      comment({ notRead, autoMergeEnabled: true }),
+      renderLegacyReviewComment({ prNumber: 7, headSha: revision.headSha, event: 'APPROVE', body: 'Fine.', notRead }),
+    ]) {
+      // The review itself is complete, so it still counts for this commit.
+      expect(readReviewResult(rewordVisibleText(body))).toMatchObject({ result: 'review', flag: 'file not read' })
+      expect(readReviewResult(body)?.partial).toBeUndefined()
+    }
+    expect(reviewForRevision(rewordVisibleText(comment({ notRead })), revision)).toBe('Review')
+  })
+
+  it('keeps an earlier blocker behind a partial review that did not clear it', () => {
+    const earlier = readFinishedReview(comment({ findings: [blocker] }))!
+    const partial = { reason: 'The change is too large', previousBlocked: 'Blocked · 1 issue to fix before merge · V69', previousReview: earlier }
+    for (const body of [
+      comment({ partial }),
+      renderLegacyReviewComment({ prNumber: 7, event: 'APPROVE', body: 'Fine.', partial }),
+    ]) {
+      expect(readReviewResult(body)).toMatchObject({ result: 'review', partial: true })
+      expect(readFinishedReview(rewordVisibleText(body))).toEqual(earlier)
+      // Before the stored result, only the visible words said so.
+      expect(readFinishedReview(body.replace(/^<!-- pulld:result:.*\n/m, ''))).toMatchObject({ result: 'blocked', value: 69 })
+    }
+    // Its own problems replace the earlier result.
+    const again = readFinishedReview(comment({ findings: [{ ...blocker, summary: 'Another key is printed' }], partial }))!
+    expect(again.problems.map(problem => problem.summary)).toEqual(['Another key is printed'])
+    // A complete review clears it, whatever the text says.
+    expect(readFinishedReview(comment({ summaryNote: comment({ partial }) }))?.result).toBe('ready')
+  })
+
   it('ignores a marker that is quoted, copied into text or damaged', () => {
     const ready = comment()
     const marker = ready.split('\n').find(line => line.startsWith('<!-- pulld:result:'))!

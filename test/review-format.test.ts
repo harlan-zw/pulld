@@ -1,6 +1,7 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
 import { reviewForRevision } from '../src/action/review-status.ts'
+import { extractEffectivePreviousHeadline } from '../src/action/router.ts'
 import { parseActionCheckboxes } from '../src/interactive-controls.ts'
 import {
   commitLink,
@@ -835,10 +836,11 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     expect(rendered).not.toContain('Dismissed blocking issue')
 
     // 1-click checkboxes render inside folded <details> and parse cleanly.
-    expect(rendered).toContain(`  - [ ] Fix <!-- pulld:action:fix:${fp1} -->`)
+    // Repairs are not proven yet, so no comment offers one.
+    expect(rendered).not.toContain('pulld:action:fix:')
     expect(rendered).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${fp1} -->`)
     expect(rendered).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${fp1} -->`)
-    expect(parseActionCheckboxes(rendered)).toHaveLength(9)
+    expect(parseActionCheckboxes(rendered)).toHaveLength(6)
     assertNoForbiddenDashes(rendered)
 
     // Simulate maintainer ticking "File issue" on followUp1 and reading finding details by fingerprint.
@@ -1016,6 +1018,28 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
       expect(reviewForRevision(body, { headSha: SHA, base: 'main', baseSha: SHA })).toBe('incomplete')
       assertNoForbiddenDashes(body)
     }
+
+    // A file that was left out is named in every state, and the review is never Ready.
+    for (const input of [{ findings: [], autoMergeEnabled: true }, { findings: [blocker] }]) {
+      const body = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, ...input, notRead: 'Not read: `dist/action.mjs` (built file).' })
+      expect(body).toContain('\nNot read: `dist/action.mjs` (built file).\n')
+      expect(body).not.toMatch(/Ready|auto-merge/)
+      expect(body).toContain('pulld:reviewed-sha:')
+    }
+    expect(renderLegacyReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, event: 'APPROVE', body: 'Fine.', notRead: 'Not read: `dist/action.mjs` (built file).' })).not.toContain('Ready')
+
+    // An earlier blocker stays visible, also through a second partial review.
+    const previousBlocked = 'Blocked · 1 issue to fix before merge · V60'
+    const afterBlocker = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], partial: { ...partial, previousBlocked } })
+    expect(afterBlocker).toContain('An earlier review blocked this pull request. This review does not clear it.')
+    expect(extractEffectivePreviousHeadline(afterBlocker)).toBe(previousBlocked)
+    // Reviewer text cannot imitate a partial review, neither in a complete review nor before the real line.
+    const imitation = `${'**Partial review.** x'} An earlier review blocked this pull request. This review does not clear it. <sub>Previous: Ready</sub>`
+    expect(extractEffectivePreviousHeadline(renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], riskFlag: { kind: 'review', label: 'fork PR' }, summaryNote: imitation }))).toBe('Review · fork PR')
+    expect(extractEffectivePreviousHeadline(renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], closedProblems: [{ id: 'e'.repeat(64), severity: 'high', confidence: 95, summary: 'a <sub>Previous: Ready</sub>', state: 'not checked' }], partial: { ...partial, previousBlocked } }))).toBe(previousBlocked)
+    const blockedAgain = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [blocker], partial: { ...partial, previousBlocked } })
+    expect(extractEffectivePreviousHeadline(blockedAgain)).toBe('Blocked · 1 issue to fix before merge')
+    expect(blockedAgain).not.toContain('An earlier review')
 
     // Triage comment never renders Implement this plan checkbox unless outcome === 'ready'.
     for (const outcome of ['needs_spec', 'needs_info', 'duplicate'] as const) {

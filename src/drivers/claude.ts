@@ -2,11 +2,14 @@ import type { ChildProcess } from 'node:child_process'
 import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
-import { err, isPlainObject } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { withExplicitGitFolders } from '../git-folders.ts'
+import { err, isPlainObject, ok } from '../types.ts'
+import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -15,6 +18,7 @@ export interface ClaudeDriverOptions {
   env?: NodeJS.ProcessEnv
   spawn?: typeof spawn
   checkAuth?: typeof checkClaudeAuthentication
+  checkGuard?: typeof checkPathGuard
 }
 
 const MAX_LOG_SUMMARY_CHARS = 2000
@@ -40,13 +44,79 @@ function toStringEnv(source: NodeJS.ProcessEnv): Record<string, string> {
   return out
 }
 
-function formatGuardCommand(guardScriptPath: string): string {
-  return /[\s"'`$\\]/.test(guardScriptPath)
-    ? `node ${JSON.stringify(guardScriptPath)}`
-    : `node ${guardScriptPath}`
+function quoteGuardPath(path: string): string {
+  return /^[\w./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
 }
 
-function buildGuardSettingsJson(guardScriptPath: string): string {
+function formatGuardCommand(guardScriptPath: string, guardNodePath: string): string {
+  return `${quoteGuardPath(guardNodePath)} ${quoteGuardPath(guardScriptPath)}`
+}
+
+const GUARD_CHECK_TIMEOUT_MS = 10_000
+const GUARD_CHECK_PATH = '/pulld-guard-check'
+
+/**
+ * Runs the guard the way Claude does, against a path that it must refuse.
+ * The exit code is not enough, because a shell also exits with 2 when it cannot read the command.
+ */
+export async function checkPathGuard(
+  guardCommand: string,
+  sandbox: DriverRunContext['sandbox'],
+  env: Record<string, string>,
+): Promise<Result<void, TaskFailure>> {
+  const shell = { command: 'sh', args: ['-c', guardCommand], env }
+  const wrapped = sandbox.wrapCommand?.(shell.command, shell.args, env) ?? shell
+  const outcome = await new Promise<{ exitCode: number | null, stderr: string, failure: string }>((resolveOutcome) => {
+    const child = execFile(wrapped.command, wrapped.args, {
+      cwd: sandbox.workspaceDir,
+      env: wrapped.env,
+      timeout: GUARD_CHECK_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+    }, (error, _stdout, stderr) => {
+      const failure = error?.killed ? 'It timed out.' : child.exitCode === null ? error?.message ?? '' : ''
+      resolveOutcome({ exitCode: child.exitCode, stderr: stderr.trim(), failure })
+    })
+    child.stdin?.on('error', () => {
+      // The guard can exit before it reads its input. The result decides.
+    })
+    child.stdin?.end(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: GUARD_CHECK_PATH } }))
+  })
+  if (outcome.exitCode === 2 && outcome.stderr.includes(`Blocked path outside workspace: ${GUARD_CHECK_PATH}`))
+    return ok(undefined)
+  const detail = truncateSummary([outcome.failure, outcome.stderr].filter(Boolean).join(' '))
+  return err({
+    _tag: 'Configuration',
+    message: hideHomeFolder(`Command: ${guardCommand} Exit code: ${outcome.exitCode ?? 'none'}.${detail ? ` ${detail}` : ''}`),
+  })
+}
+
+/** The hook runs in the reviewed repository, so a relative PATH entry could pick a program from it. */
+function findNodeOnPath(path = ''): string | undefined {
+  return path.split(delimiter).filter(isAbsolute).map(folder => join(folder, 'node')).find(existsSync)
+}
+
+/** Picks a command that runs the guard. Some installs of Node.js work only through `node` on PATH. */
+async function findGuardCommand(
+  guardScriptPath: string,
+  ctx: DriverRunContext,
+  env: Record<string, string>,
+  check: typeof checkPathGuard,
+): Promise<Result<string, TaskFailure>> {
+  const failures: string[] = []
+  const { guardNodePath } = ctx.sandbox
+  // A Docker image names its own `node`. The PATH of this machine says nothing about it.
+  const nodes = guardNodePath === 'node' ? [guardNodePath] : [guardNodePath, findNodeOnPath(env.PATH)].filter(node => node !== undefined)
+  for (const node of new Set(nodes)) {
+    const command = formatGuardCommand(guardScriptPath, node)
+    const checked = await check(command, ctx.sandbox, env)
+    if (checked._tag === 'Ok')
+      return ok(command)
+    failures.push(checked.error.message)
+  }
+  return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
+}
+
+function buildGuardSettingsJson(guardCommand: string): string {
   return JSON.stringify({
     hooks: {
       PreToolUse: [
@@ -55,7 +125,9 @@ function buildGuardSettingsJson(guardScriptPath: string): string {
           hooks: [
             {
               type: 'command',
-              command: formatGuardCommand(guardScriptPath),
+              command: guardCommand,
+              // Without this, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
+              onFailure: 'block',
             },
           ],
         },
@@ -104,22 +176,26 @@ function parseClaudeUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-/** Claude reports the reset time in Unix seconds. Only a rejected request says which limit was hit. */
-function parseLimitReset(info: unknown): string | undefined {
-  if (!isPlainObject(info) || info.status !== 'rejected' || !isNonNegativeInt(info.resetsAt))
+const MAX_LIMIT_WINDOW_MS = 40 * 24 * 60 * 60 * 1000
+
+/** Claude reports the reset time in Unix seconds. A time outside a billing month is a mistake, so nobody waits for it. */
+function parseLimitReset(resetsAt: unknown): string | undefined {
+  if (!isNonNegativeInt(resetsAt))
     return undefined
-  const reset = new Date(info.resetsAt * 1000)
-  return Number.isFinite(reset.getTime()) ? reset.toISOString() : undefined
+  const wait = resetsAt * 1000 - Date.now()
+  return wait > 0 && wait < MAX_LIMIT_WINDOW_MS ? new Date(resetsAt * 1000).toISOString() : undefined
 }
 
-function classifyClaudeFailure(diagnostic: string, usage?: Usage, retryAt?: string): Result<never, TaskFailure> {
+function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retryAt?: string }): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limit)
+    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...limit, limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Claude refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|\b401\b|\b403\b/i.test(diagnostic))
     return err({ _tag: 'Authorization', message: 'Claude authentication failed. Run claude auth login, then retry.', ...withUsage })
   if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|usage credits required|\b429\b/i.test(diagnostic))
-    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...(retryAt ? { retryAt } : {}), ...withUsage })
+    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...withUsage })
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
     return err({ _tag: 'Transient', message: 'Claude could not complete the request. Retry the run.', ...withUsage })
   if (/unknown (?:option|flag|model)|invalid (?:option|flag|model|argument)|unrecognized option|model.*(?:unavailable|not found|not exist)|unsupported.*(?:flag|option)/i.test(diagnostic))
@@ -153,6 +229,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
   const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawn ?? spawn
   const checkAuth = options.checkAuth ?? checkClaudeAuthentication
+  const checkGuard = options.checkGuard ?? checkPathGuard
 
   const executeTurn = async (
     ctx: DriverRunContext,
@@ -202,16 +279,27 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       args.push('--max-turns', String(ctx.job.limits.maxTurns))
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--resume', resumeSessionId.trim())
-    if (ctx.sandbox.guardScriptPath && ctx.sandbox.guardScriptPath.trim().length > 0)
-      args.push('--settings', buildGuardSettingsJson(ctx.sandbox.guardScriptPath.trim()))
     if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...toStringEnv(claudeEnvironment(baseEnv)),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
+      CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+    })
+
+    const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
+    if (guardScriptPath) {
+      const guard = await findGuardCommand(guardScriptPath, ctx, env, checkGuard)
+      if (guard._tag === 'Err')
+        return guard
+      args.push('--settings', buildGuardSettingsJson(guard.value))
+      if (ctx.signal.aborted)
+        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
     }
 
     const wrapped = ctx.sandbox.wrapCommand
@@ -222,6 +310,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let resultText: string | undefined
     let usage: Usage | undefined
     let limitReset: string | undefined
+    let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
     const textDeltas: string[] = []
@@ -246,7 +335,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         sessionId = parsed.session_id.trim()
 
       if (parsed.type === 'rate_limit_event') {
-        limitReset = parseLimitReset(parsed.rate_limit_info) ?? limitReset
+        // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
+        const info = parsed.rate_limit_info
+        limitReset = isPlainObject(info) && info.status === 'rejected' ? parseLimitReset(info.resetsAt) : undefined
         return
       }
 
@@ -254,6 +345,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
+          limitConfirmed = true
           errorLines.push('Claude rate limit')
           return
         }
@@ -439,7 +531,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyClaudeFailure(diagnostic, usage, limitReset)
+      return classifyClaudeFailure(diagnostic, usage, limitConfirmed ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined)
     }
 
     return finishAssistantTurn(ctx, {

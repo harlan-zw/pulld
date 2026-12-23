@@ -1,9 +1,14 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   classifyFindingScope,
   detectRevertTarget,
+  indexDiffLines,
   parseAddedDiffLines,
+  resolveFindingLine,
 } from '../src/finding-scope.ts'
+
+const readLineFixture = (name: string) => readFileSync(new URL(`./fixtures/finding-lines/${name}`, import.meta.url), 'utf8')
 
 describe('parseAddedDiffLines', () => {
   it('records added head line numbers across multiple files and hunks', () => {
@@ -70,6 +75,92 @@ describe('parseAddedDiffLines', () => {
     expect([...parsed.get('src/my file.ts')!]).toEqual([2, 3])
     expect(parseAddedDiffLines('').size).toBe(0)
   })
+})
+
+// Ten findings from real reviews. Seven of them cited the row of the patch file.
+// The patches keep their rows and hunks. Only the lines that the findings name keep their text.
+interface SavedFinding { patch: string, path: string, citedLine: number, sourceLine: number, sourceText: string, summary: string }
+const savedFindings = JSON.parse(readLineFixture('findings.json')) as SavedFinding[]
+
+describe('resolveFindingLine', () => {
+  it.each(savedFindings)('points at the code it names: $path:$citedLine', ({ patch, path, citedLine, sourceLine, sourceText }) => {
+    const diff = indexDiffLines(readLineFixture(patch))
+    const line = resolveFindingLine({ path, line: citedLine }, [diff])
+    expect(line).toBe(sourceLine)
+    expect(diff.get(path)?.lines.find(entry => entry.newLine === line)?.text.trim()).toBe(sourceText)
+    expect(resolveFindingLine({ path, line: citedLine, quote: sourceText }, [diff])).toBe(sourceLine)
+  })
+
+  // Rows 6 to 10 of this patch hold source lines 7 to 11. Row 14 holds source line 41.
+  const repeated = indexDiffLines([
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -6,3 +6,8 @@',
+    ' function first() {',
+    '+  return null',
+    '+  // seven more',
+    '+  save(first)',
+    '+  save(second)',
+    '+  log(first)',
+    ' }',
+    ' ',
+    '@@ -39,2 +41,2 @@',
+    '+  return null',
+    '-  return old',
+    ' }',
+    '',
+  ].join('\n'))
+
+  it.each([
+    ['keeps a cited source line that holds the quote', { line: 7, quote: '  return null' }, 7],
+    ['uses the quote when the cited row is also a source line', { line: 8, quote: 'save(first)' }, 9],
+    ['separates two equal lines by the row that was cited', { line: 14, quote: 'return null' }, 41],
+    ['separates two equal lines by the nearest number', { line: 38, quote: 'return null' }, 41],
+    ['accepts a quote copied with its diff marker', { line: 8, quote: '+  save(first)' }, 9],
+    ['accepts part of a line', { line: 1, quote: 'seven more' }, 8],
+    ['keeps a cited line that holds a short quote', { line: 10, quote: 'save' }, 10],
+    ['finds a line from the quote alone', { quote: 'log(first)' }, 11],
+    ['drops a cited line that its own quote contradicts', { line: 7, quote: 'thisCodeDoesNotExist()' }, undefined],
+    ['drops a cited patch row that its own quote contradicts', { line: 14, quote: 'thisCodeDoesNotExist()' }, undefined],
+    ['drops a line that no source confirms', { line: 900 }, undefined],
+    ['drops a quote that fits two lines when no number was cited', { quote: 'return null' }, undefined],
+    ['reads a removed line on the old side', { line: 15, side: 'LEFT' as const }, 39],
+  ])('%s', (_name, finding, expected) => {
+    expect(resolveFindingLine({ path: 'src/a.ts', ...finding }, [repeated])).toBe(expected)
+  })
+
+  it('uses the head file for lines outside the change', () => {
+    const headFile = Array.from({ length: 60 }, (_, i) => i === 29 ? 'export const limit = 5' : `line ${i + 1}`).join('\n')
+    expect(resolveFindingLine({ path: 'src/a.ts', line: 30 }, [repeated], headFile)).toBe(30)
+    expect(resolveFindingLine({ path: 'src/a.ts', line: 14, quote: 'export const limit = 5' }, [repeated], headFile)).toBe(30)
+    expect(resolveFindingLine({ path: 'src/other.ts', line: 30 }, [repeated], headFile)).toBe(30)
+    expect(resolveFindingLine({ path: 'src/other.ts', line: 61 }, [repeated], headFile)).toBeUndefined()
+  })
+})
+
+// Git writes a link that becomes a file as a deleted file and then a new file.
+it('keeps the added lines of a file that replaced a link', () => {
+  const diff = [
+    'diff --git a/CLAUDE.md b/CLAUDE.md',
+    'deleted file mode 120000',
+    '--- a/CLAUDE.md',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-AGENTS.md',
+    '\\ No newline at end of file',
+    'diff --git a/CLAUDE.md b/CLAUDE.md',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/CLAUDE.md',
+    '@@ -0,0 +1,3 @@',
+    '+one',
+    '+two',
+    '+three',
+    '',
+  ].join('\n')
+  expect([...parseAddedDiffLines(diff).get('CLAUDE.md') ?? []]).toEqual([1, 2, 3])
+  expect(resolveFindingLine({ path: 'CLAUDE.md', line: 14 }, [indexDiffLines(diff)])).toBe(2)
 })
 
 describe('classifyFindingScope', () => {

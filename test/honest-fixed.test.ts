@@ -3,7 +3,7 @@ import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../s
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
-import { findingFingerprint, readReviewResult } from '../src/review-format.ts'
+import { findingFingerprint, readFinishedReview, readReviewResult } from '../src/review-format.ts'
 
 const repository = 'acme/app'
 const base = { ref: 'main', sha: 'b'.repeat(40) }
@@ -19,6 +19,7 @@ const blocker: ReviewFindingProposal = {
 const note: ReviewFindingProposal = { summary: 'The retry has no test', proof: 'No test covers it.', severity: 'medium', confidence: 80, path: 'src/retry.ts', line: 7 }
 const id = findingFingerprint(blocker)
 const noteId = findingFingerprint(note)
+const patch = '@@ -41,3 +41,3 @@\n a\n-b\n+c\n d'
 
 class Socket implements ActionWebSocket {
   readyState = 0
@@ -47,7 +48,7 @@ function pullRequest() {
   const written: string[] = []
   let push = 0
 
-  async function review(findings: ReviewFindingProposal[], priorChecks?: PriorCheck[], daemon: { checksEarlier?: true } = { checksEarlier: true }) {
+  async function review(findings: ReviewFindingProposal[], priorChecks?: PriorCheck[], daemon: { checksEarlier?: true } = { checksEarlier: true }, readsAll = true) {
     push++
     const head = { sha: String(push).repeat(40), ref: 'feat/x', repo: { full_name: repository } }
     const proposal: SafeOutputProposal = { type: 'post_review', prNumber: 5, event: 'COMMENT', body: '', comments: [], findings, value: 80, ...(priorChecks ? { priorChecks } : {}) }
@@ -59,6 +60,7 @@ function pullRequest() {
       prNumber: 5,
       trigger: 'pr_review',
       eventName: 'pull_request',
+      eventPayload: { action: 'synchronize', number: 5, pull_request: { number: 5, state: 'open', draft: false, base, head, labels: [] }, repository: { full_name: repository } },
       relayToken: 'client-token',
       githubToken: 'ghs_example_value',
       skipSnapshot: true,
@@ -81,6 +83,8 @@ function pullRequest() {
         const path = url.pathname.replace(`/repos/${repository}`, '')
         const method = init?.method ?? 'GET'
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+        if (readsAll && path.startsWith('/compare/'))
+          return new Response(`diff --git a/src/login.ts b/src/login.ts\n--- a/src/login.ts\n+++ b/src/login.ts\n${patch}\n`)
         if (path === '/v1/jobs') {
           prompts.push(body.prompt)
           return Response.json({ job: { id: body.id }, jobId: body.id }, { status: 201 })
@@ -99,7 +103,7 @@ function pullRequest() {
         if (path === '/pulls/5')
           return Response.json({ number: 5, state: 'open', draft: false, base, head, labels: [] })
         if (path === '/pulls/5/files')
-          return Response.json([{ filename: 'src/login.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -40,3 +40,3 @@\n a\n-b\n+c\n d' }])
+          return Response.json([{ filename: 'src/login.ts', status: 'modified', additions: 1, deletions: 1, patch }])
         if (path === '/pulls/5/comments')
           return Response.json(threads.map(({ comment }) => ({ ...comment, user: { login: 'github-actions[bot]' } })))
         if (path === '/pulls/5/reviews') {
@@ -213,6 +217,21 @@ describe('an earlier problem after a new push', () => {
     const { open, closed } = settleProblems({ before, raised: [], checks, partial: true })
     expect(open).toMatchObject([{ id }])
     expect(closed).toMatchObject([{ id: noteId, state: 'not raised' }])
+  })
+
+  it('asks about the old blocker and the new note after a review that did not read everything', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    const { comment, result } = await pr.review([note], undefined, undefined, false)
+    expect(result).toBe('review')
+    expect(comment).toContain('This review does not clear it.')
+    expect(comment).toContain('- Not checked on this commit · The token is written to the log')
+    // The blocker still counts, and nothing that the partial review found is lost.
+    expect(readFinishedReview(comment)).toMatchObject({ result: 'blocked', problems: [{ id: noteId, state: 'open' }, { id, state: 'not checked' }] })
+    const fixed = await pr.review([], [{ id, answer: 'gone' }, { id: noteId, answer: 'gone' }])
+    expect(pr.prompts[2]).toContain('priorFindings')
+    expect(fixed.result).toBe('ready')
+    expect(fixed.comment).toContain('- Fixed · The retry has no test\n- Fixed · The token is written to the log\n')
   })
 
   it('shows an open problem to the merge rules, which run before the comment', () => {
