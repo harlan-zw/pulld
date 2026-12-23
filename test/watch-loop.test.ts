@@ -450,6 +450,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     await pass(12 * HOUR)
     expect(world.reviews).toHaveLength(5)
     expect(session.state.today).toEqual({ date: '2026-12-25', started: 2 })
+    expect(session.state.finished).toBe(5)
   })
 
   it('shows why GitHub cannot be read, and starts nothing on old information', async () => {

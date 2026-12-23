@@ -224,6 +224,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       if (answer._tag === 'Err')
         return handleReviewFailure(entry, answer.error)
       review = answer.value
+      state.finished++
       // A push can land between the last check and the start. The review then covers that newer commit.
       entry.headSha = review.headSha
       // Save it before the post, so a crash or an outage cannot lose a finished review.
