@@ -86,7 +86,7 @@ export function formatNextStep(step: NextStep): string {
 /** What a person sees when they type only the name of the program. It starts no agent. */
 export async function startScreen(project: Project): Promise<string> {
   const review = 'npx pulldemon review'
-  const step = await resolveGitRepoRoot(project.exec, project.cwd) === undefined
+  const step = (await resolveGitRepoRoot(project.exec, project.cwd)).root === undefined
     ? { text: 'Go to your project folder. Then review your changes:', command: review }
     : await hasChanges(project)
       ? { text: 'Review your changes:', command: review }

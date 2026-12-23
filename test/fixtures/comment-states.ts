@@ -76,6 +76,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'fixed': [{ ...after, earlier: [old(deploy, 'fixed', after.headSha)] }],
   'fixed-one-of-two': [{ ...after, problems: [key], earlier: [old(deploy, 'fixed', after.headSha)] }],
   'still-open': [{ ...after, problems: [{ ...deploy, unconfirmed: true }] }],
+  'lost-problems': [{ ...after, lostBlockers: 2 }],
   'not-checked': [{ ...after, earlier: [old(deploy, 'not checked')], suggestUpdate: true }],
   'notes-only': [{ ...app, notes, earlier: [old(note('The retry has no test', 'src/retry.ts', 4), 'not raised')] }, { agent: 'Codex' }],
   // Samples. No real review showed these yet.

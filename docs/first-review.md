@@ -62,6 +62,7 @@ The first line says what to do.
 | `Fix 1 problem before you push.` | The review shows the place, the reason and a fix |
 | `Please check 1 possible problem.` | It could be serious, but the reviewer could not confirm it |
 | `Please read deploy.yml yourself.` | A mistake in this file could do real harm, so a person should read it |
+| `Please run the review again.` | Part of its answer was lost. The review shows the rest |
 | `Please read the rest yourself.` | The change was too large, or a part was left out. The review names it |
 
 Optional notes can wait. A review can miss a bug, and it does not run your tests.

@@ -30,6 +30,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | --- | --- |
 | `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
+| `Set PULLD_OPENCODE_MODEL to a provider and model` | From 0.28.1, OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `This folder is not a Git project` | Go to the folder of your project, then run it again |
 | `Cannot find a main branch with a commit` | Commit your work first, or name the branch: `npx pulldemon review --base develop` |
 | `No changes to review` | Run the command on the next line. It names your newest open pull request, or your last commit |
