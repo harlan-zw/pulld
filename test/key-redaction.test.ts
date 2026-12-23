@@ -56,7 +56,6 @@ const keys: Record<string, string> = {
   'OpenSSH': file('OPENSSH PRIVATE KEY', Buffer.concat([Buffer.from('openssh-key-v1\0\0\0\0\x04none\0\0\0\x04none\0\0\0\0\0\0\0\x01'), letters(1_800)]), 70),
   'a very large RSA key': file('RSA PRIVATE KEY', rsaKey(2_048)),
 }
-const LONG_LOG = 'a log with a lot of text before each line'
 const eachLine = (prefix: (number: number) => string) => (key: string) => key.trimEnd().split('\n').map((line, index) => prefix(index + 1) + line).join('\n')
 const forms: Record<string, (key: string) => string> = {
   'a file': key => key,
@@ -75,7 +74,8 @@ const forms: Record<string, (key: string) => string> = {
   'lines that end with a sign': key => key.trimEnd().split('\n').map(line => `${line}$`).join('\n'),
   'one line with semicolons': key => key.trimEnd().replaceAll('\n', ';'),
   'narrow lines': key => key.replace(/(?<=-----\n)[^:]+?(?=\n-----END)/, body => wrap(body.replaceAll('\n', ''), 20)),
-  [LONG_LOG]: eachLine(number => `Build and deploy the website\tPrint the configuration of the deployment\t2026-12-24T05:19:${String(number % 60).padStart(2, '0')}.1234567Z `),
+  'a log with a lot of text before each line': eachLine(number => `Build and deploy the website\tPrint the configuration of the deployment\t2026-12-24T05:19:${String(number % 60).padStart(2, '0')}.1234567Z `),
+  'a log with colours': key => key.trimEnd().split('\n').map(line => `\u001B[32m+${line}\u001B[0m`).join('\n'),
   'one line with spaces': key => key.trimEnd().replaceAll('\n', ' '),
   'one line without spaces': key => key.replaceAll('\n', ''),
   'a list of strings': key => JSON.stringify(key.trimEnd().split('\n')),
@@ -113,11 +113,20 @@ describe('a private key', () => {
     for (const [kind, key] of Object.entries(keys)) {
       const whole = forms[form]!(key)
       const from = whole.indexOf('KEY-----') + 8
-      for (const part of [0.2, 0.5, 0.77, 0.9]) {
+      for (const part of [0.04, 0.2, 0.5, 0.77, 0.9]) {
         const output = redactSecrets(whole.slice(0, from + Math.round((whole.indexOf('-----END') - from) * part)))
-        // Only a piece of the last line can stay. Such a piece is too short to tell it from a word.
-        // After a lot of other text, a longer piece without a digit counts as a word too. A whole line has 64 letters or more.
-        expect(visible(key, output), `${kind}, ${part}`).toBeLessThan(form === LONG_LOG ? 56 : 32)
+        // Only a piece of the last line can stay, when it is too short to tell it from a word. A whole line has 64 letters or more.
+        expect(visible(key, output), `${kind}, ${part}`).toBeLessThan(32)
+      }
+    }
+  })
+
+  it('is hidden wherever the cut falls in its first two lines', () => {
+    for (const form of ['a file', 'an added file in a diff', 'a log with colours', 'a log with a lot of text before each line', 'search results']) {
+      for (const [kind, key] of Object.entries(keys)) {
+        const text = forms[form]!(key)
+        for (let cut = text.indexOf('KEY-----') + 8; cut < Math.min(900, text.indexOf('-----END')); cut++)
+          expect(visible(key.slice(0, 900), redactSecrets(text.slice(0, cut))), `${form}, ${kind}, ${cut}`).toBeLessThan(32)
       }
     }
   })
