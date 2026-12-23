@@ -119,7 +119,10 @@ describe('resolveFindingLine', () => {
     ['separates two equal lines by the nearest number', { line: 38, quote: 'return null' }, 41],
     ['accepts a quote copied with its diff marker', { line: 8, quote: '+  save(first)' }, 9],
     ['accepts part of a line', { line: 1, quote: 'seven more' }, 8],
+    ['keeps a cited line that holds a short quote', { line: 10, quote: 'save' }, 10],
     ['finds a line from the quote alone', { quote: 'log(first)' }, 11],
+    ['drops a cited line that its own quote contradicts', { line: 7, quote: 'thisCodeDoesNotExist()' }, undefined],
+    ['drops a cited patch row that its own quote contradicts', { line: 14, quote: 'thisCodeDoesNotExist()' }, undefined],
     ['drops a line that no source confirms', { line: 900 }, undefined],
     ['drops a quote that fits two lines when no number was cited', { quote: 'return null' }, undefined],
     ['reads a removed line on the old side', { line: 15, side: 'LEFT' as const }, 39],
@@ -134,6 +137,30 @@ describe('resolveFindingLine', () => {
     expect(resolveFindingLine({ path: 'src/other.ts', line: 30 }, [repeated], headFile)).toBe(30)
     expect(resolveFindingLine({ path: 'src/other.ts', line: 61 }, [repeated], headFile)).toBeUndefined()
   })
+})
+
+// Git writes a link that becomes a file as a deleted file and then a new file.
+it('keeps the added lines of a file that replaced a link', () => {
+  const diff = [
+    'diff --git a/CLAUDE.md b/CLAUDE.md',
+    'deleted file mode 120000',
+    '--- a/CLAUDE.md',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-AGENTS.md',
+    '\\ No newline at end of file',
+    'diff --git a/CLAUDE.md b/CLAUDE.md',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/CLAUDE.md',
+    '@@ -0,0 +1,3 @@',
+    '+one',
+    '+two',
+    '+three',
+    '',
+  ].join('\n')
+  expect([...parseAddedDiffLines(diff).get('CLAUDE.md') ?? []]).toEqual([1, 2, 3])
+  expect(resolveFindingLine({ path: 'CLAUDE.md', line: 14 }, [indexDiffLines(diff)])).toBe(2)
 })
 
 describe('classifyFindingScope', () => {
