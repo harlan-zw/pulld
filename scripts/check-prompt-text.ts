@@ -1,5 +1,5 @@
 /**
- * Checks that the installed agent programs send a prompt as plain text, and never add a file to it.
+ * Checks that the installed agent programs send a prompt to the model as plain text.
  * Run it after a program updates: node scripts/check-prompt-text.ts [claude codex agy opencode]
  * Needs Linux and Bubblewrap. It uses an empty home, a fake key and a fake model server, with no network.
  * CLAUDE_BIN, CODEX_BIN, AGY_BIN and OPENCODE_BIN name another program file to check.
@@ -38,7 +38,7 @@ const PROGRAMS: Record<string, Program> = {
   agy: { driver: createAgyDriver(), env: { GEMINI_API_KEY: 'fake', GOOGLE_GEMINI_BASE_URL: SERVER } },
   opencode: { driver: createOpenCodeDriver(), env: { OPENCODE_CONFIG_CONTENT: JSON.stringify(OPENCODE_MODEL) }, model: 'check/check' },
 }
-// Claude Code with its switch off adds files. That proves this check can see one.
+// The control. With the switch off, the result must differ, which proves that this check works.
 const CLAUDE_SWITCH_OFF = { CLAUDE_CODE_DISABLE_FILE_MENTIONS: '', CLAUDE_CODE_DISABLE_ATTACHMENTS: '' }
 
 function events(url: string): object[] {
@@ -111,7 +111,7 @@ async function checkInside(id: string): Promise<void> {
   await check('as its driver starts it', program.driver, {}, 'plain')
   if (id === 'claude') {
     await check('with its switch off', program.driver, CLAUDE_SWITCH_OFF, 'adds files')
-    // A name inside the workspace can look like a package name, so the second layer leaves it alone.
+    // A name inside the workspace can look like a package name, so escaping leaves it alone.
     await check('with its switch off and the prompt escaped', withPlainPrompts(program.driver), CLAUDE_SWITCH_OFF, 'plain', /ADDED-(?:HOME|OUTSIDE)/g)
   }
   process.exit()

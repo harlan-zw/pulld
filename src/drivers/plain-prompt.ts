@@ -15,7 +15,7 @@ const OUTSIDE = new RegExp(String.raw`${AT}(?=[${HIDDEN}"'\x60([{<]*(?:/(?![\]-]
 const QUOTED = new RegExp(String.raw`${AT}+(?=[${HIDDEN}]*"([^"]*)")`, 'gu')
 
 /**
- * Puts a space after each `@` that points outside the workspace. The space is visible on purpose:
+ * Puts a space after an `@` that is not part of code or a name. The space is visible on purpose:
  * a program can drop hidden characters. Diffs, decorators and package names stay as they are.
  */
 export function escapeFileMentions(text: string): string {
