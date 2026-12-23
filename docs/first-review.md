@@ -59,3 +59,15 @@ Every other AI model gets Pulldemon's own instructions. Claude gets them too whe
 
 A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.
 A review can miss a bug, and it does not run your tests.
+
+## Ask your coding agent
+
+Your coding agent can run the review for you. Install the skill in your project.
+
+```bash
+npx skills add harlan-zw/pulld --skill pulld-review
+```
+
+Then start a new chat in that project and ask.
+
+> Use pulld-review on my uncommitted edits with my configured provider. If setup is missing, preview the diff here.
