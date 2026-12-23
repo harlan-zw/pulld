@@ -23,7 +23,7 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\b(sk-proj-[\w-]{8,})\b/g, 'sk-proj-***'],
   [/\b(sk-)[\w-]{16,}\b/g, '$1***'],
   // Codex. A real one holds digits and capital letters. Names in code, such as rt_mutex_lock, do not hold both.
-  [/\brt_(?=[\w.-]*\d)(?=[\w.-]*[A-Z])[\w.-]{20,}/g, 'rt_***'],
+  [/\brt_(?=[\w.-]{0,200}\d)(?=[\w.-]{0,200}[A-Z])[\w.-]{20,}/g, 'rt_***'],
   [/\b(Bearer\s+)[\w.-]{16,}\b/gi, '$1***'],
   // Looks for the second part first. Otherwise a long word with many `eyJ` takes minutes.
   [/(?<![\w-])(?=[\w-]*\.eyJ[\w-]{10,}\.[\w-]{10,}\b)([\w-]*?)\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}\b/g, '$1[REDACTED_JWT]'],
