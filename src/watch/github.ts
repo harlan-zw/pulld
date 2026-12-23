@@ -53,7 +53,7 @@ function explainFailure(repository: string, answer: Answer | undefined, stderr: 
   if (!answer || answer.status >= 500)
     return { _tag: 'Transient', message: 'GitHub did not answer.' }
   const { status, headers } = answer
-  if (status === 429 || (status === 403 && (headers.get('x-ratelimit-remaining') === '0' || headers.has('retry-after')))) {
+  if (status === 429 || (status === 403 && (headers.get('x-ratelimit-remaining') === '0' || headers.has('retry-after') || /rate limit/i.test(stderr)))) {
     const seconds = Number(headers.get('retry-after'))
     const reset = Number(headers.get('x-ratelimit-reset')) * 1000
     const retryAt = seconds > 0 ? now + seconds * 1000 : reset
