@@ -306,7 +306,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       save(state)
       if (!running && until !== undefined && checked >= until)
         return { _tag: 'Ended' }
-      const nextDue = state.pullRequests.map(dueAt).filter(due => due !== undefined && due > checked) as number[]
+      const nextDue = [...state.pullRequests.map(dueAt), state.pause?.until].filter(due => due !== undefined && due > checked) as number[]
       const pauseMs = Math.min(POLL_MS, ...nextDue.map(due => due - checked))
       await rest(pauseMs)
       const sleptMs = Date.now() - checked - pauseMs
