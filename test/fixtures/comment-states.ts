@@ -68,7 +68,9 @@ const others = [
 const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst: true }?]> = {
   'clean': [{ ...none, files: 10, headSha: 'bcba0f8352e52ef1e259e0d98357973255eca457', change: 'A clean patch release now gets a lighter label than a script change. The merge rules stay the same.' }, { runUrl: run(49688425968) }],
   'clean-workflow': [gate, { agent: 'Antigravity', runUrl: run(50933044036) }],
-  'clean-check-failed': [{ ...gate, checksFailed: true }],
+  'clean-passed': [{ ...gate, checks: { state: 'passed' } }],
+  'check-failed': [{ ...gate, checks: { state: 'failed', name: 'check / test', url: `${run(50933044036)}/job/1` } }],
+  'checks-running': [{ ...gate, checks: { state: 'running' } }],
   'clean-image': [{ ...app, change: 'The App now has a logo.', files: 3, unreadable: ['website/public/logo.png'] }],
   'look': [release, { agent: 'Codex', runUrl: 'https://github.com/harlan-zw/harlan-nuxt/actions/runs/48479500883' }],
   'paid-key': [release, { agent: 'Codex', brand: '' }],
@@ -120,6 +122,8 @@ const rows: ReportedFinding = {
 export const terminalStates: Record<string, TerminalReview> = {
   'one-problem': { report: { ...edits, problems: [rows] }, target: { kind: 'edits' } },
   'clean': { report: edits, target: { kind: 'edits' }, noTest: true },
+  'check-failed': { report: { ...gate, checks: { state: 'failed', name: 'check / test', url: `${run(50933044036)}/job/1` } }, target: { kind: 'pull request', number: 214 } },
+  'checks-running': { report: { ...gate, checks: { state: 'running' } }, target: { kind: 'pull request', number: 214 } },
   'clean-branch': { report: { ...edits, files: 4, headSha: gate.headSha }, target: { kind: 'branch', base: 'main' } },
   'look': { report: release, target: { kind: 'pull request', number: 267 } },
   'three-problems': { report: { ...app, problems: [key, rows, { summary: 'Two exports can write the same file', proof: 'Both use one fixed name.', severity: 'high', confidence: 90 }] }, target: { kind: 'pull request', number: 175 }, posted: { url: 'https://github.com/harlan-zw/pulld/pull/175#issuecomment-1', updated: true } },

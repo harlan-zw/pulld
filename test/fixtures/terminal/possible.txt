@@ -16,4 +16,4 @@ Please check 1 possible problem.
   src/review-format.ts:693 A signed brand name is printed without a check
     for secrets.
 
-Covers your uncommitted changes. Your tests were not run.
+Read your uncommitted changes. Tests not run.

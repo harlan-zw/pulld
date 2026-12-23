@@ -5,7 +5,7 @@ A pull request can change the workflow that receives the key. The key also signs
 **Fix:** Keep the key in a trusted publisher. Give pull requests a short-lived key for this repository only.
 
 **This change:** Reviews now come from one GitHub App with the Pulld name and logo.  
-Covers all 27 changed files at [`96dd35d`](https://github.com/harlan-zw/pulld/commit/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9). Your tests were not run.
+Read all 27 changed files at [`96dd35d`](https://github.com/harlan-zw/pulld/commit/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9). Tests not run.
 
 <details><summary>4 optional notes</summary>
 

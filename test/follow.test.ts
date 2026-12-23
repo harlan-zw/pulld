@@ -81,7 +81,8 @@ describe('problems that other reviewers raised', () => {
     const open = settleThreads({ threads: [thread(1)], left: 0 }, [{ id: '1', answer: 'still there' }], { headSha })
     const own = { summary: 'It crashes', proof: 'x', severity: 'high' as const, confidence: 95 }
     expect(renderReview({ ...report, problems: [own], followed: open }, '')).toMatch(/^🔴 \*\*Fix 1 problem before you merge\.\*\*[\s\S]+\*\*Still there:\*\*/u)
-    expect(renderTerminalReview({ report: { ...report, followed: open }, target: { kind: 'pull request', number: 5 } })).toContain('Still there: The token is written to the log. other-bot,')
+    expect(renderTerminalReview({ report: { ...report, followed: open }, target: { kind: 'pull request', number: 5 } }))
+      .toContain('\n\n  src/login.ts:42\n  Still there: The token is written to the log.\n  Raised by other-bot.\n\n')
   })
 
   it('removes a secret that a check repeats', () => {

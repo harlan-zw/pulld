@@ -7,4 +7,4 @@
 **Fix:** Look for `Pulldemon /raw` on line 99.
 
 **This change:** The site now says Pulldemon everywhere. Commands and file paths stay the same.  
-Covers all 9 changed files at [`7aacb9c`](https://github.com/harlan-zw/pulld/commit/7aacb9ccad937ae22b22f75d34e7633af71741fd). Your tests were not run.
+Read all 9 changed files at [`7aacb9c`](https://github.com/harlan-zw/pulld/commit/7aacb9ccad937ae22b22f75d34e7633af71741fd). Tests not run.

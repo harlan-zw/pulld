@@ -22,7 +22,9 @@ export interface FinishedReview {
   diffText: string
   partial?: ReviewReport['partial']
   linesOnly?: boolean
-  checks?: 'passing' | 'failing' | 'pending' | 'missing' | 'unknown'
+  checks?: ReviewReport['checks']
+  /** The title of the pull request. A person has read it already. */
+  title?: string
   moved?: string
   followed?: ReviewReport['followed']
   followedLeft?: number
@@ -41,7 +43,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
   const doubt = doubtAbout(review, open.some(isBlockingFinding))
-  const change = describesChange(review.body) ? review.body.trim() : undefined
+  const change = describesChange(review.body) && !repeatsTitle(review.body, input.title ?? '') ? review.body.trim() : undefined
   const read = fileToRead(diffText)
   return {
     ...(input.repository ? { repository: input.repository } : {}),
@@ -58,7 +60,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),
-    ...(input.checks === 'failing' ? { checksFailed: true } : {}),
+    ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),
     ...(input.followed?.length ? { followed: input.followed } : {}),
     ...(input.followedLeft ? { followedLeft: input.followedLeft } : {}),
@@ -81,4 +83,18 @@ function doubtAbout(review: Review, hasProblems: boolean): string | undefined {
 function describesChange(body: string): boolean {
   const result = /^(?:no|one|two|three|several|\d+) (?:.+ )?(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before merg(?:e|ing)|looks (?:good|clean|fine))\b/i
   return body.trim() !== '' && !result.test(body.trim())
+}
+
+/** Words that carry meaning, without endings, so that "runs exports" and "run export" are the same. */
+function stems(text: string): Set<string> {
+  const plain = text.replace(/^\w+(?:\([^)]*\))?!?:\s*/, '').toLowerCase()
+  return new Set((plain.match(/[\p{L}\p{N}]+/gu) ?? [])
+    .filter(word => !/^(?:a|an|and|are|be|by|change|for|from|in|is|it|its|now|of|on|or|pr|pull|request|so|that|the|this|to|was|when|with)$/.test(word))
+    .map(word => word.replace(/(?:ing|ed|es|s)$/, '')))
+}
+
+function repeatsTitle(body: string, title: string): boolean {
+  const known = stems(title)
+  const said = stems(body)
+  return said.size > 0 && [...said].every(word => known.has(word))
 }
