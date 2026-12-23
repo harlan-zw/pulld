@@ -76,13 +76,6 @@ function findRepositories(path: string): string[] {
   return withParents(path).filter(isRepository)
 }
 
-/** The repository around a path. A home folder that is a repository holds everything, so it is not a project. */
-export function findProject(path: string, env: NodeJS.ProcessEnv): string | undefined {
-  const [repository] = findRepositories(realPlace(path))
-  const id = repository === undefined ? undefined : folderId(repository)
-  return id === undefined || findHomeIds(env).has(id) ? undefined : repository
-}
-
 /** The main checkout of a worktree. Both are the same repository. */
 function findMainCheckout(repository: string): string | undefined {
   try {
@@ -98,6 +91,24 @@ function findMainCheckout(repository: string): string | undefined {
 }
 
 /**
+ * The projects around a path: each repository with its main checkout, the nearest first. A submodule is part
+ * of the repository above it. Some people keep their home folder in Git. It holds everything, so it does not count.
+ */
+export function findProjects(path: string, env: NodeJS.ProcessEnv): string[] {
+  const repositories = findRepositories(realPlace(path))
+  const homeIds = findHomeIds(env)
+  return [...repositories, ...repositories.map(findMainCheckout).filter(main => main !== undefined)].filter((folder) => {
+    const id = folderId(folder)
+    return id !== undefined && !homeIds.has(id)
+  })
+}
+
+export function isInSameProject(first: string, second: string, env: NodeJS.ProcessEnv): boolean {
+  const ids = folderIds(findProjects(first, env))
+  return [...folderIds(findProjects(second, env))].some(id => ids.has(id))
+}
+
+/**
  * Keeps only the machine's own folders on PATH, and returns the programs that are nowhere else.
  *
  * A package manager puts the folders of a project first on PATH, and Pulldemon needs the programs of the
@@ -108,13 +119,8 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
   if (env.PATH === undefined)
     return []
   const here = cwd === undefined ? undefined : realPlace(cwd)
-  // A submodule is part of the repository above it, so both are the project.
-  const repositories = here === undefined ? [] : findRepositories(here)
-  const checkouts = [...repositories, ...repositories.map(findMainCheckout).filter(path => path !== undefined)]
   const aboveIds = folderIds(here === undefined ? [] : withParents(here))
-  // Some people keep their home folder in Git. It holds their programs, so it is never a project.
-  const homeIds = findHomeIds(env)
-  const projectIds = [...folderIds(checkouts)].filter(id => !homeIds.has(id))
+  const projectIds = [...folderIds(here === undefined ? [] : findProjects(here, env))]
   // Yarn builds this folder from the dependencies of the project.
   const yarnId = env.BERRY_BIN_FOLDER ? folderId(env.BERRY_BIN_FOLDER) : undefined
 
@@ -127,7 +133,7 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
     if (id !== undefined && aboveIds.has(id))
       return true
     // The same goes for the packages of any other repository.
-    return findProject(owner, env) !== undefined
+    return findProjects(owner, env).length > 0
   }
   const isMachineFolder = (entry: string): boolean => {
     if (!isAbsolute(entry))

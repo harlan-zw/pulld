@@ -133,6 +133,7 @@ export interface RunDoctorOptions {
   drivers?: readonly AgentDriver[]
   checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
   fs?: ServiceFs
+  cwd?: string
   fetch?: typeof globalThis.fetch
 }
 
@@ -977,7 +978,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     ...(sandboxResult.remedy ? { remedy: sandboxResult.remedy } : {}),
   })
 
-  const service = await findServiceProblem({ platform, env, ...(options.fs ? { fs: options.fs } : {}) })
+  const service = await findServiceProblem({ platform, env, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.fs ? { fs: options.fs } : {}) })
   if (service) {
     checks.push({
       id: 'service',

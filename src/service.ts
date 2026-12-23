@@ -36,6 +36,9 @@ export const SERVICE_SYSTEMD_CATCHUP_TIMER = 'pulld-monitors-catchup.timer'
 export const SERVICE_STOP_TIMEOUT_SEC = 630
 /** In the environment of a service that the person runs from their own clone. */
 const FROM_SOURCE = 'PULLD_SERVICE_FROM_SOURCE'
+/** They show that we wrote the file. Keep them, because services of older versions have them too. */
+const SYSTEMD_DESCRIPTION = 'Description=Pulld local agent daemon ('
+const SYSTEMD_CATCHUP_DESCRIPTION = 'Description=Pulld scheduled monitors wake catch-up'
 
 const SERVICE_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_CAPTURE_CHARS = 64 * 1024
@@ -747,7 +750,7 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
 
   const serviceLines = [
     '[Unit]',
-    `Description=Pulld local agent daemon (${modeLabel})`,
+    `${SYSTEMD_DESCRIPTION}${modeLabel})`,
     'After=network-online.target',
     'Wants=network-online.target',
     '',
@@ -789,7 +792,7 @@ export function renderSystemdCatchupService(options: RenderSystemdCatchupOptions
   const execStart = [nodeRes.value, pulldRes.value, 'monitors', 'run'].map(quoteSystemdArg).join(' ')
   return ok([
     '[Unit]',
-    'Description=Pulld scheduled monitors wake catch-up',
+    SYSTEMD_CATCHUP_DESCRIPTION,
     'After=network-online.target',
     'Wants=network-online.target',
     '',
@@ -845,6 +848,8 @@ export interface InstallDaemonServiceOptions extends ServiceCommonOptions {
   profilePath?: string
   /** The person runs the service from their own clone of Pulldemon. */
   fromSource?: boolean
+  /** Where the person stands. */
+  cwd?: string
   bwrapBin?: string
   useBwrap?: boolean
   cliDirs?: readonly string[]
@@ -865,6 +870,7 @@ export interface ServiceInstallResult {
   daemonEnvPath: string
   sandbox: 'seatbelt' | 'bwrap' | 'systemd'
   withCatchup: boolean
+  fromSource: boolean
   plannedFiles: PlannedServiceFile[]
   writtenFiles: string[]
   commands: string[]
@@ -935,15 +941,35 @@ async function detectBwrapPath(exec: ServiceExecFn, fs: ServiceFs): Promise<stri
   return undefined
 }
 
+/** The services that `service install` writes. A person can use our name for their own file, so `mark` is in ours alone. */
+function describeOwnServices(platform: NodeJS.Platform, paths: ReturnType<typeof resolveDefaultPaths>): { name: string, file: string, mark: string }[] {
+  return platform === 'darwin'
+    ? [
+        { name: SERVICE_LAUNCHD_LABEL, file: paths.launchdLauncherPath, mark: ' start --sandbox seatbelt ' },
+        { name: SERVICE_LAUNCHD_CATCHUP_LABEL, file: paths.launchdCatchupPlistPath, mark: '<string>monitors</string>' },
+      ]
+    : [
+        { name: SERVICE_SYSTEMD_UNIT, file: paths.systemdServicePath, mark: SYSTEMD_DESCRIPTION },
+        { name: SERVICE_SYSTEMD_CATCHUP_SERVICE, file: paths.systemdCatchupServicePath, mark: SYSTEMD_CATCHUP_DESCRIPTION },
+      ]
+}
+
+/** Reads the file of a service. Empty when it does not exist, or when a person wrote it. */
+async function readOwnService({ file, mark }: { file: string, mark: string }, fs: ServiceFs): Promise<string> {
+  const text = fs.exists(file) ? await fs.readFile(file).catch(() => '') : ''
+  return text.includes(mark) ? text : ''
+}
+
 /**
- * True when the background service started this process, and not a person. On Linux, systemd names the
+ * True when our background service started this process, and not a person. On Linux, systemd names the
  * group of the process after the unit. On a Mac, launchd puts the label in the environment.
  */
-async function isServiceProcess(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: ServiceFs): Promise<boolean> {
+async function isServiceProcess(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, paths: ReturnType<typeof resolveDefaultPaths>, fs: ServiceFs): Promise<boolean> {
   const names = platform === 'darwin'
     ? [env.XPC_SERVICE_NAME]
     : (await fs.readFile('/proc/self/cgroup').catch(() => '')).split(/[/\n]/)
-  return [SERVICE_SYSTEMD_UNIT, SERVICE_SYSTEMD_CATCHUP_SERVICE, SERVICE_LAUNCHD_LABEL, SERVICE_LAUNCHD_CATCHUP_LABEL].some(name => names.includes(name))
+  const service = describeOwnServices(platform, paths).find(({ name }) => names.includes(name))
+  return service !== undefined && await readOwnService(service, fs) !== ''
 }
 
 /** The command that sets up the same service again. It replaces the files, so it needs `--force`. */
@@ -955,28 +981,27 @@ function reinstallCommand(platform: NodeJS.Platform, paths: ReturnType<typeof re
 /** An older version could install the service from a project. Such a service stops here, and says what to do. */
 export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string }): Promise<Result<undefined, TaskFailure>> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
-  if (!await isServiceProcess(platform, env, fs))
+  const paths = resolveDefaultPaths(env, options.homeDir)
+  if (!await isServiceProcess(platform, env, paths, fs))
     return ok(undefined)
   return checkInstalledCopy({
     program: options.pulldBin ?? resolveDefaultPulldBin(),
     node: process.execPath,
     env,
-    command: reinstallCommand(platform, resolveDefaultPaths(env, options.homeDir), fs),
+    command: reinstallCommand(platform, paths, fs),
     fromSource: env[FROM_SOURCE] === '1',
   })
 }
 
 /** Looks at the service that is installed now, for `doctor`. */
-export async function findServiceProblem(options: ServiceCommonOptions = {}): Promise<CopyProblem | undefined> {
+export async function findServiceProblem(options: ServiceCommonOptions & { cwd?: string } = {}): Promise<CopyProblem | undefined> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   const paths = resolveDefaultPaths(env, options.homeDir)
-  const file = platform === 'darwin' ? paths.launchdLauncherPath : paths.systemdServicePath
-  // Without a readable file, there is no service to speak of.
-  const text = fs.exists(file) ? await fs.readFile(file).catch(() => '') : ''
+  const text = await readOwnService(describeOwnServices(platform, paths)[0]!, fs)
   const line = /^(?:ExecStart=|exec )(.* start )/m.exec(text)?.[1] ?? ''
   const [node, program] = [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(([, ...quoted]) => quoted.find(part => part !== undefined))
   return node !== undefined && program !== undefined
-    ? findCopyProblem({ program, node, env, command: reinstallCommand(platform, paths, fs), fromSource: text.includes(`${FROM_SOURCE}=1`) })
+    ? findCopyProblem({ program, node, env, ...(options.cwd ? { cwd: options.cwd } : {}), command: reinstallCommand(platform, paths, fs), fromSource: text.includes(`${FROM_SOURCE}=1`) })
     : undefined
 }
 
@@ -1015,10 +1040,12 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
   const profilePath = options.profilePath ? resolve(options.profilePath) : paths.profilePath
   const nodeBin = options.nodeBin ?? process.execPath
   const pulldBin = options.pulldBin ?? resolveDefaultPulldBin()
-  const fromSource = options.fromSource === true
-  const copyRes = checkInstalledCopy({ program: pulldBin, node: nodeBin, env, command: 'pulldemon service install', fromSource })
+  const copy = { program: pulldBin, node: nodeBin, env, command: 'pulldemon service install', ...(options.cwd ? { cwd: options.cwd } : {}) }
+  const copyRes = checkInstalledCopy({ ...copy, fromSource: options.fromSource === true })
   if (copyRes._tag === 'Err')
     return copyRes
+  // The option means nothing for an installed copy.
+  const fromSource = options.fromSource === true && findCopyProblem(copy) !== undefined
   const uid = resolveUserUid(options.uid)
 
   const plannedFiles: PlannedServiceFile[] = []
@@ -1141,6 +1168,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
       daemonEnvPath: paths.daemonEnvPath,
       sandbox: sandboxKind,
       withCatchup,
+      fromSource,
       plannedFiles,
       writtenFiles: [],
       commands: formattedCommands,
@@ -1222,6 +1250,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     daemonEnvPath: paths.daemonEnvPath,
     sandbox: sandboxKind,
     withCatchup,
+    fromSource,
     plannedFiles,
     writtenFiles,
     commands: formattedCommands,
@@ -1467,6 +1496,7 @@ export function formatServiceInstallText(result: ServiceInstallResult): string {
       ? `Dry run for pulld service install (${result.manager}, mode=${result.mode}, sandbox=${result.sandbox})`
       : `Installed pulld daemon service (${result.manager}, mode=${result.mode}, sandbox=${result.sandbox})`,
     `Unit: ${result.unitPath}`,
+    ...(result.fromSource ? ['Every branch that you check out in this clone becomes the service.'] : []),
     `Credentials file (chmod 600): ${result.daemonEnvPath}`,
     '',
     result.action === 'dry_run' ? 'Planned files:' : 'Written files:',
