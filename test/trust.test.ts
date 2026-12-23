@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runLocalReview } from '../src/index.ts'
+import { createLocalReviewDrivers } from '../src/local-readiness.ts'
 import { DEFAULT_DAEMON_PROFILE, mergeDaemonProfile } from '../src/profile.ts'
 import { readAccountId, readPullRequestChange, readReviewMachine } from '../src/trust-facts.ts'
 import { decideProviderAccess } from '../src/trust.ts'
@@ -189,6 +190,22 @@ describe('a pull request review asks before it spends a credential', () => {
     expect(review).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining(`allowKeyFor: [${scope}]`) } })
     expect(review).toMatchObject({ error: { message: expect.stringContaining(profilePath) } })
     expect(calls).toEqual([])
+  })
+
+  // A provider has rules of its own, for a key or a model. None of them may answer before the refusal.
+  it.each([
+    ['everything set up', { ANTHROPIC_API_KEY: 'k', OPENAI_API_KEY: 'k', CODEX_API_KEY: 'k', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5', PULLD_HTTP_BASE_URL: 'http://127.0.0.1:9', PULLD_HTTP_MODEL: 'local' }],
+    ['no key and no model', { PULLD_HTTP_BASE_URL: 'http://127.0.0.1:9' }],
+  ])('keeps every provider away from a refused credential, with %s', async (_name, vars) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ data: [{ id: 'local' }] }))
+    const refused = (reason: string) => ({ _tag: 'Refused' as const, reason })
+    const access = { planLogin: refused('no login'), apiKey: refused('no key'), localModel: refused('no model') }
+    for (const sandboxed of [true, false]) {
+      const drivers = createLocalReviewDrivers({ env: { HOME: '/nowhere', PATH: '/nowhere', ...vars }, sandboxed, access })
+      expect(drivers.map(driver => driver.id).sort()).toEqual(['agy', 'claude', 'codex', 'http', 'opencode'])
+      for (const driver of drivers)
+        expect(await driver.probe(), driver.id).toMatchObject({ ready: false, detail: expect.stringMatching(/^no (?:login|key|model)$/) })
+    }
   })
 
   it.each([

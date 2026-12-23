@@ -7,6 +7,7 @@ import type { Result } from './types.ts'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { openCodeModelRemedy } from './model-tier.ts'
 import { detectSandboxBackend } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -92,16 +93,24 @@ function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
   const { env, profile, model, sandboxed, access } = options
   const credential = providerCredential(kind, env, sandboxed)
+  // This check comes before every other rule. A rule that returns first would let a refused credential through.
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
-  if (kind === 'http' && !(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
-    return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
+  if (kind === 'http') {
+    return (model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim()
+      ? undefined
+      : 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
+  }
+  if (kind === 'opencode') {
+    if (sandboxed && credential === 'planLogin')
+      return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
+    // A local review never sees the OpenCode settings of the person, with or without a sandbox.
+    return openCodeModelRemedy(model ?? profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
+  }
   // Codex checks its own sandbox requirements in its probe.
-  if (!sandboxed || credential !== 'planLogin' || kind === 'codex')
+  if (!sandboxed || kind === 'codex')
     return
-  if (kind === 'opencode')
-    return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
   return `The local review sandbox cannot use ${kind === 'claude' ? 'Claude Code' : 'Antigravity'} host logins.`
 }
 
@@ -144,10 +153,13 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const setting = apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''
   // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
   const configure = options.sandboxed ? 'Configure Codex or OpenCode with OPENAI_API_KEY locally' : 'Configure Codex with CODEX_API_KEY locally'
+  const openCodeRemedy = openCodeModelRemedy(options.model ?? options.profile.models.opencode ?? options.env.PULLD_OPENCODE_MODEL)
   const remedy = alternative
     ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`
     : requested === 'http'
       ? `${setting}Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.`
-      : `${setting}${configure}, or select a local model with "pulld review --driver http".`
+      : openCodeRemedy && statuses.some(driver => driver.detail === openCodeRemedy)
+        ? `To use OpenCode: ${openCodeRemedy}`
+        : `${setting}${configure}, or select a local model with "pulld review --driver http".`
   return { statuses, selection: err({ detail, remedy }) }
 }
