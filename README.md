@@ -70,7 +70,7 @@ Claude Code sends the comments and the code to Anthropic, under your account. We
 - It does not approve or merge, unless you turn that on.
 - It uses your Claude login only for your own changes, never for a fork.
 - It cannot review while your machine is off.
-- On a Mac, we have tested reviews only with a made-up Claude login. A real one is not tested yet.
+- A real Claude login on a real Mac is not tested yet. We have used a made-up one on hosted Macs.
 - On Windows, reviews need WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).

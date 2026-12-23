@@ -69,7 +69,8 @@ Every other AI model gets Pulldemon's own instructions. Claude gets them too whe
 ## On a Mac
 
 Pulldemon uses the sandbox that macOS has, so you install nothing for it.
-We have tested this on hosted Macs with macOS 15 and 26, and with a made-up Claude login. **A real person's login is not tested yet.**
+We have tested this on hosted Macs with macOS 15 and 26, and with a made-up Claude login.
+**A real Claude login on a real Mac is not tested yet.**
 
 Run this first. It opens your login inside the sandbox, and it does not use your plan.
 

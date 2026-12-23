@@ -9,7 +9,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
 - From 0.29.0, it can use your Claude login. It does that only for [your own changes](guides/whose-changes.md), never for a fork.
-- [On a Mac](first-review.md#on-a-mac), we have tested reviews only with a made-up Claude login. A real one is not tested yet. Codex and Antigravity do not work there.
+- A real Claude login on a real Mac is not tested yet. [On a Mac](first-review.md#on-a-mac) has the details. Codex and Antigravity do not work there.
 - On Windows, reviews need WSL2.
 
 ## Size limits
