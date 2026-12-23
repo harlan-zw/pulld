@@ -21,7 +21,7 @@ flowchart TB
 | --- | --- | --- |
 | 1. Isolated repository input | Trusted jobs upload stripped tarballs without git hooks; fork reviews skip snapshots completely. | Malicious build scripts and git hooks never run on your machine. |
 | 2. Outbound WebSocket and OIDC | `pulld start` connects outbound over WSS with `PULLD_DAEMON_TOKEN`; GitHub Actions uses OIDC with `PULLD_RELAY_URL`. | Your machine opens zero listening ports and GitHub holds no static relay secret. |
-| 3. Daemon profile and env scrub | `~/.config/pulld/profile.yaml` restricts MCP projection to matching `trusted` jobs and enforces `protectedPaths`. | Untrusted jobs never receive MCP servers, `propose_patch`, or daemon credentials. |
+| 3. Daemon profile and env scrub | `~/.config/pulld/profile.yaml` restricts MCP projection to matching `trusted` jobs that change files, and enforces `protectedPaths`. | Reviews never receive MCP servers. Untrusted jobs never receive `propose_patch` or daemon credentials. |
 | 4. OS filesystem and namespace sandbox | `bwrap` or Docker masks your home directory and isolates PID, IPC, and UTS namespaces. | Even if a vendor CLI escapes its flags, it cannot read `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env`. |
 
 ## Option 1: Linux Bubblewrap (`bwrap`) systemd user service
@@ -57,8 +57,20 @@ EOF
 - **Read-only binaries and profile:** `%h/.local/bin`, `%h/.local/share/pnpm`, `%h/.local/share/claude`, and `%h/.config/pulld/profile.yaml` mount read-only.
 - **Scoped auth mounts only:** Only `%h/.claude`, `%h/.claude.json`, and `%h/.codex` bind-mount read-write so vendor CLIs can refresh OAuth tokens.
 - **Hidden secrets and repos:** `~/.ssh`, `~/.config/gh`, `~/.config/pulld/daemon.env`, and local code repositories do not exist inside the sandbox.
-- **Environment injection:** systemd reads `EnvironmentFile=%h/.config/pulld/daemon.env` before launching `bwrap`.
-  Pulldemon strips `PULLD_DAEMON_TOKEN` before spawning `claude`, `codex`, `agy`, or `opencode`.
+- **Token of the daemon:** The unit opens `daemon.env` as file 3, and `pulld start --secrets-file /dev/fd/3` reads and closes it. No process in the sandbox has the token in its environment.
+  Do not add `EnvironmentFile=` to this unit, because Bubblewrap would keep the token in its own environment.
+  The daemon prints a warning at start when another process in the sandbox holds the token. If your copy of the unit is older, copy it again. This unit needs Pulldemon 0.29.0 or later. An older version does not know `--secrets-file` and restarts again and again.
+
+### What each job may do
+
+- **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
+- **An answer to a comment only reads too.**
+- **Other trusted jobs keep a shell.** Examples are a repair, a scheduled run and work on a failed CI run.
+
+Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
+For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
+With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
+`pulldemon status` shows which programs are not for reviews.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 
@@ -137,7 +149,7 @@ docker run --rm -it \
 ```
 
 If your container runtime blocks nested `bwrap` user namespaces, `pulld start` exits with an error.
-If you rely on the container itself for isolation, pass `-e PULLD_OUTER_SANDBOX=1`.
+If you rely on the container itself for isolation, pass `-e PULLD_OUTER_SANDBOX=1`, and do not pass `--init`. The first process that `--init` adds would keep the values of `--env-file`.
 To run per-job Docker isolation from a host daemon, pass `--sandbox docker --docker-image <image>`.
 The image must include your chosen agent provider CLI.
 For Claude, the image must also include `node` on its `PATH`. Pulldemon uses it to keep Claude inside the workspace, and stops the review without it.

@@ -49,10 +49,14 @@ export function relativeToProject(ctx: DriverRunContext, text: string): string {
     .reduce((out, folder) => out.replaceAll(`${folder}/`, ''), text)
 }
 
-/** Lets an untrusted OpenCode job read the project, and no other folder outside its start folder. OpenCode uses the last rule that matches. */
+/**
+ * Lets an OpenCode job that only reads open the project, and no other folder outside its start folder.
+ * A review of a trusted change also reads the skills of the operator. OpenCode uses the last rule that matches.
+ */
 export function readOnlyProjectRule(ctx: DriverRunContext): Record<string, 'allow' | 'deny'> {
   // The Docker sandbox translates paths in the environment, so these stay host paths.
-  const allowed = hostFolders(ctx.sandbox.workspaceDir).flatMap(folder => [folder, `${folder}/*`])
+  const folders = [ctx.sandbox.workspaceDir, ...(ctx.job.trustTier === 'trusted' ? [join(ctx.sandbox.agentConfigDir, 'skills')] : [])]
+  const allowed = folders.flatMap(hostFolders).flatMap(folder => [folder, `${folder}/*`])
   return { '*': 'deny', ...Object.fromEntries(allowed.map(path => [path, 'allow'] as const)) }
 }
 

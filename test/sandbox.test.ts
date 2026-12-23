@@ -832,7 +832,7 @@ describe('prepareJobSandbox', () => {
 
       // Trusted job receives permitted rules & skills (skipping forbidden ones) and allowlisted MCPs
       const trustedResult = await prepareJobSandbox({
-        job: makeJob({ trustTier: 'trusted' }),
+        job: makeJob({ trustTier: 'trusted', trigger: 'repair' }),
         profile,
         bwrapAvailable: false,
       })
@@ -1370,6 +1370,16 @@ describe('prepareJobSandbox', () => {
       platform: 'linux',
       probeExec: () => true,
     })._tag).toBe('Err')
+  })
+
+  it('lets a Mac sandbox read the tool folders of the settings that the daemon got', async () => {
+    const tools = await mkdtemp(join(tmpdir(), 'pulld-tools-'))
+    const sandbox = await prepareJobSandbox({ job: makeJob(), profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', hostEnv: { HOME: tools, PNPM_HOME: tools, PATH: tools } })
+    if (sandbox._tag === 'Err')
+      throw new Error(sandbox.error.message)
+    expect(await readFile(join(sandbox.value.paths.agentConfigDir, 'seatbelt.sb'), 'utf8')).toContain(tools)
+    await sandbox.value.cleanup()
+    await rm(tools, { recursive: true, force: true })
   })
 
   it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {
