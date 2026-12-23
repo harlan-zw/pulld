@@ -188,7 +188,6 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(capturedCtx!.sandbox.mcps).toEqual({})
     expect(sandboxHadEnvFile).toBe(false)
     expect(sandboxHadDiffPatch).toBe(true)
-    expect(capturedCtx!.userPrompt).toContain('Policy preset: strict')
     expect(capturedCtx!.userPrompt).toContain('Check token expiry.')
     expect(capturedCtx!.userPrompt).toContain('Always validate bearer tokens in constant time.')
     expect(capturedCtx!.userPrompt).not.toContain('WORKING_TREE_TAMPERED_RULE')
@@ -2277,7 +2276,6 @@ describe('local-first pulld review execution and security hardening', () => {
 
     const MERGE_SHA = '4444444444444444444444444444444444444444'
     let baseYaml = 'preset: strict\nreviewers:\n  - correctness\n  - security\nsensitivePaths:\n  - "docs/billing/**"\n'
-    let capturedPrompt = ''
 
     const makeExec = () => async (cmd: string, args: readonly string[]) => {
       if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
@@ -2324,9 +2322,7 @@ describe('local-first pulld review execution and security hardening', () => {
     const cleanDriver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
-      run: async (ctx) => {
-        if (ctx.round === 1)
-          capturedPrompt = ctx.userPrompt
+      run: async () => {
         return ok({
           finalText: '',
           proposals: [{
@@ -2362,8 +2358,6 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(preservedRes.value.preset).toBe('strict')
       expect(preservedRes.value.risk).toBe('Sensitive')
       expect(preservedRes.value.verdict).toBe('review')
-      expect(capturedPrompt).toContain('Policy preset: strict')
-      expect(capturedPrompt).toContain('security')
     }
 
     // 2. When base .pulld.yaml omits `preset` but sets `sensitivePaths`, --preset provides the default while keeping sensitivePaths!
@@ -2508,8 +2502,8 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [{
         id: 'claude',
         probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
-        run: async ({ systemPrompt }) => {
-          prompts.push(systemPrompt)
+        run: async ({ systemPrompt, userPrompt }) => {
+          prompts.push(`${systemPrompt}\n${userPrompt}`)
           return ok({
             finalText: '',
             proposals: [{

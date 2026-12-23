@@ -230,5 +230,8 @@ describe('choosing the reviewer for a local review', () => {
     const { used, result } = await reviewWith(settings)
     expect(used).toEqual(['prompt'])
     expect(result.ownReview).toBeUndefined()
+    const text = formatLocalReviewTerminalOutput(result)
+    expect(text).toContain('1. From our prompt (checkin.ts:1)')
+    expect(text).not.toMatch(/\d%/)
   })
 })
