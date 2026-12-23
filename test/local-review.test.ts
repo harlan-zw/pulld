@@ -2731,7 +2731,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Local git diff must pass diff.noprefix=false / --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
+    // 1. Local git diff must pass --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
     const res1 = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -2742,7 +2742,6 @@ describe('local-first pulld review execution and security hardening', () => {
       exec: makeExec(),
     })
     expect(res1._tag).toBe('Ok')
-    expect(diffCalls[0]).toContain('diff.noprefix=false')
     expect(diffCalls[0]).toContain('--src-prefix=a/')
     expect(diffCalls[0]).toContain('--dst-prefix=b/')
     expect(reviewInput).not.toContain('TOP_SECRET_CRED')

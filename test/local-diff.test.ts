@@ -1,0 +1,171 @@
+import type { AgentDriver } from '../src/drivers/types.ts'
+import type { LocalReviewOptions } from '../src/local-review.ts'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { runLocalReview } from '../src/local-review.ts'
+import { err, ok } from '../src/types.ts'
+
+const tempDirs: string[] = []
+
+afterEach(async () => {
+  vi.unstubAllEnvs()
+  for (const dir of tempDirs.splice(0))
+    await rm(dir, { recursive: true, force: true })
+})
+
+async function repository() {
+  const root = await mkdtemp(join(tmpdir(), 'pulld-local-diff-'))
+  tempDirs.push(root)
+  const cwd = join(root, 'project')
+  await mkdir(cwd)
+  await writeFile(join(root, 'empty'), '')
+  vi.stubEnv('GIT_CONFIG_GLOBAL', join(root, 'empty'))
+  vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', ...args], { cwd, encoding: 'utf8' }).trim()
+  const write = async (files: Record<string, string>) => {
+    for (const [path, content] of Object.entries(files)) {
+      await mkdir(dirname(join(cwd, path)), { recursive: true })
+      await writeFile(join(cwd, path), content)
+    }
+  }
+  git('init', '-q', '-b', 'main')
+  return { root, cwd, git, write }
+}
+
+/** Reviews with a stand-in agent, and returns the patch that the agent could read. */
+async function review(cwd: string, options: Partial<LocalReviewOptions> = {}) {
+  let patch = ''
+  const driver: AgentDriver = {
+    id: 'claude',
+    probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+    run: async ({ sandbox, job }) => {
+      patch = await readFile(join(sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8')
+      return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: job.repo.prNumber!, event: 'COMMENT', body: 'Checked.', comments: [], findings: [] }] })
+    },
+    resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+  }
+  const result = await runLocalReview({
+    cwd,
+    drivers: [driver],
+    env: { HOME: cwd, XDG_CONFIG_HOME: cwd },
+    bwrapAvailable: true,
+    ...options,
+  })
+  if (result._tag === 'Err')
+    throw new Error(result.error.message)
+  return { patch, review: result.value }
+}
+
+const changedLines = (count: number) => Array.from({ length: count }, (_, index) => `    "package-${index}": "1.0.${index}",\n`).join('')
+
+describe('the diff of a local review', () => {
+  it.each(['committed', 'uncommitted'])('is the same with any Git settings of the machine (%s change)', async (state) => {
+    const { root, cwd, git, write } = await repository()
+    const lines = Array.from({ length: 40 }, (_, index) => `export const value${index} = ${index}\n`)
+    await write({ 'src/money.ts': lines.join(''), 'src/old-name.ts': lines.join('// kept\n'), 'docs/größe.md': 'old\n', '.gitattributes': '*.ts diff=code\n' })
+    // An empty folder stands for a submodule that is not checked out.
+    await mkdir(join(cwd, 'vendor/library'), { recursive: true })
+    git('add', '-A')
+    git('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor/library`)
+    git('commit', '-qm', 'chore: start')
+    git('switch', '-qc', 'feature')
+    git('mv', 'src/old-name.ts', 'src/new-name.ts')
+    await write({ 'src/money.ts': lines.join('').replace('value20 = 20', 'value20 = 0'), 'docs/größe.md': 'new\n' })
+    git('add', '-A')
+    git('update-index', '--add', '--cacheinfo', `160000,${'2'.repeat(40)},vendor/library`)
+    if (state === 'committed')
+      git('commit', '-qm', 'feat: change')
+    const plain = await review(cwd)
+
+    await writeFile(join(root, 'hostile'), `
+[color]
+  ui = always
+[core]
+  quotePath = false
+[diff]
+  noprefix = true
+  mnemonicPrefix = true
+  submodule = log
+  ignoreSubmodules = all
+  relative = true
+  renames = false
+  context = 0
+  orderFile = ${join(root, 'order')}
+  external = false
+[diff "code"]
+  textconv = "echo hidden #"
+  command = false
+`)
+    await writeFile(join(root, 'order'), 'vendor/*\nsrc/new-name.ts\n')
+    vi.stubEnv('GIT_CONFIG_GLOBAL', join(root, 'hostile'))
+    vi.stubEnv('GIT_DIFF_OPTS', '--unified=0')
+    vi.stubEnv('GIT_EXTERNAL_DIFF', 'false')
+    const hostile = await review(cwd)
+
+    expect(plain.patch).toContain('value20 = 0')
+    expect(plain.patch).toContain('rename to src/new-name.ts')
+    expect(plain.patch).toContain(`Subproject commit ${'2'.repeat(40)}`)
+    expect(hostile.patch).toBe(plain.patch)
+    expect(hostile.review.reviewContext).toEqual(plain.review.reviewContext)
+  })
+
+  it('keeps the code when a lockfile fills the limit, names the lockfile, and is never Ready', async () => {
+    const { cwd, git, write } = await repository()
+    await write({ 'package-lock.json': '{}\n', 'src/money.ts': 'export const fee = 5\n' })
+    git('add', '-A')
+    git('commit', '-qm', 'chore: start')
+    git('switch', '-qc', 'feature')
+    await write({ 'package-lock.json': `{\n${changedLines(20_000)}}\n`, 'src/money.ts': 'export const fee = 0\n' })
+    git('commit', '-qam', 'feat: change')
+    const { patch, review: result } = await review(cwd)
+    expect(patch).toContain('+export const fee = 0')
+    expect(patch).not.toContain('package-19999')
+    expect(result.verdict).toBe('review')
+    expect(result.renderedMarkdown).toContain('package-lock.json')
+    expect(result.renderedMarkdown).not.toContain('🟢 **Ready**')
+  })
+
+  it('shows a lockfile that fits, after the code', async () => {
+    const { cwd, git, write } = await repository()
+    await write({ 'package-lock.json': '{}\n', 'src/money.ts': 'export const fee = 5\n' })
+    git('add', '-A')
+    git('commit', '-qm', 'chore: start')
+    git('switch', '-qc', 'feature')
+    await write({ 'package-lock.json': `{\n${changedLines(20)}}\n`, 'src/money.ts': 'export const fee = 0\n' })
+    git('commit', '-qam', 'feat: change')
+    const { patch } = await review(cwd)
+    expect(patch).toContain('+export const fee = 0')
+    expect(patch).toContain('package-19')
+  })
+})
+
+describe('the diff of review --pr', () => {
+  it('keeps the code when a lockfile fills the limit', async () => {
+    const { cwd } = await repository()
+    const [base, head] = ['1'.repeat(40), '2'.repeat(40)]
+    const compare = `repos/acme/app/compare/${base}...${head}`
+    const section = (path: string, lines: string) => `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,9 @@\n${lines}`
+    const answers: Record<string, unknown> = {
+      'repos/acme/app/pulls/7': { number: 7, state: 'open', title: 'feat: change', body: '', changed_files: 2, base: { ref: 'main', sha: base, repo: { full_name: 'acme/app' } }, head: { ref: 'feature', sha: head, repo: { full_name: 'acme/app' } } },
+      [compare]: { files: ['package-lock.json', 'src/money.ts'].map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) },
+    }
+    const patchText = section('package-lock.json', changedLines(20_000).replace(/^(?=.)/gm, '+')) + section('src/money.ts', '-export const fee = 5\n+export const fee = 0\n')
+    const { patch, review: result } = await review(cwd, {
+      prNumber: 7,
+      exec: async (command, args) => {
+        if (command === 'git')
+          return args[0] === 'remote' ? { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' } : { exitCode: 1, stdout: '', stderr: '' }
+        if (args.includes('Accept: application/vnd.github.v3.diff'))
+          return { exitCode: 0, stdout: patchText, stderr: '' }
+        const answer = answers[args.find(arg => arg.startsWith('repos/')) ?? '']
+        return answer ? { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' } : { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      },
+    })
+    expect(patch).toContain('+export const fee = 0')
+    expect(result.renderedMarkdown).toContain('package-lock.json')
+    expect(result.verdict).toBe('review')
+  })
+})
