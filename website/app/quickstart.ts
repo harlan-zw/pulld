@@ -20,7 +20,7 @@ export const automaticReviewSteps = [
   },
   {
     title: 'Start the review service',
-    command: 'npx pulldemon init --mode review-only\nnpm install --global pulldemon\npulldemon service install',
+    command: 'npx pulldemon init --mode review-only\nnpx pulldemon service install',
     detail: 'For a fresh profile, add your provider variables to ~/.config/pulld/daemon.env before installing the service.',
   },
   {

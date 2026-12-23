@@ -1425,7 +1425,7 @@ describe('a finished review beside other text', () => {
   })
 
   const words = (length: number) => 'word '.repeat(length / 5).trim()
-  const key = `-----BEGIN PRIVATE KEY-----\n${'QUJD'.repeat(600)}\n-----END PRIVATE KEY-----`
+  const key = `-----BEGIN PRIVATE KEY-----\nMIIE${'QUJj'.repeat(600)}\n-----END PRIVATE KEY-----`
   it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
     ['a long title', { summary: `  ${words(230)}` }, { summary: `${words(195)}…` }, 'a long title'],
     ['a long title with an emoji at the limit', { summary: `${words(195)} 👩‍👩‍👧‍👦👩‍👩‍👧‍👦 end` }, { summary: `${words(195)}…` }, 'a long title'],

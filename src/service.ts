@@ -1,3 +1,4 @@
+import type { CopyProblem } from './installed-copy.ts'
 import type { OnboardExecFn, OnboardExecOptions, OnboardExecResult } from './onboard.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { spawn } from 'node:child_process'
@@ -6,7 +7,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkInstalledCopy } from './installed-copy.ts'
+import { checkInstalledCopy, findCopyProblem } from './installed-copy.ts'
 import { redactSecrets } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -33,6 +34,8 @@ export const SERVICE_SYSTEMD_UNIT = 'pulld-daemon.service'
 export const SERVICE_SYSTEMD_CATCHUP_SERVICE = 'pulld-monitors-catchup.service'
 export const SERVICE_SYSTEMD_CATCHUP_TIMER = 'pulld-monitors-catchup.timer'
 export const SERVICE_STOP_TIMEOUT_SEC = 630
+/** In the environment of a service that the person runs from their own clone. */
+const FROM_SOURCE = 'PULLD_SERVICE_FROM_SOURCE'
 
 const SERVICE_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_CAPTURE_CHARS = 64 * 1024
@@ -449,6 +452,7 @@ export interface RenderLaunchdLauncherOptions {
   profilePath: string
   envFilePath: string
   relayUrl?: string
+  fromSource?: boolean
 }
 
 /**
@@ -498,6 +502,7 @@ export function renderLaunchdLauncherScript(options: RenderLaunchdLauncherOption
     '    export "$key=$value"',
     '  done < "$ENV_FILE"',
     'fi',
+    ...(options.fromSource ? [`export ${FROM_SOURCE}=1`] : []),
     `exec ${quoteShellSingle(nodeRes.value)} ${quoteShellSingle(pulldRes.value)} start --sandbox seatbelt --profile ${quoteShellSingle(profileRes.value)}${relayArg}`,
     '',
   ].join('\n'))
@@ -578,6 +583,7 @@ export interface RenderLaunchdCatchupPlistOptions {
   pathEnv?: string
   hour?: number
   minute?: number
+  fromSource?: boolean
 }
 
 /**
@@ -643,7 +649,7 @@ export function renderLaunchdCatchupPlist(options: RenderLaunchdCatchupPlistOpti
     <key>HOME</key>
     <string>${escapeXml(homeRes.value)}</string>
     <key>PATH</key>
-    <string>${escapeXml(pathEnvRes.value)}</string>
+    <string>${escapeXml(pathEnvRes.value)}</string>${options.fromSource ? `\n    <key>${FROM_SOURCE}</key>\n    <string>1</string>` : ''}
   </dict>
 </dict>
 </plist>
@@ -663,6 +669,7 @@ export interface RenderSystemdServiceOptions {
   cliDirs?: readonly string[]
   pathEnv?: string
   mode?: ServiceMode
+  fromSource?: boolean
 }
 
 /**
@@ -748,6 +755,7 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     'Type=simple',
     `EnvironmentFile=${envFileDirective}`,
     `Environment=${quoteSystemdEnvAssignment('PATH', pathEnvRes.value)}`,
+    ...(options.fromSource ? [`Environment=${quoteSystemdEnvAssignment(FROM_SOURCE, '1')}`] : []),
     `ExecStart=${execStartLine}`,
     'KillSignal=SIGTERM',
     `TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`,
@@ -764,6 +772,7 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
 }
 
 export interface RenderSystemdCatchupOptions {
+  fromSource?: boolean
   nodeBin: string
   pulldBin: string
   onCalendar?: string
@@ -786,6 +795,7 @@ export function renderSystemdCatchupService(options: RenderSystemdCatchupOptions
     '',
     '[Service]',
     'Type=oneshot',
+    ...(options.fromSource ? [`Environment=${quoteSystemdEnvAssignment(FROM_SOURCE, '1')}`] : []),
     `ExecStart=${execStart}`,
     'NoNewPrivileges=yes',
     'PrivateTmp=yes',
@@ -833,6 +843,8 @@ export interface InstallDaemonServiceOptions extends ServiceCommonOptions {
   nodeBin?: string
   pulldBin?: string
   profilePath?: string
+  /** The person runs the service from their own clone of Pulldemon. */
+  fromSource?: boolean
   bwrapBin?: string
   useBwrap?: boolean
   cliDirs?: readonly string[]
@@ -934,18 +946,36 @@ async function isServiceProcess(platform: NodeJS.Platform, env: NodeJS.ProcessEn
   return [SERVICE_SYSTEMD_UNIT, SERVICE_SYSTEMD_CATCHUP_SERVICE, SERVICE_LAUNCHD_LABEL, SERVICE_LAUNCHD_CATCHUP_LABEL].some(name => names.includes(name))
 }
 
+/** The command that sets up the same service again. It replaces the files, so it needs `--force`. */
+function reinstallCommand(platform: NodeJS.Platform, paths: ReturnType<typeof resolveDefaultPaths>, fs: ServiceFs): string {
+  const withCatchup = fs.exists(platform === 'darwin' ? paths.launchdCatchupPlistPath : paths.systemdCatchupServicePath)
+  return `pulldemon service install --force${withCatchup ? ' --with-catchup' : ''}`
+}
+
 /** An older version could install the service from a project. Such a service stops here, and says what to do. */
 export async function checkServiceCopy(options: ServiceCommonOptions & { pulldBin?: string }): Promise<Result<undefined, TaskFailure>> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   if (!await isServiceProcess(platform, env, fs))
     return ok(undefined)
-  const paths = resolveDefaultPaths(env, options.homeDir)
-  const withCatchup = fs.exists(platform === 'darwin' ? paths.launchdCatchupPlistPath : paths.systemdCatchupServicePath)
   return checkInstalledCopy({
     program: options.pulldBin ?? resolveDefaultPulldBin(),
     env,
-    command: `pulldemon service install --force${withCatchup ? ' --with-catchup' : ''}`,
+    command: reinstallCommand(platform, resolveDefaultPaths(env, options.homeDir), fs),
+    fromSource: env[FROM_SOURCE] === '1',
   })
+}
+
+/** Looks at the service that is installed now, for `doctor`. */
+export async function findServiceProblem(options: ServiceCommonOptions = {}): Promise<{ program: string } & CopyProblem | undefined> {
+  const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
+  const paths = resolveDefaultPaths(env, options.homeDir)
+  const file = platform === 'darwin' ? paths.launchdLauncherPath : paths.systemdServicePath
+  // Without a readable file, there is no service to speak of.
+  const text = fs.exists(file) ? await fs.readFile(file).catch(() => '') : ''
+  const start = /^(?:ExecStart=|exec )(?:"[^"]*"|'[^']*'|\S+) (?:"([^"]*)"|'([^']*)'|(\S+)) start /m.exec(text)
+  const program = start?.[1] ?? start?.[2] ?? start?.[3]
+  const found = program && findCopyProblem({ program, env, command: reinstallCommand(platform, paths, fs), fromSource: text.includes(`${FROM_SOURCE}=1`) })
+  return found ? { program, ...found } : undefined
 }
 
 export async function installDaemonService(options: InstallDaemonServiceOptions = {}): Promise<Result<ServiceInstallResult, TaskFailure>> {
@@ -983,7 +1013,8 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
   const profilePath = options.profilePath ? resolve(options.profilePath) : paths.profilePath
   const nodeBin = options.nodeBin ?? process.execPath
   const pulldBin = options.pulldBin ?? resolveDefaultPulldBin()
-  const copyRes = checkInstalledCopy({ program: pulldBin, env, command: 'pulldemon service install' })
+  const fromSource = options.fromSource === true
+  const copyRes = checkInstalledCopy({ program: pulldBin, env, command: 'pulldemon service install', fromSource })
   if (copyRes._tag === 'Err')
     return copyRes
   const uid = resolveUserUid(options.uid)
@@ -999,6 +1030,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     const launcherRes = renderLaunchdLauncherScript({
       nodeBin,
       pulldBin,
+      fromSource,
       profilePath,
       envFilePath: paths.daemonEnvPath,
       ...(validatedRelayUrl ? { relayUrl: validatedRelayUrl } : {}),
@@ -1028,6 +1060,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
       const catchupRes = renderLaunchdCatchupPlist({
         nodeBin,
         pulldBin,
+        fromSource,
         homeDir: paths.homeDir,
         logDir: paths.launchdLogsDir,
         ...(env.PATH ? { pathEnv: env.PATH } : {}),
@@ -1052,6 +1085,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
       homeDir: paths.homeDir,
       nodeBin,
       pulldBin,
+      fromSource,
       profilePath,
       envFilePath: paths.daemonEnvPath,
       stateDir: paths.stateDir,
@@ -1077,7 +1111,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     }
 
     if (withCatchup) {
-      const catchupServiceRes = renderSystemdCatchupService({ nodeBin, pulldBin })
+      const catchupServiceRes = renderSystemdCatchupService({ nodeBin, pulldBin, fromSource })
       if (catchupServiceRes._tag === 'Err')
         return catchupServiceRes
       const catchupTimerRes = renderSystemdCatchupTimer()

@@ -41,12 +41,9 @@ PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
 PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
-The service needs its own copy of Pulldemon, so install that first. A copy from `npx` or from a project does not work here.
-
 ```bash
-npm install --global pulldemon
-pulldemon service install
-pulldemon status
+npx pulldemon service install
+npx pulldemon status
 ```
 
 Check that the daemon connects to the relay and your provider is ready.

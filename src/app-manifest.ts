@@ -3,6 +3,7 @@ import type { AgentDriver } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus } from './protocol.ts'
+import type { ServiceFs } from './service.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
@@ -15,6 +16,8 @@ import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
 import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { alwaysHasShell } from './sandbox.ts'
+import { findServiceProblem } from './service.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_APP_NAME_CHARS = 34
@@ -108,7 +111,7 @@ export interface AppCreateResult {
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'skip'
 
 export interface DoctorCheck {
-  id: 'node' | 'drivers' | 'sandbox' | 'relay'
+  id: 'node' | 'drivers' | 'sandbox' | 'service' | 'relay'
   label: string
   status: DoctorCheckStatus
   detail: string
@@ -129,6 +132,7 @@ export interface RunDoctorOptions {
   platform?: NodeJS.Platform
   drivers?: readonly AgentDriver[]
   checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
+  fs?: ServiceFs
   fetch?: typeof globalThis.fetch
 }
 
@@ -973,6 +977,17 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     ...(sandboxResult.remedy ? { remedy: sandboxResult.remedy } : {}),
   })
 
+  const service = await findServiceProblem({ platform, env, ...(options.fs ? { fs: options.fs } : {}) })
+  if (service) {
+    checks.push({
+      id: 'service',
+      label: 'Background service',
+      status: 'fail',
+      detail: `The background service starts ${service.program}. That copy${service.problem}`,
+      remedy: service.remedy,
+    })
+  }
+
   // 4. Optional relay /health check
   const rawRelay = (options.relayUrl ?? env.PULLD_RELAY_URL ?? '').trim().replace(/\/+$/, '')
   if (!rawRelay) {
@@ -1077,6 +1092,8 @@ export function formatDoctorReport(report: DoctorReport): string {
     for (const driver of report.drivers) {
       const state = driver.ready ? 'ready' : 'unavailable'
       lines.push(`  ${driver.kind.padEnd(9)}  ${state.padEnd(7)}  ${driver.detail ?? ''}`.trimEnd())
+      if (driver.ready && alwaysHasShell(driver.kind))
+        lines.push(`${' '.repeat(22)}The background service does not use it for reviews, because it always has a shell.`)
     }
   }
   return `${lines.join('\n')}\n`

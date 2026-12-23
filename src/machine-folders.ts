@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { readLocalChange } from './trust-facts.ts'
 
 /** Programs that a person can miss when they are only in the project. */
-const NAMED_PROGRAMS = ['claude', 'codex', 'opencode', 'agy', 'gh', 'git']
+const NAMED_PROGRAMS = ['claude', 'codex', 'opencode', 'agy', 'gh', 'git', 'node', 'bwrap']
 
 const SYSTEM_PATH = '/usr/bin:/bin'
 
@@ -48,7 +48,7 @@ function folderIds(paths: readonly string[]): Set<string> {
 }
 
 /** Follows links as far as the path exists. A missing folder can appear later, so it still needs a place. */
-function realPlace(path: string): string {
+export function realPlace(path: string): string {
   try {
     return realpathSync(path)
   }
@@ -58,14 +58,18 @@ function realPlace(path: string): string {
   }
 }
 
-/** The repository around a folder. Git never tracks a `.git` entry, so this border is stable. */
-function findRepository(path: string): string | undefined {
-  return withParents(path).find(folder => existsSync(join(folder, '.git')))
+/** The repositories around a folder, the nearest first. Git never tracks a `.git` entry, so this border is stable. */
+function findRepositories(path: string): string[] {
+  return withParents(path).filter((folder) => {
+    const entry = statSync(join(folder, '.git'), { throwIfNoEntry: false })
+    // A worktree and a submodule have a file here. Git ignores a folder without HEAD.
+    return entry !== undefined && (entry.isFile() || existsSync(join(folder, '.git/HEAD')))
+  })
 }
 
 /** The repository around a path. A home folder that is a repository holds everything, so it is not a project. */
 export function findProject(path: string, env: NodeJS.ProcessEnv): string | undefined {
-  const repository = findRepository(realPlace(path))
+  const [repository] = findRepositories(realPlace(path))
   const id = repository === undefined ? undefined : folderId(repository)
   return id === undefined || findHomeIds(env).has(id) ? undefined : repository
 }
@@ -95,8 +99,9 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
   if (env.PATH === undefined)
     return []
   const here = cwd === undefined ? undefined : realPlace(cwd)
-  const repository = here === undefined ? undefined : findRepository(here)
-  const checkouts = repository === undefined ? [] : [repository, findMainCheckout(repository)].filter(path => path !== undefined)
+  // A submodule is part of the repository above it, so both are the project.
+  const repositories = here === undefined ? [] : findRepositories(here)
+  const checkouts = [...repositories, ...repositories.map(findMainCheckout).filter(path => path !== undefined)]
   const aboveIds = folderIds(here === undefined ? [] : withParents(here))
   // Some people keep their home folder in Git. It holds their programs, so it is never a project.
   const homeIds = findHomeIds(env)
@@ -146,11 +151,15 @@ export function explainProjectPrograms(programs: readonly string[]): string {
 }
 
 /**
- * A notice for a person who starts Pulldemon with npx on a branch that may not be theirs. The trust gate
- * makes the decisions. This only shows the way that needs no checkout.
+ * A notice for a person whose start could already use files of a branch that may not be theirs. The trust
+ * gate makes the decisions. This only shows the way that needs no checkout. `program` is our own file.
  */
-export async function explainNpxOnOtherBranch(env: NodeJS.ProcessEnv, cwd: string | undefined): Promise<string | undefined> {
-  if (env.npm_command !== 'exec' || cwd === undefined)
+export async function explainOtherBranch(env: NodeJS.ProcessEnv, cwd: string | undefined, program: string): Promise<string | undefined> {
+  if (cwd === undefined)
+    return undefined
+  const projectIds = folderIds(findRepositories(realPlace(cwd)))
+  const isFromProject = [...folderIds(withParents(realPlace(program)))].some(id => projectIds.has(id))
+  if (env.npm_command !== 'exec' && !isFromProject)
     return undefined
   const change = await readLocalChange(
     async (command, args) => promisify(execFile)(command, args, { cwd, env, timeout: 10_000, maxBuffer: 16 * 1024 * 1024 })
@@ -161,7 +170,7 @@ export async function explainNpxOnOtherBranch(env: NodeJS.ProcessEnv, cwd: strin
   if (change._tag !== 'LocalChange' || !change.unknownCommit || change.unknownCommit.tip === 'HEAD')
     return undefined
   return [
-    'Some commits on this branch may not be yours. npx can use files of a branch before Pulldemon starts, and Pulldemon cannot stop or undo that.',
+    `Some commits on this branch may not be yours. ${isFromProject ? 'This copy of Pulldemon belongs to the project' : 'npx can use files of a branch before Pulldemon starts'}, and Pulldemon cannot stop or undo that.`,
     'To review someone else\'s change, stay on your own branch and run: npx pulldemon review --pr <number>',
     'To review a branch that you have checked out, run this once: npm install --global pulldemon. Then run: pulldemon review',
   ].join('\n')

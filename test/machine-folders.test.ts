@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { keepMachineFolders } from '../src/machine-folders.ts'
+import { explainOtherBranch, keepMachineFolders } from '../src/machine-folders.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
 const execFileAsync = promisify(execFile)
@@ -21,15 +21,20 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-const answer = (prNumber: number, body = '') => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"${body}","comments":[],"findings":[]}]}\n\`\`\``
-const claudeReview = JSON.stringify({ type: 'result', result: answer(1), usage: { input_tokens: 1, output_tokens: 1 } })
-const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7, 'SEEN'), usage: { input_tokens: 1, output_tokens: 1 } })
+const answer = (prNumber: number, { event = 'COMMENT', body = '', findings = '' } = {}) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"${event}","body":"${body}","comments":[],"findings":[${findings}]}]}\n\`\`\``
+const claudeReview = (result: string) => JSON.stringify({ type: 'result', result, usage: { input_tokens: 1, output_tokens: 1 } })
+const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7, { body: 'SEEN' }), usage: { input_tokens: 1, output_tokens: 1 } })
 const pulldemonProgram = `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types "${cliEntry}" "$@"\n`
 
 async function writeProgram(path: string, text: string) {
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, text)
   await chmod(path, 0o755)
+}
+
+async function makeRepository(folder: string) {
+  await mkdir(join(folder, '.git'), { recursive: true })
+  await writeFile(join(folder, '.git/HEAD'), 'ref: refs/heads/main\n')
 }
 
 /** Runs a program with a clean environment. */
@@ -77,9 +82,9 @@ async function machine() {
       await program(bin, name, 'project')
   }
   /** The programs that the person installed for the whole machine. */
-  const own = async (folder: string, names: string[]) => {
+  const own = async (folder: string, names: string[], result = answer(1)) => {
     const bodies: Record<string, string> = {
-      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; esac\ncat > /dev/null\ncat <<'REVIEW'\n${claudeReview}\nREVIEW`,
+      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; esac\ncat > /dev/null\ncat <<'REVIEW'\n${claudeReview(result)}\nREVIEW`,
       gh: 'echo "HTTP 404 Not Found" >&2; exit 1',
     }
     for (const name of names)
@@ -151,6 +156,29 @@ describe('the real command line', () => {
     expect(run.started).toEqual([])
     expect(run.code).not.toBe(0)
     expect(run.stderr).toContain('Pulldemon starts programs only from your machine\'s own folders, and it found claude and codex only in this project. Install them for your user account.')
+  })
+
+  it('names every program that a review needs', async () => {
+    const { repo, home, project } = await machine()
+    await project(repo, ['node', 'bwrap', 'claude'])
+    const env = { HOME: home, PATH: [join(repo, 'node_modules/.bin'), join(home, '.local/bin')].join(delimiter) }
+    expect(keepMachineFolders(env, repo)).toEqual(['claude', 'node', 'bwrap'])
+  })
+
+  it.each([['init'], ['start'], ['doctor']])('says it for %s too', async (...args) => {
+    const { repo, project, npx } = await machine()
+    await project(repo, ['codex'])
+    expect((await npx(repo, args)).stderr.split('it found codex only in this project')).toHaveLength(2)
+  })
+
+  it('says nothing about it after a review that found a problem', async () => {
+    const { repo, home, project, own, npx } = await machine()
+    await project(repo, ['codex'])
+    await own(join(home, '.local/bin'), ['claude'], answer(1, { event: 'REQUEST_CHANGES', findings: '{"severity":"P0","path":"app.ts","line":1,"title":"Wrong number","body":"It must stay 1."}' }))
+    const run = await npx(repo, ['review', '--driver', 'claude', '--unsafe-no-sandbox', '--json'])
+    expect(JSON.parse(run.stdout)).toMatchObject({ status: 'reviewed', verdict: 'blocked' })
+    expect(run.code).toBe(1)
+    expect(run.stderr).not.toContain('only in this project')
   })
 
   it('says nothing about it when the person has the program too', async () => {
@@ -228,6 +256,17 @@ REVIEW
     expect(run.stderr).toContain('npx pulldemon review --pr <number>')
     expect(run.stderr).toContain('npm install --global pulldemon')
     expect((await direct(['review', '--driver', 'claude'])).stderr).not.toContain('--global')
+
+    // A dev dependency starts from the branch too, through npx, pnpm or a package script.
+    const env = { HOME: github.root, PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: join(github.root, 'gitconfig') }
+    const dependency = join(github.checkout, 'node_modules/pulldemon/bin/pulld.mjs')
+    await writeProgram(dependency, '')
+    await mkdir(join(github.checkout, 'packages/web'), { recursive: true })
+    for (const cwd of [github.checkout, join(github.checkout, 'packages/web')])
+      expect(await explainOtherBranch(env, cwd, dependency)).toContain('Some commits on this branch may not be yours')
+    expect(await explainOtherBranch(env, github.checkout, join(github.root, 'lib/node_modules/pulldemon/bin/pulld.mjs'))).toBeUndefined()
+    github.git(github.checkout, 'switch', '-qf', 'main')
+    expect(await explainOtherBranch(env, github.checkout, dependency)).toBeUndefined()
   })
 })
 
@@ -240,7 +279,7 @@ describe('the folders that stay', () => {
     for (const folder of kept.slice(0, -3))
       await mkdir(folder, { recursive: true })
     for (const clone of [join(home, '.nvm'), join(home, '.asdf'), join(root, 'opt/homebrew')])
-      await mkdir(join(clone, '.git'), { recursive: true })
+      await makeRepository(clone)
     const env = { HOME: home, PATH: kept.join(delimiter) }
     expect(keepMachineFolders(env, repo)).toEqual([])
     expect(env.PATH).toBe(kept.join(delimiter))
@@ -248,7 +287,7 @@ describe('the folders that stay', () => {
 
   it('keeps them when the home folder is a repository too', async () => {
     const { home, repo } = await machine()
-    await mkdir(join(home, '.git'))
+    await makeRepository(home)
     const kept = [join(home, '.local/bin'), join(home, '.npm/_npx/0a1b2c/node_modules/.bin'), '/usr/bin']
     for (const folder of kept.slice(0, -1))
       await mkdir(folder, { recursive: true })
@@ -270,7 +309,7 @@ describe('the folders that stay', () => {
     const worktree = join(home, 'code/app.change')
     await git('worktree', 'add', '-q', '-b', 'change', worktree)
     const service = join(home, 'code/other')
-    await mkdir(join(service, '.git'), { recursive: true })
+    await makeRepository(service)
     await mkdir(join(service, 'node_modules/.bin'), { recursive: true })
     await mkdir(join(root, 'xfs-1234'))
     const env = {
@@ -302,6 +341,20 @@ describe('the folders that stay', () => {
     const fromWorktree = { HOME: home, PATH: [inside, join(worktree, 'tools'), '/usr/bin'].join(delimiter) }
     keepMachineFolders(fromWorktree, worktree)
     expect(fromWorktree.PATH).toBe('/usr/bin')
+  })
+
+  it('leaves out the folders of every repository above the current folder', async () => {
+    const { home, repo, git } = await machine()
+    const submodule = join(repo, 'libs/shared')
+    const worktree = join(home, 'code/app.change')
+    await git('worktree', 'add', '-q', '-b', 'change', worktree)
+    for (const inner of [submodule, join(worktree, 'libs/shared')]) {
+      await mkdir(join(inner, 'src'), { recursive: true })
+      await writeFile(join(inner, '.git'), 'gitdir: ../../.git/modules/shared\n')
+      const env = { HOME: home, PATH: [join(inner, 'tools'), join(repo, 'tools'), join(worktree, 'tools'), '/usr/bin'].join(delimiter) }
+      keepMachineFolders(env, join(inner, 'src'))
+      expect(env.PATH).toBe(inner === submodule ? [join(worktree, 'tools'), '/usr/bin'].join(delimiter) : '/usr/bin')
+    }
   })
 
   it('never leaves PATH empty', async () => {

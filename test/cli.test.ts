@@ -1398,6 +1398,7 @@ describe('cli onboard command', () => {
         cwd: dir,
         env: { HOME: dir, PATH: '/usr/bin:/bin' },
         platform: 'darwin',
+        pulldBin: '/usr/local/lib/node_modules/pulldemon/bin/pulld.mjs',
         stdout: (c) => {
           serviceDryOut += c
         },
