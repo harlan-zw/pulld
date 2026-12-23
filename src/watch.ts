@@ -18,6 +18,7 @@ import { createWatchState, readWatchState, resumeWatchState, writeWatchState } f
 import { createOwnerReader, createReviewSteps } from './watch/steps.ts'
 import { AI_RULE, formatWatchEvent } from './watch/text.ts'
 import { formatDay, formatTrialEnd, trialEndsAt } from './watch/trial.ts'
+import { LOGIN_RETRY_MS } from './watch/turns.ts'
 
 function openState(path: string, settings: WatchSettings, now: number): { state: WatchState, notice?: string } {
   const saved = readWatchState(path)
@@ -102,8 +103,11 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
 
     // A stop ends each `gh` call too. A half-sent comment is safe to send again at the next start.
     const exec: OnboardExecFn = options.exec ?? ((command, args, execOptions) => runProgram(command, args, { ...execOptions, signal: stop.signal }))
-    if (ready._tag === 'Err')
+    if (ready._tag === 'Err') {
       print(`Can't review yet. ${ready.error.detail} ${ready.error.remedy}\nPulldemon checks again before each review.\n\n`)
+      // Nobody reads the log of a background service, so `status` must say it too.
+      watched.pause = { kind: 'login', reason: `${ready.error.detail} ${ready.error.remedy}`, until: Date.now() + LOGIN_RETRY_MS }
+    }
 
     const readOwner = createOwnerReader({
       profile: profile.value,
@@ -119,7 +123,6 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
       save: next => writeWatchState(paths.state, next),
       poll: repository => pollers.get(repository)!(),
       steps: createReviewSteps({
-        env,
         cwd,
         exec,
         checkReady,

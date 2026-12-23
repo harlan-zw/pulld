@@ -77,7 +77,7 @@ function result(changes: Partial<LocalReviewResult> = {}): LocalReviewResult {
 function steps(answer: Result<LocalReviewResult, TaskFailure>, notReady?: { detail: string, remedy: string }) {
   const runReview = vi.fn(async () => answer)
   const publish = vi.fn(async () => ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1', action: 'created' as const }))
-  return { runReview, publish, steps: createReviewSteps({ env: {}, cwd: '/', exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }), checkReady: async () => notReady ? err(notReady) : ok(undefined), runReview, publish }) }
+  return { runReview, publish, steps: createReviewSteps({ cwd: '/', exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }), checkReady: async () => notReady ? err(notReady) : ok({ env: { PULLD_HTTP_MODEL: 'from the check' } }), runReview, publish }) }
 }
 
 describe('the setup check of pulldemon watch', () => {
@@ -117,7 +117,7 @@ describe('the review step of pulldemon watch', () => {
   it('reviews the pull request without posting, and passes the stop signal on', async () => {
     const { runReview, steps: { review } } = steps(ok(result()))
     expect(await review(request)).toEqual(ok({ result: { _tag: 'Clear' }, headSha: request.headSha, baseSha: 'b'.repeat(40), body: 'body' }))
-    expect(runReview).toHaveBeenCalledWith(expect.objectContaining({ target: request.url, post: false, unattended: true, signal: request.signal }))
+    expect(runReview).toHaveBeenCalledWith(expect.objectContaining({ target: request.url, post: false, unattended: true, signal: request.signal, env: { PULLD_HTTP_MODEL: 'from the check' } }))
   })
 
   it.each([

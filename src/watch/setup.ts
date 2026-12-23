@@ -2,11 +2,13 @@ import type { AgentDriver } from '../drivers/types.ts'
 import type { OnboardExecFn, OnboardExecOptions, OnboardExecResult } from '../onboard.ts'
 import type { DaemonProfile } from '../profile.ts'
 import type { Result, TaskFailure } from '../types.ts'
+import type { KeyFileProblem } from './keys.ts'
 import type { WatchSettings } from './settings.ts'
 import { execFile } from 'node:child_process'
 import { detectLocalSandbox, ownEditsAccess, probeLocalReview } from '../local-readiness.ts'
 import { findProgram } from '../sandbox.ts'
 import { err, ok } from '../types.ts'
+import { readKeyFile } from './keys.ts'
 import { DEFAULT_DAILY_LIMIT, readWatchSettings, watchPaths } from './settings.ts'
 
 const EXEC_TIMEOUT_MS = 30_000
@@ -59,10 +61,22 @@ export function readRequestedSettings({ repositories, dailyLimit, until, env }: 
     : err({ _tag: 'Configuration', message: 'Name the repos to watch, for example: npx pulldemon watch owner/repo' })
 }
 
-/** Checks the sandbox and the AI login. It starts no review and spends nothing. */
-export function createReadyCheck(options: WatchCommandOptions, profile: DaemonProfile): () => Promise<Result<undefined, { detail: string, remedy: string }>> {
-  const { env, platform, drivers } = options
+export interface ReadyAi {
+  /** The settings for the review. They hold the keys of the person, so never print or save them. */
+  env: NodeJS.ProcessEnv
+  /** The program that would review now, such as `claude`. */
+  program: string
+}
+
+/** Checks the key file, the sandbox and the AI login. It starts no review and spends nothing. */
+export function createReadyCheck(options: WatchCommandOptions, profile: DaemonProfile): () => Promise<Result<ReadyAi, KeyFileProblem>> {
+  const { platform, drivers } = options
   return async () => {
+    // Read it every time, so a new key works without a restart. A terminal that sets a value wins.
+    const keys = readKeyFile(watchPaths(options.env).keys)
+    if (keys._tag === 'Err')
+      return keys
+    const env = { ...keys.value, ...Object.fromEntries(Object.entries(options.env).filter(([, value]) => value?.trim())) }
     const sandbox = detectLocalSandbox(options)
     if (sandbox._tag === 'Err')
       return sandbox
@@ -78,7 +92,7 @@ export function createReadyCheck(options: WatchCommandOptions, profile: DaemonPr
       ...(drivers ? { drivers } : {}),
     })
     if (selection._tag === 'Ok')
-      return ok(undefined)
+      return ok({ env, program: selection.value.id })
     const onlyCodex = profile.defaultAgent === 'codex' || (profile.defaultAgent === 'auto' && !findProgram('claude', env.PATH))
     return onlyCodex && access.chatGptLogin._tag === 'Refused' && findProgram('codex', env.PATH) && !env.OPENAI_API_KEY?.trim() && !env.CODEX_API_KEY?.trim()
       ? err({ detail: access.chatGptLogin.reason, remedy: 'Sign in to Claude Code with claude auth login, or set OPENAI_API_KEY for Codex.' })

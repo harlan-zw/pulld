@@ -66,12 +66,11 @@ function toOneLine(failure: TaskFailure): TaskFailure {
   return { ...failure, message: command ? `${cause} Run ${command}.` : cause }
 }
 
-export function createReviewSteps({ env, cwd, exec, checkReady, runReview = runLocalReview, publish = publishReviewComment }: {
-  env: NodeJS.ProcessEnv
+export function createReviewSteps({ cwd, exec, checkReady, runReview = runLocalReview, publish = publishReviewComment }: {
   cwd: string
   exec: OnboardExecFn
-  /** Checks the AI login before each review. It spends nothing. */
-  checkReady: () => Promise<Result<unknown, { detail: string, remedy: string }>>
+  /** Checks the AI login before each review, and gives the settings for it. It spends nothing. */
+  checkReady: () => Promise<Result<{ env: NodeJS.ProcessEnv }, { detail: string, remedy: string }>>
   runReview?: (options: LocalReviewOptions) => Promise<Result<LocalReviewResult, TaskFailure>>
   publish?: (comment: ReviewComment) => Promise<Result<{ url: string }, TaskFailure>>
 }): WatchSteps {
@@ -80,7 +79,7 @@ export function createReviewSteps({ env, cwd, exec, checkReady, runReview = runL
       const ready = await checkReady()
       if (ready._tag === 'Err')
         return err({ _tag: 'Authorization', message: `${ready.error.detail} ${ready.error.remedy}` })
-      const answer = await runReview({ target: url, post: false, unattended: true, signal, env, cwd })
+      const answer = await runReview({ target: url, post: false, unattended: true, signal, env: ready.value.env, cwd })
       if (answer._tag === 'Err')
         return err(toOneLine(answer.error))
       const { headSha, baseSha, renderedMarkdown } = answer.value
