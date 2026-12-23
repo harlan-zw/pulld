@@ -5,7 +5,7 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- Linux, or Windows with WSL2. Macs are not supported yet.
+- Linux, or Windows with WSL2. Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does.
 - Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
   Ubuntu 24.04 needs [three more commands](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - An AI model on your machine. The steps below use [Ollama](https://ollama.com).
