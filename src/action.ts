@@ -119,6 +119,7 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
+import { readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
 import { takePartialMark } from './partial-review.ts'
@@ -1882,12 +1883,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
+  // The daemon spends the plan login of its owner only on changes from inside, so it needs to know where this one comes from.
   // Only people and apps that can push to the repository have a branch in it.
   const payloadHeadRepository = githubObject(githubObject(payloadPr?.head)?.repo)?.full_name
-  const isHeadInRepository = options.isSecurityPass
-    // This pass gets no event, so the first pass says it.
-    ? options.metadata?.headInRepository === true
-    : !isExternalFork && typeof payloadHeadRepository === 'string' && payloadHeadRepository.toLowerCase() === options.repository.toLowerCase()
+  const payloadAuthor = githubObject((payloadPr ?? resolvedCheckRunPr ?? (isPayloadPrComment ? payloadIssue : undefined))?.user)?.login
+  const changeOrigin: JsonObject = eventPayload
+    ? {
+        headInRepository: !isExternalFork && typeof payloadHeadRepository === 'string' && payloadHeadRepository.toLowerCase() === options.repository.toLowerCase(),
+        changeAuthor: typeof payloadAuthor === 'string' ? payloadAuthor : null,
+      }
+    // A follow-up run gets no event, so the first run says it.
+    : { headInRepository: options.metadata?.headInRepository === true, changeAuthor: options.metadata?.changeAuthor ?? null }
   // Outside text never reaches an agent that can write.
   let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
@@ -3729,8 +3735,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
     // The daemon removes every instruction file from a review archive that does not say this.
     ...(snapshotUrl ? { instructionsFromBase: effectivePolicyBaseRef !== undefined } : {}),
-    // The daemon spends the plan login of its owner only on changes from inside. A trusted job always is one.
-    ...(trustTier === 'untrusted' ? { headInRepository: isHeadInRepository } : {}),
+    ...(effectivePrNumber !== undefined || trustTier === 'untrusted' ? changeOrigin : {}),
     ...(fallbackPrContext !== undefined && baseMetadata?.prContext === undefined
       ? { prContext: fallbackPrContext }
       : {}),
@@ -4955,7 +4960,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         { privateDetails: actionPrivateDetails },
       )
       await cleanupPreFlightFailure(
-        '🟠 **Blocked** · no compatible worker for this trust tier',
+        [
+          '🟠 **Blocked** · No connected daemon can run this job.',
+          ...(effectiveAgent === 'auto' ? [] : ['Set "agent: auto" in the workflow.']),
+          trustTier === 'untrusted' ? 'Enable Claude Code, OpenCode or a local model on a daemon.' : 'Run "pulldemon status" on the daemon.',
+        ].join(' '),
         'Incompatible worker',
         incompatibleMessage,
         'failure',
@@ -5016,12 +5025,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (finalStatus === 'cancelled') {
     const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
     if (deferredInfo) {
+      const notReviewed = deferredInfo.reason === 'outside_change'
       await cleanupPreFlightFailure(
-        `⚪ **Deferred** · ${deferredInfo.summary}`,
-        `Deferred (${deferredInfo.reason})`,
+        notReviewed ? `⚪ **Not reviewed** · ${deferredInfo.summary.replace(/^Not reviewed\. /, '')}` : `⚪ **Deferred** · ${deferredInfo.summary}`,
+        notReviewed ? 'Not reviewed' : `Deferred (${deferredInfo.reason})`,
         deferredInfo.summary,
         'neutral',
-        'deferred',
+        // A rerun does not help a change that this machine may not review.
+        notReviewed ? undefined : 'deferred',
       )
       const neutral: ActionRunResult = {
         jobId: effectiveJobId,
@@ -5287,7 +5298,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
           metadata: {
             reviewRunId: jobId,
-            headInRepository: isHeadInRepository,
+            ...changeOrigin,
             ...(hasExplicitMetadataPrDiff ? { prDiff: baseMetadata!.prDiff! } : {}),
             ...(hasExplicitMetadataPrDiff && baseMetadata?.prDiffTruncated === true ? { prDiffTruncated: true } : {}),
           },
@@ -5943,7 +5954,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
         contextJson: repairContextJson,
-        metadata: { reviewRunId: jobId },
+        metadata: { reviewRunId: jobId, ...changeOrigin },
         ...(verifyForAutoRepair ? { verifyCommand: verifyForAutoRepair } : {}),
         ...(options.lazyVerifyDeps !== undefined ? { lazyVerifyDeps: options.lazyVerifyDeps } : {}),
         ...(options.requireBwrap !== undefined ? { requireBwrap: options.requireBwrap } : {}),
@@ -6146,10 +6157,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
   else {
+    const refusal = readRefusal(terminalMessage)
     await cleanupPreFlightFailure(
       requiresReview && finalStatus === 'failed'
-        ? '🔴 **Review incomplete** · Check the job log. Re-run the workflow.'
-        : '⚪ **Error** · review job did not complete',
+        ? `🔴 **Review incomplete** · ${refusal ?? 'Check the job log. Re-run the workflow.'}`
+        : `⚪ **Error** · ${refusal ?? 'review job did not complete'}`,
       'Review incomplete',
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
       requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',

@@ -51,6 +51,7 @@ const WORDS = {
   'Waiting': 'waiting',
   'Deferred': 'deferred',
   'Skipped': 'skipped',
+  'Not reviewed': 'skipped',
   'Error': 'error',
   'Review incomplete': 'incomplete',
   'Security pass incomplete': 'incomplete',

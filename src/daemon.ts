@@ -23,6 +23,7 @@ import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
+import { readBaseRules } from './base-rules.ts'
 import { startControlServer } from './control.ts'
 import {
   decodeSealedSnapshot,
@@ -32,6 +33,7 @@ import {
   openBytes,
   resolveDefaultE2eeKeyPath,
 } from './crypto.ts'
+import { escapeFileMentions } from './drivers/plain-prompt.ts'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
@@ -40,6 +42,7 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
+import { createRefusals } from './job-refusal.ts'
 import { providerCredential } from './local-readiness.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { isPartialReview } from './partial-review.ts'
@@ -62,7 +65,7 @@ import {
   requiresReviewVerdict,
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
-import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier } from './sandbox.ts'
+import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { decideDaemonAccess } from './trust.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
@@ -656,6 +659,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   let currentWs: WebSocket | null = null
   let connectedPool: string | undefined
   let helloSent = false
+  let toldNoReviews = false
   let relaySupportsRoundReady = false
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null
@@ -1472,8 +1476,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   // sandbox does not give. Also honor any trustTiers declared by drivers.
   const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
   /** True when the program would spend a login that this job may not use. The programs find no login in such a job, so only a key counts. */
-  const lacksPermission = (id: ConcreteAgentBackend, job: Pick<JobSpec, 'trustTier' | 'metadata'>): boolean =>
-    decideDaemonAccess(job)[providerCredential(id, env, true)]._tag === 'Refused'
+  const lacksPermission = (id: ConcreteAgentBackend, job: Parameters<typeof decideDaemonAccess>[0]): boolean =>
+    decideDaemonAccess(job, effectiveProfile)[providerCredential(id, env, true)]._tag === 'Refused'
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
@@ -1517,6 +1521,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
+        // The relay then sends a job that needs a shell to another machine, not to this Mac.
+        if (options.sandboxBackend === 'seatbelt') {
+          // This service has no way to hand a Claude login to the sandbox, so Claude would take a job and fail.
+          const allowed = probed.kind === 'claude' ? [] : seatbeltTrustTiers(probed.kind)
+          return { ...probed, trustTiers: (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => allowed.includes(tier)) }
+        }
         if (isForTrustedJobsOnly(probed.kind)) {
           const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
           return {
@@ -1851,14 +1861,24 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
-      const { planLogin } = decideDaemonAccess(job)
+      const { planLogin } = decideDaemonAccess(job, effectiveProfile)
       if (!activeDriver) {
-        const jobKind = agentTrustTier === 'untrusted' ? 'read-only' : 'trusted'
+        const refusals = createRefusals(job, agentTrustTier)
         // A limit ends by itself, so it must not look like a daemon that lacks a program.
         const limited = job.backend === 'auto' && !job.model?.trim()
           ? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready && !isDriverBlockedForJob(id, job) && getCooldownUntil(id, now()) !== undefined)
           : undefined
-        if (limited) {
+        const named = job.backend === 'auto' ? job.model?.trim() ? inferBackendFromModel(job.model) : undefined : job.backend
+        const candidates = [...driverStatuses.values()].filter(({ kind, ready }) => ready && (named === undefined || kind === named))
+        // A Mac has its own reasons, so they come before the others.
+        if (options.sandboxBackend === 'seatbelt' && candidates.length > 0 && candidates.every(({ kind }) => isDriverBlockedForJob(kind, job))) {
+          const onlyClaude = candidates.every(({ kind }) => kind === 'claude')
+          const reason = onlyClaude && agentTrustTier === 'untrusted' ? 'this service cannot use a Claude login in the macOS sandbox.' : SEATBELT_SHELL_REASON
+          // A Docker sandbox has no Claude login either, and no program with a shell may do a review.
+          const next = agentTrustTier === 'untrusted' ? 'Use OpenCode with an API key, or a local model.' : `Use a local model${onlyClaude ? '' : ', or run the daemon with --sandbox docker'}.`
+          finishWithStatus('failed', `This Mac cannot run this ${job.trustTier} job, because ${reason} ${next}`)
+        }
+        else if (limited) {
           completionState.event = {
             type: 'job.completed',
             status: 'failed',
@@ -1868,37 +1888,26 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
         }
         else if (planLogin._tag === 'Refused' && [...driverStatuses.values()].some(({ kind, ready }) => ready && (job.backend === 'auto' || job.backend === kind) && lacksPermission(kind, job))) {
-          finishWithStatus('failed', planLogin.reason)
+          // Not a failure and not a clean review. The Action shows it as a neutral check.
+          finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}`)
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
-          finishWithStatus(
-            'failed',
-            'Codex always has a shell, so this daemon does not use it for reviews. Use backend "auto" or "claude".',
-          )
+          finishWithStatus('failed', refusals.codex())
         }
         else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
-          finishWithStatus(
-            'failed',
-            `Driver "${job.backend}" does not support ${jobKind} jobs on this daemon${job.backend === 'agy' && inOuterSandbox ? ' inside PULLD_OUTER_SANDBOX=1' : ''}.`,
-          )
+          finishWithStatus('failed', refusals.program(job.backend, job.backend === 'agy' && inOuterSandbox))
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
           const target = inferBackendFromModel(job.model) ?? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready === true)
           if (target && isDriverBlockedForJob(target, job)) {
-            finishWithStatus(
-              'failed',
-              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${jobKind} jobs on this daemon${target === 'agy' && inOuterSandbox ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
-            )
+            finishWithStatus('failed', refusals.model(job.model.trim(), target))
           }
           else {
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
           }
         }
         else if (job.backend === 'auto' && agentTrustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && isForTrustedJobsOnly(status.kind))) {
-          finishWithStatus(
-            'failed',
-            `No ready driver can run a review or another read-only job. This daemon uses ${inOuterSandbox ? 'Codex and Antigravity' : 'Codex'} only for trusted jobs that change files. Enable claude or opencode.`,
-          )
+          finishWithStatus('failed', refusals.all())
         }
         else {
           finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
@@ -2007,8 +2016,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
-      const prepareSandbox = () => prepareJobSandbox({
+      const prepareSandbox = (agent: ConcreteAgentBackend) => prepareJobSandbox({
         job,
+        agent,
         profile: effectiveProfile,
         ...(snapshotArchive ? { snapshotArchive } : {}),
         ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
@@ -2019,7 +2029,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
         onContainerScheduled: recordScheduledContainer,
       })
-      const sandboxResult = await prepareSandbox()
+      const sandboxResult = await prepareSandbox(activeDriver.id)
       if (entry.cancelled) {
         if (sandboxResult._tag === 'Ok')
           sandbox = sandboxResult.value
@@ -2038,21 +2048,23 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, agentTrustTier)
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, agentTrustTier)
-      const buildJobSystemPrompt = async (agentConfigDir: string, sandboxBackend: SandboxBackend): Promise<string> => {
+      const buildJobSystemPrompt = async ({ paths, sandboxBackend }: PreparedSandbox): Promise<string> => {
         const displayRoot = sandboxBackend === 'docker' ? DOCKER_GUEST_AGENT_CONFIG_DIR : undefined
-        const operatorExtraRules = job.trustTier === 'trusted'
-          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(agentConfigDir, displayRoot))
-          : undefined
+        const operatorRules = job.trustTier === 'trusted'
+          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(paths.agentConfigDir, displayRoot))
+          : ''
+        // A driver escapes the user prompt only, and an agent program can read an @ here as a file name too.
+        const baseRules = escapeFileMentions(redactSecrets(await readBaseRules(job, paths.workspaceDir), scrubberOpts))
         return buildSystemPrompt(
           agentJob,
           clampedOutputs,
           clampedTools,
           clampedDescriptors,
           job.limits.maxToolCalls,
-          operatorExtraRules || undefined,
+          [operatorRules, baseRules].filter(Boolean).join('\n\n') || undefined,
         )
       }
-      let systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir, sandbox.sandboxBackend)
+      let systemPrompt = await buildJobSystemPrompt(sandbox)
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (clampedTools.length > 0)
@@ -2143,7 +2155,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return runReviewTurn(driver, context, job.repo.prNumber, {
             onRetry: () => { reviewRetried = true },
             freshContext: async () => {
-              const fresh = await prepareSandbox()
+              const fresh = await prepareSandbox(driver.id)
               if (fresh._tag === 'Err')
                 return fresh
               // The job can finish while a replacement workspace is being extracted.
@@ -2157,7 +2169,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
               entry.stopContainers = sandbox.stopContainers
               if (previous)
                 await cleanupSandboxWithRetry(previous, job.id, 'before review retry')
-              systemPrompt = await buildJobSystemPrompt(fresh.value.paths.agentConfigDir, fresh.value.sandboxBackend)
+              systemPrompt = await buildJobSystemPrompt(fresh.value)
               return ok(makeContext(round, activeModel))
             },
             onDiscard: async (diagnostics) => {
@@ -2210,7 +2222,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
                   return
                 }
-                const freshSandboxResult = await prepareSandbox()
+                const freshSandboxResult = await prepareSandbox(nextDriver.id)
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')
                     sandbox = freshSandboxResult.value
@@ -2230,7 +2242,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 sandbox = freshSandboxResult.value
                 entry.workspaceDir = sandbox.paths.workspaceDir
                 entry.stopContainers = sandbox.stopContainers
-                systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir, sandbox.sandboxBackend)
+                systemPrompt = await buildJobSystemPrompt(sandbox)
 
                 if (localToolBroker) {
                   const previousBroker = localToolBroker
@@ -2654,6 +2666,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
               patch: resolveLaneProfile(effectiveProfile, 'patch').maxConcurrency,
             }
           : undefined
+        // Another daemon in the pool should get the reviews first. The relay does not know what a program may do.
+        const canReview = statuses.some(status => status.ready && (status.trustTiers?.includes('untrusted') ?? true))
+        if (!canReview && !toldNoReviews && statuses.some(status => status.ready)) {
+          toldNoReviews = true
+          log('Reviews need Claude Code, OpenCode or a local model. The programs that are ready can only do repairs.')
+        }
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -2663,6 +2681,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           hostname: host,
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
+          ...(canReview ? {} : { priority: -1 }),
           activeJobIds: reportedActiveJobIds,
           ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),

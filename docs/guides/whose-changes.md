@@ -66,11 +66,18 @@ The service works for everyone in your repositories, so it asks only where a cha
 | A branch of the repository | Yes | Yes | Yes |
 | A fork, or someone outside the repository | No | Yes | Yes |
 
-Only people and apps that can push to the repository have a branch in it.
+Only people and apps that can push to the repository have a branch in it. That includes a bot such as Renovate.
+To take an account off, add it to your own profile:
+
+```yaml
+# The service never uses your plan login for changes from these accounts.
+planLoginNotFor: ['renovate[bot]']
+```
 
 In the service, Claude Code and Antigravity always use your plan login, so they never work on changes from outside.
-For those, the service needs OpenCode with an API key, or a local model. Without one, it does not review the change, and says so on GitHub.
+For those, the service needs OpenCode with an API key, or a local model.
+Without one, the pull request says **Not reviewed** and why. The check is neutral: it does not block the merge, and it does not count as a review.
 `pulldemon status` then shows `claude (ready, not for changes from outside)`.
 
-A workflow on `pull_request_target` needs version 0.29.1 or later of the Pulldemon Action.
-An older one does not say where the branch is, so the service treats every change as one from outside.
+The Pulldemon Action says where a change comes from, from version 0.29.1.
+With an older one, a review that runs on `pull_request_target` counts as a change from outside.

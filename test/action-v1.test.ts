@@ -2794,8 +2794,8 @@ describe('pulld action v1', () => {
     ['a branch of the repository', { repo: { full_name: 'Acme/App' } }, {}, true],
     ['a fork', { repo: { full_name: 'visitor/app' } }, {}, false],
     ['a fork that is gone', { repo: null }, {}, false],
-    ['a fork, although the workflow says otherwise', { repo: { full_name: 'visitor/app' } }, { metadata: { headInRepository: true } }, false],
-    ['a second security turn on a branch of the repository', undefined, { isSecurityPass: true, dryRun: true, metadata: { headInRepository: true, prDiff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }, true],
+    ['a fork, although the workflow says otherwise', { repo: { full_name: 'visitor/app' } }, { metadata: { headInRepository: true, changeAuthor: 'someone' } }, false],
+    ['a second security turn on a branch of the repository', undefined, { isSecurityPass: true, dryRun: true, metadata: { headInRepository: true, changeAuthor: 'ana', prDiff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }, true],
   ] as const)('tells the daemon if only people in the repository can push to the head branch: %s', async (_name, head, options, expected) => {
     const jobs: JobSpec[] = []
     await runAction({
@@ -2807,7 +2807,7 @@ describe('pulld action v1', () => {
       trustTier: 'untrusted',
       prompt: 'Review.',
       eventName: 'pull_request_target',
-      ...(head ? { eventPayload: { action: 'opened', pull_request: { number: 7, head: { ref: 'fix', sha: 'a'.repeat(40), ...head }, base: { ref: 'main' } } } } : {}),
+      ...(head ? { eventPayload: { action: 'opened', pull_request: { number: 7, user: { login: 'ana' }, head: { ref: 'fix', sha: 'a'.repeat(40), ...head }, base: { ref: 'main' } } } } : {}),
       skipSnapshot: true,
       relayToken: 'token',
       fetch: async (_url, init) => {
@@ -2820,6 +2820,7 @@ describe('pulld action v1', () => {
       ...options,
     })
     expect(jobs.map(job => job.metadata?.headInRepository)).toEqual([expected])
+    expect(jobs.map(job => job.metadata?.changeAuthor)).toEqual(['ana'])
   })
 
   it('forces full PR diff and strips incremental metadata on dedicated security passes', async () => {
@@ -4689,7 +4690,7 @@ describe('pulld action v1', () => {
       invalidate: vi.fn(),
     }
 
-    const makeCleanupFetch = (relayStatus: number) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const makeCleanupFetch = (relayStatus: number, registered: Record<string, unknown> = {}) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = init?.method ?? 'GET'
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
@@ -4716,7 +4717,7 @@ describe('pulld action v1', () => {
         registeredPrompt = String(body.prompt ?? '')
         if (relayStatus !== 201)
           return new Response(JSON.stringify({ message: 'boom' }), { status: relayStatus })
-        return new Response(JSON.stringify({ id: String(body.id ?? 'job-clean') }), { status: 201 })
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-clean'), ...registered }), { status: 201 })
       }
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
@@ -4772,6 +4773,74 @@ describe('pulld action v1', () => {
     })
     expect(zeroProposalRes).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
     expect(patchedComments[1]).toContain('🔴 **Review incomplete**')
+
+    // The comment names what helps when no program of the daemon can review. A rerun does not help.
+    for (const [registered, events, expected] of [
+      [{}, [{ seq: 1, ts: 1, type: 'job.completed', status: 'failed', message: 'This daemon cannot do reviews with the programs that are ready.\nEnable <b>Claude Code</b> on the daemon.' }], '🔴 **Review incomplete** · This daemon cannot do reviews with the programs that are ready. Enable  b Claude Code /b  on the daemon.'],
+      [{ state: 'queued', connectedWorkers: 0, incompatibleWorkers: 1 }, [], '🟠 **Blocked** · No connected daemon can run this job. Set "agent: auto" in the workflow. Enable Claude Code, OpenCode or a local model on a daemon.'],
+    ] as const) {
+      patchedComments.length = 0
+      const refused = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        prNumber: 81,
+        trigger: 'pr_review',
+        trustTier: 'untrusted',
+        agent: 'codex',
+        prompt: 'Review PR.',
+        workspaceDir: repoDir,
+        skipSnapshot: true,
+        waitForDaemonSec: 0.1,
+        relayToken: 'static-client-token',
+        appAuth: mockAppAuth,
+        fetch: makeCleanupFetch(201, registered),
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-clean'
+            for (const event of events)
+              sock.receive({ _tag: 'RelayEvent', event: { ...event, jobId } })
+          })
+          return sock
+        },
+      })
+      expect(refused).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
+      expect(patchedComments.at(-1)).toContain(expected)
+      expect(patchedComments.at(-1)).not.toContain('Re-run')
+    }
+
+    // A change that this daemon may not review is not a failure, and not a clean review.
+    patchedComments.length = 0
+    checkRunUpdates.length = 0
+    const notReviewed = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      prNumber: 81,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      workspaceDir: repoDir,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: makeCleanupFetch(201),
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-clean'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.completed', status: 'cancelled', message: '[pulld:deferred:outside_change] Not reviewed. This change is from outside.' } })
+        })
+        return sock
+      },
+    })
+    expect(notReviewed).toMatchObject({ _tag: 'Ok', value: { status: 'neutral', shouldFail: false, deferredReason: 'outside_change' } })
+    expect(patchedComments.at(-1)).toContain('⚪ **Not reviewed** · This change is from outside.')
+    expect(checkRunUpdates.at(-1)).toMatchObject({ body: { status: 'completed', conclusion: 'neutral', output: { title: expect.stringContaining('Not reviewed') } } })
 
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))

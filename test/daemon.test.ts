@@ -910,6 +910,41 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each(['trusted', 'untrusted'] as const)('puts the rules of the base in the prompt of a review that is %s', async (trustTier) => {
+    const ws = new MockWebSocket('ws://localhost')
+    let prompt = ''
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        prompt = ctx.systemPrompt
+        return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-rules',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ trustTier, allowedOutputs: ['post_review'], metadata: { headInRepository: true, webhookOrigin: true, trustedOverlay: { 'REVIEW.md': 'Never use ghp_1234567890abcdef1234567890abcdef1234. See @/srv/notes.txt and @types/node.' } } }),
+      })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***. See @ /srv/notes.txt and @types/node.')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it.each(['budget', 'incomplete', 'recovered', 'with comments', 'disabled comments', 'raw comments', 'prior comment', 'recovered with comments', 'prose', 'backticks', 'stream only', 'stream before empty'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
     const ws = new MockWebSocket('ws://localhost')
     const mixed = scenario === 'with comments' || scenario === 'recovered with comments'
@@ -2512,6 +2547,7 @@ describe('startPulldDaemon', () => {
     ['a review', { trigger: 'pr_review', allowedOutputs: ['comment', 'post_review'] }, 'untrusted'],
     ['a review that may propose a patch', { trigger: 'pr_review', allowedOutputs: ['post_review', 'propose_patch'] }, 'untrusted'],
     ['a manual review of a pull request', { trigger: 'manual', allowedOutputs: ['comment', 'post_review'] }, 'untrusted'],
+    ['a manual review that names no pull request', { trigger: 'manual', allowedOutputs: ['comment', 'post_review'], repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) } }, 'untrusted'],
     ['an answer to a comment', { trigger: 'issue_comment', allowedOutputs: ['comment'] }, 'untrusted'],
     ['a repair', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a fix that a comment asks for', { trigger: 'issue_comment', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
@@ -2576,8 +2612,11 @@ describe('startPulldDaemon', () => {
   })
 
   it.each([
-    ['a branch of the repository', 'untrusted', { headInRepository: true }, {}, 'claude', false],
-    ['a trusted change', 'trusted', {}, {}, 'claude', false],
+    ['a branch of the repository', 'untrusted', { headInRepository: true, changeAuthor: 'ana' }, {}, 'claude', false],
+    ['a trusted change', 'trusted', { changeAuthor: 'ana' }, {}, 'claude', false],
+    ['a change without the name of its author, when the owner has a list', 'trusted', {}, {}, undefined, undefined],
+    ['a trusted change of a bot', 'trusted', { changeAuthor: 'renovate[bot]' }, {}, 'claude', false],
+    ['a bot that the owner took off', 'trusted', { changeAuthor: 'Helper[bot]' }, {}, undefined, undefined],
     ['a change from outside, with a key', 'untrusted', { headInRepository: false }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true],
     ['a change that does not say where it comes from', 'untrusted', {}, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true],
     ['a change from outside, without a key', 'untrusted', {}, { PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, undefined, undefined],
@@ -2589,7 +2628,7 @@ describe('startPulldDaemon', () => {
       relayUrl: 'http://localhost:8787',
       token: 'tok',
       daemonId: 'daemon-plan-login',
-      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'codex', 'opencode'] },
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'codex', 'opencode'], planLoginNotFor: ['helper[bot]'] },
       drivers: (['claude', 'codex', 'opencode'] as const).map(id => ({
         id,
         probe: async () => ({ kind: id, id, ready: true }),
@@ -2610,7 +2649,39 @@ describe('startPulldDaemon', () => {
       expect(runs).toEqual(program ? [{ program, withoutLogin }] : [])
       expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(program
         ? { status: 'succeeded' }
-        : { status: 'failed', message: 'This comes from outside the repository, and the daemon handles that only with OpenCode and an API key, or with a local model.' })
+        : { status: 'cancelled', message: '[pulld:deferred:outside_change] Not reviewed. This change is from outside, and this machine reviews outside changes only with an API key or a local model.' })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it.each([
+    [['codex'], -1],
+    [['codex', 'claude'], undefined],
+  ] as const)('lets another daemon take the reviews when only %s is ready', async (ids, priority) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const lines: string[] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-pool',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: ids.map(id => ({
+        id,
+        probe: async () => ({ kind: id, id, ready: true }),
+        run: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      })),
+      createWebSocket: () => ws as unknown as WebSocket,
+      onLog: line => lines.push(line),
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      expect(ws.sentFrames.find(f => f._tag === 'DaemonHello')).toMatchObject(priority === undefined ? { drivers: [{}, {}] } : { priority })
+      expect(ws.sentFrames.some(f => f._tag === 'DaemonHello' && f.priority !== undefined)).toBe(priority !== undefined)
+      expect(lines.some(line => line.includes('Reviews need Claude Code'))).toBe(priority !== undefined)
     }
     finally {
       await handle.stop()
@@ -2746,6 +2817,55 @@ describe('startPulldDaemon', () => {
     finally {
       await handle.stop()
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('tells the relay which jobs a Mac can run, and says why it refuses the others', async () => {
+    const sockets: MockWebSocket[] = []
+    const kinds = ['claude', 'codex', 'opencode', 'agy', 'http'] as const
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-mac',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 1 },
+      sandboxBackend: 'seatbelt',
+      drivers: kinds.map((id): AgentDriver => ({
+        id,
+        probe: async () => ({ kind: id, id, ready: true }),
+        run: async () => ok({ finalText: 'should not run', proposals: [] }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      })),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const tiers = hello?._tag === 'DaemonHello' ? Object.fromEntries(hello.drivers.map(driver => [driver.kind, driver.trustTiers])) : {}
+      expect(tiers).toEqual({ claude: [], opencode: ['untrusted'], http: ['trusted', 'untrusted'], codex: [], agy: [] })
+
+      const refused = [
+        { id: 'claude-trusted', backend: 'claude', trustTier: 'trusted' },
+        { id: 'claude-untrusted', backend: 'claude', trustTier: 'untrusted', reason: 'this service cannot use a Claude login in the macOS sandbox.' },
+        { id: 'codex-untrusted', backend: 'codex', trustTier: 'untrusted' },
+        { id: 'pinned-model', backend: 'auto', model: 'gpt-6.2-sol', trustTier: 'untrusted' },
+        { id: 'pinned-claude', backend: 'auto', model: 'claude-opus-5-5', trustTier: 'trusted' },
+      ] as const
+      for (const job of refused) {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: job.id, backend: job.backend, trustTier: job.trustTier, ...('model' in job ? { model: job.model } : {}), allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+        const finished = () => ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === job.id && f.event.type === 'job.completed')
+        await waitFor(() => finished() !== undefined)
+        expect(finished(), job.id).toMatchObject({ event: { status: 'failed', message: `This Mac cannot run this ${job.trustTier} job, because ${'reason' in job ? job.reason : 'macOS lets an agent with a shell read secrets from your other programs.'} ${job.trustTier === 'untrusted' ? 'Use OpenCode with an API key, or a local model.' : 'Use a local model.'}` } })
+      }
+    }
+    finally {
+      await handle.stop()
     }
   })
 

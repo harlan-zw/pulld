@@ -1,9 +1,10 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
+import type { CommitSource } from './commit-download.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { ReviewBranding } from './license.ts'
 import type { ReadCommand } from './local-origin.ts'
-import type { OnboardExecFn } from './onboard.ts'
+import type { OnboardExecFn, OnboardExecOptions } from './onboard.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PresetBucket } from './presets/policy.ts'
@@ -30,9 +31,12 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
+import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
+import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
+import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
 import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
@@ -52,20 +56,25 @@ import {
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
+import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
   cleanFindingSummary,
   describePartialReview,
+  describeUnreadFiles,
   formatAttributionFooter,
   isListedFollowUpFinding,
   patchReleaseReviewFlag,
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
-import { prepareJobSandbox } from './sandbox.ts'
+import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { plainText } from './terminal-text.ts'
+import { scrubToolText } from './tools.ts'
 import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -73,19 +82,20 @@ import { err, isPlainObject, ok } from './types.ts'
 const execFileAsync = promisify(execFile)
 
 const MAX_DIFF_CHARS = 120_000
-const MAX_RULE_FILE_CHARS = 4_000
-const MAX_TOTAL_RULE_CHARS = 16_000
 const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
+/** A change is read whole first, so that the files which do not fit can be chosen and named. */
+const MAX_CHANGE_CHARS = 32 * 1024 * 1024
+const MAX_PATCH_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
 const MAX_CI_API_PAGES = 10
 const CI_API_PAGE_SIZE = 100
 const GITHUB_COMPARE_MAX_FILES = 300
 const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
+const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
-const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -487,12 +497,14 @@ interface LocalExecResult {
 async function defaultLocalExec(
   command: string,
   args: readonly string[],
-  options: { input?: string, cwd?: string } = {},
+  options: OnboardExecOptions & { signal?: AbortSignal } = {},
 ): Promise<LocalExecResult> {
+  const maxOutputChars = options.maxOutputChars ?? MAX_EXEC_OUTPUT_CHARS
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
-      ...(command === 'git' ? { env: withExplicitGitFolders(process.env) } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(command === 'git' ? { env: withExplicitGitFolders(gitDiffEnvironment(process.env)) } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -519,10 +531,10 @@ async function defaultLocalExec(
 
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
-      if (stdout.length + chunk.length > MAX_EXEC_OUTPUT_CHARS)
+      if (stdout.length + chunk.length > maxOutputChars)
         stdoutTruncated = true
-      if (stdout.length < MAX_EXEC_OUTPUT_CHARS)
-        stdout += chunk.slice(0, MAX_EXEC_OUTPUT_CHARS - stdout.length)
+      if (stdout.length < maxOutputChars)
+        stdout += chunk.slice(0, maxOutputChars - stdout.length)
     })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
@@ -560,7 +572,7 @@ async function safeExec(
   execFn: OnboardExecFn,
   command: string,
   args: readonly string[],
-  options: { input?: string, cwd?: string } = {},
+  options: OnboardExecOptions = {},
 ): Promise<Result<LocalExecResult, TaskFailure>> {
   return Promise.resolve()
     .then(() => execFn(command, args, options) as Promise<LocalExecResult>)
@@ -570,8 +582,8 @@ async function safeExec(
     }))
 }
 
-function isOutputTruncated(res: LocalExecResult): boolean {
-  return res.stdoutTruncated === true || res.stdout.length >= MAX_EXEC_OUTPUT_CHARS
+function isOutputTruncated(res: LocalExecResult, maxOutputChars = MAX_EXEC_OUTPUT_CHARS): boolean {
+  return res.stdoutTruncated === true || res.stdout.length >= maxOutputChars
 }
 
 async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{ root?: string, isBare: boolean }> {
@@ -587,6 +599,19 @@ async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+/**
+ * Reads a patch. New versions of GitHub CLI refuse one with terminal codes, because they expect a terminal.
+ * This text goes to the agent, and `plainText` cleans everything that we print. Old versions do not know the option.
+ */
+async function readPatchViaGh(execFn: OnboardExecFn, cwd: string, path: string, hostname?: string): Promise<Result<LocalExecResult, TaskFailure>> {
+  const accept = ['-H', 'Accept: application/vnd.github.v3.diff']
+  const execOptions = { cwd, maxOutputChars: MAX_CHANGE_CHARS }
+  const first = await safeExec(execFn, 'gh', ghApiArgs(path, hostname, accept), execOptions)
+  return first._tag === 'Ok' && first.value.exitCode !== 0 && first.value.stderr.includes('--allow-escape-sequences')
+    ? safeExec(execFn, 'gh', ghApiArgs(path, hostname, [...accept, '--allow-escape-sequences']), execOptions)
+    : first
 }
 
 async function detectOriginRepository(
@@ -790,7 +815,7 @@ async function loadTrustedRuleContextFromReader(
   const warnings: string[] = []
   const seen = new Set<string>()
   let totalChars = 0
-  for (const fileName of TRUSTED_RULE_FILES) {
+  for (const fileName of PROMPT_RULE_FILES) {
     if (totalChars >= MAX_TOTAL_RULE_CHARS)
       break
     const fileRes = await readFileAtBase(fileName)
@@ -1094,9 +1119,10 @@ interface CommitFile {
 }
 
 // Read raw blobs in bounded batches. A checkout could run Git filters or change bytes.
-async function writeCommitFiles(cwd: string, stagingDir: string, files: CommitFile[]) {
+async function writeCommitFiles(source: CommitSource, stagingDir: string, files: CommitFile[], signal?: AbortSignal) {
   const batch = execFileAsync('git', ['cat-file', '--batch'], {
-    cwd,
+    ...source,
+    ...(signal ? { signal } : {}),
     encoding: 'buffer',
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 10 * 1024 * 1024,
@@ -1119,14 +1145,14 @@ async function writeCommitFiles(cwd: string, stagingDir: string, files: CommitFi
   }
 }
 
-async function stageCommit(cwd: string, stagingDir: string, sha: string) {
+async function listCommitFiles(source: CommitSource, sha: string, signal?: AbortSignal): Promise<CommitFile[]> {
   const { stdout } = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', sha], {
-    cwd,
+    ...source,
+    ...(signal ? { signal } : {}),
     timeout: LOCAL_EXEC_TIMEOUT_MS,
     maxBuffer: 32 * 1024 * 1024,
   })
   const files: CommitFile[] = []
-  let bytes = 0
   for (const entry of stdout.split('\0')) {
     const match = /^100(?:644|755) blob ([\da-f]{40}) +(\d+)\t(.+)$/s.exec(entry)
     if (!match)
@@ -1140,15 +1166,70 @@ async function stageCommit(cwd: string, stagingDir: string, sha: string) {
       continue
     }
     files.push({ path, oid, size })
-    bytes += size
-    if (bytes >= 8 * 1024 * 1024 || files.length >= 1024) {
-      await writeCommitFiles(cwd, stagingDir, files)
-      files.length = 0
-      bytes = 0
-    }
   }
-  if (files.length)
-    await writeCommitFiles(cwd, stagingDir, files)
+  return files
+}
+
+/** Says why the sandbox would refuse these files. Many small paths can share one large content, so it counts each path. */
+function findSizeProblem(files: readonly CommitFile[]): string | undefined {
+  const folders = new Set<string>()
+  let bytes = 0
+  for (const { path, size } of files) {
+    bytes += size
+    if (bytes > MAX_SNAPSHOT_UNCOMPRESSED_BYTES)
+      return `The files of the repository are over ${MAX_SNAPSHOT_UNCOMPRESSED_BYTES / 1024 / 1024} MB.`
+    // Stops at the limit, because deep paths could hold millions of folders.
+    for (let folder = posix.dirname(path); folder !== '.' && !folders.has(folder); folder = posix.dirname(folder)) {
+      if (folders.add(folder).size + files.length > MAX_SNAPSHOT_ENTRIES)
+        break
+    }
+    if (folders.size + files.length > MAX_SNAPSHOT_ENTRIES)
+      return `The repository has over ${MAX_SNAPSHOT_ENTRIES.toLocaleString('en-US')} files and folders.`
+  }
+  return undefined
+}
+
+/** Writes the files of one commit. It checks their number and size first, so a hostile commit cannot fill the disk. */
+async function stageCommit(source: CommitSource, stagingDir: string, sha: string, signal?: AbortSignal): Promise<Result<void, TaskFailure>> {
+  const unreadable = err<TaskFailure>({ _tag: 'Permanent', message: 'Git could not read the files of the commit.' })
+  const files = await listCommitFiles(source, sha, signal).catch(() => undefined)
+  if (!files)
+    return unreadable
+  const problem = findSizeProblem(files)
+  if (problem)
+    return err({ _tag: 'Capacity', message: problem })
+
+  let batch: CommitFile[] = []
+  let bytes = 0
+  for (const [index, file] of files.entries()) {
+    batch.push(file)
+    bytes += file.size
+    if (bytes < 8 * 1024 * 1024 && batch.length < 1024 && index < files.length - 1)
+      continue
+    const written = await writeCommitFiles(source, stagingDir, batch, signal).then(() => true, () => false)
+    if (!written)
+      return unreadable
+    batch = []
+    bytes = 0
+  }
+  return ok(undefined)
+}
+
+/** Stages the files of a pull request. Reads them from the checkout when they are there, and downloads them otherwise. */
+async function stagePullRequestCommit(input: {
+  cwd: string
+  url: string
+  sha: string
+  gitDir: string
+  stagingDir: string
+  signal: AbortSignal | undefined
+}): Promise<Result<void, TaskFailure>> {
+  const { cwd, url, sha, gitDir, stagingDir, signal } = input
+  const local = await findCommitInCheckout(cwd, sha)
+  const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, ...(signal ? { signal } : {}) })
+  if (source._tag === 'Err')
+    return source
+  return stageCommit(source.value, stagingDir, sha, signal)
 }
 
 /**
@@ -1201,6 +1282,12 @@ async function stageTrackedLocalWorkspace(options: {
     await copyFile(realFilePath, destPath)
   }
   return ok(undefined)
+}
+
+async function isArchiveRefused(folder: string, archive: Buffer): Promise<boolean> {
+  const path = join(folder, 'check.tar.gz')
+  await writeFile(path, archive)
+  return (await inspectTarArchiveSafety(path))._tag === 'Err'
 }
 
 async function packMinimalStrippedArchive(input: {
@@ -1411,7 +1498,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
       lines.push('', plainAttribution)
   }
 
-  return `${lines.join('\n')}\n`
+  return `${plainText(lines.join('\n'))}\n`
 }
 
 /**
@@ -1423,7 +1510,10 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
 export async function runLocalReview(options: LocalReviewOptions = {}): Promise<Result<LocalReviewResult, TaskFailure>> {
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
-  const execFn = options.exec ?? defaultLocalExec
+  const { signal } = options
+  const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
+    defaultLocalExec(command, args, { ...execOptions, ...(signal ? { signal } : {}) }))
+  const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
   const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
   const cwd = root ?? initialCwd
 
@@ -1456,6 +1546,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
   let readBaseFile: BaseFileReader
+  let pullRequestUrl: string | undefined
   let change: ReviewedChange
 
   const readCommand: ReadCommand = async (command, args) => {
@@ -1474,8 +1565,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     let truncatedAtMaxPages = false
     for (let page = 1; page <= MAX_PR_FILES_PAGES; page++) {
       const url = `repos/${repoSlug}/pulls/${num}/files?per_page=${PR_FILES_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
-      const res = await safeExec(execFn, 'gh', ghApiArgs(url, githubHostname), { cwd })
-      if (res._tag === 'Err' || res.value.exitCode !== 0 || isOutputTruncated(res.value)) {
+      const res = await safeExec(execFn, 'gh', ghApiArgs(url, githubHostname), { cwd, maxOutputChars: MAX_CHANGE_CHARS })
+      if (res._tag === 'Err' || res.value.exitCode !== 0 || isOutputTruncated(res.value, MAX_CHANGE_CHARS)) {
         return { rawFiles: collected, complete: false, reason: `Pull request #${num} file list could not be read completely.` }
       }
       let parsed: unknown
@@ -1586,8 +1677,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     // Fetch pinned file list (with previous_filename & binary flags) and pinned diff for exact baseSha...headSha.
     const comparePath = `repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
     const [compareJsonRes, compareDiffRes] = await Promise.all([
-      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname), { cwd }),
-      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname, ['-H', 'Accept: application/vnd.github.v3.diff']), { cwd }),
+      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname), { cwd, maxOutputChars: MAX_CHANGE_CHARS }),
+      readPatchViaGh(execFn, cwd, comparePath, githubHostname),
     ])
     if (compareJsonRes._tag === 'Err')
       return compareJsonRes
@@ -1602,11 +1693,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return err({ _tag: 'Permanent', message: `Failed to fetch pinned PR #${prNumber} diff: ${detail}` })
     }
 
-    if (isOutputTruncated(compareJsonRes.value) || isOutputTruncated(compareDiffRes.value))
+    if (isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS) || isOutputTruncated(compareDiffRes.value, MAX_CHANGE_CHARS))
       changeDataIncompleteReason = `PR #${prNumber} diff or metadata output was truncated before review.`
 
     let compareObj: Record<string, unknown> | null = null
-    if (!isOutputTruncated(compareJsonRes.value)) {
+    if (!isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS)) {
       try {
         compareObj = githubObject(JSON.parse(compareJsonRes.value.stdout))
       }
@@ -1633,6 +1724,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
+    pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
     ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
@@ -1679,25 +1771,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const diffRange = `${baseSha}${operator ?? '...'}${headSha}`
 
     const collectLocalDiff = async (rangeArg: string): Promise<Result<{ diff: string, files: PullRequestFile[], hasBinaryFiles: boolean, truncated: boolean }, TaskFailure>> => {
-      const diffRes = await safeExec(
-        execFn,
-        'git',
-        [
-          '-c',
-          'diff.noprefix=false',
-          '-c',
-          'diff.mnemonicPrefix=false',
-          'diff',
-          '--no-ext-diff',
-          '--no-textconv',
-          '--src-prefix=a/',
-          '--dst-prefix=b/',
-          '-M',
-          '--unified=3',
-          rangeArg,
-        ],
-        { cwd },
-      )
+      const readChange = (args: readonly string[]) => safeExec(execFn, 'git', [...args, rangeArg], { cwd, maxOutputChars: MAX_CHANGE_CHARS })
+      const diffRes = await readChange(GIT_DIFF_PATCH)
       if (diffRes._tag === 'Err')
         return diffRes
       if (diffRes.value.exitCode !== 0) {
@@ -1705,26 +1780,26 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         return err({ _tag: 'Configuration', message: `Failed to compute git diff for "${rangeArg}": ${detail}` })
       }
       const [numstatZRes, nameStatusZRes] = await Promise.all([
-        safeExec(execFn, 'git', ['diff', '-M', '--numstat', '-z', rangeArg], { cwd }),
-        safeExec(execFn, 'git', ['diff', '-M', '--name-status', '-z', rangeArg], { cwd }),
+        readChange([...GIT_DIFF_NAMES, '--numstat', '-z']),
+        readChange([...GIT_DIFF_NAMES, '--name-status', '-z']),
       ])
-      const diffTruncated = isOutputTruncated(diffRes.value)
+      const diffTruncated = isOutputTruncated(diffRes.value, MAX_CHANGE_CHARS)
       if (numstatZRes._tag === 'Ok' && numstatZRes.value.exitCode === 0) {
         const parsedFiles = parseGitDiffFilesZ(
           numstatZRes.value.stdout,
           nameStatusZRes._tag === 'Ok' && nameStatusZRes.value.exitCode === 0 ? nameStatusZRes.value.stdout : undefined,
         )
         const truncated = diffTruncated
-          || isOutputTruncated(numstatZRes.value)
-          || (nameStatusZRes._tag === 'Ok' && isOutputTruncated(nameStatusZRes.value))
+          || isOutputTruncated(numstatZRes.value, MAX_CHANGE_CHARS)
+          || (nameStatusZRes._tag === 'Ok' && isOutputTruncated(nameStatusZRes.value, MAX_CHANGE_CHARS))
         return ok({ diff: diffRes.value.stdout, files: parsedFiles.files, hasBinaryFiles: parsedFiles.hasBinaryFiles, truncated })
       }
-      const plainNumstatRes = await safeExec(execFn, 'git', ['diff', '-M', '--numstat', rangeArg], { cwd })
+      const plainNumstatRes = await readChange([...GIT_DIFF_NAMES, '--numstat'])
       const fallbackFiles = plainNumstatRes._tag === 'Ok' && plainNumstatRes.value.exitCode === 0
         ? parseGitNumstat(plainNumstatRes.value.stdout)
         : []
       const fallbackBinary = plainNumstatRes._tag === 'Ok' && /^-\t-\t/m.test(plainNumstatRes.value.stdout)
-      const truncated = diffTruncated || (plainNumstatRes._tag === 'Ok' && isOutputTruncated(plainNumstatRes.value))
+      const truncated = diffTruncated || (plainNumstatRes._tag === 'Ok' && isOutputTruncated(plainNumstatRes.value, MAX_CHANGE_CHARS))
       return ok({ diff: diffRes.value.stdout, files: fallbackFiles, hasBinaryFiles: fallbackBinary, truncated })
     }
 
@@ -1878,11 +1953,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     changeDataIncompleteReason ??= `Credential filtering omitted ${omittedList.length} changed ${omittedList.length === 1 ? 'file' : 'files'} from review (${omittedList.slice(0, 3).join(', ')}).`
   }
 
-  const safeDiffText = unstrippedCredentialDetected && sanitizedDiff.trim().length > 0
+  const wholeDiffText = unstrippedCredentialDetected && sanitizedDiff.trim().length > 0
     ? '# Diff omitted because credential hunk filtering could not isolate all changed credential files.\n'
     : omittedPaths.length > 0 && sanitizedDiff.trim().length === 0
       ? '# Credential file hunks omitted from review diff for security.\n'
-      : redactSecrets(sanitizedDiff, { privateDetails })
+      : sanitizedDiff
   const safePrTitle = prTitle !== undefined ? redactSecrets(prTitle, { privateDetails }) : undefined
   const safePrBody = prBody !== undefined ? redactSecrets(prBody, { privateDetails }) : undefined
   const safeTargetLabel = redactSecrets(targetLabel, { privateDetails })
@@ -1891,6 +1966,30 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     content: redactSecrets(rule.content, { privateDetails }),
   }))
 
+  // Credential files are gone before this step, so they cannot take the room of the code.
+  const generatedFiles = prNumber === undefined && options.exec === undefined && policyBaseSha
+    ? await readGeneratedMarks(cwd, policyBaseSha, files.map(file => file.path))
+    : []
+  const reviewDiff = readReviewDiff(wholeDiffText, MAX_PATCH_CHARS, { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths, generatedFiles })
+  // A cut change ends inside its last file, and the files after that point are not in the diff at all.
+  const isCut = diffText.length >= MAX_CHANGE_CHARS
+  const cutFile = isCut ? splitDiffFiles(wholeDiffText).at(-1)?.path : undefined
+  const inDiff = new Set(reviewDiff.files)
+  const omittedFiles = readingOrder([
+    ...files.map(file => file.path).filter(path => path === cutFile || (!inDiff.has(path) && !credentialTouchedPaths.has(path))),
+    ...reviewDiff.omittedFiles,
+  ], path => generatedFiles.includes(path) || isGeneratedPath(path, repoConfig.policy.mergeRisk.ignorePaths))
+  // One file at a time, so that a pattern never reaches the next file. A file that is cut can hold the start of a key.
+  const safeDiffText = splitDiffFiles(reviewDiff.diff)
+    .map(({ path, section }) => (path !== undefined && omittedFiles.includes(path) ? scrubToolText : redactSecrets)(section, { privateDetails }))
+    .join('')
+  const builtFilesLine = describeUnreadFiles(reviewDiff.skippedFiles, 'built file')
+  const leftOutLine = reviewDiff.truncated || isCut
+    ? describePartialReview({ reason: `The change is over ${MAX_PATCH_CHARS / 1024} KB`, omittedFiles })
+    : omittedFiles.length > 0
+      ? describePartialReview({ reason: 'The diff does not contain every changed file', omittedFiles })
+      : undefined
+  changeDataIncompleteReason ??= leftOutLine
   if (safeDiffText.length > MAX_DIFF_CHARS)
     changeDataIncompleteReason ??= `Diff exceeds the ${MAX_DIFF_CHARS}-character review limit.`
 
@@ -2001,20 +2100,26 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(omittedPaths.length > 0 ? { omittedCredentialFiles: omittedPaths } : {}),
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
+    ...(omittedFiles.length > 0 ? { diffOmittedFiles: omittedFiles } : {}),
+    ...(reviewDiff.skippedFiles.length > 0 ? { diffSkippedFiles: reviewDiff.skippedFiles } : {}),
   }
 
   let snapshotArchive: Buffer | undefined
   let strippedEntries = 0
   let context: LocalReviewResult['context'] = 'diff_only'
-  if (isLocalBranchReview && options.exec === undefined && selectedDriver.id !== 'http') {
+  let missingFilesReason: string | undefined
+  if (options.exec === undefined && selectedDriver.id !== 'http') {
     const trackedTempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-'))
     const trackedStagingDir = join(trackedTempRoot, 'workspace')
     try {
       await mkdir(trackedStagingDir, { recursive: true })
-      const staged = workspaceCommit
-        ? await stageCommit(cwd, trackedStagingDir, workspaceCommit).then(ok, () =>
-            err<TaskFailure>({ _tag: 'Permanent', message: 'Cannot read the reviewed commit files. Using the diff and rules only.' }))
-        : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      const staged = pullRequestUrl && headSha
+        ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, signal: options.signal })
+        : workspaceCommit
+          ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit, options.signal)
+          : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
+      if (signal?.aborted)
+        return stopped
       if (staged._tag === 'Ok') {
         for (const rule of safeRules)
           await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
@@ -2023,7 +2128,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           contextJson,
           extraFiles: { '.pulld-diff.patch': safeDiffText },
         })
-        if (builtSnapshot._tag === 'Ok') {
+        // The sandbox checks each archive. Ask it now, because a refusal there would end the review.
+        const refused = builtSnapshot._tag === 'Ok' && await isArchiveRefused(trackedTempRoot, builtSnapshot.value.archive)
+        if (builtSnapshot._tag === 'Ok' && !refused) {
           const touchedSet = new Set(touchedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
           const strippedChangedCreds = builtSnapshot.value.strippedFiles.filter(
             p => touchedSet.has(p) && isSensitiveCredentialPath(p),
@@ -2033,22 +2140,29 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           }
           strippedEntries = builtSnapshot.value.strippedFiles.length
           snapshotArchive = builtSnapshot.value.archive
-          context = workspaceCommit ? 'commit' : 'working_tree'
+          context = workspaceCommit || !isLocalBranchReview ? 'commit' : 'working_tree'
         }
         else {
-          options.onLog?.('Could not pack repository files. Using the diff and rules only.')
+          missingFilesReason = builtSnapshot._tag === 'Err' && builtSnapshot.error._tag === 'Capacity'
+            ? `The files of the repository are over ${MAX_SNAPSHOT_BYTES / 1024 / 1024} MB when packed.`
+            : 'The files of the repository do not fit in the sandbox.'
         }
       }
       else {
-        options.onLog?.(staged.error.message)
+        missingFilesReason = redactSecrets(staged.error.message, { privateDetails })
       }
     }
     finally {
-      await rm(trackedTempRoot, { recursive: true, force: true }).catch(() => {
-        // Best-effort cleanup of tracked workspace staging dir.
+      // A stopped download can still write for a moment.
+      await rm(trackedTempRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
+        warnings.push(`Could not delete the temporary copy of the repository at ${trackedTempRoot}.`)
       })
     }
   }
+  if (signal?.aborted)
+    return stopped
+  if (missingFilesReason)
+    warnings.push(`${DIFF_ONLY_REASON} ${missingFilesReason}`)
   if (!snapshotArchive) {
     const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
     if (minimal._tag === 'Err')
@@ -2075,6 +2189,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
+      if (signal?.aborted)
+        return stopped
       const prepared = await prepareJobSandbox({
         job,
         profile: { ...profile, mcps: {}, repoMcps: {} },
@@ -2206,6 +2322,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
 
+  // A person who stopped the review does not want its comment.
+  if (signal?.aborted)
+    return stopped
+
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
 
@@ -2296,6 +2416,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || Boolean(partial)
     || Boolean(enforceIncompleteReason)
     || Boolean(changeDataIncompleteReason)
+    || Boolean(missingFilesReason)
+    || Boolean(builtFilesLine)
     || Boolean(securityPassIncompleteReason)
     || hasBinaryFiles
     || effectiveRisk._tag === 'Reviewable'
@@ -2449,6 +2571,20 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         reason: changeDataIncompleteReason,
       }
     }
+    else if (missingFilesReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'diff only',
+        reason: DIFF_ONLY_REASON,
+      }
+    }
+    else if (builtFilesLine) {
+      riskFlag = {
+        kind: 'review',
+        label: 'file not read',
+        reason: builtFilesLine,
+      }
+    }
     else if (securityPassIncompleteReason) {
       riskFlag = {
         kind: 'review',
@@ -2513,6 +2649,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ? 'review'
         : 'ready'
 
+  // Another reason can hold the headline. The files that nobody read are named in every result.
+  const notRead = [builtFilesLine, leftOutLine].filter(line => line && line !== riskFlag?.reason).join(' ')
+  if (notRead)
+    warnings.push(notRead)
+
   const resolvedLicense = resolvePulldLicense({
     ...(effectiveEnvLicenseKey ? { envKey: effectiveEnvLicenseKey } : {}),
     ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
@@ -2549,6 +2690,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
     ...(changesRequested ? { changesRequested: true } : {}),
     ...(riskFlag ? { riskFlag } : {}),
+    ...(notRead ? { notRead } : {}),
     ...(partial ? { partial } : {}),
     ...(summaryNote ? { summaryNote } : {}),
     backend: selectedDriver.id,

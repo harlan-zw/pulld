@@ -167,22 +167,31 @@ export function decideProviderAccess({ change, person, machine }: {
   }
 }
 
-type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'>
+type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'prNumber'> }
 
 /**
  * True when only people and apps that can push to the repository wrote this. A trusted job never comes from a fork.
  * A workflow on `pull_request_target` marks all its jobs as untrusted, so the Action also says where the head branch is.
  */
-function isFromInside(job: DaemonJob): boolean {
-  return job.trustTier === 'trusted' || job.metadata?.headInRepository === true
+function isFromInside({ trustTier, metadata, repo }: DaemonJob, notFor: readonly string[]): boolean {
+  if (trustTier !== 'trusted' && metadata?.headInRepository !== true)
+    return false
+  if (notFor.length === 0 || (trustTier === 'trusted' && repo?.prNumber === undefined))
+    return true
+  const author = metadata?.changeAuthor
+  // Without a name, nobody can say that the owner allows this account.
+  return typeof author === 'string' && !notFor.some(login => login.toLowerCase() === author.toLowerCase())
 }
 
-/** Which credentials of its owner the daemon may spend on this job. */
-export function decideDaemonAccess(job: DaemonJob): ProviderAccess {
+/**
+ * Which credentials of its owner the daemon may spend on this job.
+ * `planLoginNotFor` comes from the profile on the machine. No repository can change it.
+ */
+export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [] }: { planLoginNotFor?: readonly string[] }): ProviderAccess {
   return {
-    planLogin: isFromInside(job)
+    planLogin: isFromInside(job, planLoginNotFor)
       ? ALLOWED
-      : refuse('This comes from outside the repository, and the daemon handles that only with OpenCode and an API key, or with a local model.'),
+      : refuse('This change is from outside, and this machine reviews outside changes only with an API key or a local model.'),
     apiKey: ALLOWED,
     localModel: ALLOWED,
   }

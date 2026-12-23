@@ -62,9 +62,9 @@ EOF
 
 ### What each job may do
 
-- **A review only reads.** The agent can open and search the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
+- **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
 - **An answer to a comment only reads too.**
-- **A repair keeps a shell,** and so does other trusted work that must change files.
+- **Other trusted jobs keep a shell.** Examples are a repair, a scheduled run and work on a failed CI run.
 
 Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
 For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.

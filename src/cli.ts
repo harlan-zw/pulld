@@ -84,7 +84,7 @@ import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDesc
 import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
-import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
+import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   formatServiceInstallText,
   getDaemonServiceStatus,
@@ -93,6 +93,8 @@ import {
   restartDaemonService,
   uninstallDaemonService,
 } from './service.ts'
+import { endByStopSignal, runUntilStopped, stopExitCode } from './stop-signal.ts'
+import { plainJson, plainText } from './terminal-text.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -444,6 +446,8 @@ function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
     const detail = driver.detail ?? ''
     lines.push(`${driver.kind.padEnd(9)}  ${status.padEnd(7)}  ${detail}`)
   }
+  if (statuses.some(({ kind, ready }) => ready && alwaysHasShell(kind)))
+    lines.push('', 'The background service uses Codex for repairs, not for reviews.')
   return lines.join('\n')
 }
 
@@ -590,7 +594,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const fetchFn = deps.fetch ?? globalThis.fetch
 
   const emitError = (failure: TaskFailure, json: boolean): number => {
-    stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
+    stderr(`${json ? plainJson({ _tag: 'Err', error: failure }) : plainText(failure.message)}\n`)
     return 1
   }
 
@@ -1013,7 +1017,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
-      const reviewRes = await runLocalReview({
+      const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
+        signal,
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1028,20 +1033,27 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      })
+      }), () => stderr('Stopping the review.\n'))
+      if (reviewRes._tag === 'Err' && stoppedBy) {
+        stderr('Stopped.\n')
+        return stopExitCode(stoppedBy)
+      }
       if (reviewRes._tag === 'Err')
         return emitError(reviewRes.error, command.json)
       if (reviewRes.value.licenseWarning)
         stderr(`${reviewRes.value.licenseWarning}\n`)
       for (const warning of reviewRes.value.warnings ?? [])
-        stderr(`${warning}\n`)
+        stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${JSON.stringify(reviewRes.value)}\n`)
+        stdout(`${plainJson(reviewRes.value)}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
+      // A review that finished before the stop still prints. The exit code still says that it was stopped.
+      if (stoppedBy)
+        return stopExitCode(stoppedBy)
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
 
@@ -2045,6 +2057,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   try {
     process.exitCode = await runCli(argv)
+    await endByStopSignal(process.exitCode)
   }
   catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error)
