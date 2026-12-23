@@ -4,9 +4,8 @@ import type { AgentDriver } from '../src/drivers/types.ts'
 import type { OnboardExecOptions } from '../src/onboard.ts'
 import type { TaskFailure } from '../src/types.ts'
 import type { FakeGitHub } from './fixtures/fake-github.ts'
-import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -412,8 +411,9 @@ Then run the same command again. Pulldemon never prints a value from this file, 
     expect(new Set(sentKeys)).toEqual(new Set([`Bearer ${SECRET}`]))
 
     // The key is in the file of the person, and nowhere else.
-    const holders = execFileSync('grep', ['-rlF', SECRET, github.root], { encoding: 'utf8' }).trim().split('\n')
-    expect(holders).toEqual([keyFile()])
+    const files = (await readdir(github.root, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name))
+    const texts = await Promise.all(files.map(path => readFile(path, 'utf8')))
+    expect(files.filter((_, index) => texts[index]!.includes(SECRET))).toEqual([keyFile()])
     expect(installed.output.out + installed.output.err + refused.output.err).not.toContain(SECRET)
   })
 
