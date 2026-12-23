@@ -1,4 +1,3 @@
-import type { SetupProblem } from '../src/setup-help.ts'
 import { execFileSync } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,7 +5,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runLocalReview } from '../src/index.ts'
-import { checkClaude, explainMissingSandbox } from '../src/setup-help.ts'
+import { checkClaude } from '../src/setup-help.ts'
 
 const dirs: string[] = []
 
@@ -110,47 +109,8 @@ describe('why Claude Code is not ready', () => {
   })
 })
 
-describe('why the sandbox is not ready', () => {
-  it('says what it means on a Mac when the next command finds no fault', () => {
-    // The command allows everything, so it can succeed while our own rules do not.
-    expect(explainMissingSandbox('darwin', undefined)).toEqual({
-      detail: 'macOS did not start a program in our sandbox. If the next command prints nothing, the fault is in our rules. Please tell us: https://github.com/harlan-zw/pulld/issues',
-      command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true',
-    })
-  })
-
-  const linux = (programs: Record<string, string>, settings: Record<string, string> = {}, files: string[] = []) => explainMissingSandbox('linux', undefined, {
-    find: name => programs[name],
-    readSetting: name => settings[name],
-    exists: file => files.includes(String(file)),
-  })
-
-  it.each([
-    ['apt-get', 'sudo apt install bubblewrap'],
-    ['dnf', 'sudo dnf install bubblewrap'],
-    ['pacman', 'sudo pacman -S bubblewrap'],
-    ['zypper', 'sudo zypper install bubblewrap'],
-    ['apk', 'sudo apk add bubblewrap'],
-  ])('gives the install command for %s', (manager, command) => {
-    expect(linux({ [manager]: `/usr/bin/${manager}` })).toEqual({ detail: 'Bubblewrap is not installed.', command })
-  })
-
-  const restricted = { 'kernel/apparmor_restrict_unprivileged_userns': '1' }
-  it.each<[string, SetupProblem, string]>([
-    ['AppArmor', linux({ bwrap: '/usr/bin/bwrap' }, restricted), '/usr/share/apparmor/extra-profiles/bwrap-userns-restrict'],
-    ['something else, while Ubuntu\'s profile is on', linux({ bwrap: '/usr/bin/bwrap' }, restricted, ['/etc/apparmor.d/bwrap-userns-restrict']), 'bwrap --ro-bind / / true'],
-    ['AppArmor, for a copy that no profile covers', linux({ bwrap: '/opt/bin/bwrap' }, restricted), 'bwrap --ro-bind / / true'],
-    ['a Debian setting', linux({ bwrap: '/usr/bin/bwrap' }, { 'kernel/unprivileged_userns_clone': '0' }), 'sudo sysctl -w kernel.unprivileged_userns_clone=1'],
-    ['a limit of zero', linux({ bwrap: '/usr/bin/bwrap' }, { 'user/max_user_namespaces': '0' }), 'sudo sysctl -w user.max_user_namespaces=15000'],
-    ['something else', linux({ bwrap: '/usr/bin/bwrap' }), 'bwrap --ro-bind / / true'],
-  ])('gives the command when %s blocks it', (_name, problem, command) => {
-    expect(problem.detail).toContain('Bubblewrap is installed')
-    expect(problem.command).toContain(command)
-  })
-
-  it('stops a review with that command', async () => {
-    const { bin, env, refusal } = await machine(null)
-    await writeFile(join(bin, 'pacman'), '', { mode: 0o755 })
-    expect(await refusal({ env: { ...env, PATH: bin }, bwrapAvailable: false })).toMatch(/^Can't review yet\. Bubblewrap is not installed\.\n\nRun this, then try again:\n {2}sudo pacman -S bubblewrap/)
-  })
+it('stops a review without a sandbox, and offers no way around it', async () => {
+  const { bin, env, refusal } = await machine(null)
+  await writeFile(join(bin, 'pacman'), '', { mode: 0o755 })
+  expect(await refusal({ env: { ...env, PATH: bin }, bwrapAvailable: false })).toBe('Can\'t review yet. Bubblewrap is not installed.\n\nRun this, then try again:\n  sudo pacman -S bubblewrap\n\nNo code was sent. No files changed.')
 })

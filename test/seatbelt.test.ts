@@ -46,8 +46,8 @@ function start(change: Partial<JobSpec>, agent?: JobSpec['backend']) {
 }
 
 it.each<[string, Partial<JobSpec>, JobSpec['backend']?]>([
-  ['Claude in a trusted job, because it has a shell there', { trustTier: 'trusted' }],
-  ['OpenCode in a trusted job, because it has a shell there', { trustTier: 'trusted', backend: 'opencode' }],
+  ['Claude in a trusted repair, because it has a shell there', { trustTier: 'trusted', trigger: 'repair', allowedOutputs: ['propose_patch'] }],
+  ['OpenCode in a trusted repair, because it has a shell there', { trustTier: 'trusted', trigger: 'repair', allowedOutputs: ['propose_patch'], backend: 'opencode' }],
   ['Codex, because it always has a shell', { backend: 'codex' }],
   ['Codex when the job leaves the choice open', { backend: 'auto' }, 'codex'],
   ['Antigravity, because its driver never closes the shell', { backend: 'agy' }],
@@ -60,6 +60,7 @@ it.each<[string, Partial<JobSpec>, JobSpec['backend']?]>([
   ['Claude', {}],
   ['Claude when the job leaves the choice open', { backend: 'auto' }, 'claude'],
   ['OpenCode', { backend: 'opencode' }],
+  ['OpenCode in a review of a trusted change', { backend: 'opencode', trustTier: 'trusted' }],
   ['a local model, also in a trusted job', { trustTier: 'trusted', backend: 'http' }],
 ])('starts a job for %s', async (_name, change, agent) => {
   const prepared = await start(change, agent)

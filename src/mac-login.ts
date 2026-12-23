@@ -79,15 +79,16 @@ $.SecKeychainGetStatus($(), status) + ' ' + status[0]
  * password window, and a background service would open one again and again.
  */
 async function isKeychainLocked(env: NodeJS.ProcessEnv): Promise<boolean> {
-  const answer = await runProgram({ command: 'osascript', args: ['-l', 'JavaScript', '-e', READ_KEYCHAIN_STATUS], env, cwd: tmpdir() })
+  // The full path, so that no other program can answer for it.
+  const answer = await runProgram({ command: '/usr/bin/osascript', args: ['-l', 'JavaScript', '-e', READ_KEYCHAIN_STATUS], env, cwd: tmpdir() })
   const status = /^0 (\d+)\s*$/.exec(answer ?? '')?.[1]
   return status !== undefined && (Number(status) & KEYCHAIN_IS_OPEN) === 0
 }
 
 /** Asks Claude Code for its login under the rules of a real review. No AI model runs. */
-export async function checkMacLogin(env: NodeJS.ProcessEnv): Promise<Result<void, SetupProblem>> {
+export async function checkMacLogin(env: NodeJS.ProcessEnv, isLocked = isKeychainLocked): Promise<Result<void, SetupProblem>> {
   const macLogin = findMacLogin(env)
-  if (macLogin === 'keychain' && await isKeychainLocked(claudeEnvironment(env)))
+  if (macLogin === 'keychain' && await isLocked(claudeEnvironment(env)))
     return err(PROBLEMS.locked)
   const prepared = await prepareJobSandbox({ job: CHECK_JOB, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', requireSandbox: true, macLogin })
   if (prepared._tag === 'Err')

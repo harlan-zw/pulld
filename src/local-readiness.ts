@@ -1,6 +1,7 @@
 import type { AgentDriver } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './protocol.ts'
+import type { SandboxProblem } from './sandbox-help.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import type { SetupProblem } from './setup-help.ts'
 import type { ProviderAccess, ProviderCredential } from './trust.ts'
@@ -10,10 +11,12 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
 import { checkMacLogin } from './mac-login.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
-import { detectSandboxBackend, findProgram, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
-import { checkClaude, explainMissingSandbox } from './setup-help.ts'
+import { explainMissingSandbox } from './sandbox-help.ts'
+import { detectSandboxBackend, findProgram, seatbeltTrustTiers } from './sandbox.ts'
+import { checkClaude } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -25,7 +28,7 @@ export function localProfilePath(env: NodeJS.ProcessEnv): string {
 
 interface ReadinessFailure {
   detail: string
-  /** One line for doctor. */
+  /** What doctor shows. It is one line when one command is enough. */
   remedy: string
   /** Exact next steps for a review that could not start. */
   next?: string
@@ -34,6 +37,13 @@ interface ReadinessFailure {
 const runThis = (command: string): string => `Run this, then try again:\n  ${command}`
 
 const describe = ({ detail, command }: SetupProblem): ReadinessFailure => ({ detail, remedy: `Run ${command}`, next: runThis(command) })
+
+function describeSandbox({ detail, command, note }: SandboxProblem): ReadinessFailure {
+  if (command && !note)
+    return describe({ detail, command })
+  const next = [command && runThis(command.replaceAll('\n', '\n  ')), note].filter(Boolean).join('\n\n')
+  return { detail, remedy: next, next }
+}
 
 /** Explains why a review did not start. The first line is the cause, and the next step is a command. */
 export function formatCannotReview(failure: ReadinessFailure): string {
@@ -57,7 +67,7 @@ export function detectLocalSandbox(options: {
   })
   if (detected._tag === 'Ok')
     return detected
-  return err(describe(explainMissingSandbox(platform, (options.env ?? process.env).PATH)))
+  return err(describeSandbox(explainMissingSandbox(platform, (options.env ?? process.env).PATH)))
 }
 
 type ClaudeLogin = Result<string, SetupProblem>

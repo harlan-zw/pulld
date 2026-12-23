@@ -1,11 +1,13 @@
 import type { JobSpec } from '../src/protocol.ts'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runDoctor, runLocalReview } from '../src/index.ts'
+import { checkMacLogin } from '../src/mac-login.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { buildSeatbeltCommand, buildSeatbeltProfile, prepareJobSandbox } from '../src/sandbox.ts'
 
@@ -52,7 +54,7 @@ ANSWER
 
 type State = 'yes' | 'no' | 'silent' | 'expired' | 'endless'
 
-async function onMac(options: { inside?: State, outside?: State, token?: string, keychain?: 'locked' | 'open' | 'unknown' } = {}) {
+async function onMac(options: { inside?: State, outside?: State, token?: string } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'pulld-mac-login-'))
   dirs.push(home)
   const bin = join(home, 'bin')
@@ -61,9 +63,6 @@ async function onMac(options: { inside?: State, outside?: State, token?: string,
   await mkdir(cwd)
   await writeFile(join(bin, 'sandbox-exec'), FAKE_SEATBELT, { mode: 0o755 })
   await writeFile(join(bin, 'claude'), FAKE_CLAUDE, { mode: 0o755 })
-  // 1 means open, 2 means that it may be read once it is open. macOS answers this without a password window.
-  const status = { locked: 'echo 0 2', open: 'echo 0 3', unknown: 'exit 1' }[options.keychain ?? 'open']
-  await writeFile(join(bin, 'osascript'), `#!/bin/sh\n${status}\n`, { mode: 0o755 })
   await writeFile(join(bin, 'inside'), options.inside ?? 'yes')
   await writeFile(join(bin, 'outside'), options.outside ?? 'yes')
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
@@ -130,23 +129,22 @@ describe('your own Claude login on a Mac', () => {
   })
 
   it('says that the Keychain is locked, and never makes macOS ask for a password', async () => {
-    const { start, doctor } = await onMac({ keychain: 'locked' })
-    const { result, calls } = await start()
-    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Keychain is locked[\s\S]*\n {2}security unlock-keychain\n/) } })
-    const report = await doctor()
-    expect(report.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Keychain is locked, so Claude Code cannot open your login.', remedy: 'Run security unlock-keychain' })
+    const { bin, env } = await onMac()
+    expect(await checkMacLogin(env, async () => true)).toEqual({ _tag: 'Err', error: { detail: 'Your Keychain is locked, so Claude Code cannot open your login.', command: 'security unlock-keychain' } })
     // Starting Claude Code or `security` would open a password window. A background service would do that all day.
-    expect(calls).toEqual([])
+    expect(existsSync(join(bin, 'calls'))).toBe(false)
   })
 
   it('needs no Keychain when you set a token', async () => {
-    const { start } = await onMac({ keychain: 'locked', token: 'my-token' })
-    expect((await start()).result).toMatchObject({ _tag: 'Ok' })
+    const { env } = await onMac({ token: 'my-token' })
+    expect(await checkMacLogin(env, async () => true)).toMatchObject({ _tag: 'Ok' })
   })
 
-  it('asks Claude Code when macOS does not say if the Keychain is locked', async () => {
-    const { start } = await onMac({ keychain: 'unknown' })
+  it('asks no program that a repository could put on PATH', async () => {
+    const { bin, start } = await onMac()
+    await writeFile(join(bin, 'osascript'), `#!/bin/sh\ntouch ${bin}/asked\necho 0 2\n`, { mode: 0o755 })
     expect((await start()).result).toMatchObject({ _tag: 'Ok' })
+    expect(existsSync(join(bin, 'asked'))).toBe(false)
   })
 
   it.each(['SIGKILL', 'SIGTERM'] as const)('ends Claude when Pulldemon itself ends (%s)', async (signal) => {
