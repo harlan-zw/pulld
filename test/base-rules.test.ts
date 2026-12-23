@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { TRUSTED_RULE_FILES } from '../src/advisory/index.ts'
 import { readBaseRules } from '../src/base-rules.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { prepareJobSandbox } from '../src/sandbox.ts'
@@ -58,6 +59,30 @@ describe('readBaseRules', () => {
     ['the job has no pull request', { repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) } }],
   ] satisfies [string, Partial<JobSpec>][])('gives no rules when %s', async (_label, job) => {
     expect(await readRules({ 'AGENTS.md': 'Use tabs.', 'REVIEW.md': 'Check the sums.' }, job)).toBe('')
+  })
+
+  it.each([
+    ['a link to a file in the project', 'docs-rules.md', { 'docs-rules.md': 'Rule of the change.' }],
+    ['a link to a file with a space in its name', 'my rules.md', { 'my rules.md': 'Rule of the change.' }],
+    ['a link to a file that is gone', '../shared/rules.md', {}],
+    ['a file that only names another one', '@CLAUDE.md\n', {}],
+  ])('leaves out %s', async (_label, content, files) => {
+    // Git stores a link as the path of its target.
+    const rules = await readRules({ 'AGENTS.md': content, 'REVIEW.md': 'Check the sums.', ...files })
+    expect(rules).toContain('Check the sums.')
+    expect(rules).not.toContain('AGENTS.md')
+    expect(rules).not.toContain(content.trim())
+  })
+
+  it.each(['Use tabs.', 'Follow docs/style.md', 'https://example.org/rules', 'TODO'])('keeps the short rule %j', async (rule) => {
+    expect(await readRules({ 'AGENTS.md': rule })).toContain(`--- AGENTS.md ---\n${rule}`)
+  })
+
+  it('reads every rule file that the review comment names', async () => {
+    const names = TRUSTED_RULE_FILES.filter(name => name !== '.pulld.yaml')
+    const rules = await readRules(Object.fromEntries(names.map(name => [name, `Rule in ${name}.`])))
+    for (const name of names)
+      expect(rules).toContain(`Rule in ${name}.`)
   })
 
   it('shortens long rules', async () => {
