@@ -136,15 +136,15 @@ describe('an answer that we cannot read in full', () => {
   it('starts with the unknown field that can block', async () => {
     const many = Array.from({ length: 20 }, (_, i) => ({ ...finding, summary: `Problem ${i}`, category: 'bug' }))
     const { reason } = await readLocal({ findings: [...many, { ...other, mustFix: true }] })
-    expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\. In "Problem 0"/)
-    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\. 11 more findings have a field that could not be read\.$/)
+    expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\.\nIn "Problem 0"/)
+    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\.\n11 more findings have a field that could not be read\.$/)
   })
 
   // The protocol allows 100 findings, and the notice is one of them.
   it('shows the most severe findings when there are more than 100', async () => {
     const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
     expect(await readLocal({ findings: [{ ...finding, summary: 'Small one', severity: 'low' }, ...many, { ...other, severity: 'urgent' }, finding] }))
-      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed". 2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
+      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed".\n2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
   })
 
   // The comment can hold a warning that the review does not.
@@ -155,6 +155,27 @@ describe('an answer that we cannot read in full', () => {
     const answer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [whole, broken] })}\n\`\`\``
     const result = await read(answer, true)
     expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({ review: { ...whole, event: 'COMMENT' }, reason: `Text beside the review could not be read: ${text}.` })
+  })
+
+  it('keeps a request for changes when the agent copies our notice', async () => {
+    const copied = { ...markPartialReview(whole, reason).findings!.at(-1)!, summary: 'Part of this review could not be read' }
+    const result = await read(block({ event: 'REQUEST_CHANGES', findings: [finding, copied] }), true)
+    expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({
+      review: { ...veto, findings: [finding, { ...copied, summary: 'From the reviewer: Part of this review could not be read' }] },
+    })
+  })
+
+  it('gives every part its own line, and stays inside the limit of a finding', async () => {
+    const long = (i: number) => ({ ...other, summary: `Problem ${i} ${words(100)}`, note: `${words(150)}\n${i}` })
+    const broken = Array.from({ length: 3 }, () => ({ type: 'comment', body: words(400) }))
+    const answer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, value: '74/100', findings: Array.from({ length: 12 }, (_, i) => long(i)) }, ...broken] })}\n\`\`\``
+    const result = await read(answer, true)
+    const text = (result._tag === 'Ok' && takePartialMark(result.value.review).reason) || ''
+    expect(text.length).toBeLessThanOrEqual(2_000)
+    const lines = text.split('\n')
+    expect(lines[0]).toBe('A part of the review could not be read: value: 74/100.')
+    expect(lines[1]).toMatch(/^In "Problem 0 /)
+    expect(lines.at(-1)).toMatch(/^Text beside the review could not be read: comment: word .* and 1 more\.$/)
   })
 
   it('keeps a request for changes', async () => {
@@ -177,12 +198,20 @@ describe('an answer that we cannot read in full', () => {
   })
 })
 
-it('adds the reason of a second mark, and keeps what the reviewer said', () => {
-  for (const [review, event] of [[whole, 'COMMENT'], [veto, 'REQUEST_CHANGES']] as const) {
-    const marked = markPartialReview(markPartialReview(review, reason), 'More.')
-    expect(marked.findings).toHaveLength(2)
-    expect(takePartialMark(marked)).toEqual({ review: { ...review, event }, reason: `${reason} More.` })
+it('takes only its own mark, so an agent cannot lose a problem by naming it like the mark', () => {
+  const { summary } = markPartialReview(whole, reason).findings!.at(-1)!
+  const mine = { ...finding, summary, severity: 'critical' as const, path: 'src/a.ts' }
+  for (const findings of [[mine], [mine, finding], [{ ...mine, confidence: 60, fix: 'Run the review again.' }]]) {
+    const review: Review = { ...veto, findings }
+    expect(takePartialMark(review)).toEqual({ review })
+    expect(isPartialReview(findings)).toBe(false)
   }
+})
+
+it('keeps both reasons when a review is marked twice', () => {
+  const twice = markPartialReview(markPartialReview(veto, reason), 'A comment could not be read.')
+  expect(twice.findings).toHaveLength(2)
+  expect(takePartialMark(twice)).toEqual({ review: veto, reason: `${reason}\nA comment could not be read.` })
 })
 
 describe('a local review that is partial', () => {

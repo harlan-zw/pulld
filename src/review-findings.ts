@@ -1,9 +1,11 @@
-import type { ReviewFindingProposal } from './protocol.ts'
-import { markPartialReview } from './partial-review.ts'
+import type { ReviewFindingProposal, SafeOutputProposal } from './protocol.ts'
+import { markPartialReview, renameCopiedNotice } from './partial-review.ts'
 import { containsVerdict, droppedReviewFields } from './proposal-payload.ts'
 import { parseSafeOutputProposal } from './protocol.ts'
 import { redactSecrets } from './scrubber.ts'
 import { isPlainObject } from './types.ts'
+
+type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 
 const LIMITS = { summary: 200, proof: 2_000, fix: 1_000 } as const
 const KNOWN_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence', 'path', 'line', 'side', 'fix', 'suggestion', 'scope', 'quote'])
@@ -34,14 +36,14 @@ function cutText(text: string, limit: number): string | undefined {
   return end > 0 ? `${safe.slice(0, end).trimEnd()}…` : undefined
 }
 
-/** A field as the reader of a partial review sees it. The cut never leaves half a secret. */
-export function fieldText(key: string, value: unknown): string {
-  const text = cutText(typeof value === 'string' ? value.trim() : JSON.stringify(value), 160)
+/** A field as the reader of a partial review sees it, on one line. The cut never leaves half a secret. */
+function fieldText(key: string, value: unknown): string {
+  const text = cutText((typeof value === 'string' ? value : JSON.stringify(value)).replace(/\s+/g, ' ').trim(), 160)
   return `${cutText(key, 40) ?? 'a long name'}: ${text ?? 'a long text'}`
 }
 
 function shortTitle(title: string): string {
-  const text = cutText(title.trim(), 120)
+  const text = cutText(title.replace(/\s+/g, ' ').trim(), 120)
   return text ? `"${text}"` : 'a long title'
 }
 
@@ -56,6 +58,8 @@ function rawTitle(raw: unknown): string {
 const SEVERITIES = ['critical', 'high', 'medium', 'low']
 const ALARM_WORDS = /critical|severe|urgent|block|must|reject|request.?changes|do not merge|\bhigh\b|\bP[01]\b/i
 const MAX_NAMED = 10
+// A finding holds the reason, so all of it must fit in 2,000 characters.
+const REASON_LIMIT = 1_500
 
 interface Unread {
   text: string
@@ -208,10 +212,13 @@ export function repairReview(proposal: unknown, allowPartial = false): unknown {
     }
   }
   separateTitles(findings, sources)
+  if (allowPartial)
+    findings.forEach(finding => finding.summary = renameCopiedNotice(String(finding.summary)))
   review.findings = findings
   if (lost.size > 0 && (review.body === undefined || typeof review.body === 'string')) {
     const note = `Pulldemon could not show all of this review. It cut or left out ${[...lost].join(' and ')}.`
-    review.body = review.body?.trim() ? `${review.body.trim()} ${note}` : note
+    // The comment cuts a long summary, so the note comes first.
+    review.body = review.body?.trim() ? `${note} ${review.body.trim()}` : note
   }
 
   const fields = allowPartial ? removeUnreadableFields(review) : []
@@ -231,5 +238,14 @@ export function repairReview(proposal: unknown, allowPartial = false): unknown {
     ...(more > 0 ? [`${more} more ${more === 1 ? 'finding has' : 'findings have'} a field that could not be read.`] : []),
   ]
   const shown = findings.filter(finding => !surplus.has(finding)) as unknown as ReviewFindingProposal[]
-  return markPartialReview({ ...review, event, findings: shown }, cutText(reasons.join(' '), LIMITS.proof)!)
+  return markPartialReview({ ...review, event, findings: shown }, cutText(reasons.join('\n'), REASON_LIMIT)!)
+}
+
+/** Marks a review beside a proposal that we cannot read. A broken comment can hold the warning that the review does not. */
+export function markBrokenProposals(review: Review, broken: readonly Record<string, unknown>[]): Review {
+  if (broken.length === 0)
+    return review
+  const texts = broken.slice(0, 2).map(({ type, ...rest }) => fieldText(String(type), rest.body ?? rest))
+  const more = broken.length > 2 ? ` and ${broken.length - 2} more` : ''
+  return markPartialReview(review, `Text beside the review could not be read: ${texts.join(', ')}${more}.`)
 }

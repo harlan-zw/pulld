@@ -12,31 +12,46 @@ const NOTICE = 'Part of this review could not be read'
 // The mark takes the place of the event, so the title keeps what the reviewer asked for.
 const NOTICE_WITH_VETO = 'Part of this review could not be read, and the reviewer asks for changes'
 
-export function isPartialReview(findings: Review['findings']): boolean {
-  return findings?.some(({ summary }) => summary === NOTICE || summary === NOTICE_WITH_VETO) === true
+const NOTICE_REST = { fix: 'Run the review again.', severity: 'high', confidence: 60 } as const
+
+/** Only the last finding can be the mark, and only in this exact form. An agent can give a real problem the same title. */
+function findNotice(findings: Review['findings']): NonNullable<Review['findings']>[number] | undefined {
+  const last = findings?.at(-1)
+  return last && [NOTICE, NOTICE_WITH_VETO].includes(last.summary) && last.path === undefined
+    && last.fix === NOTICE_REST.fix && last.severity === NOTICE_REST.severity && last.confidence === NOTICE_REST.confidence
+    ? last
+    : undefined
 }
 
-/** Marks a review. A second mark adds its reason to the first one. */
-export function markPartialReview<T extends Review>(marked: T, reason: string): T {
-  const { review, reason: earlier } = takePartialMark(marked)
-  const summary = review.event === 'REQUEST_CHANGES' ? NOTICE_WITH_VETO : NOTICE
-  const proof = earlier ? `${earlier} ${reason}` : reason
-  const notice = { summary, proof, fix: 'Run the review again.', severity: 'high', confidence: 60 } as const
-  return { ...review, event: 'REQUEST_CHANGES', findings: [...review.findings ?? [], notice] }
+/** An agent that copies our notice would lose its request for changes. Its finding stays under a name of its own. */
+export function renameCopiedNotice(summary: string): string {
+  return [NOTICE, NOTICE_WITH_VETO].includes(summary) ? `From the reviewer: ${summary}` : summary
+}
+
+export function isPartialReview(findings: Review['findings']): boolean {
+  return findNotice(findings) !== undefined
+}
+
+/** A review has one mark. A second reason goes on its own line. */
+export function markPartialReview<T extends Review>(review: T, reason: string): T {
+  const { review: plain, reason: earlier } = takePartialMark(review)
+  const summary = plain.event === 'REQUEST_CHANGES' ? NOTICE_WITH_VETO : NOTICE
+  const notice = { summary, proof: earlier ? `${earlier}\n${reason}` : reason, ...NOTICE_REST }
+  return { ...plain, event: 'REQUEST_CHANGES', findings: [...plain.findings ?? [], notice] }
 }
 
 /** Returns the review without its mark. `reason` is set only when the review is partial, and such a review approves nothing. */
 export function takePartialMark<T extends Review>(review: T): { review: T, reason?: string } {
-  const notices = review.findings?.filter(finding => isPartialReview([finding])) ?? []
-  if (notices.length === 0)
+  const notice = findNotice(review.findings)
+  if (!notice)
     return { review }
   return {
     review: {
       ...review,
-      event: notices.some(({ summary }) => summary === NOTICE_WITH_VETO) ? 'REQUEST_CHANGES' : 'COMMENT',
-      findings: review.findings?.filter(finding => !notices.includes(finding)),
+      event: notice.summary === NOTICE_WITH_VETO ? 'REQUEST_CHANGES' : 'COMMENT',
+      findings: review.findings?.slice(0, -1),
     },
-    reason: notices.map(notice => notice.proof).join(' '),
+    reason: notice.proof,
   }
 }
 

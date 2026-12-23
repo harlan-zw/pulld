@@ -4,11 +4,10 @@ import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
-import { markPartialReview } from '../partial-review.ts'
 import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
 import { readReviewAnswer } from '../review-answer.ts'
-import { fieldText } from '../review-findings.ts'
+import { markBrokenProposals } from '../review-findings.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
@@ -76,20 +75,16 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   }
   if (localBranch)
     proposals = proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
-  let review = proposals.find(p => p.type === 'post_review')
+  const review = proposals.find(p => p.type === 'post_review')
   if (!review && !streamedFeedback && isEmptyResponseText(text) && turn.proposals.every(p => p.type === 'report_harness_issue'))
     return { _tag: 'Incomplete', reason: 'Return one post_review proposal. An empty proposals array cannot complete the review.', proposals }
   const reason = reviewConflict(text, proposals, prNumber, allowPartialReview)
   if (reason || !review)
     return { _tag: 'Rejected', reason: reason ?? 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
-  // A broken comment can hold the warning that this review does not. A patch gets its missing diff from the workspace.
-  const broken = allowPartialReview ? readReviewAnswer(text, false, true)?.broken.filter(({ type }) => type !== 'propose_patch') ?? [] : []
-  if (broken.length > 0) {
-    const complete = review
-    review = markPartialReview(complete, `Text beside the review could not be read: ${broken.map(({ type, ...rest }) => fieldText(String(type), rest.body ?? rest)).join(', ')}.`)
-    proposals = proposals.map(p => p === complete ? review! : p)
-  }
-  return { _tag: 'Complete', review, proposals }
+  // A patch gets its missing diff from the workspace, so it is not broken.
+  const broken = allowPartialReview ? readReviewAnswer(text, false, true)?.broken.filter(({ type }) => type !== 'propose_patch') : undefined
+  const complete = markBrokenProposals(review, broken ?? [])
+  return { _tag: 'Complete', review: complete, proposals: proposals.map(p => p === review ? complete : p) }
 }
 
 /** A patch verification round can omit the verdict. Any supplied verdict must be unambiguous. */
