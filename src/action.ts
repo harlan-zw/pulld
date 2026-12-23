@@ -16,7 +16,6 @@ import type {
   JobTrigger,
   ModelTier,
   RelayToClientFrame,
-  ReviewFindingProposal,
   SafeOutputProposal,
   SafeOutputType,
   ToolDescriptor,
@@ -121,7 +120,7 @@ import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor } from './outside-authors.ts'
-import { takePartialNotice } from './partial-review.ts'
+import { takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -5082,14 +5081,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let securityPassIncompleteReason: string | undefined
   let securityCapacityReason: ReviewCapacityReason | undefined
   let partialReview: PartialReview | undefined
-  // Why part of an agent's answer is missing. The daemon sends each reason as an extra finding.
+  // Why part of an agent's answer is missing. The daemon sends each reason in the mark of a partial review.
   const unreadParts: string[] = []
-  const takeUnreadParts = <Review extends { findings?: ReviewFindingProposal[] }>(review: Review): Review => {
-    const { findings, reason } = takePartialNotice(review.findings ?? [])
-    if (!reason)
-      return review
-    unreadParts.push(redactSecrets(reason, { privateDetails: actionPrivateDetails }))
-    return { ...review, findings }
+  const takeUnreadParts = (marked: Extract<SafeOutputProposal, { type: 'post_review' }>): typeof marked => {
+    const { review, reason } = takePartialMark(marked)
+    if (reason)
+      unreadParts.push(redactSecrets(reason, { privateDetails: actionPrivateDetails }))
+    return review
   }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
   let planLimit: PlanLimit | undefined
@@ -5144,6 +5142,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
   }
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
+    // Take each mark before two reviews become one. A mark also sets the event, and nothing may read that as a request for changes.
+    finalProposals = finalProposals.map(proposal => proposal.type === 'post_review' ? takeUnreadParts(proposal) : proposal)
     const postReviewProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
     )
@@ -5187,14 +5187,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (primaryIdx >= 0)
         finalProposals[primaryIdx] = scrubbedPrimary
       postReviewProposal = scrubbedPrimary
-    }
-
-    if (postReviewProposal) {
-      const readable = takeUnreadParts(postReviewProposal)
-      const index = finalProposals.indexOf(postReviewProposal)
-      if (index >= 0)
-        finalProposals[index] = readable
-      postReviewProposal = readable
     }
 
     // In enforce mode, require structured classification and findings from the primary review

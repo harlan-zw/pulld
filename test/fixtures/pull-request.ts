@@ -1,14 +1,17 @@
 import type { ActionRunResult, ActionWebSocket } from '../../src/action.ts'
-import type { JobEventPayload, ReviewFindingProposal } from '../../src/protocol.ts'
+import type { JobEventPayload, ReviewFindingProposal, SafeOutputProposal } from '../../src/protocol.ts'
 import type { JsonObject } from '../../src/types.ts'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runAction } from '../../src/action.ts'
 import { reviewOutputs } from '../../src/action/review-outputs.ts'
+import { markPartialReview } from '../../src/partial-review.ts'
 import { renderCanonicalReviewComment } from '../../src/review-format.ts'
 import { ok } from '../../src/types.ts'
 import { diffResponse } from './diff.ts'
+
+type PostReview = Extract<SafeOutputProposal, { type: 'post_review' }>
 
 export const HEAD = 'a'.repeat(40)
 const baseSha = 'b'.repeat(40)
@@ -20,10 +23,11 @@ export function finding(summary: string): ReviewFindingProposal {
   return { summary, proof: 'Proof.', severity: 'high', confidence: 95, path: 'src/a.ts', line: 1, scope: 'change' }
 }
 
-/** What an agent sends when it finishes a review. */
-export function reviewed(findings: ReviewFindingProposal[]): JobEventPayload[] {
+/** What an agent sends when it finishes a review. `unread` says which part of its answer could not be read. */
+export function reviewed(findings: ReviewFindingProposal[], { unread, veto }: { unread?: string, veto?: boolean } = {}): JobEventPayload[] {
+  const review: PostReview = { type: 'post_review', prNumber: 7, event: veto ? 'REQUEST_CHANGES' : 'COMMENT', body: '', comments: [], findings }
   return [
-    { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings } },
+    { type: 'job.proposal', round: 1, proposal: unread ? markPartialReview(review, unread) : review },
     { type: 'job.completed', status: 'succeeded' },
   ]
 }

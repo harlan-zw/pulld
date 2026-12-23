@@ -1,16 +1,15 @@
 import type { Scenario } from './fixtures/pull-request.ts'
 import { expect, it } from 'vitest'
-import { partialNotice } from '../src/partial-review.ts'
 import { extractReviewedSha } from '../src/review-format.ts'
 import { finding, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 
-const notice = partialNotice('1 finding could not be read: "Auth is bypassed".')
+const unread = '1 finding could not be read: "Auth is bypassed".'
 
 it.each<[string, Scenario]>([
-  ['the first review', { jobs: [reviewed([notice])] }],
-  ['the first review, beside a real finding', { jobs: [reviewed([notice, { ...finding('Slow query'), severity: 'low' }])] }],
-  ['the security review', { jobs: [reviewed([]), reviewed([notice])], policy: TWO_PASSES }],
-  ['both reviews', { jobs: [reviewed([notice]), reviewed([partialNotice('A part of the review could not be read: classification.')])], policy: TWO_PASSES }],
+  ['the first review', { jobs: [reviewed([], { unread })] }],
+  ['the first review, beside a real finding', { jobs: [reviewed([{ ...finding('Slow query'), severity: 'low' }], { unread })] }],
+  ['the security review', { jobs: [reviewed([]), reviewed([], { unread })], policy: TWO_PASSES }],
+  ['both reviews', { jobs: [reviewed([], { unread }), reviewed([], { unread: 'A part of the review could not be read: classification.' })], policy: TWO_PASSES }],
 ])('never calls a review Ready when part of %s could not be read', async (name, scenario) => {
   const seen = await reviewPullRequest(scenario)
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'], started: scenario.jobs.length })
@@ -26,15 +25,24 @@ it.each<[string, Scenario]>([
 })
 
 it('still blocks on the findings that could be read', async () => {
-  const seen = await reviewPullRequest({ jobs: [reviewed([notice, finding('Login check is skipped')])] })
+  const seen = await reviewPullRequest({ jobs: [reviewed([finding('Login check is skipped')], { unread })] })
   expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
   expect(seen.comment).toContain('🟠 **Blocked** · 1 issue to fix before merge')
   expect(seen.comment).toContain('Login check is skipped')
 })
 
+it('still blocks when the reviewer asked for changes', async () => {
+  const [other] = reviewed([], { veto: true })
+  for (const job of [reviewed([], { unread, veto: true }), [other!, ...reviewed([], { unread })]]) {
+    const seen = await reviewPullRequest({ jobs: [job] })
+    expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
+    expect(seen.comment).toContain('1 finding could not be read')
+  }
+})
+
 it('stays red when a plan limit then stops the security review', async () => {
   const limit = [{ type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true }] as const
-  const seen = await reviewPullRequest({ jobs: [reviewed([notice]), [...limit]], policy: TWO_PASSES })
+  const seen = await reviewPullRequest({ jobs: [reviewed([], { unread }), [...limit]], policy: TWO_PASSES })
   expect(seen).toMatchObject({ check: 'failure', jobFails: true })
   expect(seen.comment).toContain('1 finding could not be read')
   expect(seen.comment).not.toContain('does not block your merge')
