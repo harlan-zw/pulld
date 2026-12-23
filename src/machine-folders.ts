@@ -1,6 +1,9 @@
+import { execFile } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import { readLocalChange } from './trust-facts.ts'
 
 /** Programs that a person can miss when they are only in the project. */
 const NAMED_PROGRAMS = ['claude', 'codex', 'opencode', 'agy', 'gh', 'git']
@@ -132,4 +135,26 @@ export function keepMachineFolders(env: NodeJS.ProcessEnv, cwd: string | undefin
 export function explainProjectPrograms(programs: readonly string[]): string {
   const names = programs.length < 2 ? programs.join('') : `${programs.slice(0, -1).join(', ')} and ${programs.at(-1)}`
   return `Pulldemon starts programs only from your machine's own folders, and it found ${names} only in this project. Install ${programs.length === 1 ? 'it' : 'them'} for your user account.`
+}
+
+/**
+ * A notice for a person who starts Pulldemon with npx on a branch that may not be theirs. The trust gate
+ * makes the decisions. This only shows the way that needs no checkout.
+ */
+export async function explainNpxOnOtherBranch(env: NodeJS.ProcessEnv, cwd: string | undefined): Promise<string | undefined> {
+  if (env.npm_command !== 'exec' || cwd === undefined)
+    return undefined
+  const change = await readLocalChange(
+    async (command, args) => promisify(execFile)(command, args, { cwd, env, timeout: 10_000, maxBuffer: 16 * 1024 * 1024 })
+      .then(({ stdout }) => stdout.trim(), () => undefined),
+    'HEAD',
+  )
+  // Without a commit, there is no branch to speak of.
+  if (change._tag !== 'LocalChange' || !change.unknownCommit || change.unknownCommit.tip === 'HEAD')
+    return undefined
+  return [
+    'Some commits on this branch may not be yours. npx can use files of a branch before Pulldemon starts, and Pulldemon cannot stop or undo that.',
+    'To review someone else\'s change, stay on your own branch and run: npx pulldemon review --pr <number>',
+    'To review a branch that you have checked out, run this once: npm install --global pulldemon. Then run: pulldemon review',
+  ].join('\n')
 }

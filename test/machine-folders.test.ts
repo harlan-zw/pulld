@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { keepMachineFolders } from '../src/machine-folders.ts'
+import { fakeGitHub } from './fixtures/fake-github.ts'
 
 const execFileAsync = promisify(execFile)
 const cliEntry = fileURLToPath(new URL('../src/cli-entry.ts', import.meta.url))
@@ -18,6 +19,35 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
+const answer = (prNumber: number) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"","comments":[],"findings":[]}]}\n\`\`\``
+const claudeReview = JSON.stringify({ type: 'result', result: answer(1), usage: { input_tokens: 1, output_tokens: 1 } })
+const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7), usage: { input_tokens: 1, output_tokens: 1 } })
+const pulldemonProgram = `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types "${cliEntry}" "$@"\n`
+
+async function writeProgram(path: string, text: string) {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, text)
+  await chmod(path, 0o755)
+}
+
+/** Runs a program with a clean environment. */
+async function start(program: string, args: string[], cwd: string, env: Record<string, string>, path: string[]) {
+  return execFileAsync(program, args, {
+    cwd,
+    timeout: 60_000,
+    env: {
+      PATH: [...path, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(delimiter),
+      npm_config_offline: 'true',
+      npm_config_update_notifier: 'false',
+      NODE_NO_WARNINGS: '1',
+      ...env,
+    },
+  }).then(
+    ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+    (error: { code: number, stdout: string, stderr: string }) => ({ code: error.code, stdout: error.stdout, stderr: error.stderr }),
+  )
+}
+
 /** A person's machine: a home folder, and a repository with one commit and one edit. */
 async function machine() {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'pulld-machine-')))
@@ -25,11 +55,8 @@ async function machine() {
   const home = join(root, 'home')
   const repo = join(home, 'code/app')
   const log = join(root, 'started.log')
-  const program = async (folder: string, name: string, who: string, body = 'exit 0') => {
-    await mkdir(folder, { recursive: true })
-    await writeFile(join(folder, name), `#!/bin/sh\necho "${who} ${name}" >> ${log}\n${body}\n`)
-    await chmod(join(folder, name), 0o755)
-  }
+  const program = (folder: string, name: string, who: string, body = 'exit 0') =>
+    writeProgram(join(folder, name), `#!/bin/sh\necho "${who} ${name}" >> ${log}\n${body}\n`)
   const git = (...args: string[]) => execFileAsync('/usr/bin/git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo })
   await mkdir(repo, { recursive: true })
   await git('init', '-q', '-b', 'main')
@@ -43,17 +70,14 @@ async function machine() {
   /** Installs Pulldemon as a dev dependency, and stand-ins for other programs beside it. */
   const project = async (folder: string, names: string[]) => {
     const bin = join(folder, 'node_modules/.bin')
-    await mkdir(bin, { recursive: true })
-    await writeFile(join(bin, 'pulldemon'), `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types "${cliEntry}" "$@"\n`)
-    await chmod(join(bin, 'pulldemon'), 0o755)
+    await writeProgram(join(bin, 'pulldemon'), pulldemonProgram)
     for (const name of names)
       await program(bin, name, 'project')
   }
-  const review = JSON.stringify({ type: 'result', result: '```pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":1,"event":"COMMENT","body":"","comments":[],"findings":[]}]}\n```', usage: { input_tokens: 1, output_tokens: 1 } })
   /** The programs that the person installed for the whole machine. */
   const own = async (folder: string, names: string[]) => {
     const bodies: Record<string, string> = {
-      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; esac\ncat > /dev/null\ncat <<'REVIEW'\n${review}\nREVIEW`,
+      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; esac\ncat > /dev/null\ncat <<'REVIEW'\n${claudeReview}\nREVIEW`,
       gh: 'echo "HTTP 404 Not Found" >&2; exit 1',
     }
     for (const name of names)
@@ -61,17 +85,7 @@ async function machine() {
   }
   /** Runs the real command line in `cwd` through npx, with a clean environment. */
   const npx = async (cwd: string, args: string[], path: string[] = [join(home, '.local/bin')]) => {
-    const env = {
-      HOME: home,
-      PATH: [...path, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(delimiter),
-      npm_config_offline: 'true',
-      npm_config_update_notifier: 'false',
-      NODE_NO_WARNINGS: '1',
-    }
-    const run = await execFileAsync(npxProgram, ['--no-install', 'pulldemon', ...args], { cwd, env, timeout: 60_000 }).then(
-      ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
-      (error: { code: number, stdout: string, stderr: string }) => ({ code: error.code, stdout: error.stdout, stderr: error.stderr }),
-    )
+    const run = await start(npxProgram, ['--no-install', 'pulldemon', ...args], cwd, { HOME: home }, path)
     const started = existsSync(log) ? [...new Set((await readFile(log, 'utf8')).trim().split('\n'))] : []
     return { ...run, started }
   }
@@ -142,6 +156,63 @@ describe('the real command line', () => {
     await project(repo, ['claude'])
     await own(join(home, '.local/bin'), ['claude'])
     expect((await npx(repo, ['doctor'])).stderr).not.toContain('own folders')
+  })
+})
+
+describe('a change of another person', () => {
+  const programs = ['git', 'gh', 'claude', 'codex', 'bwrap', 'tar', 'node']
+
+  /** The person's own checkout, and pull request 7 that brings files with the names of programs. */
+  async function pullRequest() {
+    const github = await fakeGitHub({ 'app.ts': 'export const a = 1\n' }, { 'app.ts': 'export const a = 2\n' })
+    roots.push(github.root)
+    const log = join(github.root, 'started.log')
+    const files = [...programs, ...programs.map(name => `node_modules/.bin/${name}`)]
+    for (const file of files)
+      await writeProgram(join(github.author, file), `#!/bin/sh\necho "change ${file}" >> ${log}\n`)
+    const sha = await github.commit({ '.npmrc': 'fund=false\n' }, 'feat: add programs')
+    github.git(github.author, 'push', '-q', github.server, 'feature')
+    await github.openPullRequest(sha)
+    await writeProgram(join(github.checkout, 'node_modules/.bin/pulldemon'), pulldemonProgram)
+    // It checks that it can read the change, and that nothing there can run or change a setting.
+    await writeProgram(join(github.root, 'own/codex'), `#!/bin/sh
+case "$*" in "login status") echo "Logged in using an API key"; exit 0;; esac
+[ -f git ] && [ ! -x git ] && [ ! -e node_modules ] && [ ! -e .npmrc ] && echo "own codex beside the change" >> ${log}
+cat > /dev/null
+cat <<'REVIEW'
+${codexReview}
+REVIEW
+`)
+    const env = { HOME: github.root, XDG_CONFIG_HOME: github.root, GIT_CONFIG_GLOBAL: join(github.root, 'gitconfig'), CODEX_API_KEY: 'fixture' }
+    // Relative and empty folders follow the current folder, so they also name the files of the change.
+    const path = ['node_modules/.bin', '.', '', join(github.root, 'own'), join(github.root, 'bin')]
+    return {
+      github,
+      npx: (args: string[]) => start(npxProgram, ['--no-install', 'pulldemon', ...args], github.checkout, env, path.slice(3)),
+      direct: (args: string[]) => start(process.execPath, ['--experimental-strip-types', cliEntry, ...args], github.checkout, env, path),
+      started: async () => existsSync(log) ? [...new Set((await readFile(log, 'utf8')).trim().split('\n'))] : [],
+    }
+  }
+
+  it.each(['npx', 'direct'] as const)('review --pr starts no program from it, started through %s', async (way) => {
+    const { started, ...ways } = await pullRequest()
+    const run = await ways[way](['review', '--pr', '7', '--driver', 'codex', '--unsafe-no-sandbox', '--json'])
+    expect(run.stderr).not.toContain('--global')
+    expect(JSON.parse(run.stdout)).toMatchObject({ status: 'reviewed', context: 'commit' })
+    expect(await started()).toEqual(['own codex beside the change'])
+  })
+
+  it('says how to review it when npx runs on the branch itself', async () => {
+    const { github, npx, direct } = await pullRequest()
+    expect((await npx(['review', '--driver', 'claude'])).stderr).not.toContain('--global')
+    github.git(github.checkout, 'fetch', '-q', github.author, 'feature')
+    github.git(github.checkout, 'switch', '-qc', 'theirs', 'FETCH_HEAD')
+    await writeProgram(join(github.checkout, 'node_modules/.bin/node'), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`)
+    const run = await npx(['review', '--driver', 'claude'])
+    expect(run.stderr).toContain('Some commits on this branch may not be yours')
+    expect(run.stderr).toContain('npx pulldemon review --pr <number>')
+    expect(run.stderr).toContain('npm install --global pulldemon')
+    expect((await direct(['review', '--driver', 'claude'])).stderr).not.toContain('--global')
   })
 })
 

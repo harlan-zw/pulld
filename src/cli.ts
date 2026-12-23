@@ -76,7 +76,7 @@ import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
-import { explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
+import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
@@ -2068,6 +2068,11 @@ export async function runCliMain(argv: readonly string[] = process.argv.slice(2)
   // First, so that everything below uses the machine's own programs.
   const onlyInProject = keepMachineFolders(process.env, currentFolder())
   try {
+    if (argv[0] === 'review') {
+      const notice = await explainNpxOnOtherBranch(process.env, currentFolder())
+      if (notice)
+        process.stderr.write(`${notice}\n`)
+    }
     process.exitCode = await runCli(argv)
     if (onlyInProject.length > 0 && (process.exitCode !== 0 || argv[0] === 'doctor'))
       process.stderr.write(`${explainProjectPrograms(onlyInProject)}\n`)
