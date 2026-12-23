@@ -994,6 +994,13 @@ describe('claude driver', () => {
     }
   })
 
+  it.each(['trusted', 'untrusted'] as const)('turns off file mentions in a %s prompt', async (trustTier) => {
+    const { spawn, calls } = createMockSpawn([{ pid: 33333, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } })
+    await driver.run(makeContext({ trustTier }).ctx)
+    expect(calls[0]!.options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
+  })
+
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
     const { spawn, calls } = createMockSpawn([
       {
