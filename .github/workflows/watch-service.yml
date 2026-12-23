@@ -76,8 +76,10 @@ jobs:
       - name: Install Bubblewrap
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get install --yes --no-install-recommends bubblewrap
-          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get install --yes --no-install-recommends bubblewrap apparmor-profiles
+          # Ubuntu blocks Bubblewrap until its own profile is on. This is what a person does, and the machine stays as strict.
+          sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+          sudo systemctl reload apparmor
       - name: Install Claude Code
         run: |
           curl -fsSL https://claude.ai/install.sh | bash
