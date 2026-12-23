@@ -48,6 +48,10 @@ jobs:
         run: pnpm typecheck
       - name: Generate static site
         run: pnpm generate
+      - name: Check canonical URLs
+        run: |
+          grep -Fq '<link rel="canonical" href="https://pulld.dev/">' .output/public/index.html
+          grep -Fq '<link rel="canonical" href="https://pulld.dev/raw/">' .output/public/raw/index.html
       - name: Dry-run Cloudflare deploy
         run: pnpm exec cf deploy .output/public --dry-run
 
@@ -94,6 +98,6 @@ jobs:
         run: |
           set -euo pipefail
           home_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/)"
-          grep -q "STOP PAYING" <<< "$home_html"
+          grep -q "THE PR REVIEWER" <<< "$home_html"
           raw_html="$(curl --fail --silent --show-error --location --retry 5 --retry-delay 3 https://pulld.dev/raw)"
           grep -Fq ">Pulldemon /raw<" <<< "$raw_html"

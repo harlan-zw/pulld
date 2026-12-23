@@ -4,6 +4,7 @@ import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
 import { containsNestedProposals, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
+import { normalizeBaseBranch } from '../publisher/types.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
@@ -39,7 +40,10 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
-  propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional>","baseBranch":"<parent-branch>","draft":false,"targetPrNumber":<optional int>}',
+  propose_patch: [
+    'To update an open pull request, name it and no base: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","targetPrNumber":<int>}',
+    '  To open a new pull request, use this form instead: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional branch>","baseBranch":"<parent-branch>","draft":false}',
+  ].join('\n'),
   create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
   upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',
   enable_auto_merge: '{"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}',
@@ -498,10 +502,25 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
   return reviews
 }
 
+export interface ProposalParseOptions {
+  workspaceDiff?: string
+  /** The job's own repository context. A patch may repeat the base of the pull request it updates. */
+  repo?: Pick<JobSpec['repo'], 'prNumber' | 'baseRef'>
+}
+
+/** The base of the job's own pull request adds nothing to a patch that updates it. Any other pair is a real conflict. */
+function withoutOwnBaseBranch(patch: Record<string, unknown>, repo: ProposalParseOptions['repo']): Record<string, unknown> {
+  const { baseBranch, ...rest } = patch
+  const repeatsOwnBase = typeof baseBranch === 'string'
+    && repo?.prNumber !== undefined && patch.targetPrNumber === repo.prNumber
+    && repo.baseRef !== undefined && baseBranch.trim() === normalizeBaseBranch(repo.baseRef)
+  return repeatsOwnBase ? rest : patch
+}
+
 export function parseProposalsFromText(
   text: string,
   allowedOutputs: readonly SafeOutputType[],
-  options?: { workspaceDiff?: string },
+  options?: ProposalParseOptions,
 ): ProposalExtractionResult {
   const trimmed = text.trim()
   if (!trimmed || allowedOutputs.length === 0)
@@ -561,13 +580,10 @@ export function parseProposalsFromText(
 
   for (const item of extracted.proposals) {
     let candidate: unknown = item
-    if (
-      workspaceDiff
-      && isPlainObject(item)
-      && item.type === 'propose_patch'
-      && (item.diff === undefined || (typeof item.diff === 'string' && item.diff.trim().length === 0))
-    ) {
-      candidate = { ...item, diff: workspaceDiff }
+    if (isPlainObject(item) && item.type === 'propose_patch') {
+      const patch = withoutOwnBaseBranch(item, options?.repo)
+      const missingDiff = patch.diff === undefined || (typeof patch.diff === 'string' && patch.diff.trim().length === 0)
+      candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
     const parsed = parseSafeOutputProposal(candidate)
@@ -624,7 +640,7 @@ export async function extractDriverTurnProposals(
   const extracted = parseProposalsFromText(
     finalText,
     ctx.job.allowedOutputs,
-    workspaceDiff !== undefined ? { workspaceDiff } : undefined,
+    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}) },
   )
 
   if (extracted._tag === 'Extracted') {
@@ -651,7 +667,7 @@ export async function extractDriverTurnProposals(
 export function extractProposalsFromText(
   text: string,
   allowedOutputs: readonly SafeOutputType[],
-  options?: { workspaceDiff?: string },
+  options?: ProposalParseOptions,
 ): SafeOutputProposal[] {
   const result = parseProposalsFromText(text, allowedOutputs, options)
   return result._tag === 'Extracted' ? result.proposals : []
