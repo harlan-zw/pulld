@@ -179,7 +179,9 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   })
 }
 
-function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string): string {
+function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string, sandboxed: boolean): string {
+  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
+  const key = sandboxed ? 'OPENAI_API_KEY' : 'CODEX_API_KEY'
   return [
     ...(planLogin._tag === 'Allowed'
       ? ['Use one of these:', '', '  Your Claude plan', '    Install Claude Code from https://claude.com/claude-code. Then run:', '    claude auth login']
@@ -190,7 +192,7 @@ function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string)
     `    ${reviewCommand} --driver http`,
     '',
     '  An OpenAI key',
-    `    Install Codex. Set OPENAI_API_KEY.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
+    `    Install Codex. Set ${key}.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
     `    ${reviewCommand} --driver codex`,
   ].join('\n')
 }
@@ -208,7 +210,9 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       next: runThis(`${reviewCommand} --driver ${alternative.kind}`),
     }
   }
-  if (requested === 'http')
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
+  if (requested === 'http' && decision._tag === 'Allowed')
     return { detail: unavailable, remedy: 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.' }
 
   // Signing in is the shortest way to a review, so name only that when Claude Code is installed.
@@ -218,12 +222,10 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
     return { detail, remedy: `Run ${command}.`, next: runThis(command) }
   }
 
-  const { apiKey } = access
-  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
     remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
-    next: otherWays(access, reviewCommand),
+    next: otherWays(access, reviewCommand, sandboxed),
   }
 }
 
