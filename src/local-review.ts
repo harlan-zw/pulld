@@ -20,7 +20,6 @@ import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { PartialReview, ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
-import type { TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
 import type { ReviewedChange } from './trust.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -33,6 +32,7 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, extractEffectivePreviousHeadline, hasBlockingReviewOutcome } from './action/router.ts'
+import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { blocksMerge } from './core/result.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
@@ -86,8 +86,6 @@ import { err, isPlainObject, ok } from './types.ts'
 const execFileAsync = promisify(execFile)
 
 const MAX_DIFF_CHARS = 120_000
-const MAX_RULE_FILE_CHARS = 4_000
-const MAX_TOTAL_RULE_CHARS = 16_000
 const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
@@ -102,8 +100,6 @@ const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
-/** Rules that the review reads from the base commit, most useful first. Every other instruction file is left out. */
-const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const satisfies readonly (typeof TRUSTED_REPO_RULE_FILES)[number][]
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -826,7 +822,7 @@ async function loadTrustedRuleContextFromReader(
   const warnings: string[] = []
   const seen = new Set<string>()
   let totalChars = 0
-  for (const fileName of TRUSTED_RULE_FILES) {
+  for (const fileName of PROMPT_RULE_FILES) {
     if (totalChars >= MAX_TOTAL_RULE_CHARS)
       break
     const fileRes = await readFileAtBase(fileName)
