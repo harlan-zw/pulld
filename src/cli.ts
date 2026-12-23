@@ -1033,6 +1033,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return emitError(reviewRes.error, command.json)
       if (reviewRes.value.licenseWarning)
         stderr(`${reviewRes.value.licenseWarning}\n`)
+      for (const warning of reviewRes.value.warnings ?? [])
+        stderr(`${warning}\n`)
 
       if (command.json) {
         stdout(`${JSON.stringify(reviewRes.value)}\n`)
