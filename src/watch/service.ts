@@ -22,7 +22,7 @@ const LABEL = 'dev.pulld.watch'
 const FOLDERS = ['XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GH_CONFIG_DIR'] as const
 /** The variables that reach a background service. Keys and tokens from a terminal never do. */
 export function serviceEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(['HOME', 'PATH', ...FOLDERS].flatMap(name => env[name] === undefined ? [] : [[name, env[name]]]))
+  return Object.fromEntries(['HOME', 'PATH', 'USER', 'LOGNAME', ...FOLDERS].flatMap(name => env[name] === undefined ? [] : [[name, env[name]]]))
 }
 
 /** launchd needs a moment to end the old copy before it accepts the new one. */
