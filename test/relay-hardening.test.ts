@@ -1,6 +1,7 @@
 import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,6 +15,7 @@ import {
   verifyTenantDaemonToken,
 } from '../relay/src/oidc.ts'
 import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitSecondParentPublic } from '../relay/src/webhook.ts'
+import { countIdleRecords } from '../scripts/count-idle-relay-records.ts'
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
@@ -716,6 +718,34 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     now += DAY
     await relay.alarm()
     expect(orders()).toBe(0)
+  })
+
+  it('counts beforehand exactly what the relay then forgets, and changes nothing', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } })
+    const { db, relay } = h.getDo('default')
+    db.exec(`INSERT INTO daemon_owners (daemon_id, updated_at) VALUES ('old', ${now - 31 * DAY}), ('older', ${now - 99 * DAY}), ('new', ${now - 29 * DAY})`)
+    db.exec(`INSERT INTO do_identity (id, tenant_owner_id, pool, updated_at) VALUES (1, '123', 'default', ${now - 40 * DAY})`)
+    db.exec(`INSERT INTO license_deliveries VALUES ('a', 'stripe', 'a', 'pro', ${now - 91 * DAY}), ('b', 'stripe', 'b', 'pro', ${now - 80 * DAY})`)
+    db.exec(`INSERT INTO license_delivery_attempts VALUES ('c', 'Email', ${(now - 95 * DAY) / 1000})`)
+    // A part from before this rule has no time for its account. Another part has no tables at all.
+    const before = new DatabaseSync(':memory:')
+    before.exec(`CREATE TABLE do_identity (id INTEGER, tenant_owner_id TEXT, pool TEXT); INSERT INTO do_identity VALUES (1, '456', 'default')`)
+    const parts = { default: db, before, empty: new DatabaseSync(':memory:') }
+    const count = () => countIdleRecords(Object.keys(parts), async (id, sql) => parts[id as keyof typeof parts].prepare(sql).all() as Record<string, unknown>[], now)
+
+    const changes = db.prepare('SELECT total_changes() AS n')
+    const untouched = changes.get()
+    expect(await count()).toEqual({ 'Names of computers': { old: 2, kept: 1 }, 'Account numbers': { old: 2, kept: 0 }, 'Order numbers': { old: 2, kept: 1 } })
+    expect(changes.get()).toEqual(untouched)
+
+    await relay.alarm()
+    before.exec('DELETE FROM do_identity')
+    expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 1 }, 'Account numbers': { old: 0, kept: 0 }, 'Order numbers': { old: 0, kept: 1 } })
+    expect(readFileSync('scripts/count-idle-relay-records.ts', 'utf8')).not.toMatch(/\b(?:DELETE|DROP|UPDATE|INSERT|REPLACE|ALTER|CREATE|PRAGMA)\b/)
   })
 
   it('persists daemon_backoffs across DO hibernation and enforces claim_deadline_at and job_deadline_at in alarm()', async () => {

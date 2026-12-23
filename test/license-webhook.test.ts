@@ -1,9 +1,9 @@
 import { Buffer } from 'node:buffer'
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { handleLicenseWebhook } from '../relay/src/license-webhook.ts'
-import { generatePulldLicenseKeyPair, verifyPulldLicense } from '../src/license.ts'
+import { generatePulldLicenseKeyPair, signPulldLicense, verifyPulldLicense } from '../src/license.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -563,12 +563,13 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     const path: string = '../relay/src/index.ts'
     const { default: worker, BridgeRelay } = await import(path)
     const alarms: number[] = []
-    const relay = new BridgeRelay({ storage: { sql: createFakeSql(db), sync: async () => {}, getAlarm: async () => null, setAlarm: async (at: number) => void alarms.push(at) } }, config)
+    const relay = new BridgeRelay({ getWebSockets: () => [], storage: { sql: createFakeSql(db), sync: async () => {}, getAlarm: async () => null, setAlarm: async (at: number) => void alarms.push(at) } }, config)
     const bindings = { ...config, BRIDGE_RELAY: { getByName: () => relay } }
     return {
       alarms,
       request: (input: Request) => worker.fetch(input, bindings) as Promise<Response>,
       checkout: () => worker.fetch(new Request('https://relay.example/license/checkout'), bindings) as Promise<Response>,
+      alarm: () => relay.alarm() as Promise<void>,
       close: () => db.close(),
     }
   }
@@ -624,6 +625,38 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       expect(mail.html).toContain(key)
       expect(mail.subject).not.toContain(key)
       expect(mail.html.match(/(?:href|src)="[^"]*"/g)?.join(' ')).not.toContain(key)
+    }
+    finally {
+      vi.unstubAllGlobals()
+      relay.close()
+    }
+  })
+
+  it('makes a lost key again from the order number, also after the relay forgot the order', async () => {
+    const db = new DatabaseSync(':memory:')
+    const send = vi.fn(async (_mail: { text: string }) => ({ messageId: 'message-id' }))
+    const relay = await checkoutRelay({ ...mailEnv, PULLD_LICENSE_EMAIL: { send } }, db)
+    const mailedKey = (index: number) => send.mock.calls[index]![0].text.match(/pulld_lic_v1\.[\w-]+\.[\w-]+/)?.[0]
+    const orders = () => db.prepare('SELECT order_id FROM license_deliveries').all().length
+    stubStripe()
+    try {
+      await relay.request(paidEmailOrder())
+      const lost = mailedKey(0)
+      expect(orders()).toBe(1)
+
+      const later = Date.now() + 91 * 24 * 60 * 60 * 1000
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+      await relay.alarm()
+      expect(orders()).toBe(0)
+
+      // By hand, with the number that Stripe shows for the order. relay/README.md has these lines.
+      const sub = `order:${createHash('sha256').update('stripe:cs_test_mail').digest('hex')}`
+      expect(signPulldLicense({ tier: 'pro', sub, hideBranding: true }, keys.privateKeyPem)).toEqual({ _tag: 'Ok', value: lost })
+
+      // Or by the relay, when Stripe sends the order again.
+      expect(await (await relay.request(paidEmailOrder())).json()).toMatchObject({ delivered: true })
+      expect(mailedKey(1)).toBe(lost)
+      clock.mockRestore()
     }
     finally {
       vi.unstubAllGlobals()

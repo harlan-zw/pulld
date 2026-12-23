@@ -162,6 +162,19 @@ The endpoint receives `{ email, orderId, tier, licenseKey }` with a non-expiring
 Honor `Idempotency-Key: pulld-license:<provider>:<orderId>` to prevent duplicate delivery during retries.
 The relay records successful deliveries in `license_deliveries` without storing keys. It acknowledges later duplicates without sending another request.
 It keeps the order number for 90 days, because the payment provider can send the same order again. After that, it deletes the record.
+
+A lost key can be made again at any time, because it depends only on the order. Look up the order in Stripe or Polar and copy its number. For Stripe, that is the Checkout Session, which starts with `cs_`. Then run this with the signing key:
+
+```ts
+import { createHash } from 'node:crypto'
+import { signPulldLicense } from 'pulldemon'
+
+const sub = `order:${createHash('sha256').update('stripe:cs_live_...').digest('hex')}`
+console.log(signPulldLicense({ tier: 'pro', sub, hideBranding: true }, process.env.PULLD_LICENSE_SIGNING_KEY!))
+```
+
+The result is the same key as before. It needs no record in the relay.
+
 Configuration errors return `503`. Failed Stripe lookups and failed deliveries return `502` so the provider can retry.
 
 ### Send Stripe Pro keys through Cloudflare Email
