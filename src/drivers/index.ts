@@ -1,5 +1,6 @@
 import type { DaemonProfile } from '../profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from '../protocol.ts'
+import type { WrapProbe } from './codex.ts'
 import type { AgentDriver } from './types.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -8,6 +9,7 @@ import { createClaudeDriver } from './claude.ts'
 import { createCodexDriver } from './codex.ts'
 import { createHttpDriver } from './http.ts'
 import { createOpenCodeDriver } from './opencode.ts'
+import { withPlainPrompts } from './plain-prompt.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -59,6 +61,8 @@ export interface DefaultDriversOptions {
   sandboxed?: boolean
   /** True only when `decideProviderAccess` lets Codex use the person's own login. */
   codexPlanLogin?: boolean
+  /** Puts a Codex command into the sandbox that a review would get, for its probe. */
+  wrapProbe?: WrapProbe
   /** When set (--sandbox docker), probe CLI drivers inside this Docker image instead of host PATH. */
   dockerImage?: string
   /** Optional probe override for testing Docker-backed driver probes. */
@@ -139,6 +143,7 @@ export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriv
     createClaudeDriver(driverOptions),
     createCodexDriver({
       ...driverOptions,
+      ...(options?.wrapProbe ? { wrapProbe: options.wrapProbe } : {}),
       ...(options?.codexPlanLogin ? { planLogin: true } : options?.sandboxed || dockerImage ? { sandboxed: true } : {}),
     }),
     createAgyDriver(driverOptions),
@@ -149,7 +154,7 @@ export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriv
     : cliDrivers
   if (isHttpDriverEnabled(effectiveEnv, options?.profile))
     drivers.push(createHttpDriver(driverOptions))
-  return drivers
+  return drivers.map(withPlainPrompts)
 }
 
 export async function probeAllDrivers(

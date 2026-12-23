@@ -4,6 +4,7 @@ import type { Result, TaskFailure } from './types.ts'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { isAgentFile } from './agent-files.ts'
 import { resolveJobLane, VALID_BACKENDS, VALID_CONCRETE_BACKENDS, VALID_EXECUTION_LANES } from './protocol.ts'
 import { KEY_SCOPES } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -140,10 +141,10 @@ export const DEFAULT_DAEMON_PROFILE: DaemonProfile = {
 }
 
 /**
- * Paths blocked from agent patches by default (ported from harlan-github-agent).
+ * Paths blocked from agent patches by default (ported from harlan-github-agent), beside every agent file.
  * Prevents prompt-injected patches from altering CI workflows, agent instructions, or repo policy.
  */
-const BEHAVIOUR_PATTERN = /(?:^|\/)(?:SKILL\.md|AGENTS\.md|CLAUDE\.md|GEMINI\.md|VISION\.md|GLOSSARY\.md|COPY\.md|DESIGN\.md|REVIEW\.md)$|(?:^|\/)(?:\.github|\.claude|\.codex[^/]*|\.agents|\.pulld|agent-context)(?:\/|$)/i
+const BEHAVIOUR_PATTERN = /(?:^|\/)(?:SKILL\.md|VISION\.md|GLOSSARY\.md|COPY\.md|DESIGN\.md|REVIEW\.md)$|(?:^|\/)(?:\.github|\.codex[^/]*|\.pulld|agent-context)(?:\/|$)/i
 const REPOSITORY_POLICY_PATTERN = /^(?:docs\/)?CODEOWNERS$|(?:^|\/)\.gitattributes$|^\.gitmodules$|(?:^|\/)\.pulld\.ya?ml$/i
 const PACKAGE_SUPPLY_CHAIN_PATTERN = /(?:^|\/)(?:\.pnpmfile\.[^/]+|\.npmrc|[^/]*\.patch|package\.(?:ya?ml|json5))$|(?:^|\/)patches(?:\/|$)/i
 const GIT_INTERNALS_PATTERN = /(?:^|\/)\.git(?:\/|$)/
@@ -191,7 +192,8 @@ export function isProtectedPath(filePath: string, extraPatterns: readonly string
   if (GIT_INTERNALS_PATTERN.test(normalized))
     return true
   if (
-    BEHAVIOUR_PATTERN.test(normalized)
+    isAgentFile(normalized)
+    || BEHAVIOUR_PATTERN.test(normalized)
     || REPOSITORY_POLICY_PATTERN.test(normalized)
     || PACKAGE_SUPPLY_CHAIN_PATTERN.test(normalized)
   ) {
