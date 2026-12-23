@@ -2074,7 +2074,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
     const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
     if (reason) {
-      unreadReasons.push(reason)
+      unreadReasons.push(neutralizeGitHubMarkdown(reason, { mode: 'pr-body' }))
       options.onLog?.(`[pulld] Partial review: ${reason}`)
     }
     return review

@@ -480,7 +480,7 @@ export function reviewCandidates(text: string, progress = false, allowPartial = 
     vetoed ||= unparsed.some(statesVeto)
   }
   // Prose may explain a veto that the review states. It must not contradict the review.
-  if (vetoed && (reviews.length === 0 || reviews.some(review => takePartialMark(review).review.event !== 'REQUEST_CHANGES')))
+  if (vetoed && (reviews.length === 0 || reviews.some(review => (allowPartial ? takePartialMark(review).review : review).event !== 'REQUEST_CHANGES')))
     return null
   return reviews
 }

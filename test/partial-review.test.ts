@@ -117,6 +117,28 @@ describe('an answer that we cannot read in full', () => {
     expect(reason).toContain((typeof value === 'string' ? value : JSON.stringify(value)).slice(0, 60))
   })
 
+  it.each<[string, unknown, string]>([
+    ['another name for its title', { title: 'Auth is bypassed', severity: 'critical', confidence: 99 }, '"Auth is bypassed"'],
+    ['plain text', 'Auth is bypassed in src/auth.ts', '"Auth is bypassed in src/auth.ts"'],
+    ['no title at all', { proof: 'Empty token passes.', severity: 'high' }, '"{"proof":"Empty token passes.", "severity":"high"}"'],
+    ['a title that we cannot cut safely', { summary: 'x'.repeat(130), severity: 'high' }, 'a long title'],
+  ])('names a finding with %s', async (_name, broken, title) => {
+    expect((await readLocal({ findings: [finding, broken] })).reason).toBe(`1 finding could not be read: ${title}.`)
+  })
+
+  it('names ten findings at most, and starts with the most severe one', async () => {
+    const broken = Array.from({ length: 11 }, (_, i) => ({ ...other, summary: `Problem ${i}`, severity: 'minor' }))
+    const { reason } = await readLocal({ findings: [...broken, { ...other, severity: 'CRITICAL' }] })
+    expect(reason).toBe(`12 findings could not be read: "Auth is bypassed", ${broken.slice(0, 9).map(({ summary }) => `"${summary}"`).join(', ')} and 2 more.`)
+  })
+
+  it('starts with the unknown field that can block', async () => {
+    const many = Array.from({ length: 20 }, (_, i) => ({ ...finding, summary: `Problem ${i}`, category: 'bug' }))
+    const { reason } = await readLocal({ findings: [...many, { ...other, mustFix: true }] })
+    expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\. In "Problem 0"/)
+    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\. 11 more findings have a field that could not be read\.$/)
+  })
+
   // The protocol allows 100 findings, and the notice is one of them.
   it('shows the most severe findings when there are more than 100', async () => {
     const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
@@ -205,6 +227,15 @@ describe('a local review that is partial', () => {
     )
     expect(left).toBe(0)
     expect(output).toContain(`Partial review. ${reason} ${second}`)
+  })
+
+  it('shows a long reason to the end, and pings nobody', async () => {
+    const long = `${'One finding could not be read. '.repeat(12)}The last one: "@octocat says auth is bypassed".`
+    for (const args of [[], ['--json']]) {
+      const { output } = await review([markPartialReview(whole, long)], args)
+      expect(output).toContain('says auth is bypassed')
+      expect(output).not.toContain('@octocat')
+    }
   })
 
   it('tells a program too, and never calls the result ready', async () => {
