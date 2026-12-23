@@ -2,10 +2,11 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
+import { takePartialMark } from '../partial-review.ts'
 import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
-import { repairReviewFindings } from '../review-findings.ts'
+import { repairReview } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
@@ -415,7 +416,7 @@ function statesVeto(text: string): boolean {
 
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function reviewCandidates(text: string, progress = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
+export function reviewCandidates(text: string, progress = false, allowPartial = false): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
   // Progress can quote ordinary code. Only parse it when it resembles a verdict.
   if (progress && !reviewSignal.test(text) && !reviewField.test(text) && !text.includes('\\u'))
     return []
@@ -463,7 +464,7 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
             return null
           continue
         }
-        const repaired = repairReviewFindings(proposal)
+        const repaired = repairReview(proposal, allowPartial)
         const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
@@ -479,13 +480,14 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
     vetoed ||= unparsed.some(statesVeto)
   }
   // Prose may explain a veto that the review states. It must not contradict the review.
-  if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
+  if (vetoed && (reviews.length === 0 || reviews.some(review => (allowPartial ? takePartialMark(review).review : review).event !== 'REQUEST_CHANGES')))
     return null
   return reviews
 }
 
 export interface ProposalParseOptions {
   workspaceDiff?: string
+  allowPartialReview?: boolean
   /** The job's own repository context. A patch may repeat the base of the pull request it updates. */
   repo?: Pick<JobSpec['repo'], 'prNumber' | 'baseRef'>
 }
@@ -568,7 +570,7 @@ export function parseProposalsFromText(
       candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const parsed = parseSafeOutputProposal(repairReviewFindings(candidate))
+    const parsed = parseSafeOutputProposal(repairReview(candidate, options?.allowPartialReview))
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -622,7 +624,7 @@ export async function extractDriverTurnProposals(
   const extracted = parseProposalsFromText(
     finalText,
     ctx.job.allowedOutputs,
-    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}) },
+    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}), ...(ctx.allowPartialReview ? { allowPartialReview: true } : {}) },
   )
 
   if (extracted._tag === 'Extracted') {

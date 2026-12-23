@@ -44,7 +44,9 @@ const installSpec = [
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
             Use Node.js 24+, Bubblewrap on Linux, and a compatible agent provider. Nobody has tried a real Claude login on a Mac yet.
-            Sandboxed Codex and OpenCode require a local API key. Your provider receives your diff and review context.
+            Sandboxed Codex and OpenCode require a local API key.
+            From 0.28.1, OpenCode also needs a model: set <code>PULLD_OPENCODE_MODEL</code>, such as <code>openai/gpt-5.5</code>.
+            Your provider receives your diff and review context.
             Pulldemon prints results in the terminal by default.
           </p>
         </section>

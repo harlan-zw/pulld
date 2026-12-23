@@ -29,16 +29,18 @@ Run `npx pulldemon doctor` first. It checks most of these.
 
 | Message | Do this |
 | --- | --- |
-| `Bubblewrap is not installed.` or `AppArmor blocks it.` | Run the command in the message. For Ubuntu 24.04, see also [these steps](#ubuntu-2404-blocks-the-sandbox) |
+| `Bubblewrap is not installed.` | Run the command in the message |
+| `Bubblewrap is installed, but AppArmor blocks it.` | Run the command in the message, or follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `No AI provider is set up.` | [Set up an AI model](first-review.md#what-you-need) |
 | `You set up …, but it is not ready.` | Start that model, or add `--driver claude` to use your Claude login |
-| `a commit that you may not have written` | If you trust that code, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
+| `a commit that you may not have written` | If you have read that code and trust it, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
+| `Set PULLD_OPENCODE_MODEL to a provider and model` | OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
 | `Refusing to post stale review` | Someone pushed during the review. Run it again |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
-| `it took longer than 5 minutes` | Try a smaller change or a faster model |
+| `it took longer than 5 minutes` | Review a smaller change, or try a faster model |
 | `The structured review was cut off or malformed` | The model did not finish its answer. Run it again, or try a larger model |
 
 Your AI provider sets its own usage limits. When you reach one, wait for the reset or choose another model with `--driver`.

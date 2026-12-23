@@ -4,7 +4,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { randomUUID } from 'node:crypto'
 import { redactSecrets, scrubProposal } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt } from './proposals.ts'
 import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
@@ -280,16 +280,16 @@ function extractErrorMessage(bodyText: string, secretVariants: readonly string[]
 
 function classifyHttpErrorStatus(
   status: number,
-  diagnostic: string,
+  bodyText: string,
   secretVariants: readonly string[],
 ): Result<never, TaskFailure> {
-  const clean = redactHttpText(diagnostic, secretVariants).trim()
+  const clean = extractErrorMessage(bodyText, secretVariants)
   if (isContentPolicyRefusal(clean))
     return err({ _tag: 'ContentPolicy', message: 'HTTP agent provider refused the request under its content policy.' })
   if (status === 401 || status === 403)
     return err({ _tag: 'Authorization', message: `HTTP agent provider rejected credentials (HTTP ${status}). Check PULLD_HTTP_API_KEY.` })
   if (status === 429)
-    return err({ _tag: 'Capacity', message: 'HTTP agent provider hit a rate limit (HTTP 429). Retry later.', ...(/too large/i.test(clean) ? {} : { limitConfirmed: true }) })
+    return err({ _tag: 'Capacity', message: 'HTTP agent provider hit a rate limit (HTTP 429). Retry later.', ...(isMinuteLimit(bodyText) ? {} : { limitConfirmed: true }) })
   if (status >= 500 || status === 408)
     return err({ _tag: 'Transient', message: `HTTP agent provider returned HTTP ${status}${clean ? `: ${clean}` : '.'}` })
   if (status === 400 || status === 404 || status === 422)
@@ -385,7 +385,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
     const response = responseRes.value
     const bodyText = await response.text().catch(() => '')
     if (!response.ok)
-      return classifyHttpErrorStatus(response.status, extractErrorMessage(bodyText, secretVariants), secretVariants)
+      return classifyHttpErrorStatus(response.status, bodyText, secretVariants)
 
     let parsed: unknown
     try {
