@@ -1,4 +1,5 @@
 import type { UnknownCommit } from './local-origin.ts'
+import type { JobSpec } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import { isSafeInCommand, MAX_NEW_COMMITS } from './local-origin.ts'
 
@@ -13,6 +14,8 @@ import { isSafeInCommand, MAX_NEW_COMMITS } from './local-origin.ts'
  * | A teammate's                    | no         | if you turn it on | yes         |
  * | A bot's                         | no         | if you turn it on | yes         |
  * | A fork                          | never      | if you turn it on | yes         |
+ *
+ * The daemon works for a whole repository, so it has its own rule: `decideDaemonAccess`.
  *
  * The caller must keep one more promise that this file cannot see. An agent provider may use a login
  * only when the reviewer's own tools cannot read it, and a test proves that before each review.
@@ -160,6 +163,27 @@ export function decideProviderAccess({ change, person, machine }: {
     apiKey: owner._tag === 'You' || person.allowKeyFor.includes(owner.scope)
       ? ALLOWED
       : { ...refuseFor(owner), setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
+    localModel: ALLOWED,
+  }
+}
+
+type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'>
+
+/**
+ * True when only people and apps that can push to the repository wrote this. A trusted job never comes from a fork.
+ * A workflow on `pull_request_target` marks all its jobs as untrusted, so the Action also says where the head branch is.
+ */
+function isFromInside(job: DaemonJob): boolean {
+  return job.trustTier === 'trusted' || job.metadata?.headInRepository === true
+}
+
+/** Which credentials of its owner the daemon may spend on this job. */
+export function decideDaemonAccess(job: DaemonJob): ProviderAccess {
+  return {
+    planLogin: isFromInside(job)
+      ? ALLOWED
+      : refuse('This comes from outside the repository, and the daemon handles that only with OpenCode and an API key, or with a local model.'),
+    apiKey: ALLOWED,
     localModel: ALLOWED,
   }
 }

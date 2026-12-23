@@ -92,6 +92,7 @@ function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
       timeoutSec: 30,
       maxVerifyRounds: 2,
     },
+    metadata: { headInRepository: true },
     ...overrides,
   }
 }
@@ -2575,6 +2576,48 @@ describe('startPulldDaemon', () => {
   })
 
   it.each([
+    ['a branch of the repository', 'untrusted', { headInRepository: true }, {}, 'claude', false],
+    ['a trusted change', 'trusted', {}, {}, 'claude', false],
+    ['a change from outside, with a key', 'untrusted', { headInRepository: false }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true],
+    ['a change that does not say where it comes from', 'untrusted', {}, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true],
+    ['a change from outside, without a key', 'untrusted', {}, { PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, undefined, undefined],
+  ] as const)('spends the plan login only on changes from people in the repository: %s', async (_name, trustTier, metadata, keys, program, withoutLogin) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const runs: { program: string, withoutLogin: boolean }[] = []
+    const { OPENAI_API_KEY: _openai, ANTHROPIC_API_KEY: _anthropic, OPENROUTER_API_KEY: _router, GOOGLE_GENERATIVE_AI_API_KEY: _google, ...env } = process.env
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-plan-login',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'codex', 'opencode'] },
+      drivers: (['claude', 'codex', 'opencode'] as const).map(id => ({
+        id,
+        probe: async () => ({ kind: id, id, ready: true }),
+        run: async (ctx) => {
+          runs.push({ program: id, withoutLogin: ctx.withoutLogin === true })
+          return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      })),
+      env: { ...env, ...keys },
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ backend: 'auto', trustTier, allowedOutputs: ['post_review'], metadata }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(runs).toEqual(program ? [{ program, withoutLogin }] : [])
+      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(program
+        ? { status: 'succeeded' }
+        : { status: 'failed', message: 'This comes from outside the repository, and the daemon handles that only with OpenCode and an API key, or with a local model.' })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it.each([
     ['codex', undefined, 'always has a shell'],
     ['codex', '1', 'always has a shell'],
     ['agy', '1', 'PULLD_OUTER_SANDBOX'],
@@ -2681,7 +2724,7 @@ describe('startPulldDaemon', () => {
       await handle.controlReady
       let status = ''
       expect(await runCli(['status', '--socket', socket], { env: { HOME: dir }, stdout: text => status += text })).toBe(0)
-      expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready)`)
+      expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready, not for changes from outside)`)
 
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })

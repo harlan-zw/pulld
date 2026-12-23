@@ -2,6 +2,7 @@ import type { Result, TaskFailure } from '../types.ts'
 import type { DriverRunContext } from './types.ts'
 import { realpathSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { DOCKER_GUEST_WORKSPACE_DIR } from '../sandbox.ts'
 import { err, ok } from '../types.ts'
@@ -74,16 +75,20 @@ function startFolder(ctx: DriverRunContext): string {
   return join(ctx.sandbox.agentConfigDir, 'start')
 }
 
-/** Without a sandbox around it, an untrusted job gets a home folder that has no settings. The folders with the login stay where they are. */
+/**
+ * Without a sandbox around it, an untrusted job gets a home folder that has no settings.
+ * The folder with the login stays where it is, or moves too when this job may not use a login.
+ */
 export function separateHome(ctx: DriverRunContext, env: Record<string, string>): Record<string, string> {
-  const home = env.HOME?.trim()
-  if (ctx.trustTier === 'trusted' || ctx.sandbox.wrapCommand || !home)
+  const home = env.HOME?.trim() || homedir()
+  if (ctx.trustTier === 'trusted' || ctx.sandbox.wrapCommand)
     return {}
   return {
     XDG_DATA_HOME: join(home, '.local/share'),
     XDG_STATE_HOME: join(home, '.local/state'),
     XDG_CACHE_HOME: join(home, '.cache'),
     ...env,
+    ...(ctx.withoutLogin ? { XDG_DATA_HOME: join(startFolder(ctx), '.local/share') } : {}),
     HOME: startFolder(ctx),
     XDG_CONFIG_HOME: join(startFolder(ctx), '.config'),
   }

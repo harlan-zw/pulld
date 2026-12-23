@@ -1,5 +1,5 @@
 import type { ActionWebSocket } from '../src/action.ts'
-import type { ClientToRelayFrame, JobEvent, JobEventPayload, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
+import type { ClientToRelayFrame, JobEvent, JobEventPayload, JobSpec, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -2788,6 +2788,38 @@ describe('pulld action v1', () => {
     await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
     expect(existsSync(join(extractDir, '.pulld-diff.patch'))).toBe(true)
     expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
+  })
+
+  it.each([
+    ['a branch of the repository', { repo: { full_name: 'Acme/App' } }, {}, true],
+    ['a fork', { repo: { full_name: 'visitor/app' } }, {}, false],
+    ['a fork that is gone', { repo: null }, {}, false],
+    ['a fork, although the workflow says otherwise', { repo: { full_name: 'visitor/app' } }, { metadata: { headInRepository: true } }, false],
+    ['a second security turn on a branch of the repository', undefined, { isSecurityPass: true, dryRun: true, metadata: { headInRepository: true, prDiff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }, true],
+  ] as const)('tells the daemon if only people in the repository can push to the head branch: %s', async (_name, head, options, expected) => {
+    const jobs: JobSpec[] = []
+    await runAction({
+      relayUrl: 'https://relay.example.com',
+      repository: 'acme/app',
+      headSha: 'a'.repeat(40),
+      prNumber: 7,
+      trigger: 'pr_review',
+      trustTier: 'untrusted',
+      prompt: 'Review.',
+      eventName: 'pull_request_target',
+      ...(head ? { eventPayload: { action: 'opened', pull_request: { number: 7, head: { ref: 'fix', sha: 'a'.repeat(40), ...head }, base: { ref: 'main' } } } } : {}),
+      skipSnapshot: true,
+      relayToken: 'token',
+      fetch: async (_url, init) => {
+        const job = typeof init?.body === 'string' ? JSON.parse(init.body) as JobSpec : undefined
+        if (job?.trigger)
+          jobs.push(job)
+        return new Response('{}', { status: 503 })
+      },
+      onLog: () => {},
+      ...options,
+    })
+    expect(jobs.map(job => job.metadata?.headInRepository)).toEqual([expected])
   })
 
   it('forces full PR diff and strips incremental metadata on dedicated security passes', async () => {

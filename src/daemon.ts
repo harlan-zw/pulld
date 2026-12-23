@@ -40,6 +40,7 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
+import { providerCredential } from './local-readiness.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { isPartialReview } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
@@ -63,6 +64,7 @@ import {
 import { createReviewBudget } from './review-budget.ts'
 import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { decideDaemonAccess } from './trust.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
@@ -134,6 +136,8 @@ export interface DaemonControlDriverStatus {
   cooldownRemainingSec: number
   /** False when this daemon uses the program only for trusted jobs that change files. */
   reviews: boolean
+  /** False when the program can only use the plan login of the owner, which is not for changes from outside the repository. */
+  outsideChanges: boolean
 }
 
 export interface DaemonControlRecentJob {
@@ -1467,12 +1471,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   // A job that only reads gets no shell. Antigravity needs a home folder for each of these jobs, which an outer
   // sandbox does not give. Also honor any trustTiers declared by drivers.
   const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
+  /** True when the program would spend a login that this job may not use. The programs find no login in such a job, so only a key counts. */
+  const lacksPermission = (id: ConcreteAgentBackend, job: Pick<JobSpec, 'trustTier' | 'metadata'>): boolean =>
+    decideDaemonAccess(job)[providerCredential(id, env, true)]._tag === 'Refused'
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
-    return tiers !== undefined && !tiers.includes(agentTier)
+    return (tiers !== undefined && !tiers.includes(agentTier)) || lacksPermission(id, job)
   }
 
   /** OpenCode refuses a job without a usable model, so another program should get it. */
@@ -1844,6 +1851,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
+      const { planLogin } = decideDaemonAccess(job)
       if (!activeDriver) {
         const jobKind = agentTrustTier === 'untrusted' ? 'read-only' : 'trusted'
         // A limit ends by itself, so it must not look like a daemon that lacks a program.
@@ -1858,6 +1866,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             failureReason: 'provider_capacity',
             ...driverLimits.get(limited),
           }
+        }
+        else if (planLogin._tag === 'Refused' && [...driverStatuses.values()].some(({ kind, ready }) => ready && (job.backend === 'auto' || job.backend === kind) && lacksPermission(kind, job))) {
+          finishWithStatus('failed', planLogin.reason)
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus(
@@ -2065,6 +2076,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         userPrompt: job.prompt,
         sandbox: sandbox!.paths,
         ...(localToolBroker ? { toolBroker: localToolBroker.config } : {}),
+        ...(planLogin._tag === 'Refused' ? { withoutLogin: true } : {}),
         signal: entry.abortController.signal,
         onEvent: (event: JobEventPayload) => {
           if (event.type === 'agent.log')
@@ -2759,6 +2771,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ...(st?.detail !== undefined ? { detail: st.detail } : {}),
           cooldownRemainingSec,
           reviews: st?.trustTiers?.includes('untrusted') ?? true,
+          outsideChanges: !lacksPermission(id, { trustTier: 'untrusted' }),
         }
       })
     return {

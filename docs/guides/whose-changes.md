@@ -9,6 +9,8 @@ Your Claude login and your API keys review your own changes. A local model revie
 | A pull request from a teammate or a bot | No | Only after you turn it on | Yes |
 | A pull request from a fork | Never | Only after you turn it on | Yes |
 
+This page is about `pulldemon review` on your own machine. The [background service](#in-the-background-service) has its own rule.
+
 ## Your settings
 
 Change this in your own profile, `~/.config/pulld/profile.yaml`.
@@ -54,3 +56,21 @@ A change that you apply and commit yourself counts as yours, also when someone e
 The same is true for a pull request that you or a bot copied to a branch of your main remote, for example to run CI.
 In these cases, use a local model if you do not trust the code.
 Without the sandbox, Pulldemon spends a login or a key only on your own changes.
+
+## In the background service
+
+The service works for everyone in your repositories, so it asks only where a change comes from.
+
+| Where it comes from | Plan login | API key | Local model |
+| --- | --- | --- | --- |
+| A branch of the repository | Yes | Yes | Yes |
+| A fork, or someone outside the repository | No | Yes | Yes |
+
+Only people and apps that can push to the repository have a branch in it.
+
+In the service, Claude Code and Antigravity always use your plan login, so they never work on changes from outside.
+For those, the service needs OpenCode with an API key, or a local model. Without one, it does not review the change, and says so on GitHub.
+`pulldemon status` then shows `claude (ready, not for changes from outside)`.
+
+A workflow on `pull_request_target` needs version 0.29.1 or later of the Pulldemon Action.
+An older one does not say where the branch is, so the service treats every change as one from outside.

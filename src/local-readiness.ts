@@ -141,7 +141,7 @@ function hasLoopbackEndpoint(env: NodeJS.ProcessEnv): boolean {
  * What an agent provider spends when it runs. A CLI with no key falls back to the person's own login.
  * Outside the sandbox it can also find that login, and Codex then prefers it to OPENAI_API_KEY.
  */
-function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, sandboxed: boolean): ProviderCredential {
+export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, sandboxed: boolean): ProviderCredential {
   const hasKey = (...names: string[]): boolean => names.some(name => env[name]?.trim())
   switch (kind) {
     case 'http':

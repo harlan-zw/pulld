@@ -37,7 +37,7 @@ for (const event of ${JSON.stringify(events)})
 }
 
 /** `trustTier` is for the agent. The daemon sets it lower than the trust in the job for a review. */
-async function run(driver: AgentDriver, trustTier: TrustTier, model: string | undefined = 'openai/gpt-5.5', jobTier = trustTier): Promise<{ start: Start, body: string | undefined }> {
+async function run(driver: AgentDriver, trustTier: TrustTier, model: string | undefined = 'openai/gpt-5.5', jobTier = trustTier, withoutLogin = false): Promise<{ start: Start, body: string | undefined }> {
   const ctx: DriverRunContext = {
     job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), issueNumber: 1 }, trigger: 'issue_opened', trustTier: jobTier, backend: 'auto', prompt: 'Triage.', allowedOutputs: ['comment'], limits: { timeoutSec: 20 } },
     trustTier,
@@ -45,6 +45,7 @@ async function run(driver: AgentDriver, trustTier: TrustTier, model: string | un
     ...(model ? { model } : {}),
     systemPrompt: 'You triage issues.',
     userPrompt: 'Triage this issue.',
+    ...(withoutLogin ? { withoutLogin } : {}),
     sandbox,
     signal: new AbortController().signal,
     onEvent: () => {},
@@ -161,6 +162,10 @@ it('gives OpenCode a home folder of its own, and keeps the login', async () => {
   expect(start.env.XDG_STATE_HOME).toBe(join(root, 'state'))
   expect(start.env.OPENCODE_CONFIG_DIR).toBeUndefined()
   expect((await run(driver, 'trusted')).start.env.HOME).toBe(home)
+
+  // OpenCode keeps its login in the data folder, so a job that may not use it gets another one.
+  const without = await run(driver, 'untrusted', undefined, 'untrusted', true)
+  expect(without.start.env.XDG_DATA_HOME).toBe(join(start.cwd, '.local/share'))
 
   // A sandbox does not show the home folder, so nothing changes there.
   sandbox.wrapCommand = (command, args, env) => ({ command, args, env })

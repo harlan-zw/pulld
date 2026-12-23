@@ -1882,6 +1882,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
+  // Only people and apps that can push to the repository have a branch in it.
+  const payloadHeadRepository = githubObject(githubObject(payloadPr?.head)?.repo)?.full_name
+  const isHeadInRepository = options.isSecurityPass
+    // This pass gets no event, so the first pass says it.
+    ? options.metadata?.headInRepository === true
+    : !isExternalFork && typeof payloadHeadRepository === 'string' && payloadHeadRepository.toLowerCase() === options.repository.toLowerCase()
   // Outside text never reaches an agent that can write.
   let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
@@ -3723,6 +3729,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
     // The daemon removes every instruction file from a review archive that does not say this.
     ...(snapshotUrl ? { instructionsFromBase: effectivePolicyBaseRef !== undefined } : {}),
+    // The daemon spends the plan login of its owner only on changes from inside. A trusted job always is one.
+    ...(trustTier === 'untrusted' ? { headInRepository: isHeadInRepository } : {}),
     ...(fallbackPrContext !== undefined && baseMetadata?.prContext === undefined
       ? { prContext: fallbackPrContext }
       : {}),
@@ -5279,6 +5287,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
           metadata: {
             reviewRunId: jobId,
+            headInRepository: isHeadInRepository,
             ...(hasExplicitMetadataPrDiff ? { prDiff: baseMetadata!.prDiff! } : {}),
             ...(hasExplicitMetadataPrDiff && baseMetadata?.prDiffTruncated === true ? { prDiffTruncated: true } : {}),
           },
