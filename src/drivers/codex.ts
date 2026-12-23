@@ -12,7 +12,7 @@ import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -30,6 +30,17 @@ const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const PROBE_TIMEOUT_MS = 10_000
 export const CODEX_SIGNED_OUT = 'Codex is not signed in.'
+
+/** An untrusted job uses only our instructions and settings. Newer versions of Codex stop at a setting that they do not know. */
+const UNTRUSTED_SETTINGS = [
+  'project_doc_max_bytes=0',
+  'skills.include_instructions=false',
+  'skills.bundled.enabled=false',
+  'features.hooks=false',
+  'features.plugins=false',
+  'features.apps=false',
+  'web_search="disabled"',
+]
 
 const CODEX_ENV_ALLOWLIST = new Set([
   'HOME',
@@ -147,7 +158,7 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
 /** Reads only the error that Codex reports for the turn. A request that is too large fails again after any wait. */
 function isCodexLimit(message: string, code: unknown): boolean {
   return /^You(?:['’]ve)? (?:hit|reached) your\b/.test(message)
-    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !/too large/i.test(message))
+    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !isMinuteLimit(message))
 }
 
 function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
@@ -333,7 +344,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       ? ['exec', 'resume', resumeSessionId.trim(), '--json', '--skip-git-repo-check']
       : [
           'exec',
-          ...(loginFlags ? [...loginFlags, '--ignore-rules'] : ['-s', sandboxMode]),
+          ...(loginFlags ?? ['-s', sandboxMode]),
           ...(canResumeVerify ? [] : ['--ephemeral']),
           '--json',
           '--skip-git-repo-check',
@@ -341,8 +352,12 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.sandbox.workspaceDir,
         ]
 
-    if (ctx.trustTier !== 'trusted')
-      args.push('--ignore-user-config')
+    // A saved rule of the person can let a command out of the Codex sandbox. Codex accepts each of these flags once.
+    if (loginFlags || ctx.trustTier !== 'trusted') {
+      args.push('--ignore-user-config', '--ignore-rules')
+      for (const setting of [...UNTRUSTED_SETTINGS, `projects.${JSON.stringify(ctx.sandbox.workspaceDir)}.trust_level="untrusted"`])
+        args.push('-c', setting)
+    }
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())

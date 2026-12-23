@@ -1,5 +1,6 @@
 import type { UnknownCommit } from './local-origin.ts'
 import type { SandboxBackend } from './sandbox.ts'
+import { isSafeInCommand, MAX_NEW_COMMITS } from './local-origin.ts'
 
 /**
  * The only file that decides which of a person's credentials may review a change.
@@ -58,26 +59,56 @@ export interface ReviewMachine {
 
 export type AccessDecision
   = | { _tag: 'Allowed' }
-    /** `setting` is how the person can turn this on in their own profile. */
-    | { _tag: 'Refused', reason: string, setting?: string }
+    /**
+     * `next` holds exact next steps that replace all other advice. `setting` is how the person can turn
+     * this on in their own profile.
+     */
+    | { _tag: 'Refused', reason: string, next?: string, setting?: string }
 /** `chatGptLogin` is a plan login with one more rule: a person must start the review. */
 export type ProviderCredential = 'planLogin' | 'chatGptLogin' | 'apiKey' | 'localModel'
 export type ProviderAccess = Record<ProviderCredential, AccessDecision>
 
-type Owner = { _tag: 'You' } | { _tag: 'Other', scope: KeyScope, reason: string }
+type Owner = { _tag: 'You' } | {
+  _tag: 'Other'
+  scope: KeyScope
+  reason: string
+  /** Shown below the reason. */
+  detail?: string
+  /** What the person can do, when only the person can say whose change this is. */
+  next?: string
+}
 
 const ALLOWED: AccessDecision = { _tag: 'Allowed' }
 const refuse = (reason: string): AccessDecision => ({ _tag: 'Refused', reason })
+function refuseFor({ reason, detail, next }: Extract<Owner, { _tag: 'Other' }>): Extract<AccessDecision, { _tag: 'Refused' }> {
+  return { _tag: 'Refused', reason, ...(next ? { next: [detail, next].filter(Boolean).join('\n\n') } : {}) }
+}
+
+/** Says which commits these are, and gives the one command that states they are fine. */
+function describeUnknown({ tip, count, first, foundOn }: UnknownCommit): Extract<Owner, { _tag: 'Other' }> {
+  const branch = foundOn !== undefined && isSafeInCommand(foundOn) ? foundOn : undefined
+  const origin = branch ? `from ${branch}, which is not your main remote.` : 'that you may not have written.'
+  const reason = count === undefined
+    ? 'This change has commits that Pulldemon could not count, and that you may not have written. The newest is:'
+    : count > MAX_NEW_COMMITS
+      ? `This change has more than ${MAX_NEW_COMMITS.toLocaleString('en-US')} commits ${origin} The newest is:`
+      : count > 1
+        ? `This change has ${count} commits ${origin} The first is:`
+        : `This change has a commit ${origin}`
+  return {
+    _tag: 'Other',
+    scope: 'forks',
+    reason,
+    detail: `  ${first}`,
+    next: /^[0-9a-f]{40,64}$/.test(tip)
+      ? `If you have read this code${branch ? ', and trust everyone who can push there' : ' and trust it'}, run this, then try again:\n  git config --add pulldemon.trust ${branch ?? tip}`
+      : 'Pulldemon could not find this commit. Check the name, then try again.',
+  }
+}
 
 function findOwner(change: ReviewedChange, person: TrustedPerson): Owner {
-  if (change._tag === 'LocalChange') {
-    if (!change.unknownCommit)
-      return { _tag: 'You' }
-    const { sha, tip, foundOn } = change.unknownCommit
-    return { _tag: 'Other', scope: 'forks', reason: foundOn
-      ? `Commit ${sha.slice(0, 7)} comes from ${foundOn}, which is not your main remote. If you trust everyone who can push there, run git config --add pulldemon.mine ${foundOn}, then try again.`
-      : `Pulldemon can't tell where commit ${sha.slice(0, 7)} came from, so it may be someone else's code. If it is all yours, run git config --add pulldemon.mine ${tip}, then try again.` }
-  }
+  if (change._tag === 'LocalChange')
+    return change.unknownCommit ? describeUnknown(change.unknownCommit) : { _tag: 'You' }
 
   const { author } = change
   if (change.fork)
@@ -98,7 +129,7 @@ function findOwner(change: ReviewedChange, person: TrustedPerson): Owner {
 
 function decidePlanLogin(change: ReviewedChange, machine: ReviewMachine, owner: Owner): AccessDecision {
   if (owner._tag === 'Other')
-    return refuse(owner.reason)
+    return refuseFor(owner)
   if (machine.ci)
     return refuse('This is a CI job. Pulldemon uses your own login only on your own machine.')
   if (machine.root)
@@ -120,7 +151,11 @@ export function decideProviderAccess({ change, person, machine }: {
   const owner = findOwner(change, person)
   if (owner._tag === 'Other' && machine.sandbox === 'none') {
     const isPullRequest = change._tag === 'PullRequest'
-    const never = refuse(`Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason}${isPullRequest ? ' Run the review again without --unsafe-no-sandbox.' : ''}`)
+    const again = 'Run the review again without --unsafe-no-sandbox.'
+    // Never offer to trust the change here. An agent without a sandbox would run it in the person's own home folder.
+    const never = isPullRequest
+      ? refuse(`Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason} ${again}`)
+      : refuseFor({ ...owner, reason: `Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason}`, next: again })
     return { planLogin: never, chatGptLogin: never, apiKey: never, localModel: isPullRequest && change.fork ? never : ALLOWED }
   }
   const planLogin = decidePlanLogin(change, machine, owner)
@@ -131,7 +166,7 @@ export function decideProviderAccess({ change, person, machine }: {
       : planLogin,
     apiKey: owner._tag === 'You' || person.allowKeyFor.includes(owner.scope)
       ? ALLOWED
-      : { _tag: 'Refused', reason: owner.reason, setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
+      : { ...refuseFor(owner), setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
     localModel: ALLOWED,
   }
 }

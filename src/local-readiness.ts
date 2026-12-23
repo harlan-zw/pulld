@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
 import { CODEX_SIGNED_OUT } from './drivers/codex.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { openCodeModelRemedy } from './model-tier.ts'
 import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -171,20 +172,25 @@ function findStoppedProvider(options: LocalDriverOptions, statuses: readonly Dae
 }
 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
-  const { env, sandboxed, access } = options
+  const { env, profile, model, sandboxed, access } = options
   const credential = providerCredential(kind, env, sandboxed)
+  // This check comes before every other rule. A rule that returns first would let a refused credential through.
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
-  if (kind === 'http' && !findHttpModel(options))
-    return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
+  if (kind === 'http')
+    return findHttpModel(options) ? undefined : 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
+  if (kind === 'opencode') {
+    if (sandboxed && credential === 'planLogin')
+      return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
+    // A local review never sees the OpenCode settings of the person, with or without a sandbox.
+    return openCodeModelRemedy(model ?? profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
+  }
   // Codex keeps the login outside our sandbox. Its probe tests the sandbox for its commands.
-  if (credential === 'chatGptLogin' && !findProgram('codex', env.PATH))
-    return 'Codex is not installed.'
-  if (!sandboxed || credential !== 'planLogin')
+  if (kind === 'codex')
+    return credential === 'chatGptLogin' && !findProgram('codex', env.PATH) ? 'Codex is not installed.' : undefined
+  if (!sandboxed)
     return
-  if (kind === 'opencode')
-    return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
   if (kind !== 'claude')
     return 'The local review sandbox cannot use Antigravity host logins.'
   if (!findProgram('claude', env.PATH))
@@ -240,14 +246,23 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
   // A person's code must not go to another company by surprise, so say where this command sends it.
   const useInstead = alternative && `To use ${alternative.kind === 'claude' ? 'your Claude login' : PROVIDER_LABELS[alternative.kind]} instead, run:\n  ${reviewCommand} --driver ${alternative.kind}${alternative.kind === 'claude' ? '\nYour code then goes to Anthropic, on your own plan.' : ''}`
 
+  // OpenCode has no model of its own here, so name the setting. Its status says this also when it is not installed.
+  const modelRemedy = openCodeModelRemedy(options.model ?? options.profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
+  const needsModel = modelRemedy !== undefined && findProgram('opencode', env.PATH) !== undefined && statuses.some(({ detail }) => detail === modelRemedy)
+
   const stopped = findStoppedProvider(options, statuses, requested)
   if (stopped) {
     return {
       detail: `You set up ${PROVIDER_LABELS[stopped.kind]}, but it is not ready. ${stopped.detail ?? ''}`.trim(),
-      remedy: `Fix that, or choose another provider with --driver.`,
+      remedy: needsModel && stopped.detail === modelRemedy ? `To use OpenCode: ${modelRemedy}` : 'Fix that, or choose another provider with --driver.',
       next: ['Fix that, then run the review again.', useInstead].filter(Boolean).join('\n\n'),
     }
   }
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
+  // A change of unknown origin has its own next step. Other advice would only hide it.
+  if (decision._tag === 'Refused' && decision.next)
+    return { detail: decision.reason, remedy: decision.next, next: decision.next }
   if (alternative) {
     return {
       detail: requested === 'auto'
@@ -257,9 +272,6 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
-  const { apiKey } = access
-  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
-
   // Signing in is the shortest way to a review, so name only that when Claude Code is installed.
   if (sandboxed && access.planLogin._tag === 'Allowed' && (requested === 'auto' || requested === 'claude') && findProgram('claude', env.PATH)) {
     const login = findClaudeLogin(env, options.platform)
@@ -269,6 +281,8 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
 
   if ((requested === 'auto' || requested === 'codex') && statuses.some(driver => driver.detail === CODEX_SIGNED_OUT))
     return { detail: CODEX_SIGNED_OUT, remedy: 'Run codex login.', next: runThis('codex login') }
+  if (needsModel && decision._tag === 'Allowed' && (requested === 'auto' || requested === 'opencode'))
+    return { detail: 'OpenCode does not know which model to use.', remedy: `To use OpenCode: ${modelRemedy}`, next: `${modelRemedy} Then run the review again.` }
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
@@ -281,7 +295,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
   requested?: AgentBackend
-  /** The provider that the repository names. It can never choose the person's own login. */
+  /** The provider that the repository names. It never overrules the person's own choice, and never chooses their login. */
   repositoryAgent?: AgentBackend
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
@@ -290,7 +304,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const statuses = await probeAllDrivers(drivers, signal)
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => ['planLogin', 'chatGptLogin'].includes(providerCredential(kind, env, sandboxed))
   const requested = options.requested
-    ?? (repositoryAgent && (options.drivers || repositoryAgent === 'auto' || !spendsLogin(repositoryAgent)) ? repositoryAgent : undefined)
+    ?? (repositoryAgent && profile.defaultAgent === 'auto' && (options.drivers || repositoryAgent === 'auto' || !spendsLogin(repositoryAgent)) ? repositoryAgent : undefined)
     ?? profile.defaultAgent
   const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, profile.driverOrder)
   const hasOnlyOllamaHost = !env.PULLD_HTTP_BASE_URL?.trim() && profile.defaultAgent !== 'http' && !findHttpModel(options)

@@ -40,7 +40,8 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
-import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
+import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
+import { isPartialReview } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -613,6 +614,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
   const driverCooldownUntil = new Map<ConcreteAgentBackend, number>()
+  /** What each provider said about its last limit. */
+  const driverLimits = new Map<ConcreteAgentBackend, Pick<TaskFailure, 'limitConfirmed' | 'retryAt'>>()
   const startedAtMs = now()
   const activeByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
   const unclaimedActiveByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
@@ -1460,14 +1463,25 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
   const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
   // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
-  // that fails inside an outer bwrap/container sandbox. Also honor any trustTiers declared by drivers.
+  // that fails inside an outer bwrap/container sandbox. Antigravity needs a home folder for each job.
+  // Also honor any trustTiers declared by drivers.
+  const needsJobSandbox = (id: ConcreteAgentBackend): boolean => inOuterSandbox && (id === 'codex' || id === 'agy')
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
-    if (id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox)
+    if (job.trustTier === 'untrusted' && needsJobSandbox(id))
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
     if (tiers !== undefined && !tiers.includes(job.trustTier))
       return true
     return false
+  }
+
+  /** OpenCode refuses a job without a usable model, so another program should get it. */
+  const lacksModel = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
+    if (id !== 'opencode')
+      return false
+    const inSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
+    const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
+    return openCodeModelRemedy(model, job.trustTier === 'trusted' && !inSandbox) !== undefined
   }
 
   const orderedCandidateIds = (
@@ -1496,7 +1510,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
-        if (inOuterSandbox && probed.kind === 'codex') {
+        if (needsJobSandbox(probed.kind)) {
           const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
           return {
             ...probed,
@@ -1591,9 +1605,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       return byId.get(preferred)!
     }
 
-    const readyCandidates = candidates.filter(
+    const ready = candidates.filter(
       id => !excludeIds?.has(id) && !isDriverBlockedForJob(id, job) && byId.has(id) && isReady(id),
     )
+    const usable = ready.filter(id => !lacksModel(id, job))
+    // When only an OpenCode without a model is left, start it for a new job, because its message says what to set.
+    const readyCandidates = usable.length > 0 || excludeIds ? usable : ready
     if (readyCandidates.length === 0)
       return null
 
@@ -1826,7 +1843,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
       if (!activeDriver) {
-        if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
+        // A limit ends by itself, so it must not look like a daemon that lacks a program.
+        const limited = job.backend === 'auto' && !job.model?.trim()
+          ? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready && !isDriverBlockedForJob(id, job) && getCooldownUntil(id, now()) !== undefined)
+          : undefined
+        if (limited) {
+          completionState.event = {
+            type: 'job.completed',
+            status: 'failed',
+            message: `Provider ${limited} reached its usage limit, and no other ready provider can run this job.`,
+            failureReason: 'provider_capacity',
+            ...driverLimits.get(limited),
+          }
+        }
+        else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus(
             'failed',
             'Codex read-only sandbox cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; use backend "auto" or "claude".',
@@ -1835,7 +1865,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
           finishWithStatus(
             'failed',
-            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon.`,
+            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon${needsJobSandbox(job.backend) ? ' inside PULLD_OUTER_SANDBOX=1' : ''}.`,
           )
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
@@ -1843,17 +1873,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (target && isDriverBlockedForJob(target, job)) {
             finishWithStatus(
               'failed',
-              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${job.trustTier} jobs on this daemon${inOuterSandbox && target === 'codex' ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
+              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${job.trustTier} jobs on this daemon${needsJobSandbox(target) ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
             )
           }
           else {
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
           }
         }
-        else if (job.backend === 'auto' && job.trustTier === 'untrusted' && inOuterSandbox && driverStatuses.get('codex')?.ready === true) {
+        else if (job.backend === 'auto' && job.trustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && needsJobSandbox(status.kind))) {
           finishWithStatus(
             'failed',
-            'No ready driver can run untrusted jobs inside PULLD_OUTER_SANDBOX=1 (codex skipped because its read-only sandbox requires nested namespaces; enable claude, agy, or opencode).',
+            'No ready driver can run untrusted jobs inside PULLD_OUTER_SANDBOX=1. Codex and Antigravity need a sandbox for each job. Enable claude or opencode.',
           )
         }
         else {
@@ -2138,6 +2168,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const failureTag = turnOutcome.error._tag
           if (failureTag === 'Capacity') {
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
+            const { limitConfirmed, retryAt } = turnOutcome.error
+            driverLimits.set(activeDriver.id, { ...(limitConfirmed ? { limitConfirmed } : {}), ...(retryAt ? { retryAt } : {}) })
             autoPauseLanesWhenAllProvidersExhausted()
           }
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
@@ -2277,8 +2309,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const workspaceDiff = await ensureWorkspaceDiff()
           if (workspaceDiff) {
             const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo })
-            if (reparsed._tag === 'Extracted' && reparsed.proposals.length > effectiveProposals.length) {
-              effectiveProposals = reparsed.proposals
+            // Only the patch was missing. The review was already checked, so never replace it with the raw one.
+            const patches = reparsed._tag === 'Extracted' ? reparsed.proposals.filter(p => p.type === 'propose_patch') : []
+            const isPartial = effectiveProposals.some(p => p.type === 'post_review' && isPartialReview(p.findings))
+            if (reparsed._tag === 'Extracted' && patches.length > 0 && !isPartial) {
+              effectiveProposals = [...effectiveProposals, ...patches]
               if (reparsed.rejectedReasons && reparsed.rejectedReasons.length > 0) {
                 const warning = `Dropped ${reparsed.rejectedReasons.length} invalid proposal(s): ${reparsed.rejectedReasons.join('; ')}`
                 log(warning)

@@ -1,3 +1,4 @@
+import type { UnknownCommit } from '../src/local-origin.ts'
 import type { ProviderAccess, ReviewedChange, ReviewMachine, TrustedPerson } from '../src/trust.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -6,8 +7,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runLocalReview } from '../src/index.ts'
+import { createLocalReviewDrivers } from '../src/local-readiness.ts'
 import { DEFAULT_DAEMON_PROFILE, mergeDaemonProfile } from '../src/profile.ts'
-import { readPullRequestChange, readReviewMachine } from '../src/trust-facts.ts'
+import { readAccountId, readPullRequestChange, readReviewMachine } from '../src/trust-facts.ts'
 import { decideProviderAccess } from '../src/trust.ts'
 
 const ME = 1
@@ -18,7 +20,7 @@ const MARIA = 4
 const person: TrustedPerson = { id: ME, mineIds: [AGENT], mineOnPublicRepos: false, allowKeyFor: [], profilePath: '/home/ana/.config/pulld/profile.yaml' }
 const machine: ReviewMachine = { sandbox: 'bwrap', ci: false, root: false }
 const ownEdits: ReviewedChange = { _tag: 'LocalChange' }
-const unknownBranch: ReviewedChange = { _tag: 'LocalChange', unknownCommit: { sha: 'c'.repeat(40), tip: 'd'.repeat(40) } }
+const unknownBranch: ReviewedChange = { _tag: 'LocalChange', unknownCommit: { tip: 'd'.repeat(40), count: 1, first: 'ccccccc  "Fix the parser" by "Maria Lopez"' } }
 
 function pullRequest(id: number, options: { bot?: boolean, fork?: boolean, publicRepo?: boolean } = {}): ReviewedChange {
   return {
@@ -163,7 +165,7 @@ function github(options: { author: { id: number, login: string, type: string }, 
     if (command === 'git')
       return args[0] === 'remote' ? reply('https://github.com/acme/app.git\n') : reply('', 1)
     if (path in ACCOUNTS)
-      return reply(`${ACCOUNTS[path]}\n`)
+      return reply(JSON.stringify({ id: ACCOUNTS[path], login: 'ana' }))
     if (path === 'repos/acme/app/pulls/12') {
       return reply(JSON.stringify({
         number: 12,
@@ -203,6 +205,22 @@ describe('a pull request review asks before it spends a credential', () => {
     expect(review).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining(`allowKeyFor: [${scope}]`) } })
     expect(review).toMatchObject({ error: { message: expect.stringContaining(profilePath) } })
     expect(calls).toEqual([])
+  })
+
+  // A provider has rules of its own, for a key or a model. None of them may answer before the refusal.
+  it.each([
+    ['everything set up', { ANTHROPIC_API_KEY: 'k', OPENAI_API_KEY: 'k', CODEX_API_KEY: 'k', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5', PULLD_HTTP_BASE_URL: 'http://127.0.0.1:9', PULLD_HTTP_MODEL: 'local' }],
+    ['no key and no model', { PULLD_HTTP_BASE_URL: 'http://127.0.0.1:9' }],
+  ])('keeps every provider away from a refused credential, with %s', async (_name, vars) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ data: [{ id: 'local' }] }))
+    const refused = (reason: string) => ({ _tag: 'Refused' as const, reason })
+    const access = { planLogin: refused('no login'), chatGptLogin: refused('no login'), apiKey: refused('no key'), localModel: refused('no model') }
+    for (const sandboxed of [true, false]) {
+      const drivers = createLocalReviewDrivers({ env: { HOME: '/nowhere', PATH: '/nowhere', ...vars }, sandboxed, access })
+      expect(drivers.map(driver => driver.id).sort()).toEqual(['agy', 'claude', 'codex', 'http', 'opencode'])
+      for (const driver of drivers)
+        expect(await driver.probe(), driver.id).toMatchObject({ ready: false, detail: expect.stringMatching(/^no (?:login|key|model)$/) })
+    }
   })
 
   it.each([
@@ -249,16 +267,25 @@ it.each(['codex', 'http'] as const)('says once how to allow a key when you name 
 })
 
 describe('a local review asks whose branch it is', () => {
-  it('refuses a pull request that you checked out, until you say it is yours', async () => {
+  it('names the commit and one command, which is enough to go on', async () => {
     const { git, review, calls } = await checkout()
     git('fetch', '-q', 'origin', 'pull/12/head:pr-12')
     git('switch', '-q', 'pr-12')
+    const tip = String(git('rev-parse', 'HEAD')).trim()
     const refused = await review()
-    const command = refused._tag === 'Err' ? /git (config --add pulldemon\.mine [0-9a-f]{40})/.exec(refused.error.message)?.[1] : undefined
-    expect(command).toBeDefined()
+    expect(refused).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining([
+      'This change has a commit that you may not have written.',
+      '',
+      `  ${tip.slice(0, 7)}  "their work" by "Ana"`,
+      '',
+      'If you have read this code and trust it, run this, then try again:',
+      `  git config --add pulldemon.trust ${tip}`,
+    ].join('\n')) } })
+    // No other way out, no setting and no file path. A person who works with a colleague meets this on day one.
+    expect(refused).toMatchObject({ error: { message: expect.not.stringMatching(/allowKeyFor|OPENAI_API_KEY|--driver/) } })
     expect(calls).toEqual([])
 
-    git(...command!.split(' '))
+    git('config', '--add', 'pulldemon.trust', tip)
     expect((await review())._tag).toBe('Ok')
   })
 
@@ -267,6 +294,32 @@ describe('a local review asks whose branch it is', () => {
     git('switch', '-q', '-c', 'mine')
     git('commit', '-q', '--allow-empty', '-m', 'fix: read FETCH_HEAD and pull/12/head')
     expect((await review())._tag).toBe('Ok')
+  })
+})
+
+describe('the words about unknown commits', () => {
+  const refusal = (unknownCommit: Partial<UnknownCommit>): string => {
+    const change = { _tag: 'LocalChange' as const, unknownCommit: { tip: 'd'.repeat(40), count: 1, first: 'ccccccc  "Fix"', ...unknownCommit } }
+    const { planLogin } = decideProviderAccess({ change, person, machine })
+    return planLogin._tag === 'Refused' ? `${planLogin.reason}\n${planLogin.next}` : ''
+  }
+
+  it.each([
+    [1, 'This change has a commit that you may not have written.'],
+    [3, 'This change has 3 commits that you may not have written. The first is:'],
+    [1001, 'This change has more than 1,000 commits that you may not have written. The newest is:'],
+    [undefined, 'This change has commits that Pulldemon could not count, and that you may not have written. The newest is:'],
+  ])('says how many commits the command trusts: %s', (count, reason) => {
+    expect(refusal({ count })).toContain(reason)
+  })
+
+  it('names the branch when another remote holds them', () => {
+    expect(refusal({ foundOn: 'maria/x' })).toContain('If you have read this code, and trust everyone who can push there, run this, then try again:\n  git config --add pulldemon.trust maria/x')
+  })
+
+  it('prints no command with text that a terminal could run', () => {
+    expect(refusal({ foundOn: 'maria/a;touch b' })).toContain(`pulldemon.trust ${'d'.repeat(40)}`)
+    expect(refusal({ tip: 'feature/x' })).not.toContain('pulldemon.trust')
   })
 })
 
@@ -280,7 +333,11 @@ describe('without the sandbox', () => {
     const env = { HOME: home, PATH: `${home}:/usr/bin:/bin`, CODEX_API_KEY: 'test-key' }
     const profile = { ...DEFAULT_DAEMON_PROFILE, allowKeyFor: ['forks' as const] }
     const review = await runLocalReview({ baseRef: 'main', driver: 'codex', cwd, env, profile, unsafeNoSandbox: true })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('only your own changes') } })
+    const message = review._tag === 'Err' ? review.error.message : ''
+    expect(message).toContain('may not have written')
+    // Trusting the commit here would run a stranger's code in the real home folder.
+    expect(message).toContain('Run the review again without --unsafe-no-sandbox.')
+    expect(message).not.toContain('pulldemon.trust')
     expect(existsSync(join(home, 'started'))).toBe(false)
   })
 
@@ -318,6 +375,10 @@ describe('the facts that the gate reads', () => {
     expect(readPullRequestChange({ user, base: {}, head: {} })).toMatchObject({ fork: true, publicRepo: true })
     expect(readPullRequestChange({ user, base: { repo: { full_name: 'acme/app' } }, head: { repo: { full_name: 'Acme/App' } } })).toMatchObject({ fork: false, publicRepo: true })
     expect(readPullRequestChange(null)).toMatchObject({ fork: true, publicRepo: true })
+  })
+
+  it.each([undefined, '', 'HTTP 404', '[]', '{"id":"1"}', '{"id":0}'])('knows no account from the answer %j', (answer) => {
+    expect(readAccountId(answer)).toBeUndefined()
   })
 
   it('never takes trust settings from an override, which a plugin can supply', () => {

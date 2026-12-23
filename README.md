@@ -26,6 +26,23 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 
 ## Try it
 
+### See what is left on a pull request
+
+Start with the comments you already have. This Claude Code plugin checks each problem against the newest commit.
+
+You need Claude Code, Git, Node.js 20, and the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`. It works on Linux and on a Mac.
+
+```bash
+claude plugin marketplace add harlan-zw/pulld
+claude plugin install pulldemon@pulldemon
+```
+
+Then open Claude Code in your repository. Type `/pulldemon:left 123`, with the number of your pull request.
+Claude Code sends the comments and the code to Anthropic, under your account. We receive nothing.
+[See a real answer](https://pulld.dev/docs/claude-code-plugin/#read-the-answer).
+
+### Review a change
+
 You need Node.js 24, Linux with Bubblewrap, and [Ollama](https://ollama.com) with a model that you have installed.
 Run this in a Git repository with a change. Use the name of your model.
 
@@ -49,7 +66,7 @@ npx pulldemon review --pr 123
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
 - It cannot review while your machine is off.
-- Macs are not supported yet. On Windows, it needs WSL2.
+- Reviews do not work on a Mac yet. The Claude Code plugin does. On Windows, reviews need WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 
@@ -71,6 +88,7 @@ Each review links to Pulldemon once. A [one-time key](https://pulld.dev/#license
 
 - [Run your first review](https://pulld.dev/docs/first-review/)
 - [Review a pull request](https://pulld.dev/docs/review-a-pull-request/)
+- [Use the Claude Code plugin](https://pulld.dev/docs/claude-code-plugin/)
 - [Get a review on every pull request](./docs/guides/connect-github.md)
 - [Remove it completely](https://pulld.dev/docs/remove/)
 - [All guides](./docs/guides/README.md)

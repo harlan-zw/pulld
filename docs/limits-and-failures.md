@@ -8,7 +8,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- Macs are not supported yet. On Windows, it needs WSL2.
+- Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does. On Windows, reviews need WSL2.
 
 ## Size limits
 
@@ -29,9 +29,8 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | Message | Do this |
 | --- | --- |
 | `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
-| `No AI provider is set up.` | [Set up an AI model](first-review.md#what-you-need) |
-| `You set up …, but it is not ready.` | Start that model, or add `--driver claude` to use your Claude login |
-| `it may be someone else's code` | If the work is all yours, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
+| `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
+| `Set PULLD_OPENCODE_MODEL to a provider and model` | From 0.28.1, OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
