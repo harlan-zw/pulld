@@ -4,7 +4,7 @@ import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protoc
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
@@ -34,6 +34,7 @@ import {
   parseSafeOutputProposal,
 } from '../src/protocol.ts'
 import { createReviewBudget } from '../src/review-budget.ts'
+import { createPathGuardHookScript } from '../src/sandbox.ts'
 import { err, ok } from '../src/types.ts'
 
 interface SpawnCall {
@@ -852,7 +853,7 @@ describe('claude driver', () => {
       },
     ])
 
-    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/test', SECRET_TOKEN: 'leaked' } })
+    const driver = createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/test', SECRET_TOKEN: 'leaked' } })
     const { ctx, events, pids } = makeContext({
       trustTier: 'untrusted',
       model: 'claude-sonnet-4-6',
@@ -860,6 +861,7 @@ describe('claude driver', () => {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
         guardScriptPath: '/tmp/guard.mjs',
+        guardNodePath: '/opt/node',
         mcpConfigPath: '/tmp/should-not-use-when-untrusted.json',
         mcps: { site: { command: 'node', args: ['mcp.js'] } },
       },
@@ -908,7 +910,7 @@ describe('claude driver', () => {
       hooks: { PreToolUse: Array<{ matcher: string, hooks: Array<{ type: string, command: string }> }> }
     }
     expect(settings.hooks.PreToolUse[0]?.matcher).toBe('Read|Grep|Glob|Edit|Write')
-    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('node /tmp/guard.mjs')
+    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('/opt/node /tmp/guard.mjs')
 
     const resumeResult = await driver.resume(ctx, 'claude-sess-1', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
@@ -916,6 +918,80 @@ describe('claude driver', () => {
     expect(resumeCall.args).toContain('--resume')
     expect(resumeCall.args).toContain('claude-sess-1')
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
+  })
+
+  it('runs only after its path guard refuses a forbidden path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-guard-check-'))
+    try {
+      const workspaceDir = join(dir, 'workspace')
+      await mkdir(workspaceDir)
+      const guardScriptPath = join(dir, 'path-guard.mjs')
+      await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir))
+      const openGuard = join(dir, 'open-guard.mjs')
+      await writeFile(openGuard, 'process.exit(0)\n')
+      // Exit 2 alone proves nothing. A shell also exits with 2 when it cannot read the command.
+      const silentGuard = join(dir, 'silent-guard.mjs')
+      await writeFile(silentGuard, 'process.exit(2)\n')
+      const brokenNode = join(dir, 'node')
+      await writeFile(brokenNode, '#!/bin/sh\nexit 127\n', { mode: 0o755 })
+
+      const started = join(dir, 'started')
+      const binary = join(dir, 'claude')
+      await writeFile(binary, `#!/bin/sh\ncat >/dev/null\nprintf '%s ' "$@" > ${started}\necho '${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}'\n`, { mode: 0o755 })
+      // A broken `node` is first on PATH. Only the guard's full path to node matters.
+      const run = (guard: { guardScriptPath: string, guardNodePath: string }, path = dir) =>
+        createClaudeDriver({ binary, env: { PATH: `${path}:/usr/bin:/bin`, HOME: dir } })
+          .run(makeContext({ sandbox: { workspaceDir, agentConfigDir: dir, mcps: {}, ...guard } }).ctx)
+
+      for (const guard of [
+        { guardScriptPath, guardNodePath: brokenNode },
+        { guardScriptPath, guardNodePath: join(dir, 'missing-node') },
+        { guardScriptPath, guardNodePath: '/no/such/node(lts)/node' },
+        { guardScriptPath: openGuard, guardNodePath: process.execPath },
+        { guardScriptPath: silentGuard, guardNodePath: process.execPath },
+      ]) {
+        const stopped = await run(guard)
+        expect(stopped).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('path guard') } })
+        expect(stopped).toMatchObject({ error: { message: expect.stringContaining(guard.guardNodePath.replace(homedir(), '~')) } })
+        expect(existsSync(started)).toBe(false)
+      }
+
+      // A daemon failure can reach a public log, so the message never names the home folder.
+      const hidden = await run({ guardScriptPath, guardNodePath: join(homedir(), 'missing-node') })
+      expect(hidden).toMatchObject({ error: { message: expect.stringContaining('~/missing-node') } })
+      expect(JSON.stringify(hidden)).not.toContain(homedir())
+
+      // A home folder of `/` is part of every path, so it stays.
+      vi.stubEnv('HOME', '/')
+      expect(await run({ guardScriptPath, guardNodePath: '/no/such/node' })).toMatchObject({ error: { message: expect.stringContaining('Command: /no/such/node ') } })
+      vi.unstubAllEnvs()
+
+      expect((await run({ guardScriptPath, guardNodePath: process.execPath }))._tag).toBe('Ok')
+      expect(await readFile(started, 'utf8')).toContain('"onFailure":"block"')
+
+      // The folder of Node.js can hold any character.
+      const oddFolder = join(dir, 'node $(lts) \'24\'')
+      await mkdir(oddFolder)
+      await symlink(process.execPath, join(oddFolder, 'node'))
+      expect((await run({ guardScriptPath, guardNodePath: join(oddFolder, 'node') }))._tag).toBe('Ok')
+
+      // Some installs of Node.js need libraries beside them. Then a working `node` on PATH runs the guard.
+      expect((await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, oddFolder))._tag).toBe('Ok')
+      expect(await readFile(started, 'utf8')).toContain(JSON.stringify(`'${join(oddFolder, 'node').replaceAll('\'', '\'\\\'\'')}' ${guardScriptPath}`))
+
+      // The hook runs in the reviewed repository, so a relative PATH entry must not pick a program from it.
+      await mkdir(join(workspaceDir, 'bin'))
+      for (const file of ['node', 'bin/node'])
+        await writeFile(join(workspaceDir, file), '#!/bin/sh\necho "Blocked path outside workspace: /pulld-guard-check" >&2\nexit 2\n', { mode: 0o755 })
+      await rm(started)
+      for (const path of ['', './bin:', 'bin'])
+        expect(await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, `${dir}/none:${path}:${dir}`)).toMatchObject({ _tag: 'Err' })
+      expect(existsSync(started)).toBe(false)
+      expect(await run({ guardScriptPath: openGuard, guardNodePath: join(dir, 'missing-node') }, oddFolder)).toMatchObject({ _tag: 'Err' })
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it.each(['trusted', 'untrusted'] as const)('turns off file mentions in a %s prompt', async (trustTier) => {
@@ -1136,7 +1212,14 @@ describe('a finished review beside other text', () => {
     ['escaped keys', '{"\\u0073everity":"high","x":'],
     ['a review inside a JSON string', '"{\\"event\\":\\"REQUEST_CHANGES\\"}"'],
     ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a review that closes but does not parse', '{"type":"post_review","prNumber":42,"body":"Auth is bypassed",}'],
+    ['a review with a real line break in its text', '{"type":"post_review","prNumber":42,"body":"Auth is\nbypassed"}'],
+    ['a comment with a real line break in its text', '{"type":"comment","target":"pr","number":42,"body":"Do not merge.\nAuth is bypassed."}'],
+    ['a finding with capital keys', '{Summary: "Auth is bypassed", Severity: "high", Confidence: 95}'],
+    ['a finding with curly quotes', '{“summary”: “Auth is bypassed”}'],
     ['a verdict in backticks', 'My verdict is `REQUEST_CHANGES`.'],
+    ['a verdict that sounds denied', 'Do not merge without REQUEST_CHANGES being resolved: auth is bypassed.'],
+    ['a verdict after "no"', 'No REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
     ['a verdict after a denied check', 'No auth check, so REQUEST_CHANGES.'],
     ['a second block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
     ['a second finished review', block([finding], 'REQUEST_CHANGES')],
