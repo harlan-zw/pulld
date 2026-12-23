@@ -46,6 +46,7 @@ function pullRequest() {
   const comments: { id: number, body: string, user: { login: string } }[] = []
   const threads: { id: string, isResolved: boolean, comment: { id: number, body: string, path: string, line: number } }[] = []
   const prompts: string[] = []
+  const jobs: { metadata?: { prContext?: { priorFindings?: { fingerprint: string }[] } } }[] = []
   const written: string[] = []
   let push = 0
 
@@ -88,6 +89,7 @@ function pullRequest() {
           return new Response(`diff --git a/src/login.ts b/src/login.ts\n--- a/src/login.ts\n+++ b/src/login.ts\n${patch}\n`)
         if (path === '/v1/jobs') {
           prompts.push(body.prompt)
+          jobs.push(body)
           return Response.json({ job: { id: body.id }, jobId: body.id }, { status: 201 })
         }
         if (typeof body?.body === 'string')
@@ -132,14 +134,16 @@ function pullRequest() {
       throw new Error(result.error.message)
     return { result: readReviewResult(comments[0]!.body)?.result, comment: comments[0]!.body, threads }
   }
-  return { review, prompts, written }
+  return { review, prompts, jobs, written }
 }
 
 describe('an earlier problem after a new push', () => {
   it('never says "Fixed" when the reviewer is silent', async () => {
     const pr = pullRequest()
     await pr.review([blocker, note])
-    const { comment, threads } = await pr.review([])
+    const { comment, threads, result } = await pr.review([])
+    // Nobody looked at the blocker again, so nobody can call this ready.
+    expect(result).toBe('review')
     expect(comment).toContain('- Not checked on this commit · The token is written to the log\n- Not checked on this commit · The retry has no test\n')
     // This daemon knows the question, so an update would change nothing.
     expect(comment).not.toContain('Update Pulldemon')
@@ -170,9 +174,10 @@ describe('an earlier problem after a new push', () => {
     // Even a wrong "gone" loses against a finding in the same place.
     const { comment, threads, result } = await pr.review([reworded], [{ id, answer: 'gone' }])
     expect(result).toBe('blocked')
+    // Nobody can know if both are the same, so both stay.
     expect(comment).toContain('**Credentials reach the log file**')
-    expect(comment).not.toContain('The token is written to the log')
-    expect(readReviewResult(comment)?.problems).toMatchObject([{ id, state: 'open' }])
+    expect(readReviewResult(comment)?.problems).toHaveLength(2)
+    expect(readReviewResult(comment)?.problems).toEqual(expect.arrayContaining([expect.objectContaining({ id: findingFingerprint(reworded), state: 'open' }), expect.objectContaining({ id, state: 'open' })]))
     expect(threads).toMatchObject([{ isResolved: false }])
     expect(pr.written.join('\n')).not.toMatch(/\bfixed\b/i)
   })
@@ -248,6 +253,100 @@ describe('an earlier problem after a new push', () => {
     await pr.review([], [{ id, answer: 'gone' }])
     expect(pr.written.at(-1)).not.toContain('could not be read')
     expect(readReviewResult(pr.written.findLast(text => text.includes('pulld:result'))!)?.problems).toMatchObject([{ id, state: 'fixed' }])
+  })
+
+  it.each<[string, ReviewFindingProposal[], PriorCheck[]]>([
+    ['a small finding is raised two lines away', [{ ...note, path: 'src/login.ts', line: 44, severity: 'low', confidence: 70, summary: 'Rename this variable' }], [{ id, answer: 'still there' }]],
+    ['the reviewer cannot tell, beside a new finding', [{ ...note, path: 'src/login.ts', line: 44 }], [{ id, answer: 'cannot tell' }]],
+    ['the answers disagree', [], [{ id, answer: 'gone' }, { id, answer: 'still there' }]],
+    ['a finding in the same place says it in other words', [{ ...note, path: 'src/login.ts', line: 44, summary: 'The log still holds a secret' }], [{ id, answer: 'gone' }]],
+  ])('keeps the blocker when %s', async (_name, raised, checks) => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    const { result, comment, threads } = await pr.review(raised, checks)
+    expect(result).toBe('blocked')
+    expect(comment).toContain('**The token is written to the log**')
+    expect(comment).not.toMatch(/\bfixed\b/i)
+    expect(threads[0]).toMatchObject({ isResolved: false })
+  })
+
+  it.each<[string, Partial<ReviewFindingProposal>]>([
+    ['a renamed file', { path: 'src/auth.ts' }],
+    ['another place, in nearly the same words', { line: 90, summary: 'The token is still written to the log' }],
+  ])('says no "Fixed" when the same problem is found in %s', async (_name, change) => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    const { comment, result } = await pr.review([{ ...blocker, ...change }], [{ id, answer: 'gone' }])
+    expect(result).toBe('blocked')
+    expect(comment).not.toMatch(/\bfixed\b/i)
+  })
+
+  it('gives a new problem beside a fixed one its own id and its own thread', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    const other = { ...blocker, summary: 'Any visitor can sign in as an admin', proof: 'login() skips the role check.' }
+    // Far enough in meaning, and the first one is confirmed gone elsewhere, so only the place is the same.
+    const { comment, threads } = await pr.review([{ ...other, line: 42 }], [{ id, answer: 'gone' }])
+    expect(readReviewResult(comment)?.problems.map(problem => problem.id)).toContain(findingFingerprint(other))
+    expect(threads.map(thread => thread.comment.body).join('\n')).toContain('Any visitor can sign in as an admin')
+  })
+
+  it('does not close a thread that a person opened again', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    const { threads } = await pr.review([], [{ id, answer: 'gone' }])
+    expect(threads[0]!.isResolved).toBe(true)
+    threads[0]!.isResolved = false
+    await pr.review([])
+    expect(threads[0]!.isResolved).toBe(false)
+  })
+
+  it('sends the earlier problems with the job when the reviewer gets no snapshot, as for a fork', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker, note])
+    expect(pr.jobs[0]?.metadata?.prContext?.priorFindings).toBeUndefined()
+    await pr.review([])
+    expect(pr.jobs[1]?.metadata?.prContext?.priorFindings?.map(finding => finding.fingerprint)).toEqual([id, noteId])
+  })
+
+  describe('more blockers than the hidden result can hold', () => {
+    const many = (path: string) => Array.from({ length: 60 }, (_, index): ReviewFindingProposal => ({ ...blocker, path, summary: `Blocker ${index} ${'with a long title that says exactly what is wrong '.repeat(3).trim()}` }))
+    const allGone = (findings: ReviewFindingProposal[]) => findings.map(finding => ({ id: findingFingerprint(finding), answer: 'gone' as const }))
+
+    it('finds the rest again in its own threads', async () => {
+      const pr = pullRequest()
+      const findings = many('src/login.ts')
+      const first = await pr.review(findings)
+      expect(readReviewResult(first.comment)?.omitted).toBeGreaterThan(0)
+      const partly = await pr.review([], allGone(findings.slice(0, -1)))
+      expect(partly.result).toBe('blocked')
+      expect(partly.comment).toContain('**Blocker 59 ')
+      expect((await pr.review([], allGone(findings))).result).toBe('ready')
+    })
+
+    it('says so and is never ready when a problem has no thread', async () => {
+      const pr = pullRequest()
+      // Not on a changed line, so GitHub takes no inline comment.
+      const findings = many('src/other.ts')
+      await pr.review(findings)
+      const second = await pr.review([], allGone(findings))
+      expect(second.result).toBe('review')
+      expect(second.comment).toMatch(/^\d+ problems of an earlier review did not fit in its comment, so nobody checked them again\.$/m)
+      // It does not forget them on the next push either.
+      expect((await pr.review([])).result).toBe('review')
+    })
+  })
+
+  it('says no "Fixed" about a file that nobody read', () => {
+    const before = [{ id, ...blocker, state: 'open' as const }]
+    const checks = [{ id, answer: 'gone' as const }]
+    expect(settleProblems({ before, raised: [], checks, unread: ['src/other.ts'] }).closed).toMatchObject([{ state: 'fixed' }])
+    expect(settleProblems({ before, raised: [], checks, unread: ['src/login.ts'] })).toMatchObject({ open: [{ id }], closed: [] })
+  })
+
+  it('reads an old comment with a damaged link', () => {
+    const link = 'https://github.com/acme/app/blob/1111111/src/%E0%A4%A.ts#L4'
+    expect(readReviewResult(`<!-- pulld:overview:pr-5 -->\n🟠 **Blocked** · 1 issue to fix before merge\n\n1. **It breaks** \`high · 95%\`  \n   [\`x.ts:4\`](${link}) · Fix: Stop.\n`)?.problems).toMatchObject([{ summary: 'It breaks', path: 'src/%E0%A4%A.ts' }])
   })
 
   it('shows an open problem to the merge rules, which run before the comment', () => {

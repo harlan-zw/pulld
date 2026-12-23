@@ -105,7 +105,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { blocksMerge } from './core/result.ts'
-import { openProblems, PRIOR_CHECK_INSTRUCTION, withOpenProblems } from './core/settle.ts'
+import { isUncheckedBlocker, openProblems, PRIOR_CHECK_INSTRUCTION, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -201,6 +201,7 @@ import {
   readFinishedReview,
   readReviewResult,
   renderWorkingStatusComment,
+  UNCHECKED_PROBLEM_LABEL,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -3712,6 +3713,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(!willUploadSnapshot && relatedWork.length
           ? { relatedWork: relatedWork.map(({ number, kind, state }) => ({ number, kind, state })) }
           : {}),
+        // A review without a snapshot has no context file, as for a fork. The question needs its list.
+        ...(Array.isArray(effectiveContextJson?.priorFindings) ? { priorFindings: effectiveContextJson.priorFindings.slice(0, 100) } : {}),
+        ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
     : undefined
   const mergedMetadata: JsonObject = {
@@ -5195,8 +5199,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
       }
     }
+    const earlierProblems = openProblems(previousReview, dismissedFingerprints)
     if (postReviewProposal !== undefined) {
-      const scrubbedPrimary = withOpenProblems(scrubActionPostReview(postReviewProposal), openProblems(previousReview, dismissedFingerprints))
+      const scrubbedPrimary = withOpenProblems(scrubActionPostReview(postReviewProposal), earlierProblems, capturedDiff?.skippedFiles)
       const primaryIdx = finalProposals.indexOf(postReviewProposal)
       if (primaryIdx >= 0)
         finalProposals[primaryIdx] = scrubbedPrimary
@@ -5476,13 +5481,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
-    // A file that nobody read can run code, so a person must look before the merge.
-    const governance: typeof decided = notRead && postReviewProposal
+    const uncheckedBlocker = (previousReview?.lostBlockers ?? 0) > 0
+      || settleProblems({ before: earlierProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks }).closed.some(isUncheckedBlocker)
+    // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
+    const hold = notRead
+      ? { reason: notRead, label: 'file not read' }
+      : uncheckedBlocker ? { reason: 'An earlier problem was not checked on this commit.', label: UNCHECKED_PROBLEM_LABEL } : undefined
+    const governance: typeof decided = hold && postReviewProposal
       ? {
           ...decided,
           autoMergeAllowed: false,
-          autoMergeDenyReason: decided.autoMergeDenyReason ?? notRead,
-          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: 'file not read' } }),
+          autoMergeDenyReason: decided.autoMergeDenyReason ?? hold.reason,
+          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: hold.label } }),
         }
       : decided
     postReviewGovernance = governance
@@ -5745,6 +5755,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(partialReview ? { partial: partialReview } : {}),
         ...(checksEarlier ? {} : { outdatedReviewer: true }),
         ...(notRead ? { notRead } : {}),
+        ...(capturedDiff?.skippedFiles?.length ? { unreadFiles: capturedDiff.skippedFiles } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,

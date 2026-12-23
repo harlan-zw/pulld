@@ -38,6 +38,8 @@ import {
   normalizeBaseBranch,
 } from './types.ts'
 
+/** Out of sight in a thread that we closed. Without it, an open thread can also mean that GitHub refused to close it. */
+const THREAD_CLOSED_MARKER = '<!-- pulld:thread-closed -->'
 const AI_DISCLOSURE_LINE_REGEX = /^\s*>\s*🤖\s*AI disclosure:/i
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
@@ -244,8 +246,41 @@ export async function publishPostReview(
   if (overviewSearch._tag === 'Err')
     return overviewSearch
 
-  const before = (readFinishedReview(String(existingOverview?.body ?? ''))?.problems ?? [])
-    .filter(problem => !dismissed?.has(problem.id))
+  let threadNodes: unknown[] | undefined
+  /** Reads the threads once. An error never blocks the verdict, for example when the token may not read them. */
+  const readThreads = async (): Promise<unknown[] | undefined> => {
+    if (threadNodes)
+      return threadNodes
+    const threadsRes = await githubGraphql('review', PR_REVIEW_THREADS_QUERY, { owner: ctx.owner, name: ctx.name, number: proposal.prNumber }, signal)
+    if (threadsRes._tag === 'Err')
+      return
+    const threads = githubObject(githubObject(githubObject(threadsRes.value?.repository)?.pullRequest)?.reviewThreads)
+    threadNodes = Array.isArray(threads?.nodes) ? threads.nodes : []
+    return threadNodes
+  }
+  /** One of our own threads that is open, and the problem in it. */
+  const readOpenThread = (rawThread: unknown) => {
+    const thread = githubObject(rawThread)
+    if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
+      return
+    const comments = githubObject(thread.comments)
+    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
+    if (!comment || typeof comment.body !== 'string')
+      return
+    const author = normalizeGraphqlAuthorLogin(githubObject(comment.author))
+    const problem = author && isReviewAuthor({ user: { login: author } }, trustOptions) ? readThreadProblem(comment) : undefined
+    return problem ? { id: thread.id, comment: { id: comment.databaseId, body: comment.body }, problem } : undefined
+  }
+
+  const earlier = readFinishedReview(String(existingOverview?.body ?? ''))
+  const before = (earlier?.problems ?? []).filter(problem => !dismissed?.has(problem.id))
+  let lostBlockers = earlier?.lostBlockers ?? 0
+  if (lostBlockers > 0) {
+    // The comment could not hold them, but each one has its own thread.
+    const found = (await readThreads() ?? []).flatMap(node => readOpenThread(node)?.problem ?? []).filter(problem => problem.state !== 'fixed' && !dismissed?.has(problem.id) && !before.some(known => known.id === problem.id))
+    before.push(...found)
+    lostBlockers = Math.max(0, lostBlockers - found.length)
+  }
   // The mark can be dismissed like a finding, so look for it in everything that arrived.
   const partial = Boolean(options.partial) || isPartialReview(proposal.findings)
   const settled = activeScopedFindings !== undefined
@@ -254,6 +289,7 @@ export async function publishPostReview(
         raised: activeScopedFindings,
         checks: proposal.priorChecks,
         partial,
+        ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
         ...(options.headSha ? { headSha: options.headSha } : {}),
       })
     : undefined
@@ -278,6 +314,7 @@ export async function publishPostReview(
         prNumber: proposal.prNumber,
         findings: settled.open,
         closedProblems: settled.closed,
+        ...(lostBlockers > 0 ? { lostBlockers } : {}),
         suggestUpdate: options.outdatedReviewer === true
           && settled.closed.some(problem => problem.state === 'not checked')
           && !before.some(problem => problem.state === 'not checked'),
@@ -436,40 +473,21 @@ export async function publishPostReview(
   }
 
   const resolvedRootCommentIds = new Set<number>()
-  let reviewThreadNodes: unknown[] | undefined
-  if (candidates.length > 0 || (scopedFindings !== undefined && Boolean(options.headSha))) {
-    const threadsRes = await githubGraphql(
-      'review',
-      PR_REVIEW_THREADS_QUERY,
-      {
-        owner: ctx.owner,
-        name: ctx.name,
-        number: proposal.prNumber,
-      },
-      signal,
-    )
-    if (threadsRes._tag === 'Ok') {
-      const repoObj = githubObject(threadsRes.value?.repository)
-      const prObj = githubObject(repoObj?.pullRequest)
-      const reviewThreadsObj = githubObject(prObj?.reviewThreads)
-      reviewThreadNodes = Array.isArray(reviewThreadsObj?.nodes) ? reviewThreadsObj.nodes : []
-      for (const rawThread of reviewThreadNodes) {
-        const thread = githubObject(rawThread)
-        if (!thread || thread.isResolved !== true)
-          continue
-        const commentsObj = githubObject(thread.comments)
-        const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
-        if (firstComment && githubId(firstComment.databaseId))
-          resolvedRootCommentIds.add(firstComment.databaseId)
-      }
-    }
-    // Best-effort GraphQL query errors (e.g. insufficient scope or mocks without /graphql) must never block posting the verdict.
+  const reviewThreadNodes = candidates.length > 0 || (scopedFindings !== undefined && options.headSha) ? await readThreads() : undefined
+  for (const rawThread of reviewThreadNodes ?? []) {
+    const thread = githubObject(rawThread)
+    const comments = githubObject(thread?.comments)
+    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
+    if (thread?.isResolved === true && githubId(comment?.databaseId))
+      resolvedRootCommentIds.add(comment.databaseId)
   }
 
   let reviewId: number | undefined
   if (candidates.length > 0) {
     const existingFingerprints = new Set<string>()
     const existingBotLocations: Array<{ path: string, line: number }> = []
+    // The reviewer told these apart from what it found now, so a finding beside them is another problem.
+    const answered = new Set(proposal.priorChecks?.map(check => check.id))
     const commentsPageRes = await github.paginate(
       'review',
       `${repoPath}/pulls/${proposal.prNumber}/comments?per_page=100`,
@@ -496,7 +514,7 @@ export async function publishPostReview(
             const activeLine = typeof item.line === 'number' && Number.isSafeInteger(item.line) && item.line > 0
               ? item.line
               : undefined
-            if (typeof item.path === 'string' && item.path.trim().length > 0 && activeLine !== undefined)
+            if (typeof item.path === 'string' && item.path.trim().length > 0 && activeLine !== undefined && !answered.has(fingerprint))
               existingBotLocations.push({ path: normalizeInlinePath(item.path), line: activeLine })
           }
         },
@@ -573,37 +591,17 @@ export async function publishPostReview(
   if (!partial && activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
     let resolveAccess: 'contents_write' | 'review' = 'contents_write'
     for (const rawThread of reviewThreadNodes) {
-      const thread = githubObject(rawThread)
-      if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
+      const thread = readOpenThread(rawThread)
+      if (!thread)
         continue
-      const commentsObj = githubObject(thread.comments)
-      const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
-      if (!firstComment || typeof firstComment.body !== 'string')
-        continue
-      const authorLogin = normalizeGraphqlAuthorLogin(githubObject(firstComment.author))
-      if (!authorLogin || !isReviewAuthor({ user: { login: authorLogin } }, trustOptions))
-        continue
-      const problem = readThreadProblem(firstComment)
-      if (!problem)
-        continue
-      const { closed } = settleProblems({ before: [problem], raised: activeScopedFindings, checks: proposal.priorChecks })
+      const { problem, comment } = thread
+      const { closed } = settleProblems({ before: [problem], raised: activeScopedFindings, checks: proposal.priorChecks, ...(options.unreadFiles ? { unread: options.unreadFiles } : {}) })
       const fixed = closed[0]?.state === 'fixed'
       if (!fixed && !dismissed?.has(problem.id))
         continue
-
-      if (fixed && githubId(firstComment.databaseId) && !isFixedThread(firstComment.body)) {
-        const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
-        if (resolvedBody !== firstComment.body) {
-          const patched = await github.request('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
-            method: 'PATCH',
-            body: { body: resolvedBody },
-            signal,
-          })
-          if (patched._tag === 'Err') {
-            // Best-effort thread body update must never block publishing the review verdict.
-          }
-        }
-      }
+      // We closed this thread before, so a person opened it again. Their word counts.
+      if (comment.body.includes(THREAD_CLOSED_MARKER))
+        continue
 
       let resolved = await githubGraphql(
         resolveAccess,
@@ -622,7 +620,11 @@ export async function publishPostReview(
       }
       if (resolved._tag === 'Ok')
         resolvedThreads++
-      // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication.
+      // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication, and neither may this edit.
+      const words = fixed && !isFixedThread(comment.body) ? renderResolvedThreadBody(comment.body, options.headSha, options.repository) : comment.body
+      const body = resolved._tag === 'Ok' ? `${words}\n${THREAD_CLOSED_MARKER}` : words
+      if (githubId(comment.id) && body !== comment.body)
+        await github.request('review', `${repoPath}/pulls/comments/${comment.id}`, { method: 'PATCH', body: { body }, signal })
     }
   }
 

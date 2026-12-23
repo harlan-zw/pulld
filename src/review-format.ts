@@ -12,6 +12,7 @@ import type {
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
+import { isUncheckedBlocker } from './core/settle.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
 import { isPartialReview } from './partial-review.ts'
@@ -150,6 +151,7 @@ export function describePartialReview(partial: PartialReview): string {
 }
 
 const UNREAD_FILE_LABEL = 'file not read'
+export const UNCHECKED_PROBLEM_LABEL = 'earlier problem not checked'
 
 /** Names files that a rule left out, in one line. */
 export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository'): string | undefined {
@@ -161,12 +163,14 @@ export function describeUnreadFiles(files: readonly string[], reason: 'built fil
 }
 
 /** A review that missed a file always asks for a person, so no renderer can call it Ready. */
-function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string }): ReviewRiskFlag | undefined {
+function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string, closedProblems?: readonly StoredProblem[], lostBlockers?: number }): ReviewRiskFlag | undefined {
   if (input.riskFlag)
     return input.riskFlag
   if (input.partial)
     return { kind: 'review', label: 'partial review' }
-  return input.notRead ? { kind: 'review', label: UNREAD_FILE_LABEL } : undefined
+  if (input.notRead)
+    return { kind: 'review', label: UNREAD_FILE_LABEL }
+  return input.lostBlockers || input.closedProblems?.some(isUncheckedBlocker) ? { kind: 'review', label: UNCHECKED_PROBLEM_LABEL } : undefined
 }
 
 /**
@@ -266,6 +270,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   commands?: readonly string[]
   /** Earlier problems that are no longer open, with the reason. */
   closedProblems?: readonly StoredProblem[]
+  /** Blocking problems of an earlier review that its comment could not hold, and that nobody found again. */
+  lostBlockers?: number
   /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
   suggestUpdate?: boolean
   showControls?: boolean
@@ -417,6 +423,16 @@ export function findingLocation(
 }
 
 /** The problems that a release before the stored result listed, with the same ids as its threads and checkboxes. */
+/** Anybody who can edit the comment can damage a link in it. */
+function decodePath(path: string): string {
+  try {
+    return decodeURIComponent(path)
+  }
+  catch {
+    return path
+  }
+}
+
 function readVisibleProblems(overviewBody: string): StoredProblem[] {
   const problems: StoredProblem[] = []
   const lines = overviewBody.split(/\r?\n/)
@@ -429,7 +445,7 @@ function readVisibleProblems(overviewBody: string): StoredProblem[] {
     const link = FINDING_LINK_REGEX.exec(blocking ? lines[index + 1] ?? '' : line)
     const finding = {
       summary: cleanFindingSummary(link && !blocking ? summary.slice(0, summary.lastIndexOf(' · [`')) : summary),
-      ...(link?.[1] ? { path: decodeURIComponent(link[1]) } : {}),
+      ...(link?.[1] ? { path: decodePath(link[1]) } : {}),
       ...(link?.[2] ? { line: Number(link[2]) } : {}),
     }
     problems.push({ id: findingFingerprint(finding), severity: severity as StoredProblem['severity'], confidence: Number(confidence), ...finding, state: 'open' })
@@ -794,7 +810,8 @@ export function readFinishedReview(overviewBody: string): ReviewResult | undefin
     return review
   // The blocker stands, and the partial review knows the newest state of each problem.
   const known = new Set(review.problems.map(problem => problem.id))
-  return { ...previous, problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))] }
+  const lostBlockers = Math.max(review.lostBlockers ?? 0, previous.lostBlockers ?? 0)
+  return { ...previous, problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))], ...(lostBlockers > 0 ? { lostBlockers } : {}) }
 }
 
 /** Extracts all finding fingerprints embedded in a comment body. */
@@ -1421,6 +1438,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
       // The mark of a partly read review is about the review, not about the code.
       problems: [...[...blocking, ...listedFollowUps].filter(finding => !isPartialReview([finding])).map(storedProblem), ...(input.closedProblems ?? [])],
+      ...(input.lostBlockers ? { lostBlockers: input.lostBlockers } : {}),
       ...unclearedReview(input.partial, verdict),
     }),
   ]
@@ -1463,6 +1481,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
+    ...(input.lostBlockers ? [`${plural(input.lostBlockers, 'problem')} of an earlier review did not fit in its comment, so nobody checked ${input.lostBlockers === 1 ? 'it' : 'them'} again.`, ''] : []),
     ...(input.suggestUpdate ? ['Update Pulldemon where your reviews run. Then it checks earlier problems on each new commit.', ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
