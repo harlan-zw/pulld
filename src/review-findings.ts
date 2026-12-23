@@ -1,7 +1,7 @@
 import type { ReviewFindingProposal } from './protocol.ts'
 import { markPartialReview } from './partial-review.ts'
 import { containsVerdict, droppedReviewFields } from './proposal-payload.ts'
-import { parseSafeOutputProposal } from './protocol.ts'
+import { parsePriorChecks, parseSafeOutputProposal } from './protocol.ts'
 import { redactSecrets } from './scrubber.ts'
 import { isPlainObject } from './types.ts'
 
@@ -191,7 +191,10 @@ function surplusFindings(findings: Record<string, unknown>[]): Set<Record<string
 export function repairReview(proposal: unknown, allowPartial = false): unknown {
   if (!isPlainObject(proposal) || proposal.type !== 'post_review' || !Array.isArray(proposal.findings))
     return proposal
-  const review = { ...proposal }
+  const { priorChecks: answers, ...review } = proposal
+  const priorChecks = parsePriorChecks(answers)
+  if (priorChecks)
+    review.priorChecks = priorChecks
   const lost = new Set<string>()
   const unread: Unread[] = []
   const findings: Record<string, unknown>[] = []

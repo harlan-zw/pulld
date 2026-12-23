@@ -2,7 +2,7 @@ import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../p
 import type { StoredProblem } from './result.ts'
 import { isPartialReview } from '../partial-review.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
-import { findingFingerprint } from '../review-format.ts'
+import { findingFingerprint, numberId } from '../review-format.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 
@@ -14,7 +14,10 @@ export type OpenFinding = ReviewFindingProposal & {
 }
 
 export interface SettledReview {
+  /** New findings first, then the older problems that nobody raised again. */
   open: OpenFinding[]
+  /** How many of `open` this review raised. */
+  raised: number
   /** `fixed` when a check said so. `not raised` or `not checked` when nobody can say. */
   closed: StoredProblem[]
 }
@@ -27,9 +30,42 @@ function sameWords(problem: StoredProblem, finding: ReviewFindingProposal): bool
   return problem.id === fingerprint || findingFingerprint(problem) === fingerprint
 }
 
+/** Infinite when one of them has no line. */
+function distance(problem: { line?: number | undefined }, finding: ReviewFindingProposal): number {
+  return problem.line !== undefined && finding.line !== undefined ? Math.abs(problem.line - finding.line) : Number.POSITIVE_INFINITY
+}
+
 function isNearby(problem: StoredProblem, finding: ReviewFindingProposal): boolean {
-  return problem.path !== undefined && problem.path === finding.path && problem.line !== undefined && finding.line !== undefined
-    && Math.abs(problem.line - finding.line) <= NEARBY_LINES
+  return problem.path !== undefined && problem.path === finding.path && distance(problem, finding) <= NEARBY_LINES
+}
+
+/**
+ * Finds the earlier problem that each new finding is. The words must be the same, and the place must fit.
+ * One file can have the same fault twice, so the closest pair goes first. A match far away needs the reviewer:
+ * it said where the problem is now, or that the old place is repaired. A reviewer that knows no such question only
+ * moves a problem when its title is there once.
+ */
+function matchProblems(raised: readonly ReviewFindingProposal[], before: readonly StoredProblem[], checks: readonly PriorCheck[] | undefined): Map<ReviewFindingProposal, StoredProblem> {
+  const matches = new Map<ReviewFindingProposal, StoredProblem>()
+  const taken = new Set<StoredProblem>()
+  const once = (finding: ReviewFindingProposal) => checks === undefined
+    && raised.filter(other => findingFingerprint(other) === findingFingerprint(finding)).length === 1
+    && before.filter(problem => sameWords(problem, finding)).length === 1
+  const pairs = raised.flatMap(finding => before.flatMap((problem) => {
+    if (finding.id !== undefined ? finding.id !== problem.id : !sameWords(problem, finding))
+      return []
+    const { answer, line } = readAnswer(problem, checks) ?? {}
+    const far = Math.min(distance(problem, finding), distance({ line }, finding))
+    const fits = finding.id !== undefined || problem.line === undefined || finding.line === undefined || far <= NEARBY_LINES || answer === 'gone' || once(finding)
+    return fits ? [{ finding, problem, far, fixed: problem.state === 'fixed' ? 1 : 0 }] : []
+  }))
+  for (const { finding, problem } of pairs.sort((a, b) => a.fixed - b.fixed || (a.far === b.far ? 0 : a.far - b.far))) {
+    if (matches.has(finding) || taken.has(problem))
+      continue
+    matches.set(finding, problem)
+    taken.add(problem)
+  }
+  return matches
 }
 
 /**
@@ -71,20 +107,22 @@ export function settleProblems(input: {
   checks: readonly PriorCheck[] | undefined
   /** The reviewer did not read the whole change, so it cannot know that something is gone. */
   partial?: boolean
+  /** Ids that a person dismissed. They still take part in the matching, because another problem can have the same title. */
+  dismissed?: ReadonlySet<string> | undefined
   /** Files that nobody read in this review. */
   unread?: readonly string[]
   headSha?: string
 }): SettledReview {
+  const matches = matchProblems(input.raised, input.before, input.checks)
   const left = new Set(input.before)
-  // A finding with the words of a known problem is that problem, so it says nothing about its neighbour.
-  const unknown: ReviewFindingProposal[] = []
+  const used = new Set(input.before.map(problem => problem.id))
+  // A finding that is a known problem says nothing about its neighbour.
+  const unknown = input.raised.filter(finding => !matches.has(finding))
   const open = input.raised.map((finding): OpenFinding => {
-    const problem = [...left].find(problem => sameWords(problem, finding))
+    const problem = matches.get(finding)
     if (problem)
       left.delete(problem)
-    else
-      unknown.push(finding)
-    return { ...withFirstRating(finding, problem), id: problem?.id ?? findingFingerprint(finding) }
+    return { ...withFirstRating(finding, problem), id: problem?.id ?? numberId(findingFingerprint(finding), used) }
   })
   const closed: StoredProblem[] = []
   for (const problem of left) {
@@ -102,7 +140,8 @@ export function settleProblems(input: {
     else
       closed.push({ ...problem, state: answer === undefined ? 'not checked' : 'not raised' })
   }
-  return { open, closed }
+  const kept = ({ id }: { id: string }) => !input.dismissed?.has(id)
+  return { open: open.filter(kept), closed: closed.filter(kept), raised: open.slice(0, input.raised.length).filter(kept).length }
 }
 
 /** Nobody looked at this problem again, so no review of this commit is ready. */
@@ -124,16 +163,22 @@ function asFinding(problem: StoredProblem, line = problem.line): OpenFinding {
 }
 
 /** What the next review must look at again. */
-export function openProblems(problems: readonly StoredProblem[]): StoredProblem[] {
-  return problems.filter(problem => problem.state !== 'fixed')
+export function openProblems(problems: readonly StoredProblem[], dismissed?: ReadonlySet<string>): StoredProblem[] {
+  return problems.filter(problem => problem.state !== 'fixed' && !dismissed?.has(problem.id))
+}
+
+/** A new blocker can be one that our comment lost. From now on it has its own id and its own check. */
+export function countLost(lostBlockers: number, before: readonly StoredProblem[], open: readonly OpenFinding[]): number {
+  const known = new Set(before.map(problem => problem.id))
+  return Math.max(0, lostBlockers - open.filter(finding => isBlockingFinding(finding) && !known.has(finding.id)).length)
 }
 
 /** Adds the earlier problems that are still open, so the merge rules see them too. */
-export function withOpenProblems(review: Review, before: readonly StoredProblem[], unread?: readonly string[]): Review {
+export function withOpenProblems(review: Review, before: readonly StoredProblem[], options: { unread?: readonly string[] | undefined, dismissed?: ReadonlySet<string> } = {}): Review {
   if (!review.findings)
     return review
-  const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(unread ? { unread } : {}) })
-  return { ...review, findings: open.map(({ id: _id, unconfirmed: _unconfirmed, ...finding }) => finding) }
+  const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed })
+  return { ...review, findings: open }
 }
 
 /** Asks the reviewer about each earlier problem. The answers come back in `priorChecks`. */

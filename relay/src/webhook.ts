@@ -33,6 +33,7 @@ import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '.
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
+import { readRenames } from '../../src/publisher/earlier.ts'
 import {
   publishComment,
   publishCreateIssue,
@@ -2183,6 +2184,7 @@ export async function publishWebhookJobOutputs(options: {
   ]
 
   const publisherOptions: SafePublisherOptions = {
+    renames: readRenames(options.record.changedFiles, undefined),
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],
     appAuth: options.appAuth,

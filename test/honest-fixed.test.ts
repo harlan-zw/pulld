@@ -2,11 +2,14 @@ import type { ActionWebSocket } from '../src/action.ts'
 import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
+import { formatProblemMarker } from '../src/core/result.ts'
 import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
-import { recallProblems } from '../src/publisher/earlier.ts'
+import { readRenames, recallProblems } from '../src/publisher/earlier.ts'
+import { readReviewAnswer } from '../src/review-answer.ts'
 import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
 
 const repository = 'acme/app'
 const base = { ref: 'main', sha: 'b'.repeat(40) }
@@ -47,8 +50,9 @@ class Socket implements ActionWebSocket {
 function pullRequest() {
   const comments: { id: number, body: string, user: { login: string } }[] = []
   const threads: { id: string, isResolved: boolean, comment: { id: number, body: string, path: string, line: number } }[] = []
+  const diff = { text: `diff --git a/src/login.ts b/src/login.ts\n--- a/src/login.ts\n+++ b/src/login.ts\n${patch}\n` }
   const prompts: string[] = []
-  const jobs: { metadata?: { prContext?: { priorFindings?: { fingerprint: string }[] } } }[] = []
+  const jobs: { metadata?: { prContext?: { priorFindings?: { fingerprint: string, line?: number }[] } } }[] = []
   const written: string[] = []
   let push = 0
 
@@ -91,7 +95,7 @@ function pullRequest() {
         const method = init?.method ?? 'GET'
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
         if (readsAll && path.startsWith('/compare/'))
-          return new Response(`diff --git a/src/login.ts b/src/login.ts\n--- a/src/login.ts\n+++ b/src/login.ts\n${patch}\n`)
+          return new Response(diff.text)
         if (path === '/v1/jobs') {
           prompts.push(body.prompt)
           jobs.push(body)
@@ -139,7 +143,7 @@ function pullRequest() {
       throw new Error(result.error.message)
     return { result: readReviewResult(comments[0]!.body)?.result, comment: comments[0]!.body, threads }
   }
-  return { review, prompts, jobs, written, comments, threads }
+  return { review, prompts, jobs, written, comments, threads, diff }
 }
 
 describe('an earlier problem after a new push', () => {
@@ -365,6 +369,29 @@ describe('an earlier problem after a new push', () => {
     expect(comment).toContain('- Not checked on this commit · The token is written to the log')
   })
 
+  it.each<[string, unknown, PriorCheck[] | undefined]>([
+    ['has a field that we do not know', [{ id, answer: 'gone', why: 'The log call is gone.' }], [{ id, answer: 'gone' }]],
+    ['is another word', [{ id, answer: 'probably gone' }, { id: 'b'.repeat(64), answer: 'gone' }], [{ id: 'b'.repeat(64), answer: 'gone' }]],
+    ['is not a list', 'all gone', undefined],
+  ])('keeps the review when an answer about an earlier problem %s', (_name, priorChecks, kept) => {
+    const review = { type: 'post_review', prNumber: 5, event: 'COMMENT', body: '', comments: [], findings: [note] }
+    const answer = readReviewAnswer(`\`\`\`json pulld-proposals\n${JSON.stringify({ proposals: [{ ...review, priorChecks }] })}\n\`\`\``)
+    expect(answer?.reviews).toMatchObject([{ findings: [{ summary: note.summary }] }])
+    expect(answer!.reviews[0]!.priorChecks).toEqual(kept)
+  })
+
+  it.each([
+    ['closed on silence', 'The token is written to the log', '🟢 **Fixed in [`e822923`](https://github.com/o/r/commit/e822923)**\n\n~~The token is written to the log~~ · `high · 95%`'],
+    ['left open, with stars in its title', 'The glob `src/**/*.ts` skips tests', '🟠 **The glob `src/**/*.ts` skips tests** · `high · 95%` · blocks merge'],
+    ['wrote in a way that we do not know', 'An earlier problem in src/login.ts', 'login() logs it.'],
+  ])('names the problem in a thread that release 0.26.0 %s', (_name, summary, words) => {
+    const body = `<!-- pulld:finding:${id} -->\n<!-- pulld:reviewed-sha:${'a'.repeat(40)} -->\n${words}\n\nlogin() logs it.`
+    const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+    const { problems } = recallProblems({ review: undefined, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
+    expect(problems).toMatchObject([{ id, summary, severity: 'high' }])
+    expect(problems[0]!.state).not.toBe('fixed')
+  })
+
   it.each<[string, PriorCheck[] | undefined, PriorCheck[]]>([
     ['the first pass says gone', [{ id, answer: 'gone' }], [{ id, answer: 'still there' }]],
     ['the first pass is silent', undefined, [{ id, answer: 'still there' }]],
@@ -398,6 +425,82 @@ describe('an earlier problem after a new push', () => {
     expect(comment).not.toMatch(/\bfixed\b/i)
   })
 
+  describe('two blockers with one title in one file', () => {
+    const first = { ...blocker, summary: 'The promise is not awaited', line: 42 }
+    const second = { ...first, line: 300 }
+    const ids = (comment: string) => readReviewResult(comment)!.problems.map(problem => [problem.line, problem.id, problem.state] as const)
+
+    it('keeps the second when the first is repaired', async () => {
+      const pr = pullRequest()
+      const known = ids((await pr.review([first, second])).comment)
+      expect(new Set(known.map(([, problem]) => problem)).size).toBe(2)
+      // The first one keeps the id that every release so far gives it.
+      expect(known).toContainEqual([42, findingFingerprint(first), 'open'])
+      const { result, comment } = await pr.review([], [{ id: findingFingerprint(first), answer: 'gone' }])
+      expect(result).toBe('blocked')
+      expect(ids(comment)).toContainEqual([300, known.find(([line]) => line === 300)![1], 'open'])
+      expect(comment.match(/^- Fixed · The promise is not awaited$/gm)).toHaveLength(1)
+      // The next review is asked about both places.
+      expect(pr.jobs[1]?.metadata?.prContext?.priorFindings?.map(finding => finding.line)).toEqual([42, 300])
+    })
+
+    it.each<[string, PriorCheck[] | undefined]>([
+      ['is still there', [{ id: findingFingerprint(first), answer: 'still there' }]],
+      ['is not answered', []],
+    ])('does not hide an old one that %s behind a new one far away', async (_name, checks) => {
+      const pr = pullRequest()
+      await pr.review([first])
+      const { comment } = await pr.review([second], checks)
+      expect(ids(comment).map(([line]) => line).sort()).toEqual([300, 42])
+      // Later the new one is repaired. The old one is still not checked.
+      const later = ids(comment).find(([line]) => line === 300)![1]
+      expect((await pr.review([], [{ id: later, answer: 'gone' }])).result).toBe('blocked')
+    })
+
+    it('follows one problem that moved when an older reviewer raises it again', async () => {
+      const pr = pullRequest()
+      await pr.review([first], undefined, {})
+      const { comment } = await pr.review([{ ...first, line: 60 }], undefined, {})
+      expect(ids(comment)).toEqual([[60, findingFingerprint(first), 'open']])
+    })
+
+    it('follows one problem when the reviewer says where it is now', async () => {
+      const pr = pullRequest()
+      await pr.review([first])
+      const { comment } = await pr.review([second], [{ id: findingFingerprint(first), answer: 'still there', line: 300 }])
+      expect(ids(comment)).toEqual([[300, findingFingerprint(first), 'open']])
+    })
+
+    it('dismisses only the one that a person dismissed', async () => {
+      const pr = pullRequest()
+      await pr.review([first, second])
+      pr.comments.push({ id: 101, body: `<!-- pulld:dismissed:${findingFingerprint(first)} -->`, user: { login: 'github-actions[bot]' } })
+      const { result, comment } = await pr.review([first, second])
+      expect(result).toBe('blocked')
+      expect(ids(comment).map(([line]) => line)).toEqual([300])
+    })
+  })
+
+  describe('a thread that an older release closed without a check', () => {
+    // 0.26 to 0.28 call silence a fix. Some of them write the hidden state too, but never the commit of a check.
+    it.each([
+      ['0.27.1', ''],
+      ['0.28.1', formatProblemMarker({ id, severity: 'high', confidence: 95, summary: blocker.summary, state: 'fixed' })],
+    ])('is asked about again after a person opened it (%s)', async (_release, marker) => {
+      const pr = pullRequest()
+      await pr.review([blocker])
+      pr.comments[0]!.body = '<!-- pulld:overview:pr-5 -->\n<!-- pulld:reviewed-sha:9999999999999999999999999999999999999999 -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready** · V80'
+      pr.threads[0]!.comment.body = [`<!-- pulld:finding:${id} -->`, marker, '🟢 **Fixed in `1234567`**', '', '~~The token is written to the log~~'].filter(Boolean).join('\n')
+      const silent = await pr.review([])
+      expect(silent.result).toBe('review')
+      expect(silent.threads[0]!.isResolved).toBe(false)
+      expect(pr.jobs[1]?.metadata?.prContext?.priorFindings?.[0]?.fingerprint).toBe(id)
+      const checked = await pr.review([], [{ id, answer: 'gone' }])
+      expect(checked.result).toBe('ready')
+      expect(checked.threads[0]).toMatchObject({ isResolved: true, comment: { body: expect.stringContaining('Fixed in [`3333333`]') } })
+    })
+  })
+
   describe('when our comment lost its memory', () => {
     const failedOldRun = '<!-- pulld:overview:pr-5 -->\n🔴 **Review incomplete** · Check the job log. Re-run the workflow.\n\n<sub>Previous: Blocked · 1 issue to fix before merge · V69</sub>'
 
@@ -425,7 +528,19 @@ describe('an earlier problem after a new push', () => {
       pr.comments[0]!.body = failedOldRun
       const { result, comment } = await pr.review([])
       expect(result).toBe('review')
-      expect(comment).toContain('1 problem of an earlier review is no longer in this comment, so nobody checked it again.')
+      expect(comment).toContain('1 problem of an earlier review is no longer in this comment, so nobody checked it again. If it is repaired, delete this comment and start a new review.')
+      // Found again, it is a known problem. Its own check decides from then on.
+      expect((await pr.review([{ ...blocker, path: 'src/other.ts' }])).comment).not.toContain('no longer in this comment')
+      expect((await pr.review([], [{ id: findingFingerprint({ ...blocker, path: 'src/other.ts' }), answer: 'gone' }])).result).toBe('ready')
+    })
+
+    it('starts again when a person deletes the comment, as it says', async () => {
+      const pr = pullRequest()
+      await pr.review([{ ...blocker, path: 'src/other.ts' }])
+      pr.comments[0]!.body = failedOldRun
+      expect((await pr.review([])).result).toBe('review')
+      pr.comments.splice(0)
+      expect((await pr.review([])).result).toBe('ready')
     })
   })
 
@@ -441,11 +556,37 @@ describe('an earlier problem after a new push', () => {
     expect(comment).toContain('**The token is written to the log**')
   })
 
+  it('shows one problem once after its file got a new name, and one repair later', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    pr.diff.text = `diff --git a/src/login.ts b/src/auth.ts\nsimilarity index 90%\nrename from src/login.ts\nrename to src/auth.ts\n--- a/src/login.ts\n+++ b/src/auth.ts\n${patch}\n`
+    for (const raised of [[{ ...blocker, path: 'src/auth.ts' }], []]) {
+      const { comment } = await pr.review(raised, [{ id, answer: 'still there' }])
+      expect(readReviewResult(comment)).toMatchObject({ result: 'blocked', problems: [{ id, path: 'src/auth.ts' }] })
+      expect(readReviewResult(comment)?.problems).toHaveLength(1)
+      expect(comment).toContain('1 issue to fix before merge')
+      // A link to the old name would open nothing.
+      expect(comment).not.toMatch(/blob\/\w+\/src\/login/)
+    }
+    const { comment } = await pr.review([], [{ id, answer: 'gone' }])
+    expect(comment.match(/^- Fixed · /gm)).toHaveLength(1)
+  })
+
+  it('gives an unchecked blocker a neutral check that says so', async () => {
+    const seen = await reviewPullRequest({ jobs: [reviewed([])], earlier: { commit: '1'.repeat(40), blocks: true } })
+    expect(seen).toMatchObject({ check: 'neutral', jobFails: false, labels: ['pulld:needs-review'] })
+    expect(seen.checkText).toMatch(/^Earlier problem not checked\nThis review found no new blocking problem\. It did not check an earlier one/)
+    // The same change without an earlier blocker is green, so the setup can be green.
+    expect(await reviewPullRequest({ jobs: [reviewed([])], earlier: { commit: '1'.repeat(40), blocks: false } })).toMatchObject({ check: 'success' })
+  })
+
   it('knows a problem in a file that got a new name', () => {
     const review = { result: 'blocked' as const, problems: [{ id, ...blocker, state: 'open' as const }] }
     const diffText = 'diff --git a/src/login.ts b/src/auth/login.ts\nsimilarity index 98%\nrename from src/login.ts\nrename to src/auth/login.ts\n'
-    const { problems } = recallProblems({ review, threads: [], trustOptions: {}, diffText })
+    const { problems } = recallProblems({ review, threads: [], trustOptions: {}, renames: readRenames(undefined, diffText) })
     expect(problems).toMatchObject([{ id, path: 'src/auth/login.ts' }])
+    // With many edits, Git shows a deleted file and a new one. GitHub still knows the old name.
+    expect([...readRenames([{ path: 'src/auth/login.ts', previousFilename: 'src/login.ts' }], '')]).toEqual([...readRenames(undefined, diffText)])
     const { open, closed } = settleProblems({ before: problems, raised: [{ ...blocker, path: 'src/auth/login.ts' }], checks: [{ id, answer: 'gone' }] })
     expect(open).toMatchObject([{ id, path: 'src/auth/login.ts' }])
     expect(closed).toEqual([])
@@ -481,7 +622,7 @@ describe('an earlier problem after a new push', () => {
       await pr.review(findings)
       const second = await pr.review([], allGone(findings))
       expect(second.result).toBe('review')
-      expect(second.comment).toMatch(/^\d+ problems of an earlier review are no longer in this comment, so nobody checked them again\.$/m)
+      expect(second.comment).toMatch(/^\d+ problems of an earlier review are no longer in this comment, so nobody checked them again\. If they are repaired, delete this comment and start a new review\.$/m)
       // It does not forget them on the next push either.
       expect((await pr.review([])).result).toBe('review')
     })

@@ -181,6 +181,8 @@ export interface PriorCheck {
 }
 
 export interface ReviewFindingProposal {
+  /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
+  id?: string
   summary: string
   proof: string
   fix?: string
@@ -601,6 +603,11 @@ export type RelayToClientFrame
 
 function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
+}
+
+/** An odd answer counts as no answer, and no answer never says "fixed". It must not cost the review. */
+export function parsePriorChecks(raw: unknown): PriorCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) : undefined
 }
 
 function parsePriorCheck(raw: unknown): PriorCheck | undefined {
@@ -1228,6 +1235,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         }
       }
 
+      const priorChecks = parsePriorChecks(raw.priorChecks)
       return ok({
         type: 'post_review',
         prNumber: raw.prNumber,
@@ -1241,8 +1249,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
-        // A malformed answer counts as no answer. It must not cost the review.
-        ...(Array.isArray(raw.priorChecks) ? { priorChecks: raw.priorChecks.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
+        ...(priorChecks !== undefined ? { priorChecks } : {}),
       })
     }
     case 'set_labels': {
