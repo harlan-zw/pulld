@@ -220,9 +220,10 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
 
   it('cannot list your other programs', async () => {
     const { run } = await startJob()
-    const list = ['-n', 'kern.proc.all']
-    expect(outside('/usr/sbin/sysctl', list).status).toBe(0)
-    expect(run('/usr/sbin/sysctl', list).status).not.toBe(0)
+    // sysctl({ CTL_KERN, KERN_PROC, KERN_PROC_ALL }) returns every program on the machine.
+    const list = ['-e', '$m=pack("i3",1,14,0);$n=4194304;$l=pack("Q",$n);$b="\\0"x$n;syscall(202,$m,3,$b,$l,0,0)==0 or die "refused: $!\\n";print "listed"']
+    expect(outside('/usr/bin/perl', list).stdout).toBe('listed')
+    expect(run('/usr/bin/perl', list)).toMatchObject({ stdout: '', stderr: expect.stringContaining('refused') })
   })
 
   it('cannot open another terminal, where you type', async () => {
