@@ -1,13 +1,8 @@
 {
   "name": "pulldemon",
   "type": "module",
-<<<<<<< HEAD
-  "version": "0.27.1",
-  "description": "Open source AI code review for GitHub pull requests, on your own machine. A self-hosted alternative to CodeRabbit and Greptile.",
-=======
   "version": "0.28.0",
-  "description": "Review local changes and GitHub pull requests with Pulldemon and your own agent provider.",
->>>>>>> feat/site-docs
+  "description": "Open source AI code review for GitHub pull requests, on your own machine. A self-hosted alternative to CodeRabbit and Greptile.",
   "homepage": "https://pulld.dev",
   "keywords": [
     "ai-code-review",
