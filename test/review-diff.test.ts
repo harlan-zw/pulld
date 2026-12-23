@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { capturePullRequestDiffText } from '../src/action/state.ts'
-import { fitReviewDiff, readingOrder } from '../src/review-diff.ts'
+import { capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
+import { fitReviewDiff, leaveOutBuiltFiles, readingOrder } from '../src/review-diff.ts'
 
 const tempDirs: string[] = []
 
@@ -107,8 +107,48 @@ describe('capturing the diff of a pull request', () => {
     git('init', '-b', 'main')
     const baseSha = await commit({ 'src/app.ts': 'export const a = 1\n', ...base })
     const headSha = await commit(head)
-    return (ignorePaths?: string[]) => capturePullRequestDiffText(repo, 'main', { baseSha, headSha, ...(ignorePaths ? { ignorePaths } : {}) })
+    const options = (ignorePaths?: string[]) => ({ headSha, ...(ignorePaths ? { ignorePaths } : {}) })
+    return Object.assign(
+      (ignorePaths?: string[]) => capturePullRequestDiffText(repo, 'main', { baseSha, ...options(ignorePaths) }),
+      { sinceBase: (ignorePaths?: string[]) => computeIncrementalReviewDiff(repo, baseSha, options(ignorePaths)) },
+    )
   }
+
+  it('names a built file that it leaves out, also when nothing else changed', async () => {
+    const mixed = await pullRequest({ 'dist/action.mjs': 'old\n' }, { 'dist/action.mjs': 'BACKDOOR\n', 'src/app.ts': 'export const a = 2\n' })
+    const captured = await mixed()
+    expect(captured).toMatchObject({ truncated: false, omittedFiles: [], skippedFiles: ['dist/action.mjs'] })
+    expect(captured?.diff).toContain('+export const a = 2')
+    expect(captured?.diff).not.toContain('BACKDOOR')
+
+    const only = await pullRequest({ 'dist/action.mjs': 'old\n' }, { 'dist/action.mjs': 'BACKDOOR\n' })
+    expect(await only()).toMatchObject({ diff: '', truncated: false, omittedFiles: [], skippedFiles: ['dist/action.mjs'], files: ['dist/action.mjs'] })
+  })
+
+  it('reads a source file that a pull request renames to a built file', async () => {
+    const source = Array.from({ length: 20 }, (_, i) => `export const a${i} = ${i}`).join('\n')
+    const moved = `diff --git a/src/a.ts b/dist/action.mjs\nsimilarity index 95%\nrename from src/a.ts\nrename to dist/action.mjs\n--- a/src/a.ts\n+++ b/dist/action.mjs\n@@ -1 +1 @@\n-${source.slice(0, 10)}\n+BACKDOOR\n`
+    expect(leaveOutBuiltFiles(moved)).toEqual({ diff: moved, skippedFiles: [] })
+  })
+
+  it('reuses a result only after a push of ignored data files, and names them', async () => {
+    const push = await pullRequest({}, { 'generated/schema.json': '{}\n' })
+    expect(await push.sinceBase(['generated/**'])).toEqual({ _tag: 'NoReviewableChanges', skippedFiles: ['generated/schema.json'] })
+    expect(await push.sinceBase()).toMatchObject({ _tag: 'Diff', skippedFiles: [] })
+  })
+
+  it.each(['dist/index.js', 'dist/data.json', 'pnpm-lock.yaml', 'generated/package-lock.json', 'generated/client.ts', 'generated/run', 'generated/package.json', 'generated/tsconfig.build.json', 'generated/.eslintrc.json', 'generated/a.test.ts.snap', 'generated/deploy.yml'])('reviews a push of %s, because it can run code', async (path) => {
+    const push = await pullRequest({}, { [path]: 'CHANGED\n' })
+    const since = await push.sinceBase(['generated/**', 'dist/**', '**/*.yaml'])
+    expect(since).toMatchObject({ _tag: 'Diff', diff: expect.stringContaining('CHANGED') })
+  })
+
+  it('never reuses a result after a push of a built file', async () => {
+    const only = await pullRequest({}, { 'dist/action.mjs': 'CHANGED\n' })
+    expect(await only.sinceBase(['dist/**'])).toEqual({ _tag: 'Unavailable' })
+    const mixed = await pullRequest({}, { 'dist/action.mjs': 'CHANGED\n', 'README.md': 'hi\n' })
+    expect(await mixed.sinceBase(['dist/**'])).toMatchObject({ _tag: 'Diff', builtFiles: ['dist/action.mjs'], diff: expect.not.stringContaining('CHANGED') })
+  })
 
   it('gives the reviewer a small change beside a 270 KB lockfile, and names the lockfile', async () => {
     const capture = await pullRequest({ 'pnpm-lock.yaml': 'lockfileVersion: 9\n' }, { 'pnpm-lock.yaml': big, 'src/app.ts': 'export const a = BUG\n' })
@@ -121,7 +161,8 @@ describe('capturing the diff of a pull request', () => {
     const large = `// ${'z'.repeat(150_000)}\n`
     const files = { 'api/schema.ts': large, 'src/z.ts': large }
     const marked = await pullRequest({ '.gitattributes': 'api/schema.ts linguist-generated\n' }, files)
-    expect((await marked())?.omittedFiles).toEqual(['api/schema.ts'])
+    // A caller can cut the diff again, so it needs the marks too.
+    expect(await marked()).toMatchObject({ omittedFiles: ['api/schema.ts'], generatedFiles: ['api/schema.ts'] })
     const plain = await pullRequest({}, files)
     expect((await plain())?.omittedFiles).toEqual(['src/z.ts'])
     expect((await plain(['api/**']))?.omittedFiles).toEqual(['api/schema.ts'])
