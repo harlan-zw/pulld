@@ -16,6 +16,8 @@ export interface WatchCommandOptions {
   /** Empty means "the same as last time". */
   repositories: string[]
   dailyLimit?: number
+  /** The last day of a trial. */
+  until?: string
   json: boolean
   env: NodeJS.ProcessEnv
   cwd: string
@@ -45,14 +47,15 @@ export function runProgram(command: string, args: readonly string[], options: On
 }
 
 /** The settings from the command line. Without repos, the settings of the last time. */
-export function readRequestedSettings({ repositories, dailyLimit, env }: WatchCommandOptions): Result<WatchSettings, TaskFailure> {
+export function readRequestedSettings({ repositories, dailyLimit, until, env }: WatchCommandOptions): Result<WatchSettings, TaskFailure> {
+  const changes = { ...(dailyLimit !== undefined ? { dailyLimit } : {}), ...(until !== undefined ? { until } : {}) }
   if (repositories.length > 0)
-    return ok({ repositories, dailyLimit: dailyLimit ?? DEFAULT_DAILY_LIMIT })
+    return ok({ repositories, dailyLimit: DEFAULT_DAILY_LIMIT, ...changes })
   const saved = readWatchSettings(watchPaths(env).settings)
   if (saved._tag === 'Err')
     return saved
   return saved.value
-    ? ok({ ...saved.value, ...(dailyLimit !== undefined ? { dailyLimit } : {}) })
+    ? ok({ ...saved.value, ...changes })
     : err({ _tag: 'Configuration', message: 'Name the repos to watch, for example: npx pulldemon watch owner/repo' })
 }
 

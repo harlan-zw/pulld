@@ -12,11 +12,13 @@ import { readAccountId } from './trust-facts.ts'
 import { err, ok } from './types.ts'
 import { createPullRequestPoller } from './watch/github.ts'
 import { runWatch } from './watch/loop.ts'
+import { isWatchServiceInstalled } from './watch/service.ts'
 import { readWatchSettings, watchPaths, writeWatchSettings } from './watch/settings.ts'
 import { createReadyCheck, explainNotReady, readRequestedSettings, runProgram } from './watch/setup.ts'
 import { createWatchState, readWatchState, resumeWatchState, writeWatchState } from './watch/state.ts'
 import { createOwnerReader, createReviewSteps } from './watch/steps.ts'
 import { AI_RULE, formatWatchEvent } from './watch/text.ts'
+import { formatDay, formatTrialEnd, trialEndsAt } from './watch/trial.ts'
 
 function openState(path: string, settings: WatchSettings, now: number): { state: WatchState, notice?: string } {
   const saved = readWatchState(path)
@@ -53,7 +55,13 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
   const settings = readRequestedSettings(options)
   if (settings._tag === 'Err')
     return settings
-  const { repositories, dailyLimit } = settings.value
+  const { repositories, dailyLimit, until } = settings.value
+  const installed = isWatchServiceInstalled({ env, ...(options.platform ? { platform: options.platform } : {}) })
+  const trialEnd = until === undefined ? undefined : { at: trialEndsAt(until), text: formatTrialEnd({ until, repositories, installed }) }
+  if (trialEnd && Date.now() >= trialEnd.at) {
+    stdout(json ? `${JSON.stringify({ time: new Date().toISOString(), _tag: 'Ended' })}\n` : trialEnd.text)
+    return ok(undefined)
+  }
 
   const profilePath = localProfilePath(env)
   const profile = await loadDaemonProfile(profilePath)
@@ -91,7 +99,7 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
     }
     if (opened.notice)
       print(`${opened.notice}\n\n`)
-    print(`Watching ${repositories.join(', ')} for your pull requests.\nReviews run on this machine, so they arrive only while it is on.\n${AI_RULE}\nAt most ${dailyLimit} reviews a day. They never block a merge. Press Ctrl+C to stop.\n\n`)
+    print(`Watching ${repositories.join(', ')} for your pull requests.\nReviews run on this machine, so they arrive only while it is on.\n${AI_RULE}\nAt most ${dailyLimit} reviews a day. They never block a merge. Press Ctrl+C to stop.\n${until === undefined ? '' : `The trial ends after ${formatDay(until)}.\n`}\n`)
 
     // A stop ends each `gh` call too. A half-sent comment is safe to send again at the next start.
     const exec: OnboardExecFn = options.exec ?? ((command, args, execOptions) => runProgram(command, args, { ...execOptions, signal: stop.signal }))
@@ -107,7 +115,7 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
       },
     })
     const pollers = new Map(repositories.map(repository => [repository, createPullRequestPoller({ exec, repository, readOwner })]))
-    await runWatch({
+    const end = await runWatch({
       state: watched,
       save: next => writeWatchState(paths.state, next),
       poll: repository => pollers.get(repository)!(),
@@ -124,10 +132,11 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
           ...(options.exec ? { exec: options.exec } : {}),
         }),
       }),
+      ...(trialEnd ? { until: trialEnd.at } : {}),
       signal: stop.signal,
       onEvent: event => stdout(json ? `${JSON.stringify({ time: new Date().toISOString(), ...event })}\n` : formatWatchEvent(event, watched, Date.now())),
     })
-    print('\nStopped. New commits wait until you start Pulldemon again.\n')
+    print(end._tag === 'Ended' ? `\n${trialEnd!.text}` : '\nStopped. New commits wait until you start Pulldemon again.\n')
     return ok(undefined)
   }
   finally {
@@ -136,22 +145,30 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
   }
 }
 
+export interface WatchReport {
+  live: boolean
+  state: WatchState
+  /** The last day of a trial. */
+  until?: string
+}
+
 /** Asks the running watcher, or reads what the last one left. Undefined means that nobody ever watched here. */
-export async function readWatch(env: NodeJS.ProcessEnv): Promise<Result<{ live: boolean, state: WatchState } | undefined, TaskFailure>> {
+export async function readWatch(env: NodeJS.ProcessEnv): Promise<Result<WatchReport | undefined, TaskFailure>> {
   const paths = watchPaths(env)
   const answer = await requestControl({ path: paths.socket, command: 'status', args: {}, timeoutMs: 5000 })
-  if (answer?._tag === 'Ok')
-    return ok({ live: true, state: answer.value as unknown as WatchState })
   if (answer?._tag === 'Err')
     return answer
+  const settings = readWatchSettings(paths.settings)
+  if (settings._tag === 'Err')
+    return settings
+  const trial = settings.value?.until === undefined ? {} : { until: settings.value.until }
+  if (answer)
+    return ok({ live: true, state: answer.value as unknown as WatchState, ...trial })
   const saved = readWatchState(paths.state)
   if (saved._tag === 'Err')
     return saved
   if (saved.value)
-    return ok({ live: false, state: saved.value })
+    return ok({ live: false, state: saved.value, ...trial })
   // Set up, but it never ran. That is worth saying.
-  const settings = readWatchSettings(paths.settings)
-  if (settings._tag === 'Err')
-    return settings
-  return ok(settings.value ? { live: false, state: createWatchState(settings.value.repositories, settings.value.dailyLimit, Date.now()) } : undefined)
+  return ok(settings.value ? { live: false, state: createWatchState(settings.value.repositories, settings.value.dailyLimit, Date.now()), ...trial } : undefined)
 }

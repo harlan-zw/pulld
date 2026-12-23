@@ -1482,7 +1482,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       const localStatus = localRes !== null ? (localRes.value as unknown as DaemonControlStatus) : null
       if (watch.value && !localStatus) {
-        stdout(command.json ? `${JSON.stringify({ watch: watch.value })}\n` : formatWatchStatus(watch.value.state, { ...watchView, live: watch.value.live }))
+        stdout(command.json ? `${JSON.stringify({ watch: watch.value })}\n` : formatWatchStatus(watch.value.state, { ...watchView, live: watch.value.live, ...(watch.value.until !== undefined ? { until: watch.value.until } : {}) }))
         return 0
       }
       if (command.reviewBudget !== undefined && !localStatus?.reviewBudget)
@@ -1551,7 +1551,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
 
       if (watch.value)
-        stdout(`${formatWatchStatus(watch.value.state, { ...watchView, live: watch.value.live })}\n`)
+        stdout(`${formatWatchStatus(watch.value.state, { ...watchView, live: watch.value.live, ...(watch.value.until !== undefined ? { until: watch.value.until } : {}) })}\n`)
       stdout(formatDaemonStatusCard(localStatus, relayInfo))
       return 0
     }
