@@ -970,11 +970,15 @@ async function describeLeftOutWork(execFn: OnboardExecFn, cwd: string, readsEdit
       return 'Not reviewed: your uncommitted edits. Commit them to include them.'
   }
   const listed = await safeExec(execFn, 'git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd })
-  const files = listed._tag === 'Ok' && listed.value.exitCode === 0 ? listed.value.stdout.split('\0').filter(Boolean).length : 0
+  // Git lists another checkout inside this folder with a slash at the end. A secret does not belong in Git.
+  const files = listed._tag === 'Ok' && listed.value.exitCode === 0
+    ? listed.value.stdout.split('\0').filter(path => path && !path.endsWith('/') && !isSensitiveCredentialPath(path)).length
+    : 0
   if (files === 0)
     return
   const them = files === 1 ? 'it' : 'them'
-  return `Not reviewed: ${plural(files, 'new file')}. ${readsEdits ? `Run git add to include ${them}` : `Commit ${them} first`}.`
+  const count = listed._tag === 'Ok' && isOutputTruncated(listed.value) ? 'many new files' : plural(files, 'new file')
+  return `Not reviewed: ${count}. ${readsEdits ? `Run git add to include ${them}` : `Commit ${them} first`}.`
 }
 
 async function fetchPrCiStatusViaGh(
@@ -1451,20 +1455,22 @@ function describeCleanReview(result: LocalReviewResult): string[] {
   if (result.verdict === 'blocked' || result.verdict === 'dismiss' || result.partial)
     return []
   const possible = findings.filter(isGrave).length
-  const notes = findings.filter(finding => isShown(finding) && !isGrave(finding)).length
+  const listed = findings.filter(finding => isShown(finding) && !isGrave(finding))
+  const notes = listed.length
   const hidden = findings.length - possible - notes
   const checks = describeChecks(result)
-  const claims = possible === 0 && !result.summary
-  const leftOut = reading.leftOutSmaller && !reading.inPart && hidden === 0
+  const leftOut = reading.leftOutSmaller && hidden === 0
+  const claims = possible === 0 && (leftOut || !result.summary)
   const failed = claims && checks === 'A check failed.'
-  const found = hidden > 0 ? 'No problems to fix' : leftOut ? 'No important problems found' : 'No problems found'
+  const isOld = notes > 0 && listed.every(finding => finding.scope === 'existing')
+  const found = hidden > 0 ? 'No problems to fix' : `No ${leftOut ? 'important ' : isOld ? 'new ' : ''}problems found`
   return [
     [
       possible > 0
         ? `Please check ${plural(possible, 'possible problem')}.`
         : claims
           ? `${found}${reading.inPart ? ' in the part reviewed' : ''}${failed ? ', but a check failed' : ''}.`
-          : 'The reviewer listed no problems. Please read its words below.',
+          : findings.length > 0 ? 'No problems to fix. Please read the reviewer\'s words below.' : 'The reviewer listed no problems. Please read its words below.',
       claims && leftOut && 'Claude left out smaller ones.',
       possible === 0 && notes > 0 && `${plural(notes, 'optional note')}.`,
       hidden > 0 && `${hidden} small or unsure ${hidden === 1 ? 'one is' : 'ones are'} in --json.`,
@@ -1534,7 +1540,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   if (result.updateHint)
     lines.push(result.updateHint)
 
-  if (result.summary)
+  // The first line says it already.
+  const isSaid = clean.length > 0 && result.reading?.leftOutSmaller
+  if (result.summary && !isSaid)
     lines.push('', result.summary)
 
   const label = (finding: ReviewFindingProposal): string => result.ownReview ? '' : `[${finding.severity} ${sanitizeConfidence(finding.confidence)}%] `
@@ -2905,7 +2913,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(checkSucceeded ? {} : { noCheckSucceeded: true }),
       ...(leftOut ? { leftOut } : {}),
     },
-    summary: leftOutSmaller ? '' : summaryNote,
+    summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
     easeFloor: effectiveFloor.easeFloor,

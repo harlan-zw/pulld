@@ -75,6 +75,34 @@ describe('a local review that found nothing to fix', () => {
     const { out } = await reviewEdit([], { words: LEFT_OUT_SENTENCE })
     expect(out).toMatch(/^No important problems found\. Claude left out smaller ones\.\n/)
     expect(out.match(/smaller ones/g)).toHaveLength(1)
+    // Another program reads --json, and only the summary tells it.
+    expect(JSON.parse((await reviewEdit([], { words: LEFT_OUT_SENTENCE, args: ['--json'] })).out).summary).toBe(LEFT_OUT_SENTENCE)
+  })
+
+  it('says it also when a part was not read', async () => {
+    const { out } = await reviewEdit([], { words: LEFT_OUT_SENTENCE, prepare: cwd => writeFile(join(cwd, 'new.ts'), 'export {}\n') })
+    expect(out).toMatch(/^No important problems found in the part reviewed\. Claude left out smaller ones\.\nNot reviewed: 1 new file\./)
+    expect(out.match(/smaller ones/g)).toHaveLength(1)
+  })
+
+  it('says that a listed problem was there, and points at the words too', async () => {
+    const low = { ...note, severity: 'low' as const }
+    expect((await reviewEdit([low, low], { words: 'I could not open a.ts.' })).out).toMatch(/^No problems to fix\. Please read the reviewer's words below\. 2 small or unsure ones are in --json\.\n/)
+    expect((await reviewEdit([note], { words: 'I could not open a.ts.' })).out).toMatch(/^No problems to fix\. Please read the reviewer's words below\. 1 optional note\.\n/)
+  })
+
+  it('calls only a new problem new', async () => {
+    expect((await reviewEdit([{ ...note, scope: 'existing' }])).out).toMatch(/^No new problems found\. 1 optional note\.\n/)
+    expect((await reviewEdit([{ ...note, scope: 'existing' }, note])).out).toMatch(/^No problems found\. 2 optional notes\.\n/)
+  })
+
+  it('never tells a person to add a secret or another checkout to Git', async () => {
+    const { out } = await reviewEdit([], { prepare: async (cwd, git) => {
+      await writeFile(join(cwd, '.env'), 'KEY=1\n')
+      await git('worktree', 'add', '-q', '-b', 'other', join(cwd, '.worktrees/other'))
+    } })
+    expect(out).toMatch(/^No problems found\.\n/)
+    expect(out).not.toMatch(/git add|Not reviewed/)
   })
 
   it.each(['The new query is open to SQL injection.', 'I could not open a.ts.'])('points at the words of the reviewer when it wrote some: %s', async (words) => {
