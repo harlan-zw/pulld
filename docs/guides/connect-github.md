@@ -6,7 +6,7 @@ Get a review on every pull request, posted by GitHub Actions and written by the 
 
 For automatic reviews, use a public repository you own personally.
 Run these commands from its checkout with the same provider settings as your local review.
-For private or organization repositories, [deploy your own relay](../../relay/README.md).
+For private or organization repositories, [run your own relay](self-host.md).
 
 ## 1. Set up your machine
 
@@ -24,7 +24,7 @@ Login saves daemon credentials in `~/.config/pulld/daemon.env` and a snapshot ke
 Keep both files private.
 
 On a fresh setup, `init --mode review-only` writes `~/.config/pulld/profile.yaml` with the patch lane paused.
-If you already have a profile, check its [lane settings](../../README.md#execution-lanes-and-capacity-controls).
+If you already have a profile, check its [lane settings](operations.md#set-lanes-and-capacity).
 Plain `init` now writes only the profile.
 For the full workflow, use `init --with-workflow` instead.
 

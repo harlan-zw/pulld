@@ -65,6 +65,8 @@ export interface TaskFailure {
   _tag: 'Configuration' | 'Authorization' | 'Transient' | 'Capacity' | 'ContentPolicy' | 'Permanent'
   message: string
   retryAt?: string
+  /** The provider itself reported the limit in its own error data. Words in a log prove nothing. */
+  limitConfirmed?: true
   usage?: Usage
   unsafeState?: boolean
 }
