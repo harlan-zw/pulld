@@ -46,6 +46,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
+import { findMacLogin, refreshMacLogin } from './mac-login.ts'
 import { takePartialMark, UNCONFIRMED } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -2171,9 +2172,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (selection._tag === 'Err')
     return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
   const selectedDriver = selection.value
-  const login = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
-    ? findClaudeLogin(env, platform)
-    : undefined
+  const usesClaudeLogin = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
+  const macLogin = usesClaudeLogin && platform === 'darwin' ? findMacLogin(env) : undefined
+  const login = usesClaudeLogin && !macLogin ? findClaudeLogin(env, platform) : undefined
   const loginFile = login?._tag === 'Ok' ? login.value : undefined
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
@@ -2326,6 +2327,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         sandboxBackend: sandbox.value,
         requireSandbox: options.unsafeNoSandbox !== true,
         ...(loginFile ? { loginFile } : {}),
+        ...(macLogin ? { macLogin } : {}),
       })
       if (prepared._tag === 'Err')
         return prepared
@@ -2374,8 +2376,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     }
     const first = await attempt()
-    // Claude on the host can replace the login file during a review. A second mount picks up the new one.
-    const result = loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? await attempt() : first
+    // A token does not change on its own, so trying it again cannot help.
+    const canHaveNewLogin = loginFile !== undefined || macLogin === 'keychain'
+    let result = first
+    if (canHaveNewLogin && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted) {
+      if (macLogin === 'keychain')
+        await refreshMacLogin(env)
+      // Claude on the host can replace the login during a review. A second sandbox picks up the new one.
+      result = await attempt()
+    }
     tracker?.stop()
     if (result._tag === 'Ok')
       return result
@@ -2413,10 +2422,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Authorization' && loginFile) {
+      if (turnResult.error._tag === 'Authorization' && (loginFile || macLogin)) {
         return err({
           _tag: 'Authorization',
-          message: 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
+          message: macLogin === 'token'
+            ? 'The review stopped. Claude did not accept the token in CLAUDE_CODE_OAUTH_TOKEN.\n\nMake a new one and set it, then try again:\n  claude setup-token\n\nNo files changed.'
+            : 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
         })
       }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {

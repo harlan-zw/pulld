@@ -21,6 +21,14 @@ function ask(env: NodeJS.ProcessEnv, question: '--version' | '--help'): Promise<
   return answer.then(({ stdout }) => stdout, () => '')
 }
 
+/** Checks that Claude Code can show us the result of its own review. */
+export async function checkOwnReview(env: NodeJS.ProcessEnv): Promise<Result<void, SetupProblem>> {
+  const help = await ask(env, '--help')
+  return help && !OWN_REVIEW_OPTIONS.every(option => help.includes(option))
+    ? err({ detail: 'Your Claude Code is too old for this review.', command: 'claude update' })
+    : ok(undefined)
+}
+
 /** Checks the installed Claude Code. `login` is the file that the sandbox needs, when there is a sandbox. */
 export async function checkClaude(
   env: NodeJS.ProcessEnv,
@@ -37,12 +45,8 @@ export async function checkClaude(
   const cannotStart = err({ detail: 'Claude Code cannot start. Install it again.', command: 'curl -fsSL https://claude.ai/install.sh | bash' })
   const state = await readClaudeLoginState({ env, ...(timeoutMs !== undefined ? { timeoutMs } : {}) })
   switch (state) {
-    case 'SignedIn': {
-      const help = needsOwnReview ? await ask(env, '--help') : ''
-      return help && !OWN_REVIEW_OPTIONS.every(option => help.includes(option))
-        ? err({ detail: 'Your Claude Code is too old for this review.', command: 'claude update' })
-        : ok(undefined)
-    }
+    case 'SignedIn':
+      return needsOwnReview ? checkOwnReview(env) : ok(undefined)
     case 'SignedOut':
       return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
     case 'CannotStart':
