@@ -50,6 +50,47 @@ describe('first local review', () => {
     })
   })
 
+  describe('with OpenCode and a key', () => {
+    async function check(extraEnv: Record<string, string>, profile = '', bwrapAvailable = true) {
+      const { cwd, env: home } = await fixture()
+      await writeFile(join(cwd, 'opencode'), '#!/bin/sh\necho opencode\n', { mode: 0o755 })
+      const profilePath = join(cwd, 'profile.yaml')
+      await writeFile(profilePath, `driverOrder: [opencode]\n${profile}`)
+      const env = { ...home, OPENAI_API_KEY: 'key', ...extraEnv }
+      const doctor = await runDoctor({ env, profilePath, checkSandbox })
+      const review = await runLocalReview({ cwd, env, profilePath, ...(bwrapAvailable ? { bwrapAvailable } : { unsafeNoSandbox: true }) })
+      return { ok: doctor.ok, driver: doctor.drivers.find(driver => driver.id === 'opencode'), check: doctor.checks.find(c => c.id === 'drivers'), review }
+    }
+
+    it('says in doctor what a review would say, when no model is named', async () => {
+      const { ok, driver, check: drivers, review } = await check({})
+      expect(ok).toBe(false)
+      expect(driver).toMatchObject({ ready: false, detail: expect.stringContaining('PULLD_OPENCODE_MODEL') })
+      expect(drivers).toMatchObject({ status: 'fail', remedy: expect.stringContaining('PULLD_OPENCODE_MODEL') })
+      expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('PULLD_OPENCODE_MODEL') } })
+    })
+
+    it('needs a named model without a sandbox too', async () => {
+      const { review } = await check({ OPENAI_API_KEY: '' }, '', false)
+      expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('PULLD_OPENCODE_MODEL') } })
+    })
+
+    it('says why a model needs its provider', async () => {
+      const { ok, driver } = await check({ PULLD_OPENCODE_MODEL: 'gpt-5.5' })
+      expect(ok).toBe(false)
+      expect(driver?.detail).toContain('several providers can offer the same model')
+    })
+
+    it.each([
+      [{ PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, ''],
+      [{}, 'models:\n  opencode: openai/gpt-5.5\n'],
+    ])('is ready with a named model: %j %j', async (env, profile) => {
+      const { ok, driver } = await check(env as Record<string, string>, profile)
+      expect(driver?.ready).toBe(true)
+      expect(ok).toBe(true)
+    })
+  })
+
   it('selects the configured HTTP model without a profile and keeps it through init', async () => {
     const { cwd, env: home } = await fixture()
     const env = { ...home, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:11434', PULLD_HTTP_MODEL: 'local-model' }

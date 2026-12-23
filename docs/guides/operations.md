@@ -65,7 +65,7 @@ The check stays red, and the comment says why, when:
 - An earlier review found a problem that blocks the merge. The comment keeps that problem and adds a note.
 - `.pulld.yaml` sets `classifierMode: enforce`.
 - Pulldemon cannot read the policy or the earlier review.
-- The provider did not confirm the limit. A crash whose log mentions a limit is not a limit. A daemon from before this release cannot confirm one.
+- The provider did not confirm the limit. A crash whose log mentions a limit is not a limit, and a limit for one minute is not a used-up plan. A daemon from before this release cannot confirm one.
 - Auto-merge may still be on without a person behind it. Pulldemon turns off the auto-merge that it turned on itself.
 
 To block merges until a review finishes, add this job and require it in your branch rules.
