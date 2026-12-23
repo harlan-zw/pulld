@@ -31,7 +31,8 @@ Inspect the `node`, `drivers` and `sandbox` checks. A local review needs no rela
 
 If setup is missing, explain the first remedy and offer a chat preview.
 If the user already requested that fallback, proceed directly.
-Sandboxed Codex and OpenCode need a local provider key. Never request credentials in chat.
+Sandboxed Codex and OpenCode need a local provider key.
+From 0.28.1, OpenCode also needs a model in `PULLD_OPENCODE_MODEL`, such as `openai/gpt-5.5`. Never request credentials in chat.
 
 Identify the selected agent provider. It receives the diff and review context and may charge for usage.
 If the user has not authorized that provider, ask before sending code.

@@ -10,6 +10,7 @@ interface SiteLink {
 export const docLinks: SiteLink[] = [
   { label: 'First review', to: '/docs/first-review/' },
   { label: 'Review a pull request', to: '/docs/review-a-pull-request/' },
+  { label: 'Claude Code plugin', to: '/docs/claude-code-plugin/' },
   { label: 'Limits and failures', to: '/docs/limits-and-failures/' },
   { label: 'Where your code goes', to: '/docs/where-your-code-goes/' },
   { label: 'Remove it completely', to: '/docs/remove/' },
