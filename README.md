@@ -26,17 +26,17 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 
 ## Try it
 
-You need Node.js 24, Linux with Bubblewrap, and [Ollama](https://ollama.com) with a model that you have installed.
-Run this in a Git repository with a change. Use the name of your model.
+You need Node.js 24, Linux with Bubblewrap, and [Claude Code](https://claude.com/claude-code), signed in with your own plan.
+Run this in a Git repository with a change.
 
 ```bash
-export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
-export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 npx pulldemon review
 ```
 
 The result stays in your terminal. Nothing is posted.
-[Run your first review](https://pulld.dev/docs/first-review/) explains each step.
+Pulldemon runs Claude Code on the plan you already pay for. Your plan's limits still apply.
+
+No Claude plan? [Use a model on your own machine](https://pulld.dev/docs/first-review/#use-a-model-on-your-machine).
 
 To review a pull request, sign in to the GitHub CLI. Add `--post` to leave the result as a comment.
 
@@ -48,6 +48,7 @@ npx pulldemon review --pr 123
 
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
+- It uses your Claude login only for your own changes, never for a fork.
 - It cannot review while your machine is off.
 - Macs are not supported yet. On Windows, it needs WSL2.
 

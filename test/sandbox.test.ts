@@ -1487,8 +1487,8 @@ describe('prepareJobSandbox', () => {
   })
 
   it('does not let a base instruction load another file by itself', async () => {
-    const read = await openArchive({ 'AGENTS.md': 'Follow @[style](docs/style.md) and @[a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' }, reviewJob({ instructionsFromBase: true }))
-    expect(read).toEqual({ 'AGENTS.md': 'Follow [style](docs/style.md) and [a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' })
+    const read = await openArchive({ 'AGENTS.md': 'Follow @[style](docs/style.md), @@[style](docs/style.md) and @[a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' }, reviewJob({ instructionsFromBase: true }))
+    expect(read).toEqual({ 'AGENTS.md': 'Follow [style](docs/style.md), [style](docs/style.md) and [a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' })
   })
 
   it('gives a webhook review no instruction file of the pull request', async () => {
