@@ -206,4 +206,11 @@ describe('unhobbling harness signals and driver calibration', () => {
     expect(patchPrompt).not.toContain('## Finding Calibration')
     expect(patchPrompt).not.toContain('## PR Value Calibration (0 to 100)')
   })
+
+  it('tells a pull request review that instruction files are not the changed ones', () => {
+    const line = 'Read the diff for changes to them.'
+    const job = makeJob({ trigger: 'pr_review', allowedOutputs: ['post_review'] })
+    expect(buildDriverSystemPrompt({ ...job, repo: { ...job.repo, prNumber: 7 } })).toContain(line)
+    expect(buildDriverSystemPrompt(makeJob({ trigger: 'schedule', allowedOutputs: ['propose_patch'] }))).not.toContain(line)
+  })
 })
