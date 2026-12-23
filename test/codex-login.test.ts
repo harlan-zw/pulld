@@ -1,12 +1,15 @@
-import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import type { JobSpec } from '../src/protocol.ts'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { createCodexDriver } from '../src/drivers/codex.ts'
 import { runDoctor, runLocalReview } from '../src/index.ts'
 
 const canRunBwrap = spawnSync('bwrap', ['--unshare-net', '--ro-bind', '/', '/', 'true']).status === 0
@@ -26,15 +29,16 @@ type CommandSandbox = 'safe' | 'shows the login' | 'shares the network' | 'canno
 function fakeCodex(sandbox: CommandSandbox, turn: string): string {
   const hide = '--tmpfs "$HOME/.codex" --tmpfs "$HOME/.cache"'
   const commandSandbox = {
-    'safe': `exec bwrap --ro-bind / / ${hide} --unshare-net -- "$@"`,
-    'shows the login': 'exec bwrap --ro-bind / / --unshare-net -- "$@"',
-    'shares the network': `exec bwrap --ro-bind / / ${hide} -- "$@"`,
+    'safe': `bwrap --ro-bind / / ${hide} --unshare-net -- "$@"; exit $?`,
+    'shows the login': 'bwrap --ro-bind / / --unshare-net -- "$@"; exit $?',
+    'shares the network': `bwrap --ro-bind / / ${hide} -- "$@"; exit $?`,
     'cannot start': 'echo "bwrap: No permissions to create a new namespace" >&2; exit 1',
   }[sandbox]
   return `#!/bin/sh
 case "$1" in
   login) if [ -e "$HOME/.codex/auth.json" ]; then echo "Logged in using ChatGPT"; exit 0; else echo "Not logged in" >&2; exit 1; fi ;;
-  doctor) echo '{"checks":{"installation":{"details":{"current executable":"'"$0"'"}}}}' ;;
+  --version) echo "codex-cli 0.180.0" ;;
+  doctor) touch "$HOME/asked-the-network"; exit 1 ;;
   sandbox) while [ "$1" != -- ]; do shift; done; shift; ${commandSandbox} ;;
   exec) printf '%s\\n' "$@" > "$HOME/exec-args"; cat > /dev/null
 ${turn}
@@ -73,11 +77,15 @@ async function signedIn(options: { codex?: string, login?: boolean, rules?: stri
 describe('a review with Codex and an API key', () => {
   it.skipIf(!canRunBwrap)('never passes for a review when Codex could read no files', async () => {
     const { cwd, env, run } = await signedIn({ codex: fakeCodex('cannot start', answer) })
-    const result = await run({ env: { ...env, OPENAI_API_KEY: 'fixture-only' } })
-    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringMatching(/^Codex could not read any files, so nothing was reviewed\./) } })
+    const withKey = { ...env, OPENAI_API_KEY: 'fixture-only' }
+    const doctor = await runDoctor({ env: withKey, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.drivers.find(driver => driver.kind === 'codex')).toMatchObject({ ready: false })
+    // The key stays chosen until it is gone, so the next step must remove it.
+    for (const driver of ['codex', undefined])
+      expect(await run({ driver, env: withKey })).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/With an API key, Codex cannot read files on this system.*\n {2}env -u OPENAI_API_KEY npx pulldemon review --base main --driver codex\n/s) } })
     const lines: string[] = []
     expect(await runCli(['review', '--driver', 'codex', '--base', 'main'], { cwd, env: { ...env, OPENAI_API_KEY: 'fixture-only' }, stdout: line => lines.push(line), stderr: line => lines.push(line) })).toBe(1)
-    expect(lines.join('\n')).toContain('nothing was reviewed')
+    expect(lines.join('\n')).toContain('Can\'t review yet.')
     expect(lines.join('\n')).not.toMatch(/Ready|looks good/)
   })
 })
@@ -183,8 +191,13 @@ esac
   })
 
   it('names the sign-in command when nobody is signed in', async () => {
-    const { run } = await signedIn({ login: false })
+    const { cwd, env, run } = await signedIn({ login: false })
     expect(await run()).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/^Can't review yet\. Codex is not signed in\.\n\nRun this, then try again:\n {2}codex login\n/) } })
+    // Another provider can be ready, but the person named this one.
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ data: [{ id: 'local' }] }))
+    cleanups.push(async () => vi.restoreAllMocks())
+    const model = { PULLD_HTTP_BASE_URL: 'http://127.0.0.1:11434', PULLD_HTTP_MODEL: 'local' }
+    expect(await run({ cwd, env: { ...env, ...model } })).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/\n {2}codex login\n\nTo use a local model instead, run:\n {2}npx pulldemon review --base main --driver http\n/) } })
   })
 
   it.skipIf(!canRunBwrap)('never starts where your own login is refused', async () => {
@@ -217,6 +230,12 @@ esac
     expect(await run()).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringContaining('Codex did not accept your login.\n\nRun this, then try again:\n  codex login\n') } })
   })
 
+  it.skipIf(!canRunBwrap)('gives a reason of Codex once', async () => {
+    const message = 'Selected model is at capacity.'
+    const { run } = await signedIn({ codex: fakeCodex('safe', `echo '${JSON.stringify({ type: 'error', message })}'\necho '${JSON.stringify({ type: 'turn.failed', error: { message } })}'; exit 1`) })
+    expect(await run()).toMatchObject({ _tag: 'Err', error: { message } })
+  })
+
   it.skipIf(!canRunBwrap)('says when a plan limit ends', async () => {
     const later = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000)
     later.setHours(15, 5, 0, 0)
@@ -227,9 +246,94 @@ esac
     expect(await run()).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', limitConfirmed: true, retryAt: new Date(later.getTime() + 60_000).toISOString() } })
   })
 
-  it.skipIf(!canRunBwrap)('lets doctor say that Codex is ready', async () => {
-    const { env } = await signedIn()
+  it.skipIf(!canRunBwrap)('lets doctor say that Codex is ready, without the network', async () => {
+    const { home, env } = await signedIn()
     const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     expect(doctor.drivers.find(driver => driver.kind === 'codex')).toMatchObject({ ready: true })
+    expect(existsSync(join(home, 'asked-the-network'))).toBe(false)
   })
+
+  it.skipIf(!canRunBwrap)('opens only the program and its helpers, not the folder around them', async () => {
+    const { home, run } = await signedIn()
+    await mkdir(join(home, 'codex-resources'))
+    await writeFile(join(home, 'other-login'), 'secret')
+    expect(await run()).toMatchObject({ _tag: 'Ok' })
+    const filesystem = (await readFile(join(home, 'exec-args'), 'utf8')).split('\n').find(line => line.startsWith('permissions.pulld_review.filesystem='))!
+    expect([...filesystem.matchAll(/"([^"]+)"="read"/g)].map(match => match[1])).toEqual([':minimal', expect.stringContaining('pulld-job-'), expect.stringMatching(/^\/usr\/bin\//)])
+  })
+
+  it.skipIf(!canRunBwrap).each(['http', undefined])('does not start Codex when a local model reviews, with --driver %s', async (driver) => {
+    const { home, env, run } = await signedIn({ codex: '#!/bin/sh\necho "$@" >> "$HOME/calls"\nexit 1\n' })
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/models')
+      ? Response.json({ data: [{ id: 'local' }] })
+      : Response.json({ choices: [{ message: { role: 'assistant', content: review() } }] }))
+    cleanups.push(async () => vi.restoreAllMocks())
+    expect(await run({ driver, env: { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:11434', PULLD_HTTP_MODEL: 'local' } })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
+    expect(existsSync(join(home, 'calls'))).toBe(false)
+  })
+
+  // The person must not see a wrong reason, also when they named no provider.
+  it.skipIf(!canRunBwrap).each<[string, string, RegExp]>([
+    ['a mistake in its settings', '#!/bin/sh\necho "Error loading configuration: ~/.codex/config.toml:1:9: string values must be quoted" >&2\nexit 1\n', /Codex cannot start\. Error loading configuration: ~\/\.codex\/config\.toml:1:9: string values must be quoted/],
+    ['an old version', fakeCodex('safe', answer).replace('0.180.0', '0.140.0'), /Codex 0\.140\.0 is too old for this review\. Run "codex update"/],
+    ['a blocked sandbox', fakeCodex('cannot start', answer), /The Codex command sandbox did not start: bwrap: No permissions to create a new namespace/],
+  ])('names %s', async (_name, codex, cause) => {
+    const { home, run } = await signedIn({ codex })
+    for (const driver of ['codex', undefined])
+      expect(await run({ driver })).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(cause) } })
+    expect(existsSync(join(home, 'exec-args'))).toBe(false)
+  })
+
+  it.skipIf(!canRunBwrap)('says to update Codex when it does not know a safety setting', async () => {
+    const { home, run } = await signedIn({ codex: fakeCodex('safe', 'echo "Error loading config.toml: unknown configuration field \`features.image_generation\`" >&2; exit 1') })
+    expect(await run()).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringMatching(/does not know a setting that keeps your review safe\. Run "codex update"/) } })
+    expect((await readFile(join(home, 'exec-args'), 'utf8')).split('\n')).toContain('--strict-config')
+  })
+
+  const reconnecting = JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (unexpected status 403 Forbidden, url: wss://chatgpt.com/backend-api/codex/responses)' })
+  it.skipIf(!canRunBwrap)('keeps a review that finished after Codex connected again', async () => {
+    const { run } = await signedIn({ codex: fakeCodex('safe', `echo '${reconnecting}'\n${answer}\necho '{"type":"turn.completed"}'`) })
+    expect(await run()).toMatchObject({ _tag: 'Ok', value: { summary: 'looks good' } })
+  })
+
+  it.skipIf(!canRunBwrap).each([
+    ['fails', `echo '{"type":"turn.failed","error":{"message":"workspace routing discovery failed"}}'; exit 1`],
+    ['never ends', 'sleep 30'],
+  ])('names the network when Codex cannot connect and %s', async (_name, end) => {
+    const { cwd, env } = await signedIn({ codex: fakeCodex('safe', `echo '${reconnecting}'\n${end}`) })
+    const job: JobSpec = { id: 'job', repo: { owner: 'acme', name: 'app', headSha: 'a', prNumber: 1 }, trigger: 'pr_review', trustTier: 'untrusted', prompt: '', backend: 'codex', allowedOutputs: ['post_review'], limits: { timeoutSec: 1 } }
+    const result = await createCodexDriver({ env, planLogin: true }).run({ job, trustTier: 'untrusted', round: 1, systemPrompt: '', userPrompt: '', sandbox: { workspaceDir: cwd, agentConfigDir: cwd, mcps: {} }, signal: new AbortController().signal, onEvent: () => {} })
+    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' } })
+  })
+
+  it.skipIf(!canRunBwrap)('refuses a project that holds a saved Codex login', async () => {
+    const { home, cwd, run } = await signedIn()
+    const login = JSON.stringify({ tokens: { access_token: 'a', refresh_token: 'b' } })
+    await mkdir(join(cwd, 'dotfiles'))
+    // Many projects have an auth.json for translations or settings.
+    await writeFile(join(cwd, 'auth.json'), '{"title":"Sign in"}')
+    execFileSync('git', ['-C', cwd, 'add', '.'])
+    expect(await run()).toMatchObject({ _tag: 'Ok' })
+    await rm(join(home, 'exec-args'))
+    await writeFile(join(cwd, 'dotfiles/auth.json'), login)
+    execFileSync('git', ['-C', cwd, 'add', '.'])
+    expect(await run()).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('dotfiles/auth.json holds a saved Codex login') } })
+    expect(existsSync(join(home, 'exec-args'))).toBe(false)
+  })
+
+  // A person can press Ctrl-C, and a computer can end a program without any warning.
+  it.skipIf(!canRunBwrap)('stops Codex when the review is killed, and keeps the login locked until then', async () => {
+    const { home, cwd, env } = await signedIn({ codex: fakeCodex('safe', `trap 'sleep 1; echo stopped >> "$HOME/log"; kill $!; exit 1' TERM; echo start >> "$HOME/log"; sleep 30 & wait`) })
+    const cli = spawn(process.execPath, [fileURLToPath(new URL('../src/cli-entry.ts', import.meta.url)), 'review', '--driver', 'codex', '--base', 'main'], { cwd, env, stdio: 'ignore' })
+    const log = () => existsSync(join(home, 'log')) ? readFileSync(join(home, 'log'), 'utf8') : ''
+    await vi.waitFor(() => expect(log()).toMatch(/^start/), 15_000)
+    const folder = join(home, '.cache/pulldemon')
+    const isFree = () => spawnSync('flock', ['-n', join(folder, readdirSync(folder)[0]!), 'true']).status === 0
+    expect(isFree()).toBe(false)
+    cli.kill('SIGKILL')
+    await new Promise(resolve => cli.once('exit', resolve))
+    expect(isFree()).toBe(false)
+    await vi.waitFor(() => expect(log()).toMatch(/stopped\n$/), 5_000)
+    await vi.waitFor(() => expect(isFree()).toBe(true), 5_000)
+  }, 30_000)
 })

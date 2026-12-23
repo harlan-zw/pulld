@@ -23,6 +23,8 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\b(sk-ant-[\w-]{8,})\b/g, 'sk-ant-***'],
   [/\b(sk-proj-[\w-]{8,})\b/g, 'sk-proj-***'],
   [/\b(sk-)[\w-]{16,}\b/g, '$1***'],
+  // Codex. A real one holds digits and capital letters. Names in code, such as rt_mutex_lock, do not hold both.
+  [/\brt_(?=[\w.-]*\d)(?=[\w.-]*[A-Z])[\w.-]{20,}/g, 'rt_***'],
   [/\b(Bearer\s+)[\w.-]{16,}\b/gi, '$1***'],
   [/\b(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})\b/g, '[REDACTED_JWT]'],
   [/\b(sntrys_)[\w.-]{20,}/g, '$1***'],

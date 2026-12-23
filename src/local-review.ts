@@ -2228,7 +2228,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         allowPartialReview: true,
         onEvent: (event) => {
           if (event.type === 'agent.log')
-            options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+            options.onLog?.(redactSecrets(`[pulld] ${event.stream}: ${event.summary}`, { privateDetails }))
         },
       })
     }

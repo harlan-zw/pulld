@@ -1,11 +1,13 @@
 import type { Result } from '../types.ts'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readlinkSync } from 'node:fs'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readlinkSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
+import { parseJsonSafely } from '../proposal-payload.ts'
+import { findProgram } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 
 /**
@@ -19,7 +21,10 @@ export interface CodexCommand {
 }
 
 const CHECK_TIMEOUT_MS = 20_000
-const LOCK_WAIT_MS = 10 * 60_000
+const LOCK_WAIT_SEC = 10 * 60
+/** Older versions do not have every setting below, or ignore the ones that they do not know. */
+const OLDEST_CODEX_MINOR = 147
+export const CODEX_TOO_OLD = 'Your version of Codex does not know a setting that keeps your review safe. Run "codex update", then try again.'
 
 const REVIEW_SETTINGS = [
   // Codex may ask to run a command outside its sandbox. This refuses every request.
@@ -44,8 +49,8 @@ const REVIEW_SETTINGS = [
   'skills.bundled.enabled=false',
 ]
 
-function reviewFlags(workspaceDir: string, codexFiles: string): string[] {
-  const paths = [':minimal', workspaceDir, codexFiles].map(path => `${JSON.stringify(path)}="read"`).join(',')
+function reviewFlags(workspaceDir: string, codexFiles: readonly string[]): string[] {
+  const paths = [':minimal', workspaceDir, ...codexFiles].map(path => `${JSON.stringify(path)}="read"`).join(',')
   return [
     'default_permissions="pulld_review"',
     `permissions.pulld_review.filesystem={${paths}}`,
@@ -87,24 +92,81 @@ async function runWithoutLogin({ binary, env }: CodexCommand, args: string[], si
   }).finally(() => rm(emptyHome, { recursive: true, force: true }))
 }
 
-/** Finds the files that Codex needs to start its command sandbox. `codex` on PATH is often only a link or a script. */
-async function findCodexFiles(command: CodexCommand, signal?: AbortSignal): Promise<string | undefined> {
-  const { stdout } = await runWithoutLogin(command, ['doctor', '--json'], signal)
-  let report: unknown
+function readLink(path: string): string | undefined {
   try {
-    report = JSON.parse(stdout)
+    return readlinkSync(path)
   }
   catch {
+    // The process has ended, or it belongs to another person.
     return undefined
   }
-  const checks = isPlainObject(report) && isPlainObject(report.checks) ? report.checks : {}
-  const details = isPlainObject(checks.installation) && isPlainObject(checks.installation.details) ? checks.installation.details : {}
-  const program = details['current executable']
-  if (typeof program !== 'string' || !isAbsolute(program) || !existsSync(program))
+}
+
+/** Finds the process that started `bwrap`, below one process. That is Codex itself, behind any launcher script. */
+function findSandboxStarter(pid: number): string | undefined {
+  let children: number[]
+  try {
+    // Any thread of a process can start another one.
+    children = readdirSync(`/proc/${pid}/task`).flatMap(task => readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8').split(' ').filter(Boolean).map(Number))
+  }
+  catch {
+    // The process has ended.
     return undefined
-  // A package keeps its helper programs beside the bin folder. Any other parent folder may hold private files.
-  const folder = dirname(dirname(program))
-  return existsSync(join(folder, 'codex-resources')) ? folder : program
+  }
+  if (children.some(child => basename(readLink(`/proc/${child}/exe`) ?? '') === 'bwrap'))
+    return readLink(`/proc/${pid}/exe`)
+  return children.map(findSandboxStarter).find(program => program !== undefined)
+}
+
+/**
+ * Finds the files that Codex needs to start its command sandbox. `codex` on PATH is often only a link or a script,
+ * so this starts that sandbox once and looks at the running program. It uses no network.
+ */
+async function findCodexFiles({ binary, env }: CodexCommand, signal?: AbortSignal): Promise<Result<string[]>> {
+  const emptyHome = await mkdtemp(join(tmpdir(), 'pulld-codex-'))
+  return new Promise<Result<string[]>>((done) => {
+    let started = false
+    let program: string | undefined
+    let errors = ''
+    const child = execFile(binary, ['sandbox', '-P', ':read-only', '--', 'sh', '-c', 'echo started; read -r _'], {
+      env: { ...env, CODEX_HOME: emptyHome },
+      timeout: CHECK_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
+    }, () => {
+      const cause = errors.trim().split('\n').at(-1)?.slice(0, 300)
+      if (!started)
+        return done(err({ _tag: 'Configuration', message: /unexpected argument|unrecognized subcommand/.test(errors) ? CODEX_TOO_OLD : `The Codex command sandbox did not start${cause ? `: ${cause}` : '.'}` }))
+      // Some systems do not say which program that is. The safety test then shows if Codex needs its files.
+      if (!program)
+        return done(ok([]))
+      // Any folder around the program can hold private files, so open only the helpers that Codex keeps there.
+      const folder = dirname(dirname(program))
+      done(ok([program, ...['codex-resources', 'codex-path'].map(name => join(folder, name)).filter(existsSync)]))
+    })
+    child.stderr?.on('data', chunk => errors += chunk)
+    child.stdout?.once('data', () => {
+      started = true
+      program = child.pid === undefined ? undefined : findSandboxStarter(child.pid)
+      child.stdin?.end()
+    })
+    child.stdin?.on('error', () => {
+      // The sandbox did not start, and the callback says why.
+    })
+  }).finally(() => rm(emptyHome, { recursive: true, force: true }))
+}
+
+/** A saved login in the project would go to the model with the other files. Many projects have an `auth.json` that is no login. */
+async function findSavedLogin(workspaceDir: string): Promise<string | undefined> {
+  const entries = await readdir(workspaceDir, { recursive: true, withFileTypes: true })
+  for (const entry of entries) {
+    if (entry.name !== 'auth.json' || !entry.isFile())
+      continue
+    const path = join(entry.parentPath, entry.name)
+    const saved = parseJsonSafely(await readFile(path, 'utf8'))
+    if (isPlainObject(saved) && isPlainObject(saved.tokens) && ('refresh_token' in saved.tokens || 'access_token' in saved.tokens))
+      return relative(workspaceDir, path)
+  }
+  return undefined
 }
 
 const PROBE = `
@@ -122,10 +184,18 @@ export async function prepareCodexLogin(
   signal?: AbortSignal,
 ): Promise<Result<{ flags: string[] }>> {
   const refuse = (message: string): Result<never> => err({ _tag: 'Configuration', message })
+  const saved = await findSavedLogin(workspaceDir)
+  if (saved)
+    return refuse(`${saved} holds a saved Codex login, so the review did not start. Remove that file from Git, then try again.`)
+  const version = await runWithoutLogin(command, ['--version'], signal)
+  const [number, minor] = /0\.(\d+)\.\d+/.exec(version.stdout) ?? []
+  // A version that a person built says 0.0.0. The review still stops when that one does not know a setting.
+  if (minor && Number(minor) > 0 && Number(minor) < OLDEST_CODEX_MINOR)
+    return refuse(`Codex ${number} is too old for this review. Run "codex update", then try again.`)
   const files = await findCodexFiles(command, signal)
-  if (!files)
-    return refuse('This version of Codex does not say where it is installed. Update Codex, then try again.')
-  const flags = reviewFlags(workspaceDir, files)
+  if (files._tag === 'Err')
+    return files
+  const flags = reviewFlags(workspaceDir, files.value)
   const { exitCode, stdout, stderr } = await runWithoutLogin(command, [
     'sandbox',
     ...flags,
@@ -152,45 +222,49 @@ export async function prepareCodexLogin(
   return ok({ flags })
 }
 
-/**
- * Waits until no other review uses this login. OpenAI says not to share one login file across concurrent jobs.
- * `flock` holds the lock file, so the system frees it even when a review crashes.
- */
+/** A held lock. Codex inherits `file`, so the login stays locked until Codex ends, also when this program is killed. */
+export interface CodexLock {
+  file: number
+  release: () => void
+}
+
+/** Waits until no other review uses this login. OpenAI says not to share one login file across concurrent jobs. */
 export async function holdCodexLogin(
   env: Record<string, string>,
   signal: AbortSignal,
   onWait: () => void,
-): Promise<Result<() => void>> {
-  const lockFile = lockFilePath(env)
-  await mkdir(dirname(lockFile), { recursive: true, mode: 0o700 })
+): Promise<Result<CodexLock>> {
+  const path = lockFilePath(env)
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const file = openSync(path, constants.O_RDONLY | constants.O_CREAT, 0o600)
   return new Promise((done) => {
-    const holder = spawn('flock', [lockFile, 'sh', '-c', 'echo held; exec cat'], { env, stdio: ['pipe', 'pipe', 'ignore'] })
-    const release = (): void => {
-      holder.stdin.end()
-    }
+    // `flock` locks the open file that it shares with us, so the lock stays when `flock` ends.
+    const locker = spawn('flock', ['--wait', String(LOCK_WAIT_SEC), '--conflict-exit-code', '75', '3'], { env, stdio: ['ignore', 'ignore', 'ignore', file] })
     const notice = setTimeout(onWait, 200)
-    const settle = (result: Result<() => void>): void => {
+    const settle = (result: Result<CodexLock>): void => {
       clearTimeout(notice)
-      clearTimeout(limit)
       signal.removeEventListener('abort', cancel)
-      if (result._tag === 'Err') {
-        release()
-        holder.kill()
-      }
+      if (result._tag === 'Err')
+        closeSync(file)
       done(result)
     }
-    const cancel = (): void => settle(err({ _tag: 'Permanent', message: 'Codex turn was cancelled before starting.' }))
-    const limit = setTimeout(() => settle(err({ _tag: 'Transient', message: 'Another review has used your Codex login for 10 minutes. Try again when it ends.' })), LOCK_WAIT_MS)
+    const cancel = (): void => {
+      locker.removeAllListeners('exit').kill()
+      settle(err({ _tag: 'Permanent', message: 'Codex turn was cancelled before starting.' }))
+    }
     signal.addEventListener('abort', cancel, { once: true })
-    holder.stdin.on('error', () => {
-      // The holder has already ended, so there is nothing to release.
-    })
-    holder.stdout.once('data', () => settle(ok(release)))
-    holder.once('error', () => settle(err({ _tag: 'Configuration', message: 'Pulldemon needs the "flock" command to use your Codex login. Install util-linux, then try again.' })))
-    holder.once('exit', () => settle(err({ _tag: 'Transient', message: `Pulldemon could not lock ${lockFile}.` })))
+    locker.once('error', () => settle(err({ _tag: 'Configuration', message: 'Pulldemon needs the "flock" command to use your Codex login. Install util-linux, then try again.' })))
+    locker.once('exit', code => settle(code === 0
+      ? ok({ file, release: () => closeSync(file) })
+      : err({ _tag: 'Transient', message: code === 75 ? 'Another review has used your Codex login for 10 minutes. Try again when it ends.' : `Pulldemon could not lock ${path}.` })))
     if (signal.aborted)
       cancel()
   })
+}
+
+/** Codex runs outside our sandbox, so nothing else ends it when this program is killed. */
+export function endWithParent(command: string, args: string[], path: string | undefined): { command: string, args: string[] } {
+  return findProgram('setpriv', path) ? { command: 'setpriv', args: ['--pdeathsig', 'TERM', '--', command, ...args] } : { command, args }
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']

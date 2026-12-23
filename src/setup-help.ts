@@ -39,6 +39,11 @@ function readKernelSetting(name: string): string | undefined {
 
 const THIS_SYSTEM = { find: findProgram, exists: existsSync, readSetting: readKernelSetting }
 
+/** Ubuntu lets Bubblewrap start a sandbox, but nothing inside that sandbox can start another one. */
+export function blocksNestedSandbox(system = THIS_SYSTEM): boolean {
+  return system.readSetting('kernel/apparmor_restrict_unprivileged_userns') === '1'
+}
+
 /** Tells a missing Bubblewrap from one that the system blocks. */
 export function explainMissingSandbox(platform: NodeJS.Platform, path: string | undefined, system = THIS_SYSTEM): SetupProblem {
   if (platform === 'darwin')

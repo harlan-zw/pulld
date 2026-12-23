@@ -1,3 +1,4 @@
+import type { WrapProbe } from './drivers/codex.ts'
 import type { AgentDriver } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './protocol.ts'
@@ -5,15 +6,16 @@ import type { SandboxBackend } from './sandbox.ts'
 import type { SetupProblem } from './setup-help.ts'
 import type { ProviderAccess, ProviderCredential } from './trust.ts'
 import type { Result } from './types.ts'
-import { closeSync, fstatSync, openSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
-import { CODEX_SIGNED_OUT } from './drivers/codex.ts'
+import { codexHome } from './drivers/codex-login.ts'
+import { CODEX_KEY_READS_NOTHING, CODEX_SIGNED_OUT } from './drivers/codex.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
-import { detectSandboxBackend, findProgram } from './sandbox.ts'
-import { checkClaude, explainMissingSandbox } from './setup-help.ts'
+import { buildBwrapCommand, detectSandboxBackend, findProgram } from './sandbox.ts'
+import { blocksNestedSandbox, checkClaude, explainMissingSandbox } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -204,7 +206,10 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
   // A provider that the access rules refuse never gets as far as its login.
   const codexPlanLogin = options.access.chatGptLogin._tag === 'Allowed' && providerCredential('codex', options.env, options.sandboxed) === 'chatGptLogin'
-  return createDefaultDrivers({ ...options, codexPlanLogin }).map((driver) => {
+  const wrapProbe: WrapProbe | undefined = options.sandboxed && (options.platform ?? process.platform) === 'linux'
+    ? (folder, ...command) => buildBwrapCommand({ workspaceDir: folder, agentConfigDir: folder, trustTier: 'untrusted' }, ...command)
+    : undefined
+  return createDefaultDrivers({ ...options, codexPlanLogin, ...(wrapProbe ? { wrapProbe } : {}) }).map((driver) => {
     const detail = providerRequirement(driver.id, options)
     const { claude } = options
     if (!detail && driver.id === 'claude' && claude) {
@@ -222,8 +227,12 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
 }
 
 function otherWays({ planLogin, chatGptLogin, apiKey }: ProviderAccess, reviewCommand: string, sandboxed: boolean, codexInstalled: boolean): string {
-  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
-  const key = sandboxed ? 'OPENAI_API_KEY' : 'CODEX_API_KEY'
+  const setting = apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''
+  // With a key, Codex could not read a file on some systems, so do not send a person there.
+  const keyRoute = sandboxed && blocksNestedSandbox()
+    ? { steps: 'Install OpenCode. Set OPENAI_API_KEY, and set PULLD_OPENCODE_MODEL to a model, such as openai/gpt-5.5.', driver: 'opencode' }
+    // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
+    : { steps: `Install Codex. Set ${sandboxed ? 'OPENAI_API_KEY' : 'CODEX_API_KEY'}.`, driver: 'codex' }
   return [
     ...(planLogin._tag === 'Allowed'
       ? [
@@ -241,8 +250,8 @@ function otherWays({ planLogin, chatGptLogin, apiKey }: ProviderAccess, reviewCo
     `    ${reviewCommand} --driver http`,
     '',
     '  An OpenAI key',
-    `    Install Codex. Set ${key}.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
-    `    ${reviewCommand} --driver codex`,
+    `    ${keyRoute.steps}${setting} Then run:`,
+    `    ${reviewCommand} --driver ${keyRoute.driver}`,
   ].join('\n')
 }
 
@@ -259,6 +268,20 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
   const needsModel = modelRemedy !== undefined && findProgram('opencode', env.PATH) !== undefined && statuses.some(({ detail }) => detail === modelRemedy)
 
   const stopped = findStoppedProvider(options, statuses, requested)
+  if (stopped?.detail === CODEX_KEY_READS_NOTHING) {
+    // The key stays chosen until it is gone. Without it, Codex uses the login.
+    const keys = ['OPENAI_API_KEY', 'CODEX_API_KEY'].filter(name => env[name]?.trim()).map(name => `-u ${name}`).join(' ')
+    const useLogin = access.chatGptLogin._tag === 'Allowed' && [
+      'To review on your ChatGPT plan instead, run:',
+      ...(existsSync(join(codexHome(env), 'auth.json')) ? [] : ['  codex login']),
+      `  env ${keys} ${reviewCommand} --driver codex`,
+    ].join('\n')
+    return {
+      detail: CODEX_KEY_READS_NOTHING,
+      remedy: useLogin ? `Unset ${keys.replaceAll('-u ', '').replace(' ', ' and ')} to use your ChatGPT login, or choose another provider with --driver.` : 'Choose another provider with --driver.',
+      next: [useLogin, useInstead].filter(Boolean).join('\n\n') || otherWays(access, reviewCommand, sandboxed, true),
+    }
+  }
   if (stopped) {
     return {
       detail: `You set up ${PROVIDER_LABELS[stopped.kind]}, but it is not ready. ${stopped.detail ?? ''}`.trim(),
@@ -271,6 +294,14 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
   // A change of unknown origin has its own next step. Other advice would only hide it.
   if (decision._tag === 'Refused' && decision.next)
     return { detail: decision.reason, remedy: decision.next, next: decision.next }
+  const signedOut = (requested === 'auto' || requested === 'codex') && statuses.some(driver => driver.detail === CODEX_SIGNED_OUT) && {
+    detail: CODEX_SIGNED_OUT,
+    remedy: 'Run codex login.',
+    next: [runThis('codex login'), useInstead].filter(Boolean).join('\n\n'),
+  }
+  // The person named Codex, so its own next step comes first.
+  if (requested === 'codex' && signedOut)
+    return signedOut
   if (alternative) {
     return {
       detail: requested === 'auto'
@@ -285,8 +316,18 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
   if (claude?._tag === 'Err')
     return describe(claude.error)
 
-  if ((requested === 'auto' || requested === 'codex') && statuses.some(driver => driver.detail === CODEX_SIGNED_OUT))
-    return { detail: CODEX_SIGNED_OUT, remedy: 'Run codex login.', next: runThis('codex login') }
+  if (signedOut)
+    return signedOut
+  // Its login is there, so "not set up" would be false. The detail names what stands in the way.
+  const codex = statuses.find(({ kind }) => kind === 'codex')
+  if (codex?.detail && (requested === 'auto' || requested === 'codex') && findProgram('codex', env.PATH)
+    && access.chatGptLogin._tag === 'Allowed' && providerCredential('codex', env, sandboxed) === 'chatGptLogin') {
+    return {
+      detail: codex.detail,
+      remedy: 'Fix that, or choose another provider with --driver.',
+      next: ['Fix that, then run the review again.', requested === 'auto' && otherWays(access, reviewCommand, sandboxed, true)].filter(Boolean).join('\n\n'),
+    }
+  }
   if (needsModel && decision._tag === 'Allowed' && (requested === 'auto' || requested === 'opencode'))
     return { detail: 'OpenCode does not know which model to use.', remedy: `To use OpenCode: ${modelRemedy}`, next: `${modelRemedy} Then run the review again.` }
 
@@ -297,12 +338,18 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
   }
 }
 
+function inOrder(drivers: readonly AgentDriver[], statuses: readonly DaemonDriverStatus[]): DaemonDriverStatus[] {
+  return drivers.flatMap(({ id }) => statuses.find(({ kind }) => kind === id) ?? [])
+}
+
 export async function probeLocalReview(options: LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
   requested?: AgentBackend
   /** The provider that the repository names. It never overrules the person's own choice, and never chooses their login. */
   repositoryAgent?: AgentBackend
+  /** Asks every provider, for a list of all of them. A review asks only the ones that it can choose. */
+  probeAll?: boolean
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
   const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
@@ -310,7 +357,6 @@ export async function probeLocalReview(options: LocalDriverOptions & {
     ? checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined)
     : undefined
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
-  const statuses = await probeAllDrivers(drivers, signal)
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => ['planLogin', 'chatGptLogin'].includes(providerCredential(kind, env, sandboxed))
   const requested = options.requested
     ?? (repositoryAgent && profile.defaultAgent === 'auto' && (options.drivers || repositoryAgent === 'auto' || !spendsLogin(repositoryAgent)) ? repositoryAgent : undefined)
@@ -320,11 +366,31 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const ignoreOllama = Boolean(env.OLLAMA_HOST?.trim()) && hasOnlyOllamaHost && !(await createHttpDriver({ env }).probe(signal)).ready
   const setup = { ...options, ignoreOllama, ...(claude ? { claude } : {}) }
 
-  // A model or a key that the person set up wins. If it is not ready, their code must not go to another company.
-  const selected = select(statuses.filter(({ kind }) => !spendsLogin(kind)))
-    ?? (requested === 'auto' && findStoppedProvider(setup, statuses, requested) ? null : select(statuses))
-  if (selected)
-    return { statuses, selection: ok(selected) }
+  const asked: DaemonDriverStatus[] = []
+  const ask = async (isWanted: (kind: ConcreteAgentBackend) => boolean): Promise<void> => {
+    asked.push(...await probeAllDrivers(drivers.filter(({ id }) => isWanted(id) && !asked.some(({ kind }) => kind === id)), signal))
+  }
+  if (options.probeAll)
+    await ask(() => true)
 
+  // A model or a key that the person set up wins. If it is not ready, their code must not go to another company.
+  const order = requested === 'auto' ? profile.driverOrder : [requested]
+  await ask(kind => order.includes(kind) && !spendsLogin(kind))
+  let selected = select(asked.filter(({ kind }) => !spendsLogin(kind)))
+  if (!selected && !(requested === 'auto' && findStoppedProvider(setup, asked, requested))) {
+    // One after the other, because a question to a program can use the network.
+    for (const login of order.filter(spendsLogin)) {
+      await ask(kind => kind === login)
+      selected = select(asked)
+      if (selected)
+        break
+    }
+  }
+  if (selected)
+    return { statuses: inOrder(drivers, asked), selection: ok(selected) }
+
+  // Another provider may be ready, and the message can name it.
+  await ask(() => true)
+  const statuses = inOrder(drivers, asked)
   return { statuses, selection: err(await explainNotReady(setup, statuses, requested)) }
 }

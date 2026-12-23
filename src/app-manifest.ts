@@ -951,6 +951,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       sandboxed: true,
       access: ownEditsAccess(env, platform),
       platform,
+      probeAll: true,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {

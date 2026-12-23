@@ -67,13 +67,15 @@ The same rules decide whose changes may use it: your own, never a fork, never in
 OpenAI documents that `codex exec` [reuses your saved login](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation).
 
 **What the reviewer can do.** Codex reads files with shell commands. Those commands run in the Codex sandbox.
-They can read the review files and system programs. They cannot change files, use the network, or see your home folder.
+They can read the review files, the Codex program and system programs. They cannot change files, use the network, or see your home folder.
 Pulldemon turns off web search, apps, plugins, hooks, the browser and other agents. It ignores your saved command rules, and a pull request cannot pull in your Codex skills.
 
 **How we check.** Before every review, a test command runs in the Codex sandbox.
 If it can see your login, change files or use your network, Codex does not start.
+Codex also stops when it does not know one of the settings that Pulldemon needs. Then update Codex.
 
-**One at a time.** OpenAI says not to share one login file between jobs that run at the same time. A second review waits.
+**One at a time.** OpenAI says not to share one login file between jobs that run at the same time. A second review waits until Codex has ended.
+When you stop a review, or it crashes, Codex stops too.
 
 **What remains.** Codex must hold your login to work. A flaw in that program could still expose it.
 Codex also adds your personal `~/.codex/AGENTS.md` to the review. It has no setting to leave that file out.
