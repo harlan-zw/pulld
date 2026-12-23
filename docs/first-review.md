@@ -38,6 +38,21 @@ Run `npx pulldemon doctor`. It opens your login inside the sandbox and does not 
 Install Node.js, Git, Bubblewrap and Claude Code inside WSL2.
 We have tested Ubuntu 24.04 there with a made-up login. We have not tested a real login, or a repository under `/mnt/c`.
 
+### Use your ChatGPT login
+
+This works on Linux. Install [Codex](https://learn.chatgpt.com/docs/codex/cli), then sign in. You need no API key.
+
+```bash
+codex login
+npx pulldemon review --driver codex
+```
+
+Skip the first command if you already use Codex. Each review counts toward the limits of your ChatGPT plan, and one review runs at a time.
+Pulldemon uses this login only for a review that you start yourself.
+
+Your login stays with Codex. The commands that Codex runs cannot read it or use the network. Read [how Pulldemon checks that](../COMPLIANCE.md#your-own-chatgpt-login-in-a-local-review).
+The same rules decide [which changes count as yours](guides/whose-changes.md).
+
 ### Use a model on your machine
 
 Start [Ollama](https://ollama.com) and name a model that you have installed.
