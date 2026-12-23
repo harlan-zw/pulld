@@ -27,11 +27,12 @@ const TABLES = `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND nam
 function countQuery(tables: ReadonlyMap<string, string>, now: number): string {
   const idle = now - 30 * DAY_MS
   const order = now - 90 * DAY_MS
-  const isInUse = ['daemon_owners', 'jobs'].filter(table => tables.has(table)).map(table => `EXISTS (SELECT 1 FROM ${table} WHERE updated_at > ${idle})`).join(' OR ') || '0'
+  const signs = ['daemon_owners', 'jobs'].filter(table => tables.has(table)).map(table => `SELECT updated_at FROM ${table}`)
   const old: Record<string, string> = {
     daemon_owners: `updated_at <= ${idle}`,
     // An old relay kept no time for an account. The relay then takes the last sign of its computers and jobs, and so does this.
-    do_identity: tables.get('do_identity')?.includes('updated_at') ? `updated_at <= ${idle}` : `NOT (${isInUse})`,
+    // Without a sign, the time starts at the next visit, so the account is not old yet.
+    do_identity: tables.get('do_identity')?.includes('updated_at') ? `updated_at <= ${idle}` : signs.length > 0 ? `COALESCE((SELECT MAX(updated_at) FROM (${signs.join(' UNION ALL ')})), ${now}) <= ${idle}` : '0',
     license_deliveries: `delivered_at <= ${order}`,
     license_delivery_attempts: `started_at * 1000 <= ${order}`,
     // A request counter has the account number in its name.

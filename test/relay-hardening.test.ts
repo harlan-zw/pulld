@@ -221,6 +221,7 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
     waitUntils: Promise<unknown>[]
     getAlarm: () => number | null
     hibernate: () => void
+    wakeByAlarm: () => Promise<void>
   }>()
 
   const getOrCreateDo = (name: string) => {
@@ -265,6 +266,13 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
       getAlarm: () => alarmTs,
       hibernate() {
         record.relay = new relayModule.BridgeRelay(ctx, env)
+      },
+      /** As Cloudflare does it for a part that sleeps: a new object, and no alarm until the code sets one. */
+      async wakeByAlarm() {
+        record.hibernate()
+        alarmTs = null
+        await record.relay.alarm()
+        await Promise.all(waitUntils.splice(0))
       },
     }
     instances.set(name, record)
@@ -719,6 +727,40 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(orders()).toBe(0)
   })
 
+  it('keeps its next alarm when the alarm itself wakes it', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const part = h.getDo('default')
+    const daemon = await h.connectDaemon({ daemonId: 'anas-laptop', drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const register = (id: string) => h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id })),
+    })
+    await register('job_missed')
+
+    // The laptop sleeps and never takes the job, so the relay must try again soon, and not after 30 days.
+    now += h.relayModule.JOB_CLAIM_DEADLINE_MS + 100
+    await part.wakeByAlarm()
+    expect(part.getAlarm()).toBeLessThan(now + 2_000)
+    now = part.getAlarm()! + 100
+    await part.wakeByAlarm()
+    expect(daemon.frames().filter(frame => frame._tag === 'JobAssign' && frame.job.id === 'job_missed')).toHaveLength(2)
+
+    // The details of a finished job go after 24 hours.
+    await daemon.send({ _tag: 'DaemonEvent', jobId: 'job_missed', event: { type: 'job.claimed', daemonId: 'anas-laptop', backend: 'claude' } })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: 'job_missed', event: { type: 'job.completed', status: 'succeeded' } })
+    now += 60_000
+    await part.wakeByAlarm()
+    expect(part.getAlarm()).toBeLessThanOrEqual(now + DAY)
+    now += DAY
+    await part.wakeByAlarm()
+    expect(part.db.prepare('SELECT id FROM jobs').all()).toEqual([])
+    expect(part.getAlarm()).toBeGreaterThan(now + 20 * DAY)
+  })
+
   it('forgets the account number in a request counter one day after the counter ends', async () => {
     const DAY = 24 * 60 * 60 * 1000
     let now = 1_760_000_000_000
@@ -757,26 +799,30 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     }
     const left = await beforeRule('left', now - 200 * DAY)
     const active = await beforeRule('active', now - 3 * DAY)
-    const parts = { default: db, left: left.db, active: active.db, empty: new DatabaseSync(':memory:') }
+    // Somebody only uploaded files here, so nothing says when. Its time starts at the next visit.
+    const unknown = h.getDo('unknown')
+    unknown.db.exec(`CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL); INSERT INTO do_identity VALUES (1, '789', 'default')`)
+    const parts = { default: db, left: left.db, active: active.db, unknown: unknown.db, empty: new DatabaseSync(':memory:') }
     const count = () => countIdleRecords(Object.keys(parts), async (id, sql) => parts[id as keyof typeof parts].prepare(sql).all() as Record<string, unknown>[], now)
 
     const changes = db.prepare('SELECT total_changes() AS n')
     const untouched = changes.get()
-    expect(await count()).toEqual({ 'Names of computers': { old: 3, kept: 2 }, 'Account numbers': { old: 3, kept: 2 }, 'Order numbers': { old: 2, kept: 1 } })
+    expect(await count()).toEqual({ 'Names of computers': { old: 3, kept: 2 }, 'Account numbers': { old: 3, kept: 3 }, 'Order numbers': { old: 2, kept: 1 } })
     expect(changes.get()).toEqual(untouched)
 
     await relay.alarm()
     // Any visit wakes an old part, also one that only reads. Then the part plans its own clean-up.
-    for (const part of [left, active]) {
+    for (const part of [left, active, unknown]) {
       expect(part.getAlarm()).toBeNull()
       await part.relay.fetch(new Request(`${RELAY_ORIGIN}/v1/ps`, { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } }))
       await Promise.all(part.waitUntils.splice(0))
     }
     expect(left.getAlarm()).toBeLessThan(now + 60_000)
     expect(active.getAlarm()).toBe(now + 27 * DAY)
-    await left.relay.alarm()
-    await active.relay.alarm()
-    expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 2 }, 'Account numbers': { old: 0, kept: 2 }, 'Order numbers': { old: 0, kept: 1 } })
+    expect(unknown.getAlarm()).toBe(now + 30 * DAY)
+    for (const part of [left, active, unknown])
+      await part.wakeByAlarm()
+    expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 2 }, 'Account numbers': { old: 0, kept: 3 }, 'Order numbers': { old: 0, kept: 1 } })
     expect(readFileSync('scripts/count-idle-relay-records.ts', 'utf8')).not.toMatch(/\b(?:DELETE|DROP|UPDATE|INSERT|REPLACE|ALTER|CREATE|PRAGMA)\b/)
   })
 

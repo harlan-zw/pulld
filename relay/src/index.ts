@@ -1263,8 +1263,8 @@ export class BridgeRelay extends DurableObject<Env> {
     `)
     if (!sql.exec<{ name: string }>('PRAGMA table_info(do_identity)').toArray().some(col => col.name === 'updated_at')) {
       sql.exec('ALTER TABLE do_identity ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
-      // The last sign of its computers and jobs says when somebody used this account.
-      sql.exec('UPDATE do_identity SET updated_at = COALESCE((SELECT MAX(updated_at) FROM (SELECT updated_at FROM daemon_owners UNION ALL SELECT updated_at FROM jobs)), 0)')
+      // The last sign of its computers and jobs says when somebody used this account. Without one, its time starts now.
+      sql.exec('UPDATE do_identity SET updated_at = COALESCE((SELECT MAX(updated_at) FROM (SELECT updated_at FROM daemon_owners UNION ALL SELECT updated_at FROM jobs)), ?)', Date.now())
     }
     sql.exec(`
       CREATE TABLE IF NOT EXISTS repo_outcomes (
@@ -1312,10 +1312,19 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     `)
     this.schemaReady = true
-    // A part from before the clean-up has no alarm. Any visit wakes it, so plan the clean-up now.
+  }
+
+  /**
+   * Every entry but `alarm` starts here. A part from before the clean-up has no alarm, so its first visit plans one.
+   * `alarm` must not do this. It plans the next alarm at its end, and a second plan could move that one away.
+   */
+  private async wake(): Promise<void> {
+    if (this.schemaReady)
+      return
+    this.ensureSchema()
     const forgetAt = this.nextForgetAt()
     if (forgetAt !== null)
-      this.scheduleBackgroundWork(this.scheduleCleanupAlarm(Math.max(forgetAt, Date.now() + 1_000)))
+      await this.scheduleCleanupAlarm(Math.max(forgetAt, Date.now() + 1_000))
   }
 
   /** When the next record of a computer, an account or an order is old enough to go. */
@@ -1332,7 +1341,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
-    this.ensureSchema()
+    await this.wake()
     const url = new URL(request.url)
 
     if (url.pathname === '/internal/quota') {
@@ -1416,7 +1425,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const rawText = typeof message === 'string' ? message : textDecoder.decode(message)
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (!attachment) {
@@ -1449,7 +1458,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.clearDaemonBackoff(attachment.daemonId)
@@ -1464,7 +1473,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.clearDaemonBackoff(attachment.daemonId)
