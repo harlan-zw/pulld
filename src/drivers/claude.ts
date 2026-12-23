@@ -308,7 +308,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let sessionId: string | undefined = resumeSessionId
     let resultText: string | undefined
     let usage: Usage | undefined
-    let limit: { retryAt?: string } | undefined
+    let limitReset: string | undefined
+    let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
     const textDeltas: string[] = []
@@ -333,15 +334,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         sessionId = parsed.session_id.trim()
 
       if (parsed.type === 'rate_limit_event') {
+        // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
         const info = parsed.rate_limit_info
-        if (isPlainObject(info) && info.status === 'rejected') {
-          const retryAt = parseLimitReset(info.resetsAt)
-          limit = retryAt ? { retryAt } : {}
-        }
-        else {
-          // Claude carried on, for example with extra usage. A later failure has another cause.
-          limit = undefined
-        }
+        limitReset = isPlainObject(info) && info.status === 'rejected' ? parseLimitReset(info.resetsAt) : undefined
         return
       }
 
@@ -349,7 +344,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
-          limit ??= {}
+          limitConfirmed = true
           errorLines.push('Claude rate limit')
           return
         }
@@ -535,7 +530,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyClaudeFailure(diagnostic, usage, limit)
+      return classifyClaudeFailure(diagnostic, usage, limitConfirmed ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined)
     }
 
     return finishAssistantTurn(ctx, {

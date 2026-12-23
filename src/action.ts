@@ -1,4 +1,4 @@
-import type { PlanLimit } from './action/plan-limit.ts'
+import type { LimitBlock, PlanLimit } from './action/plan-limit.ts'
 import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
@@ -5045,14 +5045,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const readPlanLimit = async (result: string, reported: typeof limit): Promise<PlanLimit> => {
     const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
       || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
-    const block = isBlockingReviewHeadline(previousHeadline)
-      ? 'earlier_problem'
-      : !reported.limitConfirmed
-          ? 'unconfirmed'
-          : basePolicyUnverifiedReason
-            ? 'unread_policy'
-            : repoConfig.classifierMode === 'enforce' ? 'policy' : merges ? undefined : 'auto_merge'
-    return describePlanLimit({ result, retryAt: reported.retryAt, block })
+    // The label was set by the last finished review, so it still counts when the comments cannot be read.
+    const blocked = isBlockingReviewHeadline(previousHeadline) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+    const reasons: [LimitBlock, boolean][] = [
+      ['earlier_problem', blocked],
+      ['unread_history', priorOverviewLookupFailed],
+      ['unconfirmed', !reported.limitConfirmed],
+      ['unread_policy', basePolicyUnverifiedReason !== undefined],
+      ['policy', repoConfig.classifierMode === 'enforce'],
+      ['auto_merge', !merges],
+    ]
+    return describePlanLimit({ result, retryAt: reported.retryAt, block: reasons.find(([, applies]) => applies)?.[0] })
   }
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
@@ -5290,7 +5293,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         reason: securityDiffIncompleteReason
           ? partialDiffReason
           : planLimit
-            ? `The security review did not finish. ${planLimit.summary}`
+            ? planLimit.partialReason
             : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails }),
         omittedFiles: omittedDiffFiles,
         ...(previousHeadline && isBlockingReviewHeadline(previousHeadline) ? { previousBlocked: previousHeadline } : {}),

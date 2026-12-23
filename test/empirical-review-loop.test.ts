@@ -3214,8 +3214,8 @@ describe('incomplete required security pass fails closed', () => {
     ['daemon_offline', 'No daemon is online', 'security'],
     ['daemon_busy', 'The daemon is busy', 'security'],
     ['deferred', 'The daemon deferred the security pass', 'security'],
-    ['provider_capacity', 'An earlier review found a problem', 'security'],
-    ['provider_capacity', 'An earlier review found a problem', 'primary'],
+    ['provider_capacity', 'An earlier review found a problem.', 'security'],
+    ['provider_capacity', 'An earlier review found a problem.', 'primary'],
     ['daemon_offline', 'no daemon online', 'comment'],
   ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
     const primary = pass === 'primary'

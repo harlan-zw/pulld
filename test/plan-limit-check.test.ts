@@ -27,10 +27,13 @@ interface Scenario {
   botName?: string
   /** The first pass finishes and the security pass reaches the limit. */
   firstPassDone?: boolean
+  /** The comments of the pull request cannot be read. */
+  commentsFail?: boolean
+  label?: string
 }
 
 /** Runs one review that ends at a plan limit, on a fake GitHub, and returns what a person would see. */
-async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed = true, autoMergeBy, botName, firstPassDone }: Scenario) {
+async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed = true, autoMergeBy, botName, firstPassDone, commentsFail, label }: Scenario) {
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
     comment: earlier
@@ -44,7 +47,7 @@ async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed
         })
       : '',
     check: undefined as string | undefined,
-    labels: new Set(earlier?.blocks ? ['pulld:blocked'] : []),
+    labels: new Set(earlier?.blocks ? ['pulld:blocked'] : label ? [label] : []),
     autoMerge: autoMergeBy !== undefined,
   }
   let jobId = ''
@@ -108,6 +111,8 @@ async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed
         return Response.json([{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' }])
       if ((path === '/issues/7/comments' && method === 'POST') || (path === '/issues/comments/91' && method === 'PATCH'))
         seen.comment = body.body
+      if (path === '/issues/7/comments' && method === 'GET' && commentsFail)
+        return Response.json({}, { status: 403 })
       if (path === '/issues/7/comments' && method === 'GET')
         return Response.json(seen.comment ? [{ id: 91, body: seen.comment, ...author }] : [])
       if (path === '/issues/7/comments' || path === '/issues/comments/91')
@@ -182,12 +187,18 @@ it.each([undefined, 'Acme Reviewer'])('turns off its own auto-merge, also when t
 it.each<[string, Scenario, string]>([
   ['the provider did not confirm the limit', { confirmed: false }, 'did not confirm the limit'],
   ['the policy enforces a finished review', { policy: 'preset: balanced\nclassifierMode: enforce\n' }, '`classifierMode: enforce`'],
+  ['the earlier review cannot be read', { commentsFail: true }, 'Could not read the earlier review'],
   ['another bot turned on auto-merge', { autoMergeBy: { login: 'renovate[bot]', type: 'Bot' } }, 'Turn it off before you merge.'],
 ])('stays red when %s', async (_name, scenario, reason) => {
   const seen = await reviewAtLimit(scenario)
   expect(seen).toMatchObject({ check: 'failure', jobFails: true })
   expect(seen.comment).toContain(reason)
   expect(seen.comment).not.toContain('does not block')
+})
+
+it('keeps the blocked label when the earlier review cannot be read', async () => {
+  const seen = await reviewAtLimit({ commentsFail: true, label: 'pulld:blocked' })
+  expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
 })
 
 it.each([headSha, '1'.repeat(40)])('keeps an earlier blocker, its problem and its label (reviewed commit %s)', async (commit) => {

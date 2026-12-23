@@ -1,7 +1,7 @@
 import type { GitHubRestHelper } from '../src/github.ts'
 import { describe, expect, it } from 'vitest'
 import { describePlanLimit, formatResetTime, noteOnEarlierReview, stopOwnAutoMerge } from '../src/action/plan-limit.ts'
-import { extractReviewedSha, extractStatusHeadline, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { describePartialReview, extractReviewedSha, extractStatusHeadline, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 
 const now = Date.parse('2026-12-24T01:00:00.000Z')
@@ -28,7 +28,8 @@ describe('plan limit text', () => {
 
   it.each([
     ['unconfirmed', 'did not confirm the limit'],
-    ['earlier_problem', 'found a problem to fix before you merge'],
+    ['earlier_problem', 'An earlier review found a problem.'],
+    ['unread_history', 'Could not read the earlier review'],
     ['unread_policy', 'Could not read the review policy'],
     ['policy', '`classifierMode: enforce`'],
     ['auto_merge', 'Turn it off before you merge.'],
@@ -37,6 +38,11 @@ describe('plan limit text', () => {
     expect(limit.conclusion).toBe('failure')
     expect(limit.summary).toContain(reason)
     expect(limit.summary).not.toContain('does not block')
+  })
+
+  it.each([undefined, 'unconfirmed', 'earlier_problem', 'unread_history', 'unread_policy', 'policy', 'auto_merge'] as const)('fits in a partial review without a cut: %s', (block) => {
+    const { partialReason } = describePlanLimit({ result: 'Security pass incomplete', retryAt: '2026-12-24T23:00:00.000Z', block, now })
+    expect(describePartialReview({ reason: partialReason })).toBe(partialReason)
   })
 
   it('keeps an earlier review with its problems, and one note about the newest attempt', () => {

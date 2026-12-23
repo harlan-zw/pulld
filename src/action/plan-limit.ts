@@ -13,11 +13,12 @@ export function formatResetTime(retryAt: string | undefined, now: number = Date.
 }
 
 /** Why a limit still blocks the merge. Without a reason, the check is grey. */
-export type LimitBlock = 'unconfirmed' | 'earlier_problem' | 'unread_policy' | 'policy' | 'auto_merge'
+export type LimitBlock = 'unconfirmed' | 'earlier_problem' | 'unread_history' | 'unread_policy' | 'policy' | 'auto_merge'
 
 const BLOCK_REASON: Record<LimitBlock, string> = {
   unconfirmed: 'The provider did not confirm the limit, so the check stays red.',
-  earlier_problem: 'An earlier review found a problem to fix before you merge. The check stays red until a new review finishes.',
+  earlier_problem: 'An earlier review found a problem. The check stays red until a new review finishes.',
+  unread_history: 'Could not read the earlier review, so the check stays red.',
   unread_policy: 'Could not read the review policy of this repository, so the check stays red.',
   policy: 'This repository requires a finished review (`classifierMode: enforce`), so the check stays red.',
   auto_merge: 'Could not confirm that auto-merge is off. Turn it off before you merge.',
@@ -27,6 +28,8 @@ export interface PlanLimit {
   block: LimitBlock | undefined
   comment: string
   summary: string
+  /** Fits in the one line that a partial review has for its reason. */
+  partialReason: string
   conclusion: 'neutral' | 'failure'
 }
 
@@ -35,15 +38,16 @@ export function describePlanLimit(options: { result: string, retryAt?: string | 
   const { block } = options
   const reset = formatResetTime(options.retryAt, options.now)
   const cause = 'The agent provider reached its usage limit.'
-  const next = [
+  const facts = [
     ...(reset ? [`The limit resets on ${reset}.`] : []),
     block ? BLOCK_REASON[block] : 'This limit does not block your merge.',
-    `Request a new review after the ${reset ? 'reset' : 'limit resets'}.`,
   ].join(' ')
+  const next = `${facts} Request a new review after the ${reset ? 'reset' : 'limit resets'}.`
   return {
     block,
     comment: `${block ? '🔴' : '⚪'} **${options.result}** · ${cause}\n\n${next}`,
     summary: `${cause} ${next}`,
+    partialReason: `The security review did not finish. ${cause} ${facts}`,
     conclusion: block ? 'failure' : 'neutral',
   }
 }

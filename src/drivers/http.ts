@@ -289,7 +289,7 @@ function classifyHttpErrorStatus(
   if (status === 401 || status === 403)
     return err({ _tag: 'Authorization', message: `HTTP agent provider rejected credentials (HTTP ${status}). Check PULLD_HTTP_API_KEY.` })
   if (status === 429)
-    return err({ _tag: 'Capacity', message: 'HTTP agent provider hit a rate limit (HTTP 429). Retry later.', limitConfirmed: true })
+    return err({ _tag: 'Capacity', message: 'HTTP agent provider hit a rate limit (HTTP 429). Retry later.', ...(/too large/i.test(clean) ? {} : { limitConfirmed: true }) })
   if (status >= 500 || status === 408)
     return err({ _tag: 'Transient', message: `HTTP agent provider returned HTTP ${status}${clean ? `: ${clean}` : '.'}` })
   if (status === 400 || status === 404 || status === 422)

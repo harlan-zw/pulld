@@ -1096,6 +1096,7 @@ describe('claude driver', () => {
   ])('confirms a limit without a reset time for %s', async (_name, resetsAt) => {
     const error = await reviewWithClaude([
       { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } },
+      { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: 'You have hit your weekly limit' }] } },
       { type: 'result', is_error: true, result: 'You have hit your weekly limit' },
     ])
     expect(error).toMatchObject({ _tag: 'Capacity', limitConfirmed: true })
@@ -1107,7 +1108,8 @@ describe('claude driver', () => {
     ['the disk is full', [], 'Error: EDQUOT: disk quota exceeded, write\n', 1],
     ['the budget of the operator is used up', [{ type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
     ['the network drops beside a file about limits', [{ type: 'result', is_error: true, result: 'API Error: Connection error.' }], 'Error: ENOENT, open /workspace/src/rate-limit.ts\n', 1],
-    ['Claude went on after a warning', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } }, { type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } }, { type: 'result', is_error: true, result: 'quota.ts failed' }], '', 1],
+    ['extra usage carries the review and Claude then crashes', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', overageStatus: 'allowed', isUsingOverage: true } }], 'FATAL ERROR: out of memory\n', 134],
+    ['extra usage carries the review and the budget is then used up', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', isUsingOverage: true } }, { type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
   ])('never confirms a limit when %s', async (_name, messages, stderr, exitCode) => {
     expect((await reviewWithClaude(messages, { stderr, exitCode }))?.limitConfirmed).toBeUndefined()
     // After a tool call, only a confirmed limit may start the review again.
@@ -2291,6 +2293,16 @@ describe('opencode driver', () => {
 })
 
 describe('http driver', () => {
+  it.each([
+    ['You exceeded your current quota', true],
+    ['Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', undefined],
+  ])('confirms a limit for HTTP 429 only when waiting can help: %s', async (message, confirmed) => {
+    const fetch = async () => Response.json({ error: { message } }, { status: 429 })
+    const result = await createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch }).run(makeContext({ model: 'local' }).ctx)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('probes unconfigured and Ollama/OpenAI endpoints, runs multi-round chat completions, and classifies errors', async () => {
     const unconfigured = createHttpDriver({ env: {} })
     const unconfiguredProbe = await unconfigured.probe()
