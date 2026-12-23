@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url'
 
 export function shouldCheckChanges(paths: string[]): boolean {
   const instructions = /(?:^|\/)(?:AGENTS|CLAUDE|GLOSSARY|COPY|VISION|SKILL)\.md$/i
-  return paths.some(path => path.length > 0 && (!path.endsWith('.md') || instructions.test(path) || path.startsWith('.github/') || path.startsWith('agent-context/')))
+  // Tests read the Markdown in these folders, so a change to it can break them.
+  const tested = ['.github/', 'agent-context/', 'plugins/', 'test/']
+  return paths.some(path => path.length > 0 && (!path.endsWith('.md') || instructions.test(path) || tested.some(folder => path.startsWith(folder))))
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

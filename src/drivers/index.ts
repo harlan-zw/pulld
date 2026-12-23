@@ -8,6 +8,7 @@ import { createClaudeDriver } from './claude.ts'
 import { createCodexDriver } from './codex.ts'
 import { createHttpDriver } from './http.ts'
 import { createOpenCodeDriver } from './opencode.ts'
+import { withPlainPrompts } from './plain-prompt.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -149,7 +150,7 @@ export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriv
     : cliDrivers
   if (isHttpDriverEnabled(effectiveEnv, options?.profile))
     drivers.push(createHttpDriver(driverOptions))
-  return drivers
+  return drivers.map(withPlainPrompts)
 }
 
 export async function probeAllDrivers(

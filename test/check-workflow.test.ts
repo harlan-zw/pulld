@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it, onTestFinished } from 'vitest'
 import { parse } from 'yaml'
@@ -66,6 +66,14 @@ function codeChanged(change: (git: (...args: string[]) => string, repo: string) 
 
 it('runs the suites when a rename turns code into text', () => {
   expect(codeChanged(git => git('mv', 'src/auth.ts', 'docs/auth.md'))).toBe('code=true')
+})
+
+it.each(['plugins/pulldemon/README.md', 'test/fixtures/left/answers/timeout.opus.md'])('runs the suites when text that a test reads changes: %s', (path) => {
+  expect(codeChanged((git, repo) => {
+    mkdirSync(dirname(join(repo, path)), { recursive: true })
+    writeFileSync(join(repo, path), '# Text\n')
+    git('add', '-A')
+  })).toBe('code=true')
 })
 
 it('skips the suites when only text changes', () => {

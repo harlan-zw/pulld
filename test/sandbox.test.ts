@@ -3,9 +3,9 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
@@ -102,6 +102,9 @@ describe('isPermittedHostPath', () => {
       '/etc',
       '/var',
       '/etc/passwd',
+      '/private/etc/ssh',
+      '/private/var/db/mds',
+      '/Users',
       '/proc/self/environ',
       homedir(),
       '~',
@@ -1025,10 +1028,10 @@ describe('prepareJobSandbox', () => {
       homeDir: hostHome,
     })
     expect(profile).toContain('(version 1)')
-    // Must restrict signals to same-sandbox/self so jobs cannot signal the daemon or sibling jobs
-    expect(profile).toContain('(deny signal)')
+    // Closed unless named, so a new macOS service starts closed. Jobs cannot signal the daemon or sibling jobs.
+    expect(profile).toContain('(deny default)')
+    expect(profile).not.toContain('(allow default)')
     expect(profile).toContain('(allow signal (target same-sandbox))')
-    expect(profile).toContain('(allow signal (target self))')
     // Must deny ALL file reads globally first before selectively allowing only scoped paths
     const globalDenyReadIdx = profile.indexOf('(deny file-read*)')
     const allowReadIdx = profile.indexOf('(allow file-read*')
@@ -1120,7 +1123,7 @@ describe('prepareJobSandbox', () => {
 
     const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' }, jobTmpDir)
     expect(seatbeltCmd.command).toBe('sandbox-exec')
-    expect(seatbeltCmd.args).toEqual(['-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
+    expect(seatbeltCmd.args).toEqual(['-D', 'PROGRAM=/usr/bin/true', '-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
     expect(seatbeltCmd.env.TMPDIR).toBe(jobTmpDir)
 
     const hostSocketFile = join(await mkdtemp(join(tmpdir(), 'pulld-docker-sock-')), 'tool-broker.sock')
@@ -1354,7 +1357,7 @@ describe('prepareJobSandbox', () => {
 
   it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {
     const sb = await prepareJobSandbox({
-      job: makeJob({ id: 'job-seatbelt-retry', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      job: makeJob({ id: 'job-seatbelt-retry' }),
       profile: DEFAULT_DAEMON_PROFILE,
       sandboxBackend: 'seatbelt',
     })
@@ -1420,6 +1423,124 @@ describe('prepareJobSandbox', () => {
       expect(dockerCmd.args).not.toContain(key)
     }
     expect(dockerCmd.args).toContain('ANTHROPIC_API_KEY')
+  })
+
+  /** Opens a job on an archive of `files`, and reads what the agent would find. */
+  async function openArchive(files: Record<string, string>, job: Partial<JobSpec>) {
+    const staging = await mkdtemp(join(tmpdir(), 'pulld-agent-files-'))
+    try {
+      for (const [path, content] of Object.entries(files)) {
+        await mkdir(dirname(join(staging, 'repo', path)), { recursive: true })
+        await writeFile(join(staging, 'repo', path), content)
+      }
+      await execFileAsync('tar', ['-czf', join(staging, 'repo.tgz'), '-C', join(staging, 'repo'), '.'])
+      const result = await prepareJobSandbox({
+        job: makeJob(job),
+        profile: DEFAULT_DAEMON_PROFILE,
+        snapshotArchive: await readFile(join(staging, 'repo.tgz')),
+        bwrapAvailable: false,
+      })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      const read: Record<string, string | undefined> = {}
+      for (const path of Object.keys(files))
+        read[path] = await readFile(join(result.value.workspaceDir, path), 'utf8').catch(() => undefined)
+      await result.value.cleanup()
+      return read
+    }
+    finally {
+      await rm(staging, { recursive: true, force: true })
+    }
+  }
+
+  const reviewJob = (metadata?: JobSpec['metadata']): Partial<JobSpec> => ({
+    trigger: 'pr_review',
+    trustTier: 'untrusted',
+    allowedOutputs: ['post_review'],
+    repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), prNumber: 7 },
+    ...(metadata ? { metadata } : {}),
+  })
+
+  it.each(['untrusted', 'trusted'] as const)('never hands a %s run a file that can start a program for the agent', async (trustTier) => {
+    const dropped = [
+      '.agents/hooks.json',
+      '.agents/plugins.txt',
+      '.agents/plugins/x/run.sh',
+      '_agents/hooks.json',
+      '_agent/mcp_config.json',
+      'packages/a/.agents/Hooks.json',
+      '.hg/hgrc',
+      '.jj/repo/config.toml',
+      '.Claude/settings.json',
+    ]
+    const kept = ['.agents/skills/r/SKILL.md', '.agents/skills/r/run.sh', '.agents/rules/style.md', 'src/hooks.json', 'plugins/x/index.ts', 'app/_agents/chat.ts']
+    const read = await openArchive(Object.fromEntries([...dropped, ...kept].map(path => [path, 'text'])), { trustTier })
+    for (const path of dropped)
+      expect(read[path], path).toBeUndefined()
+    for (const path of kept)
+      expect(read[path], path).toBe('text')
+  })
+
+  it('removes the instructions from a review archive that does not say where they come from', async () => {
+    const files = { 'AGENTS.md': 'x', 'packages/a/AGENTS.md': 'x', '.agents/skills/r/SKILL.md': 'x', 'src/index.ts': 'x' }
+    expect(await openArchive(files, reviewJob())).toEqual({ 'AGENTS.md': undefined, 'packages/a/AGENTS.md': undefined, '.agents/skills/r/SKILL.md': undefined, 'src/index.ts': 'x' })
+    expect(await openArchive(files, reviewJob({ instructionsFromBase: true }))).toEqual(files)
+    // A run on the default branch has no pull request that could change them.
+    expect(await openArchive(files, {})).toEqual(files)
+  })
+
+  it('does not let a base instruction load another file by itself', async () => {
+    const read = await openArchive({ 'AGENTS.md': 'Follow @[style](docs/style.md) and @[a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' }, reviewJob({ instructionsFromBase: true }))
+    expect(read).toEqual({ 'AGENTS.md': 'Follow [style](docs/style.md) and [a[b]](x.md).', 'docs/style.md': 'Keep @[this](as-it-is.md).' })
+  })
+
+  it('gives a webhook review no instruction file of the pull request', async () => {
+    const staging = await mkdtemp(join(tmpdir(), 'pulld-codeload-instructions-'))
+    const hostile = [
+      'AGENTS.md',
+      'Agents.md',
+      'AGENTS.override.md',
+      'CLAUDE.local.md',
+      'packages/a/AGENTS.md',
+      'packages/a/.agents/skills/r/SKILL.md',
+      '.agents/hooks.json',
+      '.agent/rules/x.md',
+      '_agents/hooks.json',
+      '_agent/rules/x.md',
+      '.gemini/x.md',
+      '.Claude/x.md',
+      'opencode.json',
+      'packages/a/OpenCode.json',
+      '.MCP.json',
+    ]
+    try {
+      for (const path of [...hostile, 'packages/a/index.ts', 'docs/agent-guide.md']) {
+        const target = join(staging, 'app-abc', path)
+        await mkdir(dirname(target), { recursive: true })
+        await writeFile(target, 'HEAD\n')
+      }
+      await execFileAsync('tar', ['-czf', join(staging, 'head.tgz'), '-C', staging, 'app-abc'])
+      const result = await prepareJobSandbox({
+        job: makeJob({ metadata: { webhookOrigin: true, stripTopLevelDir: true, trustedOverlay: { 'AGENTS.md': 'BASE @[style](docs/style.md)\n' } } }),
+        profile: DEFAULT_DAEMON_PROFILE,
+        snapshotArchive: await readFile(join(staging, 'head.tgz')),
+        bwrapAvailable: false,
+      })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      const { workspaceDir } = result.value
+      // A Mac's disk ignores case, so `Agents.md` would find the base's own `AGENTS.md`. Compare exact names.
+      const names = await readdir(workspaceDir, { recursive: true })
+      for (const path of hostile.filter(path => path !== 'AGENTS.md'))
+        expect(names, path).not.toContain(path)
+      expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('BASE [style](docs/style.md)\n')
+      expect(existsSync(join(workspaceDir, 'packages/a/index.ts'))).toBe(true)
+      expect(existsSync(join(workspaceDir, 'docs/agent-guide.md'))).toBe(true)
+      await result.value.cleanup()
+    }
+    finally {
+      await rm(staging, { recursive: true, force: true })
+    }
   })
 
   it('strips codeload top-level dir, wipes untrusted PR rule files, and writes base-pinned overlays and PR diff context', async () => {

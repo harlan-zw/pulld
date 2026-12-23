@@ -1,6 +1,6 @@
-import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
+import type { DriverSandboxPaths, MacLogin, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
-import type { JobSpec, TrustTier } from './protocol.ts'
+import type { AgentBackend, JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -23,6 +23,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   readlink,
   realpath,
   rm,
@@ -33,9 +34,11 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
+import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
+import { isReviewInstructionPath } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const TRUSTED_OVERLAY_RULE_FILES = new Set<string>(TRUSTED_RULE_FILES)
@@ -198,6 +201,10 @@ const FORBIDDEN_EXACT_DIRS = new Set<string>([
   '/sys',
   '/etc',
   '/var',
+  '/Users',
+  '/private',
+  '/private/tmp',
+  '/private/var',
 ])
 
 const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
@@ -206,6 +213,12 @@ const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
   '/etc',
   '/root',
   '/run',
+  // On macOS, /etc and /var are links into /private.
+  '/private/etc',
+  '/private/var/db',
+  '/private/var/root',
+  '/var/db',
+  '/var/root',
 ]
 
 const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
@@ -222,17 +235,7 @@ const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
   '/etc/ld.so.cache',
 ]
 
-const STRIPPED_WORKSPACE_ENTRIES = new Set<string>([
-  '.claude',
-  '.codex',
-  '.opencode',
-  '.gemini',
-  '.mcp.json',
-  'opencode.json',
-  'opencode.jsonc',
-  '.gitmodules',
-  '.env',
-])
+const STRIPPED_WORKSPACE_ENTRIES = new Set<string>(['.gitmodules', '.env'])
 
 function normalizePosix(value: string): string {
   const replaced = value.replace(/\\/g, '/')
@@ -510,7 +513,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
       })
     }
-    if (probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+    if (probe('sandbox-exec', seatbeltProbeArgs()))
       return ok('seatbelt')
     return err({
       _tag: 'Configuration',
@@ -555,7 +558,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
     return ok('bwrap')
 
-  if (platform === 'darwin' && probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+  if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
     return ok('seatbelt')
 
   if (outerSandbox || unsafeNoSandbox)
@@ -591,6 +594,8 @@ export interface SeatbeltOptions {
   env?: Record<string, string>
   unshareNet?: boolean
   homeDir?: string
+  /** Lets Apple's own `security` program, and nothing else, read the login Keychain. */
+  keychainLogin?: boolean
 }
 
 export const DOCKER_GUEST_WORKSPACE_DIR = '/pulld/workspace'
@@ -954,9 +959,84 @@ const SEATBELT_SYSTEM_READ_SUBPATHS: readonly string[] = [
   '/sbin',
   '/etc',
   '/private/etc',
-  '/dev',
   '/var/run',
   '/private/var/run',
+  // The system shell reads which shell to be, and every program reads the time zone.
+  '/private/var/select',
+  '/private/var/db/timezone',
+]
+
+/**
+ * System services that a program needs to find its user, resolve names and check certificates.
+ * Every other service is closed, because many of them act outside the sandbox for the program that asks.
+ */
+const SEATBELT_SERVICES: readonly string[] = [
+  'com.apple.SystemConfiguration.DNSConfiguration',
+  'com.apple.SystemConfiguration.configd',
+  'com.apple.bsd.dirhelper',
+  'com.apple.system.notification_center',
+  'com.apple.system.opendirectoryd.libinfo',
+  'com.apple.trustd',
+  'com.apple.trustd.agent',
+]
+
+/**
+ * The jobs that an agent may run under Seatbelt: only those that give it no shell.
+ * Seatbelt has no rule for `kern.procargs2`, so any shell could read the environment of your other programs.
+ */
+export function seatbeltTrustTiers(agent: AgentBackend): TrustTier[] {
+  switch (agent) {
+    // Pulldemon talks to the model itself, so there is no program with a shell.
+    case 'http':
+      return ['trusted', 'untrusted']
+    // Their shell is closed in an untrusted job, and open in a trusted one.
+    case 'claude':
+    case 'opencode':
+      return ['untrusted']
+    // Codex always has a shell, and the Antigravity driver never closes it. `auto` names no agent.
+    case 'codex':
+    case 'agy':
+    case 'auto':
+      return []
+  }
+}
+
+export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
+
+/**
+ * Facts about the machine that programs read when they start. A trailing dot means every name below it.
+ * `kern.proc` stays out, so a job cannot list your other programs.
+ */
+const SEATBELT_SYSCTLS: readonly string[] = [
+  'hw.',
+  'kern.argmax',
+  'kern.hostname',
+  'kern.maxfilesperproc',
+  'kern.maxproc',
+  'kern.ngroups',
+  'kern.osproductversion',
+  'kern.osrelease',
+  'kern.ostype',
+  'kern.osvariant_status',
+  'kern.osversion',
+  'kern.secure_kernel',
+  'kern.usrstack64',
+  'kern.version',
+  'machdep.cpu.',
+  'net.routetable.',
+  'sysctl.proc_cputype',
+  'vm.loadavg',
+]
+
+/** Not `/dev/tty` or `/dev/ttys*`: those are your own terminals, with everything that you type. */
+const SEATBELT_DEVICE_RULES: readonly string[] = [
+  '(allow file-read* (literal "/dev") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")',
+  '  (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd") (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd")',
+  '  (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  '(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/ptmx"))',
+  // A terminal that the job opened itself. macOS adds the extension when the job asks for a new one.
+  '(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))',
 ]
 
 function escapeSeatbeltString(value: string): string {
@@ -981,10 +1061,12 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const resolvedAgentConfig = resolve(options.agentConfigDir)
 
   const allowedReadSubpaths = new Set<string>(SEATBELT_SYSTEM_READ_SUBPATHS)
-  const allowedReadLiterals = new Set<string>()
-  const allowedWriteSubpaths = new Set<string>(['/dev'])
+  // macOS reads the root folder before any program starts. This shows its names, not what is in them.
+  const allowedReadLiterals = new Set<string>(['/'])
+  const allowedWriteSubpaths = new Set<string>()
   const allowedWriteLiterals = new Set<string>()
   const deniedWriteLiterals = new Set<string>()
+  const socketLiterals = new Set<string>()
   const metadataLiterals = new Set<string>([
     '/',
     resolvedHome,
@@ -1055,9 +1137,15 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   if (options.socketPath && options.socketPath.trim().length > 0) {
     const resolvedSock = resolve(options.socketPath)
     if (isPermittedHostPath(resolvedSock) && resolvedSock !== '/' && resolvedSock !== resolvedHome) {
-      allowedReadLiterals.add(resolvedSock)
-      allowedWriteLiterals.add(resolvedSock)
-      collectAncestorLiterals(resolvedSock, metadataLiterals)
+      // The socket does not exist yet, so follow links in its folder only.
+      const folder = dirname(resolvedSock)
+      const realSock = join(existsSync(folder) ? realpathSync(folder) : folder, basename(resolvedSock))
+      for (const sock of [resolvedSock, realSock]) {
+        allowedReadLiterals.add(sock)
+        allowedWriteLiterals.add(sock)
+        collectAncestorLiterals(sock, metadataLiterals)
+        socketLiterals.add(sock)
+      }
     }
   }
 
@@ -1093,12 +1181,33 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
 
   const lines: string[] = [
     '(version 1)',
-    '(allow default)',
-    '(deny signal)',
+    // Anything that this profile does not name stays closed: opening apps, mounting disks, changing settings.
+    '(deny default)',
+    '(allow process-exec*)',
+    '(allow process-fork)',
+    '(allow process-info* (target same-sandbox))',
     '(allow signal (target same-sandbox))',
-    '(allow signal (target self))',
+    '(allow sysctl-read',
+    ...SEATBELT_SYSCTLS.map(name => `  (${name.endsWith('.') ? 'sysctl-name-prefix' : 'sysctl-name'} "${name}")`),
+    ')',
+    '(allow system-socket)',
+    '(allow ipc-posix-sem)',
+    '(allow ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center"))',
+    '(allow pseudo-tty)',
+    '(allow file-map-executable)',
+    '(allow mach-lookup',
+    ...SEATBELT_SERVICES.map(service => `  (global-name "${service}")`),
+    ')',
     '(deny file-read*)',
+    // The internet and this machine's ports. Local sockets lead to Docker or an SSH agent, so only DNS is open.
+    '(allow network-outbound (remote ip))',
+    '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
+    '(allow network-bind (local ip "localhost:*"))',
+    '(allow network-inbound (local ip "localhost:*"))',
   ]
+
+  for (const socket of socketLiterals)
+    lines.push(`(allow network-outbound (literal "${escapeSeatbeltString(socket)}"))`)
 
   lines.push('(allow file-read-metadata')
   for (const literal of metadataLiterals)
@@ -1120,6 +1229,23 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   }
   lines.push(')')
 
+  // Read only, so a job can never change or remove a login. The agent's file tools stay outside.
+  if (options.keychainLogin === true) {
+    lines.push(
+      '(allow file-read* (require-all',
+      '  (process-path "/usr/bin/security")',
+      `  (require-any (subpath "${escapeSeatbeltString(join(resolvedHome, 'Library/Keychains'))}") (subpath "/private/var/db/mds")`,
+      // This file names the Keychain to use, for a person who does not use the usual one.
+      `    (literal "${escapeSeatbeltString(join(resolvedHome, 'Library/Preferences/com.apple.security.plist'))}"))`,
+      '))',
+      // Keychain files are encrypted. This service opens an item, for the same program only.
+      '(allow mach-lookup (require-all (process-path "/usr/bin/security") (global-name "com.apple.SecurityServer")))',
+    )
+  }
+
+  // The program that a PATH link leads to. `buildSeatbeltCommand` names it for each command.
+  lines.push('(allow file-read* (subpath (param "PROGRAM")))')
+
   if (options.unshareNet === true)
     lines.push('(deny network*)')
 
@@ -1131,6 +1257,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
 
+  lines.push(...SEATBELT_DEVICE_RULES)
+
   if (deniedWriteLiterals.size > 0) {
     lines.push('(deny file-write*')
     for (const literal of deniedWriteLiterals)
@@ -1141,6 +1269,12 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   return `${lines.join('\n')}\n`
 }
 
+/** Starts one program under the rules of a real job, so a passing check means that a review can start. */
+function seatbeltProbeArgs(): string[] {
+  const nowhere = '/private/var/empty'
+  return ['-D', 'PROGRAM=/usr/bin/true', '-p', buildSeatbeltProfile({ workspaceDir: nowhere, agentConfigDir: nowhere, trustTier: 'untrusted' }), '/usr/bin/true']
+}
+
 export function buildSeatbeltCommand(
   profilePath: string,
   command: string,
@@ -1148,13 +1282,18 @@ export function buildSeatbeltCommand(
   env: Record<string, string>,
   jobTmpDir?: string,
 ): { command: string, args: string[], env: Record<string, string> } {
+  const program = findProgram(command, env.PATH)
+  const linked = program ? resolveLinkedProgram(program) : undefined
   const nextEnv: Record<string, string> = {
     ...env,
-    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir) } : {}),
+    // A PATH entry such as `node_modules/.bin` would start programs from the change under review.
+    ...(env.PATH !== undefined ? { PATH: env.PATH.split(':').filter(isAbsolute).join(':') } : {}),
+    // Claude Code ignores TMPDIR on macOS and writes to /tmp, which the job cannot reach.
+    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir), CLAUDE_CODE_TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
     command: 'sandbox-exec',
-    args: ['-f', resolve(profilePath), command, ...args],
+    args: ['-D', `PROGRAM=${linked?.files ?? '/usr/bin/true'}`, '-f', resolve(profilePath), linked?.target ?? command, ...args],
     env: nextEnv,
   }
 }
@@ -1712,6 +1851,8 @@ export async function removeDockerContainer(
 }
 
 export interface PrepareSandboxOptions {
+  /** The agent that will run. Pass it when the job says `auto`. */
+  agent?: AgentBackend
   job: JobSpec
   profile: DaemonProfile
   snapshotArchive?: Buffer
@@ -1721,6 +1862,8 @@ export interface PrepareSandboxOptions {
   requireSandbox?: boolean
   /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
   loginFile?: string
+  /** The person's own Claude login on macOS. The same rule applies. */
+  macLogin?: MacLogin
   baseTempDir?: string
   hostEnv?: NodeJS.ProcessEnv
   removeContainer?: (containerName: string) => Promise<boolean | void>
@@ -1782,22 +1925,26 @@ async function verifyNoEscapingSymlinks(
   return ok(undefined)
 }
 
-async function stripUntrustedWorkspaceArtifacts(currentDir: string): Promise<void> {
+async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir = ''): Promise<void> {
   const entries = await readdir(currentDir)
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
-    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName)) {
+    const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
+    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName.toLowerCase()) || isAgentSettingsName(entryName)) {
       await rm(entryPath, { recursive: true, force: true })
       continue
     }
     const info = await lstat(entryPath)
-    if (!info.isDirectory())
+    if (!info.isDirectory()) {
+      if (isAgentProgram(relativePath))
+        await rm(entryPath, { force: true })
       continue
+    }
     if (entryName === '.git') {
       await rm(join(entryPath, 'hooks'), { recursive: true, force: true })
       continue
     }
-    await stripUntrustedWorkspaceArtifacts(entryPath)
+    await stripUntrustedWorkspaceArtifacts(entryPath, relativePath)
   }
 }
 
@@ -1823,6 +1970,36 @@ async function applyNoSnapshotPrDiff(
   }
 }
 
+async function removeInstructionFiles(workspaceDir: string, folder = ''): Promise<void> {
+  for (const entry of await readdir(join(workspaceDir, folder), { withFileTypes: true })) {
+    const path = folder ? `${folder}/${entry.name}` : entry.name
+    if (isReviewInstructionPath(path))
+      await rm(join(workspaceDir, path), { recursive: true, force: true })
+    else if (entry.isDirectory())
+      await removeInstructionFiles(workspaceDir, path)
+  }
+}
+
+async function removeInstructionImports(workspaceDir: string, folder = ''): Promise<void> {
+  for (const entry of await readdir(join(workspaceDir, folder), { withFileTypes: true })) {
+    const path = folder ? `${folder}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      await removeInstructionImports(workspaceDir, path)
+    }
+    else if (isReviewInstructionPath(path) && path.toLowerCase().endsWith('.md')) {
+      const text = await readFile(join(workspaceDir, path), 'utf8')
+      const plain = withoutInstructionImports(text)
+      if (plain !== text)
+        await writeFile(join(workspaceDir, path), plain)
+    }
+  }
+}
+
+/** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
+function isPullRequestReview(job: JobSpec): boolean {
+  return job.repo.prNumber !== undefined && (job.trustTier === 'untrusted' || job.allowedOutputs.includes('post_review'))
+}
+
 async function applyTrustedWebhookOverlays(
   workspaceDir: string,
   metadata: JobSpec['metadata'],
@@ -1835,9 +2012,8 @@ async function applyTrustedWebhookOverlays(
 
   const rawOverlay = isPlainObject(metadata.trustedOverlay) ? metadata.trustedOverlay : undefined
 
-  // Wipe untrusted root rule files from the extracted PR head before writing base-pinned overlays.
-  for (const ruleFile of TRUSTED_OVERLAY_RULE_FILES)
-    await rm(join(workspaceDir, ruleFile), { recursive: true, force: true })
+  // The archive holds the PR head. Remove its instruction files before writing the base-pinned ones.
+  await removeInstructionFiles(workspaceDir)
 
   // Prevent PR head tarballs from planting forged review context artifacts.
   await rm(join(workspaceDir, '.pulld-diff.patch'), { recursive: true, force: true })
@@ -1848,7 +2024,7 @@ async function applyTrustedWebhookOverlays(
       if (!TRUSTED_OVERLAY_RULE_FILES.has(name) || typeof content !== 'string')
         continue
       const targetPath = join(workspaceDir, name)
-      await writeFile(targetPath, content.slice(0, MAX_TRUSTED_OVERLAY_FILE_CHARS), { mode: 0o444 })
+      await writeFile(targetPath, withoutInstructionImports(content.slice(0, MAX_TRUSTED_OVERLAY_FILE_CHARS)), { mode: 0o444 })
       await chmod(targetPath, 0o444)
     }
   }
@@ -1985,6 +2161,18 @@ export async function prepareJobSandbox(
       message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
     })
   }
+  if (options.macLogin && (effectiveBackend !== 'seatbelt' || options.job.trustTier !== 'untrusted')) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Your own login on a Mac can enter only a Seatbelt sandbox whose agent has no shell.',
+    })
+  }
+  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(options.job.trustTier)) {
+    return err({
+      _tag: 'Configuration',
+      message: `On a Mac, Pulldemon starts only agents that have no shell in this job, because ${SEATBELT_SHELL_REASON} For this job, pass --sandbox docker.`,
+    })
+  }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
     return err({
       _tag: 'Configuration',
@@ -2100,6 +2288,12 @@ export async function prepareJobSandbox(
         return symlinkCheck
 
       await stripUntrustedWorkspaceArtifacts(workspaceDir)
+      if (isPullRequestReview(options.job)) {
+        // An archive from an older Action can hold the instructions of the pull request, and nothing in it says so.
+        if (options.job.metadata?.instructionsFromBase !== true)
+          await removeInstructionFiles(workspaceDir)
+        await removeInstructionImports(workspaceDir)
+      }
 
       // Preserve action-generated .pulld-diff.patch and .pulld-context.json across both trusted and
       // fork/untrusted reviews (buildStrippedSnapshot strips repo-committed copies before writing
@@ -2186,6 +2380,7 @@ export async function prepareJobSandbox(
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
         ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
+        keychainLogin: options.macLogin === 'keychain',
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
@@ -2231,6 +2426,7 @@ export async function prepareJobSandbox(
       guardScriptPath,
       ...(guardNodePath ? { guardNodePath } : {}),
       ...(options.loginFile ? { loginFile: options.loginFile } : {}),
+      ...(options.macLogin ? { macLogin: options.macLogin } : {}),
       mcpConfigPath,
       mcps,
       ...(wrapCommand ? { wrapCommand } : {}),
