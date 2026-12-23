@@ -2,7 +2,7 @@ import type { Result, TaskFailure } from '../types.ts'
 import type { OpenPullRequest, PollSnapshot } from './github.ts'
 import type { FinishedReview, Progress, WatchedPullRequest, WatchedRepository, WatchState } from './state.ts'
 import { err } from '../types.ts'
-import { localDate, MAX_ATTEMPTS, pruneClosed } from './state.ts'
+import { localDate, MAX_ATTEMPTS, pruneClosed, QUIET_MS } from './state.ts'
 
 export interface ReviewRequest {
   repository: string
@@ -46,8 +46,6 @@ export interface RunWatchOptions {
 
 const MINUTE_MS = 60_000
 export const POLL_MS = MINUTE_MS
-/** Agents push many times in a row. One review for the last push saves the person's plan. */
-export const QUIET_MS = 90_000
 const RETRY_MS = [MINUTE_MS, 10 * MINUTE_MS]
 const LIMIT_WITHOUT_RESET_MS = 30 * MINUTE_MS
 const LOGIN_RETRY_MS = 15 * MINUTE_MS

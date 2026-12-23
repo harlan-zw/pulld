@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createWatchState, pruneClosed, readWatchState, resumeWatchState, writeWatchState } from '../src/watch/state.ts'
+import { createWatchState, pruneClosed, QUIET_MS, readWatchState, resumeWatchState, writeWatchState } from '../src/watch/state.ts'
 
 const REPO = 'acme/app'
 const START = new Date(2026, 11, 24, 12, 0, 0).getTime()
@@ -19,6 +19,12 @@ afterEach(() => {
 })
 
 describe('the saved state of pulldemon watch', () => {
+  it('starts an interrupted review again at once', () => {
+    const state = createWatchState([REPO], 20, START)
+    state.pullRequests.push({ repository: REPO, number: 1, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewing', startedAt: START } })
+    expect(resumeWatchState(state, [REPO], 20, START + 1000).pullRequests[0]).toMatchObject({ attempts: 1, progress: { _tag: 'Waiting', pushedAt: START + 1000 - QUIET_MS } })
+  })
+
   it('gives up on a commit whose review keeps killing the process', () => {
     const state = createWatchState([REPO], 20, START)
     state.pullRequests.push({ repository: REPO, number: 1, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 3, progress: { _tag: 'Reviewing', startedAt: START } })
