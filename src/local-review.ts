@@ -37,7 +37,7 @@ import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, watchClaudeLogin } from './local-readiness.ts'
 import { takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -1926,20 +1926,28 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (access.localModel._tag === 'Refused')
     return err({ _tag: 'Configuration', message: access.localModel.reason })
 
+  const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
   const model = options.model ?? repoConfig.model
   const { selection } = await probeLocalReview({
     env,
     profile,
     access,
+    platform,
+    reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
     sandboxed: sandbox.value !== 'none',
-    requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
+    ...(options.driver ? { requested: options.driver } : {}),
+    ...(repoConfig.agent ? { repositoryAgent: repoConfig.agent } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   })
   if (selection._tag === 'Err')
-    return err({ _tag: 'Configuration', message: `${selection.error.detail}${selection.error.remedy.includes('\n') ? '\n\n' : ' '}${selection.error.remedy}` })
+    return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
   const selectedDriver = selection.value
+  const login = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
+    ? findClaudeLogin(env, platform)
+    : undefined
+  const loginFile = login?._tag === 'Ok' ? login.value : undefined
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
@@ -2070,6 +2078,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         snapshotArchive,
         sandboxBackend: sandbox.value,
         requireSandbox: options.unsafeNoSandbox !== true,
+        ...(loginFile ? { loginFile } : {}),
       })
       if (prepared._tag === 'Err')
         return prepared
@@ -2098,10 +2107,20 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         },
       })
     }
-    const initial = await freshContext()
-    if (initial._tag === 'Err')
-      return initial
-    return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+    const attempt = async (): Promise<Result<ReviewTurn>> => {
+      const initial = await freshContext()
+      if (initial._tag === 'Err')
+        return initial
+      const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
+      return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(() => {
+        const clash = findClash?.()
+        if (clash)
+          warnings.push(clash)
+      })
+    }
+    const first = await attempt()
+    // Claude on the host can replace the login file during a review. A second mount picks up the new one.
+    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? attempt() : first
   }
 
   // The two reviews are merged by title later, so take the mark from each of them first.
@@ -2124,6 +2143,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
+      if (turnResult.error._tag === 'Authorization' && loginFile) {
+        return err({
+          _tag: 'Authorization',
+          message: 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
+        })
+      }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
         return err({
           _tag: 'Authorization',

@@ -4,11 +4,13 @@ import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './p
 import type { SandboxBackend } from './sandbox.ts'
 import type { ProviderAccess, ProviderCredential } from './trust.ts'
 import type { Result } from './types.ts'
+import { closeSync, fstatSync, openSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { claudeLoginPath } from './claude-environment.ts'
+import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
-import { detectSandboxBackend } from './sandbox.ts'
+import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -20,7 +22,17 @@ export function localProfilePath(env: NodeJS.ProcessEnv): string {
 
 interface ReadinessFailure {
   detail: string
+  /** One line for doctor. */
   remedy: string
+  /** Exact next steps for a review that could not start. */
+  next?: string
+}
+
+const runThis = (command: string): string => `Run this, then try again:\n  ${command}`
+
+/** Explains why a review did not start. The first line is the cause, and the next step is a command. */
+export function formatCannotReview(failure: ReadinessFailure): string {
+  return `Can't review yet. ${failure.detail}\n\n${failure.next ?? failure.remedy}\n\nNo code was sent. No files changed.`
 }
 
 export function detectLocalSandbox(options: {
@@ -47,13 +59,62 @@ export function detectLocalSandbox(options: {
   })
 }
 
+type ClaudeLogin = Result<string, { detail: string, command: string }>
+
+const quotePath = (path: string): string => /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
+
+function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
+  const file = claudeLoginPath(env)
+  const info = statSync(file, { throwIfNoEntry: false })
+  if (!info?.isFile())
+    return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
+  if ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())
+    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${quotePath(file)}` })
+  return ok(file)
+}
+
+/**
+ * Finds the file that holds a Claude login. Pulldemon checks that it exists and is private.
+ * It never opens the file. Only the Claude program reads it, inside the sandbox.
+ */
+export function findClaudeLogin(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): ClaudeLogin {
+  // Other systems keep the login elsewhere, so a missing file does not mean "signed out" there.
+  return platform === 'linux'
+    ? findLinuxClaudeLogin(env)
+    : err({ detail: 'Pulldemon could not check your Claude login on this system.', command: 'claude auth status' })
+}
+
+const OPEN_WITHOUT_ACCESS = 0o10000000 // O_PATH on Linux. The handle cannot read or write.
+
+/**
+ * Notices a rare clash. Claude on the host replaced the login file while Claude in the sandbox saved a
+ * new login into the old one. Only the file's number and time are read, never its content.
+ */
+export function watchClaudeLogin(file: string): () => string | undefined {
+  const handle = openSync(file, OPEN_WITHOUT_ACCESS)
+  const mounted = fstatSync(handle)
+  return () => {
+    const savedInSandbox = fstatSync(handle).mtimeMs !== mounted.mtimeMs
+    closeSync(handle)
+    const replacedOnHost = statSync(file, { throwIfNoEntry: false })?.ino !== mounted.ino
+    return savedInSandbox && replacedOnHost
+      ? 'Claude Code saved a new login in two places during this review. If it says that you are signed out, run claude auth login.'
+      : undefined
+  }
+}
+
 interface LocalDriverOptions {
   env: NodeJS.ProcessEnv
   profile?: DaemonProfile
   model?: string
+  platform?: NodeJS.Platform
   sandboxed: boolean
   /** Which credentials may review this change. Comes from `decideProviderAccess`. */
   access: ProviderAccess
+  /** The command that a person typed, for messages that name the next one. */
+  reviewCommand?: string
+  /** True when OLLAMA_HOST is there, but nothing answers and nobody named a model. */
+  ignoreOllama?: boolean
 }
 
 /** Access for a person's own edits. Setup commands ask before any change exists. */
@@ -90,6 +151,25 @@ function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, 
   }
 }
 
+const PROVIDER_LABELS: Record<ConcreteAgentBackend, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode', http: 'a local model' }
+
+function findHttpModel({ env, profile, model }: LocalDriverOptions): string | undefined {
+  return (model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim() || undefined
+}
+
+/** A provider that the person set up, with an address or a key, and that may review this change but is not ready. */
+function findStoppedProvider(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): DaemonDriverStatus | undefined {
+  const { access, env, profile, sandboxed } = options
+  return statuses.find(({ kind, ready }) => {
+    if (ready || (requested === 'auto' ? profile?.driverOrder.includes(kind) === false : requested !== kind))
+      return false
+    const credential = providerCredential(kind, env, sandboxed)
+    return access[credential]._tag === 'Allowed' && (kind === 'http'
+      ? isHttpDriverEnabled(env, profile) && !options.ignoreOllama
+      : credential === 'apiKey' && findProgram(kind, env.PATH) !== undefined)
+  })
+}
+
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
   const { env, profile, model, sandboxed, access } = options
   const credential = providerCredential(kind, env, sandboxed)
@@ -97,11 +177,8 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
-  if (kind === 'http') {
-    return (model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim()
-      ? undefined
-      : 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
-  }
+  if (kind === 'http')
+    return findHttpModel(options) ? undefined : 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
   if (kind === 'opencode') {
     if (sandboxed && credential === 'planLogin')
       return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
@@ -111,7 +188,12 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
   // Codex checks its own sandbox requirements in its probe.
   if (!sandboxed || kind === 'codex')
     return
-  return `The local review sandbox cannot use ${kind === 'claude' ? 'Claude Code' : 'Antigravity'} host logins.`
+  if (kind !== 'claude')
+    return 'The local review sandbox cannot use Antigravity host logins.'
+  if (!findProgram('claude', env.PATH))
+    return 'Claude Code is not installed.'
+  const login = findClaudeLogin(env, options.platform)
+  return login._tag === 'Err' ? login.error.detail : undefined
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
@@ -126,40 +208,100 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   })
 }
 
+function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string, sandboxed: boolean): string {
+  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
+  const key = sandboxed ? 'OPENAI_API_KEY' : 'CODEX_API_KEY'
+  return [
+    ...(planLogin._tag === 'Allowed'
+      ? ['Use one of these:', '', '  Your Claude plan', '    Install Claude Code from https://claude.com/claude-code. Then run:', '    claude auth login']
+      : ['Use one of these instead:']),
+    '',
+    '  A model on this machine',
+    '    Start Ollama. Set PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL. Then run:',
+    `    ${reviewCommand} --driver http`,
+    '',
+    '  An OpenAI key',
+    `    Install Codex. Set ${key}.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
+    `    ${reviewCommand} --driver codex`,
+  ].join('\n')
+}
+
+function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): ReadinessFailure {
+  const { access, env, sandboxed, reviewCommand = 'npx pulldemon review' } = options
+  const problem = statuses.find(driver => driver.kind === requested)?.detail
+  const unavailable = `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
+  const alternative = statuses.find(driver => driver.ready)
+  // A person's code must not go to another company by surprise, so say where this command sends it.
+  const useInstead = alternative && `To use ${alternative.kind === 'claude' ? 'your Claude login' : PROVIDER_LABELS[alternative.kind]} instead, run:\n  ${reviewCommand} --driver ${alternative.kind}${alternative.kind === 'claude' ? '\nYour code then goes to Anthropic, on your own plan.' : ''}`
+
+  // OpenCode has no model of its own here, so name the setting. Its status says this also when it is not installed.
+  const modelRemedy = openCodeModelRemedy(options.model ?? options.profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
+  const needsModel = modelRemedy !== undefined && findProgram('opencode', env.PATH) !== undefined && statuses.some(({ detail }) => detail === modelRemedy)
+
+  const stopped = findStoppedProvider(options, statuses, requested)
+  if (stopped) {
+    return {
+      detail: `You set up ${PROVIDER_LABELS[stopped.kind]}, but it is not ready. ${stopped.detail ?? ''}`.trim(),
+      remedy: needsModel && stopped.detail === modelRemedy ? `To use OpenCode: ${modelRemedy}` : 'Fix that, or choose another provider with --driver.',
+      next: ['Fix that, then run the review again.', useInstead].filter(Boolean).join('\n\n'),
+    }
+  }
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
+  // A change of unknown origin has its own next step. Other advice would only hide it.
+  if (decision._tag === 'Refused' && decision.next)
+    return { detail: decision.reason, remedy: decision.next, next: decision.next }
+  if (alternative) {
+    return {
+      detail: requested === 'auto'
+        ? 'No configured agent provider is ready for a local review.'
+        : requested === 'http' && !problem ? 'You did not set up a local model.' : unavailable,
+      remedy: `Run "pulld review --driver ${alternative.kind}" or update your profile.`,
+      ...(useInstead ? { next: useInstead } : {}),
+    }
+  }
+  // Signing in is the shortest way to a review, so name only that when Claude Code is installed.
+  if (sandboxed && access.planLogin._tag === 'Allowed' && (requested === 'auto' || requested === 'claude') && findProgram('claude', env.PATH)) {
+    const login = findClaudeLogin(env, options.platform)
+    const { detail, command } = login._tag === 'Err' ? login.error : { detail: 'Claude did not accept your login.', command: 'claude auth login' }
+    return { detail, remedy: `Run ${command}.`, next: runThis(command) }
+  }
+
+  if (needsModel && decision._tag === 'Allowed' && (requested === 'auto' || requested === 'opencode'))
+    return { detail: 'OpenCode does not know which model to use.', remedy: `To use OpenCode: ${modelRemedy}`, next: `${modelRemedy} Then run the review again.` }
+
+  return {
+    detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
+    next: otherWays(access, reviewCommand, sandboxed),
+  }
+}
+
 export async function probeLocalReview(options: LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
   requested?: AgentBackend
+  /** The provider that the repository names. It never overrules the person's own choice, and never chooses their login. */
+  repositoryAgent?: AgentBackend
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
+  const { env, profile, repositoryAgent, sandboxed, signal } = options
   const drivers = options.drivers ?? createLocalReviewDrivers(options)
-  const statuses = await probeAllDrivers(drivers, options.signal)
-  const requested = options.requested ?? options.profile.defaultAgent
-  const selected = selectReadyDriver(drivers, statuses, requested, options.profile.driverOrder)
+  const statuses = await probeAllDrivers(drivers, signal)
+  const spendsLogin = (kind: ConcreteAgentBackend): boolean => providerCredential(kind, env, sandboxed) === 'planLogin'
+  const requested = options.requested
+    ?? (repositoryAgent && profile.defaultAgent === 'auto' && (options.drivers || repositoryAgent === 'auto' || !spendsLogin(repositoryAgent)) ? repositoryAgent : undefined)
+    ?? profile.defaultAgent
+  const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, profile.driverOrder)
+  const hasOnlyOllamaHost = !env.PULLD_HTTP_BASE_URL?.trim() && profile.defaultAgent !== 'http' && !findHttpModel(options)
+  const ignoreOllama = Boolean(env.OLLAMA_HOST?.trim()) && hasOnlyOllamaHost && !(await createHttpDriver({ env }).probe(signal)).ready
+  const setup = { ...options, ignoreOllama }
+
+  // A model or a key that the person set up wins. If it is not ready, their code must not go to another company.
+  const selected = select(statuses.filter(({ kind }) => !spendsLogin(kind)))
+    ?? (requested === 'auto' && findStoppedProvider(setup, statuses, requested) ? null : select(statuses))
   if (selected)
     return { statuses, selection: ok(selected) }
 
-  // A change of unknown origin has its own next step. Other advice would only hide it.
-  const refused = options.access[requested === 'auto' ? 'planLogin' : providerCredential(requested, options.env, options.sandboxed)]
-  if (refused._tag === 'Refused' && refused.next)
-    return { statuses, selection: err({ detail: refused.reason, remedy: refused.next }) }
-
-  const alternative = statuses.find(driver => driver.ready)
-  const problem = statuses.find(driver => driver.kind === requested)?.detail
-  const { planLogin, apiKey } = options.access
-  const detail = requested === 'auto'
-    ? planLogin._tag === 'Refused' && !alternative ? planLogin.reason : 'No configured agent provider is ready for a local review.'
-    : `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
-  const setting = apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''
-  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
-  const configure = options.sandboxed ? 'Configure Codex or OpenCode with OPENAI_API_KEY locally' : 'Configure Codex with CODEX_API_KEY locally'
-  const openCodeRemedy = openCodeModelRemedy(options.model ?? options.profile.models.opencode ?? options.env.PULLD_OPENCODE_MODEL)
-  const remedy = alternative
-    ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`
-    : requested === 'http'
-      ? `${setting}Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.`
-      : openCodeRemedy && statuses.some(driver => driver.detail === openCodeRemedy)
-        ? `To use OpenCode: ${openCodeRemedy}`
-        : `${setting}${configure}, or select a local model with "pulld review --driver http".`
-  return { statuses, selection: err({ detail, remedy }) }
+  return { statuses, selection: err(explainNotReady(setup, statuses, requested)) }
 }
