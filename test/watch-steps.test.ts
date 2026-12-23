@@ -154,6 +154,11 @@ describe('the review step of pulldemon watch', () => {
     expect(runReview).not.toHaveBeenCalled()
   })
 
+  it('sends a person to doctor for help that does not fit on one line', async () => {
+    const { steps: { review } } = steps(ok(result()), { detail: 'AppArmor blocks Bubblewrap.', remedy: 'Run this, then try again:\n  one &&\n  two\n\nIt needs sudo.' })
+    expect(await review(request)).toMatchObject({ error: { message: 'AppArmor blocks Bubblewrap. Run npx pulldemon doctor to see how to fix it.' } })
+  })
+
   it('turns a long terminal message into one line that keeps the command', async () => {
     const message = 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.'
     expect(await steps(err({ _tag: 'Authorization', message })).steps.review(request))
