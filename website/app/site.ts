@@ -10,6 +10,8 @@ interface SiteLink {
 export const docLinks: SiteLink[] = [
   { label: 'First review', to: '/docs/first-review/' },
   { label: 'Review a pull request', to: '/docs/review-a-pull-request/' },
+  { label: 'Watch your pull requests', to: '/docs/watch/' },
+  { label: 'A machine that stays on', to: '/docs/always-on-machine/' },
   { label: 'Limits and failures', to: '/docs/limits-and-failures/' },
   { label: 'Where your code goes', to: '/docs/where-your-code-goes/' },
   { label: 'Remove it completely', to: '/docs/remove/' },

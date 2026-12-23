@@ -2,13 +2,14 @@
 
 `npx pulldemon review` adds no settings and no background service. npm keeps a copy in its cache, and that is all.
 
-Follow these steps only if you connected GitHub or installed the background service.
+Follow these steps only if you watched repositories, connected GitHub or installed a background service.
 
 ## On your machine
 
-First stop the service. This works on Linux and macOS.
+First stop the services. This works on Linux and macOS.
 
 ```bash
+npx pulldemon watch --uninstall
 npx pulldemon service uninstall
 ```
 

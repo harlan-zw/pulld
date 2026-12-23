@@ -1,0 +1,64 @@
+# Watch your pull requests
+
+Get a review on every push. Pulldemon looks for your new commits once a minute, reviews them on your machine, and keeps one comment on each pull request.
+
+## Start it
+
+First [run a review](first-review.md) and sign in to the [GitHub CLI](https://cli.github.com). Then name the repositories to watch.
+
+```bash
+npx pulldemon watch owner/repo owner/other-repo
+```
+
+It works on public and private repositories. You can name 20.
+Reviews arrive while this terminal is open. Press Ctrl+C to stop.
+
+## Keep it on in the background
+
+Install Pulldemon once, then turn the terminal watcher into a service.
+
+```bash
+npm install --global pulldemon
+pulldemon watch owner/repo --install
+```
+
+It starts again when you log in. This works on Linux, WSL2 and macOS.
+To see the plan without a change, add `--dry-run`.
+
+To turn it off, run this.
+
+```bash
+pulldemon watch --uninstall
+```
+
+## See what it does
+
+```bash
+npx pulldemon status
+```
+
+`status` lists each pull request. It says if it was reviewed, and if not, why.
+
+## What it reviews
+
+| Pull request | Reviewed? |
+| --- | --- |
+| You opened it | Yes |
+| An agent opened it, and you listed that account | Yes. See [whose pull request is it](review-a-pull-request.md#whose-pull-request-is-it) |
+| Another person opened it | No |
+| It is a draft | No. Mark it ready to get a review |
+
+## What happens when
+
+| When | Pulldemon |
+| --- | --- |
+| You push several times | Waits for 90 quiet seconds, then reviews the last commit |
+| You push during a review | Stops that review and starts on the new commit |
+| Your machine sleeps | Reviews the newest commits after it wakes |
+| Your plan reaches its limit | Posts nothing, waits for the reset, then goes on |
+| A review fails | Tries three times. Then `status` names the reason |
+| It has done 20 reviews today | Goes on tomorrow |
+
+To change the daily limit, add `--daily-limit 40`.
+
+Your machine must be on. For reviews at any hour, use [a machine that stays on](always-on-machine.md).

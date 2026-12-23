@@ -65,5 +65,6 @@ It reads the rules from the branch you merge into. A pull request cannot change 
 
 ## Review every pull request
 
-To get a review on each push, run Pulldemon as a background service and connect it through GitHub Actions.
-Follow [Connect GitHub](guides/connect-github.md). Your machine must be on.
+[Watch your pull requests](watch.md) reviews each push from your own machine. Start there.
+
+To review through GitHub Actions, with a bot name and a check, follow [Connect GitHub](guides/connect-github.md).
