@@ -20,6 +20,7 @@ import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
 import { defaultRepoPulldConfig, resolveZeroTouchDefaults } from '../src/repo-policy.ts'
 import { ok } from '../src/types.ts'
+import { resultOf } from './fixtures/comment-result.ts'
 
 class MockActionSocket implements ActionWebSocket {
   readyState = 1
@@ -1174,35 +1175,35 @@ describe('report_harness_issue handling in runAction', () => {
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 84, valueSignals: { impact: 88, craft: 82, proof: 80 }, visionFit: 'Aligned', scopeFit: 'Focused' },
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [] },
     ])
-    expect(preservedPrimary).toContain('🟢 **Ready** · V84')
-    expect(preservedPrimary).toContain('- **Value:** `V84` (solid · impact 88 · craft 82 · proof 80 · vision Aligned · scope Focused)')
+    expect(resultOf(preservedPrimary)).toMatchObject({ result: 'ready', value: 84 })
 
     const tookMin = await runConsolidation([
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 88 },
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 73 },
     ])
-    expect(tookMin).toContain('🟢 **Ready** · V73')
+    expect(resultOf(tookMin)).toMatchObject({ result: 'ready', value: 73 })
 
     const zeroVeto = await runConsolidation([
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 91 },
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 0 },
     ])
-    expect(zeroVeto).toContain('🟠 **Dismissal recommended** · V0')
+    expect(resultOf(zeroVeto)).toMatchObject({ result: 'dismiss', value: 0 })
 
     // Signals-only V0 veto overrides an explicit V91 from another pass, and lower score keeps its own original signals
     const signalsZeroVeto = await runConsolidation([
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 91, valueSignals: { impact: 92, craft: 90, proof: 90 } },
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: { impact: 0, craft: 0, proof: 0 } },
     ])
-    expect(signalsZeroVeto).toContain('🟠 **Dismissal recommended** · V0')
-    expect(signalsZeroVeto).toContain('impact 0 · craft 0 · proof 0')
+    expect(resultOf(signalsZeroVeto)).toMatchObject({ result: 'dismiss', value: 0 })
+    // A person sees a question, never a score.
+    expect(signalsZeroVeto).toContain('🟡 **Please check that you want this change.**\n\nThe reviewer saw no clear use for it.\n')
 
     const lowerPreservesOwnSignals = await runConsolidation([
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 88, valueSignals: { impact: 90, craft: 88, proof: 84 } },
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 73, valueSignals: { impact: 70, craft: 76, proof: 74 } },
     ])
-    expect(lowerPreservesOwnSignals).toContain('🟢 **Ready** · V73')
-    expect(lowerPreservesOwnSignals).toContain('impact 70 · craft 76 · proof 74')
+    expect(resultOf(lowerPreservesOwnSignals)).toMatchObject({ result: 'ready', value: 73 })
+    expect(resultOf(lowerPreservesOwnSignals)).toMatchObject({ result: 'ready' })
   })
 
   it('shows the specific decision on restricted reviews and still requires a maintainer', () => {

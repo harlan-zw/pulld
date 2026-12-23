@@ -65,7 +65,7 @@ const others = [
   other(4, 'octocat', 'An old timer can clear a new preview', 'cannot tell'),
 ]
 
-const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst: true }?]> = {
+const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst?: true, controls?: true }?]> = {
   'clean': [{ ...none, files: 10, headSha: 'bcba0f8352e52ef1e259e0d98357973255eca457', change: 'A clean patch release now gets a lighter label than a script change. The merge rules stay the same.' }, { runUrl: run(49688425968) }],
   'clean-workflow': [gate, { agent: 'Antigravity', runUrl: run(50933044036) }],
   'clean-passed': [{ ...gate, checks: { state: 'passed' } }],
@@ -76,6 +76,13 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'paid-key': [release, { agent: 'Codex', brand: '' }],
   'one-problem': [{ ...heading, problems: [deploy] }],
   'own-account': [{ ...heading, problems: [deploy] }, { runUrl: undefined }, { labelFirst: true }],
+  'built-file': [{ ...app, files: 9, read: { path: 'dist/action.mjs', reason: 'Pulldemon does not read built files, and this one changed.' }, unreadable: ['dist/action.mjs'] }],
+  'auto-merge': [{ ...gate, checks: { state: 'passed' }, autoMerge: true }],
+  'outside-text': [{ ...gate, leftOut: 'The title and description were left out, because renovate[bot] is not in `outsideAuthors`' }],
+  'one-text': [{ ...none, headSha: gate.headSha, files: 2, prose: 'The change looks right.\n\n- `src/fee.ts:4` The rounding differs from the invoice.' }],
+  'no-diff': [{ ...gate, caution: 'It changes `.github/workflows/pulld.yml`. A mistake there can do real harm.' }],
+  'uncleared': [{ ...gate, files: 214, partial: { reason: 'The diff is too large to review in full', omittedFiles: ['src/fees.ts'] }, uncleared: true, earlier: [old(key, 'not checked')] }],
+  'boxes': [{ ...app, possible: [{ ...key, id: 'b'.repeat(64), confidence: 70 }], notes: notes.map((note, index) => ({ ...note, id: String(index).repeat(64) })) }, { runUrl: run(49583191747) }, { controls: true }],
   'answer-lost': [{ ...gate, lostAnswer: 'One finding could not be read: "The key is printed in the log".' }],
   'several': [{ ...app, problems: [key], notes }, { agent: 'Codex', runUrl: run(49583191747) }],
   'three-problems': [{ ...app, problems: [

@@ -24,6 +24,7 @@ import type {
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
+import type { ReviewFacts } from './publisher/review-comment.ts'
 import type { ZeroTouchEventInput } from './repo-policy.ts'
 import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewCapacityReason, ReviewRetry, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
@@ -38,7 +39,7 @@ import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/basel
 import { describePlanLimit, noteOnEarlierReview, stopOwnAutoMerge } from './action/plan-limit.ts'
 import { refreshReviewLabel } from './action/refresh-label.ts'
 import { createReviewLabels } from './action/review-labels.ts'
-import { readPullRequestStatus } from './action/review-status.ts'
+import { readPullRequestStatus, readReviewCi } from './action/review-status.ts'
 import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
@@ -1299,6 +1300,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let forceFullReview = false
   let outsideIssue = false
   let textLeftOut: string | undefined
+  let leftOutNote: string | undefined
   const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
   // Zero-LLM `@pulld` command router & 1-click checkbox router on `issue_comment` when prompt is empty.
@@ -1871,6 +1873,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson
     effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
     const login = String(githubObject(payloadPr.user)?.login ?? 'the author').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    leftOutNote = `The title and description were left out, because ${login.replaceAll('`', '')} is not in \`outsideAuthors\``
     textLeftOut = `Title and description left out · ${login} is not in outsideAuthors`
     log(`[pulld] system: ${textLeftOut}.`)
     if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
@@ -5667,6 +5670,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     })()
 
     await progressProjector?.stop()
+    const reviewFacts: ReviewFacts = {
+      ...(reviewFiles ?? capturedDiff?.files ? { files: (reviewFiles ?? capturedDiff!.files).length } : {}),
+      ...(typeof payloadPr?.title === 'string' ? { title: payloadPr.title } : {}),
+      ...(capturedDiff?.skippedFiles?.length ? { skipped: capturedDiff.skippedFiles } : {}),
+      ...(snapshotUrl === undefined || snapshotHeadVerified === false ? { linesOnly: true } : {}),
+      ...(leftOutNote ? { leftOut: leftOutNote } : {}),
+      gap: basePolicyUnverifiedReason ?? (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
+      checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
+        ? (await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository }, explicitPolicyBaseBranch, undefined, checkRunId)).checks
+        : undefined,
+    }
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
@@ -5738,6 +5752,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(partialReview ? { partial: partialReview } : {}),
         ...(checksEarlier ? {} : { outdatedReviewer: true }),
         ...(notRead ? { notRead } : {}),
+        facts: reviewFacts,
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,

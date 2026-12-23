@@ -15,7 +15,6 @@ import { runCli } from '../src/cli.ts'
 import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
 import { formatStateMarker } from '../src/publisher.ts'
 import {
-  DEFAULT_ATTRIBUTION_FOOTER,
   findingFingerprint,
   formatDismissedMarker,
   formatOverviewMarker,
@@ -26,6 +25,7 @@ import {
 } from '../src/review-format.ts'
 import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
+import { resultOf } from './fixtures/comment-result.ts'
 import { diffOf } from './fixtures/diff.ts'
 
 const execFileAsync = promisify(execFile)
@@ -351,21 +351,18 @@ describe('pulld action v1', () => {
       expect(reviewOutputs(result)).toMatchObject({ 'review-status': 'incomplete', 'review-reason': scenario === 'closed PR' ? 'closed' : 'partial_review', 'blocking-count': '' })
     else
       expect(reviewOutputs(result)).toMatchObject({ 'review-status': 'completed', 'reviewed-sha': headSha, 'review-verdict': 'review', 'blocking-count': '0' })
-    expect(overview).toContain('Review context')
+    expect(overview).toContain('Automated review by')
     if (scenario === 'same repository') {
       expect(lookups).toEqual(['/repos/owner/repo/issues/81'])
       expect(context).toMatchObject({ relatedWork: [{ kind: 'pr', number: 81, state: 'closed' }] })
       expect(JSON.stringify(context)).not.toContain('Private title')
-      expect(overview).toContain('PR #81')
       expect(overview).not.toContain('Private title')
     }
     else {
       expect(lookups).toEqual([])
     }
-    expect(overview).toContain('src/math.ts')
-    expect(overview).toContain('**Review**')
-    expect(overview.includes('**Partial review.**')).toBe(scenario === 'truncated diff')
-    expect(/fork/i.test(overview)).toBe(isFork)
+    expect(resultOf(overview)).toMatchObject({ result: 'review', partial: scenario === 'truncated diff' ? true : undefined })
+    expect(/fork/i.test(resultOf(overview).flag ?? '')).toBe(isFork)
   })
 
   it.each([
@@ -551,7 +548,7 @@ describe('pulld action v1', () => {
             ...(ci === 'prior review with failing namesake' ? [{ name: 'pulld / review', app: { id: 89 }, status: 'completed', conclusion: 'failure' }] : []),
           ] })
         }
-        const running = late && (checks++ === 0 || ci === 'still running')
+        const running = late && (checks++ <= 1 || ci === 'still running')
         return Response.json({ check_runs: [
           { name: 'pulld / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/1` },
           ...(ci === 'required merge job failed' ? [{ name: 'review / pulld', app: { id: 42 }, status: 'completed', conclusion: 'success' }] : []),
@@ -574,7 +571,7 @@ describe('pulld action v1', () => {
         return Response.json({ statuses: ci === 'status failed' ? [{ context: 'build', state: 'failure' }] : [] })
       }
       if (method === 'POST' && path === '/labels' && ci === 'superseded during label creation' && body.name === 'pulld:ready') {
-        overview = overview.replace('**Ready**', '**Blocked**')
+        overview = overview.replace(/^🟢 .*$/mu, '🟠 **Blocked**')
         return Response.json(body, { status: 201 })
       }
       if (method === 'POST' && path === '/labels')
@@ -683,7 +680,8 @@ describe('pulld action v1', () => {
         },
       })
       if (late) {
-        await vi.waitFor(() => expect(checks).toBe(1), { timeout: 3000 })
+        // Once for the comment, and once for the label.
+        await vi.waitFor(() => expect(checks).toBe(2), { timeout: 3000 })
         if (ci === 'still running') {
           await vi.advanceTimersByTimeAsync(210_000)
           expect(labels.has('pulld:working')).toBe(true)
@@ -700,20 +698,22 @@ describe('pulld action v1', () => {
         expect(await action).toMatchObject({ value: { shouldFail: true } })
         expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
         expect(writes).not.toContain('pulld:ready')
-        expect(overview).toContain(`**Partial review.** ${scenario === 'no diff' || scenario === 'an answer that is no diff' ? 'GitHub did not return the diff.' : scenario === 'diff without a changed file' ? 'The diff does not contain every changed file. Left out: `README.md`.' : 'The diff is too large to review in full.'}`)
-        expect(overview).not.toContain('Ready')
-        expect(overview.includes('An earlier review blocked this pull request.')).toBe(scenario === 'partial after a blocker')
+        expect(overview).toMatch(scenario === 'no diff' || scenario === 'an answer that is no diff' ? /Read part of this change at \S+\. GitHub did not return the diff\./ : scenario === 'diff without a changed file' ? /Read part of this change at \S+\. The diff does not contain every changed file\. Not read: `README\.md`\./ : /Read part of this change at \S+\. The diff is too large to review in full\./)
+        expect(resultOf(overview).result).not.toBe('ready')
+        expect(resultOf(overview)).toMatchObject({ partial: true, green: false })
+        expect(/🟡 \*\*Please check (?:1 earlier problem|the earlier review)\. This review did not read everything\.\*\*/u.test(overview)).toBe(scenario === 'partial after a blocker')
         // Without the reviewed commit, no later run can reuse this result or turn it ready.
         expect(overview).not.toContain('pulld:reviewed-sha:')
       }
       if (scenario === 'no change') {
         expect(await action).toMatchObject({ value: { shouldFail: false } })
-        expect(overview).not.toContain('Partial review')
+        expect(overview).not.toContain('Read part of')
       }
       if (scenario.endsWith('built file')) {
         expect(writes).not.toContain('pulld:ready')
-        expect(overview).toContain('Not read: `dist/action.mjs` (built file).')
-        expect(overview).not.toContain('Ready')
+        expect(overview).toMatch(/🟡 \*\*Please read \[`action\.mjs`\]\([^)]+\) yourself\. No problems found\.\*\*/u)
+        expect(overview).toContain('Not read: `dist/action.mjs`.')
+        expect(resultOf(overview).result).not.toBe('ready')
         expect(await action).toMatchObject({ value: { shouldFail: false } })
         expect(outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'review' })
       }
@@ -2162,9 +2162,10 @@ describe('pulld action v1', () => {
 
     expect(res._tag).toBe('Ok')
     expect(registeredPrompt).toBe('Review this pull request diff for bugs.')
-    expect(postedOverviewBody).toContain('🟠 **Blocked** · 1 issue to fix before merge')
+    expect(resultOf(postedOverviewBody)).toMatchObject({ result: 'blocked' })
     expect(postedOverviewBody).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
-    expect(postedOverviewBody).toContain('<sub>Automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · a person merges</sub>')
+    expect(postedOverviewBody).toContain('🔴 **Fix 1 problem before you merge.**')
+    expect(postedOverviewBody).toMatch(/<sub>Automated review by .* with Claude Sonnet 4\.6<\/sub>$/)
     expect(postedReviewBody).toMatchObject({ commit_id: headSha, event: 'COMMENT', body: '' })
   })
 
@@ -3223,9 +3224,9 @@ describe('pulld action v1', () => {
       expect(parentRes.value.diffTruncated).toBe(true)
       expect(parentRes.value.published).toMatchObject([{ type: 'post_review', id: 77, verdict: 'delicate' }])
     }
-    expect(overview).toContain('**Partial review.** The diff is too large to review in full. Left out: `src/auth/login.ts`.')
-    expect(overview).toContain('Looks clean.')
-    expect(overview).not.toContain('Ready')
+    expect(overview).toContain('🟡 **Please read the rest yourself. No problems found in the part reviewed.**')
+    expect(overview).toContain('The diff is too large to review in full. Not read: `src/auth/login.ts`.')
+    expect(resultOf(overview).result).not.toBe('ready')
     expect(overview).not.toContain('pulld:reviewed-sha:')
     expect(parentJobsPosted).toBe(1)
     expect(checkRuns.at(-1)?.conclusion).toBe('failure')
@@ -5242,8 +5243,7 @@ describe('pulld action v1', () => {
     })
     expect(sensitiveRun.res._tag).toBe('Ok')
     expect(sensitiveRun.gqlAutoMergeCalls).toBe(0)
-    expect(sensitiveRun.patchedComments.at(-1)).toContain('⚪ **Delicate** · sensitive path · V60')
-    expect(sensitiveRun.patchedComments.at(-1)).toContain('Needs human review:')
+    expect(resultOf(sensitiveRun.patchedComments.at(-1))).toMatchObject({ result: 'delicate', flag: 'sensitive path', value: 60 })
     expect(sensitiveRun.logs.some(line => line.includes('Dropping enable_auto_merge'))).toBe(true)
 
     // 2. Non-fatal GraphQL rejection on Contained PR logs warning and preserves clean Ready comment without Error overwrite
@@ -5259,7 +5259,7 @@ describe('pulld action v1', () => {
       expect(gqlRejectedRun.res.value.published.map(p => p.type)).toEqual(['post_review'])
     }
     expect(gqlRejectedRun.gqlAutoMergeCalls).toBe(1)
-    expect(gqlRejectedRun.patchedComments.at(-1)).toContain('🟢 **Ready** · V60')
+    expect(resultOf(gqlRejectedRun.patchedComments.at(-1))).toMatchObject({ result: 'ready', value: 60 })
     expect(gqlRejectedRun.patchedComments.at(-1)).not.toContain('auto-merge')
     expect(gqlRejectedRun.patchedComments.at(-1)).not.toContain('⚪ **Error**')
     expect(gqlRejectedRun.logs.some(line => line.includes('enable_auto_merge failed (non-fatal)'))).toBe(true)
@@ -5274,7 +5274,7 @@ describe('pulld action v1', () => {
     if (gqlOkRun.res._tag === 'Ok')
       expect(gqlOkRun.res.value.published.map(p => p.type)).toEqual(['post_review', 'enable_auto_merge'])
     expect(gqlOkRun.gqlAutoMergeCalls).toBe(1)
-    expect(gqlOkRun.patchedComments.at(-1)).toContain('🟢 **Ready** · auto-merge · V60')
+    expect(resultOf(gqlOkRun.patchedComments.at(-1))).toMatchObject({ result: 'ready', value: 60 })
   })
 
   it('forces draft: true and prepends warning on propose_patch when issue-to-PR drift guard triggers DemoteToSpec', async () => {
@@ -6227,8 +6227,7 @@ describe('pulld action v1', () => {
     expect(completedOutput?.text).not.toContain('/home/secret-host')
     expect(completedOutput?.text).not.toContain('ghp_1234567890abcdefghij')
 
-    // Review overview comment footer links [run logs](runUrl)
-    expect(postedReviewBodies.at(-1)).toContain(`[run logs](${runUrl})`)
+    expect(postedReviewBodies.at(-1)).toContain(`[logs](${runUrl})`)
 
     // $GITHUB_STEP_SUMMARY includes collapsible Agent trace
     const summaryMd = await readFile(summaryPath, 'utf8')
@@ -6250,7 +6249,7 @@ describe('pulld action v1', () => {
     expect(directMd).toContain('[tool] Read src/publisher.ts')
   })
 
-  it('populates collapsed Score breakdown in posted PR review overview from proposal, mergeRiskFloor, preset, and runUrl', async () => {
+  it('stores the score from the proposal and the merge rules, and shows none of it', async () => {
     const postedReviewBodies: string[] = []
     const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/96001122'
 
@@ -6341,12 +6340,10 @@ describe('pulld action v1', () => {
 
     expect(res._tag).toBe('Ok')
     const finalOverview = postedReviewBodies.at(-1) ?? ''
-    expect(finalOverview).toContain('⚪ **Delicate** · protected path · V80')
-    expect(finalOverview).toContain('<details><summary>Score breakdown</summary>')
-    expect(finalOverview).toContain('- **Value:** `V80` (worth 4/5 · vision Aligned · scope Focused)')
-    expect(finalOverview).toContain('- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)')
-    expect(finalOverview).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
-    expect(finalOverview).toContain(`- **Logs:** [View CI run](${runUrl})`)
+    expect(resultOf(finalOverview)).toMatchObject({ result: 'delicate', flag: 'protected path', value: 80 })
+    // A score is for the merge rules, not for a person.
+    expect(finalOverview).not.toMatch(/V80|worth|vision|preset|Score/i)
+    expect(finalOverview).toContain(`[logs](${runUrl})`)
   })
 
   it('includes [run logs] and [AI policy] footers across review, command reply, and checkbox ack comments', async () => {
@@ -6474,7 +6471,7 @@ describe('pulld action v1', () => {
     // Working comment
     expect(postedComments[2]).toContain(`[AI policy](${policyUrl})`)
     // Final review overview
-    expect(postedComments.at(-1)).toContain(`[run logs](${runUrl}) · [AI policy](${policyUrl})`)
+    expect(postedComments.at(-1)).toContain(`[logs](${runUrl}) · [AI policy](${policyUrl})`)
   })
 
   it('skips state issues, bot-triggered issues, and non-maintainer labelers while allowing trusted maintainer issue implementation', async () => {
@@ -9768,7 +9765,7 @@ export default async function () {
     expect(res._tag).toBe('Ok')
     if (superseded) {
       expect(commentEdits).toEqual([])
-      expect(liveCommentBody).toContain('🟢 **Ready**')
+      expect(resultOf(liveCommentBody)).toMatchObject({ result: 'ready' })
     }
     else {
       expect(commentEdits).toEqual([expect.stringContaining('Review incomplete')])
@@ -9934,8 +9931,7 @@ export default async function () {
     const headOnlyComment = await runReviewInRepo({
       headPulldYaml: `preset: balanced\nlicenseKey: ${prHeadLicense.value}\n`,
     })
-    expect(headOnlyComment).toContain(DEFAULT_ATTRIBUTION_FOOTER)
-    expect(headOnlyComment).toContain('<strong>Pulldemon</strong>')
+    expect(headOnlyComment).toMatch(/Automated review by <a href="https:\/\/pulld\.dev"><img [^>]+> Pulldemon<\/a>/)
     expect(headOnlyComment).not.toContain('Injected PR Footer')
 
     // 2. Base-pinned .pulld.yaml licenseKey IS trusted -> suppresses branding and renders customFooter.
@@ -9944,7 +9940,7 @@ export default async function () {
       headPulldYaml: `preset: balanced\nlicenseKey: ${prHeadLicense.value}\n`,
     })
     expect(baseComment).not.toContain('pulld.dev')
-    expect(baseComment).toContain('<sub>Reviewed by Base License</sub>')
+    expect(baseComment).toMatch(/<sub>Automated review[^\n]* · Reviewed by Base License<\/sub>/)
     expect(baseComment).not.toContain('Injected PR Footer')
 
     // 3. INPUT_LICENSE_KEY takes precedence over base-pinned .pulld.yaml licenseKey.
@@ -9953,7 +9949,7 @@ export default async function () {
       env: { INPUT_LICENSE_KEY: envLicense.value },
     })
     expect(envComment).not.toContain('pulld.dev')
-    expect(envComment).toContain('<sub>Reviewed by Env License</sub>')
+    expect(envComment).toMatch(/<sub>Automated review[^\n]* · Reviewed by Env License<\/sub>/)
 
     const branded = signPulldLicense({
       tier: 'team',
@@ -9966,7 +9962,7 @@ export default async function () {
       return
     const brandedComment = await runReviewInRepo({ env: { INPUT_LICENSE_KEY: branded.value } })
     expect(brandedComment).toContain('https://example.org/agent.svg')
-    expect(brandedComment).toContain('<strong>Sample Agent</strong>')
+    expect(brandedComment).toContain('> Sample Agent</a>')
     expect(brandedComment).not.toContain('pulld.dev')
 
     const logs: string[] = []
@@ -9974,7 +9970,7 @@ export default async function () {
       env: { INPUT_ALLOWED_OUTPUTS: 'post_review', INPUT_LICENSE_KEY: 'invalid-test-license' },
       logs,
     })
-    expect(reviewOnly).toContain(DEFAULT_ATTRIBUTION_FOOTER)
+    expect(reviewOnly).toContain('> Pulldemon</a>')
     expect(reviewOnly).not.toContain('@pulld repair')
     expect(reviewOnly).not.toContain('@pulld review')
     expect(logs.join(' ')).toContain('Using the default review footer')

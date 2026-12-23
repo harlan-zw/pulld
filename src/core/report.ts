@@ -17,7 +17,18 @@ export interface FinishedReview {
   open: readonly OpenFinding[]
   closed: readonly StoredProblem[]
   suggestUpdate?: boolean
-  files: number
+  /** Missing when nobody counted them. */
+  files?: number
+  /** The review as one text, from a release that sent no list of findings. */
+  prose?: string
+  /** Built files that a rule left out. */
+  skipped?: readonly string[]
+  /** Text by outside people that the reviewer did not get. */
+  leftOut?: string
+  /** Why a person should look, when nobody has the diff. */
+  caution?: string
+  uncleared?: boolean
+  autoMerge?: boolean
   /** The whole change, before any limit cut it. */
   diffText: string
   partial?: ReviewReport['partial']
@@ -56,7 +67,9 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
   const change = input.newLines
     ? input.about
     : describesChange(review.body) && !repeatsTitle(review.body, input.title ?? '') ? review.body.trim() : undefined
+  const skipped = input.skipped ?? []
   const read = fileToRead(diffText)
+    ?? (skipped[0] ? { path: skipped[0], reason: `Pulldemon does not read built files, and ${skipped.length === 1 ? 'this one' : `${skipped.length} of them`} changed.` } : undefined)
   return {
     ...(input.repository ? { repository: input.repository } : {}),
     ...(input.headSha ? { headSha: input.headSha } : {}),
@@ -68,9 +81,14 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(read ? { read } : {}),
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
-    files: input.files,
+    files: input.files ?? 0,
     ...(input.newLines ? { newLines: input.newLines } : {}),
-    ...(unreadable.length > 0 ? { unreadable } : {}),
+    ...(unreadable.length + skipped.length > 0 ? { unreadable: [...unreadable, ...skipped] } : {}),
+    ...(input.prose !== undefined ? { prose: input.prose } : {}),
+    ...(input.leftOut ? { leftOut: input.leftOut } : {}),
+    ...(input.caution ? { caution: input.caution } : {}),
+    ...(input.uncleared ? { uncleared: true } : {}),
+    ...(input.autoMerge ? { autoMerge: true } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
     ...(input.lostAnswer ? { lostAnswer: input.lostAnswer } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),

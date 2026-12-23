@@ -817,7 +817,7 @@ export function extractFindingFingerprints(body: string): string[] {
   return out
 }
 
-function cleanDisclosureText(disclosure: string | undefined): string {
+export function cleanDisclosureText(disclosure: string | undefined): string {
   if (!disclosure)
     return ''
   let text = disclosure.trim()
@@ -830,7 +830,7 @@ function cleanDisclosureText(disclosure: string | undefined): string {
   return cleanLine(text)
 }
 
-function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
+export function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl)
     return null
   const trimmed = rawUrl.trim()
@@ -1565,6 +1565,23 @@ function storedProblem(finding: IdentifiedFinding): StoredProblem {
   }
 }
 
+/** The hidden lines for a review that is one text, from a release that sent no list of findings. */
+export function legacyReviewHeader(input: LegacyReviewInput): string {
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const result = input.event === 'REQUEST_CHANGES'
+    ? 'blocked'
+    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
+
+  return [
+    formatOverviewMarker(input.prNumber),
+    ...reviewedCommitMarkers(input),
+    ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [], ...unclearedReview(input.partial, result) }),
+  ].join('\n')
+}
+
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
 export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const commitRef = commitLink(input.repository, input.headSha)
@@ -1584,17 +1601,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
       : input.event === 'APPROVE'
         ? statusLine('ready', 'Ready', commitRef || undefined)
         : statusLine('work', 'Review', commitRef || undefined)
-  const result = input.event === 'REQUEST_CHANGES'
-    ? 'blocked'
-    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
-
-  const markers: string[] = [
-    formatOverviewMarker(input.prNumber),
-    ...reviewedCommitMarkers(input),
-    ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
-    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [], ...unclearedReview(input.partial, result) }),
-  ]
+  const markers = [legacyReviewHeader(input)]
 
   const footer = formatSummaryFooter(input)
 

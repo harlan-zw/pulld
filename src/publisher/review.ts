@@ -21,15 +21,16 @@ import {
   hasRepairLineage,
   isFixedThread,
   isListedFollowUpFinding,
+  legacyReviewHeader,
   normalizeBranchRefName,
   readFinishedReview,
   renderInlineFindingComment,
-  renderLegacyReviewComment,
   renderResolvedThreadBody,
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
+import { renderReviewComment } from './review-comment.ts'
 import {
   decorateBody,
   isReviewAuthor,
@@ -278,9 +279,7 @@ export async function publishPostReview(
         prNumber: proposal.prNumber,
         findings: settled.open,
         closedProblems: settled.closed,
-        suggestUpdate: options.outdatedReviewer === true
-          && settled.closed.some(problem => problem.state === 'not checked')
-          && !before.some(problem => problem.state === 'not checked'),
+        ...(options.facts?.checks ? { memory: { checks: options.facts.checks.state } } : {}),
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
         ...(proposal.value !== undefined ? { value: proposal.value } : {}),
         ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),
@@ -309,7 +308,7 @@ export async function publishPostReview(
         ...(options.notRead ? { notRead: options.notRead } : {}),
       })
     : undefined
-  const overviewBody = structured?.body ?? renderLegacyReviewComment({
+  const header = structured?.header ?? legacyReviewHeader({
     repository: options.repository,
     ...(options.reviewContext ? { reviewContext: options.reviewContext } : {}),
     ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
@@ -336,6 +335,12 @@ export async function publishPostReview(
     ...(options.customFooter ? { customFooter: options.customFooter } : {}),
     ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
     ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
+  })
+  const overviewBody = renderReviewComment(options, proposal, settled ?? { open: [], closed: [] }, {
+    header,
+    suggestUpdate: options.outdatedReviewer === true
+      && settled?.closed.some(problem => problem.state === 'not checked') === true
+      && !before.some(problem => problem.state === 'not checked'),
   })
 
   let overviewId = 0

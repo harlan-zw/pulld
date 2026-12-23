@@ -18,6 +18,7 @@ import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
 import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { resultOf } from './fixtures/comment-result.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
 vi.mock('cloudflare:workers', () => {
@@ -2949,8 +2950,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(autoMergeGraphqlCalled).toBe(false)
     // Finding 2 (Round 3): Overview comment MUST NOT print `🟢 **Ready**` when security pass is pending,
     // and gated status label MUST be `pulld:needs-review` (never `pulld:ready`).
-    expect(overviewBodyPosted).not.toContain('🟢 **Ready**')
-    expect(overviewBodyPosted).toContain('security pass pending')
+    expect(resultOf(overviewBodyPosted).result).not.toBe('ready')
+    expect(overviewBodyPosted).toContain('Dedicated security review required')
+    expect(resultOf(overviewBodyPosted).green).toBe(false)
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
       conclusion: 'action_required',
@@ -3173,8 +3175,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     await daemon.send({ _tag: 'DaemonEvent', jobId: job70.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
-    expect(pr70Overview).not.toContain('🟢 **Ready**')
-    expect(pr70Overview).toContain('incomplete diff coverage')
+    expect(resultOf(pr70Overview).result).not.toBe('ready')
+    expect(pr70Overview).toContain('Pull request diff was truncated or incomplete.')
+    expect(resultOf(pr70Overview).green).toBe(false)
 
     // Finding 2 (Round 4): Accepted webhook delivery persists payload & retries automatically via DO alarm()
     const first71 = await sendWh('deliv-retryable-71', 71, '1'.repeat(40))
@@ -3570,8 +3573,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job93.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(truncatedOverview).not.toContain('🟢 **Ready**')
-    expect(truncatedOverview).toContain('incomplete diff coverage')
+    expect(resultOf(truncatedOverview).result).not.toBe('ready')
+    expect(truncatedOverview).toContain('Pull request diff was truncated or incomplete.')
+    expect(resultOf(truncatedOverview).green).toBe(false)
     expect(truncatedCheckPatch).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
@@ -3897,8 +3901,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
 
     const pr103Comment = postedComments.find(c => c.path.endsWith('/issues/103/comments'))?.body ?? ''
-    expect(pr103Comment).not.toContain('🟢 **Ready**')
-    expect(pr103Comment).toContain('incomplete policy coverage')
+    expect(resultOf(pr103Comment).result).not.toBe('ready')
+    expect(pr103Comment).toContain('Nested policy coverage was incomplete across touched directories.')
+    expect(resultOf(pr103Comment).green).toBe(false)
     expect(checkPatches.find(p => p.id === pr103CheckId)?.body).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
@@ -4498,8 +4503,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job113.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(pr113Overview).not.toContain('🟢 **Ready**')
-    expect(pr113Overview).toContain('checks failing')
+    expect(resultOf(pr113Overview).result).not.toBe('ready')
+    expect(pr113Overview).toContain('🟡 **No problems found, but a check failed.**')
     expect(pr113CheckPatch).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟠 Required checks failed' }),
@@ -4818,8 +4823,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job115.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(pr115Overview).not.toContain('🟢 **Ready**')
-    expect(pr115Overview).toContain('incomplete policy coverage')
+    expect(resultOf(pr115Overview).result).not.toBe('ready')
+    expect(pr115Overview).toContain('Nested policy coverage was incomplete across touched directories.')
+    expect(resultOf(pr115Overview).green).toBe(false)
     expect(pr115CheckPatch).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
@@ -6351,8 +6357,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
 
     const overview141 = commentsByPath['/repos/harlan-zw/pulld/issues/141/comments'] ?? ''
-    expect(overview141).toContain('🟠 **Blocked**')
-    expect(overview141).not.toContain('🟢 **Ready**')
+    expect(resultOf(overview141)).toMatchObject({ result: 'blocked' })
+    expect(resultOf(overview141).result).not.toBe('ready')
     expect(checkPatches[check141Id]).toMatchObject({ conclusion: 'action_required' })
 
     // Subsequent passing check_suite.completed MUST NOT turn PR #141 into pulld:ready!
@@ -8780,7 +8786,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     await daemon.send({ _tag: 'DaemonEvent', jobId: job190.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
-    expect(commentsByPath['/repos/harlan-zw/pulld/issues/190/comments']?.at(-1)).not.toContain('🟢 **Ready**')
+    expect(resultOf(commentsByPath['/repos/harlan-zw/pulld/issues/190/comments']?.at(-1)).result).not.toBe('ready')
     expect(checkPatches[check190Id]).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
@@ -8835,8 +8841,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     // Must publish ONCE with blocking verdict preserved, NEVER overwritten with Ready!
     const comments191 = commentsByPath['/repos/harlan-zw/pulld/issues/191/comments'] ?? []
     expect(comments191).toHaveLength(1)
-    expect(comments191[0]).toContain('🟠 **Blocked**')
-    expect(comments191[0]).not.toContain('🟢 **Ready**')
+    expect(resultOf(comments191[0])).toMatchObject({ result: 'blocked' })
+    expect(resultOf(comments191[0]).result).not.toBe('ready')
     expect(checkPatches[check191Id]).toMatchObject({ conclusion: 'action_required' })
     expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/191/labels'] ?? [])).not.toContain('pulld:ready')
 
@@ -8858,7 +8864,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job192.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
     const comments192 = commentsByPath['/repos/harlan-zw/pulld/issues/192/comments'] ?? []
-    expect(comments192.at(-1)).not.toContain('🟢 **Ready**')
+    expect(resultOf(comments192.at(-1)).result).not.toBe('ready')
     expect(checkPatches[check192Id]).not.toMatchObject({ conclusion: 'success' })
     expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/192/labels'] ?? [])).not.toContain('pulld:ready')
     expect(autoMergeCalled).toBe(false)

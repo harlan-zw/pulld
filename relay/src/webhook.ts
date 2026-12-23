@@ -2284,12 +2284,8 @@ export async function publishWebhookJobOutputs(options: {
 
   let revisionMovedDuringPublish = false
 
-  const computeReviewRiskFlag = (
-    assessment: PullRequestAssessment,
-    ciChecked: boolean,
-    ciState: 'passing' | 'failing' | 'missing' | 'pending',
-    hasMalformedReview: boolean,
-  ): SafePublisherOptions['riskFlag'] => {
+  /** What this review could not see. The comment says so, and no other reason may hide it. */
+  const findReviewGap = (hasMalformedReview: boolean): SafePublisherOptions['riskFlag'] => {
     if (securityPassPending && securityDecision._tag === 'Run') {
       return {
         kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
@@ -2325,6 +2321,18 @@ export async function publishWebhookJobOutputs(options: {
         reason: 'One or more review proposals were malformed and omitted structured findings. Review changes manually.',
       }
     }
+    return undefined
+  }
+
+  const computeReviewRiskFlag = (
+    assessment: PullRequestAssessment,
+    ciChecked: boolean,
+    ciState: 'passing' | 'failing' | 'missing' | 'pending',
+    hasMalformedReview: boolean,
+  ): SafePublisherOptions['riskFlag'] => {
+    const gap = findReviewGap(hasMalformedReview)
+    if (gap)
+      return gap
     if (ciChecked && ciState === 'failing') {
       return {
         kind: 'review',
@@ -2479,9 +2487,19 @@ export async function publishWebhookJobOutputs(options: {
         prelimAssessment = assessment
 
         if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(clampedReview.prNumber)) {
-          const reviewCtx: PublisherContext = reviewRiskFlag
-            ? { ...ctx, options: { ...ctx.options, riskFlag: reviewRiskFlag } }
-            : ctx
+          const checksState = effectiveCiChecked ? ({ passing: 'passed', failing: 'failed', pending: 'running', missing: undefined } as const)[effectiveCiStatus] : undefined
+          const reviewCtx: PublisherContext = {
+            ...ctx,
+            options: {
+              ...ctx.options,
+              ...(reviewRiskFlag ? { riskFlag: reviewRiskFlag } : {}),
+              facts: {
+                files: options.record.changedFiles?.length ?? 0,
+                gap: findReviewGap(sawMalformedReviewProposal)?.reason,
+                ...(checksState ? { checks: { state: checksState } } : {}),
+              },
+            },
+          }
           const res = await publishPostReview(reviewCtx, clampedReview)
           if (res._tag === 'Ok') {
             published.push(res.value)

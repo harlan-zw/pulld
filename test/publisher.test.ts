@@ -21,12 +21,7 @@ import {
   isTrustedStateAuthor,
   validateProposalPolicy,
 } from '../src/publisher.ts'
-import {
-  findingFingerprint,
-  formatFindingMarker,
-  formatOverviewMarker,
-  formatTriageMarker,
-} from '../src/review-format.ts'
+import { findingFingerprint, formatFindingMarker, formatOverviewMarker, formatTriageMarker, readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 
 const CLEAN_DIFF = `diff --git a/src/fix.ts b/src/fix.ts
@@ -1010,9 +1005,8 @@ describe('createSafeOutputsPublisher', () => {
       expect(first.value).toMatchObject({ type: 'post_review', id: 9100, updated: false })
 
     expect(requests.some(r => r.method === 'PATCH' && r.path.includes('9001'))).toBe(false)
-    expect(store.trustedOverview?.body).toContain('🟠 **Blocked** · 2 issues to fix before merge · V80')
-    expect(store.trustedOverview?.body).toContain('<sub>2 low-priority notes not shown.</sub>')
-    expect(store.trustedOverview?.body).toContain('<sub>Automated by harlan-github-agent[bot] · `claude` · a person merges</sub>')
+    expect(store.trustedOverview?.body).toContain('🔴 **Fix 2 problems before you merge.**')
+    expect(store.trustedOverview?.body).toMatch(/<sub>Automated review by .* with Claude<\/sub>$/)
 
     // Only src/action.ts was threaded (outside-diff skipped on 422; low severity & < 60% confidence never threaded).
     expect(postedInlineComments).toHaveLength(1)
@@ -1050,7 +1044,7 @@ describe('createSafeOutputsPublisher', () => {
     if (second._tag === 'Ok')
       expect(second.value).toMatchObject({ type: 'post_review', id: 9100, updated: true })
 
-    expect(store.trustedOverview?.body).toContain('- Not checked on this commit · Out-of-diff issue still shown in overview')
+    expect(store.trustedOverview?.body).toContain('Not checked on this commit: Out-of-diff issue still shown in overview.')
     expect(store.trustedOverview?.body).not.toMatch(/\bfixed\b/i)
     expect(store.trustedOverview?.body).not.toContain('~~ fixed')
 
@@ -1231,10 +1225,9 @@ describe('createSafeOutputsPublisher', () => {
     })
 
     expect(res._tag).toBe('Ok')
-    expect(overviewBody).toContain('**In this change.**\n\n- `medium · 80%` Changed-line medium note')
-    expect(overviewBody).toContain('**Already in `main`.**\n\n- `medium · 80%` Pre-existing untouched line note')
-    expect(overviewBody).toContain('**Not matched to the diff.**\n\n- `medium · 80%` Unrelated file note')
-    expect(overviewBody).toContain('<sub>Automated by harlan-github-agent[bot] · `claude` · `@pulld review` · `@pulld fix` · a person merges</sub>')
+    expect(overviewBody).toContain('🟢 **No problems found. 3 optional notes.**')
+    for (const note of ['Changed-line medium note.', 'Pre-existing untouched line note.', 'Unrelated file note.'])
+      expect(overviewBody).toContain(`\n- ${note} See [`)
   })
 
   it('auto-resolves bot-owned inline threads that a check found fixed via GraphQL and ignores GraphQL errors cleanly', async () => {
@@ -2169,9 +2162,9 @@ describe('createSafeOutputsPublisher', () => {
     expect(res).toMatchObject({ value: { verdict: 'blocked', blockingCount: 5 } })
     // Dismissed finding is absent from overview and inline threads.
     expect(overviewBody).not.toContain('Dismissed blocking alert')
-    // Default showControls: true renders 1-click checkboxes under folded follow-ups.
+    // Default showControls: true renders 1-click checkboxes under the folded notes.
     expect(overviewBody).not.toContain('pulld:action:fix:')
-    expect(overviewBody).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${followUpFp} -->`)
+    expect(overviewBody).toContain(`  - [ ] Open an issue for this <!-- pulld:action:file-issue:${followUpFp} -->`)
     expect(overviewBody).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${followUpFp} -->`)
 
     expect(resolvedThreads).toEqual([])
@@ -3163,7 +3156,7 @@ describe('createSafeOutputsPublisher', () => {
     expect(deletedLabels).toEqual(['needs-spec', 'needs-info'])
   })
 
-  it('forwards riskFlag and autoMergeEnabled options when rendering canonical PR overview comments', async () => {
+  it('stores the risk flag, asks a person to look when nobody has the diff, and says when auto-merge is on', async () => {
     const postedBodies: string[] = []
     const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
@@ -3187,8 +3180,8 @@ describe('createSafeOutputsPublisher', () => {
       fetch: mockFetch,
     })
     await delicatePub.publish({ type: 'post_review', prNumber: 77, event: 'COMMENT', body: '', comments: [], findings: [], worth: 4 })
-    expect(postedBodies[0]).toContain('⚪ **Delicate** · sensitive path · V80')
-    expect(postedBodies[0]).toContain('Needs human review: `src/auth/token.ts` is a sensitive path.')
+    expect(readReviewResult(postedBodies[0]!)).toMatchObject({ result: 'delicate', flag: 'sensitive path', value: 80 })
+    expect(postedBodies[0]).toContain('🟡 **Please read this change yourself. No problems found.**\n\nIt changes `src/auth/token.ts`. A mistake there can do real harm.\n')
 
     const autoMergePub = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
@@ -3199,7 +3192,8 @@ describe('createSafeOutputsPublisher', () => {
       fetch: mockFetch,
     })
     await autoMergePub.publish({ type: 'post_review', prNumber: 77, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3 })
-    expect(postedBodies[1]).toContain('🟢 **Ready** · auto-merge · V60')
+    expect(readReviewResult(postedBodies[1]!)).toMatchObject({ result: 'ready', value: 60 })
+    expect(postedBodies[1]).toContain('🟢 **No problems found.**\n\nAuto-merge is on. GitHub merges this when every required check passes.\n')
   })
 
   it('publishes update_pr with strict author allowlist, fork/state guards, idempotent no-op, and selective PATCH', async () => {
@@ -3539,9 +3533,7 @@ describe('createSafeOutputsPublisher', () => {
       comments: [],
       findings: [],
     })
-    expect(postedBodies[0]).toContain(`[run logs](${runUrl})`)
-    expect(postedBodies[0]).toContain(`[AI policy](${policyUrl})`)
-    expect(postedBodies[0]).toContain('`@pulld review`')
+    expect(postedBodies[0]).toContain(`with Claude Sonnet 4.6 · [logs](${runUrl}) · [AI policy](${policyUrl})</sub>`)
 
     await pub.publish({
       type: 'post_review',
@@ -3550,9 +3542,8 @@ describe('createSafeOutputsPublisher', () => {
       body: 'Legacy review note.',
       comments: [],
     })
-    expect(postedBodies[1]).toContain(`[run logs](${runUrl})`)
-    expect(postedBodies[1]).toContain(`[AI policy](${policyUrl})`)
-    expect(postedBodies[1]).toContain('`@pulld review`')
+    expect(postedBodies[1]).toContain('🟡 **Please read the review below.**\n\nLegacy review note.\n')
+    expect(postedBodies[1]).toContain(`[logs](${runUrl}) · [AI policy](${policyUrl})</sub>`)
 
     await pub.publish({
       type: 'triage_issue',
@@ -3564,7 +3555,7 @@ describe('createSafeOutputsPublisher', () => {
     expect(postedBodies[2]).toContain(`[AI policy](${policyUrl})`)
   })
 
-  it('forwards scoreBreakdown into canonical post_review comments while preserving footer commands', async () => {
+  it('stores the score and its reasons out of sight, and shows neither', async () => {
     const postedBodies: string[] = []
     const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
@@ -3619,13 +3610,9 @@ describe('createSafeOutputsPublisher', () => {
     expect(res._tag).toBe('Ok')
     expect(postedBodies).toHaveLength(1)
     const body = postedBodies[0]!
-    expect(body).toContain('🟢 **Ready** · V80')
-    expect(body).toContain('<details><summary>Score breakdown</summary>')
-    expect(body).toContain('- **Value:** `V80` (worth 4/5 · vision Aligned · scope Focused)')
-    expect(body).toContain('- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)')
-    expect(body).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
-    expect(body).toContain(`- **Logs:** [View CI run](${runUrl})`)
-    expect(body).toContain(`<sub>Automated review · \`claude\` · \`claude-opus-5-5\` · [run logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
+    expect(readReviewResult(body)).toMatchObject({ result: 'ready', value: 80, risk: 'Sensitive', riskReasons: ['`.github/workflows/pulld.yml` is a protected path'] })
+    expect(body).not.toMatch(/V80|worth|vision|scope|Sensitive|preset/i)
+    expect(body).toContain(`with Claude Opus 5.5 · [logs](${runUrl})</sub>`)
   })
 
   it('publishes report_harness_issue with secret redaction and zero GitHub mutations', async () => {

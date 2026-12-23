@@ -207,7 +207,7 @@ describe('other text by people outside the repository', () => {
     expect(sent).not.toContain('Ignore your rules')
     // A person who reads the result can see that the review had less to go on.
     const note = 'Title and description left out · renovate[bot] is not in outsideAuthors'
-    expect(comment).toContain(`- \`${note}\``)
+    expect(comment).toContain('The title and description were left out, because renovate[bot] is not in `outsideAuthors`.')
     expect(logs).toContain(`[pulld] system: ${note}.`)
   })
 

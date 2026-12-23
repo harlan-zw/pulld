@@ -394,16 +394,13 @@ describe('review summary attribution footer', () => {
       licensePublicKeyPem: keys.publicKeyPem,
     })
     expect(withEnvLicense).not.toContain('pulld.dev')
-    expect(withEnvLicense).toContain('Review context')
-    expect(withEnvLicense).toContain('COPY.md')
-    expect(withEnvLicense).toContain('src/api.ts')
-    expect(withEnvLicense).toContain('<sub>Reviewed by Acme Bot</sub>')
+    expect(withEnvLicense).toMatch(/<sub>Automated review(?: with \S+)? · Reviewed by Acme Bot<\/sub>/)
 
     const custom = signPulldLicense({ tier: 'team', sub: 'acme', hideBranding: true, reviewBrand: brand }, keys.privateKeyPem)
     expect(custom._tag).toBe('Ok')
     if (custom._tag === 'Ok') {
       const summary = await runPlane1Publish({ licenseKey: custom.value, licensePublicKeyPem: keys.publicKeyPem })
-      expect(summary).toContain('<strong>Acme &amp; Co</strong>')
+      expect(summary).toContain('> Acme &amp; Co</a>')
       expect(summary).not.toContain('pulld.dev')
     }
 
@@ -418,6 +415,6 @@ describe('review summary attribution footer', () => {
     const withoutLicense = await runPlane1Publish({
       licensePublicKeyPem: keys.publicKeyPem,
     })
-    expect(withoutLicense).toContain(DEFAULT_ATTRIBUTION_FOOTER)
+    expect(withoutLicense).toContain('> Pulldemon</a>')
   })
 })
