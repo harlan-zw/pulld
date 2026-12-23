@@ -818,7 +818,7 @@ async function readRelayError(
   return { code: rawCode, detail }
 }
 
-function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void> {
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted)
       return resolve()
@@ -830,6 +830,38 @@ function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void
     }
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+const SNAPSHOT_UPLOAD_RETRY_DELAYS_MS = [1_000, 3_000]
+
+/**
+ * A gateway can fail once, or time out after the relay stored the snapshot. The relay never replaces a stored
+ * snapshot, so each try needs its own address.
+ */
+async function uploadSnapshot(options: {
+  snapshotId: string
+  endpoint: (snapshotId: string) => string
+  send: (endpoint: string) => Promise<Response>
+  signal: AbortSignal | undefined
+  log: (message: string) => void
+}): Promise<Result<{ endpoint: string, response: Response }>> {
+  const signal = options.signal ?? new AbortController().signal
+  for (let attempt = 0; ; attempt++) {
+    const endpoint = options.endpoint(attempt === 0 ? options.snapshotId : `${options.snapshotId}-${attempt + 1}`)
+    const sent = await Promise.resolve().then(() => options.send(endpoint)).then(ok, () => err<TaskFailure>({
+      _tag: 'Transient',
+      message: 'Failed to upload stripped snapshot to relay.',
+    }))
+    const status = sent._tag === 'Ok' ? sent.value.status : undefined
+    const delayMs = SNAPSHOT_UPLOAD_RETRY_DELAYS_MS[attempt]
+    if (delayMs !== undefined && !signal.aborted && (status === undefined || [502, 503, 504].includes(status))) {
+      options.log(`[pulld] system: Snapshot upload failed (${status === undefined ? 'network error' : `HTTP ${status}`}). Trying again in ${delayMs / 1000}s.`)
+      await waitForRetry(delayMs, signal)
+      if (!signal.aborted)
+        continue
+    }
+    return sent._tag === 'Ok' ? ok({ endpoint, response: sent.value }) : sent
+  }
 }
 
 async function registerRelayJob(options: {
@@ -869,7 +901,7 @@ async function registerRelayJob(options: {
       const retryAt = Date.now() + delayMs
       if (attempt === 0 && delayMs > 0 && retryAt < deadline) {
         options.log(`[pulld] system: GitHub could not verify the pull request. Retrying registration in ${retryAfter}s.`)
-        await waitForRegistrationRetry(delayMs, signal)
+        await waitForRetry(delayMs, signal)
         if (Date.now() < deadline)
           continue
       }
@@ -3419,8 +3451,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     snapshotRules = built.value.ruleFiles
     strippedEntries = built.value.strippedFiles.length
-    const snapshotId = `snap-${jobId}`
-    const uploadEndpoint = `${relayBase}/v1/snapshots/${encodeURIComponent(snapshotId)}`
     let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
     let uploadContentType = 'application/gzip'
     if (encryptionPublicKey) {
@@ -3433,34 +3463,38 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       uploadBody = new Uint8Array(encodeSealedSnapshot(sealed.value))
       uploadContentType = 'application/octet-stream'
     }
-    const uploadRes = await Promise.resolve().then(() => fetchFn(uploadEndpoint, {
-      method: 'PUT',
-      headers: {
-        ...relayHeaders,
-        'content-type': uploadContentType,
-      },
-      body: uploadBody as BodyInit,
-      ...(options.signal ? { signal: options.signal } : {}),
-    })).then(ok, () => err<TaskFailure>({
-      _tag: 'Transient',
-      message: 'Failed to upload stripped snapshot to relay.',
-    }))
+    const uploadRes = await uploadSnapshot({
+      snapshotId: `snap-${jobId}`,
+      endpoint: id => `${relayBase}/v1/snapshots/${encodeURIComponent(id)}`,
+      send: endpoint => fetchFn(endpoint, {
+        method: 'PUT',
+        headers: {
+          ...relayHeaders,
+          'content-type': uploadContentType,
+        },
+        body: uploadBody as BodyInit,
+        ...(options.signal ? { signal: options.signal } : {}),
+      }),
+      signal: options.signal,
+      log,
+    })
     if (uploadRes._tag === 'Err') {
       await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', uploadRes.error.message)
       return uploadRes
     }
-    if (!uploadRes.value.ok) {
-      const detail = (await readRelayError(uploadRes.value, actionPrivateDetails))?.detail
+    const { endpoint: uploadEndpoint, response: uploadResponse } = uploadRes.value
+    if (!uploadResponse.ok) {
+      const detail = (await readRelayError(uploadResponse, actionPrivateDetails))?.detail
       const failure: TaskFailure = {
-        _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
+        _tag: uploadResponse.status >= 500 ? 'Transient' : uploadResponse.status === 401 || uploadResponse.status === 403 ? 'Authorization' : 'Permanent',
         message: detail
-          ? `Relay snapshot upload failed with HTTP ${uploadRes.value.status}: ${detail}`
-          : `Relay snapshot upload failed with HTTP ${uploadRes.value.status}.`,
+          ? `Relay snapshot upload failed with HTTP ${uploadResponse.status}: ${detail}`
+          : `Relay snapshot upload failed with HTTP ${uploadResponse.status}.`,
       }
       await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', failure.message)
       return err(failure)
     }
-    const uploadJson = await uploadRes.value.json().catch(() => null)
+    const uploadJson = await uploadResponse.json().catch(() => null)
     if (isPlainObject(uploadJson) && typeof uploadJson.snapshotUrl === 'string')
       snapshotUrl = uploadJson.snapshotUrl
     else if (isPlainObject(uploadJson) && typeof uploadJson.url === 'string')
