@@ -40,7 +40,7 @@ describe('first local review', () => {
   it('does not report a host-only OpenCode install as ready for local review', async () => {
     const { cwd, env } = await fixture()
     await writeFile(join(cwd, 'opencode'), '#!/bin/sh\necho opencode\n', { mode: 0o755 })
-    const doctor = await runDoctor({ env, checkSandbox })
+    const doctor = await runDoctor({ env, checkSandbox, platform: 'linux' })
     expect(doctor.ok).toBe(false)
     expect(doctor.drivers.some(driver => driver.id === 'http')).toBe(false)
     expect(doctor.checks.find(c => c.id === 'drivers')?.remedy).toContain('OPENAI_API_KEY')
