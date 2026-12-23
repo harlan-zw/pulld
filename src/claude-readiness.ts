@@ -29,6 +29,24 @@ function readLoggedIn(stdout: unknown): boolean | undefined {
   }
 }
 
+// Nothing listens on this address, so every request ends at once.
+const NOWHERE = 'http://127.0.0.1:9'
+
+/**
+ * For `claude auth status` only. It answers from the saved login, but with a network it also starts to renew an
+ * old one. Claude Code then ends without waiting for it: after 0.2 s in 2.1.292, and after 8.5 s in 2.1.357.
+ * The server made a new login by then and refuses the saved one, so the person is signed out everywhere.
+ * A review renews it safely, because a request to the model waits for the new login.
+ */
+export function withoutNetwork<Env extends Record<string, string | undefined>>(env: Env): Env {
+  return {
+    ...env,
+    ...Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy'].map(name => [name, NOWHERE])),
+    NO_PROXY: '',
+    no_proxy: '',
+  }
+}
+
 /** Ask Claude Code if it is signed in, without starting a model turn or exposing account details. */
 export async function readClaudeLoginState(options: ClaudeAuthenticationOptions = {}): Promise<ClaudeLoginState> {
   const command = options.command ?? 'claude'
@@ -40,7 +58,7 @@ export async function readClaudeLoginState(options: ClaudeAuthenticationOptions 
     return 'InvalidOptions'
   }
   return execute(command, [...args, 'auth', 'status', '--json'], {
-    env: environment,
+    env: withoutNetwork(environment),
     cwd: environment.HOME ?? homedir(),
     encoding: 'utf8',
     timeout,
