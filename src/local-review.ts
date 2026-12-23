@@ -2211,8 +2211,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const changesRequested = effectiveEvent === 'REQUEST_CHANGES'
 
   // Refresh live PR commit binding and CI requirements right before reporting Ready (and before --post).
+  // `movedReason` says that this review no longer describes the pull request exactly.
+  let movedReason: string | undefined
   let stalePrReason: string | undefined
-  let postError: string | undefined
   const hasNonCiBlocker = isHardReject
     || blockingCount > 0
     || changesRequested
@@ -2230,21 +2231,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
     const verifyPrRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
-    if (verifyPrRes._tag === 'Err') {
-      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
-    }
-    else if (verifyPrRes.value.exitCode !== 0) {
-      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
-    }
-    else {
+    movedReason = `Could not check PR #${prNumber} again after the review.`
+    if (verifyPrRes._tag === 'Ok' && verifyPrRes.value.exitCode === 0) {
       let livePrObj: Record<string, unknown> | null = null
       try {
         livePrObj = githubObject(JSON.parse(verifyPrRes.value.stdout))
       }
       catch {
-        stalePrReason = `Live PR #${prNumber} refresh returned invalid JSON.`
+        // `movedReason` already says that the check failed.
       }
       if (livePrObj) {
+        movedReason = undefined
         const liveHeadSha = typeof githubObject(livePrObj.head)?.sha === 'string'
           ? String(githubObject(livePrObj.head)?.sha).trim()
           : ''
@@ -2263,20 +2260,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           && livePrObj.mergeable_state.trim().toLowerCase() === 'dirty'
 
         if (livePrObj.state !== 'open') {
-          stalePrReason = `PR #${prNumber} is no longer open.`
+          movedReason = `PR #${prNumber} is no longer open.`
         }
         else if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
-          stalePrReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
+          movedReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
         }
         else if (baseRef && liveBaseRef && liveBaseRef !== baseRef) {
-          stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
-          postError = `Pull request #${prNumber} now targets ${liveBaseRef}. This review compared it with ${baseRef}. To review it again, run npx pulldemon review --pr ${prNumber} --post`
+          movedReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
         }
         else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
-          stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
+          movedReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
         }
         else if (mergeCommitSha && liveMergeSha?.toLowerCase() !== mergeCommitSha.toLowerCase()) {
-          stalePrReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
+          movedReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
         }
         else {
           if (liveDraft || prDraft)
@@ -2289,6 +2285,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
   }
+  stalePrReason ??= movedReason
 
   const assessment = assessPullRequest({
     changesRequested,
@@ -2406,6 +2403,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ? 'review'
         : 'ready'
 
+  // Another reason can hold the headline, so a posted review also says this in its text.
+  const movedNote = options.post && movedReason && riskFlag?.reason !== movedReason ? movedReason : ''
+  if (movedNote)
+    warnings.push(movedNote)
+
   const resolvedLicense = resolvePulldLicense({
     ...(effectiveEnvLicenseKey ? { envKey: effectiveEnvLicenseKey } : {}),
     ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
@@ -2442,7 +2444,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
     ...(changesRequested ? { changesRequested: true } : {}),
     ...(riskFlag ? { riskFlag } : {}),
-    ...(summaryNote ? { summaryNote } : {}),
+    ...(movedNote || summaryNote ? { summaryNote: `${movedNote} ${summaryNote}`.trim() } : {}),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     ...reviewBranding(resolvedLicense),
@@ -2462,7 +2464,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   // The review is finished and paid for. A problem with the comment must never hide it.
   let posted: PublishedReviewComment | undefined
-  if (options.post && !postError && prNumber !== undefined && repository && headSha) {
+  let postError: string | undefined
+  if (options.post && prNumber !== undefined && repository && headSha && baseRef) {
     const comment = {
       exec: execFn,
       cwd,
@@ -2470,6 +2473,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(githubHostname ? { hostname: githubHostname } : {}),
       prNumber,
       headSha,
+      baseRef,
       body: renderedMarkdown,
     }
     let published = await publishReviewComment(comment)

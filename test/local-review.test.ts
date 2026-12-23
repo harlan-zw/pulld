@@ -46,7 +46,7 @@ function answerCommentCall(input: string | undefined, headSha: string, url: stri
   const { query, variables } = JSON.parse(input ?? '{}') as { query: string, variables: { body?: string } }
   const data = query.startsWith('mutation')
     ? { addComment: { commentEdge: { node: { url } } } }
-    : { repository: { pullRequest: { id: 'PR_1', state: 'OPEN', headRefOid: headSha, comments: { nodes: [], pageInfo: { hasPreviousPage: false } } } } }
+    : { repository: { pullRequest: { id: 'PR_1', state: 'OPEN', headRefOid: headSha, baseRefName: 'main', comments: { nodes: [], pageInfo: { hasPreviousPage: false } } } } }
   return { body: variables.body ?? '', answer: { exitCode: 0, stdout: JSON.stringify({ data }), stderr: '' } }
 }
 
@@ -717,7 +717,8 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(res.value.ciStatus).toBe('passing')
     expect(res.value.verdict).toBe('ready')
     expect(res.value.postedUrl).toBe('https://github.com/acme/app/pull/42#issuecomment-99')
-    expect(postedBody).toContain('<!-- pulld:overview:pr-42 -->')
+    expect(postedBody.startsWith('<!-- pulld:cli-review:pr-42 -->\n')).toBe(true)
+    expect(postedBody).not.toContain('pulld:overview')
     expect(postedBody).toContain(`<!-- pulld:reviewed-sha:${HEAD_SHA} -->`)
     expect(postedBody).toContain(`<!-- pulld:reviewed-base-sha:${BASE_SHA} -->`)
     expect(postedBody).not.toContain('ghp_1234567890abcdefghijklmnop')

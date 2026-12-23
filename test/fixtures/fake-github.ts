@@ -14,6 +14,8 @@ export interface FakeComment {
 }
 
 export interface FakeGitHubState {
+  /** Replaces the REST answer for the pull request. GraphQL still tells the truth. */
+  restPullRequest?: { json: unknown } | { error: string }
   comments: FakeComment[]
   /** When set, GitHub refuses each comment write with this text. */
   refuseWrites?: string
@@ -64,6 +66,7 @@ function graphql({ query, variables }) {
     id: pull.node_id,
     state: pull.state.toUpperCase(),
     headRefOid: pull.head.sha,
+    baseRefName: pull.base.ref,
     comments: {
       nodes: state.comments.slice(start, end).map(item => pick(item, ['id', 'viewerDidAuthor', 'isMinimized'])),
       pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) },
@@ -76,6 +79,15 @@ if (args[1] === 'graphql') {
 }
 if (args[0] === 'auth') {
   process.stdout.write(args[2] === 'get' ? state.credential : '')
+  process.exit(0)
+}
+const isPullRequest = args.includes('repos/acme/app/pulls/7')
+if (isPullRequest && state.restPullRequest) {
+  if (state.restPullRequest.error) {
+    process.stderr.write('gh: ' + state.restPullRequest.error + '\\n')
+    process.exit(1)
+  }
+  process.stdout.write(JSON.stringify(state.restPullRequest.json))
   process.exit(0)
 }
 const patch = args.includes('Accept: application/vnd.github.v3.diff')
