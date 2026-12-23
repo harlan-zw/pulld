@@ -2624,6 +2624,56 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each([
+    ['trusted', undefined, 'claude'],
+    ['untrusted', undefined, 'claude'],
+    ['untrusted', 'openai/gpt-5.5', 'opencode'],
+  ] as const)('reports the limit of Claude, or moves to an OpenCode that has a model (%s, %s)', async (trustTier, model, last) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const runs: string[] = []
+    const retryAt = new Date(Date.now() + 60 * 60_000).toISOString()
+    const makeDriver = (id: 'claude' | 'opencode'): AgentDriver => ({
+      id,
+      probe: async () => ({ kind: id, id, ready: true }),
+      run: async (ctx) => {
+        runs.push(`${ctx.job.id}:${id}`)
+        return id === 'claude'
+          ? err({ _tag: 'Capacity', message: 'Claude reached its usage limit.', limitConfirmed: true, retryAt })
+          : ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    })
+    const { PULLD_OPENCODE_MODEL: _own, ...env } = process.env
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-limit',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'opencode'] },
+      drivers: [makeDriver('claude'), makeDriver('opencode')],
+      env: { ...env, ...(model ? { PULLD_OPENCODE_MODEL: model } : {}) },
+      bwrapAvailable: true,
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      // The second job starts while Claude is still at its limit.
+      for (const id of ['job-limit-1', 'job-limit-2']) {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id, backend: 'auto', trustTier, allowedOutputs: ['post_review'] }) })
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'))
+        expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.jobId === id ? [f.event] : []).at(-1)).toMatchObject(last === 'opencode'
+          ? { type: 'job.completed', status: 'succeeded' }
+          : { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true, retryAt, message: expect.stringContaining('reached its usage limit') })
+      }
+      expect(runs).toEqual(last === 'opencode'
+        ? ['job-limit-1:claude', 'job-limit-1:opencode', 'job-limit-2:opencode']
+        : ['job-limit-1:claude'])
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('enforces trustTiers declared by custom drivers across auto, pinned, and explicit selection', async () => {
     const sockets: MockWebSocket[] = []
     const ranDrivers: Array<{ jobId: string, driver: string }> = []

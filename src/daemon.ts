@@ -40,7 +40,7 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
-import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
+import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -613,6 +613,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
   const driverCooldownUntil = new Map<ConcreteAgentBackend, number>()
+  /** What each provider said about its last limit. */
+  const driverLimits = new Map<ConcreteAgentBackend, Pick<TaskFailure, 'limitConfirmed' | 'retryAt'>>()
   const startedAtMs = now()
   const activeByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
   const unclaimedActiveByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
@@ -1472,6 +1474,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     return false
   }
 
+  /** OpenCode refuses a job without a usable model, so another program should get it. */
+  const lacksModel = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
+    if (id !== 'opencode')
+      return false
+    const inSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
+    const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
+    return openCodeModelRemedy(model, job.trustTier === 'trusted' && !inSandbox) !== undefined
+  }
+
   const orderedCandidateIds = (
     driverOrderOverride?: readonly ConcreteAgentBackend[],
     ignoreDefaultAgent = false,
@@ -1593,9 +1604,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       return byId.get(preferred)!
     }
 
-    const readyCandidates = candidates.filter(
+    const ready = candidates.filter(
       id => !excludeIds?.has(id) && !isDriverBlockedForJob(id, job) && byId.has(id) && isReady(id),
     )
+    const usable = ready.filter(id => !lacksModel(id, job))
+    // When only an OpenCode without a model is left, start it for a new job, because its message says what to set.
+    const readyCandidates = usable.length > 0 || excludeIds ? usable : ready
     if (readyCandidates.length === 0)
       return null
 
@@ -1828,7 +1842,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
       if (!activeDriver) {
-        if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
+        // A limit ends by itself, so it must not look like a daemon that lacks a program.
+        const limited = job.backend === 'auto' && !job.model?.trim()
+          ? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready && !isDriverBlockedForJob(id, job) && getCooldownUntil(id, now()) !== undefined)
+          : undefined
+        if (limited) {
+          completionState.event = {
+            type: 'job.completed',
+            status: 'failed',
+            message: `Provider ${limited} reached its usage limit, and no other ready provider can run this job.`,
+            failureReason: 'provider_capacity',
+            ...driverLimits.get(limited),
+          }
+        }
+        else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus(
             'failed',
             'Codex read-only sandbox cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; use backend "auto" or "claude".',
@@ -2140,6 +2167,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const failureTag = turnOutcome.error._tag
           if (failureTag === 'Capacity') {
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
+            const { limitConfirmed, retryAt } = turnOutcome.error
+            driverLimits.set(activeDriver.id, { ...(limitConfirmed ? { limitConfirmed } : {}), ...(retryAt ? { retryAt } : {}) })
             autoPauseLanesWhenAllProvidersExhausted()
           }
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
