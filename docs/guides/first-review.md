@@ -66,6 +66,34 @@ If your checkout has no changes, review the latest commit in a repository with a
 npx pulldemon review --base HEAD~1
 ```
 
+## Choose whose changes you review
+
+An API key reviews your own changes by default. A local model reviews any change.
+
+| Whose change | API key | Local model |
+| --- | --- | --- |
+| Your own edits, or a pull request you opened | Yes | Yes |
+| A pull request from an account in your `mine` list | Yes | Yes |
+| A pull request from a teammate, a bot or a fork | Only after you turn it on | Yes |
+
+Turn it on in your own profile, `~/.config/pulld/profile.yaml`.
+Pulldemon never reads these settings from a repository.
+
+```yaml
+# Accounts whose pull requests count as yours, such as your own agent.
+mine: ['my-agent[bot]']
+# Whose changes your API keys may also review.
+allowKeyFor: [teammates, bots, forks]
+```
+
+On a public repository, Pulldemon ignores `mine`, because strangers can write the issues that an agent works from.
+To accept that risk, add `mineOnPublicRepos: true`.
+
+For a pull request, Pulldemon compares account ids with the account that is signed in to GitHub CLI.
+For a local review, a branch counts as yours unless Git shows that it came from a pull request, a fork or another remote.
+If Pulldemon refuses a branch that is all your own work, run `git switch -c my-change` and review again.
+Pulldemon refuses `--unsafe-no-sandbox` for a fork, whichever model you use.
+
 ## Connect GitHub
 
 For automatic reviews, use a public repository you own personally.

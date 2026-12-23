@@ -608,8 +608,8 @@ describe('local-first pulld review execution and security hardening', () => {
             merge_commit_sha: sha,
             title: 'docs: fix typo',
             body: 'Fixes a typo in README.',
-            base: { ref: 'main', sha: BASE_SHA },
-            head: { ref: 'docs-fix', sha },
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'docs-fix', sha, repo: { full_name: 'acme/app' } },
           }),
           stderr: '',
         }

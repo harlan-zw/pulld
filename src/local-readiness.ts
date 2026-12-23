@@ -2,11 +2,14 @@ import type { AgentDriver } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
+import type { ProviderAccess, ProviderCredential } from './trust.ts'
 import type { Result } from './types.ts'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { detectSandboxBackend } from './sandbox.ts'
+import { readReviewMachine } from './trust-facts.ts'
+import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
 
 export function localProfilePath(env: NodeJS.ProcessEnv): string {
@@ -48,24 +51,58 @@ interface LocalDriverOptions {
   profile?: DaemonProfile
   model?: string
   sandboxed: boolean
+  /** Which credentials may review this change. Comes from `decideProviderAccess`. */
+  access: ProviderAccess
+}
+
+/** Access for a person's own edits. Setup commands ask before any change exists. */
+export function ownEditsAccess(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): ProviderAccess {
+  return decideProviderAccess({
+    change: { _tag: 'LocalChange', branch: 'HEAD', fetchedFromPullRequest: false },
+    person: { mineIds: [], mineOnPublicRepos: false, allowKeyFor: [], profilePath: localProfilePath(env) },
+    machine: readReviewMachine(env, platform === 'darwin' ? 'seatbelt' : 'bwrap'),
+  })
+}
+
+const OPENCODE_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENROUTER_API_KEY']
+
+function hasLoopbackEndpoint(env: NodeJS.ProcessEnv): boolean {
+  return /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[::1\])(?:[:/]|$)/i.test((env.PULLD_HTTP_BASE_URL ?? env.OLLAMA_HOST ?? '').trim())
+}
+
+/** What an agent provider spends when it runs. A CLI with no key falls back to the person's own login. */
+function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv): ProviderCredential {
+  const hasKey = (...names: string[]): boolean => names.some(name => env[name]?.trim())
+  switch (kind) {
+    case 'http':
+      return hasKey('PULLD_HTTP_API_KEY', 'PULLD_API_KEY') && !hasLoopbackEndpoint(env) ? 'apiKey' : 'localModel'
+    case 'codex':
+      return hasKey('OPENAI_API_KEY', 'CODEX_API_KEY') ? 'apiKey' : 'planLogin'
+    case 'opencode':
+      return hasKey(...OPENCODE_KEYS) ? 'apiKey' : 'planLogin'
+    case 'claude':
+    case 'agy':
+      return 'planLogin'
+  }
 }
 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
-  const { env, profile, model, sandboxed } = options
-  if (kind === 'http') {
-    if (!(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
-      return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
-    return
-  }
-  // Codex checks its own sandbox requirements in its probe.
-  if (!sandboxed || kind === 'codex')
-    return
-  if (kind === 'opencode') {
-    if (env.ANTHROPIC_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || env.GOOGLE_GENERATIVE_AI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim())
+  const { env, profile, model, sandboxed, access } = options
+  const credential = providerCredential(kind, env)
+  if (kind === 'http' && !(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
+    return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
+  if (sandboxed && credential === 'planLogin') {
+    if (kind === 'opencode')
+      return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
+    // Codex checks its own sandbox requirements in its probe.
+    if (kind === 'codex')
       return
-    return 'Sandboxed OpenCode requires ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or OPENROUTER_API_KEY.'
   }
-  return `The local review sandbox cannot use ${kind === 'claude' ? 'Claude Code' : 'Antigravity'} host logins.`
+  const decision = access[credential]
+  if (decision._tag === 'Refused')
+    return decision.reason
+  if (sandboxed && credential === 'planLogin')
+    return `The local review sandbox cannot use ${kind === 'claude' ? 'Claude Code' : 'Antigravity'} host logins.`
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
@@ -95,13 +132,14 @@ export async function probeLocalReview(options: LocalDriverOptions & {
 
   const alternative = statuses.find(driver => driver.ready)
   const problem = statuses.find(driver => driver.kind === requested)?.detail
+  const { planLogin, apiKey } = options.access
   const detail = requested === 'auto'
-    ? 'No configured agent provider is ready for a local review.'
+    ? planLogin._tag === 'Refused' ? planLogin.reason : 'No configured agent provider is ready for a local review.'
     : `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
   const remedy = alternative
     ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`
     : requested === 'http'
       ? 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.'
-      : 'Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".'
+      : `${apiKey._tag === 'Refused' ? `${apiKey.reason} ` : ''}Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".`
   return { statuses, selection: err({ detail, remedy }) }
 }
