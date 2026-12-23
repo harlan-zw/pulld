@@ -8,6 +8,7 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
+import { markPartialReview } from '../partial-review.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODE_REVIEW_COMMAND, readCodeReview, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
@@ -566,8 +567,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       if (outcome.reason === 'cancelled')
         return err({ _tag: 'Permanent', message: 'Claude turn was cancelled.' })
       const findings = readUnfinishedReview(reviewerTexts, ctx.sandbox.workspaceDir)
-      if (findings.length > 0)
-        return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT', body: '', findings, comments: [] }] })
+      if (findings.length > 0) {
+        const review = { type: 'post_review' as const, prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT' as const, body: '', findings, comments: [] }
+        return ok({ finalText: '', proposals: [markPartialReview(review, 'Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing.')] })
+      }
       const notes = reviewerTexts.at(-1)?.trim() ?? ''
       return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes.slice(0, MAX_SHOWN_ANSWER_CHARS)}` : ''}` })
     }

@@ -1,4 +1,5 @@
 import type { AgentDriver, DriverRunContext } from '../src/drivers/types.ts'
+import type { SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -10,10 +11,12 @@ import { readCodeReview } from '../src/drivers/claude-code-review.ts'
 import { createClaudeDriver } from '../src/drivers/index.ts'
 import { runReviewTurn } from '../src/drivers/review.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
-import { takePartialNotice } from '../src/partial-review.ts'
+import { takePartialMark } from '../src/partial-review.ts'
 import { isBlockingFinding } from '../src/presets/scoring.ts'
 import { isListedFollowUpFinding } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
+
+type Review = Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'event' | 'findings'>
 
 const important = {
   file: 'src/checkin.ts',
@@ -169,21 +172,24 @@ describe('running Claude Code\'s own review', () => {
       expect(calls[0]!.wasAskedToStop).toBe(true)
       return result
     }
+    const readPartial = (result: Awaited<ReturnType<typeof runOutOfTime>>) => {
+      const proposal = result._tag === 'Ok' ? result.value.proposals[0] : undefined
+      const { review, reason } = takePartialMark<Review>(proposal?.type === 'post_review' ? proposal : { event: 'COMMENT' })
+      return { kept: review.findings ?? [], reason }
+    }
 
     it('keeps the problems that the reviewer listed so far, as a partial review that never blocks', async () => {
       const result = await runOutOfTime('I read the change.', list(important, { ...important, file: 'src/b.ts', severity: 'nit' }))
-      const findings = result._tag === 'Ok' && result.value.proposals[0]?.type === 'post_review' ? result.value.proposals[0].findings! : []
-      const { findings: kept, reason } = takePartialNotice(findings)
+      const { kept, reason } = readPartial(result)
       expect(kept.map(finding => [finding.path, finding.summary])).toEqual([['src/checkin.ts', 'Anyone can be checked in.'], ['src/b.ts', 'Anyone can be checked in.']])
       expect(kept.some(isBlockingFinding)).toBe(false)
       expect(kept.every(isListedFollowUpFinding)).toBe(true)
-      expect(reason).toBe('Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing')
+      expect(reason).toBe('Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing.')
     })
 
     it('uses the last list that it can read', async () => {
       const result = await runOutOfTime(list(important), list(important, { ...important, file: 'src/c.ts' }), '```json\n[{"file": "src/d')
-      const findings = result._tag === 'Ok' && result.value.proposals[0]?.type === 'post_review' ? result.value.proposals[0].findings! : []
-      expect(takePartialNotice(findings).findings.map(finding => finding.path)).toEqual(['src/checkin.ts', 'src/c.ts'])
+      expect(readPartial(result).kept.map(finding => finding.path)).toEqual(['src/checkin.ts', 'src/c.ts'])
     })
 
     it.each([

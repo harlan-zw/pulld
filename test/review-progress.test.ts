@@ -1,5 +1,5 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
-import type { ReviewFindingProposal } from '../src/protocol.ts'
+import type { ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { runLocalReview } from '../src/local-review.ts'
-import { partialNotice } from '../src/partial-review.ts'
+import { markPartialReview } from '../src/partial-review.ts'
 import { createProgressPrinter, reviewTimeLimit, trackReview } from '../src/review-progress.ts'
 
 afterEach(() => vi.useRealTimers())
@@ -100,7 +100,10 @@ async function checkout() {
 
 const finding: ReviewFindingProposal = { summary: 'The session never ends.', proof: 'Nothing clears it.', severity: 'high', confidence: 60, path: 'src/auth/session.ts', line: 1 }
 
-function reviewer(findings: ReviewFindingProposal[] | 'timed out') {
+type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
+const answer: Review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [] }
+
+function reviewer(review: Review | 'timed out') {
   const limits: number[] = []
   const driver: AgentDriver = {
     id: 'claude',
@@ -108,9 +111,9 @@ function reviewer(findings: ReviewFindingProposal[] | 'timed out') {
     run: async ({ job, onEvent }) => {
       limits.push(job.limits.timeoutSec)
       onEvent({ type: 'agent.log', stream: 'tool', summary: 'Read: /w/src/auth/session.ts' })
-      return findings === 'timed out'
+      return review === 'timed out'
         ? { _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } }
-        : { _tag: 'Ok', value: { finalText: '', proposals: [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings }] } }
+        : { _tag: 'Ok', value: { finalText: '', proposals: [review] } }
     },
     resume: async () => ({ _tag: 'Err', error: { _tag: 'Permanent', message: 'unused' } }),
   }
@@ -119,7 +122,7 @@ function reviewer(findings: ReviewFindingProposal[] | 'timed out') {
 
 describe('a long review', () => {
   it('gets its time by size, and says what each turn does', async () => {
-    const { driver, limits } = reviewer([])
+    const { driver, limits } = reviewer(answer)
     const lines: string[] = []
     await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver], onProgress: line => lines.push(line) })
     expect(limits).toEqual([480, 480])
@@ -130,7 +133,7 @@ describe('a long review', () => {
   })
 
   it('shows what it found when time runs out, starts no other turn, and exits with 1', async () => {
-    const { driver, limits } = reviewer([finding, partialNotice('Time ran out while Claude was still checking these problems')])
+    const { driver, limits } = reviewer(markPartialReview({ ...answer, findings: [finding] }, 'Time ran out while Claude was still checking these problems.'))
     const { cwd, env } = await checkout()
     const out: string[] = []
     const errors: string[] = []
@@ -149,7 +152,7 @@ describe('a long review', () => {
   })
 
   it('keeps --json free of progress', async () => {
-    const { driver } = reviewer([])
+    const { driver } = reviewer(answer)
     const errors: string[] = []
     await runCli(['review', '--base', 'main', '--json'], { ...await checkout(), drivers: [driver], stdout: () => {}, stderr: text => errors.push(text), platform: 'linux', probeSandbox: () => true })
     expect(errors.join('')).not.toContain('Reviewing')

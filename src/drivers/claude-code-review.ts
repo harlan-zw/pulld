@@ -1,5 +1,4 @@
 import type { ReviewFindingProposal } from '../protocol.ts'
-import { partialNotice } from '../partial-review.ts'
 import { parseJsonSafely } from '../proposal-payload.ts'
 import { isPlainObject } from '../types.ts'
 
@@ -57,20 +56,14 @@ function findLists(reviewerTexts: readonly string[]): string[] {
 
 /**
  * Reads the last whole list of a review that ran out of time. The reviewer had not finished checking it,
- * so every problem becomes a note. The notice makes the review partial, which is never Ready.
+ * so every problem becomes a note, and the caller must mark the review as partial.
  */
 export function readUnfinishedReview(reviewerTexts: readonly string[], workspaceDir: string): ReviewFindingProposal[] {
   for (const list of findLists(reviewerTexts).reverse()) {
     const items = parseJsonSafely(list)
     if (!Array.isArray(items))
       continue
-    const findings = items.map(item => readFinding(item, workspaceDir)).filter(finding => finding !== undefined)
-    if (findings.length === 0)
-      return []
-    return [
-      ...findings.map(finding => ({ ...finding, confidence: UNCHECKED_CONFIDENCE })),
-      partialNotice('Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing'),
-    ]
+    return items.flatMap(item => readFinding(item, workspaceDir) ?? []).map(finding => ({ ...finding, confidence: UNCHECKED_CONFIDENCE }))
   }
   return []
 }

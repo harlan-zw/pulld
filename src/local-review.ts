@@ -14,7 +14,6 @@ import type {
   ConcreteAgentBackend,
   JobSpec,
   ReviewFindingProposal,
-  SafeOutputProposal,
 } from './protocol.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { PartialReview, ReviewRiskFlag } from './review-format.ts'
@@ -40,7 +39,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
-import { takePartialNotice } from './partial-review.ts'
+import { takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -2133,6 +2132,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
       proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
+      // The posted comment also holds an encoded copy, which no later step can clean.
+      ...(options.post && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
     }))
 
   // The provider's own review finds more than our prompt. It cannot follow the repository's own review
@@ -2194,7 +2195,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Run the review again, or review a smaller change.${notes ? `\n\n${notes}` : ''}` })
   }
 
-  let rawPostReview: ReviewTurn['review']
+  // The two reviews are merged by title later, so take the mark from each of them first.
+  const unreadReasons: string[] = []
+  const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
+    const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
+    if (reason)
+      unreadReasons.push(reason)
+    return review
+  }
+
+  let scrubbedProposal: ReviewTurn['review']
   let usage: Usage | undefined
   let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
@@ -2211,9 +2221,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
       return turnResult
     }
-    rawPostReview = turnResult.value.review
+    scrubbedProposal = readReview(turnResult.value.review)
     usage = turnResult.value.usage
-    if (!hasBlockingReviewOutcome([rawPostReview])) {
+    if (!hasBlockingReviewOutcome([scrubbedProposal])) {
       securityPassDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files,
@@ -2224,7 +2234,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
       if (securityPassDecision._tag === 'Run') {
         // A first turn that ran out of time is partial already. A second one would only cost more time.
-        const ranOutOfTime = takePartialNotice(rawPostReview.findings ?? []).reason?.startsWith('Time ran out') === true
+        const ranOutOfTime = unreadReasons.some(reason => reason.startsWith('Time ran out'))
         if (options.dedicatedSecurityPass === false || ranOutOfTime) {
           securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
         }
@@ -2257,7 +2267,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (signal?.aborted)
     return stopped
 
-  const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
 
@@ -2266,16 +2275,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       securityPassIncompleteReason = `Dedicated security pass failed (${securityPassDecision.reasons.join(', ')}).`
     }
     else {
-      const scrubbedSec = scrubProposal(securityPassResult.value.review, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
+      const scrubbedSec = readReview(securityPassResult.value.review)
       const secFindings = sanitizeFindings(scrubbedSec.findings ?? [])
       findings = mergeFindingsPreferringStricter(findings, secFindings).findings
       if (scrubbedSec.event === 'REQUEST_CHANGES')
         effectiveEvent = 'REQUEST_CHANGES'
     }
   }
-  const partialResult = takePartialNotice(findings)
-  findings = partialResult.findings
-  const partial: PartialReview | undefined = partialResult.reason ? { reason: partialResult.reason } : undefined
+  const partial: PartialReview | undefined = unreadReasons.length > 0 ? { reason: [...new Set(unreadReasons)].join(' ') } : undefined
 
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
@@ -2303,7 +2310,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ...(prHasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(changeDataIncompleteReason ? { binaryStatusUnknown: true } : {}),
         findings,
-        hasExplicitFindings: rawPostReview.findings !== undefined,
+        hasExplicitFindings: scrubbedProposal.findings !== undefined,
         blockingCount,
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
       })
@@ -2622,7 +2629,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
       easeFloor: effectiveFloor.easeFloor,
       risk: effectiveRisk._tag,
-      ...(effectiveFloor.reasons.length > 0 ? { riskReasons: [...effectiveFloor.reasons] } : {}),
+      ...(effectiveFloor.reasons.length > 0 ? { riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })) } : {}),
       preset: repoConfig.policy.name,
       backend: selectedDriver.id,
       ...(effectiveModel ? { model: effectiveModel } : {}),
