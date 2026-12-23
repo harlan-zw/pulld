@@ -29,7 +29,7 @@ const parties = [
         </div>
       </dl>
       <p class="max-w-3xl text-ink-muted">
-        Automatic reviews are different. They pass through a relay that can read the title, the file names and the findings.
+        Automatic reviews are different. They pass through a relay. It cannot open your files, but it can read the findings, which may quote your code.
         <NuxtLink to="/docs/where-your-code-goes/" class="font-bold text-ink underline underline-offset-4 hover:text-vermilion-aa">See what each party receives</NuxtLink>
       </p>
     </div>

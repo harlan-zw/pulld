@@ -6,7 +6,7 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 
 - Node.js 24 or later, and a Git repository.
 - On Linux: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
-- On macOS: nothing more. Pulldemon uses the sandbox that macOS includes.
+- On macOS: Pulldemon 0.28.0 or later. It uses the sandbox that macOS includes.
 - An AI model on your machine. The steps below use [Ollama](https://ollama.com).
 
 Start Ollama and name a model that you have installed.
