@@ -62,7 +62,8 @@ export function renewClaudeLogin({ command = 'claude', env, signal }: { command?
     const args = ['--print', '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '']
     // A process group of its own, so that Ctrl-C and a closed terminal do not reach it.
     const child = spawn(command, args, {
-      env: { ...claudeEnvironment(env), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' },
+      // Never set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here. With it, Claude ends without waiting for the new login.
+      env: claudeEnvironment(env),
       cwd: tmpdir(),
       detached: true,
       stdio: ['pipe', 'ignore', 'ignore'],
