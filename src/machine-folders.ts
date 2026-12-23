@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { readLocalChange } from './trust-facts.ts'
 
 /** Programs that a person can miss when they are only in the project. */
-const NAMED_PROGRAMS = ['claude', 'codex', 'opencode', 'agy', 'gh', 'git']
+const NAMED_PROGRAMS = ['claude', 'codex', 'opencode', 'agy', 'gh', 'git', 'node', 'bwrap']
 
 const SYSTEM_PATH = '/usr/bin:/bin'
 

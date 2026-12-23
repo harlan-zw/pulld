@@ -19,8 +19,8 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-const answer = (prNumber: number) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"","comments":[],"findings":[]}]}\n\`\`\``
-const claudeReview = JSON.stringify({ type: 'result', result: answer(1), usage: { input_tokens: 1, output_tokens: 1 } })
+const answer = (prNumber: number, event = 'COMMENT', findings = '') => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"${event}","body":"","comments":[],"findings":[${findings}]}]}\n\`\`\``
+const claudeReview = (result: string) => JSON.stringify({ type: 'result', result, usage: { input_tokens: 1, output_tokens: 1 } })
 const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7), usage: { input_tokens: 1, output_tokens: 1 } })
 const pulldemonProgram = `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types "${cliEntry}" "$@"\n`
 
@@ -75,9 +75,9 @@ async function machine() {
       await program(bin, name, 'project')
   }
   /** The programs that the person installed for the whole machine. */
-  const own = async (folder: string, names: string[]) => {
+  const own = async (folder: string, names: string[], result = answer(1)) => {
     const bodies: Record<string, string> = {
-      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; esac\ncat > /dev/null\ncat <<'REVIEW'\n${claudeReview}\nREVIEW`,
+      claude: `case "$*" in *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;; *--version*) echo "2.9.9 (Claude Code)"; exit 0;; esac\ncat > /dev/null\ncat <<'REVIEW'\n${claudeReview(result)}\nREVIEW`,
       gh: 'echo "HTTP 404 Not Found" >&2; exit 1',
     }
     for (const name of names)
@@ -149,6 +149,29 @@ describe('the real command line', () => {
     expect(run.started).toEqual([])
     expect(run.code).not.toBe(0)
     expect(run.stderr).toContain('Pulldemon starts programs only from your machine\'s own folders, and it found claude and codex only in this project. Install them for your user account.')
+  })
+
+  it('names every program that a review needs', async () => {
+    const { repo, home, project } = await machine()
+    await project(repo, ['node', 'bwrap', 'claude'])
+    const env = { HOME: home, PATH: [join(repo, 'node_modules/.bin'), join(home, '.local/bin')].join(delimiter) }
+    expect(keepMachineFolders(env, repo)).toEqual(['claude', 'node', 'bwrap'])
+  })
+
+  it.each([['init'], ['start'], ['doctor']])('says it for %s too', async (...args) => {
+    const { repo, project, npx } = await machine()
+    await project(repo, ['codex'])
+    expect((await npx(repo, args)).stderr.split('it found codex only in this project')).toHaveLength(2)
+  })
+
+  it('says nothing about it after a review that found a problem', async () => {
+    const { repo, home, project, own, npx } = await machine()
+    await project(repo, ['codex'])
+    await own(join(home, '.local/bin'), ['claude'], answer(1, 'REQUEST_CHANGES', '{"severity":"P0","path":"app.ts","line":1,"title":"Wrong number","body":"It must stay 1."}'))
+    const run = await npx(repo, ['review', '--driver', 'claude', '--unsafe-no-sandbox', '--json'])
+    expect(JSON.parse(run.stdout)).toMatchObject({ status: 'reviewed', verdict: 'blocked' })
+    expect(run.code).toBe(1)
+    expect(run.stderr).not.toContain('only in this project')
   })
 
   it('says nothing about it when the person has the program too', async () => {
