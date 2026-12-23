@@ -1,4 +1,7 @@
-import type { SafeOutputProposal } from './protocol.ts'
+import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import type { ScrubberOptions } from './scrubber.ts'
+import { neutralizeGitHubMarkdown } from './markdown-neutralize.ts'
+import { redactSecrets } from './scrubber.ts'
 
 type Review = Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'event' | 'findings'>
 
@@ -21,6 +24,11 @@ function findNotice(findings: Review['findings']): NonNullable<Review['findings'
     && last.fix === NOTICE_REST.fix && last.severity === NOTICE_REST.severity && last.confidence === NOTICE_REST.confidence
     ? last
     : undefined
+}
+
+/** An agent that copies our notice would lose its request for changes. Its finding stays under a name of its own. */
+export function renameCopiedNotice(summary: string): string {
+  return [NOTICE, NOTICE_WITH_VETO].includes(summary) ? `From the reviewer: ${summary}` : summary
 }
 
 export function isPartialReview(findings: Review['findings']): boolean {
@@ -48,4 +56,19 @@ export function takePartialMark<T extends Review>(review: T): { review: T, reaso
     },
     reason: notice.proof,
   }
+}
+
+export const PARTIAL_ANSWER_REASON = 'Part of the answer could not be read. Run the review again.'
+
+/** The lines of a reason, safe to publish. The agent wrote these words, so they must not ping a person or close an issue. */
+export function readUnreadParts(reason: string | undefined, repository: string, scrubber?: ScrubberOptions): string[] {
+  return redactSecrets(reason ?? '', scrubber).split('\n').filter(line => line.trim()).map(line => neutralizeGitHubMarkdown(line, { mode: 'pr-body', repository }))
+}
+
+const TEXT_ONLY = new Set<SafeOutputType>(['post_review', 'comment', 'reply_review_comment', 'report_harness_issue'])
+
+/** A partial review can miss a problem, so nothing beside it may merge, label or change the pull request. */
+export function withoutActions(proposals: SafeOutputProposal[]): SafeOutputProposal[] {
+  const isPartial = proposals.some(proposal => proposal.type === 'post_review' && isPartialReview(proposal.findings))
+  return isPartial ? proposals.filter(({ type }) => TEXT_ONLY.has(type)) : proposals
 }

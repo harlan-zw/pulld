@@ -89,7 +89,7 @@ describe('an answer that we cannot read in full', () => {
   const words = (length: number) => 'word '.repeat(length / 5).trim()
   it.each<[string, Record<string, unknown>, string]>([
     ['a second path', { file: 'src/db.ts' }, 'file: src/db.ts'],
-    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, 'also: src/db.ts:9 has an SQL injection too.'],
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, 'also: src/db.ts:9 has an SQL injection too'],
     ['a second spelling of a known field', { Severity: 'critical' }, 'Severity: critical'],
     ['a blocking mark', { blocking: true }, 'blocking: true'],
     ['a verdict in an object', { extra: { event: 'REQUEST_CHANGES' } }, 'extra: {"event":"REQUEST_CHANGES"}'],
@@ -136,15 +136,67 @@ describe('an answer that we cannot read in full', () => {
   it('starts with the unknown field that can block', async () => {
     const many = Array.from({ length: 20 }, (_, i) => ({ ...finding, summary: `Problem ${i}`, category: 'bug' }))
     const { reason } = await readLocal({ findings: [...many, { ...other, mustFix: true }] })
-    expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\. In "Problem 0"/)
-    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\. 11 more findings have a field that could not be read\.$/)
+    expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\.\nIn "Problem 0"/)
+    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\.\n11 more findings have a field that could not be read\.$/)
   })
 
   // The protocol allows 100 findings, and the notice is one of them.
   it('shows the most severe findings when there are more than 100', async () => {
     const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
     expect(await readLocal({ findings: [{ ...finding, summary: 'Small one', severity: 'low' }, ...many, { ...other, severity: 'urgent' }, finding] }))
-      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed". 2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
+      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed".\n2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
+  })
+
+  // The text can hold a warning that the review does not.
+  const beside = (proposal: Record<string, unknown>, findings: unknown[] = [finding]) => `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, findings }, proposal] })}\n\`\`\``
+  it.each<[string, Record<string, unknown>, string]>([
+    ['a comment without a number', { type: 'comment', body: 'Do not merge. Auth is bypassed.' }, 'comment: Do not merge. Auth is bypassed'],
+    ['an issue without a title', { type: 'create_issue', body: 'Auth is bypassed' }, 'create_issue: Auth is bypassed'],
+    ['a comment that this job does not allow', { type: 'comment', target: 'pr', number: 1, body: 'Do not merge.' }, 'comment: Do not merge'],
+  ])('shows the text of %s beside a clean review', async (_name, proposal, text) => {
+    const result = await read(beside(proposal), true)
+    expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({ review: { ...whole, event: 'COMMENT' }, reason: `The reviewer also wrote text that has no place in this review: ${text}.` })
+  })
+
+  // None of these can hold a problem, so they do not cost the person a complete review.
+  it.each([
+    { type: 'set_labels', add: 'bug' },
+    { type: 'enable_auto_merge' },
+    { type: 'report_harness_issue', category: 'network' },
+    { type: 'propose_patch', title: 'Fix it' },
+  ])('keeps a complete review beside a broken $type', async (proposal) => {
+    const result = await read(beside(proposal), true)
+    expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({ review: whole })
+  })
+
+  it('stays inside the limit of 100 findings when a text beside the review is lost too', async () => {
+    const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
+    const result = await read(beside({ type: 'comment', body: 'Do not merge' }, [{ ...finding, summary: 'Small one', severity: 'low' }, ...many]), true)
+    const review = result._tag === 'Ok' ? result.value.review : undefined
+    expect(review?.findings).toHaveLength(100)
+    expect(review && takePartialMark(review)).toMatchObject({ review: { findings: many }, reason: '1 finding is not shown, because the limit is 99: "Small one".\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' })
+  })
+
+  it('keeps a request for changes when the agent copies our notice', async () => {
+    const copied = { ...markPartialReview(whole, reason).findings!.at(-1)!, summary: 'Part of this review could not be read' }
+    const result = await read(block({ event: 'REQUEST_CHANGES', findings: [finding, copied] }), true)
+    expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({
+      review: { ...veto, findings: [finding, { ...copied, summary: 'From the reviewer: Part of this review could not be read' }] },
+    })
+  })
+
+  it('gives every part its own line, and stays inside the limit of a finding', async () => {
+    const long = (i: number) => ({ ...other, summary: `Problem ${i} ${words(100)}`, note: `${words(150)}\n${i}` })
+    const broken = Array.from({ length: 3 }, () => ({ type: 'comment', body: words(400) }))
+    const answer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, value: '74/100', findings: Array.from({ length: 12 }, (_, i) => long(i)) }, ...broken] })}\n\`\`\``
+    const result = await read(answer, true)
+    const text = (result._tag === 'Ok' && takePartialMark(result.value.review).reason) || ''
+    expect(text.length).toBeLessThanOrEqual(2_000)
+    const lines = text.split('\n')
+    expect(lines[0]).toBe('A part of the review could not be read: value: 74/100.')
+    expect(lines[1]).toMatch(/^In "Problem 0 /)
+    expect(lines.at(-1)).toMatch(/^The reviewer also wrote text that has no place in this review: comment: word .* and 1 more\.$/)
+    expect(text).not.toMatch(/\.\./)
   })
 
   it('keeps a request for changes', async () => {
