@@ -335,7 +335,7 @@ export function findingLocation(
 export function extractBlockingSummaries(overviewBody: string): string[] {
   const stored = readResultMarker(overviewBody)
   if (stored)
-    return stored.problems.filter(problem => problem.blocking && problem.state === 'open').map(problem => problem.summary)
+    return stored.problems.filter(problem => problem.state === 'open' && isBlockingFinding(problem)).map(problem => problem.summary)
   const summaries: string[] = []
   for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
     const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/.exec(line)
@@ -1397,14 +1397,17 @@ export function canonicalReview(input: CanonicalReviewInput) {
 }
 
 function storedProblem(finding: ReviewFindingProposal): StoredProblem {
+  const why = cleanLine(finding.proof)
   const fix = finding.fix ? cleanFindingAction(finding.fix) : ''
   return {
     id: findingFingerprint(finding),
-    blocking: isBlockingFinding(finding),
+    severity: finding.severity,
+    confidence: sanitizeConfidence(finding.confidence),
     summary: cleanFindingSummary(finding.summary),
     ...(finding.path ? { path: finding.path } : {}),
     // A line on the base side does not exist in the reviewed commit.
     ...(finding.line !== undefined && finding.side !== 'LEFT' ? { line: finding.line } : {}),
+    ...(why ? { why } : {}),
     ...(fix ? { fix } : {}),
     state: 'open',
   }

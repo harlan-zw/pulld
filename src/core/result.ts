@@ -1,3 +1,4 @@
+import type { ReviewFindingSeverity } from '../protocol.ts'
 import { Buffer } from 'node:buffer'
 
 /**
@@ -23,10 +24,13 @@ export interface ReviewResult {
 export interface StoredProblem {
   /** Fingerprint from the first time we raised it. It never changes, even when the wording does. */
   id: string
-  blocking: boolean
+  severity: ReviewFindingSeverity
+  confidence: number
   summary: string
   path?: string
   line?: number
+  /** Why it matters, in one line. */
+  why?: string
   fix?: string
   state: 'open' | 'fixed'
 }
@@ -52,6 +56,7 @@ export type ReviewResultName = typeof WORDS[keyof typeof WORDS]
 
 const NAMES: ReadonlySet<unknown> = new Set(Object.values(WORDS))
 const FINISHED: ReadonlySet<ReviewResultName> = new Set(['ready', 'review', 'delicate', 'blocked', 'dismiss'])
+const SEVERITIES: ReadonlySet<unknown> = new Set(['critical', 'high', 'medium', 'low'])
 const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensitive'])
 /** Room for the marker beside the visible text, in encoded characters. */
 const MAX_MARKER_CHARS = 16_000
@@ -93,14 +98,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function parseProblem(value: unknown): StoredProblem | undefined {
-  if (!isRecord(value) || typeof value.id !== 'string' || !/^[a-f\d]{64}$/.test(value.id) || typeof value.summary !== 'string' || !value.summary)
+  if (!isRecord(value) || typeof value.id !== 'string' || !/^[a-f\d]{64}$/.test(value.id)
+    || typeof value.summary !== 'string' || !value.summary
+    || !SEVERITIES.has(value.severity) || typeof value.confidence !== 'number') {
     return
+  }
   return {
     id: value.id,
-    blocking: value.blocking === true,
+    severity: value.severity as ReviewFindingSeverity,
+    confidence: value.confidence,
     summary: value.summary,
     ...(typeof value.path === 'string' ? { path: value.path } : {}),
     ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
+    ...(typeof value.why === 'string' ? { why: value.why } : {}),
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
     state: value.state === 'fixed' ? 'fixed' : 'open',
   }
@@ -148,12 +158,12 @@ function withProblems(review: ReviewResult, change: (problems: StoredProblem[]) 
   }
 }
 
-/** Drops the suggested fixes first, then the last problems, until the marker fits. */
+/** Drops the longer text first, then the last problems, until the marker fits. */
 export function formatResultMarker(review: ReviewResult): string {
   let fitted = review
   let marker = encode('result', fitted)
   if (marker.length > MAX_MARKER_CHARS) {
-    fitted = withProblems(fitted, problems => problems.map(({ fix: _fix, ...problem }) => problem))
+    fitted = withProblems(fitted, problems => problems.map(({ why: _why, fix: _fix, ...problem }) => problem))
     marker = encode('result', fitted)
   }
   while (marker.length > MAX_MARKER_CHARS && (fitted.problems.length > 0 || fitted.previous?.problems.length)) {

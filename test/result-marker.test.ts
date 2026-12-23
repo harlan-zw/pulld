@@ -186,7 +186,7 @@ describe('the stored review result', () => {
     expect(body.length).toBeLessThanOrEqual(GITHUB_BODY_LIMIT)
     const stored = readReviewResult(body)!
     expect(stored.problems.length + stored.omitted!).toBe(300)
-    expect(stored.problems.filter(problem => problem.blocking)).toHaveLength(3)
+    expect(stored.problems.filter(problem => problem.severity === 'high')).toHaveLength(3)
   })
 })
 
