@@ -26,6 +26,7 @@ These lines are about a review from your terminal. The last line is about [Conne
 - Claude Code must hold your login to work. A flaw in that program could still expose it.
 - Pulldemon cannot spot every secret in ordinary code. A key in a source file can reach your AI provider.
 - With `--unsafe-no-sandbox`, a review runs without the sandbox. Use it only on code that you trust.
+- A change that you apply and commit yourself counts as yours, also when someone else wrote it.
 - The full GitHub setup can do more. If you turn on fixes, it can run commands and push code. Read [how to sandbox the service](https://github.com/harlan-zw/pulld/blob/main/docs/guides/sandbox.md) first.
 
 [Where your code goes](/docs/where-your-code-goes/) lists who receives what.
@@ -33,4 +34,4 @@ These lines are about a review from your terminal. The last line is about [Conne
 ## Report a problem
 
 [Report it in private on GitHub](https://github.com/harlan-zw/pulld/security/advisories/new). Do not open a public issue.
-We aim to reply within three working days.
+Harlan reads every report himself and replies as soon as he can.

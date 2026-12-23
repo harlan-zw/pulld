@@ -2,11 +2,14 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
-import { containsNestedProposals, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
+import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
+import { normalizeBaseBranch } from '../publisher/types.ts'
+import { repairReviewFindings } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+import { plainPrompt } from './plain-prompt.ts'
 
 export type DriverEffortLevel = 'low' | 'medium' | 'high'
 
@@ -36,10 +39,13 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
 
 const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
-  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
+  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
-  propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional>","baseBranch":"<parent-branch>","draft":false,"targetPrNumber":<optional int>}',
+  propose_patch: [
+    'To update an open pull request, name it and no base: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","targetPrNumber":<int>}',
+    '  To open a new pull request, use this form instead: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional branch>","baseBranch":"<parent-branch>","draft":false}',
+  ].join('\n'),
   create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
   upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',
   enable_auto_merge: '{"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}',
@@ -48,7 +54,7 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   report_harness_issue: '{"type":"report_harness_issue","category":"missing_file"|"tool_failure"|"credential"|"sandbox"|"config"|"other","summary":"<name what is broken>","details":"<optional diagnostic details; never include secret values or raw credentials>"}',
 }
 
-const POST_REVIEW_SCHEMA_WITH_CLASSIFICATION = '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}'
+const POST_REVIEW_SCHEMA_WITH_CLASSIFICATION = '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}'
 
 function isClassifierModeActive(
   job: JobSpec,
@@ -146,6 +152,7 @@ export function buildDriverSystemPrompt(
       '- Blocking threshold: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise.',
       '- Severity anchors: `critical` = exploitable security flaw, data loss, or guaranteed crash; `high` = broken core behavior, silent corruption, or contract regression; `medium` = bounded edge case, degraded error handling, or missing guard; `low` = minor cleanup.',
       '- Confidence anchors: `90-100` = directly verified in the diff with a concrete failure path; `75-89` = strong code-backed defect with minor runtime assumptions; `60-74` = plausible risk needing confirmation; `< 60` = speculative (omit unless concrete).',
+      '- Set `line` to the line number in the source file, never the row number of the patch file. Copy that one line exactly into `quote`.',
       '- Avoid severity or confidence inflation: reserve blocking scores for verifiable defects you can prove from the changed code, not stylistic preferences or hypothetical refactors.',
       '',
       '## PR Value Calibration (0 to 100)',
@@ -174,6 +181,9 @@ export function buildDriverSystemPrompt(
     '## Job Context',
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+    ...(reviewPr !== undefined
+      ? ['- `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and agent folders such as `.agents` are the base versions or are left out. Read the diff for changes to them.']
+      : []),
   )
 
   if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
@@ -250,6 +260,12 @@ export function containsRawProposalsPayload(text: string): boolean {
   if (fenceMatch?.[2] !== undefined && RAW_PROPOSALS_LINE_REGEX.test(fenceMatch[2].trim()))
     return true
   return false
+}
+
+/** Agents copy code with real tabs into JSON strings. JSON allows only escaped ones. */
+function escapeRawControls(raw: string): string {
+  const escapes: Record<string, string> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' }
+  return raw.replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, string => string.replace(/[\t\n\r]/g, control => escapes[control]!))
 }
 
 function stripTrailingJsonCommas(raw: string): string {
@@ -356,24 +372,15 @@ function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[]
   if (!trimmed)
     return null
 
-  const strict = parseJsonSafely(trimmed)
-  if (isPlainObject(strict) && Array.isArray(strict.proposals))
-    return { proposals: strict.proposals, recovered: false, extraFields: Object.keys(strict).length > 1 }
-
-  const withoutTrailingCommas = stripTrailingJsonCommas(trimmed)
-  if (withoutTrailingCommas !== trimmed) {
-    const parsedNoTrailing = parseJsonSafely(withoutTrailingCommas)
-    if (isPlainObject(parsedNoTrailing) && Array.isArray(parsedNoTrailing.proposals))
-      return { proposals: parsedNoTrailing.proposals, recovered: true, extraFields: Object.keys(parsedNoTrailing).length > 1 }
+  const escaped = escapeRawControls(trimmed)
+  const withoutTrailingCommas = stripTrailingJsonCommas(escaped)
+  for (const json of [trimmed, escaped, withoutTrailingCommas, dropStrayClosingDelimiters(withoutTrailingCommas)]) {
+    const value = json === null ? null : parseJsonSafely(json)
+    if (isPlainObject(value) && Array.isArray(value.proposals)) {
+      const { proposals, ...extra } = value
+      return { proposals: value.proposals, recovered: json !== trimmed, extraFields: droppedReviewFields(extra, {}) }
+    }
   }
-
-  const balanced = dropStrayClosingDelimiters(withoutTrailingCommas)
-  if (balanced !== null) {
-    const parsedBalanced = parseJsonSafely(balanced)
-    if (isPlainObject(parsedBalanced) && Array.isArray(parsedBalanced.proposals))
-      return { proposals: parsedBalanced.proposals, recovered: true, extraFields: Object.keys(parsedBalanced).length > 1 }
-  }
-
   return null
 }
 
@@ -387,48 +394,23 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
   return { fencedBlocks, outside }
 }
 
-// Keep the same verdict vocabulary for decoded objects and incomplete messages.
-const reviewKeys = new Set([
-  'proposals',
-  'findings',
-  'event',
-  'classification',
-  'severity',
-  'confidence',
-  'proof',
-  'worth',
-  'value',
-  'valueSignals',
-  'visionFit',
-  'scopeFit',
-  'risk',
-  'architecture',
-  'decisions',
-  'needsHuman',
-  'hasUnverifiedAssumptions',
-  'breakGlass',
-])
 const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
 const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
 
-// A bare JSON example in prose is fine unless it contains a misplaced verdict.
-function containsReviewData(value: unknown): boolean {
-  const pending = [value]
-  while (pending.length > 0) {
-    const item = pending.pop()
-    if (isPlainObject(item)) {
-      if (item.type === 'post_review' || Object.keys(item).some(key => reviewKeys.has(key))) {
-        return true
-      }
-      for (const child of Object.values(item))
-        pending.push(child)
-    }
-    else if (Array.isArray(item)) {
-      for (const child of item)
-        pending.push(child)
-    }
-  }
-  return false
+// Reviews of code quote code, so a brace alone proves nothing. These are the traces of review data that did not parse.
+const unquotedReviewField = /[{,\s]`?(?:proposals|findings|severity|confidence|classification|valueSignals|visionFit|scopeFit|worth|needsHuman)`?\s*:/i
+const unquotedFindingField = /[{,\s]`?(?:summary|proof|fix|path|line|event|value|type|body)`?\s*:\s*["'`]/i
+// The start of a JSON object or of a finding. An escaped quote means JSON inside a string.
+const objectStart = /\{\s*(?:\\?["'`“”‘’]|\\u|(?:summary|severity|confidence|proof)\b)/i
+
+function looksLikeReviewData(text: string): boolean {
+  return reviewField.test(text) || objectStart.test(text)
+    || (text.includes('{') && (text.includes('post_review') || unquotedReviewField.test(text) || unquotedFindingField.test(text)))
+}
+
+/** "No REQUEST_CHANGES needed" denies a veto. Any other mention can be one. */
+function statesVeto(text: string): boolean {
+  return /\bREQUEST_CHANGES\b/i.test(text.replace(/\b(?:no|not)(?: (?:a|any|need to|need for|reason to))? `?REQUEST_CHANGES\b(?!`?\s*:)/gi, ''))
 }
 
 // Review callers must see rejected proposals too. The normal publication parser
@@ -444,6 +426,7 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
   if (fencedBlocks.length > 1 || FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
     return null
   let sawEnvelope = false
+  let vetoed = false
   for (const [index, block] of [...fencedBlocks, outside].entries()) {
     const whole = parseProposalsJsonWithRecovery(block)
     if (index < fencedBlocks.length && !whole)
@@ -456,10 +439,11 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
       unparsed.push(block.slice(cursor, start))
       cursor = start + candidate.length
       if (!envelope) {
-        // Keep plain JSON examples separate from the surrounding prose.
+        // Keep plain JSON and code examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
-        if (!isPlainObject(object) || containsReviewData(object))
+        if (isPlainObject(object) ? containsReviewData(object) : looksLikeReviewData(candidate))
           return null
+        vetoed ||= !isPlainObject(object) && statesVeto(candidate)
         continue
       }
       // Never infer a clean verdict from only the entries the output parser kept.
@@ -479,29 +463,46 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
             return null
           continue
         }
-        const parsed = parseSafeOutputProposal(proposal)
+        const repaired = repairReviewFindings(proposal)
+        const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
-        if (droppedReviewFields(proposal, parsed.value))
+        if (droppedReviewFields(repaired, parsed.value))
           return null
         reviews.push(parsed.value)
       }
     }
-    // Every object must have parsed above. Stray delimiters and verdict
-    // fragments are ambiguous even when their field names are malformed.
+    // Finished objects were read above. What remains is prose, or data that was cut off.
     unparsed.push(block.slice(cursor))
-    for (const part of unparsed) {
-      if (/[{}]|\bREQUEST_CHANGES\b/i.test(part) || reviewField.test(part))
-        return null
-    }
+    if (unparsed.some(looksLikeReviewData))
+      return null
+    vetoed ||= unparsed.some(statesVeto)
   }
+  // Prose may explain a veto that the review states. It must not contradict the review.
+  if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
+    return null
   return reviews
+}
+
+export interface ProposalParseOptions {
+  workspaceDiff?: string
+  /** The job's own repository context. A patch may repeat the base of the pull request it updates. */
+  repo?: Pick<JobSpec['repo'], 'prNumber' | 'baseRef'>
+}
+
+/** The base of the job's own pull request adds nothing to a patch that updates it. Any other pair is a real conflict. */
+function withoutOwnBaseBranch(patch: Record<string, unknown>, repo: ProposalParseOptions['repo']): Record<string, unknown> {
+  const { baseBranch, ...rest } = patch
+  const repeatsOwnBase = typeof baseBranch === 'string'
+    && repo?.prNumber !== undefined && patch.targetPrNumber === repo.prNumber
+    && repo.baseRef !== undefined && baseBranch.trim() === normalizeBaseBranch(repo.baseRef)
+  return repeatsOwnBase ? rest : patch
 }
 
 export function parseProposalsFromText(
   text: string,
   allowedOutputs: readonly SafeOutputType[],
-  options?: { workspaceDiff?: string },
+  options?: ProposalParseOptions,
 ): ProposalExtractionResult {
   const trimmed = text.trim()
   if (!trimmed || allowedOutputs.length === 0)
@@ -561,16 +562,13 @@ export function parseProposalsFromText(
 
   for (const item of extracted.proposals) {
     let candidate: unknown = item
-    if (
-      workspaceDiff
-      && isPlainObject(item)
-      && item.type === 'propose_patch'
-      && (item.diff === undefined || (typeof item.diff === 'string' && item.diff.trim().length === 0))
-    ) {
-      candidate = { ...item, diff: workspaceDiff }
+    if (isPlainObject(item) && item.type === 'propose_patch') {
+      const patch = withoutOwnBaseBranch(item, options?.repo)
+      const missingDiff = patch.diff === undefined || (typeof patch.diff === 'string' && patch.diff.trim().length === 0)
+      candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const parsed = parseSafeOutputProposal(candidate)
+    const parsed = parseSafeOutputProposal(repairReviewFindings(candidate))
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -624,7 +622,7 @@ export async function extractDriverTurnProposals(
   const extracted = parseProposalsFromText(
     finalText,
     ctx.job.allowedOutputs,
-    workspaceDiff !== undefined ? { workspaceDiff } : undefined,
+    { repo: ctx.job.repo, ...(workspaceDiff !== undefined ? { workspaceDiff } : {}) },
   )
 
   if (extracted._tag === 'Extracted') {
@@ -651,7 +649,7 @@ export async function extractDriverTurnProposals(
 export function extractProposalsFromText(
   text: string,
   allowedOutputs: readonly SafeOutputType[],
-  options?: { workspaceDiff?: string },
+  options?: ProposalParseOptions,
 ): SafeOutputProposal[] {
   const result = parseProposalsFromText(text, allowedOutputs, options)
   return result._tag === 'Extracted' ? result.proposals : []
@@ -744,5 +742,5 @@ export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
     '```',
   )
 
-  return lines.join('\n')
+  return plainPrompt(lines.join('\n'))
 }

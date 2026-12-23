@@ -21,8 +21,8 @@ When `PULLD_PUBLIC_KEY` (`pulld_pk_v1.<key>`) is set as a repository or organiza
 
 - Your private key (`~/.config/pulld/e2ee.key`, `0600`) stays on your local machine and is blocked from agent sandboxes.
 - `https://relay.pulld.dev` cannot decrypt Plane 2 snapshots or access your local agent provider logins.
-- The relay can read the rest of each job: the pull request title, the changed file names, the agent's log lines and the review findings. It deletes a finished job after 24 hours.
-- Plane 1 GitHub App webhook reviews inspect the pull request diff on the relay and GitHub side without snapshot E2EE. Use Plane 2 with `PULLD_PUBLIC_KEY` or a self-hosted relay when you want end-to-end encrypted snapshots or zero third-party diff visibility.
+- The relay can read the rest of each job. That includes the prompt, the pull request title, the changed file names, log lines, test output, review findings and any proposed patch, which contains code. It deletes a finished job after 24 hours.
+- Plane 1 GitHub App webhook reviews inspect the pull request diff on the relay and GitHub side without snapshot E2EE. Use Plane 2 with `PULLD_PUBLIC_KEY` to encrypt snapshots. Host the relay yourself to keep every job off our relay.
 
 ## Deploy your relay
 

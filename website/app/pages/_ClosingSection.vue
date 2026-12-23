@@ -1,10 +1,14 @@
+<script setup lang="ts">
+import { reviewCommand } from '~/quickstart'
+</script>
+
 <template>
   <section class="pulld-band-chalk !pb-0">
     <div class="pulld-wrap flex flex-col items-center gap-8 text-center">
       <h2 class="pulld-poster-word text-[clamp(2.7rem,8.4vw,6.8rem)] text-ink">
         Own your PR reviewer.
       </h2>
-      <CommandLine />
+      <CommandLine :text="reviewCommand" />
       <img
         src="/brand/state-verified-blend.webp"
         alt=""

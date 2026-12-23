@@ -9,13 +9,15 @@ const parties = [
 
 <template>
   <section id="your-code" class="pulld-band-chalk scroll-mt-4" aria-labelledby="your-code-heading">
+    <!-- The README on npm still links to this older name. -->
+    <span id="how-it-works" />
     <div class="pulld-wrap space-y-10">
       <div class="max-w-3xl space-y-4">
         <h2 id="your-code-heading" class="pulld-section-h2">
           You own the code, the machine and the rules.
         </h2>
         <p class="text-lg text-ink-muted">
-          The AI model still belongs to its provider. This is who receives what when you review from your terminal.
+          The AI model is still theirs, unless you run one on your own machine. This is who receives what when you review from your terminal.
         </p>
       </div>
       <dl class="grid border-t-2 border-ink sm:grid-cols-2 lg:grid-cols-4">
@@ -29,7 +31,7 @@ const parties = [
         </div>
       </dl>
       <p class="max-w-3xl text-ink-muted">
-        Automatic reviews are different. They pass through a relay that can read the title, the file names and the findings.
+        Automatic reviews are different. They pass through a relay. It can read the instructions, the logs, the findings and any proposed fix, which contain code.
         <NuxtLink to="/docs/where-your-code-goes/" class="font-bold text-ink underline underline-offset-4 hover:text-vermilion-aa">See what each party receives</NuxtLink>
       </p>
     </div>

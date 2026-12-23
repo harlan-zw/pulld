@@ -5,8 +5,9 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- On Linux: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
-- On macOS: nothing more. Pulldemon uses the sandbox that macOS includes.
+- Linux, or Windows with WSL2. Macs are not supported yet.
+- Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
+  Ubuntu 24.04 needs [three more commands](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - An AI model. Pick one below.
 
 ### Use your Claude login
@@ -20,11 +21,12 @@ claude auth login
 Skip that command if you already use Claude Code. Pulldemon runs the Claude Code program that you have installed.
 Each review counts toward the limits of your Claude plan.
 
-Pulldemon uses your login only for changes that are yours. Read [who may use your login](review-a-pull-request.md#whose-pull-request-is-it).
+Pulldemon uses your login only for changes that are yours. Read [whose changes count as yours](guides/whose-changes.md) and [what enters the sandbox](../COMPLIANCE.md#your-own-claude-login-in-a-local-review).
+If you also set up a model or a key, Pulldemon uses that. If it is not ready, the review stops. To choose Claude, add `--driver claude`.
 
 ### Use a model on your machine
 
-This works on Linux and macOS. Start [Ollama](https://ollama.com) and name a model that you have installed.
+Start [Ollama](https://ollama.com) and name a model that you have installed.
 
 ```bash
 export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
@@ -32,8 +34,6 @@ export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
 Your code stays on your machine. The model reads the change and your rule files, such as `AGENTS.md`. It cannot open other files.
-
-Pulldemon can also use Codex or OpenCode with an API key. Run `doctor` to see what is ready.
 
 ## Check your setup
 
@@ -60,8 +60,6 @@ The result stays in your terminal. Pulldemon picks the change like this:
 | Only uncommitted edits | Your staged and unstaged edits |
 | Neither | Nothing. It tells you how to review the last commit |
 
-If Pulldemon says that a branch may hold someone else's code, and it is all yours, run `git switch -c my-change`. Then review again.
-
 Pulldemon does not review new files that Git does not track. Run `git add` on them first.
 
 To review the last commit, use `--base`.
@@ -74,3 +72,15 @@ npx pulldemon review --base HEAD~1
 
 A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.
 A review can miss a bug, and it does not run your tests.
+
+## Ask your coding agent
+
+Your coding agent can run the review for you. Install the skill in your project.
+
+```bash
+npx skills add harlan-zw/pulld --skill pulld-review
+```
+
+Then start a new chat in that project and ask.
+
+> Use pulld-review on my uncommitted edits with my configured provider. If setup is missing, preview the diff here.

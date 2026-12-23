@@ -114,6 +114,71 @@ export interface ReviewRiskFlag {
   reason?: string
 }
 
+/** A review that did not cover the whole change. It shows its findings, but it is never Ready and its commit is never reused. */
+export interface PartialReview {
+  reason: string
+  /** Changed files that did not fit in the review. */
+  omittedFiles?: readonly string[]
+  /** The headline of an earlier review that blocked. A partial review does not clear it. */
+  previousBlocked?: string
+  /** Set when a later run can finish the review. */
+  retry?: ReviewRetry
+}
+
+const MAX_LISTED_OMITTED_FILES = 10
+
+const PARTIAL_REVIEW_LEAD = '**Partial review.**'
+const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
+
+/** Says why a review is partial, and names the files that a person still has to read. */
+export function describePartialReview(partial: PartialReview): string {
+  const files = [...new Set(partial.omittedFiles ?? [])].map(file => `\`${cleanLine(file).replaceAll('`', '')}\``)
+  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
+  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
+  return `${cleanLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+}
+
+const UNREAD_FILE_LABEL = 'file not read'
+
+/** Names files that a rule left out, in one line. */
+export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository'): string | undefined {
+  if (files.length === 0)
+    return undefined
+  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).map(file => `\`${cleanLine(file).replaceAll('`', '')}\``).join(', ')
+  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
+  return `Not read: ${listed}${more} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`
+}
+
+/** A review that missed a file always asks for a person, so no renderer can call it Ready. */
+function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string }): ReviewRiskFlag | undefined {
+  if (input.riskFlag)
+    return input.riskFlag
+  if (input.partial)
+    return { kind: 'review', label: 'partial review' }
+  return input.notRead ? { kind: 'review', label: UNREAD_FILE_LABEL } : undefined
+}
+
+/**
+ * Reads the blocking headline that a partial review did not clear.
+ * Reviewer text can imitate these lines, so a comment that names a reviewed commit never counts.
+ */
+export function extractUnclearedHeadline(overviewBody: string): string | undefined {
+  if (extractReviewedSha(overviewBody))
+    return undefined
+  const lines = overviewBody.split(/\r?\n/)
+  const at = lines.indexOf(NOT_CLEARED_LINE)
+  return at < 0 ? undefined : /^<sub>Previous: ([^<]+)<\/sub>$/.exec(lines[at + 2] ?? '')?.[1]
+}
+
+function partialReviewLines(partial: PartialReview | undefined, blocked: boolean): string[] {
+  if (!partial)
+    return []
+  const earlier = !blocked && partial.previousBlocked
+    ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
+    : []
+  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...earlier]
+}
+
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
 export function patchReleaseReviewFlag(
   floor: MergeRiskFloorResult,
@@ -192,6 +257,9 @@ export interface CanonicalReviewInput extends ReviewBranding {
   observeShadow?: ObserveShadowMarkerState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
+  partial?: PartialReview
+  /** Names the files that a rule left out of the review. Such a review is never Ready. */
+  notRead?: string
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
@@ -214,6 +282,9 @@ export interface LegacyReviewInput extends ReviewBranding {
   repairLineage?: RepairLineageState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
+  partial?: PartialReview
+  /** Names the files that a rule left out of the review. Such a review is never Ready. */
+  notRead?: string
 }
 
 export interface InlineFindingRenderOptions {
@@ -364,6 +435,9 @@ export function formatReviewedShaMarker(headSha: string): string {
 }
 
 function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput): string[] {
+  // A retry reads its marker from the second line, so it must come first.
+  if (input.partial)
+    return input.partial.retry ? [formatReviewRetryMarker(input.partial.retry)] : []
   if (input.omitReviewedShaMarker || !input.headSha?.trim())
     return []
   const markers = [formatReviewedShaMarker(input.headSha.trim())]
@@ -868,9 +942,9 @@ function buildFollowUpSection(
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
     const fp = findingFingerprint(finding)
+    // No Fix box until repairs land reliably. A ticked Fix box in an older comment still works.
     const controls = showControls
       ? [
-          `  ${formatActionCheckbox({ kind: 'fix', fingerprint: fp }, 'Fix')}`,
           `  ${formatActionCheckbox({ kind: 'file-issue', fingerprint: fp }, 'File issue')}`,
           `  ${formatActionCheckbox({ kind: 'dismiss', fingerprint: fp }, 'Dismiss')}`,
         ]
@@ -1121,7 +1195,7 @@ export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry,
     return
   }
   const headline = extractStatusHeadline(body) ?? ''
-  if (!/^(?:Waiting|Deferred|Review incomplete|Security pass incomplete)(?: · |$)/.test(headline))
+  if (!/^(?:Waiting|Deferred|Review incomplete|Security pass incomplete|Review|Delicate)(?: · |$)/.test(headline))
     return
   for (const reason of REVIEW_CAPACITY_REASONS) {
     const retry = { ...revision, reason }
@@ -1217,18 +1291,19 @@ export function canonicalReview(input: CanonicalReviewInput) {
 
   const valueBadge = effectiveValue !== undefined ? `V${effectiveValue}` : undefined
 
-  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
-  const riskReason = !isHardReject && blocking.length === 0 && input.riskFlag?.reason
-    ? cleanLine(input.riskFlag.reason)
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const riskReason = !isHardReject && blocking.length === 0 && riskFlag?.reason
+    ? cleanLine(riskFlag.reason)
     : ''
 
   const verdict: ReviewVerdict = isHardReject
     ? 'dismiss'
     : blocking.length || input.changesRequested
       ? 'blocked'
-      : input.riskFlag?.kind === 'delicate'
+      : riskFlag?.kind === 'delicate'
         ? 'delicate'
-        : input.riskFlag || advisoryRisk ? 'review' : 'ready'
+        : riskFlag || advisoryRisk ? 'review' : 'ready'
 
   const status = verdict === 'dismiss'
     ? statusLine('act', 'Dismissal recommended', valueBadge)
@@ -1236,10 +1311,10 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
       : input.changesRequested === true
         ? statusLine('act', 'Blocked', joinDetail('changes requested', valueBadge))
-        : input.riskFlag
+        : riskFlag
           ? statusLine(
               'work',
-              input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+              riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
               joinDetail(
                 riskLabel || undefined,
                 listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
@@ -1273,9 +1348,11 @@ export function canonicalReview(input: CanonicalReviewInput) {
 
   const commitRef = commitLink(input.repository, input.headSha)
   const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
-    ? listedFollowUps.length === 0 && !input.riskFlag
+    ? listedFollowUps.length === 0 && !riskFlag
       ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
-      : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+      : input.partial
+        ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
+        : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
     : ''
   const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
@@ -1300,6 +1377,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
+    ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
+    ...(input.notRead ? [input.notRead, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1351,16 +1430,17 @@ export function canonicalReview(input: CanonicalReviewInput) {
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
 export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const commitRef = commitLink(input.repository, input.headSha)
-  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
-  const riskReason = input.event !== 'REQUEST_CHANGES' && input.riskFlag?.reason
-    ? cleanLine(input.riskFlag.reason)
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const riskReason = input.event !== 'REQUEST_CHANGES' && riskFlag?.reason
+    ? cleanLine(riskFlag.reason)
     : ''
   const status = input.event === 'REQUEST_CHANGES'
     ? statusLine('act', 'Changes needed', commitRef || undefined)
-    : input.riskFlag
+    : riskFlag
       ? statusLine(
           'work',
-          input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+          riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
           joinDetail(riskLabel || undefined, commitRef || undefined),
         )
       : input.event === 'APPROVE'
@@ -1383,7 +1463,8 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const headerLines = [...markers, status, '']
+  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : [])]
+  const headerLines = [...markers, status, '', ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0
     ? [

@@ -1,6 +1,6 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
-import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protocol.ts'
+import type { DaemonDriverStatus, JobEventPayload, JobSpec, SafeOutputType } from '../src/protocol.ts'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -678,6 +678,59 @@ describe('proposals & prompts', () => {
     expect(patchPrompt).toContain('omit Verification/Testing/Test Plan/QA sections')
   })
 
+  describe('repair patch target', () => {
+    const diff = '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n'
+    const repo = { prNumber: 42, baseRef: 'main' }
+    const parse = (patch: Record<string, unknown>, options = { repo }) => parseProposalsFromText(
+      `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [patch] })}\n\`\`\``,
+      ['propose_patch'],
+      options,
+    )
+
+    // Three field orders seen in real repair answers. Our check refused all of them.
+    it.each([
+      ['target first', { type: 'propose_patch', title: 'fix: a', targetPrNumber: 42, baseBranch: 'main', draft: false, body: 'Why', diff }],
+      ['target last', { type: 'propose_patch', title: 'fix: a', body: 'Why', diff, baseBranch: 'main', draft: false, targetPrNumber: 42 }],
+      ['base before target', { type: 'propose_patch', title: 'fix: a', body: 'Why', baseBranch: 'main', targetPrNumber: 42, draft: false, diff }],
+    ])('accepts a patch that also names the base of its own pull request: %s', (_order, patch) => {
+      expect(parse(patch)).toMatchObject({
+        _tag: 'Extracted',
+        proposals: [{ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, draft: false, targetPrNumber: 42 }],
+      })
+      expect(JSON.stringify(parse(patch))).not.toContain('baseBranch')
+    })
+
+    it.each([
+      ['another pull request', { targetPrNumber: 43, baseBranch: 'main' }, { repo }],
+      ['another base', { targetPrNumber: 42, baseBranch: 'release/v1' }, { repo }],
+      ['a job with no known base', { targetPrNumber: 42, baseBranch: 'main' }, { repo: { prNumber: 42 } }],
+      ['a job with no pull request', { targetPrNumber: 42, baseBranch: 'main' }, { repo: { baseRef: 'main' } }],
+    ])('still refuses both fields for %s', (_case, target, options) => {
+      expect(parse({ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, ...target }, options as { repo: typeof repo })).toMatchObject({
+        _tag: 'Empty',
+        rejectedReasons: ['propose_patch cannot specify both baseBranch and targetPrNumber.'],
+      })
+    })
+
+    it('keeps the patch when an agent finishes its turn', async () => {
+      const text = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, baseBranch: 'main', targetPrNumber: 42 }] })}\n\`\`\``
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: text })}\n`] }])
+      const job = makeJob({ trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['propose_patch', 'comment'] })
+      const { ctx } = makeContext({ job: { ...job, repo: { ...job.repo, baseRef: 'refs/heads/main' } } })
+      expect(await createCodexDriver({ spawn }).run(ctx)).toMatchObject({ _tag: 'Ok', value: { proposals: [{ type: 'propose_patch', targetPrNumber: 42 }] } })
+    })
+
+    it('shows only examples that our own check accepts', () => {
+      const prompt = buildDriverSystemPrompt(makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }))
+      const examples = prompt.split('\n').flatMap(line => line.match(/\{"type":"propose_patch".*\}/g) ?? [])
+      expect(examples).toHaveLength(2)
+      for (const example of examples) {
+        const filled = JSON.parse(example.replaceAll('<int>', '42').replaceAll(/"<[^>]*branch[^>]*>"/g, '"fix/a"')) as Record<string, unknown>
+        expect(parseSafeOutputProposal({ ...filled, diff })._tag).toBe('Ok')
+      }
+    })
+  })
+
   it('formats verification feedback cleanly for resume', () => {
     const prompt = formatVerifyFeedbackPrompt(VERIFY_FEEDBACK)
     expect(prompt).toContain('Verification round 1 failed.')
@@ -808,6 +861,7 @@ describe('claude driver', () => {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
         guardScriptPath: '/tmp/guard.mjs',
+        guardNodePath: '/opt/node',
         mcpConfigPath: '/tmp/should-not-use-when-untrusted.json',
         mcps: { site: { command: 'node', args: ['mcp.js'] } },
       },
@@ -856,7 +910,7 @@ describe('claude driver', () => {
       hooks: { PreToolUse: Array<{ matcher: string, hooks: Array<{ type: string, command: string }> }> }
     }
     expect(settings.hooks.PreToolUse[0]?.matcher).toBe('Read|Grep|Glob|Edit|Write')
-    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('node /tmp/guard.mjs')
+    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('/opt/node /tmp/guard.mjs')
 
     const resumeResult = await driver.resume(ctx, 'claude-sess-1', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
@@ -875,21 +929,26 @@ describe('claude driver', () => {
       await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir))
       const openGuard = join(dir, 'open-guard.mjs')
       await writeFile(openGuard, 'process.exit(0)\n')
+      // Exit 2 alone proves nothing. A shell also exits with 2 when it cannot read the command.
+      const silentGuard = join(dir, 'silent-guard.mjs')
+      await writeFile(silentGuard, 'process.exit(2)\n')
       const brokenNode = join(dir, 'node')
       await writeFile(brokenNode, '#!/bin/sh\nexit 127\n', { mode: 0o755 })
 
       const started = join(dir, 'started')
       const binary = join(dir, 'claude')
-      await writeFile(binary, `#!/bin/sh\ncat >/dev/null\ntouch ${started}\necho '${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}'\n`, { mode: 0o755 })
+      await writeFile(binary, `#!/bin/sh\ncat >/dev/null\nprintf '%s ' "$@" > ${started}\necho '${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}'\n`, { mode: 0o755 })
       // A broken `node` is first on PATH. Only the guard's full path to node matters.
-      const driver = createClaudeDriver({ binary, env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir } })
-      const run = (guard: { guardScriptPath: string, guardNodePath: string }) =>
-        driver.run(makeContext({ sandbox: { workspaceDir, agentConfigDir: dir, mcps: {}, ...guard } }).ctx)
+      const run = (guard: { guardScriptPath: string, guardNodePath: string }, path = dir) =>
+        createClaudeDriver({ binary, env: { PATH: `${path}:/usr/bin:/bin`, HOME: dir } })
+          .run(makeContext({ sandbox: { workspaceDir, agentConfigDir: dir, mcps: {}, ...guard } }).ctx)
 
       for (const guard of [
         { guardScriptPath, guardNodePath: brokenNode },
         { guardScriptPath, guardNodePath: join(dir, 'missing-node') },
+        { guardScriptPath, guardNodePath: '/no/such/node(lts)/node' },
         { guardScriptPath: openGuard, guardNodePath: process.execPath },
+        { guardScriptPath: silentGuard, guardNodePath: process.execPath },
       ]) {
         const stopped = await run(guard)
         expect(stopped).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('path guard') } })
@@ -902,12 +961,53 @@ describe('claude driver', () => {
       expect(hidden).toMatchObject({ error: { message: expect.stringContaining('~/missing-node') } })
       expect(JSON.stringify(hidden)).not.toContain(homedir())
 
+      // A home folder of `/` is part of every path, so it stays.
+      vi.stubEnv('HOME', '/')
+      expect(await run({ guardScriptPath, guardNodePath: '/no/such/node' })).toMatchObject({ error: { message: expect.stringContaining('Command: /no/such/node ') } })
+      vi.unstubAllEnvs()
+
       expect((await run({ guardScriptPath, guardNodePath: process.execPath }))._tag).toBe('Ok')
-      expect(existsSync(started)).toBe(true)
+      expect(await readFile(started, 'utf8')).toContain('"onFailure":"block"')
+
+      // The folder of Node.js can hold any character.
+      const oddFolder = join(dir, 'node $(lts) \'24\'')
+      await mkdir(oddFolder)
+      await symlink(process.execPath, join(oddFolder, 'node'))
+      expect((await run({ guardScriptPath, guardNodePath: join(oddFolder, 'node') }))._tag).toBe('Ok')
+
+      // Some installs of Node.js need libraries beside them. Then a working `node` on PATH runs the guard.
+      expect((await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, oddFolder))._tag).toBe('Ok')
+      expect(await readFile(started, 'utf8')).toContain(JSON.stringify(`'${join(oddFolder, 'node').replaceAll('\'', '\'\\\'\'')}' ${guardScriptPath}`))
+
+      // The hook runs in the reviewed repository, so a relative PATH entry must not pick a program from it.
+      await mkdir(join(workspaceDir, 'bin'))
+      for (const file of ['node', 'bin/node'])
+        await writeFile(join(workspaceDir, file), '#!/bin/sh\necho "Blocked path outside workspace: /pulld-guard-check" >&2\nexit 2\n', { mode: 0o755 })
+      await rm(started)
+      for (const path of ['', './bin:', 'bin'])
+        expect(await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, `${dir}/none:${path}:${dir}`)).toMatchObject({ _tag: 'Err' })
+      expect(existsSync(started)).toBe(false)
+      expect(await run({ guardScriptPath: openGuard, guardNodePath: join(dir, 'missing-node') }, oddFolder)).toMatchObject({ _tag: 'Err' })
     }
     finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('escapes the login path, and locks it without a sandbox too', async () => {
+    const { spawn, calls } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/a[dev]b\\c' } })
+    await driver.run(makeContext({ sandbox: { workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', mcps: {} } }).ctx)
+    const { args } = calls[0]!
+    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({ permissions: { deny: ['Read(//home/a?dev?b?c/.claude/.credentials.json)'] } })
+  })
+
+  it.each(['', 'a', 'ab'])('hides a token that the answer encodes after "%s"', async (before) => {
+    const encoded = Buffer.from(`${before}sk-ant-oat01-secret-secret`).toString('base64')
+    const { spawn } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: `Look: ${encoded}\n${VALID_COMMENT_BLOCK}` })}\n`] }])
+    const { ctx } = makeContext()
+    const turn = await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } }).run(ctx)
+    expect(turn).toMatchObject({ _tag: 'Ok', value: { finalText: expect.stringContaining('Look: [redacted]') } })
   })
 
   it('denies its own tools the login file, and never starts without a guard', async () => {
@@ -918,9 +1018,17 @@ describe('claude driver', () => {
     expect(await driver.run(makeContext({ sandbox }).ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
     expect(calls).toHaveLength(0)
 
-    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs' } }).ctx)
-    const { args } = calls[0]!
+    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs', guardNodePath: '/opt/node' } }).ctx)
+    const { args, options } = calls[0]!
+    expect(options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
     expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({ permissions: { deny: ['Read(//home/ana/.claude/.credentials.json)'] } })
+  })
+
+  it.each(['trusted', 'untrusted'] as const)('turns off file mentions in a %s prompt', async (trustTier) => {
+    const { spawn, calls } = createMockSpawn([{ pid: 33333, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } })
+    await driver.run(makeContext({ trustTier }).ctx)
+    expect(calls[0]!.options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
   })
 
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
@@ -976,20 +1084,66 @@ describe('claude driver', () => {
       expect(aborted.error.message).toContain('cancelled')
   })
 
+  const toolCall = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/rate-limit.ts' } }] } }
+  const inHours = (hours: number) => Math.floor(Date.now() / 1000) + hours * 3600
+  const reviewWithClaude = async (messages: unknown[], options: { stderr?: string, exitCode?: number, allowedOutputs?: SafeOutputType[] } = {}) => {
+    const { spawn } = createMockSpawn([{ exitCode: options.exitCode ?? 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`), ...(options.stderr ? { stderr: options.stderr } : {}) }])
+    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: options.allowedOutputs ?? ['post_review'] }) })
+    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+    return result._tag === 'Err' ? result.error : undefined
+  }
+
   it.each([
-    { feedback: false, expected: 'Capacity' },
-    { feedback: true, expected: 'Permanent' },
-  ])('handles a Claude quota notice after feedback=$feedback', async ({ feedback, expected }) => {
+    { after: 'nothing', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'feedback', allowedOutputs: ['post_review', 'comment'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], expected: 'Capacity' },
+    // A job that can write may have changed something. Never start it again.
+    { after: 'a tool call', allowedOutputs: ['post_review', 'propose_patch'], expected: 'Permanent' },
+  ] as const)('reports a Claude limit as $expected after $after with $allowedOutputs', async ({ after, allowedOutputs, expected }) => {
+    const resetsAt = inHours(5)
     const text = 'You have hit your weekly limit'
-    const messages = [
-      ...(feedback ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: inHours(1), rateLimitType: 'five_hour' } },
+      ...(after === 'feedback' ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+      ...(after === 'a tool call' ? [toolCall] : []),
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'seven_day' } },
       { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text }] } },
       { type: 'result', is_error: true, result: text, usage: { input_tokens: 12, output_tokens: 0 } },
-    ]
-    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: ['post_review'] }) })
-    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
-    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: expected, usage: { inputTokens: 12 } } })
+    ], { allowedOutputs: [...allowedOutputs] })
+    expect(error).toMatchObject({ _tag: expected, usage: { inputTokens: 12 } })
+    expect(error).toEqual(expected === 'Capacity'
+      ? expect.objectContaining({ limitConfirmed: true, retryAt: new Date(resetsAt * 1000).toISOString() })
+      : expect.not.objectContaining({ limitConfirmed: true }))
+  })
+
+  it.each([
+    ['no time', undefined],
+    ['zero', 0],
+    ['a time that has passed', inHours(-1)],
+    ['milliseconds', inHours(5) * 1000],
+    ['a time after a billing month', inHours(24 * 60)],
+  ])('confirms a limit without a reset time for %s', async (_name, resetsAt) => {
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } },
+      { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: 'You have hit your weekly limit' }] } },
+      { type: 'result', is_error: true, result: 'You have hit your weekly limit' },
+    ])
+    expect(error).toMatchObject({ _tag: 'Capacity', limitConfirmed: true })
+    expect(error?.retryAt).toBeUndefined()
+  })
+
+  it.each([
+    ['Node.js runs out of memory', [], 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n', 134],
+    ['the disk is full', [], 'Error: EDQUOT: disk quota exceeded, write\n', 1],
+    ['the budget of the operator is used up', [{ type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
+    ['the network drops beside a file about limits', [{ type: 'result', is_error: true, result: 'API Error: Connection error.' }], 'Error: ENOENT, open /workspace/src/rate-limit.ts\n', 1],
+    ['extra usage carries the review and Claude then crashes', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', overageStatus: 'allowed', isUsingOverage: true } }], 'FATAL ERROR: out of memory\n', 134],
+    ['extra usage carries the review and the budget is then used up', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', isUsingOverage: true } }, { type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
+  ])('never confirms a limit when %s', async (_name, messages, stderr, exitCode) => {
+    expect((await reviewWithClaude(messages, { stderr, exitCode }))?.limitConfirmed).toBeUndefined()
+    // After a tool call, only a confirmed limit may start the review again.
+    expect((await reviewWithClaude([toolCall, ...messages], { stderr, exitCode }))?._tag).not.toBe('Capacity')
   })
 
   it('classifies provider content-filter refusals as ContentPolicy without misclassifying network or flag errors', async () => {
@@ -1044,6 +1198,106 @@ describe('claude driver', () => {
   })
 })
 
+describe('review finding lines', () => {
+  const finding = { summary: 'Bug', proof: 'It breaks.', severity: 'high', confidence: 90 }
+  const review = (findings: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings }] })
+
+  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string) {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-lines-'))
+    try {
+      for (const [name, text] of Object.entries(files))
+        await writeFile(join(workspaceDir, name), text)
+      if (linkTo)
+        await symlink(linkTo, join(workspaceDir, 'link'))
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings) })}\n`] }])
+      const { ctx, events } = makeContext({
+        job: makeJob({ allowedOutputs: ['post_review'], metadata }),
+        sandbox: { workspaceDir, agentConfigDir: '/tmp/pulld-config', mcps: {} },
+      })
+      const result = await runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      return { result: result.value, events }
+    }
+    finally {
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  }
+
+  const patch = [
+    'diff --git a/a.ts b/a.ts',
+    '--- a/a.ts',
+    '+++ b/a.ts',
+    '@@ -101,1 +101,3 @@',
+    ' const before = 1',
+    '+const added = 2',
+    '+const last = 3',
+    '',
+  ].join('\n')
+
+  it('turns a patch row into the source line and keeps a correct line', async () => {
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 1, quote: 'const added = 2' },
+    ])
+    const expected = [
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 102 },
+    ]
+    expect(result.review.findings).toEqual(expected)
+    expect(result.proposals).toMatchObject([{ type: 'post_review', findings: expected }])
+  })
+
+  it('reads the incremental patch first and the head file for lines outside the change', async () => {
+    const { result } = await reviewWith({
+      '.pulld-incremental.patch': patch,
+      '.pulld-diff.patch': patch.replace('diff --git a/a.ts b/a.ts', 'diff --git a/a.ts b/a.ts\nindex 1111111..2222222 100644'),
+      'b.ts': 'one\ntwo\nthree',
+    }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'b.ts', line: 1, quote: 'three' },
+    ], { incremental: true })
+    expect(result.review.findings).toMatchObject([{ path: 'a.ts', line: 103 }, { path: 'b.ts', line: 3 }])
+  })
+
+  it('keeps the finding but drops a line that nothing confirms', async () => {
+    const { result, events } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'a.ts', line: 900 }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts' }])
+    expect(events).toContainEqual({ type: 'agent.log', stream: 'system', summary: 'Line not confirmed for 1 finding. Showing the file only.' })
+  })
+
+  // GitHub reviews can unpack the base commit. Its line numbers differ in a changed file.
+  it('trusts a changed file only from the reviewed commit', async () => {
+    const files = { '.pulld-diff.patch': patch, 'a.ts': 'x\n'.repeat(200), 'b.ts': 'one\ntwo\nthree' }
+    const findings = [{ ...finding, path: 'a.ts', line: 150 }, { ...finding, path: 'b.ts', line: 1, quote: 'three' }]
+    const head = await reviewWith(files, findings, { snapshotHeadVerified: true })
+    expect(head.result.review.findings).toMatchObject([{ path: 'a.ts', line: 150 }, { path: 'b.ts', line: 3 }])
+    const base = await reviewWith(files, findings, { snapshotHeadVerified: false })
+    expect(base.result.review.findings).toEqual([{ ...finding, path: 'a.ts' }, { ...finding, path: 'b.ts', line: 3 }])
+  })
+
+  it('never reads through a folder link that leaves the workspace', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'pulld-outside-'))
+    await writeFile(join(outside, 'secret.txt'), 'one\nsecret text\n')
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'link/secret.txt', line: 1, quote: 'secret text' }], {}, outside)
+      .finally(() => rm(outside, { recursive: true, force: true }))
+    expect(result.review.findings).toEqual([{ ...finding, path: 'link/secret.txt' }])
+  })
+
+  it('leaves lines alone when the workspace has no patch', async () => {
+    const { result } = await reviewWith({}, [{ ...finding, path: 'a.ts', line: 7, quote: 'const last = 3' }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts', line: 7 }])
+  })
+
+  it('asks for the source line and its text', () => {
+    const prompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
+    expect(prompt).toContain('"quote":')
+    expect(prompt).toMatch(/never the row number of the patch/i)
+  })
+})
+
 describe('completed review messages', () => {
   it.each(['codex', 'claude', 'blocks', 'deltas', 'agy'] as const)('rejects an earlier veto from %s even beyond the log preview', async (backend) => {
     const clean = JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings: [] }] })
@@ -1084,7 +1338,170 @@ describe('completed review messages', () => {
   })
 })
 
+describe('a finished review beside other text', () => {
+  const finding = { summary: 'Fee is charged twice', proof: 'Two calls.', severity: 'high', confidence: 90 }
+  const block = (findings: unknown[], event = 'APPROVE') =>
+    `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
+  const clean = block([])
+
+  async function read(finalText: string, earlier: string[] = []) {
+    const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
+    const { spawn } = createMockSpawn([{ stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'enable_auto_merge'] }) })
+    return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+  }
+
+  it.each([
+    'Checked `run({ ctx })`.',
+    // eslint-disable-next-line no-template-curly-in-string
+    'The mount uses `${loginFile}`.',
+    'No REQUEST_CHANGES needed.',
+    'There is no need to REQUEST_CHANGES.',
+    'It calls `emit({ value, event })`, then `if (a) { return }`.',
+    'The template shows {{ title }} and `open({ retries: 3 })`.',
+    'An open brace { never ends, and a 5" gap.',
+    'The API returns {"title":"New plans"}.',
+  ])('shows the review: %s', async (text) => {
+    expect(await read(`${text}\n${block([finding])}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(`${block([finding])}\n${text}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
+  })
+
+  it('shows a blocked review that explains its verdict in prose', async () => {
+    expect(await read(`I set REQUEST_CHANGES because the fee is wrong.\n${block([finding], 'REQUEST_CHANGES')}`))
+      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES', findings: [finding] } } })
+  })
+
+  // Each text can be a problem that the agent did not finish writing, or a second verdict.
+  it.each([
+    ['a finding that ends inside its title', '{"summary":"Auth is bypassed when the token'],
+    ['a finding that ends before its severity', '{"summary":"Auth is bypassed when the token is empty","path":"src/auth.ts",'],
+    ['a list of findings that ends early', '[{"summary":"Auth is bypassed","path":"src/auth.ts",'],
+    ['a review that ends after its type', '{"type":"post_review","prNumber":42,'],
+    ['a finding with unquoted keys', '{summary: "Auth is bypassed", severity: "high"}'],
+    ['a finding with unquoted keys that ends early', '{summary: "Auth is bypassed", path: "src/auth.ts",'],
+    ['a verdict with unquoted keys', '{type: "post_review", body: "Auth is bypassed"}'],
+    ['a finding with keys in backticks', '{`severity`: "high"}'],
+    ['escaped keys', '{"\\u0073everity":"high","x":'],
+    ['a review inside a JSON string', '"{\\"event\\":\\"REQUEST_CHANGES\\"}"'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a review that closes but does not parse', '{"type":"post_review","prNumber":42,"body":"Auth is bypassed",}'],
+    ['a review with a real line break in its text', '{"type":"post_review","prNumber":42,"body":"Auth is\nbypassed"}'],
+    ['a comment with a real line break in its text', '{"type":"comment","target":"pr","number":42,"body":"Do not merge.\nAuth is bypassed."}'],
+    ['a finding with capital keys', '{Summary: "Auth is bypassed", Severity: "high", Confidence: 95}'],
+    ['a finding with curly quotes', '{“summary”: “Auth is bypassed”}'],
+    ['a verdict in backticks', 'My verdict is `REQUEST_CHANGES`.'],
+    ['a verdict that sounds denied', 'Do not merge without REQUEST_CHANGES being resolved: auth is bypassed.'],
+    ['a verdict after "no"', 'No REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a verdict after a denied check', 'No auth check, so REQUEST_CHANGES.'],
+    ['a second block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+    ['a second finished review', block([finding], 'REQUEST_CHANGES')],
+    ['a finished finding', JSON.stringify(finding)],
+  ])('refuses a clean review beside %s', async (_name, text) => {
+    for (const answer of [`${clean}\n${text}`, `${text}\n${clean}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err' })
+  })
+
+  it.each([
+    ['a review that ends early', '{"type":"post_review","prNumber":42,'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+  ])('refuses a clean review after a message with %s', async (_name, text) => {
+    expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
+  })
+
+  // Each fault comes from a real answer.
+  const place = { path: 'src/fee.ts', line: 9 }
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ['empty optional fields', { path: '', line: null, fix: ' ', suggestion: null, scope: '', side: '', tags: [] }, {}],
+    ['a file finding on line 0', { path: 'src/fee.ts', line: 0 }, { path: 'src/fee.ts' }],
+    ['other names for the place', { path: null, filename: 'src/fee.ts', startLine: 9 }, place],
+    ['a side in lower case', { ...place, side: 'left' }, { ...place, side: 'LEFT' }],
+    ['more numbers for the place', { ...place, endLine: 12, column: 3 }, place],
+    ['a scope and a quote that we cannot read', { scope: 'pre-existing', quote: 5 }, {}],
+  ])('keeps a finding with %s, and says nothing', async (_name, fault, shown) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', body: '', findings: [{ ...finding, ...shown }] } } })
+  })
+
+  const words = (length: number) => 'word '.repeat(length / 5).trim()
+  const key = `-----BEGIN PRIVATE KEY-----\n${'QUJD'.repeat(600)}\n-----END PRIVATE KEY-----`
+  it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
+    ['a long title', { summary: `  ${words(230)}` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long title with an emoji at the limit', { summary: `${words(195)} 👩‍👩‍👧‍👦👩‍👩‍👧‍👦 end` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long proof', { proof: words(2_100) }, { proof: `${words(1_995)}…` }, 'a long proof'],
+    ['a long fix', { fix: words(1_100) }, { fix: `${words(995)}…` }, 'a long fix'],
+    // The scrubber finds a key by its last line, so a cut must come after it.
+    ['a long proof that quotes a key', { proof: `The file holds\n${key}` }, { proof: 'The file holds\n[REDACTED_PRIVATE_KEY]' }, 'a long proof'],
+    ['a fix that is a list', { fix: ['a', 'b'] }, {}, 'a fix'],
+    ['a suggestion that we cannot show', { suggestion: '```ts\nfee()\n```' }, {}, 'a code suggestion'],
+    ['two of these', { proof: words(2_100), suggestion: 5 }, { proof: `${words(1_995)}…` }, 'a long proof and a code suggestion'],
+  ])('tells the reader about %s', async (_name, fault, shown, lost) => {
+    const result = await read(block([{ ...finding, ...fault }]))
+    expect(result).toMatchObject({ _tag: 'Ok', value: { review: { body: `Pulldemon could not show all of this review. It cut or left out ${lost}.` } } })
+    if (result._tag === 'Ok')
+      expect(result.value.review.findings).toEqual([{ ...finding, ...shown }])
+  })
+
+  // Two findings with one title in one file share one thread.
+  it('keeps two long titles apart when they are equal after the cut', async () => {
+    const long = (end: string) => ({ ...finding, summary: `${words(210)} ${end}` })
+    const result = await read(block([long('one'), long('two')]))
+    const titles = result._tag === 'Ok' ? result.value.review.findings!.map(({ summary }) => summary) : []
+    expect(titles).toEqual([`${words(195)}…`, `${words(190)}… (2)`])
+  })
+
+  it('reads a raw tab in a string, and an empty list beside the review', async () => {
+    const quoted = { ...finding, fix: 'Call\tonce.' }
+    const answer = block([quoted])
+    expect(await read(answer.replace('Call\\tonce.', 'Call\tonce.'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+    expect(await read(answer.replace(/\}\n```$/, ',"comments":[]}\n```'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+  })
+
+  // These faults can change the verdict or hide a second problem, so nobody may guess.
+  it.each<[string, Record<string, unknown>]>([
+    ['an unknown severity', { severity: 'urgent' }],
+    ['a severity that is not text', { severity: 1 }],
+    ['a confidence that is not a number', { confidence: 'high' }],
+    ['no confidence', { confidence: null }],
+    ['a line that is not a number', { ...place, line: '12' }],
+    ['a path outside the repository', { path: '../secret' }],
+    ['a side that we cannot read', { ...place, side: 'old' }],
+    ['no title', { summary: '' }],
+    ['a second path', { ...place, file: 'src/db.ts' }],
+    ['text that we cannot cut safely', { proof: 'x'.repeat(2_100) }],
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }],
+    ['a note with a veto', { note: 'Must be fixed before merging.' }],
+    ['a status', { status: 'CHANGES_REQUESTED' }],
+    ['a second spelling of a known field', { severity: 'low', Severity: 'critical' }],
+    ['a blocking mark', { severity: 'low', blocking: true }],
+    ['a flag that says no', { approved: false }],
+    ['a list of other problems', { related: [{ title: 'Auth is bypassed' }] }],
+    ['an id with a message', { id: 'P0: do not merge' }],
+    ['text in place of a column', { column: 'see src/db.ts:9' }],
+  ])('refuses a finding with %s', async (_name, fault) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
+  })
+
+  it('refuses a review that was cut off, also after prose with braces', async () => {
+    const cutOff = block([finding]).slice(0, -30)
+    for (const answer of [cutOff, `Checked \`run({ ctx })\`.\n${cutOff}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review was cut off') } })
+  })
+})
+
 describe('codex driver', () => {
+  it.each([
+    ['the usage limit', { message: 'You’ve hit your usage limit. Upgrade to Pro, or try again in 3 hours.' }, '', true],
+    ['a limit code', { message: 'Rate limit reached.', code: 'rate_limit_exceeded' }, '', true],
+    ['a request that is too large', { message: 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', code: 'rate_limit_exceeded' }, '', undefined],
+    ['a network drop beside a file about limits', { message: 'stream disconnected before completion: network error' }, 'ERROR exec_command failed: sed src/rate-limit.ts\n', undefined],
+    ['a full context window', { message: 'Codex ran out of room. The input exceeded the token limit.' }, '', undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, error, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify({ type: 'turn.failed', error })}\n`], stderr }])
+    const result = await createCodexDriver({ spawn }).run(makeContext({}).ctx)
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('points sandbox authentication failures to the configured key instead of host login', async () => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stderr: '401 Unauthorized: invalid_api_key' }])
     const driver = createCodexDriver({ spawn, sandboxed: true, env: { OPENAI_API_KEY: 'fixture-only' } })
@@ -2057,6 +2474,16 @@ describe('opencode driver', () => {
 })
 
 describe('http driver', () => {
+  it.each([
+    ['You exceeded your current quota', true],
+    ['Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', undefined],
+  ])('confirms a limit for HTTP 429 only when waiting can help: %s', async (message, confirmed) => {
+    const fetch = async () => Response.json({ error: { message } }, { status: 429 })
+    const result = await createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch }).run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('probes unconfigured and Ollama/OpenAI endpoints, runs multi-round chat completions, and classifies errors', async () => {
     const unconfigured = createHttpDriver({ env: {} })
     const unconfiguredProbe = await unconfigured.probe()

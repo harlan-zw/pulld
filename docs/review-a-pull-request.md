@@ -31,21 +31,11 @@ Your Claude login and your API keys are for your own work. A model on your machi
 
 | Who opened it | Claude login | API key | Model on your machine |
 | --- | --- | --- | --- |
-| You | Yes | Yes | Yes |
+| You, from a branch of the same repository | Yes | Yes | Yes |
 | A teammate or a bot | No | After you turn it on | Yes |
 | Anyone, from a fork | Never | After you turn it on | Yes |
 
-Turn it on in your own settings file, `~/.config/pulld/profile.yaml`. Pulldemon never reads these lines from a repository.
-
-```yaml
-# Whose changes your API keys may review.
-allowKeyFor: [teammates, bots, forks]
-# Accounts whose pull requests count as yours, such as your own agent.
-mine: ['my-agent[bot]']
-```
-
-On a public repository, Pulldemon ignores `mine`, because strangers can write the issues that an agent works from.
-To accept that risk, add `mineOnPublicRepos: true`.
+[Choose whose changes you review](guides/whose-changes.md) shows the settings, and how Pulldemon knows whose change it is.
 
 ## Post the result
 
@@ -59,7 +49,7 @@ If someone pushes during the review, Pulldemon posts nothing and tells you to ru
 ## Set your own rules
 
 Add a `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` file to the repository. Pulldemon gives it to the model with each review.
-It reads the rules from the branch you merge into. A pull request cannot change the rules for its own review.
+It reads the rules from the branch you merge into. In a review from your terminal, a pull request cannot change its own rules.
 
 `.pulld.yaml` holds the other settings. See [Configure workflows](guides/workflows.md).
 

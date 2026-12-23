@@ -36,7 +36,8 @@
     "src",
     "test",
     "examples",
-    "scripts"
+    "scripts",
+    "bench"
   ],
   "exclude": [
     "test/fixtures/public-consumer.ts"

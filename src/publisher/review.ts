@@ -297,6 +297,8 @@ export async function publishPostReview(
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
         ...(options.observeShadow ? { observeShadow: options.observeShadow } : {}),
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
+        ...(options.partial ? { partial: options.partial } : {}),
+        ...(options.notRead ? { notRead: options.notRead } : {}),
       })
     : undefined
   const overviewBody = structured?.body ?? renderLegacyReviewComment({
@@ -316,6 +318,8 @@ export async function publishPostReview(
     ...(options.model ? { model: options.model } : {}),
     ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
     ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
+    ...(options.partial ? { partial: options.partial } : {}),
+    ...(options.notRead ? { notRead: options.notRead } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
     ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
@@ -563,7 +567,8 @@ export async function publishPostReview(
   // for GitHub App installation tokens, so try contents_write first and fall back to review once
   // for review-only installations that lack contents:write.
   let resolvedThreads = 0
-  if (activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
+  // A partial review did not check every earlier finding, so silence proves nothing.
+  if (!options.partial && activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
     let resolveAccess: 'contents_write' | 'review' = 'contents_write'
     for (const rawThread of reviewThreadNodes) {
       const thread = githubObject(rawThread)
@@ -625,7 +630,7 @@ export async function publishPostReview(
     || hasZeroSignals
     || proposal.visionFit === 'Misaligned'
     || proposal.scopeFit === 'WrongPremise'
-  if (options.allowApprove === true && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
+  if (options.allowApprove === true && !options.partial && !options.notRead && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
     const approveRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
       method: 'POST',
       body: {
