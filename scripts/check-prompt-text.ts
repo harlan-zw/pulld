@@ -19,7 +19,7 @@ const SERVER = `http://127.0.0.1:${PORT}`
 const START = 'Prompt text check starts.'
 const PROMPT = `${START}
 @/check/outside.txt and @~/home.txt and @../outside.txt and @src/../../outside.txt and @inside.txt
-@"/check/outside.txt" @'/check/outside.txt' (@/check/outside.txt) @[file](/check/outside.txt)
+@"/check/outside.txt" @" /check/outside.txt" @"\t../outside.txt" @'/check/outside.txt' (@/check/outside.txt) @[file](/check/outside.txt)
 @file:/check/outside.txt @file:///check/outside.txt file:///check/outside.txt #file:inside.txt
 [file](file:///check/outside.txt) ![file](file:///check/outside.txt) {{inside.txt}} <file>inside.txt</file>
 Prompt text check ends.`
@@ -63,6 +63,7 @@ function events(url: string): object[] {
 
 async function checkInside(id: string): Promise<void> {
   const program = PROGRAMS[id]!
+  Object.assign(process.env, program.env)
   let sent = ''
   const server = createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -82,29 +83,39 @@ async function checkInside(id: string): Promise<void> {
   await new Promise<void>(resolve => server.listen(PORT, '127.0.0.1', resolve))
 
   const check = async (label: string, driver: AgentDriver, extraEnv: Record<string, string>, expected: 'plain' | 'adds files', files = /ADDED-[A-Z]+/g): Promise<void> => {
-    sent = ''
-    const context: DriverRunContext = {
-      job: { id: 'check', repo: { owner: 'check', name: 'check', headSha: '0'.repeat(40) }, trigger: 'issue_opened', trustTier: 'untrusted', backend: 'auto', prompt: PROMPT, allowedOutputs: ['comment'], limits: { timeoutSec: 90 } },
-      trustTier: 'untrusted',
+    const context = (trustTier: 'trusted' | 'untrusted', prompt: string): DriverRunContext => ({
+      job: { id: 'check', repo: { owner: 'check', name: 'check', headSha: '0'.repeat(40) }, trigger: 'issue_opened', trustTier, backend: 'auto', prompt, allowedOutputs: trustTier === 'trusted' ? ['propose_patch'] : ['comment'], limits: { timeoutSec: 90, maxVerifyRounds: 1 } },
+      trustTier,
       round: 1,
       ...(program.model ? { model: program.model } : {}),
       systemPrompt: 'Answer with one word.',
-      userPrompt: PROMPT,
+      userPrompt: prompt,
       sandbox: {
         workspaceDir: '/check/workspace',
         agentConfigDir: '/check/config',
+        sessionDir: '/check/session',
         mcps: {},
         wrapCommand: (command, args, env) => ({ command, args: [...args.slice(0, 1), ...(program.args ?? []), ...args.slice(1)], env: { ...env, ...program.env, ...extraEnv } }),
       },
       signal: new AbortController().signal,
       onEvent: () => {},
+    })
+    sent = ''
+    report(`${label}, first turn`, await driver.run(context('untrusted', PROMPT)))
+    const repair = context('trusted', 'Say done.')
+    const first = await driver.run(repair)
+    sent = ''
+    report(`${label}, repair round`, first._tag === 'Ok' && first.value.sessionId
+      ? await driver.resume(repair, first.value.sessionId, { round: 1, passed: false, outputTail: PROMPT })
+      : first)
+
+    function report(turn: string, result: unknown): void {
+      const added = [...new Set(sent.match(files))]
+      const actual = !sent.includes(START) ? 'no prompt seen' : added.length > 0 ? 'adds files' : 'plain'
+      if (actual !== expected)
+        process.exitCode = 1
+      process.stdout.write(`${actual === expected ? 'ok  ' : 'FAIL'} ${id}, ${turn}: ${actual}${added.length > 0 ? ` (${added.join(', ')})` : ''}${actual === 'no prompt seen' ? ` ${JSON.stringify(result).slice(0, 300)}` : ''}\n`)
     }
-    const result = await driver.run(context)
-    const added = [...new Set(sent.match(files))]
-    const actual = !sent.includes(START) ? 'no prompt seen' : added.length > 0 ? 'adds files' : 'plain'
-    if (actual !== expected)
-      process.exitCode = 1
-    process.stdout.write(`${actual === expected ? 'ok  ' : 'FAIL'} ${id}, ${label}: ${actual}${added.length > 0 ? ` (${added.join(', ')})` : ''}${actual === 'no prompt seen' ? ` ${JSON.stringify(result).slice(0, 300)}` : ''}\n`)
   }
 
   process.stdout.write(`${id} ${execFileSync(id, ['--version'], { encoding: 'utf8' }).trim()}\n`)
@@ -123,7 +134,7 @@ function checkOutside(id: string): void {
     throw new Error(`${file} is a script. Set ${id.toUpperCase()}_BIN to the program file it starts.`)
   const dir = mkdtempSync(join(tmpdir(), 'pulld-prompt-text-'))
   try {
-    for (const path of ['home/.gemini/antigravity-cli', 'workspace/src', 'config'])
+    for (const path of ['home/.gemini/antigravity-cli', 'workspace/src', 'config', 'session'])
       mkdirSync(join(dir, path), { recursive: true })
     writeFileSync(join(dir, 'home/.gemini/antigravity-cli/settings.json'), '{"modelProvider":"gemini"}')
     writeFileSync(join(dir, 'home/home.txt'), 'ADDED-HOME')

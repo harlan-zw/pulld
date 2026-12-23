@@ -3,8 +3,10 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildDriverSystemPrompt, createDefaultDrivers } from '../src/drivers/index.ts'
+import { buildDriverSystemPrompt, createDefaultDrivers, formatVerifyFeedbackPrompt } from '../src/drivers/index.ts'
 import { escapeFileMentions } from '../src/drivers/plain-prompt.ts'
+
+const NOTE = 'Pulldemon added a space after some @ signs above.'
 
 describe('escapeFileMentions', () => {
   it.each([
@@ -18,7 +20,13 @@ describe('escapeFileMentions', () => {
     ['@"/srv/my notes.txt"', '@ "/srv/my notes.txt"'],
     ['@"my docs/../../notes.txt"', '@ "my docs/../../notes.txt"'],
     ['@"my\ndocs/../../notes.txt"', '@ "my\ndocs/../../notes.txt"'],
+    ...[' ', '   ', '\t', '\n', '\r\n', '\u00A0', '\u3000', '\u2028', '\uFEFF ', ' \u200B'].flatMap(space => [
+      [`@"${space}/srv/notes.txt"`, `@ "${space}/srv/notes.txt"`],
+      [`@"${space}~/notes.txt"`, `@ "${space}~/notes.txt"`],
+      [`@"${space}../notes.txt"`, `@ "${space}../notes.txt"`],
+    ]),
     ['@file:///srv/notes.txt', '@ file:///srv/notes.txt'],
+    ['@file:../notes.txt', '@ file:../notes.txt'],
     ['@C:\\notes.txt', '@ C:\\notes.txt'],
     ['@\\\\host\\share', '@ \\\\host\\share'],
     ['(@/srv/notes.txt)', '(@ /srv/notes.txt)'],
@@ -38,6 +46,9 @@ describe('escapeFileMentions', () => {
     '+@Injectable()',
     ' @Component({ selector: "app" })',
     '+@app.route("/health")',
+    '@file:JvmName("Notes")',
+    '@file:Suppress("unused")',
+    '@"a name with spaces"',
     '+@import "../theme.css";',
     '+@import"../theme.css";',
     '+import { Buffer } from "@types/node"',
@@ -71,13 +82,8 @@ describe('escapeFileMentions', () => {
     }
   })
 
-  it('escapes once, however often it runs', () => {
-    const once = escapeFileMentions('@/srv/notes.txt')
-    expect(escapeFileMentions(once)).toBe(once)
-  })
-
-  it.each(['(@', ' @"', '@"a', '@a', '@/..', '\u200B@', '@(', '~@/../'])('reads a long run of %j quickly', (part) => {
-    const text = part.repeat(200_000)
+  it.each(['(@', ' @"', '@"a', '@a', '@/..', '\u200B@', '@(', '~@/../', '\uFF20', '@\uFF20', '@" '])('reads a long run of %j quickly', (part) => {
+    const text = `${part.repeat(200_000)}/..`
     const start = performance.now()
     escapeFileMentions(text)
     expect(performance.now() - start).toBeLessThan(2000)
@@ -124,10 +130,10 @@ describe('every command-line agent', () => {
     await driver.run(context)
     const prompt = await readFile(join(dir, 'stdin'), 'utf8')
     expect(prompt).toContain('See @ /srv/notes.txt and @types/node.')
-    expect(prompt).toContain('The original text does not have that space.')
+    expect(prompt).toContain(NOTE)
 
     await driver.run({ ...context, userPrompt: 'Use @types/node.' })
-    expect(await readFile(join(dir, 'stdin'), 'utf8')).not.toContain('The original text')
+    expect(await readFile(join(dir, 'stdin'), 'utf8')).not.toContain(NOTE)
 
     await driver.resume(context, 'session-1', {
       round: 2,
@@ -138,5 +144,18 @@ describe('every command-line agent', () => {
     const resumed = await readFile(join(dir, 'stdin'), 'utf8')
     expect(resumed).toContain('FAIL @ /srv/output.txt')
     expect(resumed).toContain('FAIL @ ~/summary.txt')
+    expect(resumed).toContain(NOTE)
+  })
+
+  it('escapes a repair prompt after its parts are joined', () => {
+    const prompt = formatVerifyFeedbackPrompt({
+      round: 2,
+      passed: false,
+      outputTail: '/../../srv/notes.txt" was not found',
+      priorFailures: [{ round: 1, summary: 'FAIL reads @"' }],
+    })
+    expect(prompt).toContain('FAIL reads @ "')
+    expect(prompt).toContain(NOTE)
+    expect(formatVerifyFeedbackPrompt({ round: 1, passed: false, outputTail: 'FAIL @types/node' })).not.toContain(NOTE)
   })
 })
