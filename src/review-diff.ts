@@ -8,6 +8,28 @@ export interface ReviewDiff {
   truncated: boolean
   /** Changed files that `diff` leaves out, or shows only in part. */
   omittedFiles: string[]
+  /** Built files that a rule leaves out of `diff`. The review must name them, because they run code. */
+  skippedFiles: string[]
+}
+
+// A bundle costs a lot to read and says little. CI must check that it matches the source.
+const BUILT_FILES = new Set(['dist/action.mjs'])
+const DATA_FILE = /\.(?:arb|avif|csv|ftl|gif|ico|jpe?g|json5?|pdf|png|po|pot|properties|resx|strings|svg|tsv|webp|woff2?|xlf|xliff)$/i
+const CONFIG_JSON = /(?:^|\/)(?:\.[^/]*|[^/]*\.config|(?:composer|deno|lerna|nx|package|project|tsconfig|turbo|vercel|wrangler)[^/]*)\.json5?$/i
+
+/** True for data that cannot run in CI or at install. Only an ignored data file can change without a new review. */
+export function isInertPath(path: string): boolean {
+  return DATA_FILE.test(path) && !CONFIG_JSON.test(path) && !isLockfilePath(path) && !matchesGlob(path, '**/dist/**')
+}
+
+/** Leaves built files out of a diff and returns their names. */
+export function leaveOutBuiltFiles(diff: string): Pick<ReviewDiff, 'diff' | 'skippedFiles'> {
+  const files = splitDiffFiles(diff)
+  // A rename moves another file here, so it stays in the diff under both names.
+  const skippedFiles = files.flatMap(file => file.path !== undefined && BUILT_FILES.has(file.path) && !file.section.includes('\nrename from ') ? file.path : [])
+  return skippedFiles.length === 0
+    ? { diff, skippedFiles }
+    : { diff: files.filter(file => !skippedFiles.includes(file.path ?? '')).map(file => file.section).join(''), skippedFiles }
 }
 
 const GENERATED_GLOBS = ['**/dist/**', '**/*.snap', '**/migrations/meta/*.json', '**/drizzle/meta/*.json']
@@ -67,7 +89,7 @@ export function readingOrder(paths: readonly string[], isGenerated: (path: strin
  * Fits a diff into `maxChars`. Hand-written files come first, then translations, then generated files.
  * Generated files stay in the diff when they fit, because a lockfile can hold a real problem.
  */
-export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path: string) => boolean = isGeneratedPath): ReviewDiff {
+export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path: string) => boolean = isGeneratedPath): Omit<ReviewDiff, 'skippedFiles'> {
   if (diff.length <= maxChars)
     return { diff, truncated: false, omittedFiles: [] }
   const files = splitDiffFiles(diff).map(file => ({ ...file, rank: readingRank(file.path, isGenerated) })).sort((a, b) => a.rank - b.rank)

@@ -183,6 +183,7 @@ import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
 import {
   commitLink,
   describePartialReview,
+  describeUnreadFiles,
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
   extractReviewedBaseRef,
@@ -2938,11 +2939,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (trigger === 'repair')
     await reviewLabels?.set('pulld:working')
 
-  const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string): Promise<Result<ActionRunResult>> => {
+  const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string, skippedFiles: readonly string[] = []): Promise<Result<ActionRunResult>> => {
     if (sinceSha !== options.headSha)
       await reviewLabels?.set(null)
     const blocked = isBlockingReviewHeadline(previousHeadline)
-    const message = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
+    const verdict = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
+    const message = [verdict, describeUnreadFiles(skippedFiles, 'ignored by this repository')].filter(Boolean).join(' ')
     if (derivedAppAuth && !options.dryRun) {
       const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
         method: 'POST',
@@ -3079,7 +3081,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           && !mergeRiskFloor?.hasProtectedPaths
           && !mergeRiskFloor?.hasSensitivePaths
         ) {
-          return reusePreviousReview(lastReviewedSha, 'ignored_changes', `Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
+          return reusePreviousReview(lastReviewedSha, 'ignored_changes', `Only ignored data files changed since ${lastReviewedSha.slice(0, 7)}.`, incrementalResult.skippedFiles)
         }
         if (incrementalResult._tag === 'Diff') {
           const candidateIncrementalDiff = incrementalResult.diff
@@ -3091,11 +3093,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             priorVerdictReady,
             priorOpenFindingsCount,
             hasHumanApprovalOrAutoMergeLabel: hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
-            ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
             ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
           })
-          if (intentDecision._tag === 'ShortCircuitReview' && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
-            return reusePreviousReview(lastReviewedSha, 'same_intent', `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
+          if (intentDecision._tag === 'ShortCircuitReview' && incrementalResult.builtFiles.length === 0 && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
+            return reusePreviousReview(lastReviewedSha, 'same_intent', `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`, incrementalResult.skippedFiles)
           }
           if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
@@ -3389,6 +3390,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(metadataFit?.omittedFiles ?? []),
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
   ], path => isGeneratedPath(path, ignorePaths))
+  const notRead = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff
     : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
@@ -3440,6 +3442,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(/^[a-f\d]{40}$/i.test(options.headSha.trim()) ? { headSha: options.headSha.trim() } : {}),
       diffFile: '.pulld-diff.patch',
       ...(capturedDiff!.omittedFiles.length > 0 ? { diffOmittedFiles: capturedDiff!.omittedFiles } : {}),
+      ...(capturedDiff!.skippedFiles.length > 0 ? { diffSkippedFiles: capturedDiff!.skippedFiles } : {}),
     }
   }
   if (incrementalDiffText)
@@ -5368,7 +5371,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         })
       : undefined
 
-    const governance = evaluatePostReviewGovernance({
+    const decided = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
       ...(allPrChangedPaths ? { allChangedPaths: allPrChangedPaths } : {}),
@@ -5390,6 +5393,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
+    // A file that nobody read can run code, so a person must look before the merge.
+    const governance: typeof decided = notRead && postReviewProposal
+      ? {
+          ...decided,
+          autoMergeAllowed: false,
+          autoMergeDenyReason: decided.autoMergeDenyReason ?? notRead,
+          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: 'file not read' } }),
+        }
+      : decided
     postReviewGovernance = governance
 
     // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
@@ -5648,6 +5660,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(extra.hasBinaryFiles === true ? { hasBinaryFiles: true } : {}),
         ...(basePolicyUnverifiedReason ? { omitReviewedShaMarker: true } : {}),
         ...(partialReview ? { partial: partialReview } : {}),
+        ...(notRead ? { notRead } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,
@@ -5989,7 +6002,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         const riskSummary = safeRiskReason
           ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${safeRiskReason}`
           : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
-        await completeCheckRun('success', `${riskWord}${valueSuffix}`, riskSummary)
+        await completeCheckRun('success', `${riskWord}${valueSuffix}`, [riskSummary, notRead].filter(Boolean).join(' '))
       }
       else {
         const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''

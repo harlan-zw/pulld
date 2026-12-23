@@ -21,6 +21,7 @@ import {
 } from '../github.ts'
 import { extractRelatedRefs } from '../markdown-neutralize.ts'
 import { isInsideAuthor } from '../outside-authors.ts'
+import { matchesGlob } from '../profile.ts'
 import { isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import {
   extractPatchPaths,
@@ -32,7 +33,7 @@ import {
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
-import { fitReviewDiff, isGeneratedPath, readingOrder, splitDiffFiles } from '../review-diff.ts'
+import { fitReviewDiff, isGeneratedPath, isInertPath, leaveOutBuiltFiles, readingOrder, splitDiffFiles } from '../review-diff.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
@@ -53,23 +54,6 @@ const MAX_PR_FILES_PAGES = 5
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const INLINE_FINDING_SUMMARY_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*/u
 const TRIAGE_EASE_REGEX = /\bease\s+([0-5])\/5\b/i
-
-const INCREMENTAL_DIFF_DEFAULT_EXCLUDES: readonly string[] = [
-  ':!dist/action.mjs',
-  ':(exclude,glob)dist/**',
-  ':(exclude,glob)**/dist/**',
-  ':(exclude,glob)**/pnpm-lock.yaml',
-  ':(exclude,glob)**/pnpm-lock.yml',
-  ':(exclude,glob)**/package-lock.json',
-  ':(exclude,glob)**/yarn.lock',
-  ':(exclude,glob)**/bun.lock',
-  ':(exclude,glob)**/bun.lockb',
-  ':(exclude,glob)**/Cargo.lock',
-  ':(exclude,glob)**/composer.lock',
-  ':(exclude,glob)**/Gemfile.lock',
-  ':(exclude,glob)**/poetry.lock',
-  ':(exclude,glob)**/uv.lock',
-]
 
 export interface LoadStateIssueOptions {
   repository: string
@@ -111,8 +95,8 @@ export interface PriorFindingEntry {
 }
 
 export type IncrementalReviewDiffResult
-  = | { _tag: 'Diff', diff: string, truncated: boolean }
-    | { _tag: 'NoReviewableChanges' }
+  = | { _tag: 'Diff', diff: string, truncated: boolean, skippedFiles: string[], builtFiles: string[] }
+    | { _tag: 'NoReviewableChanges', skippedFiles: string[] }
     | { _tag: 'Unavailable' }
 
 export function toStateIssueJson(stateIssue: StateIssueContext): JsonObject {
@@ -301,19 +285,6 @@ export function formatStatePromptInstructions(stateKey: string, stateIssue: Stat
   ].join('\n')
 }
 
-export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]): string[] {
-  const specs = [...INCREMENTAL_DIFF_DEFAULT_EXCLUDES]
-  if (ignorePaths) {
-    for (const rawPattern of ignorePaths) {
-      const pattern = rawPattern.trim()
-      if (!pattern || pattern.startsWith(':') || pattern.startsWith('-') || pattern.includes('\0'))
-        continue
-      specs.push(`:(exclude,glob)${pattern}`)
-    }
-  }
-  return specs
-}
-
 export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
 
 export async function isWorkspaceCheckedOutAtSha(
@@ -397,7 +368,7 @@ async function readGeneratedMarks(workspaceDir: string, baseRef: string, paths: 
 
 async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', ignorePaths?: readonly string[]): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
-    const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
+    const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
@@ -417,22 +388,23 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
     if (diffOutcome !== null) {
       if (!diffOutcome.maxBufferExceeded && diffOutcome.stdout.length === 0)
         return undefined
-      if (diffOutcome.stdout.length <= MAX_CAPTURED_PR_DIFF_CHARS)
-        return { diff: diffOutcome.stdout, truncated: false, omittedFiles: [] }
-      const names = await execFileAsync('git', ['diff', '--name-only', '-z', range, '--', '.', ':!dist/action.mjs'], {
+      // When Git printed too much, its last file is cut and later files are missing.
+      const lastFile = diffOutcome.stdout.lastIndexOf('\ndiff --git ')
+      const whole = diffOutcome.maxBufferExceeded && lastFile >= 0 ? diffOutcome.stdout.slice(0, lastFile + 1) : diffOutcome.stdout
+      const { diff, skippedFiles } = leaveOutBuiltFiles(whole)
+      if (!diffOutcome.maxBufferExceeded && diff.length <= MAX_CAPTURED_PR_DIFF_CHARS)
+        return { diff, truncated: false, omittedFiles: [], skippedFiles }
+      const names = await execFileAsync('git', ['diff', '--name-only', '-z', range], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
       }).then(r => r.stdout.split('\0').filter(Boolean), () => [])
       const marked = await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), names)
       const isGenerated = (path: string): boolean => marked.has(path) || isGeneratedPath(path, ignorePaths)
-      // When Git printed too much, its last file is cut and later files are missing.
-      const lastFile = diffOutcome.stdout.lastIndexOf('\ndiff --git ')
-      const whole = diffOutcome.maxBufferExceeded && lastFile >= 0 ? diffOutcome.stdout.slice(0, lastFile + 1) : diffOutcome.stdout
-      const fitted = fitReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, isGenerated)
+      const fitted = fitReviewDiff(diff, MAX_CAPTURED_PR_DIFF_CHARS, isGenerated)
       const omitted = new Set(fitted.omittedFiles)
-      const shown = new Set(splitDiffFiles(fitted.diff).flatMap(file => file.path === undefined || omitted.has(file.path) ? [] : file.path))
-      return { diff: fitted.diff, truncated: true, omittedFiles: readingOrder([...omitted, ...names.filter(name => !shown.has(name))], isGenerated) }
+      const known = new Set([...skippedFiles, ...splitDiffFiles(fitted.diff).flatMap(file => file.path === undefined || omitted.has(file.path) ? [] : file.path)])
+      return { diff: fitted.diff, truncated: true, skippedFiles, omittedFiles: readingOrder([...omitted, ...names.filter(name => !known.has(name))], isGenerated) }
     }
   }
   return undefined
@@ -491,7 +463,8 @@ export async function fetchPullRequestDiffFromGitHub(options: {
   const text = await response.text().catch(() => '')
   if (text.trim().length === 0)
     return undefined
-  return fitReviewDiff(text, MAX_CAPTURED_PR_DIFF_CHARS, path => isGeneratedPath(path, options.ignorePaths))
+  const { diff, skippedFiles } = leaveOutBuiltFiles(text)
+  return { ...fitReviewDiff(diff, MAX_CAPTURED_PR_DIFF_CHARS, path => isGeneratedPath(path, options.ignorePaths)), skippedFiles }
 }
 
 export async function computeIncrementalReviewDiff(
@@ -510,15 +483,24 @@ export async function computeIncrementalReviewDiff(
   }).then(() => true, () => false)
   if (!isAncestor)
     return { _tag: 'Unavailable' }
-  const excludeSpecs = buildIncrementalExcludePathspecs(options?.ignorePaths)
-  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..${targetRef}`, '--', '.', ...excludeSpecs], {
+  const ignorePaths = options?.ignorePaths ?? []
+  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..${targetRef}`], {
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
   }).then(
-    (r): IncrementalReviewDiffResult => r.stdout.trim().length > 0
-      ? { _tag: 'Diff', diff: r.stdout.slice(0, 80_000), truncated: r.stdout.length > 80_000 }
-      : { _tag: 'NoReviewableChanges' },
+    (r): IncrementalReviewDiffResult => {
+      const { diff: readable, skippedFiles: builtFiles } = leaveOutBuiltFiles(r.stdout)
+      const files = splitDiffFiles(readable)
+      const isSkipped = (path: string | undefined): path is string =>
+        path !== undefined && isInertPath(path) && ignorePaths.some(glob => matchesGlob(path, glob))
+      const skippedFiles = files.map(file => file.path).filter(isSkipped)
+      const diff = files.filter(file => !isSkipped(file.path)).map(file => file.section).join('')
+      if (diff.trim().length > 0)
+        return { _tag: 'Diff', diff: diff.slice(0, 80_000), truncated: diff.length > 80_000, skippedFiles, builtFiles }
+      // A built file runs code, so it needs a full review, which names it.
+      return builtFiles.length > 0 ? { _tag: 'Unavailable' } : { _tag: 'NoReviewableChanges', skippedFiles }
+    },
     (): IncrementalReviewDiffResult => ({ _tag: 'Unavailable' }),
   )
 }

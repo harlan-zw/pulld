@@ -1014,6 +1014,15 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
       assertNoForbiddenDashes(body)
     }
 
+    // A file that was left out is named in every state, and the review is never Ready.
+    for (const input of [{ findings: [], autoMergeEnabled: true }, { findings: [blocker] }]) {
+      const body = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, ...input, notRead: 'Not read: `dist/action.mjs` (built file).' })
+      expect(body).toContain('\nNot read: `dist/action.mjs` (built file).\n')
+      expect(body).not.toMatch(/Ready|auto-merge/)
+      expect(body).toContain('pulld:reviewed-sha:')
+    }
+    expect(renderLegacyReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, event: 'APPROVE', body: 'Fine.', notRead: 'Not read: `dist/action.mjs` (built file).' })).not.toContain('Ready')
+
     // An earlier blocker stays visible, also through a second partial review.
     const previousBlocked = 'Blocked · 1 issue to fix before merge · V60'
     const afterBlocker = renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], partial: { ...partial, previousBlocked } })

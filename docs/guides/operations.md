@@ -29,6 +29,13 @@ A partial review never reads as Ready and never adds `pulld:ready`. Its check al
 To get a complete review of a large change, split the pull request.
 If an earlier review blocked the pull request, a partial review keeps `pulld:blocked` and says that it does not clear the earlier result.
 
+Pulldemon leaves one built file, `dist/action.mjs`, out of the diff. The comment then says `Not read: dist/action.mjs (built file)`.
+Such a review is never Ready and never merges by itself, because a built file runs code.
+Check in CI that the committed file matches a fresh build.
+
+After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
+The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
+
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
 An explicit change request can introduce a blocker without a finding. An advisory finding alone cannot.
