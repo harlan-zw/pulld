@@ -119,7 +119,7 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
-import { readRefusal } from './job-refusal.ts'
+import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
 import { takePartialMark } from './partial-review.ts'
@@ -4962,7 +4962,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       await cleanupPreFlightFailure(
         [
           '🟠 **Blocked** · No connected daemon can run this job.',
-          ...(effectiveAgent === 'auto' ? [] : ['Set "agent: auto" in the workflow.']),
+          ...(effectiveAgent === 'auto' && !effectiveModel ? [] : [chooseAnotherProgram({ backend: effectiveAgent, ...(effectiveModel ? { model: effectiveModel } : {}) })]),
           trustTier === 'untrusted' ? 'Enable Claude Code, OpenCode or a local model on a daemon.' : 'Run "pulldemon status" on the daemon.',
         ].join(' '),
         'Incompatible worker',

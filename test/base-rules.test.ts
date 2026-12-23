@@ -1,8 +1,8 @@
 import type { JobSpec } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { TRUSTED_RULE_FILES } from '../src/advisory/index.ts'
 import { readBaseRules } from '../src/base-rules.ts'
@@ -114,9 +114,11 @@ describe('readBaseRules', () => {
   it('reads the files that a review keeps, not the file system behind them', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'pulld-base-rules-'))
     folders.push(folder)
-    execFileSync('ln', ['-s', '/etc/hostname', join(folder, 'AGENTS.md')])
+    const outside = join(await mkdtemp(join(tmpdir(), 'pulld-base-rules-')), 'outside.md')
+    folders.push(dirname(outside))
+    await writeFile(outside, 'A file of this machine.')
+    await symlink(outside, join(folder, 'AGENTS.md'))
     const job = { repo: { prNumber: 1 }, trustTier: 'untrusted', allowedOutputs: ['post_review'], metadata: { instructionsFromBase: true } } as unknown as JobSpec
     expect(await readBaseRules(job, folder)).toBe('')
-    expect((await readFile('/etc/hostname', 'utf8')).length).toBeGreaterThan(0)
   })
 })

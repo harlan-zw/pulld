@@ -1900,7 +1900,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         else if (job.backend === 'auto' && job.model?.trim()) {
           const target = inferBackendFromModel(job.model) ?? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready === true)
           if (target && isDriverBlockedForJob(target, job)) {
-            finishWithStatus('failed', refusals.model(job.model.trim(), target))
+            finishWithStatus('failed', refusals.model(target))
           }
           else {
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
