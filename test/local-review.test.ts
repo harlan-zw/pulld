@@ -617,8 +617,8 @@ describe('local-first pulld review execution and security hardening', () => {
             merge_commit_sha: sha,
             title: 'docs: fix typo',
             body: 'Fixes a typo in README.',
-            base: { ref: 'main', sha: BASE_SHA },
-            head: { ref: 'docs-fix', sha },
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'docs-fix', sha, repo: { full_name: 'acme/app' } },
           }),
           stderr: '',
         }
@@ -1334,7 +1334,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
   })
 
-  it('keeps provider login credentials completely outside the bwrap sandbox filesystem', async () => {
+  it('keeps every login outside the sandbox when Git cannot say whose change it is', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
@@ -1401,7 +1401,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(res._tag).toBe('Ok')
     expect(wrappedArgs.length).toBeGreaterThan(0)
-    // ZERO host home, provider auth dirs, or disposable credential-copy dirs may be mounted inside bwrap.
+    // This checkout has no branch, so nothing proves that the change is yours. No login may enter the sandbox.
     expect(wrappedArgs.some(a => a.includes(fakeHome))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('pulld-local-home-'))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('.claude') || a.includes('.codex') || a.includes('.credentials.json') || a.includes('auth.json'))).toBe(false)
@@ -3326,7 +3326,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('rejects host-only claude and opencode auth when bwrap is enabled instead of selecting them', async () => {
+  it('does not select a signed-in claude or opencode when Git cannot say whose change it is', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-sandbox-all-auth-'))
     const fakeBin = join(dir, 'bin')
     tempDirs.push(dir)
@@ -3356,7 +3356,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Auto selection must NOT pick host-only claude or opencode when bwrap is enabled.
+    // 1. Auto selection must not pick a login for a change that may be someone else's.
     const autoRes = await runLocalReview({
       baseRef: 'main',
       cwd: dir,

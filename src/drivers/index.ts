@@ -57,6 +57,8 @@ export interface DefaultDriversOptions {
   profile?: Pick<DaemonProfile, 'defaultAgent' | 'driverOrder' | 'models'>
   /** True when the daemon runs jobs inside a per-job OS sandbox. */
   sandboxed?: boolean
+  /** True only when `decideProviderAccess` lets Codex use the person's own login. */
+  codexPlanLogin?: boolean
   /** When set (--sandbox docker), probe CLI drivers inside this Docker image instead of host PATH. */
   dockerImage?: string
   /** Optional probe override for testing Docker-backed driver probes. */
@@ -137,7 +139,7 @@ export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriv
     createClaudeDriver(driverOptions),
     createCodexDriver({
       ...driverOptions,
-      ...(options?.sandboxed || dockerImage ? { sandboxed: true } : {}),
+      ...(options?.codexPlanLogin ? { planLogin: true } : options?.sandboxed || dockerImage ? { sandboxed: true } : {}),
     }),
     createAgyDriver(driverOptions),
     createOpenCodeDriver(driverOptions),

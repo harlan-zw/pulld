@@ -363,7 +363,9 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 const WORKSPACE_DIR = ${JSON.stringify(resolvedWorkspace)}
 const READ_ONLY_DIRS = ${JSON.stringify(resolvedReadOnlyDirs)}
 const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob'])
+// A Grep pattern is text to look for, so only its path and glob choose files.
 const INSPECTED_FIELDS = ['file_path', 'path', 'pattern']
+const GREP_INSPECTED_FIELDS = ['path', 'glob']
 
 function getEffectiveHome() {
   return process.env.HOME && process.env.HOME.trim().length > 0 ? process.env.HOME : homedir()
@@ -424,7 +426,7 @@ catch {
 const toolName = payload && typeof payload === 'object' && typeof payload.tool_name === 'string' ? payload.tool_name : ''
 const toolInput = payload && typeof payload === 'object' ? payload.tool_input : null
 if (toolInput && typeof toolInput === 'object') {
-  for (const field of INSPECTED_FIELDS) {
+  for (const field of toolName === 'Grep' ? GREP_INSPECTED_FIELDS : INSPECTED_FIELDS) {
     const candidate = toolInput[field]
     if (typeof candidate === 'string' && candidate.trim().length > 0) {
       if (!isAllowedPath(toolName, candidate)) {
@@ -565,6 +567,8 @@ export interface BwrapOptions {
   trustTier: TrustTier
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
+  /** The person's own login file. Only this file is mounted, never the folder around it. */
+  loginFile?: string
   unshareNet?: boolean
 }
 
@@ -761,6 +765,25 @@ function collectPermittedToolRoBinds(
   return binds
 }
 
+/** Finds a program on PATH, the way a shell does. */
+export function findProgram(command: string, pathVar: string | undefined): string | undefined {
+  const candidates = isAbsolute(command)
+    ? [command]
+    : (pathVar ?? '').split(':').filter(Boolean).map(dir => resolve(dir, command))
+  return candidates.find(candidate => existsSync(candidate))
+}
+
+/**
+ * The real file behind a program link, and the files that it needs: its whole npm package folder, or
+ * the one file that a native installer links to. Undefined when the program is not a link.
+ */
+function resolveLinkedProgram(program: string): { target: string, files: string } | undefined {
+  const target = realpathSync(program)
+  if (target === program || !isPermittedHostPath(target))
+    return undefined
+  return { target, files: /^.*\/node_modules\/(?:@[^/]+\/)?[^/]+(?=\/)/.exec(target)?.[0] ?? target }
+}
+
 export function buildBwrapCommand(
   options: BwrapOptions,
   command: string,
@@ -861,8 +884,27 @@ export function buildBwrapCommand(
     protectedRoots.push(resolvedSocket)
   }
 
-  for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots))
+  const loginFile = options.loginFile ? resolve(options.loginFile) : undefined
+  // Keeps a PATH folder that surrounds the login out of the sandbox.
+  if (loginFile)
+    protectedRoots.push(loginFile)
+
+  for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots)) {
     bwrapArgs.push('--ro-bind', toolDir, toolDir)
+    coveredPrefixes.push(toolDir)
+  }
+
+  // The links on the way to a program can stay outside the sandbox, so start the real file.
+  const isCovered = (path: string): boolean => coveredPrefixes.some(prefix => isCoveredByPathPrefix(path, prefix))
+  const program = findProgram(command, env.PATH)
+  const isSystemProgram = program !== undefined && boundRoPrefixes.some(prefix => isCoveredByPathPrefix(program, prefix))
+  const linked = program && !isSystemProgram ? resolveLinkedProgram(program) : undefined
+  if (linked && !isCovered(linked.files) && !protectedRoots.some(root => isCoveredByPathPrefix(root, linked.files)))
+    bwrapArgs.push('--ro-bind', linked.files, linked.files)
+
+  // Writable, because a CLI that cannot save a refreshed login sends the old refresh token again.
+  if (loginFile)
+    bwrapArgs.push('--bind', loginFile, loginFile)
 
   const nextEnv: Record<string, string> = { ...env }
   const pnpmHome = nextEnv.PNPM_HOME?.trim()
@@ -872,7 +914,7 @@ export function buildBwrapCommand(
       nextEnv.PATH = [pnpmHome, ...pathEntries].join(':')
   }
 
-  bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
+  bwrapArgs.push('--chdir', resolvedWorkspace, '--', linked?.target ?? command, ...args)
 
   return {
     command: 'bwrap',
@@ -1667,6 +1709,8 @@ export interface PrepareSandboxOptions {
   sandboxBackend?: SandboxBackend
   dockerImage?: string
   requireSandbox?: boolean
+  /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
+  loginFile?: string
   baseTempDir?: string
   hostEnv?: NodeJS.ProcessEnv
   removeContainer?: (containerName: string) => Promise<boolean | void>
@@ -1911,6 +1955,13 @@ export async function prepareJobSandbox(
       message: 'Job execution requires an OS sandbox, but sandbox mode is "none". Enable bwrap, seatbelt, or docker.',
     })
   }
+  // An agent with a shell could read the login. Only Bubblewrap can mount the file alone.
+  if (options.loginFile && (effectiveBackend !== 'bwrap' || options.job.trustTier !== 'untrusted')) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
+    })
+  }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
     return err({
       _tag: 'Configuration',
@@ -2078,6 +2129,8 @@ export async function prepareJobSandbox(
     await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
     await chmod(mcpConfigPath, 0o600)
 
+    // The guard must run even when `node` on PATH is missing or broken. A Docker image brings its own.
+    const guardNodePath = effectiveBackend === 'docker' ? 'node' : realpathSync(process.execPath)
     let wrapCommand: DriverSandboxPaths['wrapCommand']
     if (effectiveBackend === 'bwrap') {
       wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
@@ -2086,6 +2139,8 @@ export async function prepareJobSandbox(
           agentConfigDir,
           sessionDir,
           trustTier: options.job.trustTier,
+          extraRoBinds: [{ host: guardNodePath }],
+          ...(options.loginFile ? { loginFile: options.loginFile } : {}),
         }, command, args, env)
     }
     else if (effectiveBackend === 'seatbelt') {
@@ -2104,6 +2159,7 @@ export async function prepareJobSandbox(
         tmpDir: jobTmpDir,
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
+        extraRoPaths: [guardNodePath],
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
@@ -2147,6 +2203,8 @@ export async function prepareJobSandbox(
       sessionDir,
       ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
+      guardNodePath,
+      ...(options.loginFile ? { loginFile: options.loginFile } : {}),
       mcpConfigPath,
       mcps,
       ...(wrapCommand ? { wrapCommand } : {}),
