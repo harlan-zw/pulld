@@ -1420,8 +1420,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
-  // The address of a pull request is enough. Every other review reads this folder.
-  if (isBare && !repository) {
+  // A pull request comes from GitHub. Every other review reads this folder.
+  if (isBare && prNumber === undefined) {
     return err({
       _tag: 'Configuration',
       message: 'This is a bare Git repository, so it has no files to review. Create a worktree of your branch, then start the review in that folder.',
