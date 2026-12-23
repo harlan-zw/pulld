@@ -15,9 +15,12 @@ export interface ReviewRequest {
   signal: AbortSignal
 }
 
+/** `limitConfirmed` means that the AI provider itself reported the limit. Other failures can use the same words. */
+export type ReviewFailure = TaskFailure & { limitConfirmed?: true }
+
 /** The two steps that this loop does not own. A failed post never repeats the review. */
 export interface WatchSteps {
-  review: (request: ReviewRequest) => Promise<Result<FinishedReview, TaskFailure>>
+  review: (request: ReviewRequest) => Promise<Result<FinishedReview, ReviewFailure>>
   post: (request: ReviewRequest, review: FinishedReview) => Promise<Result<{ url?: string }, TaskFailure>>
 }
 
@@ -49,8 +52,6 @@ const MINUTE_MS = 60_000
 export const POLL_MS = MINUTE_MS
 /** A plan opens a little after its reset time. */
 const RESET_MARGIN_MS = MINUTE_MS
-/** One day of tries, for a provider that never says when its limit ends. */
-const MAX_LIMIT_HITS = 48
 const SLOW_DOWN_MS = 5 * MINUTE_MS
 const ASLEEP_MS = 5 * MINUTE_MS
 /** The first start finds every open pull request. Reviews of forgotten ones would use up the plan. */
@@ -104,7 +105,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       open.add(key)
       const known = state.pullRequests.find(entry => keyOf(entry) === key)
       const sameCommit = known?.headSha === item.headSha && known.baseRef === item.baseRef
-      const isOld = known ? sameCommit && known.progress._tag === 'Skipped' && known.progress.reason === OLD_REASON : now - item.pushedAt > OLD_DAYS * 24 * 60 * MINUTE_MS
+      const isOld = known ? sameCommit && known.progress._tag === 'Skipped' && known.progress.reason === OLD_REASON : !repository.known && now - item.pushedAt > OLD_DAYS * 24 * 60 * MINUTE_MS
       const skipReason = item.owner._tag === 'Excluded' ? item.owner.reason : item.draft ? 'It is a draft. Mark it ready to get a review.' : isOld ? OLD_REASON : undefined
       if (sameCommit && keepsProgress(known.progress, skipReason)) {
         known.title = item.title
@@ -116,11 +117,14 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         running.controller.abort()
       const entry = known ?? { repository: repository.name, number: item.number } as WatchedPullRequest
       Object.assign(entry, { title: item.title, url: item.url, headSha: item.headSha, baseRef: item.baseRef, attempts: 0 })
-      delete entry.limit
+      if (entry.lostLogin)
+        entry.lostLogin.isCause = false
       if (!known)
         state.pullRequests.push(entry)
       move(entry, skipReason === undefined ? { _tag: 'Waiting', pushedAt: Math.min(item.pushedAt, now) } : { _tag: 'Skipped', reason: skipReason })
     }
+
+    repository.known = true
 
     for (const entry of state.pullRequests.filter(item => item.repository === repository.name && !seen.has(keyOf(item)))) {
       open.delete(keyOf(entry))
@@ -166,28 +170,26 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       applySnapshot(repository, answer.value.pullRequests, now)
   }
 
-  const handleReviewFailure = (entry: WatchedPullRequest, failure: TaskFailure): void => {
+  /** Puts an entry back in line after a stop that is not its fault. It keeps its attempts and its place for today. */
+  const stopAll = (entry: WatchedPullRequest, now: number, next: NonNullable<WatchState['pause']>): void => {
+    requeue(entry, now)
+    state.today.started = Math.max(0, state.today.started - 1)
+    pause(next)
+  }
+
+  const handleReviewFailure = (entry: WatchedPullRequest, failure: ReviewFailure): void => {
     const now = Date.now()
-    if (failure._tag === 'Capacity' || failure._tag === 'Authorization') {
-      const resetsAt = failure._tag === 'Capacity' ? Date.parse(failure.retryAt ?? '') : Number.NaN
-      const resetKnown = resetsAt > now
-      const { at = now, hits = 0, isCause = false } = entry.limit ?? {}
-      entry.limit = {
-        at: now,
-        hits: failure._tag === 'Capacity' && !resetKnown ? hits + 1 : hits,
-        // Some failures only look like a limit, such as a repo that is too large to read.
-        isCause: !resetKnown && (isCause || hits >= MAX_LIMIT_HITS || (state.workedAt ?? 0) > at),
-      }
-      if (!entry.limit.isCause) {
-        // The pull request keeps its attempts and its place for today. Others go first after the pause.
-        requeue(entry, now)
-        state.today.started = Math.max(0, state.today.started - 1)
-        if (failure._tag === 'Authorization')
-          return pause({ kind: 'login', reason: failure.message, until: now + LOGIN_RETRY_MS })
-        return pause(resetKnown
-          ? { kind: 'limit', reason: failure.message, until: resetsAt + RESET_MARGIN_MS }
-          : { kind: 'limitWithoutReset', reason: failure.message, until: now + LIMIT_WITHOUT_RESET_MS })
-      }
+    const { message: reason } = failure
+    const resetsAt = Date.parse(failure.retryAt ?? '')
+    if (failure._tag === 'Capacity' && resetsAt > now)
+      return stopAll(entry, now, { kind: 'limit', reason, until: resetsAt + RESET_MARGIN_MS })
+    if (failure._tag === 'Capacity' && failure.limitConfirmed)
+      return stopAll(entry, now, { kind: 'limitWithoutReset', reason, until: now + LIMIT_WITHOUT_RESET_MS })
+    if (failure._tag === 'Authorization') {
+      const { at = now, isCause = false } = entry.lostLogin ?? {}
+      entry.lostLogin = { at: now, isCause: isCause || (state.workedAt ?? 0) > at }
+      if (!entry.lostLogin.isCause)
+        return stopAll(entry, now, { kind: 'login', reason, until: now + LOGIN_RETRY_MS })
     }
     if (failure._tag === 'ContentPolicy' || entry.attempts >= MAX_ATTEMPTS)
       move(entry, { _tag: 'NotReviewed', cause: failure._tag === 'ContentPolicy' ? 'refused' : 'failed', at: now, reason: failure.message })
@@ -217,7 +219,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       review = answer.value
       state.finished++
       state.workedAt = Date.now()
-      delete entry.limit
+      delete entry.lostLogin
       // A push can land between the last check and the start. The review then covers that newer commit.
       entry.headSha = review.headSha
       // Save it before the post, so a crash or an outage cannot lose a finished review.
