@@ -127,7 +127,8 @@ git config --add pulldemon.mine upstream/main
 
 If you clone a stranger's repository, its branches are on your main remote, so they count as yours.
 A change that you apply and commit yourself counts as yours, also when someone else wrote it.
-In both cases, use a local model if you do not trust the code.
+The same is true for a pull request that you or a bot copied to a branch of your main remote, for example to run CI.
+In these cases, use a local model if you do not trust the code.
 Without the sandbox, Pulldemon spends a login or a key only on your own changes.
 
 ## Connect GitHub
