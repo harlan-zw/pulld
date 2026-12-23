@@ -52,6 +52,8 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
+import { explainNewLines, findNewLines, hashReviewSettings, keepHigherRisk, keepWholeJudgement, WHOLE_PATCH_FILE } from './new-lines.ts'
+import { readPackageVersion } from './package-version.ts'
 import { takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -267,6 +269,8 @@ export interface LocalReviewOptions {
   prNumber?: number
   /** Also check the problems that other reviewers and people raised, until each one is gone. It never writes in their threads. */
   followProblems?: boolean
+  /** After a push, read only the new lines when that is safe. Otherwise read the whole change. */
+  newLines?: boolean
   collectThreads?: (url: string) => Promise<{ author: string, threads: OpenThread[] }>
   post?: boolean
   preset?: PresetBucket | string
@@ -2057,7 +2061,40 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
   }
 
-  const reviewPrompt = buildLocalReviewPrompt({
+  const effectiveModel = model ?? profile.models[selectedDriver.id]
+  const settings = hashReviewSettings({
+    version: await readPackageVersion(),
+    rules: safeRules,
+    config: repoConfig,
+    preset: repoConfig.policy.name,
+    program: selectedDriver.id,
+    model: effectiveModel,
+  })
+  // Without the whole files, nobody can see what a few new lines do.
+  const canStageFiles = options.exec === undefined && selectedDriver.id !== 'http'
+  let newLines = options.newLines && canStageFiles && !partial && repository && headSha && baseRef
+    ? await findNewLines({
+        comment: commentBefore,
+        baseRef,
+        headSha,
+        settings,
+        wholePatch: safeDiffText,
+        compare: async (from, to) => {
+          const path = `repos/${repository}/compare/${from}...${to}`
+          const [json, patch] = await Promise.all([[], ['-H', 'Accept: application/vnd.github.v3.diff']].map(extra => safeExec(execFn, 'gh', ghApiArgs(path, githubHostname, extra), { cwd })))
+          if (json?._tag !== 'Ok' || patch?._tag !== 'Ok' || [json.value, patch.value].some(answer => answer.exitCode !== 0 || isOutputTruncated(answer)))
+            return
+          return { json: JSON.parse(json.value.stdout), patch: patch.value.stdout }
+        },
+        clean: (patch) => {
+          const cleaned = stripCredentialDiffHunks(patch)
+          return cleaned.omittedPaths.length > 0 ? undefined : redactSecrets(cleaned.sanitizedDiff, { privateDetails })
+        },
+        isRuleFile: path => isRepoPulldConfigPath(path) || isReviewInstructionPath(path),
+      }).catch(() => undefined)
+    : undefined
+
+  const writePrompt = () => buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
     prNumber: driverPrNumber,
     ...(safePrTitle ? { prTitle: safePrTitle } : {}),
@@ -2068,10 +2105,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(classifierInstruction ? { classifierInstruction } : {}),
     floor,
     rules: safeRules,
-    files,
-  }) + (others?.threads.length ? `\n\n${FOLLOW_INSTRUCTION}` : '') + (toCheck.length > 0 ? `\n\nUse the exact summary from priorFindings in \`.pulld-context.json\` for any finding that is still open.\n${PRIOR_CHECK_INSTRUCTION}` : '')
+    files: newLines ? files.filter(file => newLines!.paths.has(file.path)) : files,
+  }) + (newLines ? `\n\n${explainNewLines(newLines)}` : '') + (others?.threads.length ? `\n\n${FOLLOW_INSTRUCTION}` : '') + (toCheck.length > 0 ? `\n\nUse the exact summary from priorFindings in \`.pulld-context.json\` for any finding that is still open.\n${PRIOR_CHECK_INSTRUCTION}` : '')
 
-  const effectiveModel = model ?? profile.models[selectedDriver.id]
   const repoParts = repository?.split('/') ?? ['local', 'workspace']
   const jobSpec: JobSpec = {
     id: `local-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -2085,7 +2121,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     trigger: 'pr_review',
     // Always run local reviews as untrusted (read-only tools, zero MCPs, stripped workspace).
     trustTier: 'untrusted',
-    prompt: reviewPrompt,
+    prompt: writePrompt(),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     allowedOutputs: ['post_review'],
@@ -2094,7 +2130,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     limits: { timeoutSec: 300 },
   }
 
-  const contextJson: JsonObject = {
+  const writeContext = (): JsonObject => ({
     targetLabel: safeTargetLabel,
     ...(repository ? { repository } : {}),
     ...(prNumber !== undefined ? { prNumber } : {}),
@@ -2106,17 +2142,18 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(omittedPaths.length > 0 ? { omittedCredentialFiles: omittedPaths } : {}),
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
+    ...(newLines ? { newLinesSince: newLines.since, wholeDiffFile: WHOLE_PATCH_FILE } : {}),
     ...(toCheck.length > 0 ? { priorFindings: toCheck.map(priorFindingContext) } : {}),
     ...(others?.threads.length ? { otherReviewers: threadContext(others, text => redactSecrets(text, { privateDetails })) } : {}),
     ...(omittedFiles.length > 0 ? { diffOmittedFiles: omittedFiles } : {}),
     ...(reviewDiff.skippedFiles.length > 0 ? { diffSkippedFiles: reviewDiff.skippedFiles } : {}),
-  }
+  })
 
   let snapshotArchive: Buffer | undefined
   let strippedEntries = 0
   let context: LocalReviewResult['context'] = 'diff_only'
   let missingFilesReason: string | undefined
-  if (options.exec === undefined && selectedDriver.id !== 'http') {
+  if (canStageFiles) {
     const trackedTempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-'))
     const trackedStagingDir = join(trackedTempRoot, 'workspace')
     try {
@@ -2133,8 +2170,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
         const builtSnapshot = await buildStrippedSnapshot({
           workspaceDir: trackedStagingDir,
-          contextJson,
-          extraFiles: { '.pulld-diff.patch': safeDiffText },
+          contextJson: writeContext(),
+          extraFiles: newLines ? { '.pulld-diff.patch': newLines.patch, [WHOLE_PATCH_FILE]: safeDiffText } : { '.pulld-diff.patch': safeDiffText },
         })
         // The sandbox checks each archive. Ask it now, because a refusal there would end the review.
         const refused = builtSnapshot._tag === 'Ok' && await isArchiveRefused(trackedTempRoot, builtSnapshot.value.archive)
@@ -2172,7 +2209,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (missingFilesReason)
     warnings.push(`${DIFF_ONLY_REASON} ${missingFilesReason}`)
   if (!snapshotArchive) {
-    const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
+    newLines = undefined
+    jobSpec.prompt = writePrompt()
+    const minimal = await packMinimalStrippedArchive({ contextJson: writeContext(), diffText: safeDiffText, rules: safeRules })
     if (minimal._tag === 'Err')
       return minimal
     snapshotArchive = minimal.value
@@ -2335,6 +2374,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (signal?.aborted)
     return stopped
 
+  if (newLines)
+    scrubbedProposal = keepWholeJudgement(scrubbedProposal, newLines.last)
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
 
@@ -2356,6 +2397,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const raised = findings
   const settle = (comment: string | undefined) => {
     const { problems, lostBlockers } = recall(comment)
+    // A small review shows only the files with new lines. A line number says that the reviewer opened another one.
+    const opened = new Set(scrubbedProposal.priorChecks?.flatMap(check => check.line === undefined ? [] : problems.find(problem => problem.id === check.id)?.path ?? []))
+    const notShown = newLines ? files.map(file => file.path).filter(path => !newLines!.paths.has(path) && !opened.has(path)) : []
     return {
       ...settleProblems({
         before: problems,
@@ -2364,7 +2408,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         checks: toCheck.length > 0 ? scrubbedProposal.priorChecks ?? [] : undefined,
         ...(headSha ? { headSha } : {}),
         partial: Boolean(partial) || Boolean(securityPassIncompleteReason) || Boolean(lostAnswer),
-        unread: [...reviewDiff.skippedFiles, ...omittedFiles],
+        unread: [...reviewDiff.skippedFiles, ...omittedFiles, ...notShown],
       }),
       lostBlockers,
     }
@@ -2406,10 +2450,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     : undefined
 
-  const effectiveRisk = classifierDecision ? classifierDecision.effectiveRisk : floor.risk
-  const effectiveFloor: MergeRiskFloorResult = classifierDecision
-    ? { ...floor, risk: effectiveRisk }
-    : floor
+  const ratedRisk = classifierDecision ? classifierDecision.effectiveRisk : floor.risk
+  const effectiveRisk = newLines ? keepHigherRisk(ratedRisk, newLines.last) : ratedRisk
+  const effectiveFloor: MergeRiskFloorResult = { ...floor, risk: effectiveRisk }
 
   const resolvedValue = (
     scrubbedProposal.value !== undefined
@@ -2668,6 +2711,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(changeDataIncompleteReason ? ['Partial change data'] : []),
       ...(credentialTouchedPaths.size ? [`Filtered paths · ${credentialTouchedPaths.size}`] : []),
       ...(strippedEntries ? [`Snapshot entries omitted · ${strippedEntries}`] : []),
+      ...(newLines ? [`New lines since ${newLines.since.slice(0, 8)}`] : []),
     ],
   })
   const unread: ReviewReport['partial'] = partial
@@ -2696,6 +2740,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(lostAnswer ? { lostAnswer } : {}),
       ...(context === 'diff_only' ? { linesOnly: true } : {}),
       ...(checks ? { checks } : {}),
+      ...(newLines ? { newLines: { since: newLines.since, fullAt: newLines.fullAt }, ...(newLines.last.about ? { about: newLines.last.about } : {}) } : {}),
       ...(safePrTitle ? { title: safePrTitle } : {}),
       ...(followed ? { followed, followedLeft: others!.left } : {}),
       ...(followFailed ? { followFailed: true } : {}),
@@ -2713,7 +2758,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       memory: {
         ...(report.checks ? { checks: report.checks.state } : {}),
         ...(report.change ? { about: report.change } : {}),
-        ...(headSha && !unread && !lostAnswer ? { full: { commit: headSha, since: 0 } } : {}),
+        // A review without the whole files never becomes the base of a smaller one.
+        ...(headSha && !unread && !lostAnswer && context === 'commit' ? { settings, full: newLines ? { commit: newLines.fullAt, since: newLines.count } : { commit: headSha, since: 0 } } : {}),
       },
       ...(settled.lostBlockers > 0 ? { lostBlockers: settled.lostBlockers } : {}),
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
