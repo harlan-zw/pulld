@@ -34,7 +34,7 @@ function stateWith(progress: Progress | Progress[], changes: Partial<WatchState>
   }
 }
 function line(progress: Progress, changes: Partial<WatchState> = {}, live = true): string {
-  return formatWatchStatus(stateWith(progress, changes), { live, now: NOW }).split('\n').find(text => text.startsWith('    '))!.trim()
+  return formatWatchStatus(stateWith(progress, changes), { live, now: NOW }).split('\n').filter(text => text.startsWith('    ')).map(text => text.trim()).join('\n')
 }
 
 describe('pulldemon status while watching', () => {
@@ -50,7 +50,7 @@ describe('pulldemon status while watching', () => {
     ['look', 'Please look. It changes who can deploy. Reviewed 3 h ago.'],
     ['partial', 'Only partly reviewed, 3 h ago. 2 files were too large.'],
     ['uncommented', 'Fix 2 problems. Reviewed 3 h ago. It closed before the comment was posted.'],
-    ['failed', 'Not reviewed. The answer was cut off. To try again, run: npx pulldemon review https://github.com/acme/app/pull/1 --post'],
+    ['failed', 'Not reviewed. The answer was cut off.\nTry again: npx pulldemon review https://github.com/acme/app/pull/1 --post'],
     ['closed', 'Not reviewed. It closed before the review finished.'],
     ['draft', 'Not reviewed. It is a draft. Mark it ready to get a review.'],
   ])('says where a pull request stands: %s', (name, text) => {
