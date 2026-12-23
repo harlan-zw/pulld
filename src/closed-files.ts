@@ -6,7 +6,7 @@ import { join } from 'node:path'
 /*
  * All jobs in an outer sandbox share one home folder and one temporary folder. This closes all files for one program,
  * except the ones that it needs. It uses Landlock, a part of Linux, through the system tool `setpriv`.
- * A program in here also cannot look into processes outside, so it finds no environment and no open files there.
+ * A program in here also cannot open the environment or the files of a process outside. It can still see command lines.
  */
 
 /** What a program may open besides the system. A folder includes everything in it. */
@@ -56,7 +56,7 @@ export function closeFiles({ read = [], run = [], write = [] }: OpenFiles, comma
 
 export function describeClosedFiles(closesFiles: boolean): string {
   return closesFiles
-    ? 'In a review, the agent program can open only the project and its own login.'
+    ? 'In a review, the agent program can open only the project and its own files.'
     : 'In a review, the agent program can also open other files here. To close them, Pulldemon needs Linux with util-linux 2.40 or later.'
 }
 
