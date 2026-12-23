@@ -24,7 +24,7 @@ import {
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
-import { allowsOutsideAuthor, isInsideAuthor } from '../../src/outside-authors.ts'
+import { allowsOutsideAuthor, canPush, isInsideAuthor } from '../../src/outside-authors.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -1298,23 +1298,40 @@ function removeReadyLabelIfPresent(
 
 /**
  * People outside the repository start a run only when a maintainer or the policy on the default branch lets them in.
- * A command is an order, so the policy never covers it.
+ * A command is an order, so the policy never covers it. An error means that GitHub did not answer: try again later.
  */
 async function isInvited(
   event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>,
-  repository: { repoPath: string, github: GitHubRestHelper, readPolicy: () => Promise<OutsideAuthors | undefined> },
-): Promise<boolean> {
+  repository: { repoPath: string, github: GitHubRestHelper, readPolicy: () => Promise<Result<OutsideAuthors | undefined>> },
+): Promise<Result<boolean>> {
   const { repoPath, github, readPolicy } = repository
   if (event._tag === 'CommentCommand')
     return isInsideAuthor({ user: { login: event.actor }, author_association: event.authorAssociation }, { owner: event.owner, repoPath, github })
   if (event._tag === 'TriageIssue' && event.action === 'labeled')
-    return isMaintainerActor(repoPath, event.actor, github)
+    return canPush(event.actor, { repoPath, github })
   // Someone with write access pushed a branch in this repository. A reply already passed the author check.
   if (event._tag === 'ReviewCommentReply' || (event._tag === 'ReviewPr' && (!event.isFork || !event.authored)))
-    return true
+    return ok(true)
   const item = { ...event.authored }
-  return await isInsideAuthor(item, { owner: event.owner, repoPath, github })
-    || allowsOutsideAuthor(await readPolicy(), item.user?.login)
+  const inside = await isInsideAuthor(item, { owner: event.owner, repoPath, github })
+  if (inside._tag === 'Err' || inside.value)
+    return inside
+  const outsideAuthors = await readPolicy()
+  return outsideAuthors._tag === 'Err' ? outsideAuthors : ok(allowsOutsideAuthor(outsideAuthors.value, item.user?.login))
+}
+
+/** One line for the log and the stored delivery, with the way in. Never contains words by the author. */
+function describeSkip(event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>): string {
+  const login = event._tag === 'TriageIssue' || event._tag === 'ReviewPr' ? event.authored?.user?.login : event.actor
+  const name = String(login ?? 'The author').replace(/[^\w[\] -]/g, '').slice(0, 64)
+  if (event._tag === 'CommentCommand')
+    return `${name} gave a command on #${event.number} and cannot push to the repository. A maintainer can give it.`
+  if (event._tag === 'TriageIssue') {
+    return event.action === 'labeled'
+      ? `${String(event.actor).slice(0, 64)} added pulld:triage to #${event.issueNumber} and cannot push to the repository.`
+      : `${name} opened #${event.issueNumber} from outside the repository. Add the label pulld:triage, or list the login in outsideAuthors.`
+  }
+  return `${name} changed a pull request from outside the repository. Ask for a review in a comment, or list the login in outsideAuthors.`
 }
 
 export async function preparePlane1WebhookJob(options: {
@@ -1329,7 +1346,7 @@ export async function preparePlane1WebhookJob(options: {
   apiUrl?: string
   fetch?: typeof globalThis.fetch
   nowMs?: number
-}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string } | { _tag: 'OutsideAuthor' }, TaskFailure>> {
+}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string } | { _tag: 'OutsideAuthor', reason: string }, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
   const now = options.nowMs ?? Date.now()
@@ -1359,13 +1376,18 @@ export async function preparePlane1WebhookJob(options: {
         apiUrl,
         fetch: fetchFn,
       })
-      const text = files._tag === 'Ok' ? files.value.files[PULLD_CONFIG_FILENAME] : undefined
+      if (files._tag === 'Err')
+        return files
+      const text = files.value.files[PULLD_CONFIG_FILENAME]
+      // A policy that cannot be parsed lets nobody in.
       const policy = text === undefined ? undefined : parseRepoPulldConfigYaml(text)
-      return policy?._tag === 'Ok' ? policy.value.outsideAuthors : undefined
+      return ok(policy?._tag === 'Ok' ? policy.value.outsideAuthors : undefined)
     },
   })
-  if (!invited)
-    return ok({ _tag: 'OutsideAuthor' })
+  if (invited._tag === 'Err')
+    return invited
+  if (!invited.value)
+    return ok({ _tag: 'OutsideAuthor', reason: describeSkip(options.event) })
 
   if (options.event._tag === 'ReviewPr') {
     // 1. Resolve verified PR base/head revisions and live fork status FIRST.

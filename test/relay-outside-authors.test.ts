@@ -9,7 +9,7 @@ const base = 'b'.repeat(40)
 const person = (login: string) => ({ login, type: 'User' })
 
 /** Sends one GitHub delivery through the relay and says whether it would start an agent, and with what. */
-async function delivery(eventName: string, payload: JsonObject, options: { policy?: string, permissions?: Record<string, string> } = {}) {
+async function delivery(eventName: string, payload: JsonObject, options: { policy?: string, permissions?: Record<string, string | number>, policyStatus?: number } = {}) {
   const event = classifyWebhookEvent({ eventName, payload: { repository: { full_name: 'acme/app', default_branch: 'main' }, ...payload } })
   if (event._tag !== 'TriageIssue' && event._tag !== 'CommentCommand' && event._tag !== 'ReviewPr' && event._tag !== 'ReviewCommentReply')
     return undefined
@@ -30,6 +30,8 @@ async function delivery(eventName: string, payload: JsonObject, options: { polic
     },
     fetch: async (input, init) => {
       const { pathname } = new URL(String(input instanceof Request ? input.url : input))
+      if (pathname === '/graphql' && options.policyStatus)
+        return Response.json({}, { status: options.policyStatus })
       if (pathname === '/graphql') {
         const { variables } = JSON.parse(String(init?.body)) as { variables: Record<string, string> }
         const files = Object.entries(variables).flatMap(([key, value]) => key.startsWith('e') && value.endsWith(':.pulld.yaml') && options.policy
@@ -40,8 +42,11 @@ async function delivery(eventName: string, payload: JsonObject, options: { polic
       if (init?.method === 'POST' || init?.method === 'PATCH')
         writes.push(pathname)
       const login = /\/collaborators\/([^/]+)\/permission$/.exec(pathname)?.[1]
-      if (login)
-        return Response.json({ permission: options.permissions?.[login] ?? 'read' })
+      const permission = login ? options.permissions?.[login] ?? 'read' : undefined
+      if (typeof permission === 'number')
+        return Response.json({}, { status: permission })
+      if (permission)
+        return Response.json({ permission })
       if (pathname.endsWith('/pulls/7'))
         return Response.json({ number: 7, state: 'open', changed_files: 0, base: { ref: 'main', sha: base }, head: { sha: head, repo: { full_name: 'stranger/app' } } })
       if (pathname.endsWith('/check-runs'))
@@ -50,8 +55,10 @@ async function delivery(eventName: string, payload: JsonObject, options: { polic
     },
   })
   if (prepared._tag === 'Err')
-    throw new Error(prepared.error.message)
-  return '_tag' in prepared.value ? { skipped: prepared.value._tag, writes } : prepared.value.spec
+    return { retry: prepared.error._tag, writes }
+  if (!('_tag' in prepared.value))
+    return prepared.value.spec
+  return { skipped: prepared.value._tag, writes, ...('reason' in prepared.value ? { reason: prepared.value.reason } : {}) }
 }
 
 function issue(action: string, association: string, extra: JsonObject = {}) {
@@ -77,7 +84,7 @@ function fork(association: string) {
     pull_request: { number: 7, user: person('stranger'), author_association: association, head: { sha: head, repo: { full_name: 'stranger/app' } }, base: { ref: 'main', sha: base, repo: { full_name: 'acme/app' } } },
   }
 }
-const skipped = { skipped: 'OutsideAuthor', writes: [] }
+const skipped = { skipped: 'OutsideAuthor', writes: [], reason: expect.stringContaining('stranger') }
 
 describe('the GitHub App route', () => {
   it.each(['NONE', 'CONTRIBUTOR', 'FIRST_TIMER'])('starts no agent for an author with association %s', async (association) => {
@@ -108,6 +115,21 @@ describe('the GitHub App route', () => {
   it('triages one issue when a maintainer adds pulld:triage', async () => {
     const labeled = issue('labeled', 'NONE', { label: { name: 'pulld:triage' }, sender: person('maintainer') })
     expect(await delivery('issues', labeled, { permissions: { maintainer: 'write' } })).toMatchObject({ trigger: 'issue_opened', trustTier: 'untrusted' })
-    expect(await delivery('issues', labeled, { permissions: { maintainer: 'triage' } })).toEqual(skipped)
+    expect(await delivery('issues', labeled, { permissions: { maintainer: 'triage' } })).toEqual({ ...skipped, reason: 'maintainer added pulld:triage to #7 and cannot push to the repository.' })
+  })
+
+  it('names the login and the way in, and never repeats words by the author', async () => {
+    const seen = await delivery('issues', issue('opened', 'NONE'))
+    expect(seen).toMatchObject({ reason: 'stranger opened #7 from outside the repository. Add the label pulld:triage, or list the login in outsideAuthors.' })
+  })
+
+  it('tries again later when GitHub does not answer, so no maintainer loses a label or a command', async () => {
+    const labeled = issue('labeled', 'NONE', { label: { name: 'pulld:triage' }, sender: person('maintainer') })
+    const retry = { retry: 'Transient', writes: [] }
+    expect(await delivery('issues', labeled, { permissions: { maintainer: 502 } })).toEqual(retry)
+    expect(await delivery('issue_comment', comment('teammate', 'NONE'), { permissions: { teammate: 502 } })).toEqual(retry)
+    expect(await delivery('issues', issue('opened', 'NONE'), { policyStatus: 502 })).toEqual(retry)
+    // GitHub answers 404 for an account that is no collaborator.
+    expect(await delivery('issues', issue('opened', 'NONE'), { permissions: { stranger: 404 } })).toEqual(skipped)
   })
 })

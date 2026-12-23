@@ -1171,7 +1171,8 @@ export class BridgeRelay extends DurableObject<Env> {
         next_retry_at INTEGER,
         delivery_seq INTEGER NOT NULL DEFAULT 0,
         received_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
+        expires_at INTEGER NOT NULL,
+        reason TEXT
       )
     `)
     const webhookDeliveryCols = sql.exec<{ name: string }>('PRAGMA table_info(webhook_deliveries)').toArray()
@@ -1189,6 +1190,8 @@ export class BridgeRelay extends DurableObject<Env> {
       sql.exec('ALTER TABLE webhook_deliveries ADD COLUMN next_retry_at INTEGER')
     if (!webhookDeliveryCols.some(col => col.name === 'delivery_seq'))
       sql.exec('ALTER TABLE webhook_deliveries ADD COLUMN delivery_seq INTEGER NOT NULL DEFAULT 0')
+    if (!webhookDeliveryCols.some(col => col.name === 'reason'))
+      sql.exec('ALTER TABLE webhook_deliveries ADD COLUMN reason TEXT')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS webhook_jobs (
         job_id TEXT PRIMARY KEY,
@@ -5327,9 +5330,10 @@ export class BridgeRelay extends DurableObject<Env> {
     attempt: number
   }): Promise<void> {
     const maxAttempts = 3
-    const markProcessed = (): void => {
+    const markProcessed = (reason: string | null = null): void => {
       this.ctx.storage.sql.exec(
-        'UPDATE webhook_deliveries SET state = \'processed\', payload_json = NULL, next_retry_at = NULL WHERE delivery_id = ?',
+        'UPDATE webhook_deliveries SET state = \'processed\', payload_json = NULL, next_retry_at = NULL, reason = ? WHERE delivery_id = ?',
+        reason,
         options.deliveryId,
       )
     }
@@ -5449,7 +5453,10 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       const preparedValue = prepared.value
       if ('_tag' in preparedValue) {
-        markProcessed()
+        const reason = preparedValue._tag === 'OutsideAuthor' ? preparedValue.reason : null
+        if (reason)
+          console.warn(`[pulld] ${classified.repo}: started nothing. ${reason}`)
+        markProcessed(reason)
         return
       }
 
