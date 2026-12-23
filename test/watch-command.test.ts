@@ -52,7 +52,7 @@ function cli(args: string[], signal?: AbortSignal, deps: CliDeps = {}) {
   const output = { out: '', err: '' }
   const code = runCli(args, {
     cwd: github.root,
-    env: { ...github.env, XDG_STATE_HOME: join(github.root, 'state') },
+    env: { ...github.env, USER: 'ana', XDG_STATE_HOME: join(github.root, 'state') },
     platform: 'linux',
     probeSandbox: () => true,
     drivers: [driver],
