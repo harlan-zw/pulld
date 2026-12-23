@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { describe, expect, it } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { rewordVisibleText } from './fixtures/reworded.ts'
 
 const repository = 'owner/repo'
 const headSha = 'a'.repeat(40)
@@ -25,9 +26,11 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
       baseRef: base.ref,
       reviewedBaseSha: scenario === 'old base' ? mergeSha : base.sha,
       findings: [],
-      changesRequested: scenario === 'blocked',
+      changesRequested: scenario.startsWith('blocked'),
     }),
   }
+  if (scenario.endsWith('new words'))
+    comment.body = rewordVisibleText(comment.body)
   const response = await runActionFromEnv({
     INPUT_REFRESH_REVIEW_LABEL: 'true',
     INPUT_APP_ID: scenario === 'default publisher' ? '' : '88',
@@ -120,6 +123,8 @@ describe('review label refresh after CI', () => {
     ['missing association', 'pulld:blocked', 'pulld:ready'],
     ['merge failed', 'pulld:ready', 'pulld:blocked'],
     ['blocked', 'pulld:needs-review', 'pulld:blocked'],
+    ['ready, new words', 'pulld:needs-review', 'pulld:ready'],
+    ['blocked, new words', 'pulld:needs-review', 'pulld:blocked'],
     ['pending', 'pulld:ready', 'pulld:needs-review'],
   ] as const)('uses live evidence once for %s', async (scenario, old, expected) => {
     const { response, writes, labels, reads } = await refresh(scenario, old)

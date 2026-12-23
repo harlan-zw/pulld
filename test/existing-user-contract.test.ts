@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import { reviewForRevision } from '../src/action/review-status.ts'
-import { isBlockingReviewHeadline } from '../src/action/router.ts'
+import { blocksMerge } from '../src/core/result.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
 import { collectGitHubOutcomeRecords } from '../src/index.ts'
 import {
@@ -15,6 +15,7 @@ import {
   extractReviewedBaseSha,
   extractReviewedSha,
   extractStatusHeadline,
+  readReviewResult,
 } from '../src/review-format.ts'
 import workflowNames from './fixtures/workflow-names.json' with { type: 'json' }
 
@@ -62,7 +63,7 @@ describe('review comments that older releases wrote', () => {
   it.each(savedReviews)('$file keeps its meaning', async ({ file, headline, review, outcome }) => {
     const body = readSavedReview(file)
     expect(extractStatusHeadline(body)).toBe(headline)
-    expect(isBlockingReviewHeadline(headline)).toBe(review === 'Blocked')
+    expect(blocksMerge(readReviewResult(body))).toBe(review === 'Blocked')
 
     const headSha = extractReviewedSha(body)
     const revision = { headSha: headSha ?? '', baseSha: extractReviewedBaseSha(body) ?? '', base: extractReviewedBaseRef(body) ?? '' }

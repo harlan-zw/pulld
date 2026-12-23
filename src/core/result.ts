@@ -1,0 +1,178 @@
+import { Buffer } from 'node:buffer'
+
+/**
+ * The result of a review, stored out of sight in our own comment.
+ * People read the visible words. Code reads this, so the words can change.
+ */
+export interface ReviewResult {
+  result: ReviewResultName
+  /** Why a person must look, when the result is `review` or `delicate`. */
+  flag?: string
+  value?: number
+  risk?: 'Contained' | 'Reviewable' | 'Sensitive'
+  riskReasons?: string[]
+  /** The run that writes this comment now. */
+  runUrl?: string
+  problems: StoredProblem[]
+  /** Problems left out to fit GitHub's size limit. */
+  omitted?: number
+  /** The last finished review, kept while the comment shows a later run. */
+  previous?: ReviewResult
+}
+
+export interface StoredProblem {
+  /** Fingerprint from the first time we raised it. It never changes, even when the wording does. */
+  id: string
+  blocking: boolean
+  summary: string
+  path?: string
+  line?: number
+  fix?: string
+  state: 'open' | 'fixed'
+}
+
+/** The words that releases before the marker showed. They are the only record in an old comment. */
+const WORDS = {
+  'Ready': 'ready',
+  'Review': 'review',
+  'Delicate': 'delicate',
+  'Blocked': 'blocked',
+  'Changes needed': 'blocked',
+  'Dismissal recommended': 'dismiss',
+  'Reviewing': 'reviewing',
+  'Waiting': 'waiting',
+  'Deferred': 'deferred',
+  'Skipped': 'skipped',
+  'Error': 'error',
+  'Review incomplete': 'incomplete',
+  'Security pass incomplete': 'incomplete',
+} as const
+
+export type ReviewResultName = typeof WORDS[keyof typeof WORDS]
+
+const NAMES: ReadonlySet<unknown> = new Set(Object.values(WORDS))
+const FINISHED: ReadonlySet<ReviewResultName> = new Set(['ready', 'review', 'delicate', 'blocked', 'dismiss'])
+const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensitive'])
+/** Room for the marker beside the visible text, in encoded characters. */
+const MAX_MARKER_CHARS = 16_000
+
+export function isFinished(review: ReviewResult): boolean {
+  return FINISHED.has(review.result)
+}
+
+export function blocksMerge(review: ReviewResult | undefined): boolean {
+  return review?.result === 'blocked' || review?.result === 'dismiss'
+}
+
+// Plain base64 has no hyphen. A double hyphen can end an HTML comment.
+function encode(name: string, value: unknown): string {
+  return `<!-- pulld:${name}:v1:${Buffer.from(JSON.stringify(value), 'utf8').toString('base64')} -->`
+}
+
+/** Only the lines above the visible text count. Nothing below them can pretend to be a result. */
+function decode(name: string, body: string): Record<string, unknown> | undefined {
+  for (const line of body.trimStart().split(/\r?\n/)) {
+    if (!/^<!-- pulld:[^>]+ -->$/.test(line.trim()))
+      return
+    const payload = new RegExp(`^<!-- pulld:${name}:v1:([a-z\\d+/]+=*) -->$`, 'i').exec(line.trim())?.[1]
+    if (!payload)
+      continue
+    try {
+      const value: unknown = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'))
+      return isRecord(value) ? value : undefined
+    }
+    catch {
+      // A damaged marker is the same as no marker. The caller reads the visible words instead.
+      return
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseProblem(value: unknown): StoredProblem | undefined {
+  if (!isRecord(value) || typeof value.id !== 'string' || !/^[a-f\d]{64}$/.test(value.id) || typeof value.summary !== 'string' || !value.summary)
+    return
+  return {
+    id: value.id,
+    blocking: value.blocking === true,
+    summary: value.summary,
+    ...(typeof value.path === 'string' ? { path: value.path } : {}),
+    ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
+    ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
+    state: value.state === 'fixed' ? 'fixed' : 'open',
+  }
+}
+
+function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
+  if (!NAMES.has(value.result))
+    return
+  const previous = isRecord(value.previous) ? parseResult({ ...value.previous, previous: undefined }) : undefined
+  return {
+    result: value.result as ReviewResultName,
+    ...(typeof value.flag === 'string' ? { flag: value.flag } : {}),
+    ...(Number.isSafeInteger(value.value) ? { value: value.value as number } : {}),
+    ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),
+    ...(Array.isArray(value.riskReasons) ? { riskReasons: value.riskReasons.filter(reason => typeof reason === 'string') } : {}),
+    ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
+    problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
+    ...(Number.isSafeInteger(value.omitted) ? { omitted: value.omitted as number } : {}),
+    ...(previous ? { previous } : {}),
+  }
+}
+
+export function readResultMarker(body: string): ReviewResult | undefined {
+  const stored = decode('result', body)
+  return stored && parseResult(stored)
+}
+
+/** One inline comment about one problem carries that problem. */
+export function readProblemMarker(body: string): StoredProblem | undefined {
+  return parseProblem(decode('problem', body))
+}
+
+export function formatProblemMarker(problem: StoredProblem): string {
+  return encode('problem', problem)
+}
+
+function withProblems(review: ReviewResult, change: (problems: StoredProblem[]) => StoredProblem[]): ReviewResult {
+  const problems = change(review.problems)
+  const omitted = (review.omitted ?? 0) + review.problems.length - problems.length
+  return {
+    ...review,
+    problems,
+    ...(omitted > 0 ? { omitted } : {}),
+    ...(review.previous ? { previous: withProblems(review.previous, change) } : {}),
+  }
+}
+
+/** Drops the suggested fixes first, then the last problems, until the marker fits. */
+export function formatResultMarker(review: ReviewResult): string {
+  let fitted = review
+  let marker = encode('result', fitted)
+  if (marker.length > MAX_MARKER_CHARS) {
+    fitted = withProblems(fitted, problems => problems.map(({ fix: _fix, ...problem }) => problem))
+    marker = encode('result', fitted)
+  }
+  while (marker.length > MAX_MARKER_CHARS && (fitted.problems.length > 0 || fitted.previous?.problems.length)) {
+    fitted = withProblems(fitted, problems => problems.slice(0, -1))
+    marker = encode('result', fitted)
+  }
+  return marker
+}
+
+/** What a visible result line meant before the marker. */
+export function resultFromWords(headline: string | undefined): ReviewResult | undefined {
+  if (!headline)
+    return
+  const word = headline.split(' · ')[0]!
+  // A running review puts the commit right after the word.
+  const result = Object.hasOwn(WORDS, word) ? WORDS[word as keyof typeof WORDS] : /^Reviewing\b/.test(word) ? 'reviewing' : undefined
+  if (!result)
+    return
+  // The score is the last field.
+  const value = / · V(100|[1-9]?\d)$/.exec(headline)?.[1]
+  return { result, ...(value ? { value: Number(value) } : {}), problems: [] }
+}

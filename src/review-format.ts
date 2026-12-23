@@ -1,3 +1,4 @@
+import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
 import type {
@@ -10,6 +11,7 @@ import type {
   SafeOutputProposal,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
+import { formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
 import {
@@ -71,6 +73,7 @@ const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
 const LEADING_PULLD_MARKER_REGEX = /^<!--\s*pulld:[^>]+-->$/
 const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
 const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
+export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
 const SECTION_OVERHEAD = 400
@@ -330,6 +333,9 @@ export function findingLocation(
 
 /** Extracts numbered blocking finding summaries from a prior canonical overview comment. */
 export function extractBlockingSummaries(overviewBody: string): string[] {
+  const stored = readResultMarker(overviewBody)
+  if (stored)
+    return stored.problems.filter(problem => problem.blocking && problem.state === 'open').map(problem => problem.summary)
   const summaries: string[] = []
   for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
     const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/.exec(line)
@@ -531,6 +537,7 @@ export function extractDismissedFingerprints(bodies: readonly string[]): Set<str
 export function extractFindingSummaryByFingerprint(
   overviewBody: string,
   fingerprint: string,
+  repository?: string,
 ): { summary: string, location?: string, fix?: string } | null {
   const targetFp = fingerprint.trim().toLowerCase()
   if (!targetFp || !/^[\w.-]{1,128}$/.test(targetFp))
@@ -555,7 +562,18 @@ export function extractFindingSummaryByFingerprint(
   }
   if (markerIdx === -1)
     return null
+  const visible = readVisibleFinding(lines, markerIdx)
+  if (visible)
+    return visible
+  const stored = readResultMarker(overviewBody)?.problems.find(problem => problem.id === targetFp)
+  if (!stored)
+    return null
+  const location = findingLocation(repository, extractReviewedSha(overviewBody), stored.path, stored.line)
+  return { summary: stored.summary, ...(location ? { location } : {}), ...(stored.fix ? { fix: stored.fix } : {}) }
+}
 
+/** Reads the finding above its checkbox, as releases up to 0.27 wrote it. */
+function readVisibleFinding(lines: readonly string[], markerIdx: number): { summary: string, location?: string, fix?: string } | null {
   let detailLine: string | undefined
   for (let i = markerIdx - 1; i >= 0; i--) {
     const line = lines[i]!
@@ -655,6 +673,24 @@ export function extractStatusHeadline(overviewBody: string): string | undefined 
     return plain.length > 0 ? plain : undefined
   }
   return undefined
+}
+
+/** The stored result, or what the visible words meant when an older release wrote the comment. */
+export function readReviewResult(overviewBody: string): ReviewResult | undefined {
+  const stored = readResultMarker(overviewBody)
+  if (stored)
+    return stored
+  const review = resultFromWords(extractStatusHeadline(overviewBody))
+  if (!review || isFinished(review))
+    return review
+  const previous = resultFromWords(PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim())
+  return previous && isFinished(previous) ? { ...review, previous } : review
+}
+
+/** The last review that reached a result. A new run keeps it until it has its own. */
+export function readFinishedReview(overviewBody: string): ReviewResult | undefined {
+  const review = readReviewResult(overviewBody)
+  return review && isFinished(review) ? review : review?.previous
 }
 
 /** Extracts all finding fingerprints embedded in a comment body. */
@@ -1120,8 +1156,8 @@ export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry,
     || !/^[a-f0-9]{40}$/i.test(revision.headSha) || !/^[a-f0-9]{40}$/i.test(revision.baseSha)) {
     return
   }
-  const headline = extractStatusHeadline(body) ?? ''
-  if (!/^(?:Waiting|Deferred|Review incomplete|Security pass incomplete)(?: · |$)/.test(headline))
+  const result = readReviewResult(body)?.result
+  if (result !== 'waiting' && result !== 'deferred' && result !== 'incomplete')
     return
   for (const reason of REVIEW_CAPACITY_REASONS) {
     const retry = { ...revision, reason }
@@ -1135,6 +1171,8 @@ type WorkingReviewComment = AttributionFooterOptions & {
   lastReviewedSha?: string
   repairLineage?: RepairLineageState
   previousHeadline?: string
+  /** The last finished review. It stays in the comment until this run has its own result. */
+  previousReview?: ReviewResult
   runUrl?: string
   policyUrl?: string
 } & ({ headSha: string, repository?: string } | { statusText: string, retry?: ReviewRetry })
@@ -1149,11 +1187,13 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
         ['⚪ **Reviewing**', commitLink(input.repository, input.headSha)].filter(Boolean).join(' '),
         ...(runUrl ? [`[view run](${runUrl})`] : []),
       ].join(' · ')
+  const current = resultFromWords(extractStatusHeadline(headline))
   return [
     formatOverviewMarker(input.prNumber),
     ...('retry' in input && input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    ...(current ? [formatResultMarker({ ...current, ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) })] : []),
     headline,
     ...(previous ? ['', `<sub>Previous: ${previous}</sub>`] : []),
     '',
@@ -1264,6 +1304,14 @@ export function canonicalReview(input: CanonicalReviewInput) {
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
     ...(input.observeShadow ? [formatObserveShadowMarker(input.observeShadow)] : []),
+    formatResultMarker({
+      result: verdict,
+      ...(riskLabel && (verdict === 'review' || verdict === 'delicate') ? { flag: riskLabel } : {}),
+      ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
+      ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
+      ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
+      problems: [...blocking, ...listedFollowUps].map(storedProblem),
+    }),
   ]
 
   const previousLines = (input.previousFixedSummaries ?? [])
@@ -1348,6 +1396,20 @@ export function canonicalReview(input: CanonicalReviewInput) {
   return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
 }
 
+function storedProblem(finding: ReviewFindingProposal): StoredProblem {
+  const fix = finding.fix ? cleanFindingAction(finding.fix) : ''
+  return {
+    id: findingFingerprint(finding),
+    blocking: isBlockingFinding(finding),
+    summary: cleanFindingSummary(finding.summary),
+    ...(finding.path ? { path: finding.path } : {}),
+    // A line on the base side does not exist in the reviewed commit.
+    ...(finding.line !== undefined && finding.side !== 'LEFT' ? { line: finding.line } : {}),
+    ...(fix ? { fix } : {}),
+    state: 'open',
+  }
+}
+
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
 export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const commitRef = commitLink(input.repository, input.headSha)
@@ -1366,12 +1428,16 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
       : input.event === 'APPROVE'
         ? statusLine('ready', 'Ready', commitRef || undefined)
         : statusLine('work', 'Review', commitRef || undefined)
+  const result = input.event === 'REQUEST_CHANGES'
+    ? 'blocked'
+    : input.riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    formatResultMarker({ result, ...(riskLabel ? { flag: riskLabel } : {}), problems: [] }),
   ]
 
   const footer = formatSummaryFooter(input)
@@ -1439,6 +1505,7 @@ export function renderInlineFindingComment(
   const lines: string[] = [
     formatFindingMarker(fingerprint),
     ...(options.headSha && options.headSha.trim().length > 0 ? [formatReviewedShaMarker(options.headSha.trim())] : []),
+    formatProblemMarker(storedProblem(finding)),
     statusLine(blocking ? 'act' : 'work', summary, detail),
     '',
     proof,
@@ -1461,6 +1528,15 @@ export function renderInlineFindingComment(
   return lines.join('\n')
 }
 
+/** True when we already wrote on this inline comment that its problem is fixed. */
+export function isFixedThread(body: string): boolean {
+  const stored = readProblemMarker(body)
+  if (stored)
+    return stored.state === 'fixed'
+  const visible = body.split(/\r?\n/).map(line => line.trim()).find(line => line !== '' && !LEADING_PULLD_MARKER_REGEX.test(line))
+  return visible !== undefined && RESOLVED_HEADER_LINE_REGEX.test(visible)
+}
+
 /** Header line added when a finding thread is resolved in a commit. */
 export function renderResolvedFindingHeader(repository: string | undefined, commitSha: string): string {
   return statusLine('ready', `Fixed in ${commitLink(repository, commitSha)}`)
@@ -1473,8 +1549,9 @@ export function renderResolvedThreadBody(existingBody: string, commitSha: string
 
   const leadingMarkers: string[] = []
   let idx = 0
+  const stored = readProblemMarker(existingBody)
   while (idx < rawLines.length && LEADING_PULLD_MARKER_REGEX.test(rawLines[idx]!.trim())) {
-    leadingMarkers.push(rawLines[idx]!)
+    leadingMarkers.push(stored && rawLines[idx]!.includes('pulld:problem:') ? formatProblemMarker({ ...stored, state: 'fixed' }) : rawLines[idx]!)
     idx++
   }
 
