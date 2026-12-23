@@ -325,6 +325,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(progress(session)).toMatchObject({ _tag: 'Waiting' })
     expect(session.state.pause).toMatchObject({ kind: 'limit', reason: 'Claude reached its usage limit.' })
     expect(session.state.pause!.until).toBeGreaterThanOrEqual(resetsAt)
+    expect(session.log.filter(line => line === '#2 bb Waiting' || line === '#1 aa Waiting')).toHaveLength(2)
     // The limit used no review, so it does not count.
     expect(session.state.today.started).toBe(0)
 

@@ -98,6 +98,13 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     onEvent?.({ _tag: 'PullRequest', pullRequest })
   }
 
+  /** Puts an entry back in line. It sends no event, because nothing new happened to the pull request. */
+  const requeue = (entry: WatchedPullRequest, now: number): void => {
+    entry.attempts--
+    entry.progress = { _tag: 'Waiting', pushedAt: now - QUIET_MS }
+    save(state)
+  }
+
   /** When this pull request may start its next step, or undefined when nothing is left to do. */
   const dueAt = ({ progress }: WatchedPullRequest): number | undefined => {
     if (progress._tag === 'Waiting')
@@ -180,7 +187,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     const now = Date.now()
     if (failure._tag === 'Capacity' || failure._tag === 'Authorization') {
       // Nothing is wrong with this pull request, so it keeps its attempts and its place for today.
-      entry.attempts--
+      requeue(entry, now)
       state.today.started = Math.max(0, state.today.started - 1)
       const resetsAt = Date.parse(failure.retryAt ?? '')
       if (failure._tag === 'Authorization')
@@ -189,7 +196,6 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         pause({ kind: 'limit', reason: failure.message, until: resetsAt + RESET_MARGIN_MS })
       else
         pause({ kind: 'limitWithoutReset', reason: failure.message, until: now + LIMIT_WITHOUT_RESET_MS })
-      move(entry, { _tag: 'Waiting', pushedAt: now - QUIET_MS })
       return
     }
     if (failure._tag === 'ContentPolicy' || entry.attempts >= MAX_ATTEMPTS)
@@ -211,10 +217,8 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       const answer = await steps.review(request).catch(toFailure)
       if (request.signal.aborted) {
         // A new commit or a closed pull request already moved this entry on. A stop did not.
-        if (entry.headSha === request.headSha && entry.progress._tag === 'Reviewing') {
-          entry.attempts--
-          move(entry, { _tag: 'Waiting', pushedAt: Date.now() - QUIET_MS })
-        }
+        if (entry.headSha === request.headSha && entry.progress._tag === 'Reviewing')
+          requeue(entry, Date.now())
         return
       }
       if (answer._tag === 'Err')
