@@ -5,6 +5,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
@@ -284,12 +285,12 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...sanitizeOpenCodeEnv(baseEnv),
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
       OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
-    }
+    })
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
