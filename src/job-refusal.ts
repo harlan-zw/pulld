@@ -4,19 +4,28 @@ import type { JobSpec, TrustTier } from './protocol.ts'
 const START = 'This daemon cannot '
 const ENABLE = 'Enable Claude Code, OpenCode or a local model on the daemon.'
 
+/** What to change so that the daemon can choose the program. A model picks its own program, so it counts too. */
+export function chooseAnotherProgram({ backend, model }: Pick<JobSpec, 'backend' | 'model'>): string {
+  const place = 'in the workflow and in .pulld.yaml.'
+  if (!model?.trim())
+    return `Set "agent: auto" ${place}`
+  return `Remove the model "${model.trim()}"${backend === 'auto' ? '' : ' and set "agent: auto"'} ${place}`
+}
+
 /** The sentences for one job. `agentTier` is the trust in the agent, not in the change. */
 export function createRefusals(job: JobSpec, agentTier: TrustTier): {
   codex: () => string
   program: (name: string, inOuterSandbox: boolean) => string
-  model: (model: string, program: string) => string
+  model: (program: string) => string
   all: () => string
 } {
   const isReview = job.trigger === 'pr_review' || job.allowedOutputs.includes('post_review')
+  const next = chooseAnotherProgram(job)
   const work = agentTier === 'trusted' ? 'trusted jobs' : isReview ? 'reviews' : 'answers'
   return {
-    codex: () => `${START}use Codex for ${work}, because Codex always has a shell. Set "agent: auto" in the workflow. ${ENABLE}`,
-    program: (name, inOuterSandbox) => `${START}use ${name} for ${work}${inOuterSandbox ? ' with PULLD_OUTER_SANDBOX=1' : ''}. Set "agent: auto" in the workflow.`,
-    model: (model, program) => `${START}use the model "${model}" for ${work}, because it runs in ${program}. Remove the model from the workflow, or name one of another program.`,
+    codex: () => `${START}use Codex for ${work}, because Codex always has a shell. ${next} ${ENABLE}`,
+    program: (name, inOuterSandbox) => `${START}use ${name} for ${work}${inOuterSandbox ? ' with PULLD_OUTER_SANDBOX=1' : ''}. ${next}`,
+    model: program => `${START}use this model for ${work}, because it runs in ${program}. ${next}`,
     all: () => `${START}do ${work} with the programs that are ready. ${ENABLE}`,
   }
 }

@@ -4744,7 +4744,7 @@ describe('pulld action v1', () => {
     // The comment names what helps when no program of the daemon can review. A rerun does not help.
     for (const [registered, events, expected] of [
       [{}, [{ seq: 1, ts: 1, type: 'job.completed', status: 'failed', message: 'This daemon cannot do reviews with the programs that are ready.\nEnable <b>Claude Code</b> on the daemon.' }], '🔴 **Review incomplete** · This daemon cannot do reviews with the programs that are ready. Enable  b Claude Code /b  on the daemon.'],
-      [{ state: 'queued', connectedWorkers: 0, incompatibleWorkers: 1 }, [], '🟠 **Blocked** · No connected daemon can run this job. Set "agent: auto" in the workflow. Enable Claude Code, OpenCode or a local model on a daemon.'],
+      [{ state: 'queued', connectedWorkers: 0, incompatibleWorkers: 1 }, [], '🟠 **Blocked** · No connected daemon can run this job. Set "agent: auto" in the workflow and in .pulld.yaml. Enable Claude Code, OpenCode or a local model on a daemon.'],
     ] as const) {
       patchedComments.length = 0
       const refused = await runAction({

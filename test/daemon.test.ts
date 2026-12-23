@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
+import { createRefusals } from '../src/job-refusal.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
 
@@ -2608,6 +2609,17 @@ describe('startPulldDaemon', () => {
       await handle.stop()
       await rm(rules, { recursive: true, force: true })
     }
+  })
+
+  it.each([
+    ['codex', undefined, 'Set "agent: auto" in the workflow and in .pulld.yaml.'],
+    ['codex', 'gpt-5.5', 'Remove the model "gpt-5.5" and set "agent: auto" in the workflow and in .pulld.yaml.'],
+    ['auto', 'gpt-5.5', 'Remove the model "gpt-5.5" in the workflow and in .pulld.yaml.'],
+  ] as const)('says what to change when a repository asks for Codex (%s, %s)', (backend, model, step) => {
+    const job = makeJob({ backend, ...(model ? { model } : {}), allowedOutputs: ['post_review'] })
+    const refusals = createRefusals(job, 'untrusted')
+    for (const sentence of [refusals.codex(), refusals.program('codex', false), refusals.model('codex')])
+      expect(sentence).toContain(step)
   })
 
   it.each([
