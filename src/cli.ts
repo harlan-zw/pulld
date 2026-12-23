@@ -31,7 +31,6 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { parseToolSecretsInput, runActionFromEnv } from './action.ts'
 import {
   filterVisibleDriverStatuses,
@@ -78,6 +77,7 @@ import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { findNextStep, formatNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
+import { readPackageVersion } from './package-version.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
@@ -412,27 +412,6 @@ function toWsBase(relayUrl: string): string {
     .replace(/^https:\/\//i, 'wss://')
     .replace(/^http:\/\//i, 'ws://')
     .replace(/\/+$/, '')
-}
-
-async function readPackageVersion(): Promise<string> {
-  const candidates = [
-    resolve(dirname(fileURLToPath(import.meta.url)), '../package.json'),
-    resolve(dirname(fileURLToPath(import.meta.url)), '../../package.json'),
-  ]
-  for (const candidate of candidates) {
-    const raw = await readFile(candidate, 'utf8').catch(() => '')
-    if (!raw)
-      continue
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      if (isPlainObject(parsed) && typeof parsed.version === 'string')
-        return parsed.version
-    }
-    catch {
-      // Try next candidate package.json.
-    }
-  }
-  return '0.0.0'
 }
 
 function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
