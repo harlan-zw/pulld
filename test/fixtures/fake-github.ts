@@ -119,6 +119,8 @@ if (args.includes('--allow-escape-sequences') && !(patch && answer.includes('\\u
   process.stderr.write('unknown flag: --allow-escape-sequences\\n')
   process.exit(1)
 }
+if (args.includes('--include'))
+  process.stdout.write('HTTP/2.0 200 OK\\nDate: ' + new Date().toUTCString() + '\\r\\n\\r\\n')
 process.stdout.write(patch ? answer : JSON.stringify(answer))
 `
 
@@ -200,6 +202,7 @@ export async function fakeGitHub(base: Files, change: Files) {
       base: { ref: 'main', sha: baseSha, repo: { full_name: 'acme/app', private: false } },
       head: { ref: 'feature', sha, repo: { full_name: 'acme/app' } },
     }
+    state.api['repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1'] = [state.api['repos/acme/app/pulls/7']]
     state.api[compare] = { files: names.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) }
     state.diff[compare] = `${git(author, 'diff', baseSha, sha)}\n`
     state.api['repos/acme/app/rules/branches/main?per_page=100'] = [{

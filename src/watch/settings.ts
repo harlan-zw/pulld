@@ -11,6 +11,7 @@ export interface WatchSettings {
 }
 
 export const DEFAULT_DAILY_LIMIT = 20
+export const MAX_REPOSITORIES = 20
 
 export interface WatchPaths { settings: string, state: string, socket: string }
 

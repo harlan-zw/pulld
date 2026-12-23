@@ -1,0 +1,233 @@
+import type { CliDeps } from '../src/cli.ts'
+import type { AgentDriver } from '../src/drivers/types.ts'
+import type { TaskFailure } from '../src/types.ts'
+import type { FakeGitHub } from './fixtures/fake-github.ts'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { parseCliArguments } from '../src/cli-arguments.ts'
+import { runCli } from '../src/cli.ts'
+import { err, ok } from '../src/types.ts'
+import { parseWatchArguments } from '../src/watch/arguments.ts'
+import { fakeGitHub } from './fixtures/fake-github.ts'
+
+let github: FakeGitHub
+let reviews: number
+let failure: TaskFailure | undefined
+const running: { stop: () => Promise<number> }[] = []
+
+/** GitHub reports the last push as an hour old, so the quiet wait is over. */
+async function pushedAnHourAgo(author: { id: number, login: string, type: string } = { id: 1, login: 'octo', type: 'User' }) {
+  Object.assign(github.state.api['repos/acme/app/pulls/7'] as object, { updated_at: new Date(Date.now() - 3_600_000).toISOString(), html_url: 'https://github.com/acme/app/pull/7', user: author })
+  github.state.api.user = { id: 1 }
+  await github.save()
+}
+
+beforeEach(async () => {
+  github = await fakeGitHub({ 'src/a.ts': 'export const a = 1\n' }, { 'src/a.ts': 'export const a = 2\n', 'test/a.test.ts': 'export {}\n' })
+  reviews = 0
+  failure = undefined
+  await pushedAnHourAgo()
+})
+afterEach(async () => {
+  for (const session of running.splice(0))
+    await session.stop()
+  await github.remove()
+})
+
+const driver: AgentDriver = {
+  id: 'claude',
+  probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+  run: async ({ job }) => {
+    reviews++
+    if (failure)
+      return err(failure)
+    return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: job.repo.prNumber!, event: 'APPROVE', body: 'Checked the value.', comments: [], worth: 4, value: 80, visionFit: 'Aligned', scopeFit: 'Focused', findings: [] }] })
+  },
+  resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+}
+
+function cli(args: string[], signal?: AbortSignal, deps: CliDeps = {}) {
+  const output = { out: '', err: '' }
+  const code = runCli(args, {
+    cwd: github.root,
+    env: { ...github.env, XDG_STATE_HOME: join(github.root, 'state') },
+    platform: 'linux',
+    probeSandbox: () => true,
+    drivers: [driver],
+    ...(signal ? { signal } : {}),
+    ...deps,
+    stdout: (text) => { output.out += text },
+    stderr: (text) => { output.err += text },
+  })
+  return { output, code }
+}
+
+function watch(...args: string[]) {
+  const controller = new AbortController()
+  const session = cli(['watch', ...args], controller.signal)
+  const stop = async () => {
+    controller.abort()
+    return session.code
+  }
+  running.push({ stop })
+  return { ...session, stop }
+}
+
+const until = (check: () => unknown) => vi.waitFor(() => expect(check()).toBeTruthy(), { timeout: 10_000, interval: 20 })
+
+describe('pulldemon watch', () => {
+  it('reviews your open pull request and posts one comment', async () => {
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('issuecomment'))
+    expect(session.output.out).toContain('Watching acme/app for your pull requests.')
+    expect(session.output.out).toMatch(/\d\d:\d\d {2}GitHub answers\. You have 1 open pull request here\.\n/)
+    expect(session.output.out).toMatch(/acme\/app #7 {2}Found commit [0-9a-f]{7}\. Its review is in line\.\n/)
+    expect(session.output.out).toMatch(/acme\/app #7 {2}Reviewing [0-9a-f]{7}\.\n/)
+    expect(session.output.out).toMatch(/acme\/app #7 {2}No problems found\. https:\/\/github\.com\/acme\/app\/pull\/7#issuecomment-/)
+    expect(await github.comments()).toHaveLength(1)
+
+    const { output, code } = cli(['status'])
+    expect(await code).toBe(0)
+    expect(output.out).toMatch(/^Watching acme\/app\. Last check: just now\.\n\n {2}acme\/app #7 {2}feat: change\n {4}No problems found, just now\.\n\nReviews today: 1 of 20\.\nAutomatic reviews use Claude, .*\n$/)
+
+    expect(await session.stop()).toBe(0)
+    expect(session.output.out).toContain('Stopped. New commits wait until you start Pulldemon again.')
+    const off = cli(['status'])
+    expect(await off.code).toBe(0)
+    expect(off.output.out).toContain('Pulldemon is not running on this machine. New commits wait.')
+  })
+
+  it('catches up after a restart, with the same settings and the same comment', async () => {
+    const first = watch('acme/app', '--daily-limit', '5')
+    await until(() => first.output.out.includes('issuecomment'))
+    await first.stop()
+
+    await github.openPullRequest(await github.commit({ 'src/a.ts': 'export const a = 3\n' }, 'feat: next'))
+    github.git(github.author, 'push', '-q', github.server, 'feature')
+    github.state.comments = await github.comments()
+    await pushedAnHourAgo()
+
+    const second = watch()
+    await until(() => second.output.out.includes('issuecomment'))
+    expect(second.output.out).toContain('At most 5 reviews a day.')
+    expect(reviews).toBe(2)
+    const comments = await github.comments()
+    expect(comments).toHaveLength(1)
+    await second.stop()
+
+    const third = watch()
+    await until(() => third.output.out.includes('GitHub answers.'))
+    await third.stop()
+    expect(reviews).toBe(2)
+  })
+
+  it('posts nothing at a plan limit, and says until when it waits', async () => {
+    failure = { _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', retryAt: new Date(Date.now() + 3_600_000).toISOString() }
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('Reviews go on at'))
+    expect(await github.comments()).toHaveLength(0)
+    const { output, code } = cli(['status'])
+    await code
+    expect(output.out).toMatch(/Paused until (?:\d+ \w+ at )?\d\d:\d\d\. Claude reached its usage limit\.\n/)
+    expect(output.out).toMatch(/ {4}Waiting until (?:\d+ \w+ at )?\d\d:\d\d\. Claude reached its usage limit\.\n/)
+    expect(output.out).toContain('Reviews today: 0 of 20.')
+  })
+
+  it('stops within a second while GitHub hangs', async () => {
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('issuecomment'))
+    await session.stop()
+    // This `gh` accepts the question and never answers.
+    await writeFile(join(github.root, 'bin', 'gh'), '#!/bin/sh\nexec sleep 60\n')
+    const hanging = watch()
+    await until(() => hanging.output.out.includes('Watching'))
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const start = Date.now()
+    expect(await hanging.stop()).toBe(0)
+    expect(Date.now() - start).toBeLessThan(1000)
+  })
+
+  it('leaves the pull request of another person alone', async () => {
+    await pushedAnHourAgo({ id: 2, login: 'ben', type: 'User' })
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('no open pull requests'))
+    await session.stop()
+    expect(reviews).toBe(0)
+    expect(await github.comments()).toHaveLength(0)
+  })
+
+  it('refuses a second watcher on the same machine', async () => {
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('GitHub answers.'))
+    const second = cli(['watch', 'acme/app'])
+    expect(await second.code).toBe(1)
+    expect(second.output.err).toBe('Pulldemon already watches on this machine. See it with: npx pulldemon status\n')
+  })
+
+  it('starts again with a clear note when the saved progress is damaged', async () => {
+    const first = watch('acme/app')
+    await until(() => first.output.out.includes('issuecomment'))
+    await first.stop()
+    const path = join(github.root, 'state', 'pulld', 'watch.json')
+    await writeFile(path, '{"version":')
+    const second = watch()
+    await until(() => second.output.out.includes('GitHub answers.'))
+    expect(second.output.out).toContain(`The saved progress was damaged, so Pulldemon starts again. The old file is ${path}.damaged`)
+    expect(await readFile(`${path}.damaged`, 'utf8')).toBe('{"version":')
+  })
+
+  it('refuses at setup when no AI is ready, and waits with the reason on a later start', async () => {
+    const notReady: AgentDriver = { ...driver, probe: async () => ({ kind: 'claude', id: 'claude', ready: false, detail: 'Claude Code is not signed in.' }) }
+    const setup = cli(['watch', 'acme/app'], undefined, { drivers: [notReady] })
+    expect(await setup.code).toBe(1)
+    // A person at a terminal gets the exact steps, on lines of their own.
+    expect(setup.output.err).toMatch(/^Can't watch yet\. [^\n]+\n\n[^\n]+:\n\n? {2}/)
+    const status = cli(['status'])
+    expect(await status.code).toBe(1)
+
+    const first = watch('acme/app')
+    await until(() => first.output.out.includes('GitHub answers.'))
+    await first.stop()
+    const controller = new AbortController()
+    const later = cli(['watch'], controller.signal, { drivers: [notReady] })
+    running.push({ stop: async () => {
+      controller.abort()
+      return later.code
+    } })
+    await until(() => later.output.out.includes('GitHub answers.'))
+    expect(later.output.out).toContain('Pulldemon checks again before each review.')
+  })
+
+  it('asks for a repo when it knows none', async () => {
+    const { output, code } = cli(['watch'])
+    expect(await code).toBe(1)
+    expect(output.err).toBe('Name the repos to watch, for example: npx pulldemon watch owner/repo\n')
+  })
+})
+
+describe('the arguments of watch', () => {
+  it('keeps the meaning of watch <job-id>', () => {
+    const job = ['job-1a2b', '--after-seq', '4', '--relay', 'https://relay.example.dev']
+    expect(parseWatchArguments(job)).toBeUndefined()
+    expect(parseCliArguments(['watch', ...job])).toEqual(ok({ _tag: 'Watch', jobId: 'job-1a2b', afterSeq: 4, relayUrl: 'https://relay.example.dev', json: false }))
+    expect(parseWatchArguments(['--relay', 'https://relay.example.dev'])).toBeUndefined()
+    expect(parseWatchArguments(['--help'])).toBeUndefined()
+  })
+
+  it('reads repos, also from an address, and removes doubles', () => {
+    expect(parseWatchArguments(['acme/app', 'https://github.com/acme/web.git', 'Acme/App', '--daily-limit', '10']))
+      .toEqual(ok({ repositories: ['Acme/App', 'acme/web'], dailyLimit: 10, json: false }))
+    expect(parseWatchArguments([])).toEqual(ok({ repositories: [], json: false }))
+  })
+
+  it.each([
+    [['acme/app', 'web'], '"web" is not a repo name. Write it as owner/repo.'],
+    [['acme/app/x'], '"acme/app/x" is not a repo name. Write it as owner/repo.'],
+    [['acme/app', '--daily-limit', '0'], '--daily-limit must be an integer between 1 and 500.'],
+    [['job-1', '--daily-limit', '3'], '--daily-limit works only when you watch repos, for example: pulldemon watch owner/repo'],
+    [Array.from({ length: 21 }, (_, index) => `acme/app-${index}`), 'Pulldemon can watch 20 repos at most.'],
+  ])('explains a mistake: %s', (args, message) => {
+    expect(parseWatchArguments(args)).toMatchObject({ _tag: 'Err', error: { message } })
+  })
+})
