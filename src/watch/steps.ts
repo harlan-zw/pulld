@@ -78,7 +78,7 @@ export function createReviewSteps({ cwd, exec, checkReady, runReview = runLocalR
     review: async ({ url, signal, baseRef }) => {
       const ready = await checkReady()
       if (ready._tag === 'Err')
-        return err({ _tag: 'Authorization', message: `${ready.error.detail} ${ready.error.remedy}` })
+        return err({ _tag: 'Authorization', message: `${ready.error.detail} ${ready.error.remedy}`, beforeStart: true })
       const answer = await runReview({ target: url, post: false, unattended: true, signal, env: ready.value.env, cwd })
       if (answer._tag === 'Err')
         return err(toOneLine(answer.error))
