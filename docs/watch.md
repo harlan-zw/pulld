@@ -11,7 +11,11 @@ npx pulldemon watch owner/repo owner/other-repo
 ```
 
 It works on public and private repositories. You can name 20.
+Next time, `npx pulldemon watch` uses the same ones.
+
 Reviews arrive while this terminal is open. Press Ctrl+C to stop.
+
+If Pulldemon already reviews this repository through GitHub Actions, turn that off first. Otherwise, two reviewers comment.
 
 ## Keep it on in the background
 
@@ -22,8 +26,10 @@ npm install --global pulldemon
 pulldemon watch owner/repo --install
 ```
 
-It starts again when you log in. This works on Linux, WSL2 and macOS.
+It starts again when you log in. On Linux, it stops when you log out. To keep it on, run `loginctl enable-linger`.
 To see the plan without a change, add `--dry-run`.
+
+The background service needs your Claude login. With only an API key or a local model, keep a terminal open instead.
 
 To turn it off, run this.
 
@@ -46,6 +52,7 @@ npx pulldemon status
 | You opened it | Yes |
 | An agent opened it, and you listed that account | Yes. See [whose pull request is it](review-a-pull-request.md#whose-pull-request-is-it) |
 | Another person opened it | No |
+| It comes from a fork | No |
 | It is a draft | No. Mark it ready to get a review |
 
 ## What happens when
@@ -59,6 +66,10 @@ npx pulldemon status
 | A review fails | Tries three times. Then `status` names the reason |
 | It has done 20 reviews today | Goes on tomorrow |
 
-To change the daily limit, add `--daily-limit 40`.
+To change the daily limit, add `--daily-limit 40`. A review never blocks a merge.
+
+## Which AI it uses
+
+Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.
 
 Your machine must be on. For reviews at any hour, use [a machine that stays on](always-on-machine.md).
