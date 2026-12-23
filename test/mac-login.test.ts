@@ -140,7 +140,8 @@ describe('the Keychain rule', () => {
     const withLogin = buildSeatbeltProfile({ ...options, keychainLogin: true })
     expect(withLogin).toContain(rule)
     expect(withLogin.slice(withLogin.indexOf('(deny file-write*)'))).not.toContain('Keychains')
-    expect(buildSeatbeltProfile(options)).not.toContain('Keychains')
+    expect(withLogin).toContain('(allow mach-lookup (require-all (process-path "/usr/bin/security") (global-name "com.apple.SecurityServer")))')
+    expect(buildSeatbeltProfile(options)).not.toMatch(/Keychains|SecurityServer/)
   })
 
   it.each([

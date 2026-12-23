@@ -1174,6 +1174,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
       '  (process-path "/usr/bin/security")',
       `  (require-any (subpath "${escapeSeatbeltString(join(resolvedHome, 'Library/Keychains'))}") (subpath "/private/var/db/mds"))`,
       '))',
+      // Keychain files are encrypted. This service opens an item, for the same program only.
+      '(allow mach-lookup (require-all (process-path "/usr/bin/security") (global-name "com.apple.SecurityServer")))',
     )
   }
 
