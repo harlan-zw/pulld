@@ -43,7 +43,7 @@ const installSpec = [
             Review a local change
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Use Node.js 24+, Linux with Bubblewrap, and a compatible agent provider. Macs are not supported yet.
+            Use Node.js 24+, Bubblewrap on Linux, and a compatible agent provider. Nobody has tried a real Claude login on a Mac yet.
             Sandboxed Codex and OpenCode require a local API key. Your provider receives your diff and review context.
             Pulldemon prints results in the terminal by default.
           </p>

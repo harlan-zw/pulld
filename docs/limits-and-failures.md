@@ -8,7 +8,8 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- Macs are not supported yet. On Windows, it needs WSL2.
+- Nobody has tried a real Claude login on a Mac yet. We tested it with a made-up one. If you try it, [tell us](https://github.com/harlan-zw/pulld/issues/new) what `npx pulldemon doctor` says.
+- On Windows, it needs WSL2.
 
 ## Size limits
 
