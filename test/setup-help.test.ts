@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
+import { setTimeout } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runDoctor, runLocalReview } from '../src/index.ts'
 import { checkClaude } from '../src/setup-help.ts'
@@ -68,6 +70,19 @@ describe('why Claude Code is not ready', () => {
     execFileSync('git', ['-C', cwd, 'add', '.pulld.yaml'])
     execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, 'commit', '-qm', 'chore: policy', '.pulld.yaml'])
     expect(await refusal()).not.toContain('too old')
+  })
+
+  it('starts no Claude Code that nobody waits for', async () => {
+    const { home, refusal } = await machine(script('touch "$HOME/started"; echo \'{"loggedIn":true}\''))
+    const driver = {
+      id: 'codex' as const,
+      probe: async () => ({ kind: 'codex' as const, id: 'codex', ready: true }),
+      run: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'done' } }),
+      resume: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'unused' } }),
+    }
+    await refusal({ drivers: [driver] })
+    await setTimeout(300)
+    expect(existsSync(join(home, 'started'))).toBe(false)
   })
 
   it('says so when the program file may not run', async () => {
