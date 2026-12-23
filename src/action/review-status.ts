@@ -1,10 +1,11 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { RequiredContextsRead } from './router.ts'
+import { blocksMerge } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
-import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, extractStatusHeadline } from '../review-format.ts'
-import { computeHeadCiAssessment, isBlockingReviewHeadline } from './router.ts'
+import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, readReviewResult } from '../review-format.ts'
+import { computeHeadCiAssessment } from './router.ts'
 import { fetchHeadCiEvidence, fetchRequiredContexts, inspectBotPrComments } from './state.ts'
 
 interface StatusSource {
@@ -95,17 +96,20 @@ interface Revision {
 }
 
 function workingRun(body: string) {
-  if (!extractStatusHeadline(body)?.startsWith('Reviewing'))
+  const review = readReviewResult(body)
+  if (review?.result !== 'reviewing')
     return
-  const link = /\[view run\]\((https:\/\/[^)\s]+\/actions\/runs\/([1-9]\d*))\)/.exec(body)
-  return link ? { url: link[1], id: link[2] } : undefined
+  // Older releases kept the run only in the visible link.
+  const url = review.runUrl ?? /\[view run\]\((https:\/\/[^)\s]+)\)/.exec(body)?.[1]
+  const run = /^https:\/\/\S+\/actions\/runs\/([1-9]\d*)$/.exec(url ?? '')
+  return run ? { url: run[0], id: run[1] } : undefined
 }
 
 async function readVerdict(source: StatusRequest, revision: Revision, body: string, head: Evidence) {
-  const headline = extractStatusHeadline(body)
-  if (headline?.startsWith('Waiting'))
+  const result = readReviewResult(body)?.result
+  if (result === 'waiting')
     return 'waiting'
-  if (headline?.startsWith('Reviewing')) {
+  if (result === 'reviewing') {
     // A cancelled job can leave its working comment behind. Query only this repository's runs.
     const link = workingRun(body)
     if (!link)
@@ -126,7 +130,7 @@ async function readVerdict(source: StatusRequest, revision: Revision, body: stri
     return run.status === 'in_progress' || run.status === 'queued' ? 'in progress' : 'unverified'
   }
   const verdict = reviewForRevision(body, revision)
-  return isBlockingReviewHeadline(verdict) ? 'Blocked' : verdict
+  return verdict === 'Dismissal recommended' ? 'Blocked' : verdict
 }
 
 export function reviewForRevision(body: string, revision: Pick<Revision, 'headSha' | 'base' | 'baseSha'>) {
@@ -137,12 +141,10 @@ export function reviewForRevision(body: string, revision: Pick<Revision, 'headSh
     return 'incomplete'
   if (headSha !== revision.headSha || base !== revision.base || baseSha !== revision.baseSha)
     return 'stale'
-  const verdict = extractStatusHeadline(body)?.split(' · ')[0]
-  if (verdict === 'Dismissal recommended')
-    return verdict
-  if (isBlockingReviewHeadline(verdict))
-    return 'Blocked'
-  return verdict === 'Ready' || verdict === 'Review' || verdict === 'Delicate' ? verdict : 'incomplete'
+  const review = readReviewResult(body)
+  if (blocksMerge(review))
+    return review?.result === 'dismiss' ? 'Dismissal recommended' : 'Blocked'
+  return review?.result === 'ready' ? 'Ready' : review?.result === 'review' ? 'Review' : review?.result === 'delicate' ? 'Delicate' : 'incomplete'
 }
 
 function nextStep(review: string, ci: CiStatus) {

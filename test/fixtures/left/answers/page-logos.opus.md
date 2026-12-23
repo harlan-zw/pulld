@@ -1,18 +1,18 @@
-<!-- rules: a494b86, model: claude-opus-5-5, reviewer names removed -->
+<!-- rules: ed8ce278f59b, model: claude-opus-5-5 -->
 **7 still there, 2 gone** · [nuxt/ui#7654](https://github.com/nuxt/ui/pull/7654) at `ce281d2`
-The last review read `52672a3`, 1 commit behind the newest.
+The last review read `52672a3`, one commit behind the newest.
 
 **Still there**
-1. `docs/content/docs/1.getting-started/3.migration.md:2411` The guide's title drops the theme's heading font and weight. It still uses a fixed `font-semibold`, with no `font-heading` and no `--ui-font-weight-heading`.
-2. `docs/app/components/theme-studio/view/ThemeStudioViewLanding.vue:219` The Theme Studio heading-weight control doesn't change this title. It still uses a fixed `font-semibold` instead of `--ui-font-weight-heading`.
-3. `src/codemod/migrations/page-logos.ts:17` `::u-page-logos` in Markdown files gets no report. The author declined: no other removal scans Markdown (MDC) content yet.
-4. `src/codemod/migrations/page-logos.ts:62` `import Logos from '#ui/components/PageLogos.vue'` gets no report. The author declined: that import path isn't documented.
-5. `src/codemod/migrations/page-logos.ts:48` `const { UPageLogos } = UI` from a `#components` namespace gets no report. The author declined it as rare.
-6. `src/codemod/migrations/page-logos.ts:67` ``resolveComponent(`UPageLogos`)`` with a template literal gets no report, because `isString` only accepts plain strings. The author declined it as rare.
-7. `src/codemod/migrations/page-logos.ts:65` A static `is="UPageLogos"` on `<component>` gets no report. The author declined it as rare.
+1. `src/codemod/migrations/page-logos.ts:24` The codemod does not report `::u-page-logos` in Markdown files. The author declined this; the file is unchanged.
+2. `src/codemod/migrations/page-logos.ts:71` A static `is="UPageLogos"` on `<component>` is not reported. The author declined this; the file is unchanged.
+3. `src/codemod/migrations/page-logos.ts:63` An import from `#ui/components/PageLogos.vue` is not reported, because the path pattern only matches `@nuxt/ui`. The author declined this.
+4. `src/codemod/migrations/page-logos.ts:55` `const { UPageLogos } = UI` from a `#components` namespace is not reported. The author declined this.
+5. `src/codemod/migrations/page-logos.ts:67` `resolveComponent` with a template literal is not reported, because `isString` only accepts string literals. The author declined this.
+6. `docs/app/components/theme-studio/view/ThemeStudioViewLanding.vue:219` The title ignores the Theme Studio heading weight. It still has a fixed `font-semibold` and no `--ui-font-weight-heading`.
+7. `docs/content/docs/1.getting-started/3.migration.md:2411` The guide's example title loses the theme's heading font and weight. It still lacks `font-heading` and keeps a fixed `font-semibold`.
 
 **Gone**
-- `ThemeStudioViewLanding.vue:219` The title is a paragraph, not a heading. It is now an `h2`.
-- `3.migration.md:2411` The guide's title is a paragraph, not a heading. It is now an `h2`, and the note on line 2430 now says `h2`.
+- `ThemeStudioViewLanding.vue:219` The title was not a heading. It is an `h2` now.
+- `3.migration.md:2411` The guide's title was a `p`. It is an `h2` now, and the note at line 2430 says `h2`.
 
-**Next:** in both docs titles, replace the fixed `font-semibold` with `font-heading` and the `--ui-font-weight-heading` weight. Then ask for a review of `ce281d2`.
+**Next:** add the heading font and the `--ui-font-weight-heading` weight to the logos title, in the guide at `3.migration.md:2411` and on the landing page at `ThemeStudioViewLanding.vue:219`.

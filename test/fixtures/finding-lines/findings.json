@@ -1,0 +1,82 @@
+[
+  {
+    "patch": "go-client.patch",
+    "path": "internal/github/github.go",
+    "citedLine": 46,
+    "sourceLine": 84,
+    "sourceText": "err := c.rest.Get(fmt.Sprintf(\"repos/%s/%s/pulls/%d/commits\", c.owner, c.repo, prNumber), &commits)",
+    "summary": "REST calls are not paginated, so the freshness check can be wrong"
+  },
+  {
+    "patch": "go-client.patch",
+    "path": "internal/github/github.go",
+    "citedLine": 53,
+    "sourceLine": 91,
+    "sourceText": "lastCommitDate := commits[len(commits)-1].Commit.Committer.Date",
+    "summary": "Committer date is an unreliable proxy for the last push time"
+  },
+  {
+    "patch": "agent-hook.patch",
+    "path": "templates/hooks/dev-team-implementer-guard.js",
+    "citedLine": 147,
+    "sourceLine": 103,
+    "sourceText": "hasReviewEvidence = files.some((f) => f.includes(sanitizedBranch) && f.endsWith(\".json\"));",
+    "summary": "Sidecar match is a loose substring check"
+  },
+  {
+    "patch": "event-check-in.patch",
+    "path": "apps/website/app/controllers/events_controller.ts",
+    "citedLine": 106,
+    "sourceLine": 106,
+    "sourceText": "if (!this.eventService.isRegistered(user!, event)) {",
+    "summary": "Missing await on isRegistered bypasses registration check"
+  },
+  {
+    "patch": "event-check-in.patch",
+    "path": "apps/website/inertia/components/events/event_check_in_dialog.tsx",
+    "citedLine": 314,
+    "sourceLine": 22,
+    "sourceText": "const tuyau = useTuyau();",
+    "summary": "Hooks called after conditional early return"
+  },
+  {
+    "patch": "event-check-in.patch",
+    "path": "apps/website/app/controllers/events_controller.ts",
+    "citedLine": 106,
+    "sourceLine": 106,
+    "sourceText": "if (!this.eventService.isRegistered(user!, event)) {",
+    "summary": "Missing await on isRegistered makes the registration check a no-op"
+  },
+  {
+    "patch": "event-check-in.patch",
+    "path": "apps/website/app/controllers/events_controller.ts",
+    "citedLine": 104,
+    "sourceLine": 104,
+    "sourceText": "const user = await User.findBy(\"participantProfileId\", profile?.id);",
+    "summary": "Null user is dereferenced with a non-null assertion"
+  },
+  {
+    "patch": "event-check-in.patch",
+    "path": "apps/website/inertia/components/events/event_check_in_dialog.tsx",
+    "citedLine": 314,
+    "sourceLine": 22,
+    "sourceText": "const tuyau = useTuyau();",
+    "summary": "Hooks are called after an early return"
+  },
+  {
+    "patch": "event-check-in.patch",
+    "path": "apps/website/inertia/components/events/event_check_in_dialog.tsx",
+    "citedLine": 320,
+    "sourceLine": 28,
+    "sourceText": "const handleCheckIN = (slug: string) => {",
+    "summary": "Scanner fires check-in requests repeatedly"
+  },
+  {
+    "patch": "event-check-in.patch",
+    "path": "apps/website/database/migrations/1743633554088_create_create_event_checkins_table.ts",
+    "citedLine": 182,
+    "sourceLine": 10,
+    "sourceText": "table.integer(\"event_id\").references(\"id\").inTable(\"events\");",
+    "summary": "Check-in column foreign keys are nullable"
+  }
+]
