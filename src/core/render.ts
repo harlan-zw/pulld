@@ -29,6 +29,8 @@ export interface ReviewReport {
   /** Set when the reviewer did not see the whole change. */
   partial?: { reason: string, omittedFiles?: readonly string[] }
   checksFailed?: boolean
+  /** What changed on GitHub during the review. It belongs in every result. */
+  moved?: string
 }
 
 export type ReportedFinding = ReviewFindingProposal & {
@@ -184,6 +186,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.suggestUpdate && UPDATE_HINT,
       readLine,
+      report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
       [change && `**This change:** ${change}`, describeCoverage(report, here)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [

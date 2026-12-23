@@ -48,6 +48,17 @@ describe('the review comment', () => {
     expect(renderReview({ ...empty, possible: [possible], read }, '')).toContain('Please also read [`ci.yml`](https://github.com/acme/app/blob/')
   })
 
+  it.each([
+    ['clear', {}],
+    ['problems', { problems: [problem] }],
+    ['doubt', { doubt: 'It exists already.' }],
+    ['partial', { partial: { reason: 'Too large' } }],
+  ])('says that the pull request moved, also when the result is %s', (_, extra) => {
+    const moved = 'The base branch got new commits during this review'
+    expect(renderReview({ ...empty, ...extra, moved }, '')).toContain(`${moved}.`)
+    expect(renderTerminalReview({ report: { ...empty, ...extra, moved }, target: { kind: 'pull request', number: 4 } })).toContain('The base branch got new commits during this review.')
+  })
+
   it('fits GitHub\'s limit and says what it left out', () => {
     const many = Array.from({ length: 100 }, (_, index) => ({ ...problem, summary: `Problem ${index} ${'word '.repeat(35)}`, proof: 'It breaks. '.repeat(60), fix: 'Change it. '.repeat(60) }))
     const text = renderReview({ ...empty, problems: many, notes: many.map(finding => ({ ...finding, severity: 'medium' as const })) }, 'label', { room: 20_000 })

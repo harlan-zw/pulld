@@ -81,6 +81,7 @@ export function renderTerminalReview({ report, target, noTest, posted, color }: 
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '')}\n\n  The reviewer could not confirm this.`)),
     outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
+    report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),
     [
