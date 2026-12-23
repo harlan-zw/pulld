@@ -2,12 +2,15 @@ import type { AgentDriver } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
+import type { ProviderAccess, ProviderCredential } from './trust.ts'
 import type { Result } from './types.ts'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { detectSandboxBackend, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
+import { readReviewMachine } from './trust-facts.ts'
+import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
 
 export function localProfilePath(env: NodeJS.ProcessEnv): string {
@@ -50,6 +53,42 @@ interface LocalDriverOptions {
   model?: string
   platform?: NodeJS.Platform
   sandboxed: boolean
+  /** Which credentials may review this change. Comes from `decideProviderAccess`. */
+  access: ProviderAccess
+}
+
+/** Access for a person's own edits. Setup commands ask before any change exists. */
+export function ownEditsAccess(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): ProviderAccess {
+  return decideProviderAccess({
+    change: { _tag: 'LocalChange' },
+    person: { mineIds: [], mineOnPublicRepos: false, allowKeyFor: [], profilePath: localProfilePath(env) },
+    machine: readReviewMachine(env, platform === 'darwin' ? 'seatbelt' : 'bwrap'),
+  })
+}
+
+const OPENCODE_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENROUTER_API_KEY']
+
+function hasLoopbackEndpoint(env: NodeJS.ProcessEnv): boolean {
+  return /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[::1\])(?:[:/]|$)/i.test((env.PULLD_HTTP_BASE_URL ?? env.OLLAMA_HOST ?? '').trim())
+}
+
+/**
+ * What an agent provider spends when it runs. A CLI with no key falls back to the person's own login.
+ * Outside the sandbox it can also find that login, and Codex then prefers it to OPENAI_API_KEY.
+ */
+function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, sandboxed: boolean): ProviderCredential {
+  const hasKey = (...names: string[]): boolean => names.some(name => env[name]?.trim())
+  switch (kind) {
+    case 'http':
+      return hasKey('PULLD_HTTP_API_KEY', 'PULLD_API_KEY') && !hasLoopbackEndpoint(env) ? 'apiKey' : 'localModel'
+    case 'codex':
+      return hasKey('CODEX_API_KEY') || (sandboxed && hasKey('OPENAI_API_KEY')) ? 'apiKey' : 'planLogin'
+    case 'opencode':
+      return sandboxed && hasKey(...OPENCODE_KEYS) ? 'apiKey' : 'planLogin'
+    case 'claude':
+    case 'agy':
+      return 'planLogin'
+  }
 }
 
 function onSeatbelt({ sandboxed, platform = process.platform }: Pick<LocalDriverOptions, 'sandboxed' | 'platform'>): boolean {
@@ -57,16 +96,20 @@ function onSeatbelt({ sandboxed, platform = process.platform }: Pick<LocalDriver
 }
 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
-  const { env, profile, model, sandboxed } = options
+  const { env, profile, model, sandboxed, access } = options
+  const credential = providerCredential(kind, env, sandboxed)
+  // This check comes before every other rule. A rule that returns first would let a refused credential through.
+  const decision = access[credential]
+  if (decision._tag === 'Refused')
+    return decision.reason
   if (kind === 'http') {
-    if (!(model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim())
-      return 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
-    return
+    return (model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim()
+      ? undefined
+      : 'Set PULLD_HTTP_MODEL or OLLAMA_MODEL to select a model.'
   }
   if (kind === 'opencode') {
-    const hasKey = env.ANTHROPIC_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || env.GOOGLE_GENERATIVE_AI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim()
-    if (sandboxed && !hasKey)
-      return 'Sandboxed OpenCode requires ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or OPENROUTER_API_KEY.'
+    if (sandboxed && credential === 'planLogin')
+      return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
     // A local review never sees the OpenCode settings of the person, with or without a sandbox.
     return openCodeModelRemedy(model ?? profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
   }
@@ -103,20 +146,29 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   if (selected)
     return { statuses, selection: ok(selected) }
 
+  // A change of unknown origin has its own next step. Other advice would only hide it.
+  const refused = options.access[requested === 'auto' ? 'planLogin' : providerCredential(requested, options.env, options.sandboxed)]
+  if (refused._tag === 'Refused' && refused.next)
+    return { statuses, selection: err({ detail: refused.reason, remedy: refused.next }) }
+
   const alternative = statuses.find(driver => driver.ready)
   const problem = statuses.find(driver => driver.kind === requested)?.detail
+  const { planLogin, apiKey } = options.access
   const detail = requested === 'auto'
-    ? 'No configured agent provider is ready for a local review.'
+    ? planLogin._tag === 'Refused' && !alternative ? planLogin.reason : 'No configured agent provider is ready for a local review.'
     : `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
+  const setting = apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''
+  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
+  const configure = options.sandboxed ? 'Configure Codex or OpenCode with OPENAI_API_KEY locally' : 'Configure Codex with CODEX_API_KEY locally'
   const openCodeRemedy = openCodeModelRemedy(options.model ?? options.profile.models.opencode ?? options.env.PULLD_OPENCODE_MODEL)
   const remedy = alternative
     ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`
     : requested === 'http'
-      ? 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.'
+      ? `${setting}Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.`
       : onSeatbelt(options)
-        ? 'Start Ollama and set PULLD_HTTP_MODEL. Then run "npx pulldemon review --driver http". Or configure OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL, which nobody has tested on a Mac yet.'
+        ? `${setting}Start Ollama and set PULLD_HTTP_MODEL. Then run "npx pulldemon review --driver http". Or configure OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL, which nobody has tested on a Mac yet.`
         : openCodeRemedy && statuses.some(driver => driver.detail === openCodeRemedy)
           ? `To use OpenCode: ${openCodeRemedy}`
-          : 'Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".'
+          : `${setting}${configure}, or select a local model with "pulld review --driver http".`
   return { statuses, selection: err({ detail, remedy }) }
 }

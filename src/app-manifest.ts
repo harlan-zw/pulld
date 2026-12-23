@@ -13,7 +13,7 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
-import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -950,6 +950,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       profile: profile.value,
       platform,
       sandboxed: true,
+      access: ownEditsAccess(env, platform),
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
