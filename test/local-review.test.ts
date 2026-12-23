@@ -3317,7 +3317,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('rejects host-only claude and opencode auth when bwrap is enabled instead of selecting them', async () => {
+  it('does not select claude or opencode when Git cannot say whose change it is', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-sandbox-all-auth-'))
     const fakeBin = join(dir, 'bin')
     tempDirs.push(dir)
@@ -3347,7 +3347,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Auto selection must NOT pick host-only claude or opencode when bwrap is enabled.
+    // 1. Auto selection must not pick a login for a change that may be someone else's.
     const autoRes = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -3373,7 +3373,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(opencodeRes._tag).toBe('Err')
     if (opencodeRes._tag === 'Err') {
       expect(opencodeRes.error._tag).toBe('Configuration')
-      expect(opencodeRes.error.message).toContain('OPENROUTER_API_KEY')
+      expect(opencodeRes.error.message).toContain('can\'t tell where commit')
     }
   })
 })

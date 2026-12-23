@@ -72,7 +72,7 @@ An API key reviews your own changes by default. A local model reviews any change
 
 | Whose change | API key | Local model |
 | --- | --- | --- |
-| Your own edits, or a pull request you opened | Yes | Yes |
+| Your own edits, or a pull request you opened from a branch of the same repository | Yes | Yes |
 | A pull request from an account in your `mine` list | Yes | Yes |
 | A pull request from a teammate, a bot or a fork | Only after you turn it on | Yes |
 
@@ -88,11 +88,24 @@ allowKeyFor: [teammates, bots, forks]
 
 On a public repository, Pulldemon ignores `mine`, because strangers can write the issues that an agent works from.
 To accept that risk, add `mineOnPublicRepos: true`.
+If an account in `mine` is renamed or deleted, remove it from the list. Someone else can take its name.
 
 For a pull request, Pulldemon compares account ids with the account that is signed in to GitHub CLI.
-For a local review, a branch counts as yours unless Git shows that it came from a pull request, a fork or another remote.
-If Pulldemon refuses a branch that is all your own work, run `git switch -c my-change` and review again.
-Pulldemon refuses `--unsafe-no-sandbox` for a fork, whichever model you use.
+A pull request from a fork counts as a fork, also when the fork is yours.
+
+For a local review, Pulldemon asks Git where each commit came from.
+A commit counts as yours when you made it on this machine, or when it is on a branch of your main remote.
+Your main remote is `origin`, or the only remote that you have.
+Everything else counts as a fork, such as a pull request that you fetched or a branch from another remote.
+Pulldemon then names the commit. If the work is all yours, run the command that it prints.
+If you start your branches from `upstream/main`, trust that branch once:
+
+```bash
+git config --add pulldemon.mine upstream/main
+```
+
+A change that you apply and commit yourself counts as yours, also when someone else wrote it.
+Without the sandbox, Pulldemon spends a login or a key only on your own changes.
 
 ## Connect GitHub
 
