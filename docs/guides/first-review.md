@@ -103,6 +103,7 @@ On a public repository, Pulldemon ignores `mine`, because strangers can write th
 To accept that risk, add `mineOnPublicRepos: true`.
 
 For a pull request, Pulldemon compares account ids with the account that is signed in to GitHub CLI.
+An agent that opens pull requests from your own account counts as you. Give it its own account if strangers can steer it.
 For a local review, a branch counts as yours unless Git shows that it came from a pull request, a fork or another remote.
 If Pulldemon refuses a branch that is all your own work, run `git switch -c my-change` and review again.
 Pulldemon refuses `--unsafe-no-sandbox` for a fork, whichever model you use.
