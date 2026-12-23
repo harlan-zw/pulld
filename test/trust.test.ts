@@ -43,6 +43,19 @@ const everything = { planLogin: true, apiKey: true, localModel: true }
 const localOnly = { planLogin: false, apiKey: false, localModel: true }
 
 describe('which login may review a change', () => {
+  it('refuses a ChatGPT login on a Mac, where a Claude login works', () => {
+    const mac = decideProviderAccess({ change: ownEdits, person, machine: { ...machine, sandbox: 'seatbelt', mac: true } })
+    expect(allowed(mac)).toEqual(everything)
+    expect(mac.chatGptLogin).toMatchObject({ _tag: 'Refused', reason: 'Pulldemon cannot use your ChatGPT login on a Mac yet. Use Claude Code or a local model.' })
+  })
+
+  // OpenAI asks for an API key when a program runs Codex without a person.
+  it('keeps a ChatGPT login for reviews that a person starts', () => {
+    const alone = decideProviderAccess({ change: ownEdits, person, machine: { ...machine, unattended: true } })
+    expect(allowed(alone)).toEqual(everything)
+    expect(alone.chatGptLogin).toMatchObject({ _tag: 'Refused', reason: expect.stringContaining('OpenAI asks for a key when nobody starts the review.') })
+  })
+
   it.each<[string, ReviewedChange, ReturnType<typeof allowed>]>([
     ['your own edits', ownEdits, everything],
     ['a local branch with a commit from somewhere else', unknownBranch, localOnly],
@@ -57,6 +70,14 @@ describe('which login may review a change', () => {
     ['a pull request with no known author', { _tag: 'PullRequest', fork: false, publicRepo: false }, localOnly],
   ])('%s', (_name, change, expected) => {
     expect(allowed(decideProviderAccess({ change, person, machine }))).toEqual(expected)
+    // A ChatGPT login follows the same rule when a person starts the review, with or without a sandbox.
+    for (const sandbox of ['bwrap', 'none'] as const) {
+      const byHand = decideProviderAccess({ change, person, machine: { ...machine, sandbox } })
+      expect(byHand.chatGptLogin).toEqual(byHand.planLogin)
+      const alone = decideProviderAccess({ change, person, machine: { ...machine, sandbox, unattended: true } })
+      expect(allowed(alone)).toEqual(allowed(byHand))
+      expect(alone.chatGptLogin._tag).toBe('Refused')
+    }
   })
 
   it('leaves accounts in "mine" off on public repos until you turn them on', () => {
@@ -198,7 +219,7 @@ describe('a pull request review asks before it spends a credential', () => {
   ])('keeps every provider away from a refused credential, with %s', async (_name, vars) => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ data: [{ id: 'local' }] }))
     const refused = (reason: string) => ({ _tag: 'Refused' as const, reason })
-    const access = { planLogin: refused('no login'), apiKey: refused('no key'), localModel: refused('no model') }
+    const access = { planLogin: refused('no login'), chatGptLogin: refused('no login'), apiKey: refused('no key'), localModel: refused('no model') }
     for (const sandboxed of [true, false]) {
       const drivers = createLocalReviewDrivers({ env: { HOME: '/nowhere', PATH: '/nowhere', ...vars }, sandboxed, access })
       expect(drivers.map(driver => driver.id).sort()).toEqual(['agy', 'claude', 'codex', 'http', 'opencode'])
@@ -344,14 +365,14 @@ describe('the facts that the gate reads', () => {
     ['a CI value that means no', { CI: 'false' }, { ci: false }],
     ['your own machine', {}, { ci: false }],
   ])('notices %s', (_name, env, expected) => {
-    expect(readReviewMachine(env, 'bwrap')).toMatchObject(expected)
+    expect(readReviewMachine(env, 'bwrap', 'linux')).toMatchObject(expected)
   })
 
   it('notices root', () => {
     const getuid = vi.spyOn(process, 'getuid')
-    expect(readReviewMachine({}, 'bwrap').root).toBe(false)
+    expect(readReviewMachine({}, 'bwrap', 'linux').root).toBe(false)
     getuid.mockReturnValue(0)
-    expect(readReviewMachine({}, 'bwrap').root).toBe(true)
+    expect(readReviewMachine({}, 'bwrap', 'linux').root).toBe(true)
   })
 
   it('assumes a fork and a public repo when GitHub leaves out the facts', () => {

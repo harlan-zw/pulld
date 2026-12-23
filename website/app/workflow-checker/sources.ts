@@ -22,6 +22,7 @@ export const SOURCES = {
   runningCode: { title: 'Running code from pull requests', href: `${ACTION}/docs/security.md#running-code-from-pull-requests` },
   githubToken: { title: 'Action source: GitHub login', href: `${ACTION}/src/github/token.ts` },
   trigger: { title: 'Action source: trigger check', href: `${ACTION}/src/github/validation/trigger.ts` },
+  eventNames: { title: 'Action source: event names', href: `${ACTION}/src/github/context.ts` },
   inlineTool: { title: 'Action source: comment tools', href: `${ACTION}/src/mcp/install-mcp-server.ts` },
   stickyComment: { title: 'Action source: one comment', href: `${ACTION}/src/github/operations/comments/create-initial.ts` },
   migration: { title: 'Moving from v0 to v1', href: `${ACTION}/docs/migration-guide.md` },

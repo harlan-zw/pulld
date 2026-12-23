@@ -191,7 +191,8 @@ describe('a review on your own Claude login', () => {
     expect(await chosen({ ...env, OPENAI_API_KEY: 'test-key' })).toContain('codex')
     expect(await chosen(env)).toContain('claude')
     const { statuses, selection } = await probeLocalReview({ env: model, profile: DEFAULT_DAEMON_PROFILE, sandboxed: true, access: ownEditsAccess(env, 'linux'), platform: 'linux', requested: 'claude' })
-    expect(statuses.filter(status => status.ready).map(status => status.kind)).toEqual(expect.arrayContaining(['claude', 'http']))
+    // Nobody asks the providers that this review cannot choose.
+    expect(statuses).toMatchObject([{ kind: 'claude', ready: true }])
     expect(selection).toMatchObject({ _tag: 'Ok', value: { id: 'claude' } })
   })
 
@@ -283,7 +284,9 @@ describe('a review on your own Claude login', () => {
 
   it('uses your Claude login when a key is there for something else', async () => {
     const { env } = await signedIn()
-    const doctor = await runDoctor({ env: { ...env, OPENAI_API_KEY: 'test-key' }, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    // A key counts only with its program, and npm can install Codex beside Node.js.
+    const PATH = env.PATH.replace(`:${dirname(process.execPath)}:`, ':')
+    const doctor = await runDoctor({ env: { ...env, PATH, OPENAI_API_KEY: 'test-key' }, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     expect(doctor.checks.find(check => check.id === 'drivers')?.detail).toContain('claude')
   })
 
@@ -301,8 +304,10 @@ describe('a review on your own Claude login', () => {
   it('offers other ways when no provider is set up', async () => {
     const { cwd, env } = await signedIn()
     const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, PATH: '/usr/bin:/bin' }, bwrapAvailable: true })
-    for (const step of ['claude auth login', 'npx pulldemon review --base main --driver http', 'npx pulldemon review --base main --driver codex'])
+    for (const step of ['claude auth login', 'npx pulldemon review --base main --driver http'])
       expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(`\n    ${step}\n`) } })
+    // Codex with a key cannot read files on some systems, so those get OpenCode.
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/An OpenAI key\n.*\n {4}npx pulldemon review --base main --driver (?:codex|opencode)\n/) } })
   })
 
   it('lets doctor say that Claude is ready', async () => {
