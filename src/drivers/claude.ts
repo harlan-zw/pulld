@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
@@ -281,7 +282,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...toStringEnv(claudeEnvironment(baseEnv)),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
@@ -289,7 +290,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
       CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
       CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
-    }
+    })
 
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
     if (guardScriptPath) {
