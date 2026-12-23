@@ -41,6 +41,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `Claude Code cannot open your login inside the sandbox.` | On a Mac, run `claude setup-token`. Set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints |
 | `Your Claude Code is too old` | Run `claude update` |
 | `You set up …, but it is not ready.` | Start that model or fix that key. To use your Claude login instead, add `--driver claude` |
+| `opened this pull request` | It is not yours, so your Claude login stays unused. [Use a model on your machine](first-review.md#use-a-model-on-your-machine), or [turn on your API key](guides/whose-changes.md#your-settings) |
 | `that you may not have written` | Read that code. If you trust it, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
 | `Set PULLD_OPENCODE_MODEL to a provider and model` | OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |

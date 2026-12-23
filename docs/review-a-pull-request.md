@@ -70,8 +70,10 @@ If the pull request closes, gets a new commit or changes its base branch during 
 
 ## Set your own rules
 
-Add a `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` file to the repository. Pulldemon gives it to the model with each review.
-It reads the rules from the branch you merge into. In a review from your terminal, a pull request cannot change its own rules.
+Add a `CLAUDE.md`, and Claude looks for it. Other models get your `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` with each review.
+To give Claude your own instructions, set `reviewPrompt` in `.pulld.yaml`. Claude then follows them in place of its own `/code-review`.
+
+Pulldemon reads the rules from the branch you merge into. In a review from your terminal, a pull request cannot change its own rules.
 
 `.pulld.yaml` holds the other settings. See [Configure workflows](guides/workflows.md).
 

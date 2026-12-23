@@ -46,9 +46,10 @@ npx pulldemon review --base HEAD~1
 | --- | --- |
 | **No problems found.** | The reviewer listed nothing to fix |
 | **No problems found in the part reviewed.** | The same, but a part was not reviewed |
+| **No important problems found. Claude left out smaller ones.** | Nothing important to fix. Claude does not list the small problems |
 | **Review** | A person should read the change too, also when no problem was found |
 | **Blocking findings** | Problems to fix before you merge |
-| **Follow-ups** | Smaller problems. They can wait |
+| **Follow-ups** | Smaller problems, or serious ones that the reviewer is not sure about. Check the serious ones |
 | **Partial review** | A part of the review is missing, for example because time ran out. More problems may be there. Run it again |
 
 A partial review is never **Ready**.

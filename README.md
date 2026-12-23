@@ -29,7 +29,7 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 ### Review a change
 
 You need Node.js 24 and [Claude Code](https://claude.com/claude-code), signed in. You need no API key.
-It works on Linux and on a Mac. Linux also needs Bubblewrap.
+It works on Linux and in WSL2, with Bubblewrap. On a Mac it is new: a real Claude login is not tested there yet.
 Run this in a Git repository with a change.
 
 ```bash

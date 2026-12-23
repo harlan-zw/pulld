@@ -30,7 +30,7 @@ Your credentials stay on that machine. Pulldemon never offers your subscription 
 From 0.29.0, on Linux, WSL2 and macOS, `npx pulldemon review` runs the unmodified Claude Code program that you installed.
 Claude Code uses the login that you already have. The review counts toward the limits of your plan.
 
-**Whose changes.** Pulldemon uses your login only for your own edits, for pull requests that you opened, and for accounts that you list in your own profile.
+**Whose changes.** Pulldemon uses your login only for your own edits and for pull requests that you opened. In your own profile, you can add other accounts, such as your own agent.
 It never uses your login for a fork, in CI, or as root.
 A pull request from a teammate or a bot needs an API key or a local model.
 
@@ -55,7 +55,7 @@ A mention of a file in the prompt stays plain text.
 
 **What remains.** Claude Code must hold your login to work. A flaw in that program could still expose it.
 The same file can also hold logins for tools that you connected to Claude Code.
-On a Mac, a flaw that lets Claude Code start other programs could also reach other Keychain items that `security` may open.
+On a Mac, such a flaw is worse if it can start other programs. It could then reach other Keychain items that `security` may open.
 If Claude Code on your machine saves a new login during a review, the two copies can clash. Pulldemon warns you, and `claude auth login` fixes it.
 If you prefer to keep your login out of reviews, use an API key with Codex or a local model.
 With `--unsafe-no-sandbox`, Claude Code runs with your full access. Pulldemon then uses your login for your own local edits only.
