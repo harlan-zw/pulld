@@ -1,6 +1,6 @@
 import type { JsonValue, Result } from './types.ts'
 import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { claudeEnvironment } from './claude-environment.ts'
 import { err, ok } from './types.ts'
@@ -29,6 +29,24 @@ function readLoggedIn(stdout: unknown): boolean | undefined {
   }
 }
 
+// Nothing listens on this address, so every request ends at once.
+const NOWHERE = 'http://127.0.0.1:9'
+
+/**
+ * For `claude auth status` only. It answers from the saved login, but with a network it also starts to renew an
+ * old one. Claude Code then ends without waiting for it: after 0.2 s in 2.1.292, and after 8.5 s in 2.1.357.
+ * The server made a new login by then and refuses the saved one, so the person is signed out everywhere.
+ * A review renews it safely, because a request to the model waits for the new login.
+ */
+export function withoutNetwork<Env extends Record<string, string | undefined>>(env: Env): Env {
+  return {
+    ...env,
+    ...Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy'].map(name => [name, NOWHERE])),
+    NO_PROXY: '',
+    no_proxy: '',
+  }
+}
+
 /** Ask Claude Code if it is signed in, without starting a model turn or exposing account details. */
 export async function readClaudeLoginState(options: ClaudeAuthenticationOptions = {}): Promise<ClaudeLoginState> {
   const command = options.command ?? 'claude'
@@ -40,7 +58,7 @@ export async function readClaudeLoginState(options: ClaudeAuthenticationOptions 
     return 'InvalidOptions'
   }
   return execute(command, [...args, 'auth', 'status', '--json'], {
-    env: environment,
+    env: withoutNetwork(environment),
     cwd: environment.HOME ?? homedir(),
     encoding: 'utf8',
     timeout,
@@ -62,6 +80,28 @@ export async function readClaudeLoginState(options: ClaudeAuthenticationOptions 
     if (readLoggedIn(cause.stdout) === false)
       return 'SignedOut'
     return /unknown (?:option|command)/i.test(String(cause.stderr)) ? 'TooOld' : 'Failed'
+  })
+}
+
+/** Claude Code waits up to 30 seconds for a new login, and then it still has to save it. */
+const RENEWAL_MS = 60_000
+
+/**
+ * Lets Claude Code renew its own login, where it can save the new one. `/cost` starts it without asking a model.
+ * Anthropic refuses the old login as soon as it made a new one. So nothing may stop this early, also not the end of a job.
+ */
+export function renewClaudeLogin({ command = 'claude', env = process.env }: Pick<ClaudeAuthenticationOptions, 'command' | 'env'> = {}): Promise<void> {
+  return new Promise((resolve) => {
+    const child = execFile(command, ['--print', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', ''], {
+      env: claudeEnvironment(env),
+      cwd: tmpdir(),
+      timeout: RENEWAL_MS,
+      // The answer to the next question, "is it signed in?", says if this worked.
+    }, () => resolve())
+    child.stdin?.on('error', () => {
+      // Claude Code can end before it reads its input.
+    })
+    child.stdin?.end('/cost')
   })
 }
 

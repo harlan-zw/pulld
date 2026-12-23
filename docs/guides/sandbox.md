@@ -64,7 +64,7 @@ EOF
 ### What each job may do
 
 - **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
-- **An answer to a comment only reads too.**
+- **An answer to a comment only reads too.** So does each job for a change from outside the repository, also a repair that you ask for.
 - **Other trusted jobs keep a shell** when they may change files, run on a schedule, or use a brokered tool. A repair is one.
 
 Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
@@ -75,7 +75,9 @@ With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, b
 In a sandbox for each job, a review with Claude Code gets your Claude login file to read, and nothing else from your home folder. It cannot change the file. Claude Code outside the sandbox renews it before each review. A repair gets no login, because it has a shell.
 
 With `PULLD_OUTER_SANDBOX=1`, all jobs share one home folder and one temporary folder. A review then starts with all other files closed.
-The agent program can open the project, its own login and the system folders. It cannot open the login of another program, your earlier sessions, the profile, or the files of another job.
+The agent program can open the project, the system folders and its own login. It cannot open the login of another program, the profile, or the files of another job.
+Claude Code also cannot open your earlier sessions. OpenCode and Antigravity can, because they keep them beside the login.
+The program can still see the command lines of other processes.
 This needs Linux with util-linux 2.40 or later, such as Ubuntu 26.04 or Debian 13. `pulldemon status` says if it works on your machine.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
