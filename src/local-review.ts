@@ -66,6 +66,7 @@ import {
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
+import { PROVIDER_LABELS, reviewTimeLimit, trackReview } from './review-progress.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
@@ -255,6 +256,8 @@ export interface LocalReviewOptions {
   dedicatedSecurityPass?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
+  /** Receives a line for a person when the review starts, and then every few seconds. */
+  onProgress?: (line: string) => void
 }
 
 export interface LocalReviewResult extends ReviewBranding {
@@ -2034,7 +2037,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     allowedOutputs: ['post_review'],
     // The staged files hold only the rule files of the base commit.
     metadata: { instructionsFromBase: true },
-    limits: { timeoutSec: 300 },
+    limits: { timeoutSec: reviewTimeLimit(files) },
   }
 
   const contextJson: JsonObject = {
@@ -2170,16 +2173,26 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
         onEvent: (event) => {
-          if (event.type === 'agent.log')
-            options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+          if (event.type !== 'agent.log')
+            return
+          if (event.stream === 'tool')
+            tracker.onTool(event.summary)
+          options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
         },
       })
     }
+    const provider = PROVIDER_LABELS[selectedDriver.id]
     const initial = await freshContext()
     if (initial._tag === 'Err')
       return initial
+    const tracker = trackReview({ provider, changedFiles: files.length, limitSec: job.limits.timeoutSec, isSecurityTurn: round > 1, onProgress: options.onProgress })
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
-    return runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+    const result = await runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(tracker.stop)
+    if (result._tag === 'Ok' || !result.error.message.includes('turn timed out.'))
+      return result
+    const opened = `${provider} had opened ${plural(tracker.openedFiles(), 'file')} and listed no problem yet.`
+    const notes = result.error.message.split('turn timed out.')[1]!.trim()
+    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes. ${opened} Review fewer files at a time, or run the review again.${notes ? `\n\n${notes}` : ''}` })
   }
 
   let rawPostReview: ReviewTurn['review']
@@ -2211,7 +2224,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
       if (securityPassDecision._tag === 'Run') {
-        if (options.dedicatedSecurityPass === false) {
+        // A first turn that ran out of time is partial already. A second one would only cost more time.
+        const ranOutOfTime = takePartialNotice(rawPostReview.findings ?? []).reason?.startsWith('Time ran out') === true
+        if (options.dedicatedSecurityPass === false || ranOutOfTime) {
           securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
         }
         else {

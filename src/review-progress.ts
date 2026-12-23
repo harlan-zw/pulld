@@ -1,3 +1,7 @@
+import type { ConcreteAgentBackend } from './protocol.ts'
+
+export const PROVIDER_LABELS: Record<ConcreteAgentBackend, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode', http: 'your local model' }
+
 const BASE_MINUTES = 5
 const LINES_PER_MINUTE = 100
 const MAX_MINUTES = 30
@@ -27,15 +31,18 @@ export interface ReviewTracker {
 }
 
 /** Tells a person what runs, and then every few seconds that it is still working. */
-export function trackReview({ provider, changedFiles, limitSec, onProgress }: {
+export function trackReview({ provider, changedFiles, limitSec, isSecurityTurn = false, onProgress }: {
   provider: string
   changedFiles: number
   limitSec: number
+  isSecurityTurn?: boolean
   onProgress?: ((line: string) => void) | undefined
 }): ReviewTracker {
   const startedAt = Date.now()
   const opened = new Set<string>()
-  onProgress?.(`Reviewing ${count(changedFiles, 'changed file')} with ${provider}. This can take up to ${count(limitSec / 60, 'minute')}.`)
+  onProgress?.(isSecurityTurn
+    ? `Looking once more for security problems. This can take up to ${limitSec / 60} more minutes.`
+    : `Reviewing ${count(changedFiles, 'changed file')} with ${provider}. This can take up to ${limitSec / 60} minutes.`)
   const timer = onProgress && setInterval(() => {
     onProgress(`Still reviewing after ${formatDuration(Date.now() - startedAt)}. Opened ${count(opened.size, 'file')} so far.`)
   }, UPDATE_MS)

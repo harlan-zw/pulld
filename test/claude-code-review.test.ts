@@ -10,6 +10,9 @@ import { readCodeReview } from '../src/drivers/claude-code-review.ts'
 import { createClaudeDriver } from '../src/drivers/index.ts'
 import { runReviewTurn } from '../src/drivers/review.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
+import { takePartialNotice } from '../src/partial-review.ts'
+import { isBlockingFinding } from '../src/presets/scoring.ts'
+import { isListedFollowUpFinding } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 
 const important = {
@@ -21,7 +24,7 @@ const important = {
 }
 const list = (...items: object[]) => `Findings:\n\n\`\`\`json\n${JSON.stringify(items, null, 2)}\n\`\`\``
 
-function fakeClaude(events: object[]) {
+function fakeClaude(events: object[], options: { hangs?: boolean } = {}) {
   const calls: { args: string[], stdin: string }[] = []
   const spawn = ((_command: string, args: string[]) => {
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true })
@@ -30,7 +33,8 @@ function fakeClaude(events: object[]) {
     child.stdin.on('data', (chunk: Buffer) => call.stdin += chunk.toString())
     child.stdin.on('end', () => {
       child.stdout.write(events.map(event => `${JSON.stringify(event)}\n`).join(''))
-      child.stdout.end(() => setImmediate(() => child.emit('close', 0)))
+      if (!options.hangs)
+        child.stdout.end(() => setImmediate(() => child.emit('close', 0)))
     })
     return child
   }) as unknown as NonNullable<Parameters<typeof createClaudeDriver>[0]>['spawn']
@@ -130,6 +134,43 @@ describe('running Claude Code\'s own review', () => {
     const { driver } = fakeClaude(answer(null, 'I found a race in src/a.ts:4.'))
     const result = await driver.review!(context())
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent', message: expect.stringContaining('I found a race in src/a.ts:4.'), usage: { costUsd: 0.05 } } })
+  })
+
+  describe('when time runs out', () => {
+    const nested = (text: string) => ({ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'text', text }] } })
+    const runOutOfTime = async (...texts: string[]) => {
+      const { driver } = fakeClaude(texts.map(nested), { hangs: true })
+      const short = context()
+      short.job.limits.timeoutSec = 0.2
+      return driver.review!(short)
+    }
+
+    it('keeps the problems that the reviewer listed so far, as a partial review that never blocks', async () => {
+      const result = await runOutOfTime('I read the change.', list(important, { ...important, file: 'src/b.ts', severity: 'nit' }))
+      const findings = result._tag === 'Ok' && result.value.proposals[0]?.type === 'post_review' ? result.value.proposals[0].findings! : []
+      const { findings: kept, reason } = takePartialNotice(findings)
+      expect(kept.map(finding => [finding.path, finding.summary])).toEqual([['src/checkin.ts', 'Anyone can be checked in.'], ['src/b.ts', 'Anyone can be checked in.']])
+      expect(kept.some(isBlockingFinding)).toBe(false)
+      expect(kept.every(isListedFollowUpFinding)).toBe(true)
+      expect(reason).toBe('Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing')
+    })
+
+    it('uses the last list that it can read', async () => {
+      const result = await runOutOfTime(list(important), list(important, { ...important, file: 'src/c.ts' }), '```json\n[{"file": "src/d')
+      const findings = result._tag === 'Ok' && result.value.proposals[0]?.type === 'post_review' ? result.value.proposals[0].findings! : []
+      expect(takePartialNotice(findings).findings.map(finding => finding.path)).toEqual(['src/checkin.ts', 'src/c.ts'])
+    })
+
+    it.each([
+      ['it said nothing', []],
+      ['its draft was empty', [list()]],
+    ])('is never a review when %s', async (_name, texts) => {
+      expect(await runOutOfTime(...texts)).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } })
+    })
+
+    it('shows its notes when they are not a list', async () => {
+      expect(await runOutOfTime('src/a.ts drops the last row.')).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out. Its notes so far:\n\nsrc/a.ts drops the last row.' } })
+    })
   })
 
   it('refuses a trusted job, because that agent has a shell', async () => {

@@ -1,4 +1,13 @@
+import type { AgentDriver } from '../src/drivers/types.ts'
+import type { ReviewFindingProposal } from '../src/protocol.ts'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { runCli } from '../src/cli.ts'
+import { runLocalReview } from '../src/local-review.ts'
+import { partialNotice } from '../src/partial-review.ts'
 import { createProgressPrinter, reviewTimeLimit, trackReview } from '../src/review-progress.ts'
 
 afterEach(() => vi.useRealTimers())
@@ -62,5 +71,84 @@ describe('what a person sees during a review', () => {
     }
     printer.clear()
     expect(written).toEqual(['start\n', '60 s\n', '120 s\n', '180 s\n'])
+  })
+})
+
+const dirs: string[] = []
+afterEach(async () => {
+  for (const dir of dirs.splice(0))
+    await rm(dir, { recursive: true, force: true })
+})
+
+/** A checkout with 250 changed lines in a login file, which also asks for the extra security turn. */
+async function checkout() {
+  const cwd = await mkdtemp(join(tmpdir(), 'pulld-progress-'))
+  dirs.push(cwd)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
+  git('init', '-q', '-b', 'main')
+  await mkdir(join(cwd, 'src/auth'), { recursive: true })
+  await writeFile(join(cwd, 'src/auth/session.ts'), 'export const minutes = 5\n')
+  await writeFile(join(cwd, '.pulld.yaml'), 'reviewers: [correctness, security]\n')
+  git('add', '-A')
+  git('commit', '-qm', 'init')
+  await writeFile(join(cwd, 'src/auth/session.ts'), Array.from({ length: 249 }, (_, line) => `export const m${line} = ${line}\n`).join(''))
+  return { cwd, env: { HOME: cwd, XDG_CONFIG_HOME: cwd } }
+}
+
+const finding: ReviewFindingProposal = { summary: 'The session never ends.', proof: 'Nothing clears it.', severity: 'high', confidence: 60, path: 'src/auth/session.ts', line: 1 }
+
+function reviewer(findings: ReviewFindingProposal[] | 'timed out') {
+  const limits: number[] = []
+  const driver: AgentDriver = {
+    id: 'claude',
+    probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+    run: async ({ job, onEvent }) => {
+      limits.push(job.limits.timeoutSec)
+      onEvent({ type: 'agent.log', stream: 'tool', summary: 'Read: /w/src/auth/session.ts' })
+      return findings === 'timed out'
+        ? { _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } }
+        : { _tag: 'Ok', value: { finalText: '', proposals: [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings }] } }
+    },
+    resume: async () => ({ _tag: 'Err', error: { _tag: 'Permanent', message: 'unused' } }),
+  }
+  return { driver, limits }
+}
+
+describe('a long review', () => {
+  it('gets its time by size, and says what each turn does', async () => {
+    const { driver, limits } = reviewer([])
+    const lines: string[] = []
+    await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver], onProgress: line => lines.push(line) })
+    expect(limits).toEqual([480, 480])
+    expect(lines).toEqual([
+      'Reviewing 1 changed file with Claude Code. This can take up to 8 minutes.',
+      'Looking once more for security problems. This can take up to 8 more minutes.',
+    ])
+  })
+
+  it('shows what it found when time runs out, starts no other turn, and exits with 1', async () => {
+    const { driver, limits } = reviewer([finding, partialNotice('Time ran out while Claude was still checking these problems')])
+    const { cwd, env } = await checkout()
+    const out: string[] = []
+    const errors: string[] = []
+    const code = await runCli(['review', '--base', 'main'], { cwd, env, drivers: [driver], stdout: text => out.push(text), stderr: text => errors.push(text), platform: 'linux', probeSandbox: () => true })
+    expect(code).toBe(1)
+    expect(limits).toHaveLength(1)
+    expect(out.join('')).toContain('Partial review. Time ran out while Claude was still checking these problems.')
+    expect(out.join('')).toContain('The session never ends')
+    expect(errors.join('')).toContain('Reviewing 1 changed file with Claude Code.')
+  })
+
+  it('says how far it got when it found nothing in time', async () => {
+    const { driver } = reviewer('timed out')
+    const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: 'Time ran out after 8 minutes. Claude Code had opened 1 file and listed no problem yet. Review fewer files at a time, or run the review again.' } })
+  })
+
+  it('keeps --json free of progress', async () => {
+    const { driver } = reviewer([])
+    const errors: string[] = []
+    await runCli(['review', '--base', 'main', '--json'], { ...await checkout(), drivers: [driver], stdout: () => {}, stderr: text => errors.push(text), platform: 'linux', probeSandbox: () => true })
+    expect(errors.join('')).not.toContain('Reviewing')
   })
 })

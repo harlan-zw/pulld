@@ -1,4 +1,5 @@
 import type { ReviewFindingProposal } from '../protocol.ts'
+import { partialNotice } from '../partial-review.ts'
 import { parseJsonSafely } from '../proposal-payload.ts'
 import { isPlainObject } from '../types.ts'
 
@@ -18,6 +19,9 @@ const KINDS = {
   nit: { severity: 'medium', confidence: 60 },
   pre_existing: { severity: 'medium', confidence: 60, scope: 'existing' },
 } as const satisfies Record<string, Pick<ReviewFindingProposal, 'severity' | 'confidence' | 'scope'>>
+
+/** Listed, but below the level that blocks. */
+const UNCHECKED_CONFIDENCE = 60
 
 export type CodeReviewAnswer
   = | { _tag: 'Read', findings: ReviewFindingProposal[] }
@@ -46,12 +50,37 @@ function readFinding(item: unknown, workspaceDir: string): ReviewFindingProposal
   }
 }
 
+/** The JSON lists that the reviewer printed, oldest first. It can print a draft, check more, and print the final list. */
+function findLists(reviewerTexts: readonly string[]): string[] {
+  return reviewerTexts.flatMap(text => [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n[ \t]*```/g)].map(match => match[1]!))
+}
+
+/**
+ * Reads the last whole list of a review that ran out of time. The reviewer had not finished checking it,
+ * so every problem becomes a note. The notice makes the review partial, which is never Ready.
+ */
+export function readUnfinishedReview(reviewerTexts: readonly string[], workspaceDir: string): ReviewFindingProposal[] {
+  for (const list of findLists(reviewerTexts).reverse()) {
+    const items = parseJsonSafely(list)
+    if (!Array.isArray(items))
+      continue
+    const findings = items.map(item => readFinding(item, workspaceDir)).filter(finding => finding !== undefined)
+    if (findings.length === 0)
+      return []
+    return [
+      ...findings.map(finding => ({ ...finding, confidence: UNCHECKED_CONFIDENCE })),
+      partialNotice('Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing'),
+    ]
+  }
+  return []
+}
+
 /**
  * Reads the list that the command's reviewer returned. `printed` is the text that Claude Code shows a person.
  * The two must agree. A review is clean only when the list is there, is complete and is empty.
  */
 export function readCodeReview(printed: string, reviewerTexts: readonly string[], workspaceDir: string): CodeReviewAnswer {
-  const blocks = reviewerTexts.flatMap(text => [...text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n[ \t]*```/g)].map(match => match[1]!))
+  const blocks = findLists(reviewerTexts)
   const items = parseJsonSafely(blocks.at(-1) ?? reviewerTexts.at(-1) ?? '')
   if (!Array.isArray(items))
     return { _tag: 'Unreadable' }

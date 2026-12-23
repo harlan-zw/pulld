@@ -9,7 +9,7 @@ import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, readCodeReview } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, readCodeReview, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -529,9 +529,13 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     if (outcome._tag === 'Unavailable')
       return err({ _tag: 'Configuration', message: outcome.message })
     if (outcome._tag === 'Stopped') {
-      return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'Claude turn timed out.' })
-        : err({ _tag: 'Permanent', message: 'Claude turn was cancelled.' })
+      if (outcome.reason === 'cancelled')
+        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled.' })
+      const findings = readUnfinishedReview(reviewerTexts, ctx.sandbox.workspaceDir)
+      if (findings.length > 0)
+        return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT', body: '', findings, comments: [] }] })
+      const notes = reviewerTexts.at(-1)?.trim() ?? ''
+      return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes.slice(0, MAX_SHOWN_ANSWER_CHARS)}` : ''}` })
     }
 
     if (outcome.exitCode !== 0 || isError) {
