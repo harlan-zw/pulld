@@ -129,7 +129,7 @@ Send the `X-Pulld-Pool` header or `pool` query parameter to isolate separate rel
 If you omit both, requests route to the `default` pool.
 Pool names allow 1 to 64 letters, digits, dots, underscores, or hyphens.
 
-## Optional White-Label Licensing and Minting Webhook
+## Optional License Keys and Minting Webhook
 
 For Plane 1 reviews, store `PULLD_LICENSE_KEY` as a Worker secret.
 For GitHub Actions, use an Actions secret with the same name.
