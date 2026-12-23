@@ -1,6 +1,6 @@
 import type { Result, TaskFailure } from '../src/types.ts'
 import type { OpenPullRequest } from '../src/watch/github.ts'
-import type { RunWatchOptions, WatchEnd } from '../src/watch/loop.ts'
+import type { ReviewFailure, RunWatchOptions, WatchEnd } from '../src/watch/loop.ts'
 import type { FinishedReview, WatchState } from '../src/watch/state.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,6 +17,9 @@ const MINUTE = 60 * SECOND
 const HOUR = 60 * MINUTE
 const sha = (name: string): string => name.padEnd(40, '0')
 
+/** The provider itself said that the plan is used up. */
+const LIMIT: ReviewFailure = { _tag: 'Capacity', message: 'limit', limitConfirmed: true }
+
 type Pull = Partial<OpenPullRequest> & { number: number, headSha: string }
 
 /** GitHub and the reviewer, in memory. Time is fake, so a day passes in a moment. */
@@ -31,7 +34,7 @@ class World {
   comments = new Map<number, string>()
   polls = 0
   reviewMs = 2 * MINUTE
-  onReview: (number: number, headSha: string) => TaskFailure | undefined = () => undefined
+  onReview: (number: number, headSha: string) => ReviewFailure | undefined = () => undefined
   onPost: () => TaskFailure | undefined = () => undefined
 
   constructor(readonly path: string) {}
@@ -54,7 +57,7 @@ class World {
   }
 
   steps: RunWatchOptions['steps'] = {
-    review: async ({ number, headSha, signal }): Promise<Result<FinishedReview, TaskFailure>> => {
+    review: async ({ number, headSha, signal }): Promise<Result<FinishedReview, ReviewFailure>> => {
       const entry: World['reviews'][number] = { number, headSha, at: Date.now() }
       this.reviews.push(entry)
       const cancelled = await new Promise<boolean>((resolve) => {
@@ -245,6 +248,17 @@ describe('pulldemon watch: when a review starts', () => {
 })
 
 describe('pulldemon watch: catching up', () => {
+  it('reviews a pull request that somebody opened while the machine was off for eight days', async () => {
+    const first = start()
+    await pass(HOUR)
+    await first.stop()
+    world.push(1, 'aa')
+    vi.setSystemTime(Date.now() + 8 * 24 * HOUR)
+    start()
+    await pass(HOUR)
+    expect(world.posts).toHaveLength(1)
+  })
+
   it('leaves an old pull request alone at the first start, until somebody pushes', async () => {
     world.push(1, 'aa', { pushedAt: START - 30 * 24 * HOUR })
     world.push(2, 'bb', { pushedAt: START - 2 * 24 * HOUR })
@@ -384,7 +398,7 @@ describe('pulldemon watch: when a review cannot run', () => {
   it('tries again every 30 minutes when the limit gives no reset time', async () => {
     let limited = true
     world.push(1, 'aa', { pushedAt: START - HOUR })
-    world.onReview = () => limited ? { _tag: 'Capacity', message: 'limit' } : undefined
+    world.onReview = () => limited ? LIMIT : undefined
     const session = start()
     await pass(10 * MINUTE)
     expect(session.state.pause).toMatchObject({ kind: 'limitWithoutReset' })
@@ -395,21 +409,38 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(world.posts).toHaveLength(1)
   })
 
-  it('lets other pull requests go first when one always reports a limit, and gives up on that one', async () => {
+  it('never pauses for something that only looks like a limit', async () => {
     world.push(1, 'aa', { pushedAt: START - 3 * HOUR })
     world.push(2, 'bb', { pushedAt: START - HOUR })
     world.onReview = number => number === 2 ? { _tag: 'Capacity', message: 'Snapshot archive exceeds maximum entry count (25000).' } : undefined
     const session = start()
-    await pass(HOUR)
-    expect(world.posts).toEqual([{ number: 1, headSha: sha('aa') }])
-    await pass(6 * HOUR)
-    expect(progress(session, 2)).toMatchObject({ _tag: 'NotReviewed', cause: 'failed', reason: 'Snapshot archive exceeds maximum entry count (25000).' })
-    expect(world.reviews.filter(review => review.number === 2).length).toBeLessThanOrEqual(4)
-
-    // The next pull request does not wait for a limit that was never there.
-    world.push(3, 'cc')
     await pass(5 * MINUTE)
-    expect(progress(session, 3)).toMatchObject({ _tag: 'Reviewed' })
+    expect(world.posts).toEqual([{ number: 1, headSha: sha('aa') }])
+    await pass(HOUR)
+    expect(progress(session, 2)).toMatchObject({ _tag: 'NotReviewed', cause: 'failed', reason: 'Snapshot archive exceeds maximum entry count (25000).' })
+    expect(world.reviews.filter(review => review.number === 2)).toHaveLength(3)
+  })
+
+  it('never gives up on a limit that the provider confirmed, even without a reset time', async () => {
+    const opensAt = START + 5 * 24 * HOUR
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.push(2, 'bb', { pushedAt: START - 2 * HOUR })
+    world.onReview = () => Date.now() < opensAt ? LIMIT : undefined
+    start()
+    await pass(opensAt - START + HOUR)
+    expect(world.posts).toHaveLength(2)
+  })
+
+  it('reviews the others while one pull request with a lost login keeps getting pushes', async () => {
+    world.push(1, 'aa', { pushedAt: START - 3 * HOUR })
+    world.push(2, 'b0', { pushedAt: START - HOUR })
+    world.onReview = number => number === 2 ? { _tag: 'Authorization', message: 'Run gh auth login.' } : undefined
+    start()
+    for (let index = 1; index <= 10; index++) {
+      await pass(4 * MINUTE)
+      world.push(2, `b${index}`)
+    }
+    expect(world.posts.map(post => post.number)).toContain(1)
   })
 
   it('does the same for one pull request that always reports a lost login', async () => {
@@ -420,18 +451,6 @@ describe('pulldemon watch: when a review cannot run', () => {
     await pass(6 * HOUR)
     expect(progress(session, 1)).toMatchObject({ _tag: 'Reviewed' })
     expect(progress(session, 2)).toMatchObject({ _tag: 'NotReviewed', cause: 'failed' })
-  })
-
-  it('stops asking after a day when the only pull request always reports a limit', async () => {
-    world.push(1, 'aa', { pushedAt: START - HOUR })
-    world.onReview = () => ({ _tag: 'Capacity', message: 'limit' })
-    const session = start()
-    await pass(20 * HOUR)
-    expect(progress(session)).toMatchObject({ _tag: 'Waiting' })
-    await pass(10 * HOUR)
-    expect(progress(session)).toMatchObject({ _tag: 'NotReviewed', cause: 'failed' })
-    expect(world.reviews.length).toBeLessThan(55)
-    expect(session.state.pause).toBeUndefined()
   })
 
   it('never gives up on a limit that names its reset time, however often it returns', async () => {
@@ -446,7 +465,7 @@ describe('pulldemon watch: when a review cannot run', () => {
 
   it('ignores a reset time that makes no sense', async () => {
     world.push(1, 'aa', { pushedAt: START - HOUR })
-    world.onReview = () => ({ _tag: 'Capacity', message: 'limit', retryAt: 'soon' })
+    world.onReview = () => ({ _tag: 'Capacity', message: 'limit', limitConfirmed: true, retryAt: 'soon' })
     const session = start()
     await pass(3 * MINUTE)
     expect(session.state.pause).toMatchObject({ kind: 'limitWithoutReset', until: START + 2 * MINUTE + 30 * MINUTE })
@@ -594,7 +613,7 @@ describe('pulldemon watch: when something else breaks', () => {
   it('is not held back by a retry or a pause from a clock that was ahead', async () => {
     vi.setSystemTime(START + 10 * HOUR)
     world.push(1, 'aa', { pushedAt: START })
-    world.onReview = () => ({ _tag: 'Capacity', message: 'limit' })
+    world.onReview = () => (LIMIT)
     start()
     await pass(3 * MINUTE)
     world.onReview = () => undefined

@@ -114,6 +114,18 @@ describe('pulldemon status while watching', () => {
     expect(line({ ...EVERY_PROGRESS.unposted, retryAt: NOW - HOUR } as Progress)).toBe('Reviewed, but the comment is not on GitHub yet. GitHub did not answer. Next try within a minute.')
   })
 
+  it('promises no comment while GitHub does not answer', () => {
+    const silent: Partial<WatchState> = { repositories: [{ name: 'acme/app', others: 0, problem: { reason: 'GitHub did not answer.' } }] }
+    for (const retryAt of [NOW - HOUR, NOW + HOUR])
+      expect(line({ ...EVERY_PROGRESS.unposted, retryAt } as Progress, silent)).toBe('Reviewed, but the comment is not on GitHub yet. Waiting for GitHub to answer.')
+  })
+
+  it('puts nobody in line behind a repo that it cannot read', () => {
+    const state = stateWith([EVERY_PROGRESS.quiet!, EVERY_PROGRESS.due!], { repositories: [{ name: 'acme/app', others: 0, checkedAt: NOW }, { name: 'acme/web', others: 0, problem: { reason: 'GitHub did not answer.' } }] })
+    state.pullRequests[1]!.repository = 'acme/web'
+    expect(formatWatchStatus(state, { live: true, now: NOW })).toContain('Waiting. The review starts in 50 seconds if you push nothing else.')
+  })
+
   it('does not count what it could not read', () => {
     const silent = stateWith([], { repositories: [{ name: 'acme/app', others: 0, problem: { reason: 'GitHub did not answer.' } }] })
     expect(formatWatchStatus(silent, { live: true, now: NOW })).not.toContain('You have no open pull requests')

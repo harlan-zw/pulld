@@ -17,9 +17,9 @@ export function dueAt({ progress }: WatchedPullRequest): number | undefined {
   return progress._tag === 'Retrying' || progress._tag === 'Unposted' ? progress.retryAt : undefined
 }
 
-/** Newest push first. A pull request that met a limit goes last, because it may be the cause. */
+/** Newest push first. A pull request that lost the login goes last, because it may be the cause. */
 export function compareTurns(a: WatchedPullRequest, b: WatchedPullRequest): number {
-  return Number(a.limit !== undefined) - Number(b.limit !== undefined) || (dueAt(b) ?? 0) - (dueAt(a) ?? 0)
+  return Number(a.lostLogin !== undefined) - Number(b.lostLogin !== undefined) || (dueAt(b) ?? 0) - (dueAt(a) ?? 0)
 }
 
 /** True when the same commit needs no new decision. `skipReason` says why it must not be reviewed now. */

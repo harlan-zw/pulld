@@ -41,8 +41,8 @@ export interface WatchedPullRequest {
   baseRef: string
   /** Reviews started for this commit. It survives a crash, so a review that kills the process cannot repeat forever. */
   attempts: number
-  /** Limits and lost logins that stopped this commit. `isCause` means that other reviews worked, so the commit is the problem. */
-  limit?: { at: number, hits: number, isCause: boolean }
+  /** The last lost login. `isCause` means that other reviews worked since then, so this commit is the problem. */
+  lostLogin?: { at: number, isCause: boolean }
   progress: Progress
 }
 
@@ -53,6 +53,8 @@ export interface WatchedRepository {
   problem?: { reason: string, retryAt?: number }
   /** Open pull requests that belong to other people. */
   others: number
+  /** The first list is read, so every pull request that is new after it is really new. */
+  known?: true
 }
 
 export interface WatchState {
@@ -62,7 +64,7 @@ export interface WatchState {
   /** No review starts before `until`. */
   pause?: { kind: 'limit' | 'limitWithoutReset' | 'login', reason: string, until: number }
   today: { date: string, started: number }
-  /** The last time that a review gave a result, so the AI worked then. */
+  /** The last time that a review gave a result, so the login worked then. */
   workedAt?: number
   dailyLimit: number
   /** Reviews that ended with a result, since the first start. */
@@ -95,6 +97,7 @@ export function resumeWatchState(saved: WatchState, repositories: readonly strin
   const { pause, today } = saved
   return {
     ...createWatchState(repositories, dailyLimit, now),
+    repositories: repositories.map(name => ({ name, others: 0, ...(saved.repositories.some(item => item.name === name && item.known) ? { known: true } : {}) })),
     // Only a reset time that the provider gave is worth keeping. The person may have fixed the rest before this start.
     ...(pause?.kind === 'limit' && pause.until > now ? { pause } : {}),
     ...(today.date === localDate(now) ? { today } : {}),
