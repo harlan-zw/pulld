@@ -85,8 +85,10 @@ export async function checkPathGuard(
   return err({ _tag: 'Configuration', message: message.replaceAll(homedir(), '~') })
 }
 
-function buildGuardSettingsJson(guardCommand: string): string {
+function buildGuardSettingsJson(guardCommand: string, loginFile: string | undefined): string {
   return JSON.stringify({
+    // A second lock on the login, inside Claude itself. It holds even if the guard process cannot start.
+    ...(loginFile ? { permissions: { deny: [`Read(/${loginFile})`] } } : {}),
     hooks: {
       PreToolUse: [
         {
@@ -236,8 +238,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       args.push('--resume', resumeSessionId.trim())
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
     const guardCommand = guardScriptPath ? formatGuardCommand(guardScriptPath, ctx.sandbox.guardNodePath) : undefined
+    if (ctx.sandbox.loginFile && !guardCommand)
+      return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
     if (guardCommand)
-      args.push('--settings', buildGuardSettingsJson(guardCommand))
+      args.push('--settings', buildGuardSettingsJson(guardCommand, ctx.sandbox.loginFile))
     if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 

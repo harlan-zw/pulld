@@ -4,10 +4,11 @@ import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from './p
 import type { SandboxBackend } from './sandbox.ts'
 import type { ProviderAccess, ProviderCredential } from './trust.ts'
 import type { Result } from './types.ts'
+import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
-import { detectSandboxBackend } from './sandbox.ts'
+import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -19,7 +20,17 @@ export function localProfilePath(env: NodeJS.ProcessEnv): string {
 
 interface ReadinessFailure {
   detail: string
+  /** One line for doctor. */
   remedy: string
+  /** Exact next steps for a review that could not start. */
+  next?: string
+}
+
+const runThis = (command: string): string => `Run this, then try again:\n  ${command}`
+
+/** Explains why a review did not start. The first line is the cause, and the next step is a command. */
+export function formatCannotReview(failure: ReadinessFailure): string {
+  return `Can't review yet. ${failure.detail}\n\n${failure.next ?? failure.remedy}\n\nNo code was sent. No files changed.`
 }
 
 export function detectLocalSandbox(options: {
@@ -46,13 +57,40 @@ export function detectLocalSandbox(options: {
   })
 }
 
+type ClaudeLogin = Result<string, { detail: string, command: string }>
+
+function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
+  const folder = env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), '.claude')
+  const file = resolve(folder, '.credentials.json')
+  const info = statSync(file, { throwIfNoEntry: false })
+  if (!info?.isFile())
+    return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
+  if ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())
+    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${file}` })
+  return ok(file)
+}
+
+/**
+ * Finds the file that holds a Claude login. Pulldemon checks that it exists and is private.
+ * It never opens the file. Only the Claude program reads it, inside the sandbox.
+ */
+export function findClaudeLogin(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): ClaudeLogin {
+  // Other systems keep the login elsewhere, so a missing file does not mean "signed out" there.
+  return platform === 'linux'
+    ? findLinuxClaudeLogin(env)
+    : err({ detail: 'Pulldemon could not check your Claude login on this system.', command: 'claude auth status' })
+}
+
 interface LocalDriverOptions {
   env: NodeJS.ProcessEnv
   profile?: DaemonProfile
   model?: string
+  platform?: NodeJS.Platform
   sandboxed: boolean
   /** Which credentials may review this change. Comes from `decideProviderAccess`. */
   access: ProviderAccess
+  /** The command that a person typed, for messages that name the next one. */
+  reviewCommand?: string
 }
 
 /** Access for a person's own edits. Setup commands ask before any change exists. */
@@ -101,8 +139,14 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
-  if (sandboxed && credential === 'planLogin')
-    return `The local review sandbox cannot use ${kind === 'claude' ? 'Claude Code' : 'Antigravity'} host logins.`
+  if (sandboxed && kind === 'agy')
+    return 'The local review sandbox cannot use Antigravity host logins.'
+  if (sandboxed && kind === 'claude') {
+    if (!findProgram('claude', env.PATH))
+      return 'Claude Code is not installed.'
+    const login = findClaudeLogin(env, options.platform)
+    return login._tag === 'Err' ? login.error.detail : undefined
+  }
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
@@ -115,6 +159,53 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
       probe: async () => ({ kind: driver.id, id: driver.id, ready: false, detail }),
     }
   })
+}
+
+function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string): string {
+  return [
+    ...(planLogin._tag === 'Allowed'
+      ? ['Use one of these:', '', '  Your Claude plan', '    Install Claude Code from https://claude.com/claude-code. Then run:', '    claude auth login']
+      : ['Use one of these instead:']),
+    '',
+    '  A model on this machine',
+    '    Start Ollama. Set PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL. Then run:',
+    `    ${reviewCommand} --driver http`,
+    '',
+    '  An OpenAI key',
+    `    Install Codex. Set OPENAI_API_KEY.${apiKey._tag === 'Refused' ? ` ${apiKey.reason}` : ''} Then run:`,
+    `    ${reviewCommand} --driver codex`,
+  ].join('\n')
+}
+
+function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): ReadinessFailure {
+  const { access, env, sandboxed, reviewCommand = 'npx pulldemon review' } = options
+  const problem = statuses.find(driver => driver.kind === requested)?.detail
+  const unavailable = `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
+
+  const alternative = statuses.find(driver => driver.ready)
+  if (alternative) {
+    return {
+      detail: requested === 'auto' ? 'No configured agent provider is ready for a local review.' : unavailable,
+      remedy: `Run "pulld review --driver ${alternative.kind}" or update your profile.`,
+      next: runThis(`${reviewCommand} --driver ${alternative.kind}`),
+    }
+  }
+  if (requested === 'http')
+    return { detail: unavailable, remedy: 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.' }
+
+  // Signing in is the shortest way to a review, so name only that when Claude Code is installed.
+  if (sandboxed && access.planLogin._tag === 'Allowed' && (requested === 'auto' || requested === 'claude') && findProgram('claude', env.PATH)) {
+    const login = findClaudeLogin(env, options.platform)
+    const { detail, command } = login._tag === 'Err' ? login.error : { detail: 'Claude did not accept your login.', command: 'claude auth login' }
+    return { detail, remedy: `Run ${command}.`, next: runThis(command) }
+  }
+
+  const { planLogin, apiKey } = access
+  return {
+    detail: requested !== 'auto' ? unavailable : planLogin._tag === 'Refused' ? planLogin.reason : 'No AI provider is set up.',
+    remedy: `${apiKey._tag === 'Refused' ? `${apiKey.reason} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
+    next: otherWays(access, reviewCommand),
+  }
 }
 
 export async function probeLocalReview(options: LocalDriverOptions & {
@@ -130,16 +221,5 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   if (selected)
     return { statuses, selection: ok(selected) }
 
-  const alternative = statuses.find(driver => driver.ready)
-  const problem = statuses.find(driver => driver.kind === requested)?.detail
-  const { planLogin, apiKey } = options.access
-  const detail = requested === 'auto'
-    ? planLogin._tag === 'Refused' ? planLogin.reason : 'No configured agent provider is ready for a local review.'
-    : `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
-  const remedy = alternative
-    ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`
-    : requested === 'http'
-      ? 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.'
-      : `${apiKey._tag === 'Refused' ? `${apiKey.reason} ` : ''}Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".`
-  return { statuses, selection: err({ detail, remedy }) }
+  return { statuses, selection: err(explainNotReady(options, statuses, requested)) }
 }

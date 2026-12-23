@@ -22,6 +22,7 @@ import type { RelayDeployPromptFn } from './relay-deploy.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceFs } from './service.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
+import type { AccessDecision } from './trust.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
@@ -1184,7 +1185,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Init': {
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: ownEditsAccess(env, deps.platform) })
+      // The profile also drives the background service, which cannot use a login yet.
+      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'Your own login works for "pulldemon review" only. The service needs an API key or a local model.' }
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()

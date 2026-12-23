@@ -910,6 +910,19 @@ describe('claude driver', () => {
     }
   })
 
+  it('denies its own tools the login file, and never starts without a guard', async () => {
+    const { spawn, calls } = createMockSpawn([{ pid: 22222, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    const driver = createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/ana' } })
+    const sandbox = { workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', mcps: {}, loginFile: '/home/ana/.claude/.credentials.json' }
+
+    expect(await driver.run(makeContext({ sandbox }).ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+    expect(calls).toHaveLength(0)
+
+    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs' } }).ctx)
+    const { args } = calls[0]!
+    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({ permissions: { deny: ['Read(//home/ana/.claude/.credentials.json)'] } })
+  })
+
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
     const { spawn, calls } = createMockSpawn([
       {

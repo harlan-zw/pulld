@@ -22,6 +22,18 @@ Use Node.js 24+ and a Git checkout with changes.
 Install Bubblewrap on Linux or use Seatbelt on macOS.
 You can review a local change without GitHub, a daemon or a relay.
 
+On Linux, you can use the Claude Code login that you already have. You need no API key.
+
+```bash
+claude auth login
+npx pulldemon review
+```
+
+Skip the first command if you are signed in. The review counts toward the limits of your Claude plan.
+Pulldemon finds Claude Code from its own installer, npm, nvm or fnm.
+Only the login file enters the sandbox, and the reviewer's tools cannot read it.
+Read [how Pulldemon handles your login](../../COMPLIANCE.md#your-own-claude-login-in-a-local-review) before you use it.
+
 For a local model, start Ollama and use the name of an installed model.
 
 ```bash
@@ -30,7 +42,7 @@ export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
 For sandboxed Codex or OpenCode, install the CLI and set a local provider key such as `OPENAI_API_KEY`.
-A CLI login alone won't work.
+Their CLI logins alone won't work yet. On a Mac, a Claude login won't work yet either.
 
 For Codex, `CODEX_API_KEY` takes precedence over `OPENAI_API_KEY`.
 `doctor` checks the CLI and local configuration. The first review checks provider access.
@@ -68,15 +80,16 @@ npx pulldemon review --base HEAD~1
 
 ## Choose whose changes you review
 
-An API key reviews your own changes by default. A local model reviews any change.
+Your Claude login and your API keys review your own changes. A local model reviews any change.
 
-| Whose change | API key | Local model |
-| --- | --- | --- |
-| Your own edits, or a pull request you opened | Yes | Yes |
-| A pull request from an account in your `mine` list | Yes | Yes |
-| A pull request from a teammate, a bot or a fork | Only after you turn it on | Yes |
+| Whose change | Claude login | API key | Local model |
+| --- | --- | --- | --- |
+| Your own edits, or a pull request you opened | Yes | Yes | Yes |
+| A pull request from an account in your `mine` list | Yes | Yes | Yes |
+| A pull request from a teammate or a bot | No | Only after you turn it on | Yes |
+| A pull request from a fork | Never | Only after you turn it on | Yes |
 
-Turn it on in your own profile, `~/.config/pulld/profile.yaml`.
+Change this in your own profile, `~/.config/pulld/profile.yaml`.
 Pulldemon never reads these settings from a repository.
 
 ```yaml

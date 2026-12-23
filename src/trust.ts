@@ -124,7 +124,7 @@ export function decideProviderAccess({ change, person, machine }: {
     planLogin: decidePlanLogin(change, machine, owner),
     apiKey: owner._tag === 'You' || person.allowKeyFor.includes(owner.scope)
       ? ALLOWED
-      : refuse(`An API key reviews changes from ${owner.scope} only after you turn it on. Add "allowKeyFor: [${owner.scope}]" to ${person.profilePath}, then try again.`),
+      : refuse(`An API key reviews changes from ${owner.scope} only after you turn it on. Add "allowKeyFor: [${owner.scope}]" to ${person.profilePath}.`),
     localModel: ALLOWED,
   }
 }

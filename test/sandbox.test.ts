@@ -675,6 +675,20 @@ describe('inspectTarArchiveSafety', () => {
 })
 
 describe('prepareJobSandbox', () => {
+  it.each([
+    ['an agent that has a shell', { sandboxBackend: 'bwrap', trustTier: 'trusted' }],
+    ['a Mac sandbox', { sandboxBackend: 'seatbelt', trustTier: 'untrusted' }],
+    ['no sandbox', { sandboxBackend: 'none', trustTier: 'untrusted' }],
+  ] as const)('refuses a login file for %s', async (_name, { sandboxBackend, trustTier }) => {
+    const prepared = await prepareJobSandbox({
+      job: makeJob({ trustTier }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend,
+      loginFile: '/home/ana/.claude/.credentials.json',
+    })
+    expect(prepared).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('login') } })
+  })
+
   it('unpacks tarball, strips hostile agent configs & git hooks, projects permitted rules, and enforces untrusted MCP empty set', async () => {
     const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-host-assets-'))
     const ruleFile = join(hostAssets, 'GLOBAL_RULE.md')
