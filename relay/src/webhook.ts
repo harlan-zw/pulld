@@ -2066,6 +2066,7 @@ async function findWhyRed({ repoPath, prNumber, labels, mergesItself, github, tr
 }): Promise<string | undefined> {
   // The App sets no label on a fork, so there only its own comment knows the earlier result.
   let earlier: ReviewResult | undefined
+  let isUnreadable = false
   const marker = formatOverviewMarker(prNumber)
   const read = await github.paginate('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
     maxPages: MAX_STATE_ISSUE_PAGES,
@@ -2073,6 +2074,7 @@ async function findWhyRed({ repoPath, prNumber, labels, mergesItself, github, tr
     onPage: (items) => {
       const body = items.map(githubObject).find(item => typeof item?.body === 'string' && item.body.trimStart().startsWith(marker) && isReviewAuthor(item, trustOptions))?.body
       earlier = typeof body === 'string' ? readReviewResult(body) : undefined
+      isUnreadable = body !== undefined && earlier === undefined
       return body === undefined
     },
   })
@@ -2081,9 +2083,9 @@ async function findWhyRed({ repoPath, prNumber, labels, mergesItself, github, tr
     return 'An earlier review found a problem. This check stays red until a new review finishes.'
   if (reviews.some(review => review?.partial))
     return 'The last review was only partial. This check stays red until a new review finishes.'
-  if (labels === undefined || !trustOptions.actorLogin || read._tag === 'Err' || read.value.truncated)
+  if (labels === undefined || isUnreadable || !trustOptions.actorLogin || read._tag === 'Err' || read.value.truncated)
     return 'GitHub did not say what an earlier review found, so this check stays red. Run the review again.'
-  return mergesItself ? 'Auto-merge is on, so this check stays red. Turn it off before you merge.' : undefined
+  return mergesItself ? 'Auto-merge is on, so this check stays red. Turn it off, then run the review again.' : undefined
 }
 
 export async function publishWebhookJobOutputs(options: {

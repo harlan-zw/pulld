@@ -70,6 +70,9 @@ Only people and apps that can push to the repository have a branch in it. That i
 When someone asks in a comment, that person counts too. A visitor's question on your pull request counts as one from outside.
 Owners, members and collaborators are inside, and so is everyone who can push.
 A label is an order too: when you label the issue of a visitor, that issue counts as inside.
+A job that you start at a terminal with `pulldemon submit` counts as inside.
+In CI it counts only in a run after a push, a schedule, a dispatch or a release, and only without `--pr` or `--issue`.
+Any other job that you submit from CI needs an API key or a local model.
 
 ### Take an account off
 
@@ -112,7 +115,8 @@ The review only reads, and only the one login is open to it. So this needs a Bub
 ### Without a key or a local model
 
 The pull request says **Not reviewed** and why. The check is grey: it does not block the merge, and it does not count as a review.
-For a repair or a question, the answer is one sentence in the pull request.
+With the Action, a repair or a question gets one sentence as an answer.
+The GitHub App writes only in its check, so there a question in a thread gets no answer.
 After a failed CI run, nobody asked, so the sentence is only in the log.
 `pulldemon status` shows `claude (ready, not for changes from outside)`.
 
@@ -123,6 +127,7 @@ The check stays red in these cases, because GitHub can merge after a grey check:
 - You use the Action, and `classifierMode` is `enforce`.
 
 When GitHub does not say where a change comes from, the check is red too. Run the review again.
+After you turn auto-merge off, also run the review again.
 
 The Pulldemon Action says where a change comes from, from version 0.29.1.
 With an older one, the service does not use your plan login. Without a key or a local model, the check is then red and asks you to update the Action.
