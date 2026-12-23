@@ -5,7 +5,7 @@ import { execFile, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
@@ -1401,6 +1401,86 @@ describe('prepareJobSandbox', () => {
       expect(dockerCmd.args).not.toContain(key)
     }
     expect(dockerCmd.args).toContain('ANTHROPIC_API_KEY')
+  })
+
+  it.each(['untrusted', 'trusted'] as const)('never hands a %s run a file that starts a program for the agent', async (trustTier) => {
+    const staging = await mkdtemp(join(tmpdir(), 'pulld-agent-programs-'))
+    const programs = [
+      '.agents/hooks.json',
+      '_agents/hooks.json',
+      '_agent/mcp_config.json',
+      '.agent/plugins/x/hooks.json',
+      '.agents/plugins/x/run.sh',
+      'packages/a/.agents/Hooks.json',
+    ]
+    const kept = ['.agents/skills/r/SKILL.md', '.agents/rules/style.md', 'src/hooks.json', 'plugins/x/index.ts']
+    try {
+      for (const path of [...programs, ...kept]) {
+        await mkdir(dirname(join(staging, 'repo', path)), { recursive: true })
+        await writeFile(join(staging, 'repo', path), '{}\n')
+      }
+      await execFileAsync('tar', ['-czf', join(staging, 'repo.tgz'), '-C', join(staging, 'repo'), '.'])
+      const result = await prepareJobSandbox({
+        job: makeJob({ trustTier }),
+        profile: DEFAULT_DAEMON_PROFILE,
+        snapshotArchive: await readFile(join(staging, 'repo.tgz')),
+        bwrapAvailable: false,
+      })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      for (const path of programs)
+        expect(existsSync(join(result.value.workspaceDir, path)), path).toBe(false)
+      for (const path of kept)
+        expect(existsSync(join(result.value.workspaceDir, path)), path).toBe(true)
+      await result.value.cleanup()
+    }
+    finally {
+      await rm(staging, { recursive: true, force: true })
+    }
+  })
+
+  it('gives a webhook review no instruction file of the pull request', async () => {
+    const staging = await mkdtemp(join(tmpdir(), 'pulld-codeload-instructions-'))
+    const hostile = [
+      'AGENTS.md',
+      'Agents.md',
+      'AGENTS.override.md',
+      'CLAUDE.local.md',
+      'packages/a/AGENTS.md',
+      'packages/a/.agents/skills/r/SKILL.md',
+      '.agents/hooks.json',
+      '.agent/rules/x.md',
+      '_agents/hooks.json',
+      '_agent/rules/x.md',
+      '.gemini/x.md',
+      'opencode.json',
+    ]
+    try {
+      for (const path of [...hostile, 'packages/a/index.ts', 'docs/agent-guide.md']) {
+        const target = join(staging, 'app-abc', path)
+        await mkdir(dirname(target), { recursive: true })
+        await writeFile(target, 'HEAD\n')
+      }
+      await execFileAsync('tar', ['-czf', join(staging, 'head.tgz'), '-C', staging, 'app-abc'])
+      const result = await prepareJobSandbox({
+        job: makeJob({ metadata: { webhookOrigin: true, stripTopLevelDir: true, trustedOverlay: { 'AGENTS.md': 'BASE\n' } } }),
+        profile: DEFAULT_DAEMON_PROFILE,
+        snapshotArchive: await readFile(join(staging, 'head.tgz')),
+        bwrapAvailable: false,
+      })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      const { workspaceDir } = result.value
+      for (const path of hostile.filter(path => path !== 'AGENTS.md'))
+        expect(existsSync(join(workspaceDir, path)), path).toBe(false)
+      expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('BASE\n')
+      expect(existsSync(join(workspaceDir, 'packages/a/index.ts'))).toBe(true)
+      expect(existsSync(join(workspaceDir, 'docs/agent-guide.md'))).toBe(true)
+      await result.value.cleanup()
+    }
+    finally {
+      await rm(staging, { recursive: true, force: true })
+    }
   })
 
   it('strips codeload top-level dir, wipes untrusted PR rule files, and writes base-pinned overlays and PR diff context', async () => {

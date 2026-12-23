@@ -227,12 +227,14 @@ describe('buildStrippedSnapshot', () => {
           '.agents/skills/review/SKILL.md': 'head',
           '.agents/skills/other/SKILL.md': 'head',
           '.agent/rules/review.md': 'head',
+          '_agents/hooks.json': 'head',
+          'packages/a/_agent/rules/style.md': 'head',
         },
         baseRef: 'main',
       })
       for (const path of ['AGENTS.md', 'packages/a/AGENTS.md', '.agents/skills/review/SKILL.md'])
         expect(await read(path), path).toBe('base')
-      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md']) {
+      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', 'packages/a/_agent/rules/style.md']) {
         expect(await read(path), path).toBeUndefined()
         expect(stripped).toContain(path)
       }
@@ -277,14 +279,41 @@ describe('buildStrippedSnapshot', () => {
     'packages/a/AGENTS.override.md',
     '.agents/skills/style/notes.md',
     '.agent/rules/style.md',
-  ])('protects %s, so a change to it always gets a full review', (path) => {
+    '_agents/hooks.json',
+    '_agent/workflows/style.md',
+    'CONTEXT.md',
+  ])('takes %s from the base', (path) => {
     expect(isReviewInstructionPath(path)).toBe(true)
+  })
+
+  it.each([
+    'AGENTS.override.md',
+    'CLAUDE.local.md',
+    'packages/a/AGENTS.md',
+    '.agents/notes.md',
+    '.agent/notes.md',
+    '_agents/hooks.json',
+    '_agent/notes.md',
+    '.claude/notes.md',
+    '.codex/config.toml',
+    '.opencode/agent/notes.md',
+    '.gemini/notes.md',
+    'opencode.json',
+    'opencode.jsonc',
+    '.mcp.json',
+    '.cursor/rules/notes.md',
+    '.cursorrules',
+    '.windsurfrules',
+    '.clinerules/notes.md',
+    '.github/copilot-instructions.md',
+    'packages/a/.cursor/rules/notes.mdc',
+  ])('protects %s, so a change to it always gets a full review', (path) => {
     expect(isProtectedPath(path)).toBe(true)
     const floor = evaluateMergeRiskFloor([{ path, status: 'added', additions: 3, deletions: 0, previousFilename: null }], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk)
     expect(floor).toMatchObject({ isProseOnly: false, risk: { _tag: 'Sensitive' } })
   })
 
-  it.each(['docs/agents-guide.md', 'src/agents/index.ts', 'packages/a/REVIEW.md', 'agent.md'])('leaves %s alone', (path) => {
+  it.each(['docs/context.md', 'docs/agents-guide.md', 'src/agents/index.ts', 'packages/a/REVIEW.md', 'agent.md'])('leaves %s alone', (path) => {
     expect(isReviewInstructionPath(path)).toBe(false)
   })
 

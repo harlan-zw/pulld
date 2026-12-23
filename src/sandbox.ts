@@ -33,9 +33,11 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
+import { AGENT_SETTINGS_FILES, AGENT_SETTINGS_FOLDERS, isAgentProgram } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
+import { isReviewInstructionPath } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const TRUSTED_OVERLAY_RULE_FILES = new Set<string>(TRUSTED_RULE_FILES)
@@ -223,13 +225,8 @@ const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
 ]
 
 const STRIPPED_WORKSPACE_ENTRIES = new Set<string>([
-  '.claude',
-  '.codex',
-  '.opencode',
-  '.gemini',
-  '.mcp.json',
-  'opencode.json',
-  'opencode.jsonc',
+  ...AGENT_SETTINGS_FOLDERS,
+  ...AGENT_SETTINGS_FILES,
   '.gitmodules',
   '.env',
 ])
@@ -1737,11 +1734,12 @@ async function verifyNoEscapingSymlinks(
   return ok(undefined)
 }
 
-async function stripUntrustedWorkspaceArtifacts(currentDir: string): Promise<void> {
+async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir = ''): Promise<void> {
   const entries = await readdir(currentDir)
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
-    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName)) {
+    const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
+    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName) || isAgentProgram(relativePath)) {
       await rm(entryPath, { recursive: true, force: true })
       continue
     }
@@ -1752,7 +1750,7 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string): Promise<voi
       await rm(join(entryPath, 'hooks'), { recursive: true, force: true })
       continue
     }
-    await stripUntrustedWorkspaceArtifacts(entryPath)
+    await stripUntrustedWorkspaceArtifacts(entryPath, relativePath)
   }
 }
 
@@ -1778,6 +1776,16 @@ async function applyNoSnapshotPrDiff(
   }
 }
 
+async function removeInstructionFiles(workspaceDir: string, folder = ''): Promise<void> {
+  for (const entry of await readdir(join(workspaceDir, folder), { withFileTypes: true })) {
+    const path = folder ? `${folder}/${entry.name}` : entry.name
+    if (isReviewInstructionPath(path))
+      await rm(join(workspaceDir, path), { recursive: true, force: true })
+    else if (entry.isDirectory())
+      await removeInstructionFiles(workspaceDir, path)
+  }
+}
+
 async function applyTrustedWebhookOverlays(
   workspaceDir: string,
   metadata: JobSpec['metadata'],
@@ -1790,9 +1798,8 @@ async function applyTrustedWebhookOverlays(
 
   const rawOverlay = isPlainObject(metadata.trustedOverlay) ? metadata.trustedOverlay : undefined
 
-  // Wipe untrusted root rule files from the extracted PR head before writing base-pinned overlays.
-  for (const ruleFile of TRUSTED_OVERLAY_RULE_FILES)
-    await rm(join(workspaceDir, ruleFile), { recursive: true, force: true })
+  // The archive holds the PR head. Remove its instruction files before writing the base-pinned ones.
+  await removeInstructionFiles(workspaceDir)
 
   // Prevent PR head tarballs from planting forged review context artifacts.
   await rm(join(workspaceDir, '.pulld-diff.patch'), { recursive: true, force: true })
