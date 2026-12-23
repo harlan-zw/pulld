@@ -1,6 +1,6 @@
 import type { Fault, Outcome } from './claude.ts'
 import type { EventCase, Moment, MomentId } from './events.ts'
-import type { Truth } from './expression.ts'
+import type { Scope, Truth } from './expression.ts'
 import type { SourceId } from './sources.ts'
 import type { ClaudeStep, Mapping, Workflow } from './workflow.ts'
 import { allowedBots, hasHiddenPrompt, isRepeatAware, isReview, outcomeOf, promptOf, reviewCommand } from './claude.ts'
@@ -99,8 +99,11 @@ export function reachedAt(workflow: Workflow, steps: ClaudeStep[], moment: Momen
 
 /** Whether an event can start Claude at all, for any person, draft or label. */
 export function canStart(workflow: Workflow, claude: ClaudeStep, event: string, action?: string): boolean {
-  if (!PULL_REQUEST_EVENTS.includes(event))
-    return Boolean(COMMENT_EVENTS.includes(event) && reachComment(workflow, claude)) || readStep(workflow, claude, [{}]).starts !== 'no'
+  if (!PULL_REQUEST_EVENTS.includes(event)) {
+    // A called file sees the event of the file that calls it.
+    const scope: Scope = event === 'workflow_call' ? {} : { github: { event_name: event } }
+    return readStep(workflow, claude, [scope]).starts !== 'no'
+  }
   return readPullRequestFilter(workflow.events[event]!).answer !== 'no' && anyEvent(event, action).some(scope => readStep(workflow, claude, [scope]).starts !== 'no')
 }
 
@@ -118,6 +121,10 @@ const FAULTS: Record<Fault, { reason: string, source: SourceId }> = {
 function writeFault(fault: Fault, starts: Truth): Written {
   const { reason, source } = FAULTS[fault]
   return { text: `${starts === 'yes' ? 'The run starts, then fails.' : 'When a run starts, it fails.'} ${reason}`, source, isGap: true }
+}
+
+function thenStops({ starts }: Reached): string {
+  return starts === 'yes' ? 'The run starts, then stops.' : 'When a run starts, it stops.'
 }
 
 function waitsForLabel({ events }: Workflow): boolean {
@@ -144,7 +151,7 @@ function limitsOf(workflow: Workflow, { claude, event, limits }: Reached): strin
 
 function writePerhaps(moment: MomentId, reached: Reached): Written {
   if (reached.doubts.includes('plugin'))
-    return { text: 'Perhaps. The run starts. But Anthropic’s review plugin is told to stop when Claude has already commented, and the rest of this file tells it to go on.', source: 'reviewPlugin', isGap: true }
+    return { text: 'Perhaps. Anthropic’s review plugin is told to stop when Claude has already commented, but the rest of this file tells it to go on.', source: 'reviewPlugin', isGap: true }
   const reasons = [reached.doubts.length > 0 && explain(reached.doubts), ...reached.limits].filter(Boolean).join(' ')
   return { text: `Perhaps. ${reasons}`, source: moment === 'comment' ? 'issueComment' : 'pullRequestEvent' }
 }
@@ -159,8 +166,8 @@ function write(workflow: Workflow, moment: Exclude<MomentId, 'draft' | 'fork' | 
     return writeFault(reached.fault, reached.starts)
   if (reached?.outcome === 'waits') {
     return moment === 'comment'
-      ? { text: `The run starts, but Claude answers only to a comment with \`${phrase}\`.`, source: 'trigger', isGap: true }
-      : { text: `Not on its own. The run starts, but it has no prompt. Claude waits for ${phrase} in the title or description.`, source: 'trigger', isGap: moment === 'opened' }
+      ? { text: `Claude answers only to a comment with \`${phrase}\`.`, source: 'trigger', isGap: true }
+      : { text: `Not on its own. The file has no prompt, so Claude waits for \`${phrase}\` in the title or description.`, source: 'trigger', isGap: moment === 'opened' }
   }
   const isRunning = reached?.outcome === 'runs'
   switch (moment) {
@@ -178,7 +185,7 @@ function write(workflow: Workflow, moment: Exclude<MomentId, 'draft' | 'fork' | 
       if (reached?.claude.kind === 'security-review')
         return { text: 'No. The security review runs once for each pull request. Set `run-every-commit: true` to change that.', source: 'securityReview', isGap: true }
       if (reached?.outcome === 'stops')
-        return { text: 'The run starts, then stops. Anthropic’s review plugin is told to stop when Claude has already commented. You get one review for each pull request.', source: 'reviewPlugin', isGap: true }
+        return { text: `${thenStops(reached)} Anthropic’s review plugin is told to stop when Claude has already commented. You get one review for each pull request.`, source: 'reviewPlugin', isGap: true }
       return { text: 'No. A push does not start Claude.', source: 'pullRequestEvent', isGap: outcomes.opened !== 'no' }
     case 'ready':
       if (isRunning)
@@ -197,7 +204,7 @@ function write(workflow: Workflow, moment: Exclude<MomentId, 'draft' | 'fork' | 
         return { text: comment === undefined ? 'Yes, with any comment.' : `Yes, with ${place} “${comment}”.`, source: 'modes' }
       }
       if (reached?.outcome === 'stops')
-        return { text: 'The run starts, then stops. The plugin is told to stop when Claude has already commented.', source: 'reviewPlugin', isGap: true }
+        return { text: `${thenStops(reached)} The plugin is told to stop when Claude has already commented.`, source: 'reviewPlugin', isGap: true }
       return { text: 'No. Comments do not start Claude.', source: 'issueComment' }
   }
 }
@@ -216,7 +223,7 @@ function writeDraft(workflow: Workflow, steps: ClaudeStep[], reached: Reached | 
   if (reached.fault)
     return writeFault(reached.fault, reached.starts)
   if (reached.outcome === 'stops')
-    return { text: 'The run starts, then stops. The plugin skips drafts.', source: 'reviewPlugin' }
+    return { text: `${thenStops(reached)} The plugin skips drafts.`, source: 'reviewPlugin' }
   if (reached.outcome === 'waits')
     return { text: 'The same. Claude waits for a mention.', source: 'trigger' }
   if (reached.outcome === 'maybe')
@@ -242,7 +249,7 @@ function writeFork(reached: Reached | undefined, comment: Reached | undefined, o
   if (reached?.fault)
     return writeFault(reached.fault, reached.starts)
   if (reached?.outcome === 'fails')
-    return isTarget ? { text: 'The run fails. The action refuses people without write access.', source: 'whoCanTrigger' } : { text: 'No review. GitHub gives a run from a public fork no secrets, so Claude cannot log in.', source: 'forkSecrets' }
+    return isTarget ? { text: `${reached.starts === 'yes' ? 'The run fails.' : 'When a run starts, it fails.'} The action refuses people without write access.`, source: 'whoCanTrigger' } : { text: 'No review. GitHub gives a run from a public fork no secrets, so Claude cannot log in.', source: 'forkSecrets' }
   if (outcomes.comment === 'runs' || outcomes.comment === 'maybe')
     return { text: 'No. The newest action skips forks, also when someone asks in a comment.', source: 'forks' }
   return isIdle(outcomes) ? NOT_THEN : { text: 'No. Forks are skipped.', source: 'forks' }

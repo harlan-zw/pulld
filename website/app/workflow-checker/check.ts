@@ -81,7 +81,7 @@ function starters(workflow: Workflow, steps: ClaudeStep[]): string {
     return isFiltered ? 'Claude never runs. The filters in this file leave out every pull request.' : 'Claude never runs. An `if` line in this file is always false.'
   }
   const names = possible.map(({ event, action }) => action === undefined ? STARTERS[event] ?? `GitHub sends \`${event}\`` : ACTIONS[action] ?? `a pull request gets \`${action}\``)
-  return `A pull request does not start this file by itself. It runs when ${[...new Set(names)].join(', or when ')}.`
+  return `A pull request does not start this file by itself. It can run when ${[...new Set(names)].join(', or when ')}.`
 }
 
 const FAILURES = {
@@ -117,7 +117,7 @@ function summarize(workflow: Workflow, steps: ClaudeStep[], moments: MomentAnswe
 function withFault(headline: string, workflow: Workflow, steps: ClaudeStep[]): string {
   const faults = steps.map(claude => faultOf(workflow, claude, 'pull_request'))
   const isBroken = !/never runs/.test(headline) && faults.every(fault => fault === 'github login')
-  return isBroken ? `${headline} The run then fails, because Claude cannot log in to GitHub.` : headline
+  return isBroken ? `${headline} A run then fails, because Claude cannot log in to GitHub.` : headline
 }
 
 function correct(workflow: Workflow, first: Reading): Correction | undefined {

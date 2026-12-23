@@ -22,6 +22,8 @@ const REASONS: [RegExp, string | ((match: RegExpExecArray) => string)][] = [
 
 const SENTENCES: Record<string, string> = {
   'prompt': 'The prompt comes from another step or a setting. When it is empty, Claude does nothing.',
+  'allow_fork_prs': 'The value of `allow_fork_prs` is not in this file.',
+  'allowed_bots': 'The names in `allowed_bots` are not in this file.',
   'comment.edited': 'It starts only when someone edits a comment.',
   'dependabot secrets': 'Save the login as a Dependabot secret too.',
 }

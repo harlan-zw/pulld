@@ -3,7 +3,7 @@ import type { Level, SetupAnswer } from './setup.ts'
 import type { SourceId } from './sources.ts'
 import type { ClaudeStep, Workflow } from './workflow.ts'
 import { isReview } from './claude.ts'
-import { COMMENT_EVENTS, exampleScope } from './events.ts'
+import { COMMENT_EVENTS, exampleScope, PULL_REQUEST_EVENTS } from './events.ts'
 import { evaluate, fillIn, readable, segmentsOf, textOf, truth, UNKNOWN } from './expression.ts'
 import { reachedAt } from './moments.ts'
 import { isMapping } from './workflow.ts'
@@ -57,8 +57,11 @@ function judge(setting: Setting, workflow: Workflow, events: string[], isPushed:
   const comments = setting.isWholeWorkflow ? COMMENT_EVENTS.filter(event => workflow.events[event] && cancels(event) === 'yes') : []
   if (comments.some(event => nameFor(event, 1, 1) !== undefined && nameFor(event, 1, 1) === nameFor(event, 2, 1)))
     return { level: 'change', text: 'All comments share one group, so a comment on one pull request can stop a run on another. Add `github.event.issue.number` to the group.', source: 'issueComment' }
-  if (comments.some(event => [...names.map(({ first }) => first), nameFor(event, 1, 1)].includes(nameFor(event, 1, 2) ?? '')))
+  const isStoppedByComment = ({ first }: { first?: string }) => first !== undefined && comments.some(event => nameFor(event, 1, 2) === first)
+  if (names.some(name => PULL_REQUEST_EVENTS.includes(name.event) && isStoppedByComment(name)))
     return { level: 'change', text: 'Any new comment on the pull request stops a review that is still going, because comments share the group.' }
+  if (names.some(isStoppedByComment))
+    return { level: 'change', text: 'When Claude works on a comment, any new comment on the pull request stops it, because comments share the group.' }
 
   if (!isPushed)
     return undefined

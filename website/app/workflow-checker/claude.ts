@@ -2,7 +2,7 @@ import type { EventCase, MomentId } from './events.ts'
 import type { Truth } from './expression.ts'
 import type { ClaudeStep, Workflow } from './workflow.ts'
 import { COMMENT_EVENTS, eventsFor, PULL_REQUEST_EVENTS } from './events.ts'
-import { fillIn, plainText, truth } from './expression.ts'
+import { fillIn, plainText, readable, textOf, truth, UNKNOWN } from './expression.ts'
 import { needsIdToken } from './permissions.ts'
 import { environmentOf, stepsOf } from './workflow.ts'
 
@@ -48,9 +48,19 @@ export function tracksProgress(claude: ClaudeStep): boolean {
   return isTrue(claude.inputs.track_progress) || (claude.inputs.track_progress?.includes('${{') === true && truth(fillIn(claude.inputs.track_progress, eventsFor('opened')[0]!.scopes[0]!)) === 'yes')
 }
 
+/** Whether a setting is `true` in one event. An expression can depend on something that the file does not show. */
+function settingOf(value: string | undefined, event: EventCase): Truth {
+  if (!value?.includes('${{'))
+    return isTrue(value) ? 'yes' : 'no'
+  const texts = new Set(event.scopes.map(scope => textOf(readable(() => fillIn(value, scope), UNKNOWN))))
+  if (texts.size > 1 || texts.has(undefined))
+    return 'maybe'
+  return isTrue([...texts][0]) ? 'yes' : 'no'
+}
+
 /** Bots that the action accepts. Claude's own account is on some lists, but it does not open pull requests by itself. */
 export function allowedBots(claude: ClaudeStep): string[] {
-  return (claude.inputs.allowed_bots ?? '').split(',').map(name => name.trim()).filter(name => name && !/^(?:claude|github-actions)(?:\[bot\])?$/i.test(name))
+  return (claude.inputs.allowed_bots ?? '').split(',').map(name => name.trim()).filter(name => name && !name.includes('${{') && !/^(?:claude|github-actions)(?:\[bot\])?$/i.test(name))
 }
 
 const REPEAT_WORDS = [
@@ -114,21 +124,21 @@ function mentions(comment: string, phrase: string): boolean {
 function actionOutcome(workflow: Workflow, claude: ClaudeStep, moment: MomentId, event: EventCase, isForkComment: boolean): StepOutcome {
   const { inputs } = claude
   const isPullRequest = PULL_REQUEST_EVENTS.includes(event.event)
-  const allowsForks = isTrue(inputs.allow_fork_prs) || claude.version === 'beta'
+  const allowsForks = claude.version === 'beta' ? 'yes' : settingOf(inputs.allow_fork_prs, event)
 
   if (moment === 'fork' && isPullRequest) {
     // A fork's pull_request run gets no secrets, and an outsider has no write access.
     if (event.event === 'pull_request')
-      return { outcome: allowsForks ? 'fails' : 'stops' }
+      return { outcome: allowsForks === 'no' ? 'stops' : 'fails' }
     const answer = letsOutsidersIn(claude)
     if (answer === 'no')
       return { outcome: 'fails' }
-    if (!allowsForks)
+    if (allowsForks === 'no')
       return { outcome: 'stops' }
-    if (answer === 'maybe')
-      return { outcome: 'maybe', doubt: 'github.actor' }
+    if (answer === 'maybe' || allowsForks === 'maybe')
+      return { outcome: 'maybe', doubt: answer === 'maybe' ? 'github.actor' : 'allow_fork_prs' }
   }
-  if (isForkComment && !allowsForks)
+  if (isForkComment && allowsForks === 'no')
     return { outcome: 'stops' }
 
   const fault = faultOf(workflow, claude, event.event)
@@ -137,7 +147,7 @@ function actionOutcome(workflow: Workflow, claude: ClaudeStep, moment: MomentId,
   if (event.bot) {
     const allowed = allowedBots(claude).map(name => name.toLowerCase().replace(/\[bot\]$/, ''))
     if (!allowed.includes('*') && !allowed.includes(event.bot.replace(/\[bot\]$/, '')))
-      return { outcome: 'fails' }
+      return inputs.allowed_bots?.includes('${{') ? { outcome: 'maybe', doubt: 'allowed_bots' } : { outcome: 'fails' }
     if (event.bot === 'dependabot[bot]')
       return { outcome: 'maybe', doubt: 'dependabot secrets' }
   }

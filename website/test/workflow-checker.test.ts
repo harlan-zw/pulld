@@ -330,6 +330,14 @@ describe('runs that overlap', () => {
     expect(group(name)).toMatchObject({ level: 'good' })
   })
 
+  it('knows which runs a new comment stops', () => {
+    const on = 'pull_request:\n  issue_comment: { types: [created] }'
+    const root = (group: string) => `concurrency: { group: ${JSON.stringify(group)}, cancel-in-progress: true }\n`
+    const number = '${{ github.event.pull_request.number || github.event.issue.number }}'
+    expect(setup({ on, root: root(number) }, 'concurrency')?.text).toMatch(/^Any new comment on the pull request stops a review/)
+    expect(setup({ on, root: root(`${number}-\${{ github.event_name }}`) }, 'concurrency')?.text).toMatch(/^When Claude works on a comment/)
+  })
+
   it('says that a run waits when nothing cancels it', () => {
     expect(setup({ job: '    concurrency: "${{ github.ref }}"\n' }, 'concurrency')).toMatchObject({ level: 'change', text: expect.stringMatching(/^The second run waits/) })
   })
@@ -376,6 +384,13 @@ describe('comments', () => {
 })
 
 describe('forks', () => {
+  it('says perhaps when another step decides about forks or bots', () => {
+    const withInputs = (inputs: string) => REVIEW_STEP.replace('          prompt:', `${inputs}          prompt:`)
+    const forks = withInputs('          github_token: ${{ github.token }}\n          allowed_non_write_users: "*"\n          allow_fork_prs: ${{ needs.gate.outputs.trusted }}\n')
+    expect(outcomes({ on: 'pull_request_target:', steps: forks })).toMatchObject({ fork: 'maybe' })
+    expect(outcomes({ steps: withInputs('          allowed_bots: ${{ vars.BOTS }}\n') })).toMatchObject({ bot: 'maybe' })
+  })
+
   it('fails for an outsider on pull_request_target', () => {
     expect(outcomes({ on: 'pull_request_target:' })).toMatchObject({ fork: 'fails' })
   })
@@ -406,6 +421,14 @@ describe('does it check a fix', () => {
     ['Be kind.', true],
   ])('reads “%s”', (line, isGap) => {
     expect(follow(line)).toMatchObject({ isGap })
+  })
+})
+
+describe('files that no pull request starts', () => {
+  it('names only the events that reach Claude', () => {
+    const on = 'issues: { types: [labeled] }\n  issue_comment: { types: [created] }\n  workflow_dispatch:'
+    const { summary } = check({ on, condition: 'github.event_name == \'issues\' || github.event_name == \'workflow_dispatch\'' })
+    expect(summary).toBe('A pull request does not start this file by itself. It can run when something happens to an issue, or when someone starts it by hand.')
   })
 })
 
