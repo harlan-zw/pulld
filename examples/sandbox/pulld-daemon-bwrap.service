@@ -29,7 +29,7 @@ Restart=on-failure
 RestartSec=5s
 
 # Do not add EnvironmentFile= for daemon.env. Bubblewrap would keep the token in its own environment, inside the sandbox.
-# The shell below opens daemon.env as file 3 instead. Only the daemon reads it, and the sandbox does not contain it.
+# The shell below opens daemon.env as file 3 instead. That needs Pulldemon 0.29.0 or later. Only the daemon reads it, and the sandbox does not contain it.
 Environment=HOME=%h
 Environment=XDG_CONFIG_HOME=%h/.config
 Environment=XDG_STATE_HOME=%h/.local/state
@@ -64,7 +64,7 @@ ExecStart=/bin/sh -c 'exec /usr/bin/bwrap "$$@" 3<%h/.config/pulld/daemon.env' s
   --chdir %h \
   -- \
   pulld start \
-  --env-file /dev/fd/3 \
+  --secrets-file /dev/fd/3 \
   --profile %h/.config/pulld/profile.yaml \
   --concurrency 1
 

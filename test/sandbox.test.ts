@@ -3,7 +3,7 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -102,6 +102,9 @@ describe('isPermittedHostPath', () => {
       '/etc',
       '/var',
       '/etc/passwd',
+      '/private/etc/ssh',
+      '/private/var/db/mds',
+      '/Users',
       '/proc/self/environ',
       homedir(),
       '~',
@@ -1025,10 +1028,10 @@ describe('prepareJobSandbox', () => {
       homeDir: hostHome,
     })
     expect(profile).toContain('(version 1)')
-    // Must restrict signals to same-sandbox/self so jobs cannot signal the daemon or sibling jobs
-    expect(profile).toContain('(deny signal)')
+    // Closed unless named, so a new macOS service starts closed. Jobs cannot signal the daemon or sibling jobs.
+    expect(profile).toContain('(deny default)')
+    expect(profile).not.toContain('(allow default)')
     expect(profile).toContain('(allow signal (target same-sandbox))')
-    expect(profile).toContain('(allow signal (target self))')
     // Must deny ALL file reads globally first before selectively allowing only scoped paths
     const globalDenyReadIdx = profile.indexOf('(deny file-read*)')
     const allowReadIdx = profile.indexOf('(allow file-read*')
@@ -1364,7 +1367,7 @@ describe('prepareJobSandbox', () => {
 
   it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {
     const sb = await prepareJobSandbox({
-      job: makeJob({ id: 'job-seatbelt-retry', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      job: makeJob({ id: 'job-seatbelt-retry' }),
       profile: DEFAULT_DAEMON_PROFILE,
       sandboxBackend: 'seatbelt',
     })
@@ -1536,8 +1539,10 @@ describe('prepareJobSandbox', () => {
       if (result._tag === 'Err')
         throw new Error(result.error.message)
       const { workspaceDir } = result.value
+      // A Mac's disk ignores case, so `Agents.md` would find the base's own `AGENTS.md`. Compare exact names.
+      const names = await readdir(workspaceDir, { recursive: true })
       for (const path of hostile.filter(path => path !== 'AGENTS.md'))
-        expect(existsSync(join(workspaceDir, path)), path).toBe(false)
+        expect(names, path).not.toContain(path)
       expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('BASE [style](docs/style.md)\n')
       expect(existsSync(join(workspaceDir, 'packages/a/index.ts'))).toBe(true)
       expect(existsSync(join(workspaceDir, 'docs/agent-guide.md'))).toBe(true)

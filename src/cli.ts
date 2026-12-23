@@ -61,7 +61,7 @@ import {
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { requestControl } from './control.ts'
-import { findSecretHolder, hideStartSecrets } from './daemon-start.ts'
+import { findSecretHolder, hideStartSecrets, ignoreDebuggerSignal } from './daemon-start.ts'
 import { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { formatToolSignature } from './drivers/proposals.ts'
@@ -94,6 +94,8 @@ import {
   restartDaemonService,
   uninstallDaemonService,
 } from './service.ts'
+import { endByStopSignal, runUntilStopped, stopExitCode } from './stop-signal.ts'
+import { plainJson, plainText } from './terminal-text.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -592,7 +594,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const fetchFn = deps.fetch ?? globalThis.fetch
 
   const emitError = (failure: TaskFailure, json: boolean): number => {
-    stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
+    stderr(`${json ? plainJson({ _tag: 'Err', error: failure }) : plainText(failure.message)}\n`)
     return 1
   }
 
@@ -1015,7 +1017,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
-      const reviewRes = await runLocalReview({
+      const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
+        signal,
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1030,20 +1033,27 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      })
+      }), () => stderr('Stopping the review.\n'))
+      if (reviewRes._tag === 'Err' && stoppedBy) {
+        stderr('Stopped.\n')
+        return stopExitCode(stoppedBy)
+      }
       if (reviewRes._tag === 'Err')
         return emitError(reviewRes.error, command.json)
       if (reviewRes.value.licenseWarning)
         stderr(`${reviewRes.value.licenseWarning}\n`)
       for (const warning of reviewRes.value.warnings ?? [])
-        stderr(`${warning}\n`)
+        stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${JSON.stringify(reviewRes.value)}\n`)
+        stdout(`${plainJson(reviewRes.value)}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
+      // A review that finished before the stop still prints. The exit code still says that it was stopped.
+      if (stoppedBy)
+        return stopExitCode(stoppedBy)
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
 
@@ -1346,7 +1356,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
       const holder = sandboxBackend === 'none' && outerSandbox && (deps.platform ?? process.platform) === 'linux' ? findSecretHolder(token) : undefined
       if (holder)
-        stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --env-file, as docs/guides/sandbox.md shows.\n`)
+        stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --secrets-file, as docs/guides/sandbox.md shows.\n`)
 
       const daemonStateDir = resolveDefaultStateDir(env)
       const controlSocketPath = command.noControlSocket
@@ -2048,11 +2058,13 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 }
 
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  ignoreDebuggerSignal()
   try {
     const start = argv[0] === 'start' ? hideStartSecrets(argv) : ok({ args: [...argv], env: process.env })
     if (start._tag === 'Err')
       throw new Error(start.error.message)
     process.exitCode = await runCli(start.value.args, { env: start.value.env })
+    await endByStopSignal(process.exitCode)
   }
   catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error)

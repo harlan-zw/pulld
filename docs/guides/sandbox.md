@@ -57,9 +57,9 @@ EOF
 - **Read-only binaries and profile:** `%h/.local/bin`, `%h/.local/share/pnpm`, `%h/.local/share/claude`, and `%h/.config/pulld/profile.yaml` mount read-only.
 - **Scoped auth mounts only:** Only `%h/.claude`, `%h/.claude.json`, and `%h/.codex` bind-mount read-write so vendor CLIs can refresh OAuth tokens.
 - **Hidden secrets and repos:** `~/.ssh`, `~/.config/gh`, `~/.config/pulld/daemon.env`, and local code repositories do not exist inside the sandbox.
-- **Token of the daemon:** The unit opens `daemon.env` as file 3, and `pulld start --env-file /dev/fd/3` reads and closes it. No process in the sandbox has the token in its environment.
+- **Token of the daemon:** The unit opens `daemon.env` as file 3, and `pulld start --secrets-file /dev/fd/3` reads and closes it. No process in the sandbox has the token in its environment.
   Do not add `EnvironmentFile=` to this unit, because Bubblewrap would keep the token in its own environment.
-  The daemon prints a warning at start when another process in the sandbox holds the token. If your copy of the unit is older than Pulldemon 0.29.0, copy it again.
+  The daemon prints a warning at start when another process in the sandbox holds the token. If your copy of the unit is older, copy it again. This unit needs Pulldemon 0.29.0 or later. An older version does not know `--secrets-file` and restarts again and again.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 
