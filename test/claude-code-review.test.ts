@@ -156,7 +156,8 @@ describe('how a review ends', () => {
     ['2.1.292, no problem, in words too', `No findings.\n\n${list()}`, `No findings.\n\n${list()}`, 0],
     ['2.1.311, no problem, in words too', `No findings.\n\n${list()}`, 'No findings.\n\nNo findings.', 0],
     ['2.1.352 and later, no problem, in words too', `No findings.\n\n${list()}`, `No findings.\n\n${CLEAN}`, 0],
-    ['a list without a code fence', '[]', CLEAN, 0],
+    // Three real reviews ended like this: claude-sonnet-5-6 on 2.1.357, with a change of code, of tests and of config.
+    ['a real clean review, a list without a code fence', '[]', CLEAN, 0],
     ['a list in a fence with capitals', list(important).replace('json', 'JSON'), '1 finding:\n\n1. `src/checkin.ts:106`: Anyone can be checked in.\n\n   Failure scenario: Scan the code.', 1],
     ['2.1.292, one problem', list(important), list(important), 1],
     ['2.1.311 and later, one problem', list(important), '1 finding:\n\n1. `src/checkin.ts:106`: Anyone can be checked in.', 1],
