@@ -2198,7 +2198,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const [, notes] = message.split('turn timed out.')
     if (notes === undefined)
       return err({ ...result.error, message })
-    return err({ ...result.error, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Run the review again, or review a smaller change.${notes && `\n\n${notes.trim()}`}` })
+    return err({ ...result.error, outOfTime: true, message: `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${tracker.progress() && ` It ${tracker.progress().toLowerCase()}.`} Run the review again, or review a smaller change.${notes && `\n\n${notes.trim()}`}` })
   }
 
   // The two reviews are merged by title later, so take the mark from each of them first.

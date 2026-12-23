@@ -152,7 +152,7 @@ describe('a long review', () => {
   it('says how far it got when it found nothing in time', async () => {
     const { driver } = reviewer('Claude turn timed out.')
     const review = await runLocalReview({ ...await checkout(), baseRef: 'main', bwrapAvailable: true, drivers: [driver] })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time. Run the review again, or review a smaller change.' } })
+    expect(review).toMatchObject({ _tag: 'Err', error: { outOfTime: true, message: 'Time ran out after 8 minutes, before Claude Code listed any problem. It looked at the code 1 time. Run the review again, or review a smaller change.' } })
   })
 
   it.each(['Claude turn timed out. Its notes so far:', 'Claude Code gave an answer that Pulldemon could not read:'])('never prints a key from the text after "%s"', async (cause) => {

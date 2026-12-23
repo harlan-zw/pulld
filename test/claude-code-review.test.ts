@@ -265,7 +265,8 @@ describe('running Claude Code\'s own review', () => {
   describe('when Claude Code stops after a first list', () => {
     // Taken from the real program: the review still ends as a success, and the notice stands last.
     const stopsAfter = (first: string, text: string) => {
-      const notice = (parent: string | null) => ({ type: 'assistant', parent_tool_use_id: parent, message: { model: '<synthetic>', content: [{ type: 'text', text }] } })
+      const error = text.includes('limit') ? 'rate_limit' : text.includes('401') ? 'authentication_failed' : 'invalid_request'
+      const notice = (parent: string | null) => ({ type: 'assistant', parent_tool_use_id: parent, error, message: { model: '<synthetic>', content: [{ type: 'text', text }] } })
       const limit = { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.floor(Date.now() / 1000) + 3600 } }
       return fakeClaude([...answer(first, '').slice(0, 1), ...(text.includes('limit') ? [limit] : []), notice('forked-command-code-review'), notice(null), ...answer(null, text).slice(-1)]).driver.review!(context())
     }
@@ -278,12 +279,17 @@ describe('running Claude Code\'s own review', () => {
       expect(await stopsAfter(list(), text)).toMatchObject({ _tag: 'Err', error })
     })
 
-    it('shows the first list as a partial review, and says why it stopped', async () => {
-      const result = await stopsAfter(list(important), 'You\'ve hit your 5-hour limit · resets 7:35am (Australia/Melbourne)')
+    // The reason can be posted on a pull request. Claude's own words hold the person's time zone, so they stay out.
+    it.each([
+      ['You\'ve hit your 5-hour limit · resets 7:35am (Australia/Melbourne)', 'A usage limit was reached'],
+      ['Failed to authenticate. API Error: 401 OAuth token has expired.', 'The Claude login ended'],
+      ['API Error: 400 Something is wrong with this request.', 'The review stopped'],
+    ])('shows the first list as a partial review, and says why it stopped: %s', async (text, cause) => {
+      const result = await stopsAfter(list(important), text)
       const proposal = result._tag === 'Ok' ? result.value.proposals[0] : undefined
       const { review, reason } = takePartialMark<Review>(proposal?.type === 'post_review' ? proposal : { event: 'COMMENT' })
       expect(review.findings).toMatchObject([{ path: 'src/checkin.ts', confidence: 60 }])
-      expect(reason).toBe('The review stopped while Claude was still checking these problems, so some may be wrong and others may be missing. Claude Code said: You\'ve hit your 5-hour limit · resets 7:35am (Australia/Melbourne)')
+      expect(reason).toBe(`${cause} while Claude was still checking these problems, so some may be wrong and others may be missing.`)
       expect(result).toMatchObject({ value: { usage: { costUsd: 0.05 } } })
     })
 

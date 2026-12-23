@@ -374,6 +374,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           isError = true
           limitConfirmed = !isMinuteLimit(JSON.stringify(parsed.message.content))
           errorLines.push('Claude rate limit')
+          if (ownReview && parsed.parent_tool_use_id)
+            endedBy = parsed.message.content.map(block => isPlainObject(block) && typeof block.text === 'string' ? block.text : '').join('').trim()
           return
         }
         const message: string[] = []
@@ -600,6 +602,18 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes}` : ''}`, ...(usage ? { usage } : {}) })
     }
 
+    // Claude Code calls its own review a success also when a limit, an ended login or an error cut it short.
+    // The last list is then only a draft. An empty one does not mean that the change is clean.
+    if (ownReview && (outcome.exitCode !== 0 || isError || endedBy !== undefined)) {
+      const notice = classifyClaudeFailure(endedBy ?? '')
+      const kind = notice._tag === 'Err' ? notice.error._tag : undefined
+      // This can be posted on a pull request, so leave out Claude's own words. A limit notice holds the person's time zone.
+      const cause = kind === 'Capacity' ? 'A usage limit was reached' : kind === 'Authorization' ? 'The Claude login ended' : 'The review stopped'
+      const unfinished = readUnfinished(`${cause} ${STILL_CHECKING}`)
+      if (unfinished)
+        return unfinished
+    }
+
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
       return classifyClaudeFailure(diagnostic, usage, limitConfirmed ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined)
@@ -607,11 +621,6 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (ownReview) {
       const printed = resultText ?? ''
-      // Claude Code calls the review a success also when a limit, an ended login or an error cut it short.
-      // The last list is then only a draft. An empty one does not mean that the change is clean.
-      const unfinished = endedBy === undefined ? undefined : readUnfinished(`The review stopped ${STILL_CHECKING}${endedBy && ` Claude Code said: ${toShownText(endedBy)}`}`)
-      if (unfinished)
-        return unfinished
       const answer = endedBy === undefined ? readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir) : { _tag: 'Unreadable' as const }
       if (answer._tag === 'Unreadable') {
         // The command runs apart from the main turn, so a limit or an ended login arrives here as plain text.
