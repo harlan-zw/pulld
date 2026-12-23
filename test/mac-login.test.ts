@@ -1,5 +1,5 @@
 import type { JobSpec } from '../src/protocol.ts'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -33,7 +33,7 @@ state=$(cat "$folder/$place")
 if [ "$1" = auth ]; then
   echo "$place auth" >> "$folder/calls"
   [ "$state" = silent ] && { echo 'Something broke'; exit 1; }
-  [ "$state" = yes ] || [ "$state" = expired ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"loggedIn":true}'; exit 0; }
+  [ "$state" = yes ] || [ "$state" = expired ] || [ "$state" = endless ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"loggedIn":true}'; exit 0; }
   echo '{"loggedIn":false}'; exit 1
 fi
 input=$(cat)
@@ -43,13 +43,14 @@ if [ "$place" = outside ]; then
   exit 0
 fi
 echo "inside review token=$CLAUDE_CODE_OAUTH_TOKEN settings=\${CLAUDE_CONFIG_DIR##*/}" >> "$folder/calls"
+[ "$state" = endless ] && { echo $$ > "$folder/pid"; sleep 300; }
 [ "$state" = expired ] && { echo 'OAuth token has expired (401)' >&2; exit 1; }
 cat <<'ANSWER'
 ${answer}
 ANSWER
 `
 
-type State = 'yes' | 'no' | 'silent' | 'expired'
+type State = 'yes' | 'no' | 'silent' | 'expired' | 'endless'
 
 async function onMac(options: { inside?: State, outside?: State, token?: string, keychain?: 'locked' | 'open' | 'unknown' } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'pulld-mac-login-'))
@@ -82,7 +83,7 @@ async function onMac(options: { inside?: State, outside?: State, token?: string,
     return { result, calls: (await readFile(join(bin, 'calls'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean) }
   }
   const doctor = () => runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-  return { start, doctor, bin }
+  return { start, doctor, bin, cwd, env }
 }
 
 describe('your own Claude login on a Mac', () => {
@@ -146,6 +147,25 @@ describe('your own Claude login on a Mac', () => {
   it('asks Claude Code when macOS does not say if the Keychain is locked', async () => {
     const { start } = await onMac({ keychain: 'unknown' })
     expect((await start()).result).toMatchObject({ _tag: 'Ok' })
+  })
+
+  it.each(['SIGKILL', 'SIGTERM'] as const)('ends Claude when Pulldemon itself ends (%s)', async (signal) => {
+    const { bin, cwd, env } = await onMac({ inside: 'endless' })
+    const script = `
+      import { runLocalReview } from ${JSON.stringify(join(import.meta.dirname, '../src/index.ts'))}
+      await runLocalReview({ baseRef: 'main', cwd: ${JSON.stringify(cwd)}, env: ${JSON.stringify(env)}, platform: 'darwin', probeSandbox: () => true })
+    `
+    // Nothing in this process handles a stop, so both signals end it at once, like a crash.
+    const pulldemon = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], { env: { ...env, TMPDIR: tmpdir() }, stdio: 'ignore' })
+    const isAlive = (pid: number) => spawnSync('kill', ['-0', String(pid)]).status === 0
+    const claude = Number(await vi.waitFor(async () => {
+      const pid = (await readFile(join(bin, 'pid'), 'utf8')).trim()
+      expect(pid).not.toBe('')
+      return pid
+    }, { timeout: 10_000 }))
+    expect(isAlive(claude)).toBe(true)
+    pulldemon.kill(signal)
+    await vi.waitFor(() => expect(isAlive(claude)).toBe(false), { timeout: 5000 })
   })
 
   it('offers only agents that a Mac may start', async () => {

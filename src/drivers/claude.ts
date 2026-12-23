@@ -219,6 +219,13 @@ function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retr
   return err({ _tag: 'Permanent', message: diagnostic.trim() || 'Claude failed to complete the turn.', ...withUsage })
 }
 
+/**
+ * macOS cannot end a program together with the one that started it. After a crash of Pulldemon, Claude
+ * would go on, on the person's plan. Pulldemon holds the other end of descriptor 3. When that closes,
+ * this ends Claude and everything that it started. `exec` keeps one process for Claude and its group.
+ */
+const END_WITH_PULLDEMON = '(read -r _ <&3; kill -s KILL -- "-$$") </dev/null >/dev/null 2>&1 & exec 3<&-; exec "$@"'
+
 function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals, fallbackToChild = true): void {
   if (!child.pid) {
     if (fallbackToChild && typeof child.kill === 'function')
@@ -434,12 +441,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const outcome = await new Promise<StreamOutcome>((resolveOutcome) => {
       let child: ChildProcess
       try {
-        child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
-          env: wrapped.env,
-          detached: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        })
+        const options = { cwd: ctx.sandbox.workspaceDir, env: wrapped.env, detached: true }
+        child = ctx.sandbox.macLogin
+          ? spawnProcess('/bin/sh', ['-c', END_WITH_PULLDEMON, 'sh', wrapped.command, ...wrapped.args], { ...options, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] })
+          : spawnProcess(wrapped.command, wrapped.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
       }
       catch {
         resolveOutcome({ _tag: 'Unavailable', message: `Cannot start Claude binary "${wrapped.command}".` })
@@ -448,6 +453,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
       if (typeof child.pid === 'number')
         ctx.onProcess?.(child.pid)
+      const lifeline = child.stdio?.[3]
+      lifeline?.on('error', () => {
+        // The helper of `END_WITH_PULLDEMON` can end first, together with Claude.
+      })
+      // Lets that helper go. Without this, the output never closes.
+      child.once('exit', () => lifeline?.destroy())
 
       const decoder = new TextDecoder('utf-8')
       let lineBuffer = ''
