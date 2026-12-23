@@ -131,7 +131,10 @@ async function locateFindings(review: Review, patches: readonly DiffIndex[], con
     const { quote: _quote, line: cited, ...rest } = finding
     let line = cited
     if (patches.length > 0 && finding.path !== undefined) {
-      const headFile = await readSafeWorkspaceTextFile(context.sandbox.workspaceDir, finding.path)
+      const { path } = finding
+      // The workspace can hold the base commit. A changed file has other line numbers there.
+      const isHeadFile = context.job.metadata?.snapshotHeadVerified !== false || !patches.some(patch => patch.has(path))
+      const headFile = isHeadFile ? await readSafeWorkspaceTextFile(context.sandbox.workspaceDir, path) : null
       line = resolveFindingLine(finding, patches, headFile ?? undefined)
       if (line === undefined && cited !== undefined)
         unconfirmed++

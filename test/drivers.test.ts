@@ -990,14 +990,16 @@ describe('review finding lines', () => {
   const finding = { summary: 'Bug', proof: 'It breaks.', severity: 'high', confidence: 90 }
   const review = (findings: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings }] })
 
-  async function reviewWith(files: Record<string, string>, findings: unknown[], incremental = false) {
+  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string) {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-lines-'))
     try {
       for (const [name, text] of Object.entries(files))
         await writeFile(join(workspaceDir, name), text)
+      if (linkTo)
+        await symlink(linkTo, join(workspaceDir, 'link'))
       const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings) })}\n`] }])
       const { ctx, events } = makeContext({
-        job: makeJob({ allowedOutputs: ['post_review'], ...(incremental ? { metadata: { incremental } } : {}) }),
+        job: makeJob({ allowedOutputs: ['post_review'], metadata }),
         sandbox: { workspaceDir, agentConfigDir: '/tmp/pulld-config', mcps: {} },
       })
       const result = await runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
@@ -1044,7 +1046,7 @@ describe('review finding lines', () => {
     }, [
       { ...finding, path: 'a.ts', line: 7 },
       { ...finding, path: 'b.ts', line: 1, quote: 'three' },
-    ], true)
+    ], { incremental: true })
     expect(result.review.findings).toMatchObject([{ path: 'a.ts', line: 103 }, { path: 'b.ts', line: 3 }])
   })
 
@@ -1052,6 +1054,24 @@ describe('review finding lines', () => {
     const { result, events } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'a.ts', line: 900 }])
     expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts' }])
     expect(events).toContainEqual({ type: 'agent.log', stream: 'system', summary: 'Line not confirmed for 1 finding. Showing the file only.' })
+  })
+
+  // GitHub reviews can unpack the base commit. Its line numbers differ in a changed file.
+  it('trusts a changed file only from the reviewed commit', async () => {
+    const files = { '.pulld-diff.patch': patch, 'a.ts': 'x\n'.repeat(200), 'b.ts': 'one\ntwo\nthree' }
+    const findings = [{ ...finding, path: 'a.ts', line: 150 }, { ...finding, path: 'b.ts', line: 1, quote: 'three' }]
+    const head = await reviewWith(files, findings, { snapshotHeadVerified: true })
+    expect(head.result.review.findings).toMatchObject([{ path: 'a.ts', line: 150 }, { path: 'b.ts', line: 3 }])
+    const base = await reviewWith(files, findings, { snapshotHeadVerified: false })
+    expect(base.result.review.findings).toEqual([{ ...finding, path: 'a.ts' }, { ...finding, path: 'b.ts', line: 3 }])
+  })
+
+  it('never reads through a folder link that leaves the workspace', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'pulld-outside-'))
+    await writeFile(join(outside, 'secret.txt'), 'one\nsecret text\n')
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'link/secret.txt', line: 1, quote: 'secret text' }], {}, outside)
+      .finally(() => rm(outside, { recursive: true, force: true }))
+    expect(result.review.findings).toEqual([{ ...finding, path: 'link/secret.txt' }])
   })
 
   it('leaves lines alone when the workspace has no patch', async () => {
