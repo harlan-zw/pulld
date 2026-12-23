@@ -757,7 +757,8 @@ function collectPermittedToolRoBinds(
       continue
     if (covered.some(prefix => isCoveredByPathPrefix(candidate, prefix)))
       continue
-    if (protectedRoots.some(root => isCoveredByPathPrefix(root, candidate)))
+    const realCandidate = realpathSync(candidate)
+    if (protectedRoots.some(root => isCoveredByPathPrefix(root, candidate) || isCoveredByPathPrefix(root, realCandidate)))
       continue
     binds.push(candidate)
     covered.push(candidate)
@@ -885,9 +886,9 @@ export function buildBwrapCommand(
   }
 
   const loginFile = options.loginFile ? resolve(options.loginFile) : undefined
-  // Keeps a PATH folder that surrounds the login out of the sandbox.
+  // Keeps a PATH folder that surrounds the login out of the sandbox, also when a link leads there.
   if (loginFile)
-    protectedRoots.push(loginFile)
+    protectedRoots.push(loginFile, existsSync(loginFile) ? realpathSync(loginFile) : loginFile)
 
   for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots)) {
     bwrapArgs.push('--ro-bind', toolDir, toolDir)

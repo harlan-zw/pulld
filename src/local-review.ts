@@ -37,7 +37,7 @@ import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, watchClaudeLogin } from './local-readiness.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -2065,7 +2065,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
-      return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+      const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
+      const result = await runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+      const clash = findClash?.()
+      if (clash)
+        warnings.push(clash)
+      return result
     }
     const first = await attempt()
     // Claude on the host can replace the login file during a review. A second mount picks up the new one.

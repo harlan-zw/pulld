@@ -4,7 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { claudeEnvironment } from '../claude-environment.ts'
+import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
@@ -26,8 +26,13 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+/** Removes Base64 text that holds an Anthropic token, at each of its three alignments. Plain tokens are scrubbed later. */
+function hideEncodedTokens(text: string): string {
+  return text.replace(/[\w+/=-]{12,}/g, run => /c2stYW50L|NrLWFudC|zay1hbnQt/.test(run) ? '[redacted]' : run)
+}
+
 function truncateSummary(text: string): string {
-  const trimmed = text.trim()
+  const trimmed = hideEncodedTokens(text.trim())
   if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
     return trimmed
   return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
@@ -85,23 +90,13 @@ export async function checkPathGuard(
   return err({ _tag: 'Configuration', message: message.replaceAll(homedir(), '~') })
 }
 
-function buildGuardSettingsJson(guardCommand: string, loginFile: string | undefined): string {
+function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
   return JSON.stringify({
-    // A second lock on the login, inside Claude itself. It holds even if the guard process cannot start.
-    ...(loginFile ? { permissions: { deny: [`Read(/${loginFile})`] } } : {}),
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: 'Read|Grep|Glob|Edit|Write',
-          hooks: [
-            {
-              type: 'command',
-              command: guardCommand,
-            },
-          ],
-        },
-      ],
-    },
+    // A second lock on the login, inside Claude itself. The path is a pattern there, so escape its brackets.
+    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '\\$&')})`] },
+    ...(guardCommand
+      ? { hooks: { PreToolUse: [{ matcher: 'Read|Grep|Glob|Edit|Write', hooks: [{ type: 'command', command: guardCommand }] }] } }
+      : {}),
   })
 }
 
@@ -240,8 +235,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const guardCommand = guardScriptPath ? formatGuardCommand(guardScriptPath, ctx.sandbox.guardNodePath) : undefined
     if (ctx.sandbox.loginFile && !guardCommand)
       return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
-    if (guardCommand)
-      args.push('--settings', buildGuardSettingsJson(guardCommand, ctx.sandbox.loginFile))
+    args.push('--settings', buildSettingsJson(ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv), guardCommand))
     if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
@@ -311,7 +305,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
           else if (block.type === 'text' && typeof block.text === 'string') {
-            message.push(block.text)
+            message.push(hideEncodedTokens(block.text))
             if (block.text.trim())
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
@@ -346,7 +340,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           else {
             if (resultText)
               assistantTextParts.push(resultText)
-            resultText = parsed.result
+            resultText = hideEncodedTokens(parsed.result)
           }
         }
         if (parsed.is_error === true)
@@ -489,7 +483,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...(sessionId !== undefined ? { sessionId } : {}),
       finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
       ...(usage !== undefined ? { usage } : {}),
-    }, textDeltas.length ? [...assistantTextParts, textDeltas.join('')] : assistantTextParts)
+    }, textDeltas.length ? [...assistantTextParts, hideEncodedTokens(textDeltas.join(''))] : assistantTextParts)
   }
 
   return {
