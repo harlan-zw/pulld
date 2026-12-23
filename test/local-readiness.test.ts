@@ -127,7 +127,7 @@ describe('first local review', () => {
 
   it('explains on a Mac why Codex cannot review, and names the next step', async () => {
     const { env, ...options } = await fixture()
-    const withKey = { ...env, PATH: process.env.PATH, OPENAI_API_KEY: 'a key that would work on Linux' }
+    const withKey = { ...env, OPENAI_API_KEY: 'a key that would work on Linux' }
     const doctor = await runDoctor({ env: withKey, platform: 'darwin', checkSandbox })
     const review = await runLocalReview({ ...options, env: withKey, driver: 'codex', platform: 'darwin', probeSandbox: () => true })
     const reason = expect.stringContaining('Pulldemon cannot review with Codex on a Mac yet, because macOS lets an agent with a shell read secrets')
