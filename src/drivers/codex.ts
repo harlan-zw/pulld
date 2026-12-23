@@ -35,6 +35,9 @@ const UNTRUSTED_SETTINGS = [
   'web_search="disabled"',
 ]
 
+/** Codex needs its key to reach the model. The commands that it runs do not. */
+const HIDE_KEYS_SETTING = 'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]'
+
 const CODEX_ENV_ALLOWLIST = new Set([
   'HOME',
   'PATH',
@@ -308,6 +311,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           '-C',
           ctx.sandbox.workspaceDir,
         ]
+
+    args.push('-c', HIDE_KEYS_SETTING)
 
     if (ctx.trustTier !== 'trusted') {
       args.push('--ignore-user-config', '--ignore-rules')

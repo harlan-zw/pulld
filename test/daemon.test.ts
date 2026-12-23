@@ -2500,7 +2500,11 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it.each(['codex', 'agy'] as const)('routes untrusted auto jobs away from %s when PULLD_OUTER_SANDBOX=1 and fails fast when a job names it', async (blocked) => {
+  it.each([
+    ['codex', undefined, 'trusted jobs only'],
+    ['codex', '1', 'trusted jobs only'],
+    ['agy', '1', 'PULLD_OUTER_SANDBOX'],
+  ] as const)('routes untrusted auto jobs away from %s with PULLD_OUTER_SANDBOX=%s and fails fast when a job names it', async (blocked, outerSandbox, reason) => {
     const sockets: MockWebSocket[] = []
     const ranDrivers: Array<{ jobId: string, driver: string }> = []
 
@@ -2523,7 +2527,7 @@ describe('startPulldDaemon', () => {
       daemonId: 'daemon-outer-sandbox',
       profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
       drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
-      env: { ...process.env, PULLD_OUTER_SANDBOX: '1' },
+      env: { ...process.env, PULLD_OUTER_SANDBOX: outerSandbox },
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
         sockets.push(ws)
@@ -2606,7 +2610,7 @@ describe('startPulldDaemon', () => {
         f => f._tag === 'DaemonEvent' && f.jobId === 'job-outer-untrusted-codex' && f.event.type === 'job.completed',
       )
       expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.status : undefined).toBe('failed')
-      expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.message : '').toContain('PULLD_OUTER_SANDBOX')
+      expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.message : '').toContain(reason)
 
       const pinnedFail = ws.sentFrames.find(
         f => f._tag === 'DaemonEvent' && f.jobId === 'job-outer-untrusted-pinned' && f.event.type === 'job.completed',

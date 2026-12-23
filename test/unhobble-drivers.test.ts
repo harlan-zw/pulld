@@ -114,6 +114,8 @@ describe('unhobbling harness signals and driver calibration', () => {
       '--json',
       '--skip-git-repo-check',
       '-c',
+      'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]',
+      '-c',
       'model_reasoning_effort="high"',
       '-',
     ])

@@ -198,3 +198,14 @@ it('gives Codex only our instructions and settings on an untrusted job', async (
   const trusted = (await run(driver, 'trusted')).start.args
   expect(trusted.filter(arg => switches.includes(arg) || arg === '--ignore-rules')).toEqual([])
 })
+
+it.each(['untrusted', 'trusted'] as const)('keeps API keys out of the commands that Codex runs on a job that is %s', async (trustTier) => {
+  await install('codex', 'Fine.')
+  const driver = createCodexDriver({ binary: join(root, 'bin/codex') })
+  const setting = 'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]'
+  const first = (await run(driver, trustTier)).start.args
+  expect(first[first.indexOf(setting) - 1]).toBe('-c')
+  const resumed = (await run({ ...driver, run: ctx => driver.resume(ctx, 'c', { round: 1, passed: false, outputTail: 'Failed.' }) }, trustTier)).start.args
+  expect(resumed.slice(0, 2)).toEqual(['exec', 'resume'])
+  expect(resumed[resumed.indexOf(setting) - 1]).toBe('-c')
+})

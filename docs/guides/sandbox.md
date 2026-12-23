@@ -60,6 +60,13 @@ EOF
 - **Environment injection:** systemd reads `EnvironmentFile=%h/.config/pulld/daemon.env` before launching `bwrap`.
   Pulldemon strips `PULLD_DAEMON_TOKEN` before spawning `claude`, `codex`, `agy`, or `opencode`.
 
+### Which agent programs run untrusted jobs
+
+Every review of a fork is an untrusted job, and so is every review from a `pull_request_target` workflow.
+The daemon runs untrusted jobs with Claude Code or OpenCode. It never gives them to Codex, because Codex always has a shell.
+It does not give them to Antigravity with `PULLD_OUTER_SANDBOX=1`, because all jobs share one home folder there.
+`pulldemon review` can still use Codex. In the sandbox, its shell can read files but cannot change them, and your API key is not in its environment.
+
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 
 Ubuntu 24.04 and newer enable AppArmor unprivileged user namespace restrictions by default (`kernel.apparmor_restrict_unprivileged_userns=1`).

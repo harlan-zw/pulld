@@ -839,6 +839,30 @@ describe('prepareJobSandbox', () => {
     }
   })
 
+  it.each([
+    ['a link to a file outside', (dir: string) => symlink('/etc/hostname', join(dir, 'entry'))],
+    ['a link to a folder outside', (dir: string) => symlink('/etc', join(dir, 'entry'))],
+    ['a relative link outside', (dir: string) => symlink('../../../../etc/hostname', join(dir, 'entry'))],
+    ['a link inside the project', (dir: string) => symlink('ok.txt', join(dir, 'entry'))],
+    ['a hard link', (dir: string) => link(join(dir, 'ok.txt'), join(dir, 'entry'))],
+  ])('refuses a project with %s when no sandbox surrounds the job', async (_label, add) => {
+    // An agent program can follow a link, so this check keeps it inside the project.
+    const archive = await createTarGzBuffer(async (dir) => {
+      await writeFile(join(dir, 'ok.txt'), 'hello\n')
+      await add(dir)
+    })
+    for (const metadata of [undefined, { webhookOrigin: true }]) {
+      const result = await prepareJobSandbox({
+        job: makeJob({ trustTier: 'untrusted', ...(metadata ? { metadata } : {}) }),
+        profile: DEFAULT_DAEMON_PROFILE,
+        snapshotArchive: archive,
+        sandboxBackend: 'none',
+        hostEnv: { PULLD_OUTER_SANDBOX: '1' },
+      })
+      expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringMatching(/disallowed (?:symlink|hardlink) entry/) } })
+    }
+  })
+
   it('initializes an external sealed baseline git dir outside workspaceDir, ignores agent-written .git/config, tracks gitignored snapshot files, and leaves untrusted jobs without baseline git', async () => {
     const archive = await createTarGzBuffer(async (dir) => {
       await mkdir(join(dir, 'src'), { recursive: true })
