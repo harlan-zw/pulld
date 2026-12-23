@@ -35,7 +35,7 @@ import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/rout
 import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
-import { isEarlyEnd } from './drivers/claude-code-review.ts'
+import { isEarlyEnd, LEFT_OUT_SENTENCE } from './drivers/claude-code-review.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
@@ -2377,9 +2377,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (securityPassDecision?._tag === 'Run' && !securityPassIncompleteReason) {
     if (!securityPassResult || securityPassResult._tag === 'Err') {
       const failure = securityPassResult?.error
+      const provider = PROVIDER_LABELS[selectedDriver.id]
       const cause = failure?.outOfTime
         ? 'time ran out'
-        : failure?._tag === 'Capacity' ? 'a usage limit was reached' : failure?._tag === 'Authorization' ? 'the login ended' : 'the answer was not complete'
+        : failure?._tag === 'Capacity'
+          ? 'a usage limit was reached'
+          : failure?._tag === 'Authorization'
+            ? 'the login ended'
+            : failure?._tag === 'Transient' || /^API Error|too long/i.test(failure?.message ?? '') ? `${provider} had an error` : 'the answer was not complete'
       // Part of the review is missing, so say that before anything else, also for a file that is always sensitive.
       unreadReasons.push(`The extra look for security problems did not finish, because ${cause}.`)
     }
@@ -2403,6 +2408,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
   const advisoryRisk = hasAdvisoryFindingRisk(findings)
+  const leftOutSmaller = !partial && findings.length === 0 && scrubbedProposal.body.trim() === LEFT_OUT_SENTENCE
   const summaryNote = scrubbedProposal.body.trim()
     ? neutralizeGitHubMarkdown(scrubbedProposal.body.trim(), { mode: 'pr-body' })
     : ''
@@ -2751,7 +2757,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(riskFlag ? { riskFlag } : {}),
     ...(notRead ? { notRead } : {}),
     ...(partial ? { partial } : {}),
-    ...(summaryNote ? { summaryNote } : {}),
+    // The comment says this in its line about the result.
+    ...(leftOutSmaller ? { leftOutSmaller } : summaryNote ? { summaryNote } : {}),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     ...reviewBranding(resolvedLicense),

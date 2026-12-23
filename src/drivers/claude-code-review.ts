@@ -37,6 +37,17 @@ export function isEarlyEnd(reason: string): boolean {
   return reason.includes(STILL_CHECKING) || reason.includes(SECOND_LOOK)
 }
 
+/**
+ * Claude Code can have an error after its reviewer ended well. It then prints the error in place of the result.
+ * The words of the reviewer can look the same, so this counts only after a reply that is a list and nothing else.
+ */
+export function readMainError(printed: string, { lastReply }: ReviewTranscript): string | undefined {
+  const isError = /^(?:API Error\b|Failed to authenticate|You've (?:hit|reached) your|Prompt is too long|Claude Code can't use)/.test(printed.trim())
+  return isError && lastReply !== undefined && readKnownReply(lastReply) ? printed.trim() : undefined
+}
+
+export const leftOutSmaller = (text: string): boolean => text.includes(LEFT_OUT.printed)
+
 /** Names what ended a review. A person can post this, so it never repeats the notice, which can hold their time zone. */
 export function nameEarlyEnd(notice: string | undefined, kind: TaskFailure['_tag'] | undefined): string {
   if (kind === 'Capacity')
@@ -62,7 +73,8 @@ const CLEAN_LINES = ['No findings.', 'Code review found no issues.']
 // 2.1.352 and later take a second look at the change. When that fails, they repeat the first list under this line.
 const SECOND_LOOK_FAILED = 'Second look didn\'t finish.'
 // 2.1.352 and later remove small and older problems on some models, and then end with these words.
-const LEFT_OUT = { reply: 'No important findings. Tell the user in those words.', printed: 'No important findings.', shown: 'No important problems. Claude left out smaller ones.' }
+const LEFT_OUT = { reply: 'No important findings. Tell the user in those words.', printed: 'No important findings.' }
+export const LEFT_OUT_SENTENCE = 'No important problems. Claude left out smaller ones.'
 
 /** Listed, but below the level that blocks. */
 const UNCHECKED_CONFIDENCE = 60
@@ -176,7 +188,8 @@ function readKnownReply(reply: string): { list: string, items: unknown[], before
 /** True if the text that Claude Code prints lists this many problems, and says nothing else. */
 function countsProblems(printed: string, count: number): boolean {
   const [headline = '', ...blocks] = printed.split(/\n{2,}/)
-  return Number(/^(\d+) findings?(?: \([^)]*\))?:$/.exec(headline)?.[1]) === count && blocks.every(block => /^(?:\d+\. |\s)/.test(block))
+  // 2.1.301 to 2.1.325 add the last words for two or more problems.
+  return Number(/^(\d+) findings?(?: \([^)]*\))?(?:, most severe first)?:$/.exec(headline)?.[1]) === count && blocks.every(block => /^(?:\d+\. |\s)/.test(block))
 }
 
 /**
@@ -198,7 +211,7 @@ export function readFinishedReview(printed: string, { lastReply, hasReadPatch }:
       : [list, ...CLEAN_LINES].some(line => text === (before ? `${before}\n\n${line}` : line))
   const findings = items.flatMap(item => readFinding(item, workspaceDir) ?? [])
   return isConfirmed && findings.length === items.length
-    ? { findings, words: after ? LEFT_OUT.shown : '' }
+    ? { findings, words: after ? LEFT_OUT_SENTENCE : '' }
     : undefined
 }
 
@@ -233,11 +246,11 @@ export function readUnfinishedReview({ texts, lastReply, firstList }: ReviewTran
   const words = (lastReply ?? (firstList === undefined ? '' : texts.at(-1)) ?? '')
     .replace(LIST, (block, list: string) => parseList(list) ? '' : block)
     // The second sentence of this one is meant for Claude itself.
-    .replace(LEFT_OUT.reply, LEFT_OUT.shown)
+    .replace(LEFT_OUT.reply, LEFT_OUT_SENTENCE)
     .replace(/\n{3,}/g, '\n\n')
     .trim()
   return {
     findings: kept.length > 0 ? kept : readNewest(texts).map(finding => ({ ...finding, confidence: UNCHECKED_CONFIDENCE })),
-    words: CLEAN_LINES.includes(words) || parseList(words) ? '' : words,
+    words: CLEAN_LINES.includes(words) || parseList(words) || (firstList !== undefined && words === LEFT_OUT_SENTENCE) ? '' : words,
   }
 }

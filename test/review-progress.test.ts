@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
-import { describeEarlyEnd } from '../src/drivers/claude-code-review.ts'
+import { describeEarlyEnd, LEFT_OUT_SENTENCE } from '../src/drivers/claude-code-review.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview, UNCONFIRMED } from '../src/partial-review.ts'
 import { createProgressPrinter, reviewTimeLimit, trackReview } from '../src/review-progress.ts'
@@ -154,6 +154,8 @@ describe('a long review', () => {
     [{ _tag: 'Authorization', message: 'Claude authentication failed.' }, 'the login ended'],
     [{ _tag: 'Transient', message: 'Claude turn timed out.', outOfTime: true }, 'time ran out'],
     [{ _tag: 'Permanent', message: 'No proposal.' }, 'the answer was not complete'],
+    [{ _tag: 'Transient', message: 'Claude could not complete the request. Retry the run.' }, 'Claude Code had an error'],
+    [{ _tag: 'Permanent', message: 'API Error: 400 Something is wrong.' }, 'Claude Code had an error'],
   ] as const)('says on screen and in --json when the security turn failed: %j', async (error, cause) => {
     const { cwd, env } = await checkout()
     // This path always needs a person, which used to hide that the security turn failed.
@@ -208,6 +210,14 @@ describe('a long review', () => {
     expect(result).toMatchObject({ verdict: 'review', partial: { reason }, updateHint: 'To update Pulldemon, run: npm install -g pulldemon@latest' })
     expect(result.renderedMarkdown).toContain(`**${UNCONFIRMED}** This was Claude Code 2.1.357.`)
     expect(result.renderedMarkdown).not.toContain('Partial review')
+  })
+
+  it('says one thing in the comment when Claude left small problems out', async () => {
+    const out: string[] = []
+    await runCli(['review', '--base', 'main', '--json'], { ...await checkout(), drivers: [reviewer({ ...answer, body: LEFT_OUT_SENTENCE }).driver], stdout: text => out.push(text), stderr: () => {}, platform: 'linux', probeSandbox: () => true })
+    const { renderedMarkdown } = JSON.parse(out.join('')) as { renderedMarkdown: string }
+    expect(renderedMarkdown).toMatch(/No important issues found(?: in \S+)?\. Claude left out smaller ones\./)
+    expect(renderedMarkdown).not.toMatch(/No (?:blocking )?issues found|No important problems/)
   })
 
   it('says how far it got when it found nothing in time', async () => {

@@ -162,6 +162,8 @@ describe('how a review ends', () => {
     ['2.1.292, one problem', list(important), list(important), 1],
     ['2.1.311 and later, one problem', list(important), '1 finding:\n\n1. `src/checkin.ts:106`: Anyone can be checked in.', 1],
     ['2.1.311 and later, two problems', list(important, { ...important, severity: 'nit' }), '2 findings (1 nit):\n\n1. `src/checkin.ts:106`: Anyone can be checked in.', 2],
+    // 2.1.301 to 2.1.325 add these words for two or more problems.
+    ['2.1.311, two problems, most severe first', list(important, { ...important, severity: 'nit' }), '2 findings, most severe first:\n\n1. `src/checkin.ts:106`: Anyone can be checked in.\n\n2. Nit `src/checkin.ts:106`: Anyone can be checked in.', 2],
   ])('knows the ending of %s', async (_name, reply, result, count) => {
     const { isFinished, findings } = await read([said('I read the change.'), said(reply), { ...success, result }])
     expect(isFinished).toBe(true)
@@ -221,6 +223,23 @@ describe('how a review ends', () => {
       ['the kind of result is new', [said(list()), { ...success, subtype: 'success_with_limits', result: CLEAN }]],
     ])('does not say so when %s', async (_name, events) => {
       expect(JSON.stringify((await read([...events.slice(0, -1), init, ...events.slice(-1)])).result)).not.toContain('Claude finished')
+    })
+
+    // The reviewer ended well, but Claude Code itself then had an error. It says so in the main turn only.
+    it.each([
+      ['with a mark', { error: 'server_error' }],
+      ['without a mark', {}],
+    ])('names an error that comes after the reviewer, %s', async (_name, mark) => {
+      const text = 'API Error: 500 Internal server error.'
+      const top = { type: 'assistant', parent_tool_use_id: null, ...mark, message: { model: '<synthetic>', content: [{ type: 'text', text }] } }
+      const clean = await read([said(list()), init, top, { ...success, result: text }])
+      expect(clean.result).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient' } })
+      const one = await read([said(list(important)), init, top, { ...success, result: text }])
+      expect(one.isFinished).toBe(false)
+      expect(one.findings).toHaveLength(1)
+      expect(reasonOf(one)).toContain('Claude had error 500')
+      const refused = await read([said(list()), init, { ...top, message: { ...top.message, content: [{ type: 'text', text: 'API Error: 400 Something is wrong.' }] } }, { ...success, result: 'API Error: 400 Something is wrong.' }])
+      expect(refused.result).toMatchObject({ _tag: 'Err', error: { message: 'Claude Code stopped before it finished the review. It said:\n\nAPI Error: 400 Something is wrong.' } })
     })
 
     it('does not say so when Claude did not read the change', async () => {
@@ -293,6 +312,12 @@ describe('how a review ends', () => {
     it.each(ways)('is not clean after %s', async (_name, second, _cause, error) => {
       const { result } = await read([said(`No findings.\n\n${list()}`), ...second, said(`${FAILED}\n\nNo findings.\n\n${list()}`), { ...success, result: `${FAILED}\n\nNo findings.\n\n${CLEAN}` }])
       expect(result).toMatchObject({ _tag: 'Err', error })
+    })
+
+    it('does not say that it found nothing when it left small problems out', async () => {
+      const first = `${list()}\n\nNo important findings. Tell the user in those words.`
+      const { result } = await read([said(first), said(`${FAILED}\n\n${first}`), { ...success, result: `${FAILED}\n\nNo important findings.` }])
+      expect(result).toMatchObject({ _tag: 'Err', error: { message: 'Claude Code found no important problem at first, but its second look at the change did not finish.' } })
     })
 
     it.each(ways)('keeps the first list as it is after %s, and names the cause', async (_name, second, cause) => {

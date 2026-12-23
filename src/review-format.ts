@@ -269,6 +269,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   scoreBreakdown?: ReviewScoreBreakdown
   autoMergeEnabled?: boolean
   summaryNote?: string
+  /** Set when the reviewer found only small problems and left them out. */
+  leftOutSmaller?: boolean
   backend?: string
   model?: string
   runUrl?: string
@@ -1432,13 +1434,16 @@ export function canonicalReview(input: CanonicalReviewInput) {
     .map(summary => `- Previous blocker · ${summary}`)
 
   const commitRef = commitLink(input.repository, input.headSha)
-  const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
-    ? listedFollowUps.length === 0 && !riskFlag
-      ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
-      : input.partial
-        ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
-        : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
-    : ''
+  const place = commitRef ? ` in ${commitRef}` : ''
+  const cleanReviewLine = input.leftOutSmaller && listedFollowUps.length === 0 && blocking.length === 0 && !isHardReject && input.changesRequested !== true
+    ? `No important issues found${place}. Claude left out smaller ones.`
+    : !isHardReject && blocking.length === 0 && input.changesRequested !== true
+        ? listedFollowUps.length === 0 && !riskFlag
+          ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
+          : input.partial
+            ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
+            : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+        : ''
   const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
   const cleanSummaryNote = input.summaryNote ? cleanLine(input.summaryNote) : ''

@@ -11,7 +11,7 @@ import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, nameEarlyEnd, readFinishedReview, readUnfinishedReview } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -335,6 +335,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const assistantTextParts: string[] = []
     const transcript = createReviewTranscript()
     let resultKind: unknown
+    /** An error that Claude Code names in the main turn only, after its reviewer ended. */
+    let mainError: string | undefined
     let version: string | undefined
     const textDeltas: string[] = []
     const errorLines: string[] = []
@@ -404,6 +406,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
         }
+        if (ownReview && !isAboutReview && parsed.error)
+          mainError = message.join('').trim() || undefined
         if (message.length && !isAboutReview)
           assistantTextParts.push(message.join(''))
         return
@@ -610,13 +614,14 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     }
 
     const isNormalEnd = outcome.exitCode === 0 && !isError && resultKind === 'success'
-    const { notice, lastReply, firstList, hasReadPatch } = transcript
+    const { lastReply, firstList, hasReadPatch } = transcript
+    const notice = transcript.notice ?? mainError ?? readMainError(resultText ?? '', transcript)
     if (ownReview) {
-      const finished = isNormalEnd ? readFinishedReview(resultText ?? '', transcript, ctx.sandbox.workspaceDir) : undefined
+      const finished = isNormalEnd && notice === undefined ? readFinishedReview(resultText ?? '', transcript, ctx.sandbox.workspaceDir) : undefined
       if (finished)
         return report(finished.findings, undefined, finished.words)
       const { findings, words } = readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, isNormalEnd)
-      if (isNormalEnd && isOnlyUnconfirmed(resultText ?? '', transcript, ctx.sandbox.workspaceDir))
+      if (isNormalEnd && notice === undefined && isOnlyUnconfirmed(resultText ?? '', transcript, ctx.sandbox.workspaceDir))
         return report(findings, `${UNCONFIRMED}${version ? ` This was Claude Code ${version}.` : ''}`, words || (findings.length === 0 ? resultText : ''))
       if (findings.length > 0) {
         const failure = notice === undefined ? undefined : classifyClaudeFailure(notice)
@@ -647,7 +652,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           return failure
       }
       const cause = firstList !== undefined
-        ? 'Claude Code found no problem at first, but its second look at the change did not finish.'
+        ? `Claude Code found no ${leftOutSmaller(firstList) ? 'important ' : ''}problem at first, but its second look at the change did not finish.`
         : notice !== undefined || lastReply === undefined
           ? 'Claude Code stopped before it finished the review.'
           : hasReadPatch ? 'Claude Code ended its review in a way that Pulldemon does not know, so this is not a finished review.' : 'Claude Code did not read the change, so this is not a review. Run it again.'
