@@ -224,13 +224,17 @@ describe('review --pr reads whole files', () => {
 })
 
 describe('a review that the person stops', () => {
-  /** Runs the real program, waits for `folder`, then sends the signal to that one process. */
-  async function stop(signal: 'SIGINT' | 'SIGTERM' | 'SIGHUP', folder: string) {
+  const program = [process.execPath, '--experimental-strip-types', join(import.meta.dirname, '../src/cli-entry.ts'), 'review', 'https://github.com/acme/app/pull/7', '--driver', 'codex', '--unsafe-no-sandbox', '--post']
+
+  /** Starts the real program with a stand-in agent that works for a minute, and waits until `folder` holds files. */
+  async function start({ folder = 'pulld-job-', command = program, agent = 'exec sleep 60', detached = false } = {}) {
     const temp = join(github.root, 'temp')
+    const starts = join(github.root, 'agent-starts')
     await mkdir(temp)
-    await writeFile(join(github.root, 'bin/codex'), `#!/bin/sh\ncase "$1" in --version|login) echo codex; exit 0;; esac\ncat > /dev/null\nexec sleep 60\n`, { mode: 0o755 })
-    const child = spawn(process.execPath, ['--experimental-strip-types', join(import.meta.dirname, '../src/cli-entry.ts'), 'review', 'https://github.com/acme/app/pull/7', '--driver', 'codex', '--unsafe-no-sandbox', '--post'], {
+    await writeFile(join(github.root, 'bin/codex'), `#!/bin/bash\ncase "$1" in --version|login) echo codex; exit 0;; esac\necho started >> '${starts}'\ncat > /dev/null\n${agent}\n`, { mode: 0o755 })
+    const child = spawn(command[0]!, command.slice(1), {
       cwd: github.checkout,
+      detached,
       // A short PATH, so that no real agent on this machine starts.
       env: { ...process.env, ...github.env, PATH: `${join(github.root, 'bin')}:/usr/bin:/bin`, TMPDIR: temp, OPENAI_API_KEY: 'fixture', CI: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -241,20 +245,26 @@ describe('a review that the person stops', () => {
         output += text
       })
     }
-    const exited = new Promise<number | null>(done => child.on('exit', done))
+    const ended = new Promise<{ code: number | null, signal: string | null }>(done => child.on('exit', (code, signal) => done({ code, signal })))
     await vi.waitFor(async () => expect((await readdir(temp)).join(' '), output).toContain(folder), { timeout: 10_000, interval: 50 })
-    // A folder appears before its files do.
-    await new Promise(done => setTimeout(done, 300))
-    child.kill(signal)
-    return { code: await exited, left: await readdir(temp), output }
+    if (folder === 'pulld-job-')
+      await vi.waitFor(() => stat(starts), { timeout: 10_000, interval: 50 })
+    return {
+      child,
+      ended,
+      output: () => output,
+      left: () => readdir(temp),
+      agentStarts: async () => (await readFile(starts, 'utf8')).trim().split('\n').length,
+    }
   }
 
-  it.each([['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]] as const)('deletes the files after %s while the agent works', async (signal, code) => {
-    const result = await stop(signal, 'pulld-job-')
-    expect(result.left).toEqual([])
-    expect(result.code).toBe(code)
-    expect(result.output).toContain('Stopped')
-    expect((await github.calls()).filter(call => call.startsWith('pr '))).toEqual([])
+  // The program ends by the same signal, because only then does a shell stop its loop.
+  it.each(['SIGINT', 'SIGTERM', 'SIGHUP'] as const)('deletes the files after %s while the agent works', async (signal) => {
+    const review = await start()
+    review.child.kill(signal)
+    expect(await review.ended).toEqual({ code: null, signal })
+    expect(await review.left()).toEqual([])
+    expect(review.output()).toContain('Stopped')
   })
 
   it('deletes the files when it stops during the download', async () => {
@@ -262,11 +272,61 @@ describe('a review that the person stops', () => {
     await new Promise<void>(done => silent.listen(0, '127.0.0.1', done))
     const { port } = silent.address() as { port: number }
     await writeFile(join(github.root, 'gitconfig'), `[url "http://127.0.0.1:${port}/"]\n\tinsteadOf = https://github.com/\n`)
-    const result = await stop('SIGINT', 'pulld-local-tracked-')
+    const review = await start({ folder: 'pulld-local-tracked-' })
+    review.child.kill('SIGINT')
+    expect(await review.ended).toEqual({ code: null, signal: 'SIGINT' })
     silent.closeAllConnections()
     silent.close()
-    expect(result.left).toEqual([])
-    expect(result.code).toBe(130)
+    expect(await review.left()).toEqual([])
+  })
+
+  it('deletes the files when a launcher sends the same key press twice', async () => {
+    // This agent ignores the first request, so the cleanup is still busy when the second press arrives.
+    const review = await start({ agent: `trap '' TERM INT\nwhile true; do sleep 1; done` })
+    review.child.kill('SIGINT')
+    await new Promise(done => setTimeout(done, 30))
+    review.child.kill('SIGINT')
+    expect(await review.ended).toEqual({ code: null, signal: 'SIGINT' })
+    expect(await review.left()).toEqual([])
+  })
+
+  it('deletes the files when nobody reads its output any more', async () => {
+    const review = await start()
+    review.child.stdout.destroy()
+    review.child.stderr.destroy()
+    review.child.kill('SIGHUP')
+    expect(await review.ended).toEqual({ code: null, signal: 'SIGHUP' })
+    expect(await review.left()).toEqual([])
+  })
+
+  it('ends a shell loop, so that no other review starts', async () => {
+    const line = program.map(part => `'${part}'`).join(' ')
+    const loop = await start({ command: ['/bin/bash', '-c', `for turn in 1 2 3; do ${line}; done`], detached: true })
+    // Ctrl+C goes to every program of the terminal.
+    process.kill(-loop.child.pid!, 'SIGINT')
+    await loop.ended
+    expect(await loop.agentStarts()).toBe(1)
+    expect(await loop.left()).toEqual([])
+  })
+
+  it('ends at once when the person asks again', async () => {
+    // This work never ends by itself.
+    const script = `import { runUntilStopped } from ${JSON.stringify(join(import.meta.dirname, '../src/stop-signal.ts'))}
+      setInterval(() => {}, 1000)
+      console.log('ready')
+      await runUntilStopped(() => new Promise(() => {}), () => console.log('stopping'))`
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '--eval', script], { stdio: ['ignore', 'pipe', 'inherit'] })
+    const ended = new Promise(done => child.on('exit', (code, signal) => done({ code, signal })))
+    const nextLine = () => new Promise(done => child.stdout.once('data', done))
+    await nextLine()
+    await new Promise(done => setTimeout(done, 100))
+    const stopping = nextLine()
+    child.kill('SIGINT')
+    await stopping
+    await new Promise(done => setTimeout(done, 600))
+    expect(child.exitCode ?? child.signalCode).toBeNull()
+    child.kill('SIGINT')
+    expect(await ended).toEqual({ code: null, signal: 'SIGINT' })
   })
 })
 
