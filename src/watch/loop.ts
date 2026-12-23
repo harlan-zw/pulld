@@ -20,6 +20,8 @@ export type ReviewFailure = TaskFailure & {
   limitConfirmed?: true
   /** This machine was not ready, so no review started. That is never the fault of one pull request. */
   beforeStart?: true
+  /** The review used all its time. Another try would cost as much, and most likely end the same way. */
+  outOfTime?: true
 }
 
 /** The two steps that this loop does not own. A failed post never repeats the review. */
@@ -197,7 +199,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       if (!entry.lostLogin.isCause)
         return stopAll(entry, now, { kind: 'login', reason, until: now + LOGIN_RETRY_MS })
     }
-    if (failure._tag === 'ContentPolicy' || entry.attempts >= MAX_ATTEMPTS)
+    if (failure._tag === 'ContentPolicy' || failure.outOfTime || entry.attempts >= MAX_ATTEMPTS)
       move(entry, { _tag: 'NotReviewed', cause: failure._tag === 'ContentPolicy' ? 'refused' : 'failed', at: now, reason: failure.message })
     else
       move(entry, { _tag: 'Retrying', reason: failure.message, retryAt: now + RETRY_MS[entry.attempts - 1]! })
