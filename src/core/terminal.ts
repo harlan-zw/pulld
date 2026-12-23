@@ -1,6 +1,6 @@
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { plural } from '../review-format.ts'
-import { describeCoverage, reviewHeadline, reviewOutcome } from './render.ts'
+import { describeCoverage, reviewHeadline, reviewOutcome, stillThere } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -80,7 +80,10 @@ export function renderTerminalReview({ report, target, noTest, posted, color }: 
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '')),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '')}\n\n  The reviewer could not confirm this.`)),
-    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
+    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 && stillThere(report).length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
+    (report.followed ?? []).length > 0 && [...stillThere(report), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')]
+      .map(problem => wrap(`${{ 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' }[problem.state]}: ${sentence(problem.problem)} ${problem.author}, ${place(problem)}`, '    ', '  '))
+      .join('\n'),
     report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),

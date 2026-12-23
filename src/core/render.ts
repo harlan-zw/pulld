@@ -1,4 +1,5 @@
 import type { ReviewFindingProposal } from '../protocol.ts'
+import type { FollowedProblem } from './follow.ts'
 import type { StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
 import { commitLink, escapeBlockStart, findingLocation, GITHUB_BODY_LIMIT, plural, UPDATE_HINT } from '../review-format.ts'
@@ -15,6 +16,10 @@ export interface ReviewReport {
   /** Problems from earlier reviews that are no longer open. */
   earlier?: readonly StoredProblem[]
   suggestUpdate?: boolean
+  /** Problems that other reviewers and people raised. */
+  followed?: readonly FollowedProblem[]
+  /** Their threads that did not fit in this review. */
+  followedLeft?: number
   /** The one file that a person should read. */
   read?: FileToRead
   /** Why the change itself may be wrong. */
@@ -49,6 +54,7 @@ export interface ReviewLabel {
   brand: string
 }
 
+const MAX_STILL_THERE = 5
 const MAX_NAMED_FILES = 2
 
 export function reviewOutcome(report: ReviewReport): ReviewOutcome {
@@ -56,7 +62,11 @@ export function reviewOutcome(report: ReviewReport): ReviewOutcome {
     return 'problems'
   if (report.partial)
     return 'partial'
-  return report.read || report.doubt || report.possible.length > 0 || uncheckedProblems(report).length > 0 ? 'look' : 'clear'
+  return stillThere(report).length > 0 || report.read || report.doubt || report.possible.length > 0 || uncheckedProblems(report).length > 0 ? 'look' : 'clear'
+}
+
+export function stillThere(report: ReviewReport): FollowedProblem[] {
+  return (report.followed ?? []).filter(problem => problem.state === 'still there')
 }
 
 function uncheckedProblems(report: ReviewReport): StoredProblem[] {
@@ -97,10 +107,31 @@ export function reviewHeadline(report: ReviewReport): string {
   const unchecked = uncheckedProblems(report)
   if (unchecked.length > 0)
     return `Please check ${plural(unchecked.length, 'earlier problem')}.`
+  const open = stillThere(report).length
+  if (open > 0)
+    return `Please check ${plural(open, 'problem')} from ${new Set(stillThere(report).map(problem => problem.author)).size === 1 ? 'another reviewer' : 'other reviewers'}.`
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
   return fixed ? 'Fixed. No problems left.' : 'No problems found.'
+}
+
+const STATE_LABELS = { 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
+
+/** Names the reviewer without an at sign, so nobody gets a notice for each review. */
+function followedLine(problem: FollowedProblem): string {
+  return `${sentence(problem.problem)} See [${problem.author.replaceAll(/[@[\]`]/g, '')}](${problem.url}).`
+}
+
+function followedDetails(report: ReviewReport): string {
+  const rest = [...stillThere(report).slice(MAX_STILL_THERE), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')]
+  const lines = [
+    ...rest.map(problem => `- **${STATE_LABELS[problem.state]}:** ${followedLine(problem)}`),
+    ...(report.followedLeft ? [`- ${plural(report.followedLeft, 'older comment')} ${report.followedLeft === 1 ? 'was' : 'were'} not checked.`] : []),
+  ]
+  const count = (state: FollowedProblem['state']) => (report.followed ?? []).filter(problem => problem.state === state).length
+  const summary = [['gone', count('gone')], ['cannot tell', count('cannot tell')]].filter(([, number]) => number).map(([state, number]) => `${number} ${state}`).join(', ')
+  return lines.length > 0 ? `<details><summary>From other reviewers${summary ? `: ${summary}` : ''}</summary>\n\n${lines.join('\n')}\n\n</details>` : ''
 }
 
 /** Names the file. The link opens the line. */
@@ -166,7 +197,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const change = report.change ? brief(report.change) : ''
   // Next to a real problem, an uncertain one is only a note. It must still show.
   const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
-  const fileFirst = outcome === 'look' && !report.doubt && report.possible.length === 0 && uncheckedProblems(report).length === 0
+  const fileFirst = outcome === 'look' && !report.doubt && report.possible.length === 0 && uncheckedProblems(report).length === 0 && stillThere(report).length === 0
   const readLine = !report.read || outcome === 'problems'
     ? ''
     : fileFirst ? report.read.reason : `Please also read ${readLink(report)}. ${report.read.reason}`
@@ -185,9 +216,11 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
       report.suggestUpdate && UPDATE_HINT,
+      stillThere(report).slice(0, MAX_STILL_THERE).map(problem => `**Still there:** ${followedLine(problem)}`).join('  \n'),
       readLine,
       report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
+      followedDetails(report),
       [change && `**This change:** ${change}`, describeCoverage(report, here)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [
         `<details><summary>${listed.length > 0 ? plural(listed.length, 'optional note') : 'Earlier notes'}</summary>`,

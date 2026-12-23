@@ -1,4 +1,5 @@
 import type { ReviewFindingSeverity } from '../protocol.ts'
+import type { FollowedProblem } from './follow.ts'
 import { Buffer } from 'node:buffer'
 
 /**
@@ -17,6 +18,8 @@ export interface ReviewResult {
   /** The run that writes this comment now. */
   runUrl?: string
   problems: StoredProblem[]
+  /** Problems of other reviewers that a check found gone. Nobody pays to check them again. */
+  followed?: FollowedProblem[]
   /** Problems left out to fit GitHub's size limit. */
   omitted?: number
   /** The last finished review, kept while the comment shows a later run. */
@@ -123,6 +126,15 @@ function parseProblem(value: unknown): StoredProblem | undefined {
   }
 }
 
+function parseFollowed(value: unknown): FollowedProblem | undefined {
+  if (!isRecord(value) || value.state !== 'gone' || typeof value.id !== 'string' || !/^\d{1,20}$/.test(value.id))
+    return
+  const { id, author, url, path, problem, line, commit } = value
+  if (typeof author !== 'string' || typeof url !== 'string' || !url.startsWith('https://') || typeof path !== 'string' || typeof problem !== 'string')
+    return
+  return { id, author, url, path, problem, state: 'gone', ...(typeof line === 'number' ? { line } : {}), ...(typeof commit === 'string' ? { commit } : {}) }
+}
+
 function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
   if (!NAMES.has(value.result))
     return
@@ -136,6 +148,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(Array.isArray(value.riskReasons) ? { riskReasons: value.riskReasons.filter(reason => typeof reason === 'string') } : {}),
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
     problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
+    ...(Array.isArray(value.followed) ? { followed: value.followed.map(parseFollowed).filter(problem => problem !== undefined) } : {}),
     ...(Number.isSafeInteger(value.omitted) ? { omitted: value.omitted as number } : {}),
     ...(previous ? { previous } : {}),
   }
@@ -168,8 +181,15 @@ function withProblems(review: ReviewResult, change: (problems: StoredProblem[]) 
 
 /** Drops the longer text first, then the last problems, until the marker fits. */
 export function formatResultMarker(review: ReviewResult): string {
-  let fitted = review
+  const { followed = [], ...rest } = review
+  const gone = followed.filter(problem => problem.state === 'gone')
+  let fitted: ReviewResult = gone.length > 0 ? { ...rest, followed: gone } : rest
   let marker = encode('result', fitted)
+  // Without this list, the next review only checks those threads once more.
+  if (marker.length > MAX_MARKER_CHARS && gone.length > 0) {
+    fitted = rest
+    marker = encode('result', fitted)
+  }
   if (marker.length > MAX_MARKER_CHARS) {
     fitted = withProblems(fitted, problems => problems.map(({ why: _why, fix: _fix, ...problem }) => problem))
     marker = encode('result', fitted)

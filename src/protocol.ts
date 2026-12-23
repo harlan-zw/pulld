@@ -180,6 +180,15 @@ export interface PriorCheck {
   line?: number
 }
 
+/** The same question about a thread that another reviewer or a person opened. */
+export interface ThreadCheck {
+  id: string
+  answer: PriorCheck['answer'] | 'not a problem'
+  /** The problem in one short sentence. */
+  problem?: string
+  line?: number
+}
+
 export interface ReviewFindingProposal {
   summary: string
   proof: string
@@ -235,6 +244,8 @@ export type SafeOutputProposal
     classification?: ReviewClassification
     /** One answer for each earlier problem that the reviewer was asked about. */
     priorChecks?: PriorCheck[]
+    /** One answer for each thread of another reviewer. */
+    threadChecks?: ThreadCheck[]
   }
   | {
     type: 'set_labels'
@@ -599,6 +610,19 @@ export type RelayToClientFrame
 
 function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
+}
+
+function parseThreadCheck(raw: unknown): ThreadCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^\d{1,20}$/.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell' && raw.answer !== 'not a problem')
+    return
+  return {
+    id: raw.id,
+    answer: raw.answer,
+    ...(isNonEmptyString(raw.problem, 300) ? { problem: raw.problem.trim() } : {}),
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+  }
 }
 
 function parsePriorCheck(raw: unknown): PriorCheck | undefined {
@@ -1241,6 +1265,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(classification !== undefined ? { classification } : {}),
         // A malformed answer counts as no answer. It must not cost the review.
         ...(Array.isArray(raw.priorChecks) ? { priorChecks: raw.priorChecks.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
+        ...(Array.isArray(raw.threadChecks) ? { threadChecks: raw.threadChecks.map(parseThreadCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
       })
     }
     case 'set_labels': {
