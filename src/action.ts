@@ -117,6 +117,7 @@ import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
+import { allowsOutsideAuthor, isInsideAuthor } from './outside-authors.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -175,6 +176,7 @@ import {
   loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
   resolveZeroTouchDefaults,
+  TRIAGE_TRIGGER_LABEL,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
@@ -1160,6 +1162,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ? false
     : (options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
   let verifyForAutoRepair = options.verifyCommand?.trim() || (repoPolicyTrusted ? repoConfig.verify : undefined) || undefined
+  // Only the root policy on the base branch can let outside text in.
+  const outsideAuthors = repoPolicyTrusted ? repoConfig.outsideAuthors : undefined
   let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
     : (repoConfig.agent ?? options.agent ?? 'auto')
@@ -1242,6 +1246,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let effectivePriority = options.priority
   let effectiveContextJson: JsonObject | undefined = options.contextJson ? { ...options.contextJson } : undefined
   let forceFullReview = false
+  let outsideIssue = false
+  const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
   // Zero-LLM `@pulld` command router & 1-click checkbox router on `issue_comment` when prompt is empty.
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
@@ -1615,10 +1621,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (isBotGitHubActor(payloadSender))
         return returnNeutralNoOp('Ignoring issues event triggered by bot actor. Exiting neutrally.')
 
-      if (eventAction === 'opened') {
-        const issueUser = githubObject(payloadIssue?.user)
-        if (isBotGitHubActor(issueUser))
-          return returnNeutralNoOp('Ignoring issue opened by bot actor. Exiting neutrally.')
+      const issueUser = githubObject(payloadIssue?.user)
+      if (eventAction === 'opened' && isBotGitHubActor(issueUser))
+        return returnNeutralNoOp('Ignoring issue opened by bot actor. Exiting neutrally.')
+
+      const triageRequested = eventAction === 'labeled' && String(githubObject(eventPayload?.label)?.name).trim().toLowerCase() === TRIAGE_TRIGGER_LABEL
+      if (eventAction === 'opened' || triageRequested) {
+        outsideIssue = !await isInsideAuthor(payloadIssue ?? {}, authorSource)
+        if (outsideIssue && !triageRequested && !allowsOutsideAuthor(outsideAuthors, issueUser?.login))
+          return returnNeutralNoOp(`The author is outside the repository. A maintainer can add the \`${TRIAGE_TRIGGER_LABEL}\` label to start triage.`)
       }
     }
     if (normalizedEventName === 'pull_request_review_comment' && effectivePrompt.length === 0) {
@@ -1797,8 +1808,22 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
+  if (
+    payloadPr && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target')
+    && (effectiveContextJson?.prTitle !== undefined || effectiveContextJson?.prBody !== undefined)
+    && !allowsOutsideAuthor(outsideAuthors, githubObject(payloadPr.user)?.login)
+    && !await isInsideAuthor(payloadPr, authorSource)
+    // A label from a maintainer asks for this pull request, so its text comes with it.
+    && !(eventAction === 'labeled' && await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper))
+  ) {
+    const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson
+    effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
+    log('[pulld] system: The author is outside the repository. The review leaves out the title and description.')
+  }
+
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
-  let trustTier: TrustTier = isExternalFork ? 'untrusted' : (options.trustTier ?? 'trusted')
+  // Outside text never reaches an agent that can write.
+  let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
     payloadPr?.labels ?? resolvedCheckRunPr?.labels ?? (isPayloadPrComment ? payloadIssue?.labels : undefined),
   )

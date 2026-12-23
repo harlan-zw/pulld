@@ -19,6 +19,7 @@ import {
   toSameOriginApiPath,
 } from '../github.ts'
 import { extractRelatedRefs } from '../markdown-neutralize.ts'
+import { isInsideAuthor } from '../outside-authors.ts'
 import { isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import {
   extractPatchPaths,
@@ -719,7 +720,9 @@ export async function fetchRelatedWork(input: {
       number,
       kind: githubObject(data.pull_request) ? 'pr' : 'issue',
       state: data.state,
-      title: redactSecrets(data.title, { privateDetails: input.privateDetails }).replaceAll(/\s+/g, ' ').trim().slice(0, 120),
+      ...(await isInsideAuthor(data, { owner: input.repository.split('/')[0]!, repoPath: input.repoPath, github: input.github })
+        ? { title: redactSecrets(data.title, { privateDetails: input.privateDetails }).replaceAll(/\s+/g, ' ').trim().slice(0, 120) }
+        : {}),
     } as const
   }))
   return items.filter(item => item !== undefined)
