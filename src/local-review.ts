@@ -1921,7 +1921,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(options.signal ? { signal: options.signal } : {}),
   })
   if (selection._tag === 'Err')
-    return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
+    return err({ _tag: 'Configuration', message: `${selection.error.detail}${selection.error.remedy.includes('\n') ? '\n\n' : ' '}${selection.error.remedy}` })
   const selectedDriver = selection.value
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({

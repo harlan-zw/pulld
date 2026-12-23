@@ -18,7 +18,7 @@ const MARIA = 4
 const person: TrustedPerson = { id: ME, mineIds: [AGENT], mineOnPublicRepos: false, allowKeyFor: [], profilePath: '/home/ana/.config/pulld/profile.yaml' }
 const machine: ReviewMachine = { sandbox: 'bwrap', ci: false, root: false }
 const ownEdits: ReviewedChange = { _tag: 'LocalChange' }
-const unknownBranch: ReviewedChange = { _tag: 'LocalChange', unknownCommit: { sha: 'c'.repeat(40), tip: 'd'.repeat(40) } }
+const unknownBranch: ReviewedChange = { _tag: 'LocalChange', unknownCommit: { tip: 'd'.repeat(40), count: 1, first: 'ccccccc  Fix the parser  (Maria Lopez)' } }
 
 function pullRequest(id: number, options: { bot?: boolean, fork?: boolean, publicRepo?: boolean } = {}): ReviewedChange {
   return {
@@ -234,16 +234,25 @@ it.each(['codex', 'http'] as const)('says once how to allow a key when you name 
 })
 
 describe('a local review asks whose branch it is', () => {
-  it('refuses a pull request that you checked out, until you say it is yours', async () => {
+  it('names the commit and one command, which is enough to go on', async () => {
     const { git, review, calls } = await checkout()
     git('fetch', '-q', 'origin', 'pull/12/head:pr-12')
     git('switch', '-q', 'pr-12')
+    const tip = String(git('rev-parse', 'HEAD')).trim()
     const refused = await review()
-    const command = refused._tag === 'Err' ? /git (config --add pulldemon\.mine [0-9a-f]{40})/.exec(refused.error.message)?.[1] : undefined
-    expect(command).toBeDefined()
+    expect(refused).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining([
+      'This change has a commit that you may not have written.',
+      '',
+      `  ${tip.slice(0, 7)}  their work  (Ana)`,
+      '',
+      'If you trust this code, run this, then try again:',
+      `  git config --add pulldemon.trust ${tip}`,
+    ].join('\n')) } })
+    // No other way out, no setting and no file path. A person who works with a colleague meets this on day one.
+    expect(refused).toMatchObject({ error: { message: expect.not.stringMatching(/allowKeyFor|OPENAI_API_KEY|--driver/) } })
     expect(calls).toEqual([])
 
-    git(...command!.split(' '))
+    git('config', '--add', 'pulldemon.trust', tip)
     expect((await review())._tag).toBe('Ok')
   })
 
@@ -265,7 +274,7 @@ describe('without the sandbox', () => {
     const env = { HOME: home, PATH: `${home}:/usr/bin:/bin`, CODEX_API_KEY: 'test-key' }
     const profile = { ...DEFAULT_DAEMON_PROFILE, allowKeyFor: ['forks' as const] }
     const review = await runLocalReview({ baseRef: 'main', driver: 'codex', cwd, env, profile, unsafeNoSandbox: true })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('only your own changes') } })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('may not have written') } })
     expect(existsSync(join(home, 'started'))).toBe(false)
   })
 

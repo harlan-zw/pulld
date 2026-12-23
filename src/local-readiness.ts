@@ -130,6 +130,11 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   if (selected)
     return { statuses, selection: ok(selected) }
 
+  // A change of unknown origin has its own next step. Other advice would only hide it.
+  const refused = options.access[requested === 'auto' ? 'planLogin' : providerCredential(requested, options.env, options.sandboxed)]
+  if (refused._tag === 'Refused' && refused.next)
+    return { statuses, selection: err({ detail: refused.reason, remedy: refused.next }) }
+
   const alternative = statuses.find(driver => driver.ready)
   const problem = statuses.find(driver => driver.kind === requested)?.detail
   const { planLogin, apiKey } = options.access
