@@ -123,9 +123,10 @@ For Codex, do the same with `agents/codex` and the line for Codex. If you use Do
 
 The new example keeps your own Claude and Codex folders out of the sandbox. If you copied the old one, replace it:
 
-1. Make the folders and [sign in for the daemon](#sign-in-for-the-daemon).
-2. [Copy the unit again](#install-and-enable-the-unit), and repeat your own changes to it.
-3. Restart it with `systemctl --user daemon-reload` and `systemctl --user restart pulld-daemon.service`.
+1. Update Pulldemon to 0.29.0 or later. An older version does not know `--secrets-file` and restarts again and again.
+2. Make the folders and [sign in for the daemon](#sign-in-for-the-daemon).
+3. [Copy the unit again](#install-and-enable-the-unit), and repeat your own changes to it.
+4. Restart it with `systemctl --user daemon-reload` and `systemctl --user restart pulld-daemon.service`.
 
 ### What each job may do
 
@@ -139,7 +140,7 @@ Jobs in this setup share one home folder, and what a job leaves in the two login
 Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
 For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
 With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
-`pulldemon status` shows which programs are not for reviews.
+With `pulldemon service install`, `pulldemon status` shows which programs are not for reviews.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 
@@ -171,6 +172,12 @@ systemctl --user status pulld-daemon.service
 ```bash
 journalctl --user -u pulld-daemon.service -f
 ```
+
+Three commands do not know this unit:
+
+- `pulldemon status` cannot see into this sandbox. It says "No local Pulld daemon is running", also while the daemon runs. Use the two commands above instead.
+- `pulldemon doctor` checks your own login, not the one of the daemon.
+- `pulld init` can say that the background service cannot use a login. It means the service from `pulldemon service install`.
 
 ### Verify the sandbox boundary
 
@@ -231,7 +238,14 @@ Never mount host `~/.claude`, `~/.codex`, `~/.ssh`, `~/.config/gh`, repositories
 
 - **`bwrap: setting up uid map: Permission denied`:** Confirm `NoNewPrivileges=yes` is omitted in the systemd unit. On Ubuntu 24.04, also [turn on the rule for Bubblewrap](../limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - **`bwrap: Can't find source path …/agents/claude`:** One of the two login folders is missing. [Sign in again](#sign-in-again) for that program. If you do not use it, make only its folder.
-- **`No ready driver available for backend "claude"`:** The daemon is not signed in to Claude Code, or cannot find it. [Sign in again](#sign-in-again).
+- **A job waits and never starts, and the log says nothing:** The daemon may have no login. Look for the login files:
+
+  ```bash
+  ls -l ~/.local/share/pulld/agents/claude/.credentials.json ~/.local/share/pulld/agents/codex/auth.json
+  ```
+
+  If the file of your program is missing, [sign in again](#sign-in-again).
+- **`Claude authentication failed. Run claude auth login, then retry.`** or **`Codex authentication failed. Run codex login, then retry.`:** The login of the daemon has ended. These commands alone sign in you, not the daemon. [Sign in again](#sign-in-again) for the daemon instead.
 - **`bwrap: execvp pulld: No such file or directory`:** Add `--ro-bind` for the directory containing your `node` and `pulld` binaries and include it in `Environment=PATH=...`.
 - **Auth permission errors in Docker:** Match container UID and GID to your host user (`id -u` and `id -g`) so the container can refresh CLI auth files.
 - **DNS resolution failures inside `bwrap`:** Keep `--ro-bind-try /run/systemd/resolve /run/systemd/resolve` and `--ro-bind /etc /etc` so `/etc/resolv.conf` remains readable.
