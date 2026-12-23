@@ -189,7 +189,7 @@ function call(name: string, args: Value[], status: StatusFunctions): Value {
     return fromTruth(textTest(first, second, (whole, part) => whole.endsWith(part)))
   if (lower === 'fromjson') {
     const text = options(first)
-    return text?.length === 1 && typeof text[0] === 'string' ? JSON.parse(text[0]) as Known : UNKNOWN
+    return text?.length === 1 && typeof text[0] === 'string' ? readable(() => JSON.parse(text[0] as string) as Known, UNKNOWN) : UNKNOWN
   }
   return UNKNOWN
 }
@@ -308,6 +308,19 @@ export function evaluate(source: string, scope: Scope, status: StatusFunctions =
   if (at < tokens.length)
     throw new SyntaxError('Unexpected text after expression')
   return value
+}
+
+/** Runs a reader on text that a person wrote. When the text has a mistake, the answer is `otherwise`. */
+export function readable<T, U>(read: () => T, otherwise: U): T | U {
+  try {
+    return read()
+  }
+  catch (error) {
+    // Other errors are ours.
+    if (error instanceof SyntaxError)
+      return otherwise
+    throw error
+  }
 }
 
 const WHOLE = /^\s*\$\{\{([\s\S]*?)\}\}\s*$/
