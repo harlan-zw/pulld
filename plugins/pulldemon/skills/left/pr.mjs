@@ -475,7 +475,7 @@ async function problems(args) {
         all.notPushed,
         pull.checks,
         pull.conflicts ? `Conflicts with ${oneLine(pull.base)}` : '',
-        ...all.reviews.length ? ['Reviews:', ...all.reviews.map(printRead)] : ['Reviews: none'],
+        ...all.reviews.length ? ['Reviews:', ...all.reviews.map(printRead)] : ['Reviews: none filed. A review can also be a plain comment, so look in C.'],
         `Threads on code: ${all.threads.length} (T). Summaries and comments: ${all.comments.length} (C).`,
       ]
   return [

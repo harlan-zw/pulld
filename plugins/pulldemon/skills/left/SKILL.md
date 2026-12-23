@@ -37,6 +37,7 @@ A problem is a claim that something in the change is wrong, missing or risky.
 - The same fault from three reviewers, or repeated in each review, is one problem.
 - A question from a person counts if nobody answered it.
 - Skip praise, descriptions of the change, status messages and deploy links.
+- Skip a point that a person raised and then took back. When a bot takes a point back, check it anyway.
 
 ## 3. Check each one
 
@@ -89,11 +90,11 @@ Print this and nothing else. No introduction, no table, no score, no percentage.
 - Each problem gets one line: where, what goes wrong, and the one fact that decided it. Two short sentences, 30 words at most. For "gone", 20 words at most.
 - Use the words of the project and plain English. Give line numbers at the newest commit.
 - Put the most harmful first. Add "(optional)" when the reviewer called it a nitpick, or when it is only style.
-- Leave out a heading that has nothing under it.
+- Leave out a heading that has nothing under it, and a count that is zero. When every problem is gone, start with `**Nothing left, 5 gone**`.
 - Under the first line, add a line only when one of these is true: no review has read the newest commit, so say how many commits behind the last one is; or the person has work that is not pushed.
 - **Next** is one action: the fix that matters most, or what to check by hand. If nothing is left, name what still blocks a merge, such as a failing check, a conflict, or a newest commit that nobody reviewed. If the pull request has merged, suggest a follow-up.
 
 When there is nothing to list, print two lines:
 
-- No reviews and no problems: `**No review yet** · [owner/repo#123](link) at abc1234`. Do not call the code good. Next: ask for a review.
-- Reviews, but no problems: `**No open problems** · [owner/repo#123](link) at abc1234`. Say which commit the last review read.
+- Nobody reviewed it, not even in a comment: `**No review yet** · [owner/repo#123](link) at abc1234`. Do not call the code good. Next: ask for a review.
+- A review found no problems: `**No open problems** · [owner/repo#123](link) at abc1234`. Say which commit the last review read. If that is an older one, ask for a review of the newest commit.
