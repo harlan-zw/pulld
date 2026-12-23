@@ -39,6 +39,27 @@ function fakeLogin(name: string, secondsLeft: number): string {
   } })
 }
 
+const security = (...args: string[]) => spawnSync('security', args, { encoding: 'utf8' }).stdout
+
+/** Makes an empty Keychain the default one, because a test cannot know the password of the real one. */
+function useOwnKeychain() {
+  const name = 'pulldemon-test.keychain-db'
+  const password = 'test only'
+  const quoted = (text: string) => [...text.matchAll(/"([^"]+)"/g)].map(match => match[1]!)
+  const [before] = quoted(security('default-keychain'))
+  const listed = quoted(security('list-keychains'))
+  security('create-keychain', '-p', password, name)
+  security('set-keychain-settings', name)
+  security('list-keychains', '-s', name, ...listed)
+  security('default-keychain', '-s', name)
+  cleanups.push(() => {
+    security('default-keychain', '-s', before!)
+    security('list-keychains', '-s', ...listed)
+    security('delete-keychain', name)
+  })
+  return { lock: () => security('lock-keychain', name), unlock: () => security('unlock-keychain', '-p', password, name) }
+}
+
 /** Shows the message when a review stops, so a failed run on a far machine explains itself. */
 const outcome = (result: Awaited<ReturnType<typeof runLocalReview>>) => result._tag === 'Ok' ? result.value.status : result.error.message
 
@@ -140,6 +161,21 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(new Set(api.logins)).toEqual(new Set(['TOKEN']))
     expect(api.answers).toMatchObject([{ refused: true }])
     expect(await readLogin()).toContain('FAKE-SAVED')
+  })
+
+  it.runIf(isMac)('waits for a locked Keychain without a password window, and works once it is open', async () => {
+    const keychain = useOwnKeychain()
+    const { api, start } = await setup({ login: { name: 'SAVED', secondsLeft: 86_400 } })
+    const passwordWindow = () => spawnSync('pgrep', ['-x', 'SecurityAgent']).status === 0
+
+    keychain.lock()
+    expect(outcome(await start())).toContain('Your Keychain is locked')
+    expect(passwordWindow()).toBe(false)
+    expect(api.logins).toEqual([])
+
+    keychain.unlock()
+    expect(outcome(await start())).toBe('reviewed')
+    expect(api.logins).toContain('SAVED')
   })
 
   it.runIf(isMac)('never says that you are signed out', async () => {
