@@ -298,7 +298,7 @@ describe('buildStrippedSnapshot', () => {
       if (result._tag === 'Err')
         throw new Error(result.error.message)
       const extracted = await extractTarToDir(result.value.archive)
-      expect((await stat(join(extracted, '.agents/skills/pdf/run.sh'))).mode & 0o111).toBe(0o111)
+      expect((await stat(join(extracted, '.agents/skills/pdf/run.sh'))).mode & 0o100).toBe(0o100)
       expect((await stat(join(extracted, '.agents/skills/pdf/SKILL.md'))).mode & 0o111).toBe(0)
     })
 

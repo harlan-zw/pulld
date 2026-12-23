@@ -36,6 +36,7 @@ import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
+import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
@@ -1608,7 +1609,7 @@ function buildIsolatedGitEnv(): Record<string, string> {
   clean.GIT_CONFIG_NOSYSTEM = '1'
   clean.GIT_CONFIG_GLOBAL = '/dev/null'
   clean.GIT_TERMINAL_PROMPT = '0'
-  return clean
+  return withExplicitGitFolders(clean)
 }
 
 const GIT_SHA40_RE = /^[0-9a-f]{40}$/i
@@ -1927,6 +1928,7 @@ async function verifyNoEscapingSymlinks(
 
 async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir = ''): Promise<void> {
   const entries = await readdir(currentDir)
+  const gitFolder = isGitFolder(entries)
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
     const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
@@ -1936,7 +1938,7 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir 
     }
     const info = await lstat(entryPath)
     if (!info.isDirectory()) {
-      if (isAgentProgram(relativePath))
+      if (isAgentProgram(relativePath) || (gitFolder && isGitHeadFile(entryName)))
         await rm(entryPath, { force: true })
       continue
     }

@@ -3,20 +3,35 @@ export type ReadCommand = (command: 'git' | 'gh', args: string[]) => Promise<str
 
 /** A commit that Git cannot trace to this machine or to the main remote. */
 export interface UnknownCommit {
-  sha: string
-  /** The commit under review. A person can state that everything up to here is theirs. */
+  /** The commit under review. Trusting it trusts everything up to here. */
   tip: string
-  /** Another remote's main branch that holds the commit. */
+  /** How many commits are unknown. Absent when Git could not count them. Above the limit, there are at least that many. */
+  count: number | undefined
+  /** The first of them, or the newest when they are too many, as one safe line for a person: id, subject and author. */
+  first: string
+  /** The branch of another remote that holds it. */
   foundOn?: string
 }
 
-const MAX_NEW_COMMITS = 1000
+/** A stranger can name a branch like a shell command. Only text that passes this may go into a command that a person pastes. */
+export const isSafeInCommand = (text: string): boolean => /^\w[\w./-]*$/.test(text)
+
+const MAX_SUBJECT_CHARS = 72
+/** Pulldemon does not count unknown commits above this. */
+export const MAX_NEW_COMMITS = 1000
 const MAX_LOG_ENTRIES = 200
 const MAX_SEARCHES = 10
 const MAX_DEPTH = 4
 const MAX_GIT_CALLS = 400
 
 const lines = (output: string | undefined): string[] => (output ?? '').split('\n').map(line => line.trim()).filter(Boolean)
+
+/** A stranger can write this text, so drop everything that could change how a terminal shows it. */
+function shorten(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  const plain = text.replaceAll('"', '\'').replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2066-\u2069]/g, '').trim()
+  return plain.length > MAX_SUBJECT_CHARS ? `${plain.slice(0, MAX_SUBJECT_CHARS - 1).trimEnd()}…` : plain
+}
 
 /** Matches a ref against the target side of a fetch setting. Its `*` also spans slashes. */
 function matchesTarget(target: string, ref: string): boolean {
@@ -78,7 +93,7 @@ async function findTrustedCommits(read: ReadCommand, remotes: readonly string[],
   }
 
   // Anyone can choose the name of a branch or a tag, so accept only a full commit id or a remote branch.
-  for (const statement of lines(await read('git', ['config', '--get-all', 'pulldemon.mine'])))
+  for (const statement of lines(await read('git', ['config', '--get-all', 'pulldemon.trust'])))
     trusted.push(await readCommit(read, /^[0-9a-f]{40,64}$/.test(statement) ? statement : `refs/remotes/${statement}`))
   return trusted.filter(sha => sha !== undefined)
 }
@@ -91,13 +106,12 @@ async function findTrustedCommits(read: ReadCommand, remotes: readonly string[],
 export async function findUnknownCommit(readCommand: ReadCommand, headSpec: string): Promise<UnknownCommit | undefined> {
   let calls = 0
   // Some settings add lines to a log. A repository with very many branches stops here, as unknown.
-  const read: ReadCommand = async (command, args) => ++calls > MAX_GIT_CALLS
-    ? undefined
-    : readCommand(command, command === 'git' ? ['-c', 'log.showSignature=false', ...args] : args)
+  const readFreely: ReadCommand = (command, args) => readCommand(command, command === 'git' ? ['-c', 'log.showSignature=false', ...args] : args)
+  const read: ReadCommand = async (command, args) => ++calls > MAX_GIT_CALLS ? undefined : readFreely(command, args)
 
   const tip = await readCommit(read, headSpec)
   if (!tip)
-    return { sha: headSpec, tip: headSpec }
+    return { tip: headSpec, count: 1, first: shorten(headSpec) }
   const remotes = await read('git', ['remote'])
   // With no remote and no fetch, nobody else's code can be here.
   if (remotes === '' && !await readCommit(read, 'FETCH_HEAD') && !await readCommit(read, 'main-worktree/FETCH_HEAD'))
@@ -109,13 +123,14 @@ export async function findUnknownCommit(readCommand: ReadCommand, headSpec: stri
     .filter(entry => /^\S+ commit(?: \(initial\))?: /.test(entry))
     .map(entry => entry.slice(0, entry.indexOf(' '))))
 
-  /** The oldest commit up to `sha` that nothing proves yet. `own` is a commit that a log entry made. */
-  const firstUnknown = async (sha: string, own?: string): Promise<string | undefined> => {
+  /** The commits up to `sha` that nothing proves yet, newest first. `own` is a commit that a log entry made. */
+  const listUnknown = async (sha: string, own?: string): Promise<string[]> => {
     const added = await read('git', ['rev-list', `--max-count=${MAX_NEW_COMMITS + 1}`, sha, '--not', ...trusted])
     if (added === undefined || lines(added).length > MAX_NEW_COMMITS)
-      return sha
-    return lines(added).findLast(commit => commit !== own && !madeHere.has(commit))
+      return [sha]
+    return lines(added).filter(commit => commit !== own && !madeHere.has(commit))
   }
+  const firstUnknown = async (sha: string, own?: string): Promise<string | undefined> => (await listUnknown(sha, own)).at(-1)
 
   /** True if a rebase only copied commits of the step before it. A copy keeps its author time. */
   const copiesKnownCommits = async (from: string, to: string, base: string): Promise<boolean> => {
@@ -190,7 +205,20 @@ export async function findUnknownCommit(readCommand: ReadCommand, headSpec: stri
   }
   if (!sha)
     return undefined
-  const foundOn = lines(await read('git', ['for-each-ref', '--format=%(refname:lstrip=2)', `--contains=${sha}`, '--count=50', 'refs/remotes']))
-    .find(name => !name.endsWith('/HEAD') && (!main || !name.startsWith(`${main}/`)))
-  return { sha, tip, ...(foundOn ? { foundOn } : {}) }
+
+  // The search can end with no calls left, but the person must still read what the command trusts.
+  const added = await readFreely('git', ['rev-list', `--max-count=${MAX_NEW_COMMITS + 1}`, tip, '--not', ...trusted])
+  const isCounted = added !== undefined && lines(added).length <= MAX_NEW_COMMITS
+  const unknown = isCounted ? lines(added).filter(commit => !madeHere.has(commit)) : lines(added)
+  const shown = isCounted ? unknown.at(-1) ?? sha : tip
+  const foundOn = lines(await readFreely('git', ['for-each-ref', '--format=%(refname:lstrip=2)', `--contains=${shown}`, '--count=50', 'refs/remotes']))
+    .find(name => isSafeInCommand(name) && !name.endsWith('/HEAD') && (!main || !name.startsWith(`${main}/`)))
+  const [id = '', subject = '', author = ''] = (await readFreely('git', ['log', '-1', '--format=%h%x00%s%x00%an', shown]) ?? '').split('\0')
+  return {
+    tip,
+    count: added === undefined ? undefined : unknown.length,
+    // The quotes keep a subject such as "Now run: ..." from looking like advice from Pulldemon.
+    first: `${id || shown.slice(0, 7)}  "${shorten(subject)}"${author && ` by "${shorten(author)}"`}`,
+    ...(foundOn ? { foundOn } : {}),
+  }
 }

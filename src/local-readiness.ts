@@ -258,6 +258,11 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       next: ['Fix that, then run the review again.', useInstead].filter(Boolean).join('\n\n'),
     }
   }
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
+  // A change of unknown origin has its own next step. Other advice would only hide it.
+  if (decision._tag === 'Refused' && decision.next)
+    return { detail: decision.reason, remedy: decision.next, next: decision.next }
   if (alternative) {
     return {
       detail: requested === 'auto'
@@ -267,9 +272,6 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
-  const { apiKey } = access
-  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
-
   const macProblem = explainMacLogin(statuses.find(driver => driver.kind === 'claude')?.detail)
   if (macProblem && (requested === 'auto' || requested === 'claude'))
     return macProblem
@@ -292,7 +294,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
   requested?: AgentBackend
-  /** The provider that the repository names. It can never choose the person's own login. */
+  /** The provider that the repository names. It never overrules the person's own choice, and never chooses their login. */
   repositoryAgent?: AgentBackend
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
@@ -301,7 +303,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const statuses = await probeAllDrivers(drivers, signal)
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => providerCredential(kind, env, sandboxed) === 'planLogin'
   const requested = options.requested
-    ?? (repositoryAgent && (options.drivers || repositoryAgent === 'auto' || !spendsLogin(repositoryAgent)) ? repositoryAgent : undefined)
+    ?? (repositoryAgent && profile.defaultAgent === 'auto' && (options.drivers || repositoryAgent === 'auto' || !spendsLogin(repositoryAgent)) ? repositoryAgent : undefined)
     ?? profile.defaultAgent
   const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, profile.driverOrder)
   const hasOnlyOllamaHost = !env.PULLD_HTTP_BASE_URL?.trim() && profile.defaultAgent !== 'http' && !findHttpModel(options)
