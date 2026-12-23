@@ -49,5 +49,5 @@ Never change a prompt because of a case that you then use to score it.
 ## Where the cases come from
 
 The pull requests come from [ReviewBench](https://github.com/review-bench/ReviewBench) (MIT, see [LICENSE-ReviewBench](LICENSE-ReviewBench)).
-We checked the known bugs in the code and wrote them in our own words. We added 5.a ourselves.
+We checked the known bugs in the code and wrote them in our own words. Not all of them come from ReviewBench.
 The code belongs to its authors. The bench downloads it, and we do not store it here.

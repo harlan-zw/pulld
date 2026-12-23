@@ -144,8 +144,8 @@
     "bugs": [
       {
         "id": "5.a",
-        "severity": "critical",
-        "says": "Browser timers are stored in a plain object and called as its methods. Browsers throw \"Illegal invocation\"."
+        "severity": "high",
+        "says": "`src/clock.ts:14`."
       }
     ]
   },
