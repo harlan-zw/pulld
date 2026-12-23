@@ -26,6 +26,8 @@ export interface ReviewReport {
   files: number
   /** Changed files that nobody can read as text, such as an image. */
   unreadable?: readonly string[]
+  /** Changed files that a tool wrote. The reviewer does not read them. */
+  built?: readonly string[]
   /** The reviewer saw the changed lines and not the files around them. */
   linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
@@ -79,7 +81,7 @@ export function reviewOutcome(report: ReviewReport): ReviewOutcome {
 
 /** Something in the change itself, apart from its checks. */
 function needsLook(report: ReviewReport): boolean {
-  return Boolean(report.read || report.doubt || report.lostAnswer) || report.possible.length > 0 || uncheckedCount(report) > 0
+  return Boolean(report.read || report.doubt || report.lostAnswer) || report.possible.length > 0 || uncheckedCount(report) > 0 || Boolean(report.built?.length)
 }
 
 function uncheckedCount(report: ReviewReport): number {
@@ -130,10 +132,12 @@ export function reviewHeadline(report: ReviewReport): string {
     return `Please check ${plural(report.possible.length, 'possible problem')}.`
   const unchecked = uncheckedCount(report)
   if (unchecked > 0)
-    return `Please check ${plural(unchecked, 'earlier problem')}.`
+    return `Please check ${(report.lostBlockers ?? 0) > 1 ? 'the earlier problems' : plural(unchecked, 'earlier problem')}.`
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
+  if (report.built?.length)
+    return `Please check that ${report.built.length === 1 ? `\`${report.built[0]!.replaceAll('`', '')}\` matches` : `the ${report.built.length} built files match`} the code. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
   const result = fixed ? 'No problems left' : 'No problems found'
   if (report.checks?.state === 'failed')
     return `${result}, but a check failed.`
@@ -174,7 +178,8 @@ export function describeFailedCheck({ checks }: ReviewReport): string {
 
 /** `at` names the commit or the base. A person's own edits have neither. */
 export function describeCoverage(report: ReviewReport, at?: string): string {
-  const { files, partial, linesOnly, unreadable = [] } = report
+  const { files, partial, linesOnly, built = [] } = report
+  const unreadable = [...report.unreadable ?? [], ...built]
   const read = partial
     ? `Read part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
     : linesOnly
@@ -187,6 +192,7 @@ export function describeCoverage(report: ReviewReport, at?: string): string {
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
+    built.length > 0 && 'Pulldemon does not read built files.',
     report.checks === undefined && 'Tests not run.',
     report.checks?.state === 'passed' && 'Checks passed.',
     report.checks?.state === 'running' && reviewOutcome(report) !== 'running' && CHECKS_RUNNING,

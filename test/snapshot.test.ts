@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -203,7 +203,9 @@ describe('buildStrippedSnapshot', () => {
       if (result._tag === 'Err')
         throw new Error(result.error.message)
       const extracted = await extractTarToDir(result.value.archive)
-      const read = (path: string) => readFile(join(extracted, path), 'utf8').catch(() => undefined)
+      // A Mac's disk ignores case, so reading `Agents.md` would find the base's own `AGENTS.md`. Compare exact names.
+      const names = new Set(await readdir(extracted, { recursive: true }))
+      const read = async (path: string) => names.has(path) ? await readFile(join(extracted, path), 'utf8') : undefined
       return { read, stripped: result.value.strippedFiles, rules: result.value.ruleFiles }
     }
 
@@ -229,14 +231,15 @@ describe('buildStrippedSnapshot', () => {
           '.agent/rules/review.md': 'head',
           '_agents/hooks.json': 'head',
           '_agent/rules/style.md': 'head',
-          'AGENT\u017F.md': 'head',
+          // In its own folder, because a Mac's disk treats this letter as the S of AGENTS.md.
+          'packages/c/AGENT\u017F.md': 'head',
           'packages/b/AGENTS\u200B.md': 'head',
         },
         baseRef: 'main',
       })
       for (const path of ['AGENTS.md', 'packages/a/AGENTS.md', '.agents/skills/review/SKILL.md'])
         expect(await read(path), path).toBe('base')
-      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'AGENT\u017F.md', 'packages/b/AGENTS\u200B.md']) {
+      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'packages/c/AGENT\u017F.md', 'packages/b/AGENTS\u200B.md']) {
         expect(await read(path), path).toBeUndefined()
         expect(stripped).toContain(path)
       }

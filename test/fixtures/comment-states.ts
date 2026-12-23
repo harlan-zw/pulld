@@ -62,6 +62,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'check-failed': [{ ...gate, checks: { state: 'failed', name: 'check / test', url: `${run(50933044036)}/job/1` } }],
   'checks-running': [{ ...gate, checks: { state: 'running' } }],
   'clean-image': [{ ...app, change: 'The App now has a logo.', files: 3, unreadable: ['website/public/logo.png'] }],
+  'built-file': [{ ...app, change: 'The Action now waits for a busy machine.', files: 3, built: ['dist/action.mjs'] }],
   'look': [release, { agent: 'Codex', runUrl: 'https://github.com/harlan-zw/harlan-nuxt/actions/runs/48479500883' }],
   'paid-key': [release, { agent: 'Codex', brand: '' }],
   'one-problem': [{ ...heading, problems: [deploy] }],

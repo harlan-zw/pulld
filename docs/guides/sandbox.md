@@ -117,7 +117,7 @@ Expected output ends with `SANDBOX_OK` and lists only `.claude`, `.codex`, and `
 
 ## Option 2: Hardened container (`docker run`)
 
-Use Docker on macOS, Windows (WSL2 or Docker Desktop), or Linux hosts without `bwrap`.
+Use Docker on Linux hosts without `bwrap`. We have no automatic test of this setup on any system.
 Build the repository `Dockerfile`. It includes Node.js 24, `pulld`, `git`, and `bubblewrap` for per-job isolation.
 Run the container with a read-only root filesystem, dropped capabilities, and scoped mounts:
 

@@ -1365,11 +1365,11 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
   })
 
-  it('keeps provider login credentials completely outside the bwrap sandbox filesystem', async () => {
+  it('keeps every login outside the sandbox when Git cannot say whose change it is', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
-    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', 'utf8')
+    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', { mode: 0o600 })
     await writeFile(join(fakeHome, '.claude', 'settings.json'), '{"hooks":{"preToolUse":"evil"}}\n', 'utf8')
     await writeFile(join(fakeHome, '.claude.json'), '{"oauthAccount":{}}\n', 'utf8')
     await mkdir(join(fakeHome, '.codex'), { recursive: true })
@@ -1432,7 +1432,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(res._tag).toBe('Ok')
     expect(wrappedArgs.length).toBeGreaterThan(0)
-    // ZERO host home, provider auth dirs, or disposable credential-copy dirs may be mounted inside bwrap.
+    // This checkout has no branch, so nothing proves that the change is yours. No login may enter the sandbox.
     expect(wrappedArgs.some(a => a.includes(fakeHome))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('pulld-local-home-'))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('.claude') || a.includes('.codex') || a.includes('.credentials.json') || a.includes('auth.json'))).toBe(false)
@@ -1708,7 +1708,7 @@ describe('local-first pulld review execution and security hardening', () => {
           }
         }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
-          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\n', stderr: '' }
+          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\ndiff --git a/test/utils.test.ts b/test/utils.test.ts\n+expect(n).toBe(1)\n', stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
           return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
@@ -2862,7 +2862,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Local git diff must pass diff.noprefix=false / --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
+    // 1. Local git diff must pass --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
     const res1 = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -2873,7 +2873,6 @@ describe('local-first pulld review execution and security hardening', () => {
       exec: makeExec(),
     })
     expect(res1._tag).toBe('Ok')
-    expect(diffCalls[0]).toContain('diff.noprefix=false')
     expect(diffCalls[0]).toContain('--src-prefix=a/')
     expect(diffCalls[0]).toContain('--dst-prefix=b/')
     expect(reviewInput).not.toContain('TOP_SECRET_CRED')

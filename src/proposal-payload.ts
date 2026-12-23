@@ -2,7 +2,7 @@ import type { SafeOutputType } from './protocol.ts'
 import { VALID_SAFE_OUTPUTS } from './protocol.ts'
 import { isPlainObject } from './types.ts'
 
-export const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
+export const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:json[ \t]+)?pulld-proposals\b/im
 
 // Keep the same verdict vocabulary for decoded objects and incomplete messages.
 export const reviewKeys = new Set([
