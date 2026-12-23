@@ -34,7 +34,7 @@ function restartProcess(args: readonly string[], env: NodeJS.ProcessEnv): void {
   process.execve?.(process.execPath, [process.execPath, ...options, process.argv[1]!, ...args], env)
 }
 
-/** Node opens a debugger port when any program of the same person sends this signal. A listener of our own stops that. */
+/** Keeps Node's debugger off. A listener of our own replaces the one of Node. */
 export function ignoreDebuggerSignal(): void {
   process.on('SIGUSR1', () => {})
 }
