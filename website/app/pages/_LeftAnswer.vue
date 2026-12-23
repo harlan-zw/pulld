@@ -9,6 +9,7 @@ import { repositoryUrl } from '~/site'
       <p>
         <strong>4 still there, 1 gone</strong> ·
         <a href="https://github.com/unjs/unhead/pull/1146" class="underline underline-offset-4 hover:text-hazard">unjs/unhead#1146</a>
+        at an earlier commit, <code class="font-mono text-sm">23e965e</code>
       </p>
       <p class="font-bold text-hazard">
         Still there
@@ -28,7 +29,7 @@ import { repositoryUrl } from '~/site'
     <figcaption class="text-chalk/75">
       A real answer, shortened to two of the five problems.
       We tested it on <a :href="`${repositoryUrl}/blob/main/test/fixtures/left/cases.json`" class="underline underline-offset-4 hover:text-hazard">52 real problems</a>.
-      16 were still there, and it called none of them gone. That is a small set, so read the line it names.
+      16 were still there, and it called none of them gone. That is <NuxtLink to="/docs/claude-code-plugin/#how-far-to-trust-it" class="underline underline-offset-4 hover:text-hazard">a small set</NuxtLink>, so read the line it names.
     </figcaption>
   </figure>
 </template>

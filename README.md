@@ -28,15 +28,17 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 
 ### See what is left on a pull request
 
-Reviewers left comments, and someone says they are fixed. This Claude Code plugin checks each one against the newest commit.
-It works on Linux and on a Mac, with the Claude plan you already have.
+Start with the comments you already have. This Claude Code plugin checks each problem against the newest commit.
+
+You need Claude Code, Git, Node.js 20, and the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`. It works on Linux and on a Mac.
 
 ```bash
 claude plugin marketplace add harlan-zw/pulld
 claude plugin install pulldemon@pulldemon
 ```
 
-Then type `/pulldemon:left 123` in Claude Code, with the number of your pull request.
+Then open Claude Code in your repository. Type `/pulldemon:left 123`, with the number of your pull request.
+Claude Code sends the comments and the code to Anthropic, under your account. We receive nothing.
 [See a real answer](https://pulld.dev/docs/claude-code-plugin/#read-the-answer).
 
 ### Review a change
@@ -64,7 +66,7 @@ npx pulldemon review --pr 123
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
 - It cannot review while your machine is off.
-- Reviews from the terminal do not work on a Mac yet. On Windows, they need WSL2.
+- Reviews do not work on a Mac yet. The Claude Code plugin does. On Windows, reviews need WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 
