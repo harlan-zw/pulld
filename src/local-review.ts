@@ -64,7 +64,7 @@ import {
 import { prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
-import { readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
+import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -1896,7 +1896,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     return err({ _tag: 'Configuration', message: `${formatCannotReview(sandbox.error)}\nUse --unsafe-no-sandbox only for trusted local tests.` })
 
   const person = await readTrustedPerson(
-    async path => Number(await readCommand('gh', ghApiArgs(path, githubHostname, ['--jq', '.id']))) || undefined,
+    async path => readAccountId(await readCommand('gh', ghApiArgs(path, githubHostname))),
     profile,
     profilePath,
     change,
