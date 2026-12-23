@@ -43,7 +43,7 @@ import {
   runGitHubAppCreate,
 } from './app-manifest.ts'
 import { loadRepoToolModule } from './automation.ts'
-import { readOriginWithoutEvent } from './change-origin.ts'
+import { readOriginWithoutEvent, runsInCi } from './change-origin.ts'
 import {
   CLI_HELP_TEXT,
   DIGEST_HELP_TEXT,
@@ -1688,7 +1688,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         limits: {
           timeoutSec: command.timeoutSec ?? 900,
         },
-        metadata: readOriginWithoutEvent({ prNumber: command.prNumber, issueNumber: command.issueNumber, trigger: command.trigger, atTerminal: env.GITHUB_ACTIONS !== 'true' }),
+        metadata: readOriginWithoutEvent({ prNumber: command.prNumber, issueNumber: command.issueNumber, eventName: env.GITHUB_EVENT_NAME, atTerminal: !runsInCi(env) }),
       }
 
       const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
