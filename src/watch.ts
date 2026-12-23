@@ -34,11 +34,15 @@ function stopOnSignals(): { signal: AbortSignal, release: () => void } {
   const stop = (): void => controller.abort()
   for (const name of names)
     process.on(name, stop)
+  // A closed terminal also refuses every later line. That must not end the process before it stops the AI run.
+  for (const stream of [process.stdout, process.stderr])
+    stream.on('error', stop)
   return {
     signal: controller.signal,
     release: () => {
       for (const name of names)
         process.off(name, stop)
+      // The last lines can still be on their way, so the streams keep this handler until the process ends.
     },
   }
 }
