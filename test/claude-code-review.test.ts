@@ -77,6 +77,11 @@ describe('reading the answer of Claude Code\'s own review', () => {
     expect(report).toMatchObject({ findings: [{ severity: 'medium', confidence: 60 }, { severity: 'medium', confidence: 60, scope: 'existing' }] })
   })
 
+  it('never files a new security problem under the small ones', () => {
+    const report = readCodeReview('2 findings (1 nit, 1 pre-existing):', [list({ ...important, severity: 'nit', category: 'security' }, { ...important, severity: 'pre_existing', category: 'security' })], '/w')
+    expect(report).toMatchObject({ findings: [{ severity: 'high', confidence: 80 }, { severity: 'medium', scope: 'existing' }] })
+  })
+
   it('makes a workspace path relative and cuts a very long title', () => {
     const report = readCodeReview('1 finding:', [list({ ...important, file: '/w/src/a.ts', summary: `${'word '.repeat(80)}end.` })], '/w')
     const [finding] = report._tag === 'Read' ? report.findings : []

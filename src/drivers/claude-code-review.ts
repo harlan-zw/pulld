@@ -26,7 +26,8 @@ export type CodeReviewAnswer
 function readFinding(item: unknown, workspaceDir: string): ReviewFindingProposal | undefined {
   if (!isPlainObject(item) || typeof item.summary !== 'string' || !item.summary.trim())
     return undefined
-  const kind = KINDS[item.severity as keyof typeof KINDS]
+  const isSecurityNit = item.severity === 'nit' && item.category === 'security'
+  const kind = isSecurityNit ? KINDS.important : KINDS[item.severity as keyof typeof KINDS]
   if (!kind)
     return undefined
   const [problem = '', fix = ''] = item.summary.trim().split(/\s*\bFix:\s*/, 2)
