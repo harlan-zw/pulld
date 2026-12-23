@@ -185,7 +185,9 @@ export async function runReviewTurn(
     })
     if (result._tag === 'Err') {
       const total = mergeUsage(usage, result.error.usage)
-      if ((streamedFeedback || usedTool) && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
+      // Nothing is published yet. A review that writes no patch can start again after a limit, here or with another provider.
+      const limited = result.error._tag === 'Capacity' && result.error.limitConfirmed && !context.job.allowedOutputs.includes('propose_patch')
+      if ((streamedFeedback || usedTool) && !limited && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
         return err({ _tag: 'Permanent', message: `Review interrupted for PR #${prNumber}. Inspect the partial answer before retrying.`, ...(total ? { usage: total } : {}) })
       return total ? err({ ...result.error, usage: total }) : result
     }

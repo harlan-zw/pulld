@@ -21,6 +21,7 @@ import {
   runLocalReview,
   stripCredentialDiffHunks,
 } from '../src/local-review.ts'
+import { readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 
 const tempDirs: string[] = []
@@ -714,6 +715,25 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postedBody).not.toContain('ghp_1234567890abcdefghijklmnop')
     expect(postedBody).not.toContain('deadbeef')
     expect(postedBody).toContain('<strong>Pulldemon</strong>')
+
+    // The hidden result is encoded, so private text must be gone before that.
+    const located = await runLocalReview({
+      prNumber: 42,
+      post: true,
+      driver: 'codex',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      unsafeNoSandbox: true,
+      drivers: [{
+        ...leakyDriver,
+        run: async () => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'Wrong word', proof: 'It says fixed.', severity: 'high', confidence: 95, path: `${dir}/README.md`, line: 1 }] }] }),
+      }],
+      exec: makeGhExec(),
+    })
+    expect(located._tag).toBe('Ok')
+    const stored = readReviewResult(postedBody)
+    expect(stored?.problems).toMatchObject([{ summary: 'Wrong word', path: expect.stringMatching(/README\.md$/) }])
+    expect(JSON.stringify(stored)).not.toContain(dir)
 
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'
@@ -2463,6 +2483,52 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(res.value.riskFlag?.reason).toContain('docs/dev-cert.pem')
       expect(res.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
+  })
+
+  it.each(['observe', 'enforce'])('shows the agent the exact shape of the classification that %s mode asks for', async (mode) => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pulld-classifier-shape-'))
+    tempDirs.push(cwd)
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', ...args], { cwd, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    await writeFile(join(cwd, '.pulld.yaml'), `classifierMode: ${mode}\nreviewers: [correctness, security]\n`)
+    await mkdir(join(cwd, 'src/auth'), { recursive: true })
+    await writeFile(join(cwd, 'src/auth/session.ts'), 'export const minutes = 5\n')
+    git('add', '-A')
+    git('commit', '-qm', 'chore: start')
+    await writeFile(join(cwd, 'src/auth/session.ts'), 'export const minutes = 500\n')
+    const prompts: string[] = []
+    const result = await runLocalReview({
+      cwd,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+        run: async ({ systemPrompt, userPrompt }) => {
+          prompts.push(`${systemPrompt}\n${userPrompt}`)
+          return ok({
+            finalText: '',
+            proposals: [{
+              type: 'post_review',
+              prNumber: 1,
+              event: 'COMMENT',
+              body: 'Checked.',
+              comments: [],
+              findings: [],
+              classification: {
+                risk: { level: 'low', reason: 'One constant.' },
+                architecture: { status: 'preserved', reason: 'No boundary changed.' },
+                decisions: { needsHuman: false },
+              },
+            }],
+          })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env: { HOME: cwd, XDG_CONFIG_HOME: cwd },
+      bwrapAvailable: true,
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    // The second turn looks only for security problems, and its prompt asks for no classification.
+    expect(prompts.map(prompt => prompt.includes('"classification"'))).toEqual([true, false])
   })
 
   it.each(['a commit', 'uncommitted edits'])('gives the agent no instruction file from %s', async (source) => {

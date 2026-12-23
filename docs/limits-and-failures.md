@@ -8,7 +8,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- Macs are not supported yet. On Windows, it needs WSL2.
+- Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does. On Windows, reviews need WSL2.
 
 ## Size limits
 
@@ -33,6 +33,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
+| `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
 | `Refusing to post stale review` | Someone pushed during the review. Run it again |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
 | `HTTP turn timed out` | The model took over 5 minutes. Try a smaller change or a faster model |

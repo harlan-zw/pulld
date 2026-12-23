@@ -334,6 +334,10 @@ export type JobEventPayload
     type: 'job.completed'
     status: JobTerminalStatus
     failureReason?: 'provider_capacity'
+    /** The provider itself reported the limit. Without this, the failure can be anything that mentions a limit. */
+    limitConfirmed?: true
+    /** ISO time when the provider limit resets, when the provider reports one. */
+    retryAt?: string
     message?: string
     usage?: Usage
   }
@@ -600,6 +604,7 @@ const OWNER_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
 const REPO_NAME_PATTERN = /^[\w.-]{1,100}$/
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const JOB_ID_PATTERN = /^[\w-]{4,128}$/
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 export function clampAllowedOutputsForTrustTier(
   outputs: readonly SafeOutputType[],
@@ -1661,6 +1666,9 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
+        // These two only inform. A bad value must never cost a job its last event.
+        ...(raw.failureReason !== undefined && raw.limitConfirmed === true ? { limitConfirmed: true } : {}),
+        ...(raw.failureReason !== undefined && typeof raw.retryAt === 'string' && ISO_TIME.test(raw.retryAt) ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
       })

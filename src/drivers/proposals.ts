@@ -9,6 +9,7 @@ import { repairReviewFindings } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+import { plainPrompt } from './plain-prompt.ts'
 
 export type DriverEffortLevel = 'low' | 'medium' | 'high'
 
@@ -181,7 +182,7 @@ export function buildDriverSystemPrompt(
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
     ...(reviewPr !== undefined
-      ? ['- Agent instruction files, such as `AGENTS.md`, are the base versions or are left out. Read the diff for changes to them.']
+      ? ['- `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and agent folders such as `.agents` are the base versions or are left out. Read the diff for changes to them.']
       : []),
   )
 
@@ -239,7 +240,7 @@ export function buildDriverSystemPrompt(
 export const MALFORMED_PROPOSALS_DIAGNOSTIC = 'Malformed pulld-proposals JSON; raw output suppressed from PR comments.'
 
 export type ProposalExtractionResult
-  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean, repairs?: string[], rejectedReasons?: string[] }
+  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean, rejectedReasons?: string[] }
     | { _tag: 'Empty', hadProposalsBlock: boolean, rejectedReasons?: string[] }
     | { _tag: 'Malformed', reason: string }
 
@@ -462,7 +463,7 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
             return null
           continue
         }
-        const { proposal: repaired } = repairReviewFindings(proposal)
+        const repaired = repairReviewFindings(proposal)
         const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
@@ -558,7 +559,6 @@ export function parseProposalsFromText(
     : undefined
   const validated: SafeOutputProposal[] = []
   const rejectedReasons: string[] = []
-  const repairs: string[] = []
 
   for (const item of extracted.proposals) {
     let candidate: unknown = item
@@ -568,9 +568,7 @@ export function parseProposalsFromText(
       candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const { proposal, notes } = repairReviewFindings(candidate)
-    repairs.push(...notes)
-    const parsed = parseSafeOutputProposal(proposal)
+    const parsed = parseSafeOutputProposal(repairReviewFindings(candidate))
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -594,7 +592,6 @@ export function parseProposalsFromText(
     _tag: 'Extracted',
     proposals: validated,
     recovered: extracted.recovered,
-    ...(repairs.length > 0 ? { repairs } : {}),
     ...(rejectedReasons.length > 0 ? { rejectedReasons } : {}),
   }
 }
@@ -636,8 +633,6 @@ export async function extractDriverTurnProposals(
         summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
       })
     }
-    if (extracted.repairs)
-      ctx.onEvent({ type: 'agent.log', stream: 'system', summary: `Read the review with small changes. ${extracted.repairs.join('. ')}.` })
     if (extracted.rejectedReasons && extracted.rejectedReasons.length > 0) {
       ctx.onEvent({
         type: 'agent.log',
@@ -747,5 +742,5 @@ export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
     '```',
   )
 
-  return lines.join('\n')
+  return plainPrompt(lines.join('\n'))
 }
