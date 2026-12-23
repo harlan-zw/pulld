@@ -250,6 +250,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
+      CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
     }
 
     if (guardCommand) {

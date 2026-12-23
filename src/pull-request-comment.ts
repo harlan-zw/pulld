@@ -13,6 +13,7 @@ const PULL_REQUEST_QUERY = `query($owner: String!, $name: String!, $number: Int!
       id
       state
       headRefOid
+      baseRefName
       comments(last: 100, before: $before) {
         nodes { id viewerDidAuthor isMinimized }
         pageInfo { hasPreviousPage startCursor }
@@ -33,6 +34,14 @@ const UPDATE_MUTATION = `mutation($id: ID!, $body: String!) {
   updateIssueComment(input: { id: $id, body: $body }) { issueComment { url } }
 }`
 
+/**
+ * Marks the comment of this command. The Action finds its own comment by the overview marker, and it can
+ * run with the same account. Two marks keep each from editing, or reading, the comment of the other.
+ */
+function formatCliReviewMarker(prNumber: number): string {
+  return `<!-- pulld:cli-review:pr-${prNumber} -->`
+}
+
 export interface ReviewComment {
   /** Runs `gh`. The comment comes from the account that GitHub CLI is signed in to. */
   exec: OnboardExecFn
@@ -42,6 +51,8 @@ export interface ReviewComment {
   prNumber: number
   /** The commit that the review read. */
   headSha: string
+  /** The branch that the review compared with. */
+  baseRef: string
   body: string
 }
 
@@ -57,12 +68,13 @@ function nodeList(value: unknown): Record<string, unknown>[] {
 /**
  * Keeps one review comment on a pull request. Edits the comment that this account wrote earlier, or creates it.
  *
- * It changes only a comment that starts with our marker and that GitHub says this account wrote.
- * It posts nothing when the pull request is closed or has a newer commit. A failed call is safe to repeat.
+ * It changes only a comment that starts with its own mark and that GitHub says this account wrote.
+ * It posts nothing when the pull request is closed, has a newer commit or targets another branch.
+ * A failed call is safe to repeat.
  * It writes no inline comment, closes no thread, and never says that an earlier problem is gone.
  */
 export async function publishReviewComment(input: ReviewComment): Promise<Result<PublishedReviewComment, TaskFailure>> {
-  const { exec, cwd, repository, hostname, prNumber, headSha, body } = input
+  const { exec, cwd, repository, hostname, prNumber, headSha, baseRef } = input
   const [owner, name] = repository.split('/')
 
   const graphql = async (query: string, variables: Record<string, unknown>): Promise<Result<Record<string, unknown>, TaskFailure>> => {
@@ -81,7 +93,10 @@ export async function publishReviewComment(input: ReviewComment): Promise<Result
       }))
   }
 
-  const marker = formatOverviewMarker(prNumber)
+  const marker = formatCliReviewMarker(prNumber)
+  const overviewMarker = formatOverviewMarker(prNumber)
+  const review = input.body.trimStart()
+  const body = `${marker}\n${(review.startsWith(overviewMarker) ? review.slice(overviewMarker.length) : review).trimStart()}`
   let pullRequestId: string | undefined
   let commentId: string | undefined
   let before: string | null = null
@@ -96,6 +111,8 @@ export async function publishReviewComment(input: ReviewComment): Promise<Result
       return err({ _tag: 'Permanent', message: `Pull request #${prNumber} is no longer open.` })
     if (String(pullRequest.headRefOid).toLowerCase() !== headSha.toLowerCase())
       return err({ _tag: 'Permanent', message: `Pull request #${prNumber} has a newer commit, ${String(pullRequest.headRefOid).slice(0, 7)}. This review read ${headSha.slice(0, 7)}. To review the new commit, run npx pulldemon review --pr ${prNumber} --post` })
+    if (pullRequest.baseRefName !== baseRef)
+      return err({ _tag: 'Permanent', message: `Pull request #${prNumber} now targets ${String(pullRequest.baseRefName)}. This review compared it with ${baseRef}. To review it again, run npx pulldemon review --pr ${prNumber} --post` })
     pullRequestId = pullRequest.id
 
     // Newest first. A hidden comment stays hidden after an edit, so it does not count.
