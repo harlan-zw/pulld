@@ -100,6 +100,9 @@ import {
   toToolDescriptor,
 } from './tools.ts'
 import { err, isPlainObject, ok } from './types.ts'
+import { readWatch, runWatchCommand } from './watch.ts'
+import { parseWatchArguments } from './watch/arguments.ts'
+import { formatWatchStatus } from './watch/text.ts'
 
 export { runFleetDigest }
 export type { FleetDigestOptions, FleetDigestResult, FleetTrackingIssue }
@@ -138,6 +141,8 @@ export interface CliDeps {
   serviceFs?: ServiceFs
   prompt?: RelayDeployPromptFn
   now?: () => number
+  /** Stops a command that runs until Ctrl+C. */
+  signal?: AbortSignal
 }
 
 const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
@@ -966,6 +971,25 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return 0
   }
 
+  const watchRepos = args[0] === 'watch' ? parseWatchArguments(args.slice(1)) : undefined
+  if (watchRepos?._tag === 'Err')
+    return emitError(watchRepos.error, args.includes('--json'))
+  if (watchRepos) {
+    const command = watchRepos.value
+    const watched = await runWatchCommand({
+      ...command,
+      env,
+      cwd,
+      stdout,
+      ...(deps.platform ? { platform: deps.platform } : {}),
+      ...(deps.probeSandbox ? { probeSandbox: deps.probeSandbox } : {}),
+      ...(deps.drivers ? { drivers: deps.drivers } : {}),
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.signal ? { signal: deps.signal } : {}),
+    })
+    return watched._tag === 'Err' ? emitError(watched.error, command.json) : 0
+  }
+
   const parsed = parseCliArguments(args)
   if (parsed._tag === 'Err')
     return emitError(parsed.error, args.includes('--json'))
@@ -1402,6 +1426,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Status': {
+      // Flags for the relay or the daemon ask about those only.
+      const asksDaemon = Boolean(command.relayUrl || command.token || command.socketPath || command.reviewBudget !== undefined)
+      const watch = asksDaemon ? ok(undefined) : await readWatch(env)
+      if (watch._tag === 'Err')
+        return emitError(watch.error, command.json)
       const socketPath = command.socketPath ? resolve(cwd, command.socketPath) : resolveDefaultControlSocketPath(env)
       const localRes = await requestControl({
         path: socketPath,
@@ -1413,6 +1442,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return emitError(localRes.error, command.json)
 
       const localStatus = localRes !== null ? (localRes.value as unknown as DaemonControlStatus) : null
+      if (watch.value && !localStatus) {
+        stdout(command.json ? `${JSON.stringify({ watch: watch.value })}\n` : formatWatchStatus(watch.value.state, { live: watch.value.live, now: Date.now() }))
+        return 0
+      }
       if (command.reviewBudget !== undefined && !localStatus?.reviewBudget)
         return emitError({ _tag: 'Configuration', message: 'Review budget previews require a running local daemon with preview support.' }, command.json)
       const localPreview = command.reviewBudget !== undefined && !command.relayUrl
@@ -1467,6 +1500,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           ? {
               ...localStatus,
               ...(relayInfo ? { relay: relayInfo } : {}),
+              ...(watch.value ? { watch: watch.value } : {}),
             }
           : {
               connected: false,
@@ -1477,6 +1511,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return 0
       }
 
+      if (watch.value)
+        stdout(`${formatWatchStatus(watch.value.state, { live: watch.value.live, now: Date.now() })}\n`)
       stdout(formatDaemonStatusCard(localStatus, relayInfo))
       return 0
     }
