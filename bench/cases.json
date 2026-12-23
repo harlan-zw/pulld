@@ -1,0 +1,225 @@
+[
+  {
+    "id": "0",
+    "repo": "k1LoW/gh-copilot-review",
+    "pr": 9,
+    "mirror": "review-bench/k1LoW_gh-copilot-review",
+    "base": "5f3765a9ef25d9c5a57699418bed105d9ac54691",
+    "head": "f98281938e63acd1d2df9b89d6af98dcf58c9fa8",
+    "language": "Go",
+    "bugs": [
+      {
+        "id": "0.a",
+        "severity": "high",
+        "says": "Old reviews are hidden before the freshness check. The review that is still current is hidden too, and no new one is requested."
+      },
+      {
+        "id": "0.b",
+        "severity": "medium",
+        "says": "The commits request reads one page. After 30 commits, the \"last\" commit is the wrong one."
+      },
+      {
+        "id": "0.c",
+        "severity": "medium",
+        "says": "Freshness compares dates, not the reviewed commit. A rebase, an amend or an old commit pushed late looks reviewed."
+      }
+    ]
+  },
+  {
+    "id": "1",
+    "repo": "fredericboyer/dev-team",
+    "pr": 797,
+    "mirror": "review-bench/fredericboyer_dev-team",
+    "base": "5708e07e9626ec3621b8eed703bb6fb08e457c0a",
+    "head": "3bc9ea25d3896d759a6395a585aaf1400ea05c28",
+    "language": "JavaScript",
+    "bugs": [
+      {
+        "id": "1.a",
+        "severity": "high",
+        "says": "The guard reads the branch of the folder it runs in. The lead agent is usually on main, so the guard allows every shutdown."
+      },
+      {
+        "id": "1.b",
+        "severity": "medium",
+        "says": "Branch names are matched as part of a file name. A review for `feat-12` also counts for `feat-1`."
+      },
+      {
+        "id": "1.c",
+        "severity": "high",
+        "says": "Real review files are named by content hash, not by branch. The file name check does not find them."
+      }
+    ]
+  },
+  {
+    "id": "2",
+    "repo": "brexhq/CrabTrap",
+    "pr": 15,
+    "mirror": "review-bench/brexhq_CrabTrap",
+    "base": "b29930e93765700608313c0f0d32c4818734e158",
+    "head": "5ef0884c59b3ee1d5a986dd02686a8232570c80f",
+    "language": "Go",
+    "bugs": [
+      {
+        "id": "2.a",
+        "severity": "high",
+        "says": "Opening a row calls GET /admin/audit/{id}. It returns 503 when no eval store is set, so nobody can see the payload."
+      },
+      {
+        "id": "2.b",
+        "severity": "medium",
+        "says": "A failed summary query is sent as 200 with an empty list and a total above zero."
+      },
+      {
+        "id": "2.c",
+        "severity": "medium",
+        "says": "The list query uses a background context. A client that disconnects or times out does not stop it."
+      },
+      {
+        "id": "2.d",
+        "severity": "medium",
+        "says": "Row details are kept for ever. A row opened while it is still streaming keeps the partial data."
+      }
+    ]
+  },
+  {
+    "id": "3",
+    "repo": "NIAEFEUP/enei",
+    "pr": 194,
+    "mirror": "review-bench/NIAEFEUP_enei",
+    "base": "a74461de5337f3618effdcdb6f115dccd2f94a15",
+    "head": "0442935c8fe466a2f1115b76240c9ad9df2be1e5",
+    "language": "TypeScript",
+    "bugs": [
+      {
+        "id": "3.a",
+        "severity": "high",
+        "says": "`await` is missing on the registration check, so anyone can be checked in."
+      },
+      {
+        "id": "3.b",
+        "severity": "medium",
+        "says": "The user lookup can return null. The next line then crashes."
+      },
+      {
+        "id": "3.c",
+        "severity": "high",
+        "says": "Hooks run after an early return in the check-in dialog, so React throws when it opens."
+      },
+      {
+        "id": "3.d",
+        "severity": "medium",
+        "says": "The scan button sits inside the \"not registered\" block. Staff who are registered cannot see it."
+      },
+      {
+        "id": "3.e",
+        "severity": "medium",
+        "says": "The foreign keys of the check-in table have no delete rule, unlike the table next to it."
+      },
+      {
+        "id": "3.f",
+        "severity": "medium",
+        "says": "The scanner has no guard against repeats. One code sends several requests."
+      }
+    ]
+  },
+  {
+    "id": "4",
+    "repo": "ZhuoZhuoCrayon/throttled-py",
+    "pr": 135,
+    "mirror": "review-bench/ZhuoZhuoCrayon_throttled-py",
+    "base": "ab16e7e5e3ff5e20a1850be20494093335b76f45",
+    "head": "94c7df6076f93b2466807357ac3a4959a4b26aef",
+    "language": "Python",
+    "bugs": []
+  },
+  {
+    "id": "5",
+    "repo": "wspulse/client-ts",
+    "pr": 18,
+    "mirror": "review-bench/wspulse_client-ts",
+    "base": "bc83e29d0253c3544674d151a4fccefacb4b4703",
+    "head": "436a4dea148a3c23668c41d435849d21598e6367",
+    "language": "TypeScript",
+    "bugs": [
+      {
+        "id": "5.a",
+        "severity": "critical",
+        "says": "Browser timers are stored in a plain object and called as its methods. Browsers throw \"Illegal invocation\"."
+      }
+    ]
+  },
+  {
+    "id": "6",
+    "repo": "playcanvas/editor",
+    "pr": 1955,
+    "mirror": "review-bench/playcanvas_editor",
+    "base": "03b2190e01216196b7149554840d3a7c8280ec5c",
+    "head": "f3fdcf8a7e5336a0019a4a38722677e63030bd32",
+    "language": "TypeScript",
+    "bugs": []
+  },
+  {
+    "id": "7",
+    "repo": "Imageomics/catalog",
+    "pr": 75,
+    "mirror": "review-bench/Imageomics_catalog",
+    "base": "5f10688a0afd8b2891d6cec32f0c3bfca9a7aaed",
+    "head": "a8a7cdc7b0cbac54485dbcf53cf6ae6ddbecfe92",
+    "language": "JavaScript",
+    "bugs": [
+      {
+        "id": "7.a",
+        "severity": "high",
+        "says": "A settings file written before this change has no `ADDITIONAL_HF_REPOS`. The page then drops all its settings and loads nothing, and the tag export throws."
+      },
+      {
+        "id": "7.b",
+        "severity": "medium",
+        "says": "Descriptions and tags from repositories outside the organization go into `innerHTML` with no escaping, so their owners can run a script in the page."
+      }
+    ]
+  },
+  {
+    "id": "8",
+    "repo": "cli/cli",
+    "pr": 13175,
+    "mirror": "review-bench/cli_cli",
+    "base": "f79cc02bdde49e0d6a20ecec3454e20cc68c4aef",
+    "head": "75909ed2ba1bb034630edf49b18fb58ff5b64c04",
+    "language": "Go",
+    "bugs": [
+      {
+        "id": "8.a",
+        "severity": "medium",
+        "says": "Every argument is compared with the extension names, not only the unknown command. `gh typo aw`, or a flag value, offers to install an unrelated extension."
+      }
+    ]
+  },
+  {
+    "id": "9",
+    "repo": "EtienneLescot/n8n-as-code",
+    "pr": 295,
+    "mirror": "review-bench/EtienneLescot_n8n-as-code",
+    "base": "37ddb43db1a29de4d31fd06e3feb9c7e5966d5af",
+    "head": "c85d30b5427310cdd0365ff1c77d2b7c6b9d88c9",
+    "language": "TypeScript",
+    "bugs": [
+      {
+        "id": "9.a",
+        "severity": "medium",
+        "says": "`workflowDir` is not cleared when the project is cleared. The settings file keeps the folder of the old project."
+      },
+      {
+        "id": "9.b",
+        "severity": "medium",
+        "says": "Settings files that already exist never get `workflowDir` written on load. The new guide tells agents to read it from that file."
+      },
+      {
+        "id": "9.c",
+        "severity": "medium",
+        "says": "The guide says `workflowDir` is right with any `--instance`. The file holds the folder of the selected instance, not of the one asked for."
+      }
+    ]
+  }
+]

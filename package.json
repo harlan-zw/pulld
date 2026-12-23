@@ -2,8 +2,17 @@
   "name": "pulldemon",
   "type": "module",
   "version": "0.28.0",
-  "description": "Review local changes and GitHub pull requests with Pulldemon and your own agent provider.",
+  "description": "Open source AI code review for GitHub pull requests, on your own machine. A self-hosted alternative to CodeRabbit and Greptile.",
   "homepage": "https://pulld.dev",
+  "keywords": [
+    "ai-code-review",
+    "code-review",
+    "coderabbit-alternative",
+    "github",
+    "greptile-alternative",
+    "pull-request-review",
+    "self-hosted"
+  ],
   "license": "MIT",
   "sideEffects": false,
   "exports": {

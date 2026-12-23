@@ -296,7 +296,7 @@ const { copy, copied, text } = useClipboard({ legacy: true })
         <code class="block font-mono text-sm wrap-anywhere">{{ selfHostCommand }}</code>
         <a
           class="inline-flex items-center min-h-11 font-bold underline underline-offset-4 hover:text-mint"
-          href="https://github.com/harlan-zw/pulld#private-github-app-plane-1"
+          href="https://github.com/harlan-zw/pulld/blob/main/docs/guides/self-host.md#private-github-app-plane-1"
         >
           Set up your GitHub App
         </a>
