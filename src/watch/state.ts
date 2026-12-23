@@ -60,8 +60,8 @@ export interface WatchState {
   pause?: { kind: 'limit' | 'limitWithoutReset' | 'login', reason: string, until: number }
   today: { date: string, started: number }
   dailyLimit: number
-  /** Set when the trial date passed. */
-  endedAt?: number
+  /** Reviews that ended with a result, since the first start. */
+  finished: number
 }
 
 const MAX_CLOSED_RECORDS = 10
@@ -79,6 +79,7 @@ export function createWatchState(repositories: readonly string[], dailyLimit: nu
     pullRequests: [],
     today: { date: localDate(now), started: 0 },
     dailyLimit,
+    finished: 0,
   }
 }
 
@@ -89,6 +90,7 @@ export function resumeWatchState(saved: WatchState, repositories: readonly strin
     ...createWatchState(repositories, dailyLimit, now),
     ...(pause && pause.until > now ? { pause } : {}),
     ...(today.date === localDate(now) ? { today } : {}),
+    finished: saved.finished,
     pullRequests: saved.pullRequests
       .filter(pullRequest => repositories.includes(pullRequest.repository))
       .map((pullRequest) => {
