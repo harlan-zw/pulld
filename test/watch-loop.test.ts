@@ -101,7 +101,7 @@ function start(options: { dailyLimit?: number, until?: number } = {}): Session {
   const ended = runWatch({
     state,
     save: next => writeWatchState(world.path, next),
-    poll: repository => hang ? new Promise(() => {}) : world.poll(repository, controller.signal),
+    poll: repository => hang ? new Promise(() => {}) : world.poll(repository),
     steps: world.steps,
     ...(options.until !== undefined ? { until: options.until } : {}),
     signal: controller.signal,
