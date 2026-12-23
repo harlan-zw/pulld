@@ -295,8 +295,8 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
       OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
-      // An untrusted job uses only our settings. OpenCode 2 reads the first name, and OpenCode 1 reads the second.
-      ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true', OPENCODE_DISABLE_PROJECT_CONFIG: 'true' }),
+      // An untrusted job uses only our settings.
+      ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true' }),
     }
 
     const start = await prepareStart(ctx, binary, args, env)
