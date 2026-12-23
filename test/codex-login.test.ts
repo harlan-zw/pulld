@@ -123,9 +123,10 @@ esac
     expect(existsSync(join(home, 'hook-ran'))).toBe(false)
   }, 60_000)
 
-  it.skipIf(!canRunBwrap)('needs no API key', async () => {
+  // Codex confines its commands the same way when a person turns our own sandbox off.
+  it.skipIf(!canRunBwrap).each([{}, { unsafeNoSandbox: true }])('needs no API key %o', async (options) => {
     const { home, run } = await signedIn()
-    expect(await run()).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'codex', summary: 'looks good' } })
+    expect(await run(options)).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'codex', summary: 'looks good' } })
     const args = (await readFile(join(home, 'exec-args'), 'utf8')).split('\n')
     // A saved rule or setting can let a command run outside the Codex sandbox.
     expect(args).toEqual(expect.arrayContaining(['--ignore-rules', '--ignore-user-config', 'approval_policy="never"', 'web_search="disabled"', 'features.apps=false', 'features.hooks=false']))
