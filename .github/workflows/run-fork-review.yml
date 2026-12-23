@@ -62,7 +62,7 @@ on:
         description: Optional repository or organization GitHub token fallback for user-bot attribution (used with secrets inherit).
         required: false
       license-key:
-        description: Optional offline Ed25519 Pulld license key for white-label review footers.
+        description: Optional offline Ed25519 Pulld license key. Removes the promotional link from review summaries.
         required: false
       PULLD_LICENSE_KEY:
         description: Optional repository or organization Pulld license key fallback (used with secrets inherit).
