@@ -2,12 +2,12 @@ import type { OpenThread } from '../src/core/follow.ts'
 import type { AgentDriver, DriverRunContext } from '../src/drivers/types.ts'
 import type { LocalReviewOptions } from '../src/local-review.ts'
 import type { ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
-import type { TaskFailure } from '../src/types.ts'
 import type { FakeGitHub } from './fixtures/fake-github.ts'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
+import { markPartialReview } from '../src/partial-review.ts'
 import { readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
@@ -143,19 +143,23 @@ describe('earlier problems after Claude Code\'s own review', () => {
     expect(comment).toContain('🟡 **Please check 1 problem from another reviewer.**')
   })
 
-  it.each<[string, TaskFailure]>([
-    ['reaches the plan limit', { _tag: 'Capacity', message: 'Usage limit reached.', limitConfirmed: true }],
-    ['fails', { _tag: 'Permanent', message: 'The answer was cut off.' }],
-  ])('keeps the finished review and the open problem when the extra turn %s', async (_name, failure) => {
+  it.each<[string, AgentDriver['run'], string]>([
+    ['reaches the plan limit', async () => err({ _tag: 'Capacity', message: 'Usage limit reached.', limitConfirmed: true }), 'Usage limit reached.'],
+    ['fails', async () => err({ _tag: 'Permanent', message: 'The model is gone.' }), 'The model is gone.'],
+    ['gives an answer with a gap', async (turn) => {
+      const { findings } = markPartialReview({ event: 'COMMENT', findings: [] }, 'One answer could not be read.')
+      return answerWith({ findings, priorChecks: (await questions(turn)).priorFindings!.map(({ fingerprint }) => ({ id: fingerprint, answer: 'gone' as const })) })
+    }, 'One answer could not be read.'],
+  ])('keeps the finished review and the open problem when the extra turn %s', async (_name, check, message) => {
     await review([limit])
     await fixOneOfTwo()
-    const { comment, problems, result } = await review([], { check: async () => err(failure), followProblems: true, collectThreads: async () => ({ author: 'someone', threads: [theirs] }) })
+    const { comment, problems, result } = await review([], { check, followProblems: true, collectThreads: async () => ({ author: 'someone', threads: [theirs] }) })
     expect(comment).toContain('🟡 **Please check 1 earlier problem.**')
     expect(comment).toContain('Not checked on this commit: The limit counts bytes, but the value is in kilobytes.')
     expect(comment).toContain('The comments of other reviewers were not checked.')
     expect(comment).not.toMatch(/\bfixed\b/i)
     expect(problems).toMatchObject([{ state: 'not checked' }])
-    expect(result.warnings?.join(' ')).toContain(failure.message)
+    expect(result.warnings?.join(' ')).toContain(message)
     // The next review asks again.
     expect((await review([])).comment).toMatch(/Fixed at /)
   })

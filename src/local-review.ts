@@ -18,12 +18,11 @@ import type {
   JobSpec,
   PriorCheck,
   ReviewFindingProposal,
-  SafeOutputProposal,
   ThreadCheck,
 } from './protocol.ts'
 import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
-import type { ReviewRiskFlag } from './review-format.ts'
+import type { PartialReview, ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
 import type { TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
@@ -55,6 +54,7 @@ import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './git
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
 import { PROVIDER_TIER_MODELS } from './model-tier.ts'
+import { takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -312,6 +312,8 @@ export interface LocalReviewResult extends ReviewBranding {
   report?: ReviewReport
   noTest?: boolean
   riskFlag?: ReviewRiskFlag
+  /** Set when part of the answer could not be read. The verdict is never `ready` then. */
+  partial?: PartialReview
   summary: string
   worth?: number
   value?: number
@@ -2127,6 +2129,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
       proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
+      // The posted comment also holds an encoded copy, which no later step can clean.
+      ...(options.post && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
     }))
 
   // The provider's own review finds more than our prompt. It cannot follow the repository's own review
@@ -2180,7 +2184,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     return runReviewTurn(driver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
   }
 
-  let rawPostReview: ReviewTurn['review']
+  // The two reviews are merged by title later, so take the mark from each of them first.
+  const unreadReasons: string[] = []
+  const readReview = (raw: ReviewTurn['review']): ReviewTurn['review'] => {
+    const { review, reason } = takePartialMark(scrubProposal(raw, { privateDetails }) as ReviewTurn['review'])
+    if (reason)
+      unreadReasons.push(reason)
+    return review
+  }
+
+  let scrubbedProposal: ReviewTurn['review']
   let usage: Usage | undefined
   let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
@@ -2200,9 +2213,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
       return turnResult
     }
-    rawPostReview = turnResult.value.review
+    scrubbedProposal = readReview(turnResult.value.review)
     usage = turnResult.value.usage
-    if (!hasBlockingReviewOutcome([rawPostReview])) {
+    if (!hasBlockingReviewOutcome([scrubbedProposal])) {
       securityPassDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files,
@@ -2231,10 +2244,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         }
       }
     }
-    let answer = ownReview ? undefined : rawPostReview
+    let answer = ownReview ? undefined : scrubbedProposal
     const questions = { prNumber: driverPrNumber, own: toCheck.length > 0, others: Boolean(others?.threads.length) }
     // "Gone" needs the whole files and a whole review, so do not pay for a question that nobody can answer.
-    if (ownReview && (questions.own || questions.others) && !partial && context !== 'diff_only' && !signal?.aborted
+    if (ownReview && (questions.own || questions.others) && !partial && unreadReasons.length === 0 && context !== 'diff_only' && !signal?.aborted
       && !securityPassIncompleteReason && securityPassResult?._tag !== 'Err') {
       const model = effectiveModel ?? PROVIDER_TIER_MODELS[selectedDriver.id].standard
       const earlierCheck = await runPass(
@@ -2243,14 +2256,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         { systemPrompt: EARLIER_CHECK_SYSTEM_PROMPT, ...(model ? { model } : {}) },
       )
       usage = mergeUsage(usage, earlierCheck._tag === 'Ok' ? earlierCheck.value.usage : earlierCheck.error.usage)
-      // The review itself is finished and paid for. Keep it.
-      if (earlierCheck._tag === 'Err')
-        warnings.push(`The earlier problems were not checked. ${redactSecrets(earlierCheck.error.message, { privateDetails })}`)
+      // The review itself is finished and paid for. Keep it, and trust no answer with a gap.
+      const read = earlierCheck._tag === 'Ok' ? takePartialMark(scrubProposal(earlierCheck.value.review, { privateDetails }) as ReviewTurn['review']) : undefined
+      const failure = earlierCheck._tag === 'Err' ? earlierCheck.error.message : read?.reason
+      if (failure)
+        warnings.push(`The earlier problems were not checked. ${redactSecrets(failure, { privateDetails })}`)
       else
-        answer = earlierCheck.value.review
+        answer = read?.review
     }
     if (answer) {
-      const { priorChecks = [], threadChecks = [] } = scrubProposal(answer, { privateDetails }) as typeof answer
+      const { priorChecks = [], threadChecks = [] } = answer
       const read = (path: string) => readSafeWorkspaceTextFile(sandboxes.at(-1)!.paths.workspaceDir, path)
       answers = {
         priorChecks: await confirmLines(priorChecks, id => toCheck.find(problem => problem.id.startsWith(id))?.path, read),
@@ -2270,7 +2285,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (signal?.aborted)
     return stopped
 
-  const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
 
@@ -2279,13 +2293,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       securityPassIncompleteReason = `Dedicated security pass failed (${securityPassDecision.reasons.join(', ')}).`
     }
     else {
-      const scrubbedSec = scrubProposal(securityPassResult.value.review, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
+      const scrubbedSec = readReview(securityPassResult.value.review)
       const secFindings = sanitizeFindings(scrubbedSec.findings ?? [])
       findings = mergeFindingsPreferringStricter(findings, secFindings).findings
       if (scrubbedSec.event === 'REQUEST_CHANGES')
         effectiveEvent = 'REQUEST_CHANGES'
     }
   }
+  /** The reviewer read the change, and we could not read all of its answer. */
+  const lostAnswer = [...new Set(unreadReasons)].join(' ') || undefined
 
   const raised = findings
   const settle = (comment: string | undefined) => {
@@ -2295,7 +2311,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       // A question without an answer is not a yes. Without a question, nobody looked.
       checks: toCheck.length > 0 ? answers?.priorChecks : undefined,
       ...(headSha ? { headSha } : {}),
-      partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
+      partial: Boolean(partial) || Boolean(securityPassIncompleteReason) || Boolean(lostAnswer),
     })
     return {
       open,
@@ -2334,7 +2350,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ...(prHasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(changeDataIncompleteReason ? { binaryStatusUnknown: true } : {}),
         findings,
-        hasExplicitFindings: rawPostReview.findings !== undefined,
+        hasExplicitFindings: scrubbedProposal.findings !== undefined,
         blockingCount,
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
       })
@@ -2379,6 +2395,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || effectiveRisk._tag === 'Sensitive'
     || floor.hasProtectedPaths
     || floor.hasSensitivePaths
+    || Boolean(lostAnswer)
     || Boolean(enforceIncompleteReason)
     || Boolean(changeDataIncompleteReason)
     || Boolean(missingFilesReason)
@@ -2469,7 +2486,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   // Derive ONE single gated riskFlag and verdict shared by terminal stdout and --post GitHub comment.
   let riskFlag: ReviewRiskFlag | undefined
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
-    if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
+    if (lostAnswer) {
+      riskFlag = { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' }
+    }
+    else if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
       const release = !isFork && !prHasMergeConflicts && !changeDataIncompleteReason && !enforceIncompleteReason && !stalePrReason
         && !securityPassIncompleteReason && findings.length === 0
         ? patchReleaseReviewFlag(floor, scrubbedProposal)
@@ -2600,7 +2620,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const compose = (comment: string | undefined) => {
     const settled = settle(comment)
     const followed = others
-      ? settleThreads(answers ? others : { ...others, threads: [] }, answers?.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: Boolean(unread) })
+      ? settleThreads(answers ? others : { ...others, threads: [] }, answers?.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: Boolean(unread ?? lostAnswer) })
           .map(problem => ({ ...problem, problem: neutralizeGitHubMarkdown(redactSecrets(problem.problem, { privateDetails }), { mode: 'pr-body' }) }))
       : undefined
     const report = buildReviewReport({
@@ -2612,6 +2632,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       diffText: sanitizedDiff,
       ...(ownReview ? { ownReview: true } : {}),
       ...(unread ? { partial: unread } : {}),
+      ...(lostAnswer ? { lostAnswer: neutralizeGitHubMarkdown(lostAnswer, { mode: 'pr-body' }) } : {}),
       ...(context === 'diff_only' ? { linesOnly: true } : {}),
       ...(checks ? { checks } : {}),
       ...(safePrTitle ? { title: safePrTitle } : {}),
@@ -2631,7 +2652,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       memory: {
         ...(report.checks ? { checks: report.checks.state } : {}),
         ...(report.change ? { about: report.change } : {}),
-        ...(headSha && !unread ? { full: { commit: headSha, since: 0 } } : {}),
+        ...(headSha && !unread && !lostAnswer ? { full: { commit: headSha, since: 0 } } : {}),
       },
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
@@ -2644,7 +2665,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         risk: effectiveRisk._tag,
         riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })),
       },
-      ...(unread ? { partial: unread } : {}),
+      ...(unread ?? lostAnswer ? { partial: unread ?? { reason: lostAnswer! } } : {}),
     })
     // The comment comes from a person's own account, so the label comes first. Nobody should think that they wrote it.
     const text = `${header}\n${renderReview(report, label, { labelFirst: true, room: GITHUB_BODY_LIMIT - header.length - 100 })}`
@@ -2698,6 +2719,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     report,
     noTest: floor.testFiles === 0 && floor.prodFiles > 0,
     ...(riskFlag ? { riskFlag } : {}),
+    ...(lostAnswer ? { partial: { reason: lostAnswer } } : {}),
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
