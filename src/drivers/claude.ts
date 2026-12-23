@@ -2,11 +2,13 @@ import type { ChildProcess } from 'node:child_process'
 import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
-import { err, isPlainObject } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { err, isPlainObject, ok } from '../types.ts'
+import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -15,6 +17,7 @@ export interface ClaudeDriverOptions {
   env?: NodeJS.ProcessEnv
   spawn?: typeof spawn
   checkAuth?: typeof checkClaudeAuthentication
+  checkGuard?: typeof checkPathGuard
 }
 
 const MAX_LOG_SUMMARY_CHARS = 2000
@@ -40,13 +43,79 @@ function toStringEnv(source: NodeJS.ProcessEnv): Record<string, string> {
   return out
 }
 
-function formatGuardCommand(guardScriptPath: string): string {
-  return /[\s"'`$\\]/.test(guardScriptPath)
-    ? `node ${JSON.stringify(guardScriptPath)}`
-    : `node ${guardScriptPath}`
+function quoteGuardPath(path: string): string {
+  return /^[\w./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
 }
 
-function buildGuardSettingsJson(guardScriptPath: string): string {
+function formatGuardCommand(guardScriptPath: string, guardNodePath: string): string {
+  return `${quoteGuardPath(guardNodePath)} ${quoteGuardPath(guardScriptPath)}`
+}
+
+const GUARD_CHECK_TIMEOUT_MS = 10_000
+const GUARD_CHECK_PATH = '/pulld-guard-check'
+
+/**
+ * Runs the guard the way Claude does, against a path that it must refuse.
+ * The exit code is not enough, because a shell also exits with 2 when it cannot read the command.
+ */
+export async function checkPathGuard(
+  guardCommand: string,
+  sandbox: DriverRunContext['sandbox'],
+  env: Record<string, string>,
+): Promise<Result<void, TaskFailure>> {
+  const shell = { command: 'sh', args: ['-c', guardCommand], env }
+  const wrapped = sandbox.wrapCommand?.(shell.command, shell.args, env) ?? shell
+  const outcome = await new Promise<{ exitCode: number | null, stderr: string, failure: string }>((resolveOutcome) => {
+    const child = execFile(wrapped.command, wrapped.args, {
+      cwd: sandbox.workspaceDir,
+      env: wrapped.env,
+      timeout: GUARD_CHECK_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+    }, (error, _stdout, stderr) => {
+      const failure = error?.killed ? 'It timed out.' : child.exitCode === null ? error?.message ?? '' : ''
+      resolveOutcome({ exitCode: child.exitCode, stderr: stderr.trim(), failure })
+    })
+    child.stdin?.on('error', () => {
+      // The guard can exit before it reads its input. The result decides.
+    })
+    child.stdin?.end(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: GUARD_CHECK_PATH } }))
+  })
+  if (outcome.exitCode === 2 && outcome.stderr.includes(`Blocked path outside workspace: ${GUARD_CHECK_PATH}`))
+    return ok(undefined)
+  const detail = truncateSummary([outcome.failure, outcome.stderr].filter(Boolean).join(' '))
+  return err({
+    _tag: 'Configuration',
+    message: hideHomeFolder(`Command: ${guardCommand} Exit code: ${outcome.exitCode ?? 'none'}.${detail ? ` ${detail}` : ''}`),
+  })
+}
+
+/** The hook runs in the reviewed repository, so a relative PATH entry could pick a program from it. */
+function findNodeOnPath(path = ''): string | undefined {
+  return path.split(delimiter).filter(isAbsolute).map(folder => join(folder, 'node')).find(existsSync)
+}
+
+/** Picks a command that runs the guard. Some installs of Node.js work only through `node` on PATH. */
+async function findGuardCommand(
+  guardScriptPath: string,
+  ctx: DriverRunContext,
+  env: Record<string, string>,
+  check: typeof checkPathGuard,
+): Promise<Result<string, TaskFailure>> {
+  const failures: string[] = []
+  const { guardNodePath } = ctx.sandbox
+  // A Docker image names its own `node`. The PATH of this machine says nothing about it.
+  const nodes = guardNodePath === 'node' ? [guardNodePath] : [guardNodePath, findNodeOnPath(env.PATH)].filter(node => node !== undefined)
+  for (const node of new Set(nodes)) {
+    const command = formatGuardCommand(guardScriptPath, node)
+    const checked = await check(command, ctx.sandbox, env)
+    if (checked._tag === 'Ok')
+      return ok(command)
+    failures.push(checked.error.message)
+  }
+  return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
+}
+
+function buildGuardSettingsJson(guardCommand: string): string {
   return JSON.stringify({
     hooks: {
       PreToolUse: [
@@ -55,7 +124,9 @@ function buildGuardSettingsJson(guardScriptPath: string): string {
           hooks: [
             {
               type: 'command',
-              command: formatGuardCommand(guardScriptPath),
+              command: guardCommand,
+              // Without this, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
+              onFailure: 'block',
             },
           ],
         },
@@ -145,6 +216,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
   const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawn ?? spawn
   const checkAuth = options.checkAuth ?? checkClaudeAuthentication
+  const checkGuard = options.checkGuard ?? checkPathGuard
 
   const executeTurn = async (
     ctx: DriverRunContext,
@@ -194,8 +266,6 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       args.push('--max-turns', String(ctx.job.limits.maxTurns))
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--resume', resumeSessionId.trim())
-    if (ctx.sandbox.guardScriptPath && ctx.sandbox.guardScriptPath.trim().length > 0)
-      args.push('--settings', buildGuardSettingsJson(ctx.sandbox.guardScriptPath.trim()))
     if (!resumeSessionId && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
@@ -204,6 +274,19 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
+      CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+    }
+
+    const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
+    if (guardScriptPath) {
+      const guard = await findGuardCommand(guardScriptPath, ctx, env, checkGuard)
+      if (guard._tag === 'Err')
+        return guard
+      args.push('--settings', buildGuardSettingsJson(guard.value))
+      if (ctx.signal.aborted)
+        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
     }
 
     const wrapped = ctx.sandbox.wrapCommand
