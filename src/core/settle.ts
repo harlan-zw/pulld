@@ -1,5 +1,6 @@
 import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { ReviewResult, StoredProblem } from './result.ts'
+import { isPartialReview } from '../partial-review.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { findingFingerprint } from '../review-format.ts'
 
@@ -101,7 +102,7 @@ export function openProblems(review: ReviewResult | undefined, dismissed: Readon
 export function withOpenProblems(review: Review, before: readonly StoredProblem[]): Review {
   if (!review.findings || !review.priorChecks)
     return review
-  const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks })
+  const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings) })
   return { ...review, findings: open.map(({ id: _id, ...finding }) => finding) }
 }
 

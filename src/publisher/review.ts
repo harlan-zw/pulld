@@ -7,6 +7,7 @@ import { settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { checkCommitRangeBinaryStatus, everyGitHubPullRequestFileHasTextPatch, hasAmbiguousZeroLinePullRequestFile, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
+import { isPartialReview } from '../partial-review.ts'
 import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts'
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -245,12 +246,14 @@ export async function publishPostReview(
 
   const before = (readFinishedReview(String(existingOverview?.body ?? ''))?.problems ?? [])
     .filter(problem => !dismissed?.has(problem.id))
+  // The mark can be dismissed like a finding, so look for it in everything that arrived.
+  const partial = Boolean(options.partial) || isPartialReview(proposal.findings)
   const settled = activeScopedFindings !== undefined
     ? settleProblems({
         before,
         raised: activeScopedFindings,
         checks: proposal.priorChecks,
-        ...(options.partial ? { partial: true } : {}),
+        partial,
         ...(options.headSha ? { headSha: options.headSha } : {}),
       })
     : undefined
@@ -567,7 +570,7 @@ export async function publishPostReview(
   // for review-only installations that lack contents:write.
   let resolvedThreads = 0
   // A partial review did not check every earlier finding, so silence proves nothing.
-  if (!options.partial && activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
+  if (!partial && activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
     let resolveAccess: 'contents_write' | 'review' = 'contents_write'
     for (const rawThread of reviewThreadNodes) {
       const thread = githubObject(rawThread)

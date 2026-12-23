@@ -3,6 +3,7 @@ import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../s
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
+import { markPartialReview } from '../src/partial-review.ts'
 import { findingFingerprint, readFinishedReview, readReviewResult } from '../src/review-format.ts'
 
 const repository = 'acme/app'
@@ -234,11 +235,28 @@ describe('an earlier problem after a new push', () => {
     expect(fixed.comment).toContain('- Fixed · The retry has no test\n- Fixed · The token is written to the log\n')
   })
 
+  it('believes no "gone" from an answer that we could not read in full', async () => {
+    const pr = pullRequest()
+    await pr.review([blocker])
+    // The daemon marks such a review with one extra finding.
+    const { findings } = markPartialReview({ event: 'COMMENT', findings: [] }, 'One finding was cut off.')
+    const { comment, threads } = await pr.review(findings!, [{ id, answer: 'gone' }])
+    expect(readReviewResult(comment)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
+    expect(threads).toMatchObject([{ isResolved: false }])
+    expect(pr.written.join('\n')).not.toMatch(/\bfixed\b/i)
+    // The mark is about the review. Nobody asks later if it is gone.
+    await pr.review([], [{ id, answer: 'gone' }])
+    expect(pr.written.at(-1)).not.toContain('could not be read')
+    expect(readReviewResult(pr.written.findLast(text => text.includes('pulld:result'))!)?.problems).toMatchObject([{ id, state: 'fixed' }])
+  })
+
   it('shows an open problem to the merge rules, which run before the comment', () => {
     const before = [{ id, ...blocker, state: 'open' as const }]
     const review = { type: 'post_review' as const, prNumber: 5, event: 'APPROVE' as const, body: '', comments: [], findings: [] }
     expect(withOpenProblems({ ...review, priorChecks: [{ id, answer: 'still there' }] }, before).findings).toMatchObject([{ summary: blocker.summary, severity: 'high' }])
     expect(withOpenProblems({ ...review, priorChecks: [{ id, answer: 'gone' }] }, before).findings).toEqual([])
+    const cutOff = markPartialReview({ ...review, priorChecks: [{ id, answer: 'gone' as const }] }, 'One finding was cut off.')
+    expect(withOpenProblems(cutOff, before).findings).toContainEqual(expect.objectContaining({ summary: blocker.summary }))
     // An older release never answers. Its result stays as it is today.
     expect(withOpenProblems(review, before)).toBe(review)
   })
