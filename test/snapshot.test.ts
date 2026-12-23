@@ -231,12 +231,13 @@ describe('buildStrippedSnapshot', () => {
           '_agent/rules/style.md': 'head',
           'AGENT\u017F.md': 'head',
           'packages/b/AGENTS\u200B.md': 'head',
+          'VI\u017FION.md': 'head',
         },
         baseRef: 'main',
       })
       for (const path of ['AGENTS.md', 'packages/a/AGENTS.md', '.agents/skills/review/SKILL.md'])
         expect(await read(path), path).toBe('base')
-      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'AGENT\u017F.md', 'packages/b/AGENTS\u200B.md']) {
+      for (const path of ['AGENTS.override.md', 'CLAUDE.local.md', 'packages/a/AGENTS.override.md', 'packages/b/Claude.md', '.agents/skills/other/SKILL.md', '.agent/rules/review.md', '_agents/hooks.json', '_agent/rules/style.md', 'AGENT\u017F.md', 'packages/b/AGENTS\u200B.md', 'VI\u017FION.md']) {
         expect(await read(path), path).toBeUndefined()
         expect(stripped).toContain(path)
       }

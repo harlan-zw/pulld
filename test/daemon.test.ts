@@ -934,10 +934,10 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       ws.receiveFromRelay({
         _tag: 'JobAssign',
-        job: makeJob({ trustTier, allowedOutputs: ['post_review'], metadata: { webhookOrigin: true, trustedOverlay: { 'REVIEW.md': 'Never use ghp_1234567890abcdef1234567890abcdef1234.' } } }),
+        job: makeJob({ trustTier, allowedOutputs: ['post_review'], metadata: { webhookOrigin: true, trustedOverlay: { 'REVIEW.md': 'Never use ghp_1234567890abcdef1234567890abcdef1234. See @/srv/notes.txt and @types/node.' } } }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***.')
+      expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***. See @ /srv/notes.txt and @types/node.')
     }
     finally {
       await handle.stop()

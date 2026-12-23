@@ -5,7 +5,7 @@ import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, wr
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { findInstructionOwner, isAgentProgram, isAgentSettingsName } from './agent-files.ts'
+import { comparableName, findInstructionOwner, isAgentProgram, isAgentSettingsName } from './agent-files.ts'
 import { isGitFolder, isGitHeadFile } from './git-folders.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { err, ok } from './types.ts'
@@ -31,7 +31,7 @@ const TRUSTED_RULE_SET = new Set<string>(TRUSTED_REPO_RULE_FILES)
  */
 export function isReviewInstructionPath(relativePath: string): boolean {
   const path = toPosixPath(relativePath)
-  return findInstructionOwner(path) !== undefined || TRUSTED_REPO_RULE_FILES.some(name => name.toLowerCase() === path.toLowerCase())
+  return findInstructionOwner(path) !== undefined || TRUSTED_REPO_RULE_FILES.some(name => comparableName(name) === comparableName(path))
 }
 
 const BUILD_ARTIFACT_DIR_NAMES = new Set([

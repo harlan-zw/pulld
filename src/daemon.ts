@@ -33,6 +33,7 @@ import {
   openBytes,
   resolveDefaultE2eeKeyPath,
 } from './crypto.ts'
+import { escapeFileMentions } from './drivers/plain-prompt.ts'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
@@ -2029,7 +2030,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         const operatorRules = job.trustTier === 'trusted'
           ? formatOperatorContextPrompt(await loadOperatorSandboxContext(paths.agentConfigDir, displayRoot))
           : ''
-        const baseRules = redactSecrets(await readBaseRules(job, paths.workspaceDir), scrubberOpts)
+        // A driver escapes the user prompt only, and an agent program can read an @ here as a file name too.
+        const baseRules = escapeFileMentions(redactSecrets(await readBaseRules(job, paths.workspaceDir), scrubberOpts))
         return buildSystemPrompt(
           job,
           clampedOutputs,

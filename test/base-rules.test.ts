@@ -1,6 +1,6 @@
 import type { JobSpec } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -12,7 +12,7 @@ import { prepareJobSandbox } from '../src/sandbox.ts'
 const folders: string[] = []
 afterEach(() => Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true }))))
 
-async function readRules(files: Record<string, string>, job: Partial<JobSpec> = {}): Promise<string> {
+async function openArchive(files: Record<string, string>, job: Partial<JobSpec>): Promise<{ spec: JobSpec, workspaceDir: string }> {
   const folder = await mkdtemp(join(tmpdir(), 'pulld-base-rules-'))
   folders.push(folder)
   for (const [name, content] of Object.entries(files))
@@ -33,7 +33,16 @@ async function readRules(files: Record<string, string>, job: Partial<JobSpec> = 
   if (sandbox._tag === 'Err')
     throw new Error(sandbox.error.message)
   folders.push(sandbox.value.rootDir)
-  return readBaseRules(spec, sandbox.value.workspaceDir)
+  return { spec, workspaceDir: sandbox.value.workspaceDir }
+}
+
+async function readRules(files: Record<string, string>, job: Partial<JobSpec> = {}): Promise<string> {
+  const { spec, workspaceDir } = await openArchive(files, job)
+  return readBaseRules(spec, workspaceDir)
+}
+
+async function openWorkspace(files: Record<string, string>, job: Partial<JobSpec> = {}): Promise<string[]> {
+  return readdir((await openArchive(files, job)).workspaceDir)
 }
 
 describe('readBaseRules', () => {
@@ -50,6 +59,12 @@ describe('readBaseRules', () => {
     const rules = await readRules({ 'AGENTS.md': 'Rule of the change.', 'REVIEW.md': 'Rule of the change.' }, { metadata })
     expect(rules).toContain('Base rule.')
     expect(rules).not.toContain('Rule of the change.')
+  })
+
+  it('leaves out a file whose name is a rule file only for some file systems', async () => {
+    // A Mac opens the first one as VISION.md.
+    const files = { 'VI\u017FION.md': 'Rule of the change.', 'review.MD': 'Rule of the change.', 'README.md': 'Hello.' }
+    expect(await openWorkspace(files, { metadata: {} })).toEqual(['README.md'])
   })
 
   it.each([
