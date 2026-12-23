@@ -14,9 +14,12 @@
   "dependencies": {
     "@iconify-json/lucide": "^1.2.130",
     "@iconify-json/simple-icons": "^1.2.95",
+    "@nuxt/content": "^3.17.1",
     "@nuxt/fonts": "^1.0.1",
     "@nuxt/icon": "^2.5.1",
     "@nuxt/ui": "^4.11.1",
+    "@nuxtjs/seo": "^6.2.1",
+    "@takumi-rs/core": "^2.23.2",
     "@vueuse/core": "^14.4.0",
     "@vueuse/nuxt": "^14.4.0",
     "nuxt": "^4.7.0",

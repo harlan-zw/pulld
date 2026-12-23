@@ -5,6 +5,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
@@ -197,8 +198,10 @@ function mergeUsage(prev: Usage | undefined, next: Usage): Usage {
   }
 }
 
-function classifyOpenCodeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limitConfirmed)
+    return err({ _tag: 'Capacity', message: 'OpenCode reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'OpenCode refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
@@ -284,12 +287,12 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...sanitizeOpenCodeEnv(baseEnv),
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
       OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
-    }
+    })
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
@@ -299,6 +302,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     let usage: Usage | undefined
     let isError = false
     const textChunks: string[] = []
+    let limitConfirmed = false
     const errorLines: string[] = []
 
     const handleNdjsonLine = (rawLine: string): void => {
@@ -377,6 +381,8 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
                 : ''
         if (message.trim().length > 0)
           errorLines.push(message.trim())
+        // OpenCode calls a used-up plan `provider.quota`. A request that is too large, or too many in one minute, has another type.
+        limitConfirmed = isPlainObject(parsed.error) && parsed.error.type === 'provider.quota' && parsed.error.status === 429
       }
     }
 
@@ -502,7 +508,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyOpenCodeFailure(diagnostic, usage)
+      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed)
     }
 
     const finalText = textChunks.join('\n').trim()
