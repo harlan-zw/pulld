@@ -9,11 +9,11 @@
  * The form in which two names are the same file for some file system. It ignores case, letters such as "ſ",
  * and characters that nobody can see.
  */
-function comparable(name: string): string {
+export function comparableName(name: string): string {
   return name.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase()
 }
 
-const segmentsOf = (path: string) => path.split('/').map(comparable)
+const segmentsOf = (path: string) => path.split('/').map(comparableName)
 
 const INSTRUCTION_FILES: ReadonlySet<string> = new Set(['agents.md', 'agents.override.md', 'claude.md', 'claude.local.md', 'gemini.md'])
 /** Folders with instructions. The second pair counts only in the root, because `_agents` is an ordinary name in a web app. */
@@ -38,7 +38,7 @@ function isAgentFolder(segments: readonly string[], index: number): boolean {
 
 /** Settings that no run takes from a repository. Expects one name, not a path. */
 export function isAgentSettingsName(name: string): boolean {
-  const plain = comparable(name)
+  const plain = comparableName(name)
   return AGENT_SETTINGS_FOLDERS.has(plain) || AGENT_SETTINGS_FILES.has(plain) || VERSION_CONTROL_FOLDERS.has(plain)
 }
 
@@ -69,7 +69,7 @@ export function isAgentProgram(path: string): boolean {
 /** True when a coding tool would read this path as instructions or settings. */
 export function isAgentFile(path: string): boolean {
   return findInstructionOwner(path) !== undefined
-    || path.split('/').some(name => isAgentSettingsName(name) || OTHER_TOOL_NAMES.has(comparable(name)))
+    || path.split('/').some(name => isAgentSettingsName(name) || OTHER_TOOL_NAMES.has(comparableName(name)))
 }
 
 /**
@@ -77,5 +77,5 @@ export function isAgentFile(path: string): boolean {
  * and a pull request can change it. The agent can still open the file as part of the project.
  */
 export function withoutInstructionImports(text: string): string {
-  return text.replaceAll('@[', '[')
+  return text.replace(/@+\[/g, '[')
 }

@@ -127,7 +127,7 @@ Supported `.pulld.yaml` fields:
 | `prConformance` | Auto-fix non-conforming pull request titles and descriptions for the repository owner (`true`) or an explicit `{ authors: [...] }` list. |
 | `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
 | `mergeRisk.sensitivePaths` | Glob patterns that elevate merge risk and require flagship review. |
-| `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. |
+| `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. The reviewer still reads these files when they fit, after the other files. |
 | `protectedPaths` | Glob patterns that block agent patch proposals. |
 | `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
 | `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
