@@ -2008,7 +2008,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
   const sandbox = detectLocalSandbox(options)
   if (sandbox._tag === 'Err')
-    return err({ _tag: 'Configuration', message: `${formatCannotReview(sandbox.error)}\nUse --unsafe-no-sandbox only for trusted local tests.` })
+    return err({ _tag: 'Configuration', message: formatCannotReview(sandbox.error) })
 
   const person = await readTrustedPerson(
     async path => readAccountId(await readCommand('gh', ghApiArgs(path, githubHostname))),
