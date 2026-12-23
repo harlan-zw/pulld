@@ -128,6 +128,10 @@ function explainLinux(path: string | undefined, system: LinuxSystem): SandboxPro
 /** Finds out why the sandbox does not start, from what really fails on this machine. */
 export function explainMissingSandbox(platform: NodeJS.Platform, path: string | undefined, system: LinuxSystem = THIS_SYSTEM): SandboxProblem {
   return platform === 'darwin'
-    ? { detail: 'The macOS sandbox does not start.', command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true' }
+    ? {
+        detail: 'macOS did not start a program in our sandbox.',
+        command: '/usr/bin/sandbox-exec -p "(version 1)(allow default)" /usr/bin/true',
+        note: 'If that command prints nothing, the fault is in our rules. Please tell us: https://github.com/harlan-zw/pulld/issues',
+      }
     : explainLinux(path, system)
 }
