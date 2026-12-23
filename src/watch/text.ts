@@ -1,7 +1,6 @@
 import type { WatchEvent } from './loop.ts'
 import type { ReviewResult, WatchedPullRequest, WatchState } from './state.ts'
-import { QUIET_MS } from './loop.ts'
-import { localDate } from './state.ts'
+import { localDate, QUIET_MS } from './state.ts'
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
