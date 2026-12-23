@@ -10,9 +10,12 @@ export interface TerminalReview {
   noTest?: boolean
   posted?: { url: string, updated: boolean }
   color?: boolean
+  /** Columns of the window. */
+  width?: number
 }
 
-const WIDTH = 76
+/** Longer lines are hard to read, even in a wide window. */
+const MAX_WIDTH = 76
 const COLORS = { clear: 32, look: 33, partial: 33, problems: 31 } as const
 
 /** Markdown reads badly in a terminal. Control characters can move the cursor or hide text. */
@@ -26,17 +29,25 @@ function plain(text: string): string {
     .trim()
 }
 
-function wrap(text: string, indent = '', first = indent): string {
-  const lines: string[] = []
-  let line = first
-  for (const word of plain(text).split(/\s+/)) {
-    if (line.trim() && line.length + word.length >= WIDTH) {
-      lines.push(line.trimEnd())
-      line = indent
+type Wrap = (text: string, indent?: string, first?: string) => string
+
+function wrapAt(width: number): Wrap {
+  return (text, indent = '', first = indent) => {
+    const lines: string[] = []
+    let line = first
+    for (const word of plain(text).split(/\s+/)) {
+      if (line.trim() && line.length + word.length > width) {
+        lines.push(line.trimEnd())
+        line = indent
+      }
+      line += `${word} `
     }
-    line += `${word} `
+    return [...lines, line.trimEnd()].join('\n')
   }
-  return [...lines, line.trimEnd()].join('\n')
+}
+
+function clip(text: string, length: number): string {
+  return text.length > length ? `${text.slice(0, length - 1)}…` : text
 }
 
 function place(finding: Pick<ReportedFinding, 'path' | 'line'>): string {
@@ -47,11 +58,11 @@ function sentence(text: string): string {
   return /[.!?]$/.test(text.trim()) ? text : `${text.trim()}.`
 }
 
-function problemLines(finding: ReportedFinding, number: string): string {
+function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, width: number): string {
   const at = place(finding)
   return [
     ...(at ? [`  ${number}${at}`] : []),
-    ...(finding.quote ? [`    ${finding.quote.replaceAll(/\p{Cc}+/gu, ' ').trim().slice(0, WIDTH)}`] : []),
+    ...(finding.quote ? [`    ${clip(finding.quote.replaceAll(/\p{Cc}+/gu, ' ').trim(), width - 4)}`] : []),
     ...(at ? [''] : []),
     wrap(sentence(finding.summary), '  ', at ? '  ' : `  ${number}`),
     wrap(sentence(finding.proof), '  '),
@@ -60,13 +71,15 @@ function problemLines(finding: ReportedFinding, number: string): string {
   ].join('\n')
 }
 
-export function renderTerminalReview({ report, target, noTest, posted, color }: TerminalReview): string {
+export function renderTerminalReview({ report, target, noTest, posted, color, width: columns = MAX_WIDTH }: TerminalReview): string {
+  const width = Math.max(30, Math.min(columns, MAX_WIDTH))
+  const wrap = wrapAt(width)
   const outcome = reviewOutcome(report)
   const pullRequest = target.kind === 'pull request'
   const again = `npx pulldemon review${pullRequest ? ` --pr ${target.number}${posted ? ' --post' : ''}` : ''}`
-  const headline = plain(reviewHeadline(report))
+  const headline = wrap(plain(reviewHeadline(report))
     .replace(/before you merge\.$/, pullRequest ? 'before you merge.' : 'before you push.')
-    .replace(/^Please read \S+ yourself\./, `Please read ${report.read ? place(report.read) : ''} yourself.`)
+    .replace(/^Please read \S+ yourself\./, `Please read ${report.read ? place(report.read) : ''} yourself.`))
   const optional = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
   const earlier = (report.earlier ?? []).filter(problem => problem.state !== 'fixed' || problem.commit === report.headSha)
   const where = {
@@ -77,18 +90,18 @@ export function renderTerminalReview({ report, target, noTest, posted, color }: 
 
   return `${[
     color ? `\u001B[1;${COLORS[outcome]}m${headline}\u001B[0m` : headline,
-    ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '')),
+    ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
-    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '')}\n\n  The reviewer could not confirm this.`)),
+    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
     outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
     report.moved && wrap(sentence(report.moved)),
-    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ')).join('\n'),
+    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),
     [
       noTest && 'You changed code but no test file.',
       wrap(describeCoverage(report, where)),
-      outcome === 'problems' && `Next: fix ${report.problems.length === 1 ? 'it' : 'them'}, then run ${again} again.`,
-      posted && `${posted.updated ? 'Your comment on GitHub is up to date' : 'Posted to GitHub'}: ${posted.url}`,
+      outcome === 'problems' && `Next: fix ${report.problems.length === 1 ? 'it' : 'them'}, then review again:\n  ${again}`,
+      posted && `${posted.updated ? 'Your comment on GitHub is up to date' : 'Posted to GitHub'}:\n  ${posted.url}`,
     ].filter(Boolean).join('\n'),
   ].filter(Boolean).join('\n\n')}\n`
 }

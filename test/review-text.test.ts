@@ -115,6 +115,27 @@ describe('the terminal text', () => {
     await expect(text).toMatchFileSnapshot(`./fixtures/terminal/${name}.txt`)
   })
 
+  it('keeps a fixed problem apart from an open one', () => {
+    const text = renderTerminalReview(terminalStates['still-open']!)
+    expect(text).toContain('could not tell if this is fixed.\n\nFixed: Anyone who can push')
+  })
+
+  it.each([40, 60, 200])('fits a window of %i columns', (width) => {
+    for (const state of Object.values(terminalStates)) {
+      for (const line of renderTerminalReview({ ...state, width }).split('\n')) {
+        // A path or a link stays whole, so a person can copy it.
+        if (line.trim().includes(' ') && !/^\s*(?:\d+\. )?\S[^\s/]*\/\S+$/.test(line))
+          expect(line.length).toBeLessThanOrEqual(Math.min(width, 76) + 1)
+      }
+    }
+  })
+
+  it('shows when it cut a line of code', () => {
+    const input = terminalStates['one-problem']!
+    expect(renderTerminalReview({ ...input, width: 40 })).toContain('\n    rows.forEach(async row => write(row…\n')
+    expect(renderTerminalReview(input)).toContain('\n    rows.forEach(async row => write(row))\n')
+  })
+
   it('cannot be tricked into moving the cursor or hiding text', () => {
     const evil = { ...problem, summary: 'Hidden \u001B[2J\u001B[1A text', proof: 'a\rb', quote: '\u001B[8msecret', path: 'src/\u001B[0m.ts' }
     const text = renderTerminalReview({ report: { ...empty, problems: [evil], notes: [evil] }, target: { kind: 'edits' } })
