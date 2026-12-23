@@ -1,6 +1,6 @@
 import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
-import type { JobSpec, TrustTier } from './protocol.ts'
+import type { AgentBackend, JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -1847,6 +1847,20 @@ async function removeInstructionImports(workspaceDir: string, folder = ''): Prom
   }
 }
 
+/** Codex reads files with shell commands, so it cannot run without a shell. */
+export function alwaysHasShell(id: AgentBackend): boolean {
+  return id === 'codex'
+}
+
+/**
+ * How far to trust the agent, which is not the same as the change. A review only reads, so its agent gets no shell,
+ * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.
+ */
+export function resolveAgentTrustTier(job: JobSpec): TrustTier {
+  const isReview = job.trigger === 'pr_review' || (isPullRequestReview(job) && !job.allowedOutputs.includes('propose_patch'))
+  return !isReview && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
+}
+
 /** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
 function isPullRequestReview(job: JobSpec): boolean {
   return job.repo.prNumber !== undefined && (job.trustTier === 'untrusted' || job.allowedOutputs.includes('post_review'))
@@ -2181,7 +2195,7 @@ export async function prepareJobSandbox(
     await chmod(guardScriptPath, 0o755)
 
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`
-    const mcps = resolveRepoMcps(options.profile, repoFullName, options.job.trustTier, laneProfile.allowMcps)
+    const mcps = resolveRepoMcps(options.profile, repoFullName, resolveAgentTrustTier(options.job), laneProfile.allowMcps)
     const mcpConfigPath = join(agentConfigDir, 'mcp.json')
     await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
     await chmod(mcpConfigPath, 0o600)

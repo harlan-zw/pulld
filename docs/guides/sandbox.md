@@ -21,7 +21,7 @@ flowchart TB
 | --- | --- | --- |
 | 1. Isolated repository input | Trusted jobs upload stripped tarballs without git hooks; fork reviews skip snapshots completely. | Malicious build scripts and git hooks never run on your machine. |
 | 2. Outbound WebSocket and OIDC | `pulld start` connects outbound over WSS with `PULLD_DAEMON_TOKEN`; GitHub Actions uses OIDC with `PULLD_RELAY_URL`. | Your machine opens zero listening ports and GitHub holds no static relay secret. |
-| 3. Daemon profile and env scrub | `~/.config/pulld/profile.yaml` restricts MCP projection to matching `trusted` jobs and enforces `protectedPaths`. | Untrusted jobs never receive MCP servers, `propose_patch`, or daemon credentials. |
+| 3. Daemon profile and env scrub | `~/.config/pulld/profile.yaml` restricts MCP projection to matching `trusted` jobs that change files, and enforces `protectedPaths`. | Reviews never receive MCP servers. Untrusted jobs never receive `propose_patch` or daemon credentials. |
 | 4. OS filesystem and namespace sandbox | `bwrap` or Docker masks your home directory and isolates PID, IPC, and UTS namespaces. | Even if a vendor CLI escapes its flags, it cannot read `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env`. |
 
 ## Option 1: Linux Bubblewrap (`bwrap`) systemd user service
@@ -59,6 +59,17 @@ EOF
 - **Hidden secrets and repos:** `~/.ssh`, `~/.config/gh`, `~/.config/pulld/daemon.env`, and local code repositories do not exist inside the sandbox.
 - **Environment injection:** systemd reads `EnvironmentFile=%h/.config/pulld/daemon.env` before launching `bwrap`.
   Pulldemon strips `PULLD_DAEMON_TOKEN` before spawning `claude`, `codex`, `agy`, or `opencode`.
+
+### What each job may do
+
+- **A review only reads.** The agent can open and search the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
+- **An answer to a comment only reads too.**
+- **A repair keeps a shell,** and so does other trusted work that must change files.
+
+Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
+For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
+With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
+`pulldemon status` shows which programs are not for reviews.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 

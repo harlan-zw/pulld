@@ -61,7 +61,7 @@ import {
   requiresReviewVerdict,
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
-import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
+import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -132,6 +132,8 @@ export interface DaemonControlDriverStatus {
   ready: boolean
   detail?: string
   cooldownRemainingSec: number
+  /** False when this daemon uses the program only for trusted jobs that change files. */
+  reviews: boolean
 }
 
 export interface DaemonControlRecentJob {
@@ -1462,17 +1464,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
   const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
-  // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
-  // that fails inside an outer bwrap/container sandbox. Antigravity needs a home folder for each job.
-  // Also honor any trustTiers declared by drivers.
-  const needsJobSandbox = (id: ConcreteAgentBackend): boolean => inOuterSandbox && (id === 'codex' || id === 'agy')
+  // A job that only reads gets no shell. Antigravity needs a home folder for each of these jobs, which an outer
+  // sandbox does not give. Also honor any trustTiers declared by drivers.
+  const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
-    if (job.trustTier === 'untrusted' && needsJobSandbox(id))
+    const agentTier = resolveAgentTrustTier(job)
+    if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
-    if (tiers !== undefined && !tiers.includes(job.trustTier))
-      return true
-    return false
+    return tiers !== undefined && !tiers.includes(agentTier)
   }
 
   /** OpenCode refuses a job without a usable model, so another program should get it. */
@@ -1481,7 +1481,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       return false
     const inSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
     const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
-    return openCodeModelRemedy(model, job.trustTier === 'trusted' && !inSandbox) !== undefined
+    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !inSandbox) !== undefined
   }
 
   const orderedCandidateIds = (
@@ -1510,7 +1510,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
-        if (needsJobSandbox(probed.kind)) {
+        if (isForTrustedJobsOnly(probed.kind)) {
           const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
           return {
             ...probed,
@@ -1842,7 +1842,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         driverOrder: laneProfile.driverOrder,
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
+      // The change can be trusted while the agent only reads it.
+      const agentTrustTier = resolveAgentTrustTier(job)
       if (!activeDriver) {
+        const jobKind = agentTrustTier === 'untrusted' ? 'read-only' : 'trusted'
         // A limit ends by itself, so it must not look like a daemon that lacks a program.
         const limited = job.backend === 'auto' && !job.model?.trim()
           ? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready && !isDriverBlockedForJob(id, job) && getCooldownUntil(id, now()) !== undefined)
@@ -1859,13 +1862,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus(
             'failed',
-            'Codex read-only sandbox cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; use backend "auto" or "claude".',
+            'Codex always has a shell, so this daemon does not use it for reviews. Use backend "auto" or "claude".',
           )
         }
         else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
           finishWithStatus(
             'failed',
-            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon${needsJobSandbox(job.backend) ? ' inside PULLD_OUTER_SANDBOX=1' : ''}.`,
+            `Driver "${job.backend}" does not support ${jobKind} jobs on this daemon${job.backend === 'agy' && inOuterSandbox ? ' inside PULLD_OUTER_SANDBOX=1' : ''}.`,
           )
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
@@ -1873,17 +1876,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (target && isDriverBlockedForJob(target, job)) {
             finishWithStatus(
               'failed',
-              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${job.trustTier} jobs on this daemon${needsJobSandbox(target) ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
+              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${jobKind} jobs on this daemon${target === 'agy' && inOuterSandbox ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
             )
           }
           else {
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
           }
         }
-        else if (job.backend === 'auto' && job.trustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && needsJobSandbox(status.kind))) {
+        else if (job.backend === 'auto' && agentTrustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && isForTrustedJobsOnly(status.kind))) {
           finishWithStatus(
             'failed',
-            'No ready driver can run untrusted jobs inside PULLD_OUTER_SANDBOX=1. Codex and Antigravity need a sandbox for each job. Enable claude or opencode.',
+            `No ready driver can run a review or another read-only job. This daemon uses ${inOuterSandbox ? 'Codex and Antigravity' : 'Codex'} only for trusted jobs that change files. Enable claude or opencode.`,
           )
         }
         else {
@@ -2020,16 +2023,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       entry.workspaceDir = sandbox.paths.workspaceDir
       entry.stopContainers = sandbox.stopContainers
 
+      const agentJob: JobSpec = { ...job, trustTier: agentTrustTier }
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
-      const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
-      const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, job.trustTier)
+      const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, agentTrustTier)
+      const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, agentTrustTier)
       const buildJobSystemPrompt = async (agentConfigDir: string, sandboxBackend: SandboxBackend): Promise<string> => {
         const displayRoot = sandboxBackend === 'docker' ? DOCKER_GUEST_AGENT_CONFIG_DIR : undefined
         const operatorExtraRules = job.trustTier === 'trusted'
           ? formatOperatorContextPrompt(await loadOperatorSandboxContext(agentConfigDir, displayRoot))
           : undefined
         return buildSystemPrompt(
-          job,
+          agentJob,
           clampedOutputs,
           clampedTools,
           clampedDescriptors,
@@ -2040,7 +2044,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       let systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir, sandbox.sandboxBackend)
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
-      if (job.trustTier === 'trusted' && clampedTools.length > 0)
+      if (clampedTools.length > 0)
         localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors, sandbox.rootDir)
 
       timeoutTimer = setTimeout(() => {
@@ -2054,7 +2058,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       const makeContext = (round: number, model: string | undefined): DriverRunContext => ({
         job,
-        trustTier: job.trustTier,
+        trustTier: agentTrustTier,
         round,
         ...(model ? { model } : {}),
         systemPrompt,
@@ -2223,7 +2227,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                     const message = error instanceof Error ? error.message : String(error)
                     log(`Local tool broker close failed before failover for job ${job.id}: ${message}`)
                   })
-                  if (job.trustTier === 'trusted' && clampedTools.length > 0)
+                  if (clampedTools.length > 0)
                     localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors, sandbox.rootDir)
                 }
 
@@ -2754,6 +2758,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ready: st?.ready === true,
           ...(st?.detail !== undefined ? { detail: st.detail } : {}),
           cooldownRemainingSec,
+          reviews: st?.trustTiers?.includes('untrusted') ?? true,
         }
       })
     return {

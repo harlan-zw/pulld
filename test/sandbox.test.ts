@@ -812,7 +812,7 @@ describe('prepareJobSandbox', () => {
 
       // Trusted job receives permitted rules & skills (skipping forbidden ones) and allowlisted MCPs
       const trustedResult = await prepareJobSandbox({
-        job: makeJob({ trustTier: 'trusted' }),
+        job: makeJob({ trustTier: 'trusted', trigger: 'repair' }),
         profile,
         bwrapAvailable: false,
       })
