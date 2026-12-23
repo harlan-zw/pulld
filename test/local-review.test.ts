@@ -21,6 +21,7 @@ import {
   runLocalReview,
   stripCredentialDiffHunks,
 } from '../src/local-review.ts'
+import { readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 
 const tempDirs: string[] = []
@@ -715,6 +716,25 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postedBody).not.toContain('ghp_1234567890abcdefghijklmnop')
     expect(postedBody).not.toContain('deadbeef')
     expect(postedBody).toContain('<strong>Pulldemon</strong>')
+
+    // The hidden result is encoded, so private text must be gone before that.
+    const located = await runLocalReview({
+      prNumber: 42,
+      post: true,
+      driver: 'codex',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      unsafeNoSandbox: true,
+      drivers: [{
+        ...leakyDriver,
+        run: async () => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'Wrong word', proof: 'It says fixed.', severity: 'high', confidence: 95, path: `${dir}/README.md`, line: 1 }] }] }),
+      }],
+      exec: makeGhExec(),
+    })
+    expect(located._tag).toBe('Ok')
+    const stored = readReviewResult(postedBody)
+    expect(stored?.problems).toMatchObject([{ summary: 'Wrong word', path: expect.stringMatching(/README\.md$/) }])
+    expect(JSON.stringify(stored)).not.toContain(dir)
 
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'
@@ -3299,10 +3319,13 @@ describe('local-first pulld review execution and security hardening', () => {
       },
     })
 
-    expect(res._tag).toBe('Err')
     expect(attempts).toBe(1)
-    if (res._tag === 'Err')
-      expect(res.error.message).toContain('structured review')
+    // One finding has no proof and no severity. The finding beside it still blocks.
+    if (format === 'malformed' || format === 'unbalanced preamble') {
+      expect(res).toMatchObject({ _tag: 'Ok', value: { verdict: 'blocked', findings: [{ summary: 'Real bug' }], partial: { reason: '1 finding could not be read: "Missing evidence".' } } })
+      return
+    }
+    expect(res).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })
   })
 
   it('withholds Ready when an active branch ruleset enforces required workflows', async () => {

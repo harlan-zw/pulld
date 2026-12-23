@@ -248,6 +248,20 @@ describe('a review on your own Claude login', () => {
     expect(await runLocalReview({ baseRef: 'main', cwd, env: model, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
   })
 
+  it.each([
+    ['codex', 'auto', 'your Claude login', /codex/i],
+    ['opencode', 'claude', 'your Claude login', /opencode/i],
+    ['http', 'auto', 'another company', /HTTP|local model/i],
+  ] as const)('keeps your own choice of %s when the repository says %s, and never goes to %s', async (defaultAgent, agent, _name, detail) => {
+    const { cwd, env } = await signedIn()
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
+    await writeFile(join(cwd, '.pulld.yaml'), `agent: ${agent}\n`)
+    git('add', '.pulld.yaml')
+    git('commit', '-qm', 'chore: choose an agent')
+    const review = await runLocalReview({ baseRef: 'main', cwd, env, profile: { ...DEFAULT_DAEMON_PROFILE, defaultAgent }, bwrapAvailable: true })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(detail) } })
+  })
+
   it('mounts no login for a change that is not yours', async () => {
     const { cwd, env, home } = await signedIn()
     const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Maria', '-c', 'user.email=maria@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
