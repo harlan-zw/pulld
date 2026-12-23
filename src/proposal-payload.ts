@@ -4,6 +4,47 @@ import { isPlainObject } from './types.ts'
 
 export const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
 
+// Keep the same verdict vocabulary for decoded objects and incomplete messages.
+export const reviewKeys = new Set([
+  'proposals',
+  'findings',
+  'event',
+  'classification',
+  'severity',
+  'confidence',
+  'proof',
+  'worth',
+  'value',
+  'valueSignals',
+  'visionFit',
+  'scopeFit',
+  'risk',
+  'architecture',
+  'decisions',
+  'needsHuman',
+  'hasUnverifiedAssumptions',
+  'breakGlass',
+])
+// A bare JSON example in prose is fine unless it contains a misplaced verdict.
+export function containsReviewData(value: unknown): boolean {
+  const pending = [value]
+  while (pending.length > 0) {
+    const item = pending.pop()
+    if (isPlainObject(item)) {
+      if (item.type === 'post_review' || Object.keys(item).some(key => reviewKeys.has(key))) {
+        return true
+      }
+      for (const child of Object.values(item))
+        pending.push(child)
+    }
+    else if (Array.isArray(item)) {
+      for (const child of item)
+        pending.push(child)
+    }
+  }
+  return false
+}
+
 // The protocol normalizes optional fields. A review cannot silently drop data
 // from a comment, finding or classification when accepting a verdict.
 export function droppedReviewFields(raw: unknown, parsed: unknown): boolean {

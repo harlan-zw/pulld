@@ -181,6 +181,8 @@ export interface ReviewFindingProposal {
   confidence: number
   path?: string
   line?: number
+  /** Text of the cited line. The first review turn uses it to find the real line, then removes it. */
+  quote?: string
   side?: 'LEFT' | 'RIGHT'
   scope?: 'change' | 'existing' | 'unknown'
   suggestion?: string
@@ -332,6 +334,10 @@ export type JobEventPayload
     type: 'job.completed'
     status: JobTerminalStatus
     failureReason?: 'provider_capacity'
+    /** The provider itself reported the limit. Without this, the failure can be anything that mentions a limit. */
+    limitConfirmed?: true
+    /** ISO time when the provider limit resets, when the provider reports one. */
+    retryAt?: string
     message?: string
     usage?: Usage
   }
@@ -598,6 +604,7 @@ const OWNER_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
 const REPO_NAME_PATTERN = /^[\w.-]{1,100}$/
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const JOB_ID_PATTERN = /^[\w-]{4,128}$/
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 export function clampAllowedOutputsForTrustTier(
   outputs: readonly SafeOutputType[],
@@ -1178,6 +1185,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
           }
           if (f.line !== undefined && !isPositiveInt(f.line))
             return err({ _tag: 'Configuration', message: 'Review finding line must be a positive integer.' })
+          if (f.quote !== undefined && f.quote !== null && typeof f.quote !== 'string')
+            return err({ _tag: 'Configuration', message: 'Review finding quote must be a string.' })
           if (f.side !== undefined && f.side !== 'LEFT' && f.side !== 'RIGHT')
             return err({ _tag: 'Configuration', message: 'Review finding side must be LEFT or RIGHT.' })
           if (f.scope !== undefined && f.scope !== 'change' && f.scope !== 'existing' && f.scope !== 'unknown')
@@ -1192,6 +1201,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             confidence: f.confidence,
             ...(cleanPath !== undefined ? { path: cleanPath } : {}),
             ...(f.line !== undefined ? { line: f.line } : {}),
+            ...(typeof f.quote === 'string' && f.quote.trim() ? { quote: f.quote.slice(0, 1_000) } : {}),
             ...(f.side !== undefined ? { side: f.side } : {}),
             ...(f.scope !== undefined ? { scope: f.scope } : {}),
             ...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
@@ -1656,6 +1666,9 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
+        // These two only inform. A bad value must never cost a job its last event.
+        ...(raw.failureReason !== undefined && raw.limitConfirmed === true ? { limitConfirmed: true } : {}),
+        ...(raw.failureReason !== undefined && typeof raw.retryAt === 'string' && ISO_TIME.test(raw.retryAt) ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
       })

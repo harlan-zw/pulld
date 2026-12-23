@@ -56,9 +56,27 @@ body {
   overflow-x: clip;
 }
 
+/* The ring follows the surface behind the control, not the control's own text. */
+:root {
+  --focus-ring: var(--color-ink);
+}
+
+.pulld-band-dark,
+.pulld-instrument,
+.pulld-cli-dock,
+.bg-obsidian {
+  --focus-ring: var(--color-hazard);
+}
+
 :focus-visible {
-  outline: 2px solid currentColor;
+  outline: 3px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* Code must show the characters that a person types, such as `-->`. */
+code,
+pre {
+  font-variant-ligatures: none;
 }
 
 @layer components {
@@ -265,10 +283,18 @@ body {
     vertical-align: top;
   }
 
+  .pulld-prose td code {
+    overflow-wrap: anywhere;
+  }
+
   .pulld-prose blockquote {
     border-radius: 12px;
     background-color: var(--color-chalk-card);
     padding: 16px 20px;
+  }
+
+  .pulld-prose blockquote > * + * {
+    margin-top: 0.7em;
   }
 
   .pulld-cli-dock {

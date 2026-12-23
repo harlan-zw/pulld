@@ -120,14 +120,16 @@ function parseCollectedPullRequests(raw: unknown): CollectedPullRequest[] {
     const num = typeof item.number === 'number' && Number.isSafeInteger(item.number) ? item.number : 0
     if (num <= 0)
       continue
+    const outside = item.isCrossRepository === true || (isPlainObject(item.author) && item.author.is_bot === true)
     items.push({
       number: num,
-      title: typeof item.title === 'string' ? item.title : '',
+      // Scheduled jobs need the number, author and dates. Text by a bot or from a fork stays out.
+      title: typeof item.title === 'string' && !outside ? item.title : '',
       author: extractAuthorLogin(item.author),
       isDraft: item.isDraft === true,
       createdAt: typeof item.createdAt === 'string' ? item.createdAt : '',
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
-      headRefName: typeof item.headRefName === 'string' ? item.headRefName : '',
+      headRefName: typeof item.headRefName === 'string' && item.isCrossRepository !== true ? item.headRefName : '',
       ...(typeof item.baseRefName === 'string' && item.baseRefName.length > 0 ? { baseRefName: item.baseRefName } : {}),
       ...(typeof item.mergeable === 'string' && item.mergeable.length > 0 ? { mergeable: item.mergeable } : {}),
       ...(typeof item.reviewDecision === 'string' && item.reviewDecision.length > 0 ? { reviewDecision: item.reviewDecision } : {}),
@@ -434,7 +436,7 @@ export async function collectDependencyUpdates(deps: CollectorDeps): Promise<Res
     '--limit',
     '50',
     '--json',
-    'number,title,author,isDraft,createdAt,updatedAt,headRefName,baseRefName,mergeable,reviewDecision,url',
+    'number,title,author,isCrossRepository,isDraft,createdAt,updatedAt,headRefName,baseRefName,mergeable,reviewDecision,url',
   ], deps, sourceEnv)
 
   if (prsRes._tag === 'Err')
@@ -490,7 +492,7 @@ export async function collectStalePrs(deps: CollectorDeps): Promise<Result<Stale
     '--limit',
     '20',
     '--json',
-    'number,title,author,isDraft,createdAt,updatedAt,headRefName,baseRefName,mergeable,reviewDecision,url',
+    'number,title,author,isCrossRepository,isDraft,createdAt,updatedAt,headRefName,baseRefName,mergeable,reviewDecision,url',
   ], deps, sourceEnv)
 
   if (prsRes._tag === 'Err')

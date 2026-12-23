@@ -82,7 +82,7 @@
   min-height: 360px;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 899px) {
   .hero-stage-outer {
     min-height: 0;
   }

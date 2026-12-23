@@ -14,7 +14,7 @@ const followUps = [
 
 <template>
   <section id="examples" class="pulld-band-chalk scroll-mt-4" aria-labelledby="examples-heading">
-    <div class="pulld-wrap grid items-center gap-9 lg:grid-cols-[minmax(0,5fr)_minmax(0,8fr)] lg:gap-16">
+    <div class="pulld-wrap grid grid-cols-[minmax(0,1fr)] items-center gap-9 lg:grid-cols-[minmax(0,5fr)_minmax(0,8fr)] lg:gap-16">
       <div class="space-y-4">
         <h2 id="examples-heading" class="pulld-section-h2">
           This is what your team sees.
@@ -32,8 +32,8 @@ const followUps = [
         <PulldemonMark variant="color" :size="40" class="mt-1 max-sm:hidden" />
         <div class="github-comment min-w-0 grow">
           <div class="flex items-center gap-2 border-b border-[#d1d9e0] bg-[#f6f8fa] px-4 py-2.5 text-sm text-[#59636e]">
-            <strong class="text-[#1f2328]">pulld-review</strong>
-            <span class="rounded-full border border-[#d1d9e0] px-1.5 text-xs leading-5">Bot</span>
+            <strong class="whitespace-nowrap text-[#1f2328]">pulld-review</strong>
+            <span class="whitespace-nowrap rounded-full border border-[#d1d9e0] px-1.5 text-xs leading-5">Bot</span>
             <span class="truncate">commented on 15 December</span>
           </div>
           <div class="space-y-4 px-4 py-4 text-[15px] leading-relaxed">
@@ -66,6 +66,7 @@ const followUps = [
 /* The colors of a comment on GitHub, not of this site. */
 .github-comment {
   overflow: hidden;
+  overflow-wrap: anywhere;
   border: 1px solid #d1d9e0;
   border-radius: 6px;
   background: #fff;

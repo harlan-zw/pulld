@@ -16,6 +16,7 @@ import { isTrustedMaintainerAuthor } from '../publisher.ts'
 import {
   cleanFindingSummary,
   extractStatusHeadline,
+  extractUnclearedHeadline,
   findingFingerprint,
   formatReviewFooter,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
@@ -317,11 +318,10 @@ export function extractEffectivePreviousHeadline(overviewBody: string): string |
   const headline = extractStatusHeadline(overviewBody)
   if (!headline)
     return undefined
-  if (/^(?:Reviewing|Waiting|Deferred|Skipped|Error|Review incomplete|Security pass incomplete)\b/i.test(headline)) {
-    const prevMatch = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)
-    return prevMatch?.[1]?.trim() || undefined
-  }
-  return headline
+  const previous = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)?.[1]?.trim() || undefined
+  if (/^(?:Reviewing|Waiting|Deferred|Skipped|Error|Review incomplete|Security pass incomplete)\b/i.test(headline))
+    return previous
+  return (isBlockingReviewHeadline(headline) ? undefined : extractUnclearedHeadline(overviewBody)) ?? headline
 }
 
 export function renderDeterministicCommandReply(

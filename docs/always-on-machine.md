@@ -27,6 +27,14 @@ sudo apt install --yes nodejs
 curl -fsSL https://claude.ai/install.sh | bash
 ```
 
+On Ubuntu 24.04, let Bubblewrap run. Newer versions do not need this step.
+
+```bash
+sudo apt install --yes apparmor-profiles
+sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap
+sudo systemctl reload apparmor
+```
+
 Open a new session, so that your terminal finds `claude`. Then install Pulldemon.
 
 ```bash
@@ -74,5 +82,4 @@ pulldemon status
 
 - **Update it:** run `sudo npm install --global pulldemon@latest`, then `pulldemon watch --install`.
 - **If a login ends:** `status` says so. Sign in again with the command that it names.
-- **Ports:** Pulldemon opens none. You can close every port except the one for SSH.
 - **Stop it:** run `pulldemon watch --uninstall`. Then [remove the rest](remove.md).

@@ -17,10 +17,23 @@ A successful job can skip review. Use the outputs from the [composite action](..
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
 If all matching daemons pause that lane, jobs wait until a lane resumes or the wait expires.
-If a required security pass loses capacity, the check fails and reports `incomplete`.
+If no daemon can run a required security pass, the check fails and reports `incomplete`.
 Check `review-retryable` before requesting a new review on the latest commit.
-If either pass exhausts available agent provider capacity, the action reports `provider_capacity`.
-The check still fails. Wait for capacity before requesting a new review.
+
+A **partial review** did not cover the whole change. It happens when the diff is too large, lacks a changed file or cannot be read, or when the security pass cannot finish.
+The comment shows the findings and names each file that did not fit in the diff.
+Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
+A partial review never reads as Ready and never adds `pulld:ready`. Its check fails, unless a [plan limit](#when-the-plan-limit-is-reached) is the only cause.
+To get a complete review of a large change, split the pull request.
+If an earlier review blocked the pull request, a partial review keeps `pulld:blocked` and says that it does not clear the earlier result.
+
+Pulldemon leaves one built file, `dist/action.mjs`, out of the diff. The comment then says `Not read: dist/action.mjs (built file)`.
+Such a review is never Ready and never merges by itself, because a built file runs code.
+Check in CI that the committed file matches a fresh build.
+
+After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
+The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
+So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
 
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
@@ -40,6 +53,32 @@ if: >-
 For a composite action step with `id: review`, use `steps.review.outputs` instead.
 Check the status first. GitHub can treat an empty value as zero in numeric comparisons.
 These outputs leave the repository's approval and merge rules unchanged.
+
+### When the plan limit is reached
+
+A plan limit does not block a merge. The check is grey, the job passes and the comment shows the reset time when the provider reports one.
+The review still counts as unfinished: `review-status` is `incomplete` and `review-reason` is `provider_capacity`.
+
+The check stays red, and the comment says why, when:
+
+- An earlier review found a problem that blocks the merge. The comment keeps that problem and adds a note.
+- `.pulld.yaml` sets `classifierMode: enforce`.
+- Pulldemon cannot read the policy or the earlier review.
+- The provider did not confirm the limit. A crash whose log mentions a limit is not a limit. A daemon from before this release cannot confirm one.
+- Auto-merge may still be on without a person behind it. Pulldemon turns off the auto-merge that it turned on itself.
+
+To block merges until a review finishes, add this job and require it in your branch rules.
+
+```yaml
+review-finished:
+  needs: review
+  if: always()
+  runs-on: ubuntu-latest
+  steps:
+    - env:
+        STATUS: ${{ needs.review.outputs.review-status }}
+      run: '[[ "$STATUS" == completed || "$STATUS" == reused ]]'
+```
 
 ## Compare review inputs
 
