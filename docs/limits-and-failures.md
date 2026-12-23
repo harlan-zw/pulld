@@ -6,8 +6,9 @@ What Pulldemon does not do, and what to try when a review fails.
 
 - It does not run your tests or your code during a local review.
 - It does not find every bug. No AI reviewer does.
-- It does not approve or merge.
+- It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
+- It does not run on Windows without WSL2.
 
 ## Size limits
 
