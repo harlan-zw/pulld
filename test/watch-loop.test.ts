@@ -537,7 +537,6 @@ describe('pulldemon watch: the trial end', () => {
     await pass(HOUR)
     expect(session.end).toEqual({ _tag: 'Ended' })
     expect(world.posts).toHaveLength(1)
-    expect(readWatchState(world.path)).toMatchObject({ value: { endedAt: expect.any(Number) } })
   })
 })
 
