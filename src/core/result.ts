@@ -46,6 +46,8 @@ export interface StoredProblem {
   why?: string
   fix?: string
   /** `not raised`: the reviewer could not tell. `not checked`: nobody looked. */
+  /** The line in the same file that stops the fault now. */
+  proofLine?: number
   state: 'open' | 'fixed' | 'not raised' | 'not checked'
   /** The commit on which a check found that it was gone. */
   commit?: string
@@ -127,6 +129,7 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     summary: value.summary,
     ...(typeof value.path === 'string' ? { path: value.path } : {}),
     ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
+    ...(Number.isSafeInteger(value.proofLine) ? { proofLine: value.proofLine as number } : {}),
     ...(typeof value.why === 'string' ? { why: value.why } : {}),
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
     state: STATES.has(value.state) ? value.state as StoredProblem['state'] : 'open',

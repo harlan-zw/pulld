@@ -3,6 +3,7 @@ import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../s
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
+import { parseSafeOutputProposal } from '../src/protocol.ts'
 import { findingFingerprint, readFinishedReview, readReviewResult } from '../src/review-format.ts'
 
 const repository = 'acme/app'
@@ -232,6 +233,18 @@ describe('an earlier problem after a new push', () => {
     expect(pr.prompts[2]).toContain('priorFindings')
     expect(fixed.result).toBe('ready')
     expect(fixed.comment).toContain('- Fixed · The retry has no test\n- Fixed · The token is written to the log\n')
+  })
+
+  it('takes a short id, and no answer at all when it fits two problems', () => {
+    const twin = { id: `${id.slice(0, 8)}${'0'.repeat(56)}`, ...note, state: 'open' as const }
+    const problem = { id, ...blocker, state: 'open' as const }
+    const parsed = parseSafeOutputProposal({ type: 'post_review', prNumber: 5, event: 'COMMENT', findings: [], priorChecks: [{ id: id.slice(0, 8), answer: 'gone' }, { id: id.slice(0, 7), answer: 'gone' }] })
+    if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
+      throw new Error('No review.')
+    const checks = parsed.value.priorChecks!
+    expect(checks).toHaveLength(1)
+    expect(settleProblems({ before: [problem], raised: [], checks }).closed).toMatchObject([{ id, state: 'fixed' }])
+    expect(settleProblems({ before: [problem, twin], raised: [], checks }).closed).toMatchObject([{ id: twin.id, state: 'not raised' }])
   })
 
   it('shows an open problem to the merge rules, which run before the comment', () => {

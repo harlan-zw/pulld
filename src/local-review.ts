@@ -16,8 +16,10 @@ import type {
   AgentBackend,
   ConcreteAgentBackend,
   JobSpec,
+  PriorCheck,
   ReviewFindingProposal,
   SafeOutputProposal,
+  ThreadCheck,
 } from './protocol.ts'
 import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
@@ -37,7 +39,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { reportChecks } from './core/checks.ts'
-import { EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt } from './core/earlier-check.ts'
+import { confirmLines, EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt } from './core/earlier-check.ts'
 import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
 import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
@@ -46,6 +48,7 @@ import { renderTerminalReview } from './core/terminal.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
+import { readSafeWorkspaceTextFile } from './drivers/workspace-file.ts'
 import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
@@ -91,6 +94,8 @@ const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
+/** A small model mistypes ids of 64 characters. Twins with the same start get no answer. */
+const SHORT_ID_CHARS = 8
 const MAX_CI_API_PAGES = 10
 const CI_API_PAGE_SIZE = 100
 const GITHUB_COMPARE_MAX_FILES = 300
@@ -2039,7 +2044,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(omittedPaths.length > 0 ? { omittedCredentialFiles: omittedPaths } : {}),
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
-    ...(toCheck.length > 0 ? { priorFindings: toCheck.map(priorFindingContext) } : {}),
+    ...(toCheck.length > 0 ? { priorFindings: toCheck.map(problem => ({ ...priorFindingContext(problem), fingerprint: problem.id.slice(0, SHORT_ID_CHARS) })) } : {}),
     ...(others?.threads.length ? { otherReviewers: threadContext(others, text => redactSecrets(text, { privateDetails })) } : {}),
   }
 
@@ -2180,7 +2185,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
-  let earlierCheck: Result<ReviewTurn> | undefined
+  /** What a reviewer said about earlier problems. Missing when nobody answered, which is not the same as "cannot tell". */
+  let answers: { priorChecks: PriorCheck[], threadChecks: ThreadCheck[] } | undefined
 
   options.onStart?.(`Reviewing ${files.length} changed ${files.length === 1 ? 'file' : 'files'} with ${PROVIDER_NAMES[selectedDriver.id]}. This can take a few minutes.`)
   try {
@@ -2225,12 +2231,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         }
       }
     }
+    let answer = ownReview ? undefined : rawPostReview
     const questions = { prNumber: driverPrNumber, own: toCheck.length > 0, others: Boolean(others?.threads.length) }
     // "Gone" needs the whole files and a whole review, so do not pay for a question that nobody can answer.
     if (ownReview && (questions.own || questions.others) && !partial && context !== 'diff_only' && !signal?.aborted
       && !securityPassIncompleteReason && securityPassResult?._tag !== 'Err') {
       const model = effectiveModel ?? PROVIDER_TIER_MODELS[selectedDriver.id].standard
-      earlierCheck = await runPass(
+      const earlierCheck = await runPass(
         { ...jobSpec, id: `${jobSpec.id}-earlier`, prompt: earlierCheckPrompt(questions) },
         2,
         { systemPrompt: EARLIER_CHECK_SYSTEM_PROMPT, ...(model ? { model } : {}) },
@@ -2239,6 +2246,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       // The review itself is finished and paid for. Keep it.
       if (earlierCheck._tag === 'Err')
         warnings.push(`The earlier problems were not checked. ${redactSecrets(earlierCheck.error.message, { privateDetails })}`)
+      else
+        answer = earlierCheck.value.review
+    }
+    if (answer) {
+      const { priorChecks = [], threadChecks = [] } = scrubProposal(answer, { privateDetails }) as typeof answer
+      const read = (path: string) => readSafeWorkspaceTextFile(sandboxes.at(-1)!.paths.workspaceDir, path)
+      answers = {
+        priorChecks: await confirmLines(priorChecks, id => toCheck.find(problem => problem.id.startsWith(id))?.path, read),
+        threadChecks: await confirmLines(threadChecks, id => others?.threads.find(thread => thread.id === id)?.path, read),
+      }
     }
   }
   finally {
@@ -2270,19 +2287,24 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
 
-  // Nobody answered when the extra turn did not run or failed. That is not the same as "cannot tell".
-  const answers = ownReview
-    ? earlierCheck?._tag === 'Ok' ? scrubProposal(earlierCheck.value.review, { privateDetails }) as typeof scrubbedProposal : undefined
-    : scrubbedProposal
   const raised = findings
-  const settle = (comment: string | undefined) => settleProblems({
-    before: readFinishedReview(comment ?? '')?.problems ?? [],
-    raised,
-    // A question without an answer is not a yes. Without a question, nobody looked.
-    checks: toCheck.length > 0 && answers ? answers.priorChecks ?? [] : undefined,
-    ...(headSha ? { headSha } : {}),
-    partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
-  })
+  const settle = (comment: string | undefined) => {
+    const { open, closed } = settleProblems({
+      before: readFinishedReview(comment ?? '')?.problems ?? [],
+      raised,
+      // A question without an answer is not a yes. Without a question, nobody looked.
+      checks: toCheck.length > 0 ? answers?.priorChecks : undefined,
+      ...(headSha ? { headSha } : {}),
+      partial: Boolean(partial) || Boolean(securityPassIncompleteReason),
+    })
+    return {
+      open,
+      closed: closed.map((problem) => {
+        const line = problem.state === 'fixed' && problem.commit === headSha && answers?.priorChecks.find(check => problem.id.startsWith(check.id))?.line
+        return line ? { ...problem, proofLine: line } : problem
+      }),
+    }
+  }
   // Earlier problems that are still open count for the result, like new ones.
   findings = [...raised, ...settle(commentBefore).open.slice(raised.length)]
 

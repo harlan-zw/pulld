@@ -41,12 +41,17 @@ function answerWith(answer: Partial<Extract<SafeOutputProposal, { type: 'post_re
   })
 }
 
-/** Answers each question from the file itself. The faulty text decides, not what anybody claims. */
-async function readFiles({ sandbox }: DriverRunContext) {
-  const context = JSON.parse(await readFile(join(sandbox.workspaceDir, '.pulld-context.json'), 'utf8')) as {
+async function questions({ sandbox }: DriverRunContext) {
+  return JSON.parse(await readFile(join(sandbox.workspaceDir, '.pulld-context.json'), 'utf8')) as {
     priorFindings?: { fingerprint: string, path: string }[]
     otherReviewers?: { id: string, path: string }[]
   }
+}
+
+/** Answers each question from the file itself. The faulty text decides, not what anybody claims. */
+async function readFiles(turn: DriverRunContext) {
+  const context = await questions(turn)
+  const { sandbox } = turn
   const check = async (id: string, path: string) => {
     const text = await readFile(join(sandbox.workspaceDir, path), 'utf8')
     return { id, answer: text.includes(LIMIT_BUG) || text.includes(RETRY_BUG) ? 'still there' as const : 'gone' as const, line: 1 }
@@ -60,9 +65,9 @@ async function readFiles({ sandbox }: DriverRunContext) {
 /** Reviews with a stand-in for Claude Code. `found` is the answer of its own review, `check` the answer to our questions. */
 async function review(found: ReviewFindingProposal[], options: Partial<LocalReviewOptions> & { check?: AgentDriver['run'], own?: false } = {}) {
   const { check = readFiles, own, ...rest } = options
-  const turns: { kind: 'own review' | 'our prompt', model: string | undefined, prompt: string, system: string }[] = []
-  const turn = (kind: (typeof turns)[number]['kind'], run: AgentDriver['run']): AgentDriver['run'] => (context) => {
-    turns.push({ kind, model: context.model, prompt: context.userPrompt, system: context.systemPrompt })
+  const turns: { kind: 'own review' | 'our prompt', model: string | undefined, prompt: string, system: string, ids: string[] }[] = []
+  const turn = (kind: (typeof turns)[number]['kind'], run: AgentDriver['run']): AgentDriver['run'] => async (context) => {
+    turns.push({ kind, model: context.model, prompt: context.userPrompt, system: context.systemPrompt, ids: (await questions(context)).priorFindings?.map(({ fingerprint }) => fingerprint) ?? [] })
     return run(context)
   }
   const result = await runLocalReview({
@@ -108,10 +113,11 @@ describe('earlier problems after Claude Code\'s own review', () => {
     expect(second.turns.map(turn => turn.kind)).toEqual(['own review', 'our prompt'])
     expect(second.comment).toContain('🔴 **Fix 1 problem before you merge.**')
     expect(second.comment).toContain('**The retry never stops.**')
-    expect(second.comment).toMatch(/~~The limit counts bytes, but the value is in kilobytes\.~~ Fixed at /)
+    // The proof is the line that stops the fault now.
+    expect(second.comment).toContain(`~~The limit counts bytes, but the value is in kilobytes.~~ Fixed at [\`${sha.slice(0, 7)}\`](https://github.com/acme/app/commit/${sha}). See [\`upload.ts:1\`](https://github.com/acme/app/blob/${sha}/src/upload.ts#L1).`)
     expect(second.comment).toContain('**Still there:** The retry never stops. See [review-bot](https://github.com/acme/app/pull/7#discussion_r41).')
-    expect(second.problems).toMatchObject([{ summary: retry.summary, state: 'open' }, { summary: limit.summary, state: 'fixed', commit: sha }])
-    expect(second.text).toContain('Fixed: The limit counts bytes, but the value is in kilobytes.')
+    expect(second.problems).toMatchObject([{ path: 'src/retry.ts', state: 'open' }, { path: 'src/upload.ts', state: 'fixed', commit: sha }])
+    expect(second.text.replaceAll(/\s+/g, ' ')).toContain('Fixed: The limit counts bytes, but the value is in kilobytes. See src/upload.ts:1.')
     expect(second.result).toMatchObject({ verdict: 'blocked', usage: { inputTokens: 20, outputTokens: 10 } })
   })
 
@@ -122,6 +128,8 @@ describe('earlier problems after Claude Code\'s own review', () => {
     expect(own!.model).toBeUndefined()
     expect(check!.model).toBe('claude-sonnet-5-5')
     expect(check!.prompt).toContain('priorFindings')
+    // A real agent mistyped two of 13 ids with 64 characters. It then counts as no answer.
+    expect(check!.ids).toEqual([expect.stringMatching(/^[a-f\d]{8}$/)])
     expect(check!.prompt).not.toContain('otherReviewers')
     expect(`${check!.system}${check!.prompt}`).not.toMatch(/valueSignals|visionFit|confidence/)
     // A person who chose a model gets that model.
@@ -150,6 +158,15 @@ describe('earlier problems after Claude Code\'s own review', () => {
     expect(result.warnings?.join(' ')).toContain(failure.message)
     // The next review asks again.
     expect((await review([])).comment).toMatch(/Fixed at /)
+  })
+
+  it('shows no proof line that the file does not have', async () => {
+    await review([limit])
+    await fixOneOfTwo()
+    const { comment, problems } = await review([], { check: async turn => answerWith({ priorChecks: (await questions(turn)).priorFindings!.map(({ fingerprint }) => ({ id: fingerprint, answer: 'gone' as const, line: 161 })) }) })
+    expect(problems).toMatchObject([{ state: 'fixed' }])
+    expect(comment).toMatch(/Fixed at \[[^\n]+\)\.\n/)
+    expect(comment).not.toContain('161')
   })
 
   it('does not believe an empty answer', async () => {

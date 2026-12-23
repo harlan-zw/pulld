@@ -175,6 +175,7 @@ export interface ReviewCommentItem {
 
 /** What the reviewer saw when it looked for one earlier problem in the newest commit. */
 export interface PriorCheck {
+  /** The id of the problem, or its first characters. */
   id: string
   answer: 'gone' | 'still there' | 'cannot tell'
   line?: number
@@ -628,7 +629,7 @@ function parseThreadCheck(raw: unknown): ThreadCheck | undefined {
 }
 
 function parsePriorCheck(raw: unknown): PriorCheck | undefined {
-  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{64}$/i.test(raw.id))
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{8,64}$/i.test(raw.id))
     return
   if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
     return

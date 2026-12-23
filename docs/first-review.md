@@ -55,6 +55,8 @@ npx pulldemon review --base HEAD~1
 With Claude Code, Pulldemon starts Claude's own `/code-review`. The review can read your files, but it cannot run commands.
 Every other AI model gets Pulldemon's own instructions. Claude gets them too when your `.pulld.yaml` sets `reviewPrompt` or `classifierMode: enforce`.
 
+When an earlier review of the pull request found problems, Pulldemon asks Claude one more short question: is each problem gone? This uses a little more of your plan. It uses Sonnet, unless you chose a model.
+
 ## Read the result
 
 A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.

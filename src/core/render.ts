@@ -273,7 +273,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const here = at ? ` at ${at}` : ''
   const outcome = reviewOutcome(report)
   const earlier = report.earlier ?? []
-  const fixedLine = (problem: StoredProblem) => `~~${sentence(problem.summary)}~~ Fixed${here}.`
+  const fixedLine = (problem: StoredProblem) => `~~${sentence(problem.summary)}~~ Fixed${here}.${problem.proofLine ? location(report, { ...(problem.path ? { path: problem.path } : {}), line: problem.proofLine }) : ''}`
   const oldNotes = earlier.filter(problem => isNote(problem) && (problem.state !== 'fixed' || problem.commit === report.headSha))
   const checksText = describeChecks(report)
   const coverage = `${describeReading(report, here)}${report.checks?.state === 'running' ? CHECKS_COVERAGE_SPOT : ''}${checksText ? ` ${checksText}` : ''}`

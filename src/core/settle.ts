@@ -69,7 +69,7 @@ export function settleProblems(input: {
       closed.push(problem)
       continue
     }
-    const check = input.checks?.find(({ id }) => id === problem.id)
+    const check = input.checks?.find(({ id }) => problem.id.startsWith(id) && input.before.filter(other => other.id.startsWith(id)).length === 1)
     const answer = check?.answer ?? (input.checks ? 'cannot tell' : undefined)
     const contradicted = input.raised.some(finding => distance(problem, finding) <= NEARBY_LINES)
     if (answer === 'gone' && !contradicted && !input.partial)

@@ -113,7 +113,7 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     report.followFailed && FOLLOW_FAILED,
     report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report.checks))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
     report.moved && wrap(sentence(report.moved)),
-    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
+    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}${problem.state === 'fixed' && problem.path && problem.proofLine ? ` See ${place({ ...problem, line: problem.proofLine })}.` : ''}`, '  ', '')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),
     [
       noTest && 'You changed code but no test file.',
