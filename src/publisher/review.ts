@@ -249,6 +249,7 @@ export async function publishPostReview(
           .filter(problem => !dismissed?.has(problem.id)),
         raised: activeScopedFindings,
         checks: proposal.priorChecks,
+        ...(options.partial ? { partial: true } : {}),
         ...(options.headSha ? { headSha: options.headSha } : {}),
       })
     : undefined

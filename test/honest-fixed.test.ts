@@ -2,7 +2,7 @@ import type { ActionWebSocket } from '../src/action.ts'
 import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
-import { withOpenProblems } from '../src/core/settle.ts'
+import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
 import { findingFingerprint, readReviewResult } from '../src/review-format.ts'
 
 const repository = 'acme/app'
@@ -190,6 +190,14 @@ describe('an earlier problem after a new push', () => {
     expect(result).toBe('blocked')
     expect(comment).toContain('**The token is written to the log**')
     expect(comment).toContain('- Not raised again · The retry has no test')
+  })
+
+  it('believes no "gone" from a review that did not read the whole change', () => {
+    const before = [{ id, ...blocker, state: 'open' as const }, { id: noteId, ...note, state: 'open' as const }]
+    const checks = before.map(problem => ({ id: problem.id, answer: 'gone' as const }))
+    const { open, closed } = settleProblems({ before, raised: [], checks, partial: true })
+    expect(open).toMatchObject([{ id }])
+    expect(closed).toMatchObject([{ id: noteId, state: 'not raised' }])
   })
 
   it('shows an open problem to the merge rules, which run before the comment', () => {

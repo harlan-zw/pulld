@@ -39,6 +39,8 @@ export function settleProblems(input: {
   raised: readonly ReviewFindingProposal[]
   /** Missing when the reviewer never answered, for example because its release does not know the question. */
   checks: readonly PriorCheck[] | undefined
+  /** The reviewer did not read the whole change, so it cannot know that something is gone. */
+  partial?: boolean
   headSha?: string
 }): SettledReview {
   const left = new Set(input.before)
@@ -66,7 +68,7 @@ export function settleProblems(input: {
     const check = input.checks?.find(({ id }) => id === problem.id)
     const answer = check?.answer ?? (input.checks ? 'cannot tell' : undefined)
     const contradicted = input.raised.some(finding => distance(problem, finding) <= NEARBY_LINES)
-    if (answer === 'gone' && !contradicted)
+    if (answer === 'gone' && !contradicted && !input.partial)
       closed.push({ ...problem, state: 'fixed', ...(input.headSha ? { commit: input.headSha } : {}) })
     // Doubt keeps a blocking problem open. An optional note may rest.
     else if (answer === 'still there' || (answer !== undefined && isBlockingFinding(problem)))
