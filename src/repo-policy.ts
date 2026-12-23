@@ -1,3 +1,4 @@
+import type { OutsideAuthors } from './outside-authors.ts'
 import type { RepoPrConformanceConfig, RepoPrConformanceOptions } from './pr-conformance.ts'
 import type { ClassifierMode, SystemRiskProfile } from './presets/classifier.ts'
 import type { ReviewPolicy } from './presets/policy.ts'
@@ -9,6 +10,7 @@ import { lstat, readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
+import { parseOutsideAuthors } from './outside-authors.ts'
 import { isSafeRepoRelativeTemplatePath } from './pr-conformance.ts'
 import {
   buildFourAxisClassifierPrompt,
@@ -27,6 +29,8 @@ export const PULLD_CONFIG_FILENAME = '.pulld.yaml'
 export const FLEET_NEEDS_YOU_STATE_KEY = 'fleet-needs-you'
 export const FLEET_NEEDS_YOU_MARKER = '<!-- pulld:state:fleet-needs-you -->'
 export const IMPLEMENT_TRIGGER_LABEL = 'pulld:implement'
+/** A maintainer adds it to start triage on an issue by someone outside the repository. */
+export const TRIAGE_TRIGGER_LABEL = 'pulld:triage'
 export const REPAIR_TRIGGER_LABEL = 'pulld:repair'
 export const REVIEW_TRIGGER_LABEL = 'pulld:review'
 
@@ -68,6 +72,8 @@ export interface RepoPulldConfig {
   breakGlassLabels?: string[]
   /** When true, carries forward human approval / auto-merge across `same_intent` follow-up pushes. */
   reuseApprovalOnSameIntent?: boolean
+  /** Authors outside the repository whose text may reach the agent. Only the root file sets this. Nobody by default. */
+  outsideAuthors?: OutsideAuthors
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
   /** Ancestor `.pulld.yaml` paths merged to produce this effective configuration. */
@@ -359,6 +365,10 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     reuseApprovalOnSameIntent = raw.reuseApprovalOnSameIntent
   }
 
+  const outsideAuthors = parseOutsideAuthors(raw.outsideAuthors)
+  if (raw.outsideAuthors !== undefined && outsideAuthors === undefined)
+    return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins. An app account ends with [bot].'))
+
   let licenseKey: string | undefined
   if (raw.licenseKey !== undefined) {
     // eslint-disable-next-line no-control-regex
@@ -386,6 +396,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(nested !== undefined ? { nested } : {}),
     ...(breakGlassLabels !== undefined ? { breakGlassLabels } : {}),
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
+    ...(outsideAuthors !== undefined ? { outsideAuthors } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
   })
 }
@@ -1123,7 +1134,7 @@ export function resolveZeroTouchDefaults(input: ZeroTouchEventInput): ResolvedEv
     }
 
     case 'issues': {
-      if (eventAction === 'opened') {
+      if (eventAction === 'opened' || (eventAction === 'labeled' && labelName === TRIAGE_TRIGGER_LABEL)) {
         return {
           trigger: 'issue_opened',
           priority: 0,
