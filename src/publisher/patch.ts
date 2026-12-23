@@ -386,7 +386,7 @@ export async function publishProposePatch(
   const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
   const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
   const safeTitle = neutralizeGitHubTitle(proposal.title)
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' })
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body', repository: ctx.options.repository })
 
   const applyAndStage = async (): Promise<Result<void, TaskFailure>> => {
     const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))

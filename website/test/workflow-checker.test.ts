@@ -70,6 +70,17 @@ describe('files that are not a Claude workflow', () => {
     expect(checkWorkflow('on: push\njobs:\n  a: "b\n')).toMatchObject({ status: 'invalid', line: expect.any(Number) })
   })
 
+  it('explains a YAML alias that is not defined', () => {
+    expect(checkWorkflow('on: push\njobs:\n  review: *review\n')).toMatchObject({ status: 'invalid', message: expect.stringContaining('review') })
+  })
+
+  it.each([
+    ['in the prompt', { steps: REVIEW_STEP.replace('github.event.pull_request.number', 'github.event.@number') }, '`github.event.@number`', 13],
+    ['in a condition', { condition: '"github.event.pull_request.draft =="' }, '`github.event.pull_request.draft ==`', 5],
+  ])('names an expression with a mistake %s', (_, input, message, line) => {
+    expect(checkWorkflow(file(input))).toMatchObject({ status: 'invalid', message: expect.stringContaining(message), line })
+  })
+
   it('points to the file that a job or a local action calls', () => {
     expect(checkWorkflow('on: pull_request\njobs:\n  review:\n    uses: acme/ci/.github/workflows/claude.yml@v1\n')).toEqual({ status: 'elsewhere', file: 'acme/ci/.github/workflows/claude.yml@v1' })
     expect(checkWorkflow('on: pull_request\njobs:\n  review:\n    steps:\n      - uses: ./.github/actions/claude-review\n')).toEqual({ status: 'elsewhere', file: './.github/actions/claude-review' })
@@ -126,10 +137,6 @@ describe('conditions', () => {
     ['github.event.pull_request.user.login == \'octocat\'', { opened: 'maybe', bot: 'no' }],
   ])('reads %s', (condition, expected) => {
     expect(outcomes({ condition: JSON.stringify(condition) })).toMatchObject(expected)
-  })
-
-  it('does not guess when a condition has a mistake', () => {
-    expect(outcomes({ condition: '"github.event.pull_request.draft =="' })).toMatchObject({ opened: 'maybe' })
   })
 
   it('skips a job whose needed job was skipped, unless it always runs', () => {

@@ -1,7 +1,7 @@
 import type { Document, YAMLError } from 'yaml'
 import type { Scope, Truth, Value } from './expression.ts'
 import { parseDocument } from 'yaml'
-import { evaluate, evaluateCondition, textOf, UNKNOWN } from './expression.ts'
+import { evaluate, evaluateCondition, readable, textOf, UNKNOWN } from './expression.ts'
 
 export type Mapping = Record<string, unknown>
 
@@ -56,6 +56,34 @@ function readEvents(on: unknown): Record<string, Mapping> {
   return Object.fromEntries(Object.entries(asMapping(on)).map(([name, filter]) => [name, Array.isArray(filter) ? { list: filter } : asMapping(filter)]))
 }
 
+/** GitHub refuses the whole file when one expression has a typing mistake. */
+function brokenExpression(value: unknown, key = ''): string | undefined {
+  if (typeof value === 'string') {
+    const inner = [...value.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].map(match => match[1]!)
+    return [...inner, ...key === 'if' && inner.length === 0 ? [value] : []].find(text => readable(() => evaluate(text, {}), undefined) === undefined)?.trim()
+  }
+  if (typeof value !== 'object' || value === null)
+    return undefined
+  for (const [name, entry] of Object.entries(value)) {
+    const broken = brokenExpression(entry, name)
+    if (broken !== undefined)
+      return broken
+  }
+}
+
+/** Fills in anchors. `yaml` throws a ReferenceError for one that does not exist. */
+function toData(document: Document): { data: unknown } | { problem: string } {
+  try {
+    return { data: document.toJS() }
+  }
+  catch (error) {
+    if (!(error instanceof ReferenceError))
+      throw error
+    const name = /^Unresolved alias .*: (.*)$/.exec(error.message)?.[1]
+    return { problem: name ? `The alias \`*${name}\` is not defined.` : error.message }
+  }
+}
+
 export function parseWorkflow(input: string): ParseResult {
   const text = withoutFence(input.replaceAll('\r\n', '\n'))
   if (!text.trim())
@@ -64,11 +92,19 @@ export function parseWorkflow(input: string): ParseResult {
   const error: YAMLError | undefined = document.errors[0]
   if (error)
     return { status: 'invalid', message: error.message.split('\n')[0]!.replace(/ at line \d+, column \d+:?$/, ''), line: error.linePos?.[0].line }
-  const root: unknown = document.toJS()
+  const read = toData(document)
+  if ('problem' in read)
+    return { status: 'invalid', message: read.problem, line: undefined }
+  const root = read.data
   if (root === null || root === undefined)
     return { status: 'commented-out' }
   if (!isMapping(root) || !isMapping(root.jobs))
     return { status: 'not-a-workflow' }
+  const broken = brokenExpression(root)
+  if (broken !== undefined) {
+    const at = text.indexOf(broken)
+    return { status: 'invalid', message: `This expression has a mistake: \`${broken}\``, line: at > 0 ? text.slice(0, at).split('\n').length : undefined }
+  }
   return {
     status: 'ok',
     workflow: {
@@ -140,18 +176,6 @@ function conditionOf(value: unknown, scope: Scope): Truth {
   if (typeof value === 'boolean')
     return value ? 'yes' : 'no'
   return readable(() => evaluateCondition(String(value), scope), 'maybe')
-}
-
-/** Runs a reader on an expression that a person wrote. When the expression has a mistake, the answer is unknown. */
-function readable<T>(read: () => T, unknown: T): T {
-  try {
-    return read()
-  }
-  catch (error) {
-    if (error instanceof SyntaxError)
-      return unknown
-    throw error
-  }
 }
 
 function both(first: Truth, second: Truth): Truth {

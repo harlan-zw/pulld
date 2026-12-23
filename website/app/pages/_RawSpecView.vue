@@ -43,8 +43,10 @@ const installSpec = [
             Review a local change
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Use Node.js 24+, Bubblewrap on Linux or Seatbelt on macOS, and a compatible agent provider.
-            Sandboxed Codex and OpenCode require a local API key. Your provider receives your diff and review context.
+            Use Node.js 24+, Linux with Bubblewrap, and a compatible agent provider. Reviews do not work on a Mac yet. The Claude Code plugin does.
+            Sandboxed Codex and OpenCode require a local API key.
+            From 0.28.1, OpenCode also needs a model: set <code>PULLD_OPENCODE_MODEL</code>, such as <code>openai/gpt-5.5</code>.
+            Your provider receives your diff and review context.
             Pulldemon prints results in the terminal by default.
           </p>
         </section>
@@ -60,10 +62,11 @@ const installSpec = [
 
         <section class="p-5 sm:p-6 space-y-2">
           <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
-            Public E2EE relay, self-host, and two-plane architecture
+            Public relay, encrypted snapshots, self-host, and two-plane architecture
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
             <li>GitHub login generates an X25519 key pair. GitHub Actions needs the PULLD_PUBLIC_KEY variable to encrypt snapshots before upload.</li>
+            <li>Only the snapshot is encrypted. The relay can read the rest of the job: the prompt, log lines, findings and proposed patches, which contain code.</li>
             <li>The review-only setup writes a workflow and sets PULLD_RELAY_URL and PULLD_PUBLIC_KEY via the GitHub CLI.</li>
             <li>Plane 1 (Zero-YAML reviews): Private GitHub App sends webhooks to your Cloudflare Relay (diff inspected on the relay side without snapshot E2EE). Local daemon dials out over WSS with zero open ports and zero workflow YAML per repo.</li>
             <li>Plane 2 (Verified patches and monitors): Reusable GitHub Actions workflows (pulld.yml@v0, monitors.yml@v0) sign in with OIDC (id-token: write), run verify inside Bubblewrap, and keep tool-secrets off your daemon.</li>
@@ -78,7 +81,7 @@ const installSpec = [
             <li>Execution lanes: ~/.config/pulld/profile.yaml splits fast read-only lanes.review from verified lanes.patch with maxConcurrency, maxJobsPerDay, minPriorityWhenDegraded, and optional opt-in craft skills.</li>
             <li>Local web UI: npx pulldemon ui starts a loopback-only dashboard at http://127.0.0.1:4319 with per-run bearer token auth to inspect lanes, agent providers, recent jobs, and pause or resume work.</li>
             <li>Built-in monitors (monitors.yml@v0): ci-review, dependency-updates (with package-release-notes), eval-review, security-audit, plus custom script: monitors with runner-scoped tool-secrets.</li>
-            <li>Laptop wake catch-up: pulld monitors run (or pulld service install --with-catchup) triggers only due workflows safely after wake.</li>
+            <li>Laptop wake catch-up: pulld monitors run triggers only due workflows safely after wake. The service can do this too: install Pulldemon first, then run pulldemon service install --with-catchup.</li>
           </ul>
         </section>
 
@@ -101,7 +104,7 @@ const installSpec = [
             <li>Layer 1: External forks run zero-checkout untrusted mode; base-branch .pulld.yaml and W·C·E verdict gates cannot be weakened by a PR.</li>
             <li>Layer 2: X25519 + AES-256-GCM snapshot E2EE, signed GitHub App webhooks, OIDC (id-token: write), and outbound WSS with zero open ports.</li>
             <li>Layer 3: Daemon profile blocks edits to protectedPaths and strips PULLD_DAEMON_TOKEN before spawning agent providers.</li>
-            <li>Layer 4: Linux systemd --user + per-job bwrap (--unshare-pid --tmpfs "$HOME"), macOS launchd + Seatbelt, or read-only Docker masks ~/.ssh, ~/.config/gh, ~/.config/pulld/e2ee.key, daemon.env, and local repos.</li>
+            <li>Layer 4: Linux systemd --user + per-job bwrap (--unshare-pid --tmpfs "$HOME"), or read-only Docker masks ~/.ssh, ~/.config/gh, ~/.config/pulld/e2ee.key, daemon.env, and local repos.</li>
           </ul>
         </section>
       </div>
