@@ -35,6 +35,7 @@ Check in CI that the committed file matches a fresh build.
 
 After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
 The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
+So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
 
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
