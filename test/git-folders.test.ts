@@ -7,8 +7,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+import { runCli } from '../src/cli.ts'
 import { createAgyDriver, createClaudeDriver, createCodexDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
 import { withExplicitGitFolders } from '../src/git-folders.ts'
+import { runLocalReview } from '../src/local-review.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { prepareJobSandbox } from '../src/sandbox.ts'
 import { buildStrippedSnapshot } from '../src/snapshot.ts'
@@ -84,6 +86,7 @@ describe('files that look like a Git folder', () => {
       job,
       trustTier: 'untrusted',
       round: 1,
+      model: 'provider/model',
       systemPrompt: 'Review.',
       userPrompt: 'Review.',
       signal: AbortSignal.timeout(20_000),
@@ -151,4 +154,40 @@ describe('files that look like a Git folder', () => {
       await sandbox.value.cleanup()
     }
   })
+})
+
+async function bareRepository(): Promise<string> {
+  const dir = await tempDir()
+  const git = (...rest: string[]) => execFileAsync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', ...rest], { cwd: dir })
+  await git('init', '-q', '-b', 'main', 'app')
+  await git('-C', 'app', 'commit', '-q', '--allow-empty', '-m', 'init')
+  await git('clone', '-q', '--bare', 'app', 'app.git')
+  return join(dir, 'app.git')
+}
+
+it.each([[[]], [['--base', 'main']]])('says how to review in a bare repository: review %j', async (args) => {
+  const cwd = await bareRepository()
+  const output: string[] = []
+  const exitCode = await runCli(['review', ...args], { cwd, env: { HOME: cwd }, stdout: text => output.push(text), stderr: text => output.push(text) })
+  expect(exitCode).not.toBe(0)
+  expect(output.join('')).toContain('This is a bare Git repository, so it has no files to review. Create a worktree of your branch, then start the review in that folder.')
+})
+
+it('reviews a pull request from a bare repository, because GitHub has the files', async () => {
+  const asked: string[] = []
+  const result = await runLocalReview({
+    cwd: await bareRepository(),
+    env: {},
+    prNumber: 7,
+    exec: async (command, args) => {
+      if (command === 'git')
+        return { stdout: '', stderr: 'fatal: cannot use bare repository (safe.bareRepository is \'explicit\')', exitCode: 128 }
+      asked.push(args.join(' '))
+      return args[0] === 'repo'
+        ? { stdout: JSON.stringify({ nameWithOwner: 'acme/app', url: 'https://github.com/acme/app' }), stderr: '', exitCode: 0 }
+        : { stdout: '', stderr: 'offline', exitCode: 1 }
+    },
+  })
+  expect(asked.some(call => call.includes('repos/acme/app/pulls/7'))).toBe(true)
+  expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('offline') } })
 })
