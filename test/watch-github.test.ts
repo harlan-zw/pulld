@@ -100,6 +100,13 @@ describe('watching pull requests on GitHub', () => {
     expect(await setup([response]).poll()).toMatchObject({ _tag: 'Err', error })
   })
 
+  it('takes no reset time from a limit that is not used up', async () => {
+    const limited = answer('403 Forbidden', { 'X-Ratelimit-Remaining': '4870', 'X-Ratelimit-Reset': String(Math.floor(Date.now() / 1000) + 3000) }, '{}', 'gh: You have exceeded a secondary rate limit. (HTTP 403)')
+    const result = await setup([limited]).poll()
+    expect(result).toMatchObject({ error: { _tag: 'Capacity' } })
+    expect(result).not.toHaveProperty('error.retryAt')
+  })
+
   it('knows a secondary rate limit that gives no time', async () => {
     const limited = answer('403 Forbidden', { 'X-Ratelimit-Remaining': '4870' }, '{}', 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)')
     expect(await setup([limited]).poll()).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', message: 'GitHub asked for fewer requests.' } })
