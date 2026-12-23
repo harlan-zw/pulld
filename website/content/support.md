@@ -16,7 +16,7 @@ Report a security problem [in private](https://github.com/harlan-zw/pulld/securi
 Each review summary links to Pulldemon once. The key removes our name, our logo and that link.
 Every feature works without a key.
 
-- You pay once. The key has no end date.
+- You pay US$49 once, plus tax where it applies. The key has no end date.
 - The line "Automated review" stays, so that readers know a machine wrote it.
 - It does not pay for your AI provider.
 - It does not add your own name or logo.
@@ -31,7 +31,7 @@ Save the key as `PULLD_LICENSE_KEY` in the place that posts your reviews.
 
 Then post a review. If the link is gone, the key works.
 If the key is damaged, Pulldemon prints a warning and keeps the link. Copy the whole key again.
-Pulldemon checks the key on your machine and contacts no server. Never commit a key.
+Pulldemon checks the key in the place where it runs, and asks no server. Never commit a key.
 
 ## The key did not arrive, or you lost it
 
