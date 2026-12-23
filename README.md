@@ -54,7 +54,7 @@ See [all limits, and what to do when a review fails](https://pulld.dev/docs/limi
 
 ## Where your code goes
 
-You own the code, the machine and the rules. The AI model is still theirs, unless you run your own.
+You own the code, the machine and the rules. The AI model still belongs to its provider, unless you run your own.
 
 When you review from your terminal, your AI provider receives the change. We receive nothing.
 Automatic reviews pass through a relay, which can read the title, the file names and the findings.
