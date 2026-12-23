@@ -1,0 +1,306 @@
+diff --git a/README.md b/README.md
+index 8581392..e2c3284 100644
+--- a/README.md
++++ b/README.md
+@@ -137,7 +137,7 @@
+ line
+ line
+ line
+-line
++line
+ line
+ line
+ line
+@@ -149,6 +149,8 @@
+ line
+ line
+ line
++line
++line
+ line
+ line
+ line
+diff --git a/src/init.ts b/src/init.ts
+index 1ef394d..f542a37 100644
+--- a/src/init.ts
++++ b/src/init.ts
+@@ -242,6 +242,11 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/templates/hooks/dev-team-implementer-guard.js b/templates/hooks/dev-team-implementer-guard.js
+new file mode 100644
+index 0000000..a1423ed
+--- /dev/null
++++ b/templates/hooks/dev-team-implementer-guard.js
+@@ -0,0 +1,120 @@
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++  hasReviewEvidence = files.some((f) => f.includes(sanitizedBranch) && f.endsWith(".json"));
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+diff --git a/templates/settings.json b/templates/settings.json
+index 690bbf4..2c36cb4 100644
+--- a/templates/settings.json
++++ b/templates/settings.json
+@@ -41,6 +41,15 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
++line
++line
+ line
+ line
+ line
+diff --git a/tests/scenarios/node-project.test.js b/tests/scenarios/node-project.test.js
+index 43a0cc4..67f66e8 100644
+--- a/tests/scenarios/node-project.test.js
++++ b/tests/scenarios/node-project.test.js
+@@ -57,7 +57,7 @@
+ line
+ line
+ line
+-line
++line
+ line
+ line
+ line
+diff --git a/tests/unit/hooks.test.js b/tests/unit/hooks.test.js
+index dbd793b..f1f4a65 100644
+--- a/tests/unit/hooks.test.js
++++ b/tests/unit/hooks.test.js
+@@ -2790,3 +2790,104 @@
+ line
+ line
+ line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line
++line

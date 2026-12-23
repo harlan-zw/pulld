@@ -2166,7 +2166,7 @@ describe('createSafeOutputsPublisher', () => {
     // Dismissed finding is absent from overview and inline threads.
     expect(overviewBody).not.toContain('Dismissed blocking alert')
     // Default showControls: true renders 1-click checkboxes under folded follow-ups.
-    expect(overviewBody).toContain(`  - [ ] Fix <!-- pulld:action:fix:${followUpFp} -->`)
+    expect(overviewBody).not.toContain('pulld:action:fix:')
     expect(overviewBody).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${followUpFp} -->`)
     expect(overviewBody).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${followUpFp} -->`)
 
