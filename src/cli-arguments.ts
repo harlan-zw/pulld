@@ -1520,6 +1520,7 @@ export const SERVICE_HELP_TEXT = `pulld service: Manage the local Pulld daemon O
 
 Usage:
   pulld service install [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
+  pulld service login claude|codex
   pulld service status [--json]
   pulld service restart [--dry-run] [--json]
   pulld service logs [--lines N] [--json]

@@ -2453,7 +2453,7 @@ export async function prepareJobSandbox(
       ...(options.loginFile ? { loginFile: options.loginFile, loginIsReadOnly: options.loginIsReadOnly === true } : {}),
       mcpConfigPath,
       mcps,
-      ...(options.closesFiles && !wrapCommand && resolveAgentTrustTier(options.job) === 'untrusted' ? { closesFiles: true } : {}),
+      ...(options.closesFiles && !wrapCommand ? { closesFiles: true } : {}),
       ...(wrapCommand ? { wrapCommand } : {}),
     }
 

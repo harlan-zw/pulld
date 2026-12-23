@@ -4,19 +4,20 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, symlink } from 'node:fs/promises'
+import { chmod, mkdir, symlink } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment, claudeLoginPath, claudeReviewFolders } from '../claude-environment.ts'
 import { checkClaudeAuthentication, renewClaudeLogin } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
+import { hasOwnLogins } from '../service-logins.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
-import { closeOtherFiles } from './start-folder.ts'
+import { closeOtherFiles, homeFolders } from './start-folder.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
@@ -32,6 +33,8 @@ const MAX_STDERR_BYTES = 65_536
 const MAX_SHOWN_ANSWER_CHARS = 8000
 /** How long Claude gets to print what its reviewer found, after we ask it to stop. It needs well under a second. */
 const STOP_ANSWER_MS = 5000
+/** Claude Code renews a login when less than 5 minutes are left, also for us. */
+const RENEWAL_INTERVAL_MS = 2 * 60_000
 
 /** Text of the agent for a person. Keys go first, because a cut can leave a part of one that no pattern knows. */
 const toShownText = (text: string): string => redactSecrets(text).trim().slice(0, MAX_SHOWN_ANSWER_CHARS)
@@ -135,13 +138,23 @@ async function findGuardCommand(
 
 /** Makes the config folder of a review. The next turn of the same job finds it again. */
 async function prepareReviewFolders(ctx: DriverRunContext, login: string): Promise<ReturnType<typeof claudeReviewFolders>> {
-  const folders = claudeReviewFolders(ctx.sandbox.agentConfigDir)
-  await Promise.all(folders.write.map(path => mkdir(path, { recursive: true, mode: 0o700 })))
+  const folders = claudeReviewFolders(ctx.sandbox.agentConfigDir, ctx.trustTier === 'trusted')
+  await Promise.all([folders.home, ...folders.write].map(path => mkdir(path, { recursive: true, mode: 0o700 })))
   await symlink(login, folders.link).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'EEXIST')
       throw error
   })
+  // Else Claude would renew the login here, and the service would keep the old one, which Anthropic then refuses.
+  await chmod(folders.config, 0o500)
   return folders
+}
+
+/** Without this, nobody could delete the folder of the job. */
+async function openReviewFolders(ctx: DriverRunContext): Promise<void> {
+  await chmod(claudeReviewFolders(ctx.sandbox.agentConfigDir).config, 0o700).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT')
+      throw error
+  })
 }
 
 function buildSettingsJson(loginFiles: readonly string[], guardCommand: string | undefined): string {
@@ -262,7 +275,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
   const renewLogin = options.renewLogin ?? renewClaudeLogin
   const checkGuard = options.checkGuard ?? checkPathGuard
 
-  const executeTurn = async (
+  const runTurn = async (
     ctx: DriverRunContext,
     prompt: string,
     resumeSessionId?: string,
@@ -316,7 +329,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     const login = ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv)
     let own: ReturnType<typeof claudeReviewFolders> | undefined
-    if (ctx.sandbox.closesFiles || ctx.sandbox.loginIsReadOnly) {
+    if (ctx.sandbox.closesFiles || ctx.sandbox.loginIsReadOnly || (hasOwnLogins(baseEnv) && !ctx.sandbox.wrapCommand)) {
       // The review can only read the login, so renew one that is too old before it starts.
       await renewLogin({ command: binary, env: baseEnv, signal: ctx.signal })
       if (ctx.signal.aborted)
@@ -329,7 +342,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     const env = withExplicitGitFolders({
       ...toStringEnv(claudeEnvironment(baseEnv)),
-      ...(own ? { HOME: own.home, CLAUDE_CONFIG_DIR: own.config, TMPDIR: own.tmp } : {}),
+      ...(own ? { ...homeFolders(own.home), CLAUDE_CONFIG_DIR: own.config, TMPDIR: own.tmp, CLAUDE_CODE_TMPDIR: own.tmp } : {}),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -350,8 +363,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
-      : own
-        ? { ...closeOtherFiles(ctx, binary, args, env, { login, write: own.write, ...(ctx.sandbox.guardNodePath ? { guardNodePath: ctx.sandbox.guardNodePath } : {}) }), env }
+      : own && ctx.sandbox.closesFiles
+        ? { ...closeOtherFiles(ctx, binary, args, env, { login, write: own.write, work: ctx.trustTier === 'trusted' ? [ctx.sandbox.workspaceDir, own.home, own.tmp] : [], ...(ctx.sandbox.guardNodePath ? { guardNodePath: ctx.sandbox.guardNodePath } : {}) }), env }
         : { command: binary, args, env }
 
     let sessionId: string | undefined = resumeSessionId
@@ -519,6 +532,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           return
         settled = true
         clearTimeout(timeoutTimer)
+        clearInterval(renewalTimer)
         clearTimeout(killTimer)
         clearTimeout(finishTimer)
         ctx.signal.removeEventListener('abort', onAbort)
@@ -561,6 +575,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
       const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
       timeoutTimer.unref()
+      // Claude renews a login only in its last minutes, and this one cannot save it. It takes the one that we renew, through its link.
+      const renewalTimer = own && !ctx.sandbox.wrapCommand
+        ? setInterval(() => void renewLogin({ command: binary, env: baseEnv }), RENEWAL_INTERVAL_MS)
+        : undefined
+      renewalTimer?.unref()
       ctx.signal.addEventListener('abort', onAbort, { once: true })
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -695,6 +714,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...(usage !== undefined ? { usage } : {}),
     }, textDeltas.length ? [...assistantTextParts, hideEncodedTokens(textDeltas.join(''))] : assistantTextParts)
   }
+
+  const executeTurn: typeof runTurn = (ctx, ...rest) => runTurn(ctx, ...rest).finally(() => openReviewFolders(ctx))
 
   return {
     id: 'claude',
