@@ -86,6 +86,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "prepack": "pnpm build",
+    "relay:files": "node scripts/relay-files.ts",
     "check": "pnpm lint && pnpm typecheck && pnpm test:run && pnpm build"
   },
   "dependencies": {

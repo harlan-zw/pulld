@@ -54,9 +54,9 @@ function matchProblems(raised: readonly ReviewFindingProposal[], before: readonl
   const pairs = raised.flatMap(finding => before.flatMap((problem) => {
     if (finding.id !== undefined ? finding.id !== problem.id : !sameWords(problem, finding))
       return []
-    const { answer, line } = readAnswer(problem, checks) ?? {}
+    const { line } = readAnswer(problem, checks) ?? {}
     const far = Math.min(distance(problem, finding), distance({ line }, finding))
-    const fits = finding.id !== undefined || problem.line === undefined || finding.line === undefined || far <= NEARBY_LINES || answer === 'gone' || once(finding)
+    const fits = finding.id !== undefined || problem.line === undefined || finding.line === undefined || far <= NEARBY_LINES || once(finding)
     return fits ? [{ finding, problem, far, fixed: problem.state === 'fixed' ? 1 : 0 }] : []
   }))
   for (const { finding, problem } of pairs.sort((a, b) => a.fixed - b.fixed || (a.far === b.far ? 0 : a.far - b.far))) {
@@ -165,12 +165,6 @@ function asFinding(problem: StoredProblem, line = problem.line): OpenFinding {
 /** What the next review must look at again. */
 export function openProblems(problems: readonly StoredProblem[], dismissed?: ReadonlySet<string>): StoredProblem[] {
   return problems.filter(problem => problem.state !== 'fixed' && !dismissed?.has(problem.id))
-}
-
-/** A new blocker can be one that our comment lost. From now on it has its own id and its own check. */
-export function countLost(lostBlockers: number, before: readonly StoredProblem[], open: readonly OpenFinding[]): number {
-  const known = new Set(before.map(problem => problem.id))
-  return Math.max(0, lostBlockers - open.filter(finding => isBlockingFinding(finding) && !known.has(finding.id)).length)
 }
 
 /** Adds the earlier problems that are still open, so the merge rules see them too. */

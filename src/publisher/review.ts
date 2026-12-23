@@ -3,7 +3,7 @@ import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
 import { readProblemMarker } from '../core/result.ts'
-import { countLost, isUncheckedBlocker, settleProblems } from '../core/settle.ts'
+import { isUncheckedBlocker, settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { checkCommitRangeBinaryStatus, everyGitHubPullRequestFileHasTextPatch, hasAmbiguousZeroLinePullRequestFile, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
@@ -192,7 +192,7 @@ export async function publishPostReview(
     return overviewSearch
 
   const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
-  const { problems: before, threads: ownThreads, lostBlockers: lostBefore } = recallProblems({
+  const { problems: before, threads: ownThreads, lostBlockers } = recallProblems({
     review: readFinishedReview(String(existingOverview?.body ?? '')),
     threads,
     trustOptions,
@@ -212,7 +212,6 @@ export async function publishPostReview(
   const settled = scopedFindings !== undefined ? settle(before, scopedFindings) : undefined
   // A review without a list of findings, from an old release, says nothing about earlier problems.
   const closedProblems = settled?.closed ?? settle(before, []).closed
-  const lostBlockers = countLost(lostBefore, before, settled?.open ?? [])
   const uncheckedBlocker = lostBlockers > 0 || closedProblems.some(isUncheckedBlocker)
 
   const effectiveRepairLineage = options.repairLineage !== undefined
