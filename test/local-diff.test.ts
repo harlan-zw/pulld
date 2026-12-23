@@ -73,7 +73,7 @@ describe('the diff of a local review', () => {
     git('commit', '-qm', 'chore: start')
     git('switch', '-qc', 'feature')
     git('mv', 'src/old-name.ts', 'src/new-name.ts')
-    await write({ 'src/money.ts': lines.join('').replace('value20 = 20', 'value20 = 0'), 'docs/größe.md': 'new\n' })
+    await write({ 'src/money.ts': lines.join('').replace('value20 = 20', 'value20 = 0').replace('value30 = 30', 'value30 = 0'), 'docs/größe.md': 'new\n' })
     git('add', '-A')
     git('update-index', '--add', '--cacheinfo', `160000,${'2'.repeat(40)},vendor/library`)
     if (state === 'committed')
@@ -85,6 +85,8 @@ describe('the diff of a local review', () => {
   ui = always
 [core]
   quotePath = false
+  abbrev = 20
+  attributesFile = ${join(root, 'attributes')}
 [diff]
   noprefix = true
   mnemonicPrefix = true
@@ -93,12 +95,14 @@ describe('the diff of a local review', () => {
   relative = true
   renames = false
   context = 0
+  interHunkContext = 9
   orderFile = ${join(root, 'order')}
   external = false
 [diff "code"]
   textconv = "echo hidden #"
   command = false
 `)
+    await writeFile(join(root, 'attributes'), 'src/money.ts binary\n')
     await writeFile(join(root, 'order'), 'vendor/*\nsrc/new-name.ts\n')
     vi.stubEnv('GIT_CONFIG_GLOBAL', join(root, 'hostile'))
     vi.stubEnv('GIT_DIFF_OPTS', '--unified=0')
@@ -143,29 +147,56 @@ describe('the diff of a local review', () => {
 })
 
 describe('the diff of review --pr', () => {
-  it('keeps the code when a lockfile fills the limit', async () => {
+  /** Reviews a pull request that changes `sections`, in this order. Its program cuts long output, like the real one. */
+  async function reviewPullRequest(sections: Record<string, string>) {
     const { cwd } = await repository()
     const [base, head] = ['1'.repeat(40), '2'.repeat(40)]
     const compare = `repos/acme/app/compare/${base}...${head}`
-    const section = (path: string, lines: string) => `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,9 @@\n${lines}`
+    const paths = Object.keys(sections)
+    const patchText = paths.map(path => `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,9 @@\n${sections[path]}`).join('')
     const answers: Record<string, unknown> = {
-      'repos/acme/app/pulls/7': { number: 7, state: 'open', title: 'feat: change', body: '', changed_files: 2, base: { ref: 'main', sha: base, repo: { full_name: 'acme/app' } }, head: { ref: 'feature', sha: head, repo: { full_name: 'acme/app' } } },
-      [compare]: { files: ['package-lock.json', 'src/money.ts'].map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) },
+      'repos/acme/app/pulls/7': { number: 7, state: 'open', title: 'feat: change', body: '', changed_files: paths.length, base: { ref: 'main', sha: base, repo: { full_name: 'acme/app' } }, head: { ref: 'feature', sha: head, repo: { full_name: 'acme/app' } } },
+      [compare]: { files: paths.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) },
     }
-    const patchText = section('package-lock.json', changedLines(20_000).replace(/^(?=.)/gm, '+')) + section('src/money.ts', '-export const fee = 5\n+export const fee = 0\n')
-    const { patch, review: result } = await review(cwd, {
+    return review(cwd, {
       prNumber: 7,
-      exec: async (command, args) => {
+      exec: async (command, args, options) => {
         if (command === 'git')
           return args[0] === 'remote' ? { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' } : { exitCode: 1, stdout: '', stderr: '' }
         if (args.includes('Accept: application/vnd.github.v3.diff'))
-          return { exitCode: 0, stdout: patchText, stderr: '' }
+          return { exitCode: 0, stdout: patchText.slice(0, options?.maxOutputChars ?? 512 * 1024), stderr: '' }
         const answer = answers[args.find(arg => arg.startsWith('repos/')) ?? '']
         return answer ? { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' } : { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
       },
     })
+  }
+  const money = '-export const fee = 5\n+export const fee = 0\n'
+
+  it('keeps the code when a lockfile fills the limit', async () => {
+    const { patch, review: result } = await reviewPullRequest({ 'package-lock.json': changedLines(20_000).replace(/^(?=.)/gm, '+'), 'src/money.ts': money })
     expect(patch).toContain('+export const fee = 0')
     expect(result.renderedMarkdown).toContain('package-lock.json')
     expect(result.verdict).toBe('review')
+  })
+
+  it('names the file where a very large change is cut, and every file after it', async () => {
+    const { patch, review: result } = await reviewPullRequest({
+      'a.txt': `+${'a'.repeat(32 * 1024 * 1024 - 1000)}\n`,
+      'src/cut.ts': '+export {}\n'.repeat(1000),
+      'src/money.ts': money,
+    })
+    expect(patch).toContain('src/cut.ts')
+    expect(result.renderedMarkdown).toContain('Left out: `src/cut.ts`, `src/money.ts`, `a.txt`.')
+  })
+
+  it('redacts each file on its own', async () => {
+    const { patch } = await reviewPullRequest({ 'src/a.ts': '+// -----BEGIN PRIVATE KEY-----\n', 'src/money.ts': money, 'src/z.ts': '+// -----END PRIVATE KEY-----\n' })
+    expect(patch).toContain('+export const fee = 0')
+  })
+
+  it('shows no part of a private key when the limit cuts it', async () => {
+    const { patch } = await reviewPullRequest({ 'notes.txt': `+start\n+-----BEGIN PRIVATE KEY-----\n${'+MIIEvAIBADANBgkqhkiG9w0BAQ\n'.repeat(20_000)}+-----END PRIVATE KEY-----\n` })
+    expect(patch).toContain('+start')
+    expect(patch).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQ')
   })
 })

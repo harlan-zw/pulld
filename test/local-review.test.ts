@@ -1688,7 +1688,7 @@ describe('local-first pulld review execution and security hardening', () => {
           }
         }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
-          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\n', stderr: '' }
+          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\ndiff --git a/test/utils.test.ts b/test/utils.test.ts\n+expect(n).toBe(1)\n', stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
           return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')

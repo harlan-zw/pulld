@@ -12,6 +12,10 @@ const execFileAsync = promisify(execFile)
 export const GIT_DIFF_NAMES = [
   '-c',
   'core.quotePath=true',
+  '-c',
+  'core.abbrev=auto',
+  '-c',
+  'core.attributesFile=/dev/null',
   'diff',
   '--no-color',
   '--no-ext-diff',
@@ -25,8 +29,8 @@ export const GIT_DIFF_NAMES = [
   '-O/dev/null',
 ] as const
 
-/** Adds the lines around each change. This option also makes Git print a patch, so a list of names must not use it. */
-export const GIT_DIFF_PATCH = [...GIT_DIFF_NAMES, '--unified=3'] as const
+/** Adds the lines around each change. `--unified` also makes Git print a patch, so a list of names must not use it. */
+export const GIT_DIFF_PATCH = [...GIT_DIFF_NAMES, '--unified=3', '--inter-hunk-context=0'] as const
 
 /** `GIT_DIFF_OPTS` wins over the options on the command line. */
 export function gitDiffEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

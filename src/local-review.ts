@@ -53,7 +53,7 @@ import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from 
 import { loadDaemonProfile } from './profile.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { readReviewDiff } from './review-diff.ts'
+import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
   cleanFindingSummary,
   describePartialReview,
@@ -67,6 +67,7 @@ import {
 import { prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { scrubToolText } from './tools.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -1850,7 +1851,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ? '# Diff omitted because credential hunk filtering could not isolate all changed credential files.\n'
     : omittedPaths.length > 0 && sanitizedDiff.trim().length === 0
       ? '# Credential file hunks omitted from review diff for security.\n'
-      : redactSecrets(sanitizedDiff, { privateDetails })
+      : sanitizedDiff
   const safePrTitle = prTitle !== undefined ? redactSecrets(prTitle, { privateDetails }) : undefined
   const safePrBody = prBody !== undefined ? redactSecrets(prBody, { privateDetails }) : undefined
   const safeTargetLabel = redactSecrets(targetLabel, { privateDetails })
@@ -1859,16 +1860,29 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     content: redactSecrets(rule.content, { privateDetails }),
   }))
 
-  // Credentials are gone before this step, so they cannot take the room of the code.
+  // Credential files are gone before this step, so they cannot take the room of the code.
   const generatedFiles = prNumber === undefined && options.exec === undefined && policyBaseSha
     ? await readGeneratedMarks(cwd, policyBaseSha, files.map(file => file.path))
     : []
   const reviewDiff = readReviewDiff(wholeDiffText, MAX_PATCH_CHARS, { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths, generatedFiles })
-  const safeDiffText = reviewDiff.diff
+  // A cut change ends inside its last file, and the files after that point are not in the diff at all.
+  const isCut = diffText.length >= MAX_CHANGE_CHARS
+  const cutFile = isCut ? splitDiffFiles(wholeDiffText).at(-1)?.path : undefined
+  const inDiff = new Set(reviewDiff.files)
+  const omittedFiles = readingOrder([
+    ...files.map(file => file.path).filter(path => path === cutFile || (!inDiff.has(path) && !credentialTouchedPaths.has(path))),
+    ...reviewDiff.omittedFiles,
+  ], path => generatedFiles.includes(path) || isGeneratedPath(path, repoConfig.policy.mergeRisk.ignorePaths))
+  // One file at a time, so that a pattern never reaches the next file. A file that is cut can hold the start of a key.
+  const safeDiffText = splitDiffFiles(reviewDiff.diff)
+    .map(({ path, section }) => (path !== undefined && omittedFiles.includes(path) ? scrubToolText : redactSecrets)(section, { privateDetails }))
+    .join('')
   const builtFilesLine = describeUnreadFiles(reviewDiff.skippedFiles, 'built file')
-  const leftOutLine = reviewDiff.truncated
-    ? describePartialReview({ reason: `The change is over ${MAX_PATCH_CHARS / 1024} KB`, omittedFiles: reviewDiff.omittedFiles })
-    : undefined
+  const leftOutLine = reviewDiff.truncated || isCut
+    ? describePartialReview({ reason: `The change is over ${MAX_PATCH_CHARS / 1024} KB`, omittedFiles })
+    : omittedFiles.length > 0
+      ? describePartialReview({ reason: 'The diff does not contain every changed file', omittedFiles })
+      : undefined
   changeDataIncompleteReason ??= leftOutLine
   if (safeDiffText.length > MAX_DIFF_CHARS)
     changeDataIncompleteReason ??= `Diff exceeds the ${MAX_DIFF_CHARS}-character review limit.`
@@ -1958,7 +1972,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(omittedPaths.length > 0 ? { omittedCredentialFiles: omittedPaths } : {}),
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
-    ...(reviewDiff.omittedFiles.length > 0 ? { diffOmittedFiles: reviewDiff.omittedFiles } : {}),
+    ...(omittedFiles.length > 0 ? { diffOmittedFiles: omittedFiles } : {}),
     ...(reviewDiff.skippedFiles.length > 0 ? { diffSkippedFiles: reviewDiff.skippedFiles } : {}),
   }
 
