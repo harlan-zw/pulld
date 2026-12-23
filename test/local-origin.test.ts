@@ -191,7 +191,7 @@ describe('code that may be someone else\'s', () => {
     const unknown = await repo.check()
     expect(unknown).toMatchObject({ tip: repo.git('rev-parse', 'HEAD') })
 
-    repo.git('config', '--add', 'pulldemon.mine', unknown!.tip)
+    repo.git('config', '--add', 'pulldemon.trust', unknown!.tip)
     expect(await repo.check()).toBeUndefined()
     // A later commit from someone else is not covered by what you said.
     repo.maria('commit', '-q', '--allow-empty', '-m', 'hostile three')
@@ -220,6 +220,18 @@ describe('code that may be someone else\'s', () => {
     expect(await check()).toBeDefined()
   })
 
+  it('shows the first commit on one line, and counts the rest', async () => {
+    const { git, maria, root, check } = await clone()
+    maria('switch', '-q', '-C', 'y', 'main')
+    maria('-c', 'user.name=Maria\u001B[31m Lopez', 'commit', '-q', '--allow-empty', '--author', 'Maria\u001B[31m Lopez <maria@example.com>', '-m', `Fix\u202E the parser ${'and more '.repeat(20)}`)
+    maria('commit', '-q', '--allow-empty', '-m', 'second')
+    git('fetch', '-q', join(root, 'maria'), 'y:y')
+    git('switch', '-q', 'y')
+    const unknown = await check()
+    expect(unknown).toMatchObject({ count: 2, first: expect.stringMatching(/^[0-9a-f]{7} {2}"Fix the parser and more .*…" by "Maria\[31m Lopez"$/) })
+    expect(unknown!.first.length).toBeLessThan(110)
+  })
+
   it('notices a pull request at the end of a range', async () => {
     const { git, check } = await clone()
     git('fetch', '-q', 'origin', '+refs/pull/12/head:refs/remotes/origin/pr/12')
@@ -240,7 +252,7 @@ describe('code that may be someone else\'s', () => {
     const repo = await clone()
     repo.git('remote', 'add', 'upstream', join(repo.root, 'origin'))
     repo.git('fetch', '-q', 'upstream')
-    repo.git('config', '--add', 'pulldemon.mine', 'upstream/main')
+    repo.git('config', '--add', 'pulldemon.trust', 'upstream/main')
     act(repo)
     expect(await repo.check()).toBeDefined()
   })
@@ -248,7 +260,7 @@ describe('code that may be someone else\'s', () => {
   it('does not accept a short commit id, because a tag can have that name', async () => {
     const { git, check } = await clone()
     const short = git('rev-parse', '--short', 'HEAD')
-    git('config', '--add', 'pulldemon.mine', short)
+    git('config', '--add', 'pulldemon.trust', short)
     git('fetch', '-q', 'origin', `refs/pull/12/head:refs/tags/${short}`)
     git('switch', '-q', '--detach', `refs/tags/${short}`)
     expect(await check()).toBeDefined()
@@ -272,7 +284,7 @@ describe('code that may be someone else\'s', () => {
     git('switch', '-q', '-c', 'mine', 'upstream/main')
     git('commit', '-q', '--allow-empty', '-m', 'mine')
     expect(await check()).toMatchObject({ foundOn: 'upstream/main' })
-    git('config', '--add', 'pulldemon.mine', 'upstream/main')
+    git('config', '--add', 'pulldemon.trust', 'upstream/main')
     expect(await check()).toBeUndefined()
   })
 })

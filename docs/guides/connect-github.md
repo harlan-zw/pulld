@@ -4,6 +4,8 @@ Get a review on every pull request, posted by GitHub Actions and written by the 
 
 [Review a local change](../first-review.md) first, so that you know your provider works.
 
+Reviews and the background service do not work on a Mac yet. The [Claude Code plugin](../claude-code-plugin.md) does.
+
 For automatic reviews, use a public repository you own personally.
 Run these commands from its checkout with the same provider settings as your local review.
 For private or organization repositories, [run your own relay](self-host.md).
@@ -39,15 +41,16 @@ PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
 PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
+Install Pulldemon first, so that the service has a fixed copy.
+
 ```bash
-npx pulldemon service install
-npx pulldemon status
+npm install --global pulldemon
+pulldemon service install
+pulldemon status
 ```
 
 Check that the daemon connects to the relay and your provider is ready.
-The service uses `systemd --user` on Linux or `launchd` on macOS.
-On a Mac, it reviews only pull requests from forks. Your own pull requests start an agent with a shell, and macOS lets a shell read secrets from your other programs.
-For your own pull requests, run `npx pulldemon review` or run the daemon with `--sandbox docker`.
+The service uses `systemd --user` on Linux.
 Keep this machine and your provider online for automatic reviews.
 
 ## 3. Preview and apply the workflow

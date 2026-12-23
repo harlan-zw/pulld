@@ -1,6 +1,7 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
-import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protocol.ts'
+import type { DriverRunContext, DriverTurnResult, VerifyFeedback } from '../src/drivers/index.ts'
+import type { DaemonDriverStatus, JobEventPayload, JobSpec, SafeOutputType } from '../src/protocol.ts'
+import type { Result, TaskFailure } from '../src/types.ts'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -1084,20 +1085,66 @@ describe('claude driver', () => {
       expect(aborted.error.message).toContain('cancelled')
   })
 
+  const toolCall = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/rate-limit.ts' } }] } }
+  const inHours = (hours: number) => Math.floor(Date.now() / 1000) + hours * 3600
+  const reviewWithClaude = async (messages: unknown[], options: { stderr?: string, exitCode?: number, allowedOutputs?: SafeOutputType[] } = {}) => {
+    const { spawn } = createMockSpawn([{ exitCode: options.exitCode ?? 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`), ...(options.stderr ? { stderr: options.stderr } : {}) }])
+    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: options.allowedOutputs ?? ['post_review'] }) })
+    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+    return result._tag === 'Err' ? result.error : undefined
+  }
+
   it.each([
-    { feedback: false, expected: 'Capacity' },
-    { feedback: true, expected: 'Permanent' },
-  ])('handles a Claude quota notice after feedback=$feedback', async ({ feedback, expected }) => {
+    { after: 'nothing', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'feedback', allowedOutputs: ['post_review', 'comment'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review'], expected: 'Capacity' },
+    { after: 'a tool call', allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], expected: 'Capacity' },
+    // A job that can write may have changed something. Never start it again.
+    { after: 'a tool call', allowedOutputs: ['post_review', 'propose_patch'], expected: 'Permanent' },
+  ] as const)('reports a Claude limit as $expected after $after with $allowedOutputs', async ({ after, allowedOutputs, expected }) => {
+    const resetsAt = inHours(5)
     const text = 'You have hit your weekly limit'
-    const messages = [
-      ...(feedback ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: inHours(1), rateLimitType: 'five_hour' } },
+      ...(after === 'feedback' ? [{ type: 'assistant', message: { content: [{ type: 'text', text: 'The new branch skips validation.' }] } }] : []),
+      ...(after === 'a tool call' ? [toolCall] : []),
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: 'seven_day' } },
       { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text }] } },
       { type: 'result', is_error: true, result: text, usage: { input_tokens: 12, output_tokens: 0 } },
-    ]
-    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }])
-    const { ctx } = makeContext({ job: makeJob({ allowedOutputs: ['post_review'] }) })
-    const result = await runReviewTurn(createClaudeDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
-    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: expected, usage: { inputTokens: 12 } } })
+    ], { allowedOutputs: [...allowedOutputs] })
+    expect(error).toMatchObject({ _tag: expected, usage: { inputTokens: 12 } })
+    expect(error).toEqual(expected === 'Capacity'
+      ? expect.objectContaining({ limitConfirmed: true, retryAt: new Date(resetsAt * 1000).toISOString() })
+      : expect.not.objectContaining({ limitConfirmed: true }))
+  })
+
+  it.each([
+    ['no time', undefined],
+    ['zero', 0],
+    ['a time that has passed', inHours(-1)],
+    ['milliseconds', inHours(5) * 1000],
+    ['a time after a billing month', inHours(24 * 60)],
+  ])('confirms a limit without a reset time for %s', async (_name, resetsAt) => {
+    const error = await reviewWithClaude([
+      { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } },
+      { type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: 'You have hit your weekly limit' }] } },
+      { type: 'result', is_error: true, result: 'You have hit your weekly limit' },
+    ])
+    expect(error).toMatchObject({ _tag: 'Capacity', limitConfirmed: true })
+    expect(error?.retryAt).toBeUndefined()
+  })
+
+  it.each([
+    ['Node.js runs out of memory', [], 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n', 134],
+    ['the disk is full', [], 'Error: EDQUOT: disk quota exceeded, write\n', 1],
+    ['the budget of the operator is used up', [{ type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
+    ['the network drops beside a file about limits', [{ type: 'result', is_error: true, result: 'API Error: Connection error.' }], 'Error: ENOENT, open /workspace/src/rate-limit.ts\n', 1],
+    ['extra usage carries the review and Claude then crashes', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', overageStatus: 'allowed', isUsingOverage: true } }], 'FATAL ERROR: out of memory\n', 134],
+    ['extra usage carries the review and the budget is then used up', [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', isUsingOverage: true } }, { type: 'result', subtype: 'error_max_budget_usd', is_error: true, errors: ['Reached maximum budget ($1)'] }], '', 1],
+  ])('never confirms a limit when %s', async (_name, messages, stderr, exitCode) => {
+    expect((await reviewWithClaude(messages, { stderr, exitCode }))?.limitConfirmed).toBeUndefined()
+    // After a tool call, only a confirmed limit may start the review again.
+    expect((await reviewWithClaude([toolCall, ...messages], { stderr, exitCode }))?._tag).not.toBe('Capacity')
   })
 
   it('classifies provider content-filter refusals as ContentPolicy without misclassifying network or flag errors', async () => {
@@ -1364,6 +1411,78 @@ describe('a finished review beside other text', () => {
     expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
   })
 
+  // Each fault comes from a real answer.
+  const place = { path: 'src/fee.ts', line: 9 }
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ['empty optional fields', { path: '', line: null, fix: ' ', suggestion: null, scope: '', side: '', tags: [] }, {}],
+    ['a file finding on line 0', { path: 'src/fee.ts', line: 0 }, { path: 'src/fee.ts' }],
+    ['other names for the place', { path: null, filename: 'src/fee.ts', startLine: 9 }, place],
+    ['a side in lower case', { ...place, side: 'left' }, { ...place, side: 'LEFT' }],
+    ['more numbers for the place', { ...place, endLine: 12, column: 3 }, place],
+    ['a scope and a quote that we cannot read', { scope: 'pre-existing', quote: 5 }, {}],
+  ])('keeps a finding with %s, and says nothing', async (_name, fault, shown) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', body: '', findings: [{ ...finding, ...shown }] } } })
+  })
+
+  const words = (length: number) => 'word '.repeat(length / 5).trim()
+  const key = `-----BEGIN PRIVATE KEY-----\nMIIE${'QUJj'.repeat(600)}\n-----END PRIVATE KEY-----`
+  it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
+    ['a long title', { summary: `  ${words(230)}` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long title with an emoji at the limit', { summary: `${words(195)} 👩‍👩‍👧‍👦👩‍👩‍👧‍👦 end` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long proof', { proof: words(2_100) }, { proof: `${words(1_995)}…` }, 'a long proof'],
+    ['a long fix', { fix: words(1_100) }, { fix: `${words(995)}…` }, 'a long fix'],
+    // The scrubber finds a key by its last line, so a cut must come after it.
+    ['a long proof that quotes a key', { proof: `The file holds\n${key}` }, { proof: 'The file holds\n[REDACTED_PRIVATE_KEY]' }, 'a long proof'],
+    ['a fix that is a list', { fix: ['a', 'b'] }, {}, 'a fix'],
+    ['a suggestion that we cannot show', { suggestion: '```ts\nfee()\n```' }, {}, 'a code suggestion'],
+    ['two of these', { proof: words(2_100), suggestion: 5 }, { proof: `${words(1_995)}…` }, 'a long proof and a code suggestion'],
+  ])('tells the reader about %s', async (_name, fault, shown, lost) => {
+    const result = await read(block([{ ...finding, ...fault }]))
+    expect(result).toMatchObject({ _tag: 'Ok', value: { review: { body: `Pulldemon could not show all of this review. It cut or left out ${lost}.` } } })
+    if (result._tag === 'Ok')
+      expect(result.value.review.findings).toEqual([{ ...finding, ...shown }])
+  })
+
+  // Two findings with one title in one file share one thread.
+  it('keeps two long titles apart when they are equal after the cut', async () => {
+    const long = (end: string) => ({ ...finding, summary: `${words(210)} ${end}` })
+    const result = await read(block([long('one'), long('two')]))
+    const titles = result._tag === 'Ok' ? result.value.review.findings!.map(({ summary }) => summary) : []
+    expect(titles).toEqual([`${words(195)}…`, `${words(190)}… (2)`])
+  })
+
+  it('reads a raw tab in a string, and an empty list beside the review', async () => {
+    const quoted = { ...finding, fix: 'Call\tonce.' }
+    const answer = block([quoted])
+    expect(await read(answer.replace('Call\\tonce.', 'Call\tonce.'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+    expect(await read(answer.replace(/\}\n```$/, ',"comments":[]}\n```'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
+  })
+
+  // These faults can change the verdict or hide a second problem, so nobody may guess.
+  it.each<[string, Record<string, unknown>]>([
+    ['an unknown severity', { severity: 'urgent' }],
+    ['a severity that is not text', { severity: 1 }],
+    ['a confidence that is not a number', { confidence: 'high' }],
+    ['no confidence', { confidence: null }],
+    ['a line that is not a number', { ...place, line: '12' }],
+    ['a path outside the repository', { path: '../secret' }],
+    ['a side that we cannot read', { ...place, side: 'old' }],
+    ['no title', { summary: '' }],
+    ['a second path', { ...place, file: 'src/db.ts' }],
+    ['text that we cannot cut safely', { proof: 'x'.repeat(2_100) }],
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }],
+    ['a note with a veto', { note: 'Must be fixed before merging.' }],
+    ['a status', { status: 'CHANGES_REQUESTED' }],
+    ['a second spelling of a known field', { severity: 'low', Severity: 'critical' }],
+    ['a blocking mark', { severity: 'low', blocking: true }],
+    ['a flag that says no', { approved: false }],
+    ['a list of other problems', { related: [{ title: 'Auth is bypassed' }] }],
+    ['an id with a message', { id: 'P0: do not merge' }],
+    ['text in place of a column', { column: 'see src/db.ts:9' }],
+  ])('refuses a finding with %s', async (_name, fault) => {
+    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
+  })
+
   it('refuses a review that was cut off, also after prose with braces', async () => {
     const cutOff = block([finding]).slice(0, -30)
     for (const answer of [cutOff, `Checked \`run({ ctx })\`.\n${cutOff}`])
@@ -1372,6 +1491,18 @@ describe('a finished review beside other text', () => {
 })
 
 describe('codex driver', () => {
+  it.each([
+    ['the usage limit', { message: 'You’ve hit your usage limit. Upgrade to Pro, or try again in 3 hours.' }, '', true],
+    ['a limit code', { message: 'Rate limit reached.', code: 'rate_limit_exceeded' }, '', true],
+    ['a request that is too large', { message: 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', code: 'rate_limit_exceeded' }, '', undefined],
+    ['a network drop beside a file about limits', { message: 'stream disconnected before completion: network error' }, 'ERROR exec_command failed: sed src/rate-limit.ts\n', undefined],
+    ['a full context window', { message: 'Codex ran out of room. The input exceeded the token limit.' }, '', undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, error, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify({ type: 'turn.failed', error })}\n`], stderr }])
+    const result = await createCodexDriver({ spawn }).run(makeContext({}).ctx)
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('points sandbox authentication failures to the configured key instead of host login', async () => {
     const { spawn } = createMockSpawn([{ exitCode: 1, stderr: '401 Unauthorized: invalid_api_key' }])
     const driver = createCodexDriver({ spawn, sandboxed: true, env: { OPENAI_API_KEY: 'fixture-only' } })
@@ -1481,7 +1612,9 @@ describe('codex driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).toEqual([
+    // test/start-folder.test.ts covers the settings.
+    const withoutSettings = (args: string[]): string[] => args.filter((arg, index) => arg !== '-c' && args[index - 1] !== '-c')
+    expect(withoutSettings(untrustedCall.args)).toEqual([
       'exec',
       '-s',
       'read-only',
@@ -1491,14 +1624,15 @@ describe('codex driver', () => {
       '-C',
       '/tmp/ws',
       '--ignore-user-config',
+      '--ignore-rules',
       '-',
     ])
-    expect(untrustedCall.args).not.toContain('-c')
+    expect(untrustedCall.args.join(' ')).not.toContain('mcp')
 
     const resumeResult = await driver.resume(ctx, 'thread-abc', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '-'])
+    expect(withoutSettings(resumeCall.args)).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '-'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const codexMcpDir = await mkdtemp(join(tmpdir(), 'pulld-codex-mcp-'))
@@ -1819,7 +1953,7 @@ describe('agy driver', () => {
       {
         pid: 33001,
         stdoutChunks: [
-          `${JSON.stringify({ event: 'init', conversation_id: 'conv-agy-99', init: { cwd: '/tmp/ws' } })}\n`,
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-agy-99', init: { cwd: '/tmp/ws', agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -1865,6 +1999,7 @@ describe('agy driver', () => {
       {
         pid: 33002,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'result',
             result: { conversation_id: 'conv-agy-99', status: 'SUCCESS', response: VALID_COMMENT_BLOCK },
@@ -1952,7 +2087,7 @@ describe('agy driver', () => {
       const untrustedStat = await stat(untrustedSettingsPath)
       expect(untrustedStat.mode & 0o777).toBe(0o600)
       expect(JSON.parse(await readFile(untrustedSettingsPath, 'utf8'))).toEqual({
-        permissions: { deny: ['mcp(*)'] },
+        permissions: { deny: expect.arrayContaining(['mcp(*)']) },
       })
       const untrustedStdin = JSON.parse(untrustedCall.stdinText.trim()) as { event: string, message: { content: string } }
       expect(untrustedStdin.event).toBe('user')
@@ -2002,7 +2137,7 @@ describe('agy driver', () => {
       {
         pid: 33010,
         stdoutChunks: [
-          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated' })}\n`,
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -2070,6 +2205,7 @@ describe('agy driver', () => {
       {
         pid: 33020,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'result',
             result: { conversation_id: 'conv-missing-status', response: VALID_COMMENT_BLOCK },
@@ -2079,6 +2215,7 @@ describe('agy driver', () => {
       {
         pid: 33021,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -2204,6 +2341,31 @@ describe('agy driver', () => {
 })
 
 describe('opencode driver', () => {
+  // This shape is recorded from OpenCode 2.0.27, against a local server that answers with an error.
+  const providerError = (type: string, status: number, message: string, code: string | number) => ({
+    type: 'error',
+    timestamp: 1798046936073,
+    sessionID: 'ses_d5c0d153effehNdzLAvLWANtR7',
+    error: { type, message, status, response: { body: JSON.stringify({ error: { message, code } }) } },
+  })
+  const usedUp = providerError('provider.quota', 429, 'You have hit your usage limit', 'usage_limit_reached')
+
+  it.each([
+    ['a used-up plan', [usedUp], '', true],
+    ['a request that is too large', [providerError('provider.invalid-request', 429, 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 90000', 'rate_limit_exceeded')], '', undefined],
+    ['too many requests in one minute', [providerError('provider.rate-limit', 429, 'Rate limit reached for requests per min (RPM)', 'rate_limit_exceeded')], '', undefined],
+    ['an account without credits', [providerError('provider.quota', 402, 'Insufficient credits. Add more to continue.', 402)], '', undefined],
+    ['another error after a limit', [usedUp, { type: 'error', message: 'crash' }], '', undefined],
+    ['text that mentions a limit', [{ type: 'error', message: 'usage limit reached' }], '', undefined],
+    ['a message that holds the event', [{ type: 'error', message: JSON.stringify(usedUp) }], '', undefined],
+    ['a log line that holds the event', [{ type: 'error', message: 'crash' }], `${JSON.stringify(usedUp)}\n`, undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, events, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: events.map(event => `${JSON.stringify(event)}\n`), stderr }])
+    const result = await createOpenCodeDriver({ spawn }).run(makeContext({ model: 'openai/gpt-5.5' }).ctx)
+    expect(result._tag).toBe('Err')
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('sets OPENCODE_FILEWATCHER_DISABLE and OPENCODE_CONFIG_CONTENT per trustTier, streams NDJSON, and resumes with --session', async () => {
     const { spawn, calls } = createMockSpawn([
       { stdoutChunks: ['opencode 1.2.3\n'], exitCode: 0 },
@@ -2240,6 +2402,7 @@ describe('opencode driver', () => {
 
     const { ctx, events, pids } = makeContext({
       trustTier: 'untrusted',
+      model: 'openai/gpt-5.5',
       sandbox: {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
@@ -2269,7 +2432,7 @@ describe('opencode driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).toEqual(['run', '--standalone', '--format', 'json'])
+    expect(untrustedCall.args).toEqual(['run', '--standalone', '--format', 'json', '--model', 'openai/gpt-5.5'])
     expect(untrustedCall.options.env?.OPENCODE_FILEWATCHER_DISABLE).toBe('true')
     const untrustedConfig = JSON.parse(untrustedCall.options.env!.OPENCODE_CONFIG_CONTENT!) as {
       instructions: string[]
@@ -2285,7 +2448,7 @@ describe('opencode driver', () => {
     const resumeResult = await driver.resume(ctx, 'oc-sess-7', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['run', '--standalone', '--format', 'json', '--session', 'oc-sess-7'])
+    expect(resumeCall.args).toEqual(['run', '--standalone', '--format', 'json', '--session', 'oc-sess-7', '--model', 'openai/gpt-5.5'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const { ctx: trustedCtx } = makeContext({
@@ -2344,6 +2507,16 @@ describe('opencode driver', () => {
 })
 
 describe('http driver', () => {
+  it.each([
+    ['You exceeded your current quota', true],
+    ['Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 61000.', undefined],
+  ])('confirms a limit for HTTP 429 only when waiting can help: %s', async (message, confirmed) => {
+    const fetch = async () => Response.json({ error: { message } }, { status: 429 })
+    const result = await createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch }).run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('probes unconfigured and Ollama/OpenAI endpoints, runs multi-round chat completions, and classifies errors', async () => {
     const unconfigured = createHttpDriver({ env: {} })
     const unconfiguredProbe = await unconfigured.probe()
@@ -2813,5 +2986,41 @@ describe('driver registry & failover selection', () => {
     const untrustedPrompt = buildDriverSystemPrompt({ ...trustedJob, trustTier: 'untrusted' })
     expect(untrustedPrompt).not.toContain('## Brokered Read-Only Tools')
     expect(untrustedPrompt).not.toContain('sentry-issue')
+  })
+})
+
+describe('a limit for one minute', () => {
+  const gemini = (metric: string, quotaId: string) => ({
+    message: `You exceeded your current quota, please check your plan and billing details. * Quota exceeded for metric: generativelanguage.googleapis.com/${metric}, limit: 250000. Please retry in 41.2s.`,
+    details: [{ violations: [{ quotaId }] }],
+  })
+  const byDriver: [string, (error: { message: string, details?: unknown }) => Promise<Result<DriverTurnResult, TaskFailure>>][] = [
+    ['http', error => createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch: async () => Response.json([{ error }], { status: 429 }) })
+      .run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)],
+    ['opencode', error => createOpenCodeDriver({ spawn: failWith({ type: 'error', error: { type: 'provider.quota', message: error.message, status: 429, response: { body: JSON.stringify([{ error }]) } } }) }).run(makeContext({ model: 'google/gemini-3-pro' }).ctx)],
+    ['codex', error => createCodexDriver({ spawn: failWith({ type: 'turn.failed', error: { message: `unexpected status 429: ${JSON.stringify(error)}`, code: 'rate_limit_exceeded' } }) }).run(makeContext({}).ctx)],
+    ['claude', error => createClaudeDriver({ spawn: failWith({ type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: JSON.stringify(error) }] } }) }).run(makeContext({}).ctx)],
+  ]
+  function failWith(event: unknown) {
+    return createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify(event)}\n`] }]).spawn
+  }
+
+  // A very large change can reach such a limit alone, so a new try can fail in the same way.
+  it.each(byDriver)('never confirms a used-up plan: %s', async (_name, run) => {
+    for (const error of [
+      gemini('generate_content_free_tier_input_token_count', 'GenerateContentInputTokensPerModelPerMinute-FreeTier'),
+      gemini('generate_content_free_tier_requests', 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'),
+      { message: 'This request would exceed your organization\'s rate limit of 30,000 input tokens per minute.' },
+      { message: 'Rate limit reached for gpt-5 on tokens per min (TPM): Limit 30000, Used 1000, Requested 29500.' },
+    ]) {
+      const result = await run(error)
+      expect(result._tag).toBe('Err')
+      expect(result._tag === 'Err' && result.error.limitConfirmed, error.message).toBeFalsy()
+    }
+  })
+
+  it.each(byDriver)('confirms a plan that is used up for the day: %s', async (_name, run) => {
+    const result = await run(gemini('generate_content_free_tier_requests', 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'))
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', limitConfirmed: true } })
   })
 })

@@ -78,7 +78,7 @@
   //   PULLD_BOT_HANDLE: Optional bot mention handle (default "pulld").
   //   PULLD_EXEC_WORKFLOW_FILE: Optional Plane 2 workflow filename (default "pulld-exec.yml").
   //
-  // Optional offline Ed25519 white-label license verification:
+  // Optional offline Ed25519 license verification:
   //   PULLD_LICENSE_KEY: Optional pulld_lic_v1 token applied to Plane 1 review footers.
   //   PULLD_LICENSE_PUBLIC_KEY: Optional Ed25519 SPKI public key PEM override.
   //

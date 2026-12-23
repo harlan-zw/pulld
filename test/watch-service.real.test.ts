@@ -151,6 +151,24 @@ async function startLinuxWorld() {
   return { ...world, expectNothingLeft, home, log, logIn, loginFile, servicePid }
 }
 
+/**
+ * Installs the service on a machine as it comes. A new Ubuntu has no Bubblewrap, and Ubuntu 24.04 blocks it.
+ * Each refusal prints the next command, and this copies it. It returns the last answer.
+ */
+async function installOnNewMachine(pulldemon: (...args: string[]) => Promise<string>, note: (text: string) => void) {
+  for (const step of ['install Bubblewrap', 'turn its rule on', 'watch']) {
+    const answer = await pulldemon('watch', 'acme/app', '--install')
+    const command = /Run this, then try again:\n((?: {2}.*\n)+)/.exec(answer)?.[1]
+    if (!command)
+      return answer
+    note(`${step}:\n${answer}`)
+    expect(answer).toMatch(/^Not installed\. Bubblewrap/)
+    expect(programs()).toBe('')
+    spawnSync('bash', { input: command, encoding: 'utf8' })
+  }
+  return 'Still not installed.'
+}
+
 it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background on Linux, through every stop until it is removed', async () => {
   const { api, commentFor, expectNothingLeft, github, hold, home, log, logIn, loginFile, note, pulldemon, push, reviews, servicePid, until } = await startLinuxWorld()
   const unitFile = join(home, '.config/systemd/user', unit)
@@ -158,7 +176,7 @@ it.skipIf(!enabled || process.platform !== 'linux')('reviews in the background o
   // Without lingering, Linux ends the service at log out. The person hears it, with the command that helps.
   session.open()
   execFileSync('loginctl', ['disable-linger', process.env.USER!])
-  const first = await pulldemon('watch', 'acme/app', '--install')
+  const first = await installOnNewMachine(pulldemon, note)
   note(first)
   expect(first).toContain('Pulldemon now watches acme/app in the background')
   const stayOn = /^ {2}(loginctl enable-linger.*)$/m.exec(first)?.[1]

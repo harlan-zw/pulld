@@ -5,7 +5,8 @@ import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, wr
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { findInstructionOwner, isAgentProgram, isAgentSettingsName } from './agent-files.ts'
+import { comparableName, findInstructionOwner, isAgentProgram, isAgentSettingsName } from './agent-files.ts'
+import { isGitFolder, isGitHeadFile } from './git-folders.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { err, ok } from './types.ts'
 
@@ -30,7 +31,7 @@ const TRUSTED_RULE_SET = new Set<string>(TRUSTED_REPO_RULE_FILES)
  */
 export function isReviewInstructionPath(relativePath: string): boolean {
   const path = toPosixPath(relativePath)
-  return findInstructionOwner(path) !== undefined || TRUSTED_REPO_RULE_FILES.some(name => name.toLowerCase() === path.toLowerCase())
+  return findInstructionOwner(path) !== undefined || TRUSTED_REPO_RULE_FILES.some(name => comparableName(name) === comparableName(path))
 }
 
 const BUILD_ARTIFACT_DIR_NAMES = new Set([
@@ -240,6 +241,12 @@ async function readTrustedGitFile(workspaceDir: string, baseRef: string, repoPat
   }).then(result => Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout), () => null)
 }
 
+/** Lists the root rule files of the base commit. A link holds only the path of another file, so it is not one of them. */
+async function listRootRuleFiles(workspaceDir: string, baseRef: string): Promise<Set<string>> {
+  const listed = await execFileAsync('git', ['ls-tree', '-z', '--full-tree', baseRef, '--', ...TRUSTED_REPO_RULE_FILES], { cwd: workspaceDir }).then(result => result.stdout, () => '')
+  return new Set(listed.split('\0').filter(entry => entry.startsWith('100')).map(entry => entry.slice(entry.indexOf('\t') + 1)))
+}
+
 /** Lists the instruction files of the base commit, except the root rule files that have their own list. */
 async function listNestedInstructionFiles(workspaceDir: string, baseRef: string, maxFileBytes: number): Promise<{ path: string, executable: boolean }[]> {
   const listed = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', baseRef], {
@@ -302,6 +309,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
     const walk = async (currentDir: string): Promise<void> => {
       const entries = await readdir(currentDir, { withFileTypes: true })
       entries.sort((a, b) => a.name.localeCompare(b.name))
+      const gitFolder = isGitFolder(entries.map(entry => entry.name))
 
       for (const entry of entries) {
         const fullPath = join(currentDir, entry.name)
@@ -335,7 +343,9 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
             )
             continue
           }
-          if (BUILD_ARTIFACT_DIR_NAMES.has(lowerName)) {
+          // A folder with the name of a rule file would take the place of the base version.
+          const isRuleFolder = useTrustedBaseRules && isReviewInstructionPath(relPath) && /\.(?:md|ya?ml)$/.test(comparableName(entry.name))
+          if (isRuleFolder || BUILD_ARTIFACT_DIR_NAMES.has(lowerName)) {
             strippedFiles.push(`${relPath}/`)
             continue
           }
@@ -346,7 +356,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         if (!info.isFile())
           continue
 
-        if (isStrippedFileName(entry.name) || isAgentProgram(relPath) || DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(relPath) || info.size > maxFileBytes) {
+        if (isStrippedFileName(entry.name) || isAgentProgram(relPath) || (gitFolder && isGitHeadFile(entry.name)) || DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(relPath) || info.size > maxFileBytes) {
           strippedFiles.push(relPath)
           continue
         }
@@ -369,8 +379,9 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
     await walk(workspaceRoot)
 
     if (baseRef) {
+      const rootRuleFiles = await listRootRuleFiles(workspaceRoot, baseRef)
       for (const rulePath of TRUSTED_REPO_RULE_FILES) {
-        const trustedContent = await readTrustedGitFile(workspaceRoot, baseRef, rulePath)
+        const trustedContent = rootRuleFiles.has(rulePath) ? await readTrustedGitFile(workspaceRoot, baseRef, rulePath) : null
         if (trustedContent !== null) {
           const destPath = join(stagingDir, rulePath)
           await mkdir(dirname(destPath), { recursive: true })

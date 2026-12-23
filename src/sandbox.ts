@@ -31,11 +31,13 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
+import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
+import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
@@ -465,9 +467,17 @@ export interface DetectSandboxBackendOptions {
   requiredBinaries?: readonly string[]
 }
 
+/** macOS keeps this program in one place. */
+const SEATBELT_PROGRAM = '/usr/bin/sandbox-exec'
+
+/** The smallest sandbox. A machine that starts it can start the real one. */
+export const BWRAP_PROBE_ARGS = ['--unshare-pid', '--ro-bind', '/', '/', 'true']
+
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
-    execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
+    // Other programs can call this without the command line, so leave out relative folders here too.
+    const PATH = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter) || '/usr/bin:/bin'
+    execFileSync(command, args, { stdio: 'ignore', timeout: 2000, env: { ...process.env, PATH } })
     return true
   }
   catch {
@@ -498,7 +508,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Bubblewrap runs only on Linux. On macOS, pass --sandbox seatbelt or --sandbox docker.',
       })
     }
-    if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+    if (probe('bwrap', BWRAP_PROBE_ARGS))
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
@@ -513,7 +523,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
       })
     }
-    if (probe('sandbox-exec', seatbeltProbeArgs()))
+    if (probe(SEATBELT_PROGRAM, seatbeltProbeArgs()))
       return ok('seatbelt')
     return err({
       _tag: 'Configuration',
@@ -555,10 +565,10 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   }
 
   // requested === 'auto': prefer a working per-job OS sandbox before outer-sandbox fallback.
-  if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+  if (platform === 'linux' && probe('bwrap', BWRAP_PROBE_ARGS))
     return ok('bwrap')
 
-  if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
+  if (platform === 'darwin' && probe(SEATBELT_PROGRAM, seatbeltProbeArgs()))
     return ok('seatbelt')
 
   if (outerSandbox || unsafeNoSandbox)
@@ -566,7 +576,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
 
   return err({
     _tag: 'Configuration',
-    message: 'No OS sandbox is available. On Linux, install bubblewrap; on macOS, enable sandbox-exec; or pass --sandbox docker. For local testing only, pass --unsafe-no-sandbox.',
+    message: 'No OS sandbox is available. Run "pulldemon doctor" to see why, and how to fix it. You can also pass --sandbox docker.',
   })
 }
 
@@ -1001,11 +1011,9 @@ export function seatbeltTrustTiers(agent: AgentBackend): TrustTier[] {
   }
 }
 
-export const SEATBELT_SHELL_REASON = 'macOS lets an agent with a shell read secrets from your other programs.'
-
 /**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.
- * `kern.proc` stays out, so a job cannot list your other programs.
+ * `kern.proc` stays out, so no single call lists your other programs. A program can still try each process number.
  */
 const SEATBELT_SYSCTLS: readonly string[] = [
   'hw.',
@@ -1027,6 +1035,19 @@ const SEATBELT_SYSCTLS: readonly string[] = [
   'sysctl.proc_cputype',
   'vm.loadavg',
 ]
+
+/**
+ * Homebrew keeps the data and the settings of local databases beside its programs, so those folders are closed.
+ * Its Node.js does not start without the settings and certificates of OpenSSL.
+ */
+function createHomebrewRules(): string[] {
+  return ['/opt/homebrew', '/usr/local'].flatMap(root => [
+    `(deny file-read* (subpath "${root}/var") (subpath "${root}/etc"))`,
+    `(allow file-read* (subpath "${root}/etc/ca-certificates")`,
+    // The folder name holds the version, such as `openssl@4`. Its `private` folder stays closed.
+    `  (regex #"^${root}/etc/openssl@[0-9.]+/(openssl[.]cnf|cert[.]pem|certs(/.*)?)$"))`,
+  ])
+}
 
 /** Not `/dev/tty` or `/dev/ttys*`: those are your own terminals, with everything that you type. */
 const SEATBELT_DEVICE_RULES: readonly string[] = [
@@ -1221,6 +1242,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
 
+  lines.push(...createHomebrewRules())
+
   // Defense-in-depth: keep high-value credential paths explicitly denied after allow rules.
   lines.push('(deny file-read*')
   for (const relPath of SEATBELT_DENIED_HOME_SUBPATHS) {
@@ -1292,7 +1315,7 @@ export function buildSeatbeltCommand(
     ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir), CLAUDE_CODE_TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
-    command: 'sandbox-exec',
+    command: SEATBELT_PROGRAM,
     args: ['-D', `PROGRAM=${linked?.files ?? '/usr/bin/true'}`, '-f', resolve(profilePath), linked?.target ?? command, ...args],
     env: nextEnv,
   }
@@ -1608,7 +1631,7 @@ function buildIsolatedGitEnv(): Record<string, string> {
   clean.GIT_CONFIG_NOSYSTEM = '1'
   clean.GIT_CONFIG_GLOBAL = '/dev/null'
   clean.GIT_TERMINAL_PROMPT = '0'
-  return clean
+  return withExplicitGitFolders(clean)
 }
 
 const GIT_SHA40_RE = /^[0-9a-f]{40}$/i
@@ -1927,6 +1950,7 @@ async function verifyNoEscapingSymlinks(
 
 async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir = ''): Promise<void> {
   const entries = await readdir(currentDir)
+  const gitFolder = isGitFolder(entries)
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
     const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
@@ -1936,7 +1960,7 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir 
     }
     const info = await lstat(entryPath)
     if (!info.isDirectory()) {
-      if (isAgentProgram(relativePath))
+      if (isAgentProgram(relativePath) || (gitFolder && isGitHeadFile(entryName)))
         await rm(entryPath, { force: true })
       continue
     }
@@ -1993,6 +2017,20 @@ async function removeInstructionImports(workspaceDir: string, folder = ''): Prom
         await writeFile(join(workspaceDir, path), plain)
     }
   }
+}
+
+/** Codex reads files with shell commands, so it cannot run without a shell. */
+export function alwaysHasShell(id: AgentBackend): boolean {
+  return id === 'codex'
+}
+
+/**
+ * How far to trust the agent, which is not the same as the change. A review only reads, so its agent gets no shell,
+ * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.
+ */
+export function resolveAgentTrustTier(job: JobSpec): TrustTier {
+  const isReview = job.trigger === 'pr_review' || (job.allowedOutputs.includes('post_review') && !job.allowedOutputs.includes('propose_patch'))
+  return !isReview && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
 }
 
 /** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
@@ -2167,7 +2205,7 @@ export async function prepareJobSandbox(
       message: 'Your own login on a Mac can enter only a Seatbelt sandbox whose agent has no shell.',
     })
   }
-  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(options.job.trustTier)) {
+  if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(resolveAgentTrustTier(options.job))) {
     return err({
       _tag: 'Configuration',
       message: `On a Mac, Pulldemon starts only agents that have no shell in this job, because ${SEATBELT_SHELL_REASON} For this job, pass --sandbox docker.`,
@@ -2182,7 +2220,8 @@ export async function prepareJobSandbox(
 
   const baseTemp = options.baseTempDir ? resolve(options.baseTempDir) : tmpdir()
   await mkdir(baseTemp, { recursive: true })
-  const rootDir = await mkdtemp(join(baseTemp, 'pulld-job-'))
+  // The temporary folder of a Mac is a link. Claude Code names each file by its real place, and the path guard compares names.
+  const rootDir = await realpath(await mkdtemp(join(baseTemp, 'pulld-job-')))
   const workspaceDir = join(rootDir, 'workspace')
   const agentConfigDir = join(rootDir, 'agent-config')
   const sessionDir = join(rootDir, 'session')
@@ -2341,7 +2380,7 @@ export async function prepareJobSandbox(
     await chmod(guardScriptPath, 0o755)
 
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`
-    const mcps = resolveRepoMcps(options.profile, repoFullName, options.job.trustTier, laneProfile.allowMcps)
+    const mcps = resolveRepoMcps(options.profile, repoFullName, resolveAgentTrustTier(options.job), laneProfile.allowMcps)
     const mcpConfigPath = join(agentConfigDir, 'mcp.json')
     await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
     await chmod(mcpConfigPath, 0o600)
@@ -2368,7 +2407,7 @@ export async function prepareJobSandbox(
       await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
       const seatbeltProfilePath = join(agentConfigDir, 'seatbelt.sb')
       const hostStringEnv: Record<string, string> = {}
-      for (const [k, v] of Object.entries(process.env)) {
+      for (const [k, v] of Object.entries(options.hostEnv ?? process.env)) {
         if (v !== undefined)
           hostStringEnv[k] = v
       }
@@ -2379,8 +2418,8 @@ export async function prepareJobSandbox(
         tmpDir: jobTmpDir,
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
-        ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
         keychainLogin: options.macLogin === 'keychain',
+        ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
         env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })

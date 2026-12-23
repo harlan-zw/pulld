@@ -53,7 +53,8 @@ export interface ReviewComment {
   headSha: string
   /** The branch that the review compared with. */
   baseRef: string
-  body: string
+  /** Makes the new text. It gets the text that is there now, because a review can depend on the one before it. */
+  body: (current: string | undefined) => string
 }
 
 export interface PublishedReviewComment {
@@ -94,11 +95,8 @@ export async function publishReviewComment(input: ReviewComment): Promise<Result
   }
 
   const marker = formatCliReviewMarker(prNumber)
-  const overviewMarker = formatOverviewMarker(prNumber)
-  const review = input.body.trimStart()
-  const body = `${marker}\n${(review.startsWith(overviewMarker) ? review.slice(overviewMarker.length) : review).trimStart()}`
   let pullRequestId: string | undefined
-  let commentId: string | undefined
+  let current: { id: string, body: string } | undefined
   let before: string | null = null
   do {
     const answer = await graphql(PULL_REQUEST_QUERY, { owner, name, number: prNumber, before })
@@ -121,29 +119,31 @@ export async function publishReviewComment(input: ReviewComment): Promise<Result
       .filter(comment => comment.viewerDidAuthor === true && comment.isMinimized !== true)
       .map(comment => comment.id)
       .reverse()
-    for (let index = 0; index < mine.length && commentId === undefined; index += BODIES_PER_CALL) {
+    for (let index = 0; index < mine.length && current === undefined; index += BODIES_PER_CALL) {
       const ids = mine.slice(index, index + BODIES_PER_CALL)
       const bodies = await graphql(BODIES_QUERY, { ids })
       if (bodies._tag === 'Err')
         return bodies
-      const ours = new Set(nodeList(bodies.value.nodes)
-        .filter(comment => typeof comment.body === 'string' && comment.body.trimStart().startsWith(marker))
-        .map(comment => comment.id))
-      commentId = ids.find((id): id is string => ours.has(id))
+      const ours = nodeList(bodies.value.nodes).flatMap(({ id, body }) =>
+        typeof id === 'string' && typeof body === 'string' && body.trimStart().startsWith(marker) ? [{ id, body }] : [])
+      current = ids.flatMap(id => ours.filter(comment => comment.id === id))[0]
     }
     const page = githubObject(comments?.pageInfo)
-    before = commentId === undefined && page?.hasPreviousPage === true && typeof page.startCursor === 'string' ? page.startCursor : null
+    before = current === undefined && page?.hasPreviousPage === true && typeof page.startCursor === 'string' ? page.startCursor : null
   } while (before !== null)
 
-  const written = commentId === undefined
+  const overviewMarker = formatOverviewMarker(prNumber)
+  const review = input.body(current?.body).trimStart()
+  const body = `${marker}\n${(review.startsWith(overviewMarker) ? review.slice(overviewMarker.length) : review).trimStart()}`
+  const written = current === undefined
     ? await graphql(CREATE_MUTATION, { id: pullRequestId, body })
-    : await graphql(UPDATE_MUTATION, { id: commentId, body })
+    : await graphql(UPDATE_MUTATION, { id: current.id, body })
   if (written._tag === 'Err')
     return written
-  const comment = commentId === undefined
+  const comment = current === undefined
     ? githubObject(githubObject(githubObject(written.value.addComment)?.commentEdge)?.node)
     : githubObject(githubObject(written.value.updateIssueComment)?.issueComment)
   return typeof comment?.url === 'string'
-    ? ok({ url: comment.url, action: commentId === undefined ? 'created' : 'updated' })
+    ? ok({ url: comment.url, action: current === undefined ? 'created' : 'updated' })
     : err({ _tag: 'Transient', message: 'GitHub did not confirm the comment.' })
 }

@@ -70,6 +70,8 @@ export interface DriverRunContext {
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void
+  /** Set by a route that reads the mark of a partial review. Others refuse a review that we cannot read in full. */
+  allowPartialReview?: boolean
 }
 
 export interface DriverTurnResult {
@@ -98,6 +100,8 @@ export interface AgentDriver {
   readonly id: ConcreteAgentBackend
   probe: (signal?: AbortSignal) => Promise<DaemonDriverStatus>
   run: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
+  /** The provider's own code review, when it has one. It ignores our prompts and returns one `post_review`. */
+  review?: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
   resume: (
     ctx: DriverRunContext,
     sessionId: string,

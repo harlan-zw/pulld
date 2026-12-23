@@ -1,8 +1,8 @@
 # Choose whose changes you review
 
-Your Claude login and your API keys review your own changes. A local model reviews any change.
+Your Claude login, your ChatGPT login and your API keys review your own changes. A local model reviews any change.
 
-| Whose change | Claude login | API key | Local model |
+| Whose change | Claude or ChatGPT login | API key | Local model |
 | --- | --- | --- | --- |
 | Your own edits, or a pull request you opened from a branch of the same repository | Yes | Yes | Yes |
 | A pull request from an account in your `mine` list | Yes | Yes | Yes |
@@ -40,12 +40,13 @@ A commit counts as yours in these cases:
 
 Your main remote is `origin`, or the only remote that you have.
 Everything else counts as a fork, such as a pull request that you fetched or a branch from another remote.
-Pulldemon then names the commit. If the work is all yours, run the command that it prints.
-Git can lose the history of a commit, for example when you pick it onto another branch. The same command fixes that.
+Pulldemon then names the commit, and prints one command that trusts the code up to now.
+Run it when you work with a colleague and have read their commits. A later commit from someone else asks again.
+Git can also lose track of your own commit, for example when you pick it onto another branch. The same command fixes that.
 If you start your branches from another remote, such as `upstream/main`, trust that branch once:
 
 ```bash
-git config --add pulldemon.mine upstream/main
+git config --add pulldemon.trust upstream/main
 ```
 
 If you clone a stranger's repository, its branches are on your main remote, so they count as yours.

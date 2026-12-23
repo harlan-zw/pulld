@@ -56,6 +56,7 @@ import {
   formatRepairLineageMarker,
 } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
+import { diffResponse } from './fixtures/diff.ts'
 
 const tempDirs: string[] = []
 
@@ -989,6 +990,9 @@ describe('structured post_review classification in observe mode', () => {
         lastJobId = String(submittedJob.id ?? '')
         return new Response(JSON.stringify({ id: lastJobId }), { status: 201 })
       }
+      const diff = diffResponse(url, init, 'src/helper.ts', 'test/helper.test.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/19/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2 },
@@ -1244,6 +1248,9 @@ describe('structured post_review classification in observe mode', () => {
             head: { ref: 'feat/enforce', sha: options.liveHeadShaOverride ?? headSha, repo: { full_name: 'harlan-zw/pulld' } },
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
+        const diff = diffResponse(url, init, ...(options.files ?? []).map(file => file.filename))
+        if (diff)
+          return diff
         if (url.includes('/pulls/29/files')) {
           if (options.files === null)
             return new Response('Internal Server Error', { status: 500 })
@@ -2246,6 +2253,9 @@ describe('structured post_review classification in observe mode', () => {
           head: { ref: 'feat/auto', sha: autoVerifyHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src.txt')
+      if (diff)
+        return diff
       if (url.includes('/pulls/33/files')) {
         return new Response(JSON.stringify([
           { filename: 'src.txt', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-hello\n+world' },
@@ -2410,6 +2420,9 @@ describe('structured post_review classification in observe mode', () => {
             head: { ref: 'feat/fork', sha: forkHeadSha, repo: { full_name: 'external/pulld' } },
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
+        const diff = diffResponse(url, init, 'packages/billing/charge.ts', 'a/secret.ts')
+        if (diff)
+          return diff
         if (url.includes('/pulls/44/files')) {
           return new Response(JSON.stringify([
             { filename: 'packages/billing/charge.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -2571,6 +2584,9 @@ describe('structured post_review classification in observe mode', () => {
           head: { ref: 'feat/non-default', sha: isoHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/util.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/45/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -2670,6 +2686,9 @@ describe('structured post_review classification in observe mode', () => {
           head: { ref: 'feat/auto', sha: autoHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'README.md')
+      if (diff)
+        return diff
       if (url.includes('/pulls/46/files')) {
         return new Response(JSON.stringify([
           { filename: 'README.md', status: 'modified', additions: 2, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -2755,6 +2774,9 @@ describe('structured post_review classification in observe mode', () => {
           head: { ref: 'feat/race', sha: autoHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'README.md')
+      if (diff)
+        return diff
       if (url.includes('/pulls/47/files')) {
         return new Response(JSON.stringify([
           { filename: 'README.md', status: 'modified', additions: 2, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -2852,6 +2874,9 @@ describe('structured post_review classification in observe mode', () => {
           head: { ref: 'feat/locked', sha: repairHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'packages/locked/file.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/48/files')) {
         return new Response(JSON.stringify([
           { filename: 'packages/locked/file.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -2962,6 +2987,9 @@ describe('structured post_review classification in observe mode', () => {
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       // Original PR only touches src/ok.ts (NOT packages/vault/**).
+      const diff = diffResponse(url, init, 'src/ok.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/49/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/ok.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -3069,7 +3097,8 @@ describe('structured post_review classification in observe mode', () => {
     expect(publishProtectedRes._tag).toBe('Err')
     if (publishProtectedRes._tag === 'Err')
       expect(publishProtectedRes.error.message).toContain('packages/vault/secret.ts')
-  })
+    // This runs many whole reviews in a row, and the Mac runner needs more than 15 seconds for them on a busy day.
+  }, 60_000)
 })
 
 describe('incomplete required security pass fails closed', () => {
@@ -3089,6 +3118,9 @@ describe('incomplete required security pass fails closed', () => {
         lastJobId = body.id
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
       }
+      const diff = diffResponse(url, init, 'src/auth/session.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/7/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/auth/session.ts', status: 'modified', additions: 15, deletions: 2 },
@@ -3214,8 +3246,8 @@ describe('incomplete required security pass fails closed', () => {
     ['daemon_offline', 'No daemon is online', 'security'],
     ['daemon_busy', 'The daemon is busy', 'security'],
     ['deferred', 'The daemon deferred the security pass', 'security'],
-    ['provider_capacity', 'The agent provider reached its usage limit', 'security'],
-    ['provider_capacity', 'The agent provider reached its usage limit', 'primary'],
+    ['provider_capacity', 'An earlier review found a problem.', 'security'],
+    ['provider_capacity', 'An earlier review found a problem.', 'primary'],
     ['daemon_offline', 'no daemon online', 'comment'],
   ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
     const primary = pass === 'primary'
@@ -3255,6 +3287,9 @@ describe('incomplete required security pass fails closed', () => {
           head: { ref: 'feat/token', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/auth/token.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/8/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/auth/token.ts', status: 'modified', additions: 15, deletions: 2 },
@@ -3330,7 +3365,7 @@ describe('incomplete required security pass fails closed', () => {
           }
           emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
           if (reason === 'provider_capacity' && (primary || currentJobNumber === 2)) {
-            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', message: 'Unavailable' })
+            emit(2, { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true, message: 'Unavailable' })
             return
           }
           if (currentJobNumber === 1) {
@@ -3381,14 +3416,17 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeAttempted).toBe(false)
     expect(threadResolveAttempted).toBe(false)
     const finalStatusComment = patchedComments.at(-1) ?? ''
-    const title = primary ? 'Review incomplete' : 'Security pass incomplete'
+    const title = primary ? 'Changes needed' : 'Security pass incomplete'
     if (res._tag === 'Ok')
       expect(res.value.followUpUsage?.security?.blockingOutcome).toBe(primary ? undefined : 'incomplete')
     if (primary) {
-      expect(finalStatusComment).toContain(title)
+      // The earlier review comes back, with its finding, the commit it read and a note.
+      expect(finalStatusComment).toContain('🟠 **Blocked** · 1 issue to fix before merge')
+      expect(finalStatusComment).toContain('Auth check bypassed on refresh token')
+      expect(finalStatusComment).toContain('pulld:reviewed-sha:1111111')
     }
     else {
-      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish: ')
+      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish')
       expect(finalStatusComment).toContain('Previous blocker · Auth check bypassed on refresh token')
       expect(finalStatusComment).toContain('An earlier review blocked this pull request. This review does not clear it.')
       expect(finalStatusComment).toContain('<sub>Previous: Blocked · 1 issue to fix before merge · V80</sub>')
@@ -3405,7 +3443,7 @@ describe('incomplete required security pass fails closed', () => {
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
     expect(finalStatusComment).toContain(message)
-    if (reason === 'partial_review')
+    if (reason === 'partial_review' || primary)
       expect(finalStatusComment).not.toContain('pulld:retry:')
     else
       expect(finalStatusComment).toContain(`<!-- pulld:retry:v1:${reason}:abcdef1234567890abcdef1234567890abcdef12:${baseSha}:main -->`)
@@ -3452,6 +3490,9 @@ describe('incomplete required security pass fails closed', () => {
         }
         return new Response(JSON.stringify({ message: 'Internal Server Error' }), { status: 500, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/auth/token.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/8/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/auth/token.ts', status: 'modified', additions: 15, deletions: 2 },
@@ -3641,6 +3682,9 @@ describe('incomplete required security pass fails closed', () => {
           head: { ref: 'feat/auth', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/auth/verify.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/9/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/auth/verify.ts', status: 'modified', additions: 15, deletions: 2 },
@@ -3799,6 +3843,9 @@ describe('incomplete required security pass fails closed', () => {
           head: { ref: 'feat/veto', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/auth/veto.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/10/files'))
         return new Response(JSON.stringify([{ filename: 'src/auth/veto.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'GET' && url.includes('/issues/10/comments'))
@@ -3893,6 +3940,9 @@ describe('incomplete required security pass fails closed', () => {
           head: { ref: 'feat/multi', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/auth/multi.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/11/files'))
         return new Response(JSON.stringify([{ filename: 'src/auth/multi.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'GET' && url.includes('/issues/11/comments'))
@@ -3988,6 +4038,9 @@ describe('incomplete required security pass fails closed', () => {
           head: { ref: 'feat/signoff', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/auth/signoff.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/12/files'))
         return new Response(JSON.stringify([{ filename: 'src/auth/signoff.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'GET' && url.includes('/issues/12/comments'))
@@ -4069,6 +4122,9 @@ describe('incomplete required security pass fails closed', () => {
           head: { ref: 'feat/format', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/utils/format.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/13/files'))
         return new Response(JSON.stringify([{ filename: 'src/utils/format.ts', status: 'modified', additions: 5, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'GET' && url.includes('/issues/13/comments'))
@@ -4133,6 +4189,9 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
           head: { sha: reviewedHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'docs/guide.md')
+      if (diff)
+        return diff
       if (url.includes('/pulls/20/files')) {
         return new Response(JSON.stringify([
           { filename: 'docs/guide.md', status: 'modified', additions: 4, deletions: 1 },
@@ -4190,6 +4249,9 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
         jobCount += 1
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
       }
+      const diff = diffResponse(url, init, 'src/utils/format.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/21/files'))
         return new Response(JSON.stringify([{ filename: 'src/utils/format.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'GET' && url.includes('/issues/21/comments'))
@@ -4531,6 +4593,9 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
           base: { ref: 'main', sha: 'base1111' },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      const diff = diffResponse(url, init, 'src/util.ts')
+      if (diff)
+        return diff
       if (url.includes('/pulls/44/files')) {
         return new Response(JSON.stringify([
           { filename: 'src/util.ts', status: 'modified', additions: 2, deletions: 1 },

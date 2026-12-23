@@ -11,6 +11,7 @@ import { publishReviewComment } from '../pull-request-comment.ts'
 import { readPullRequestChange, readTrustedPerson } from '../trust-facts.ts'
 import { decideProviderAccess } from '../trust.ts'
 import { err, ok } from '../types.ts'
+import { explainNotReadyBriefly } from './setup.ts'
 
 /** Asks the trust gate whose pull request it is. The review asks the gate again before it uses a login. */
 export function createOwnerReader({ profile, profilePath, readAccountId }: {
@@ -47,16 +48,19 @@ export function createOwnerReader({ profile, profilePath, readAccountId }: {
 /** Reasons that say nothing about the change. Right after a push, the checks of the repository still run. */
 const CHECKS_STILL_RUN = new Set(['CI pending', 'CI unverified'])
 
-function readResult({ verdict, blockingCount, riskFlag, context }: LocalReviewResult): ReviewResult {
+function readResult({ verdict, blockingCount, riskFlag, context, partial, reading }: LocalReviewResult): ReviewResult {
   if (verdict === 'blocked')
     return { _tag: 'Problems', count: Math.max(1, blockingCount) }
   if (verdict === 'dismiss')
     return { _tag: 'Look', reason: 'The review says that this change should not merge.' }
   if (context === 'diff_only')
     return { _tag: 'Partial', reason: 'It could read only the diff, not the whole files.' }
-  if (!riskFlag || CHECKS_STILL_RUN.has(riskFlag.label))
-    return { _tag: 'Clear' }
-  return { _tag: riskFlag.label.includes('incomplete') ? 'Partial' : 'Look', reason: riskFlag.reason ?? `${riskFlag.label}.` }
+  if (partial)
+    return { _tag: 'Partial', reason: partial.reason }
+  const waitsForChecks = !riskFlag || CHECKS_STILL_RUN.has(riskFlag.label)
+  if (reading?.inPart || riskFlag?.label.includes('incomplete'))
+    return { _tag: 'Partial', reason: (waitsForChecks ? undefined : riskFlag?.reason) ?? 'It could not read the whole change.' }
+  return waitsForChecks ? { _tag: 'Clear' } : { _tag: 'Look', reason: riskFlag!.reason ?? `${riskFlag!.label}.` }
 }
 
 /** Messages for a person at a terminal use several lines. The log and `status` have room for one. */
@@ -78,7 +82,7 @@ export function createReviewSteps({ cwd, exec, checkReady, runReview = runLocalR
     review: async ({ url, signal, baseRef }) => {
       const ready = await checkReady()
       if (ready._tag === 'Err')
-        return err({ _tag: 'Authorization', message: `${ready.error.detail} ${ready.error.remedy}`, beforeStart: true })
+        return err({ _tag: 'Authorization', message: explainNotReadyBriefly(ready.error), beforeStart: true })
       const answer = await runReview({ target: url, post: false, unattended: true, signal, env: ready.value.env, cwd })
       if (answer._tag === 'Err')
         return err(toOneLine(answer.error))
@@ -91,7 +95,7 @@ export function createReviewSteps({ cwd, exec, checkReady, runReview = runLocalR
         : err({ _tag: 'Permanent', message: 'The review did not say which commit it read.' })
     },
     post: async ({ repository, number, baseRef }, { headSha, body }) => {
-      const posted = await publish({ exec, cwd, repository, prNumber: number, headSha, baseRef, body })
+      const posted = await publish({ exec, cwd, repository, prNumber: number, headSha, baseRef, body: () => body })
       return posted._tag === 'Ok' ? ok({ url: posted.value.url }) : posted
     },
   }

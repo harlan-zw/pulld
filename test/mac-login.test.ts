@@ -1,23 +1,33 @@
 import type { JobSpec } from '../src/protocol.ts'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runDoctor, runLocalReview } from '../src/index.ts'
+import { checkMacLogin } from '../src/mac-login.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { buildSeatbeltCommand, buildSeatbeltProfile, prepareJobSandbox } from '../src/sandbox.ts'
+import { useStandInSeatbelt } from './fixtures/stand-in-seatbelt.ts'
 
 const dirs: string[] = []
+let restoreSeatbelt = (): void => {}
 afterEach(async () => {
+  restoreSeatbelt()
   vi.unstubAllEnvs()
   for (const dir of dirs.splice(0))
     await rm(dir, { recursive: true, force: true })
 })
 
-const review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'checked', comments: [], findings: [] }
-const answer = JSON.stringify({ type: 'result', is_error: false, result: `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [review] })}\n\`\`\`` })
+/** What Claude Code's own review prints: its reviewer reads the patch and finds nothing. */
+const answer = [
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-5', content: [{ type: 'tool_use', id: 'look_1', name: 'Read', input: { file_path: '.pulld-diff.patch' } }] } },
+  { type: 'user', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'tool_result', tool_use_id: 'look_1', content: 'diff --git a/app.ts b/app.ts' }] } },
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-5', content: [{ type: 'text', text: '[]' }] } },
+  { type: 'result', subtype: 'success', is_error: false, result: 'Code review found no issues.' },
+].map(event => JSON.stringify(event)).join('\n')
 
 /** Runs the program without a sandbox, and tells it that it is inside one. */
 const FAKE_SEATBELT = '#!/bin/sh\nshift 4\nSANDBOXED=1 exec "$@"\n'
@@ -33,38 +43,41 @@ state=$(cat "$folder/$place")
 if [ "$1" = auth ]; then
   echo "$place auth" >> "$folder/calls"
   [ "$state" = silent ] && { echo 'Something broke'; exit 1; }
-  [ "$state" = yes ] || [ "$state" = expired ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"loggedIn":true}'; exit 0; }
+  [ "$state" = yes ] || [ "$state" = expired ] || [ "$state" = endless ] || [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && { echo '{"loggedIn":true}'; exit 0; }
   echo '{"loggedIn":false}'; exit 1
 fi
-input=$(cat)
+if [ "$1" = --help ]; then cat "$folder/help"; exit 0; fi
 if [ "$place" = outside ]; then
-  echo "outside $input" >> "$folder/calls"
+  echo "outside $(cat)" >> "$folder/calls"
   echo yes > "$folder/inside"
   exit 0
 fi
+read -r request
 echo "inside review token=$CLAUDE_CODE_OAUTH_TOKEN settings=\${CLAUDE_CONFIG_DIR##*/}" >> "$folder/calls"
+[ "$state" = endless ] && { echo $$ > "$folder/pid"; sleep 300; }
 [ "$state" = expired ] && { echo 'OAuth token has expired (401)' >&2; exit 1; }
 cat <<'ANSWER'
 ${answer}
 ANSWER
 `
 
-type State = 'yes' | 'no' | 'silent' | 'expired'
+type State = 'yes' | 'no' | 'silent' | 'expired' | 'endless'
 
-async function onMac(options: { inside?: State, outside?: State, token?: string, keychain?: 'locked' | 'open' | 'unknown' } = {}) {
+async function onMac(options: { inside?: State, outside?: State, token?: string } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'pulld-mac-login-'))
   dirs.push(home)
   const bin = join(home, 'bin')
   const cwd = join(home, 'app')
   await mkdir(bin)
   await mkdir(cwd)
-  await writeFile(join(bin, 'sandbox-exec'), FAKE_SEATBELT, { mode: 0o755 })
+  // Beside `bin`, so that nothing finds it through PATH.
+  const seatbelt = join(home, 'stand-in-seatbelt')
+  await writeFile(seatbelt, FAKE_SEATBELT, { mode: 0o755 })
+  restoreSeatbelt = useStandInSeatbelt(seatbelt)
   await writeFile(join(bin, 'claude'), FAKE_CLAUDE, { mode: 0o755 })
-  // 1 means open, 2 means that it may be read once it is open. macOS answers this without a password window.
-  const status = { locked: 'echo 0 2', open: 'echo 0 3', unknown: 'exit 1' }[options.keychain ?? 'open']
-  await writeFile(join(bin, 'osascript'), `#!/bin/sh\n${status}\n`, { mode: 0o755 })
   await writeFile(join(bin, 'inside'), options.inside ?? 'yes')
   await writeFile(join(bin, 'outside'), options.outside ?? 'yes')
+  await writeFile(join(bin, 'help'), '--forward-subagent-text --include-hook-events')
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
   git('init', '-q', '-b', 'main')
   await writeFile(join(cwd, 'app.ts'), 'export const a = 1\n')
@@ -82,7 +95,7 @@ async function onMac(options: { inside?: State, outside?: State, token?: string,
     return { result, calls: (await readFile(join(bin, 'calls'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean) }
   }
   const doctor = () => runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-  return { start, doctor }
+  return { start, doctor, bin, cwd, env, seatbelt }
 }
 
 describe('your own Claude login on a Mac', () => {
@@ -116,7 +129,7 @@ describe('your own Claude login on a Mac', () => {
 
   it.each<[string, { inside: State, outside: State }, string, string]>([
     ['no login anywhere', { inside: 'no', outside: 'no' }, 'Claude Code found no login that it can open on this Mac.', 'claude auth login'],
-    ['a login that the sandbox cannot open', { inside: 'no', outside: 'yes' }, 'Claude Code can use your login, but not inside the sandbox.', 'claude setup-token'],
+    ['a login that the sandbox cannot open', { inside: 'no', outside: 'yes' }, 'Claude Code cannot open your login inside the sandbox. Set CLAUDE_CODE_OAUTH_TOKEN to the token that the next command makes.', 'claude setup-token'],
     ['an answer that makes no sense', { inside: 'silent', outside: 'yes' }, 'Pulldemon could not check your Claude login.', 'claude auth status'],
   ])('explains %s, and never says that you are signed out', async (_name, state, detail, command) => {
     const { start, doctor } = await onMac(state)
@@ -128,33 +141,64 @@ describe('your own Claude login on a Mac', () => {
     expect(JSON.stringify([result, report])).not.toMatch(/not signed in|signed out/)
   })
 
-  it('says that the Keychain is locked, and never makes macOS ask for a password', async () => {
-    const { start, doctor } = await onMac({ keychain: 'locked' })
+  it('says that Claude Code is too old for its own review, before a review starts', async () => {
+    const { start, doctor, bin } = await onMac()
+    await writeFile(join(bin, 'help'), '--print')
     const { result, calls } = await start()
-    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Keychain is locked[\s\S]*\n {2}security unlock-keychain\n/) } })
-    const report = await doctor()
-    expect(report.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Keychain is locked, so Claude Code cannot open your login.', remedy: expect.stringContaining('Unlock this Mac') })
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Claude Code is too old for this review\.[\s\S]*\n {2}claude update\n/) } })
+    expect(calls).toEqual(['inside auth'])
+    expect((await doctor()).checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Claude Code is too old for this review.' })
+  })
+
+  it('says that the Keychain is locked, and never makes macOS ask for a password', async () => {
+    const { bin, env } = await onMac()
+    expect(await checkMacLogin(env, async () => true)).toEqual({ _tag: 'Err', error: { detail: 'Your Keychain is locked, so Claude Code cannot open your login.', command: 'security unlock-keychain' } })
     // Starting Claude Code or `security` would open a password window. A background service would do that all day.
-    expect(calls).toEqual([])
+    expect(existsSync(join(bin, 'calls'))).toBe(false)
   })
 
   it('needs no Keychain when you set a token', async () => {
-    const { start } = await onMac({ keychain: 'locked', token: 'my-token' })
-    expect((await start()).result).toMatchObject({ _tag: 'Ok' })
+    const { env } = await onMac({ token: 'my-token' })
+    expect(await checkMacLogin(env, async () => true)).toMatchObject({ _tag: 'Ok' })
   })
 
-  it('asks Claude Code when macOS does not say if the Keychain is locked', async () => {
-    const { start } = await onMac({ keychain: 'unknown' })
+  it('asks no program that a repository could put on PATH', async () => {
+    const { bin, start } = await onMac()
+    await writeFile(join(bin, 'osascript'), `#!/bin/sh\ntouch ${bin}/asked\necho 0 2\n`, { mode: 0o755 })
     expect((await start()).result).toMatchObject({ _tag: 'Ok' })
+    expect(existsSync(join(bin, 'asked'))).toBe(false)
+  })
+
+  it.each(['SIGKILL', 'SIGTERM'] as const)('ends Claude when Pulldemon itself ends (%s)', async (signal) => {
+    const { bin, cwd, env, seatbelt } = await onMac({ inside: 'endless' })
+    const script = `
+      import { useStandInSeatbelt } from ${JSON.stringify(join(import.meta.dirname, 'fixtures/stand-in-seatbelt.ts'))}
+      useStandInSeatbelt(${JSON.stringify(seatbelt)})
+      const { runLocalReview } = await import(${JSON.stringify(join(import.meta.dirname, '../src/index.ts'))})
+      await runLocalReview({ baseRef: 'main', cwd: ${JSON.stringify(cwd)}, env: ${JSON.stringify(env)}, platform: 'darwin', probeSandbox: () => true })
+    `
+    // Nothing in this process handles a stop, so both signals end it at once, like a crash.
+    const pulldemon = spawn(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script], { env: { ...env, TMPDIR: tmpdir() }, stdio: 'ignore' })
+    const isAlive = (pid: number) => spawnSync('kill', ['-0', String(pid)]).status === 0
+    const claude = Number(await vi.waitFor(async () => {
+      const pid = (await readFile(join(bin, 'pid'), 'utf8')).trim()
+      expect(pid).not.toBe('')
+      return pid
+    }, { timeout: 10_000 }))
+    expect(isAlive(claude)).toBe(true)
+    pulldemon.kill(signal)
+    await vi.waitFor(() => expect(isAlive(claude)).toBe(false), { timeout: 5000 })
   })
 
   it('offers only agents that a Mac may start', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'pulld-mac-empty-'))
-    dirs.push(home)
-    const report = await runDoctor({ env: { HOME: home, PATH: home }, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-    const drivers = report.checks.find(check => check.id === 'drivers')
+    const { start, doctor, bin } = await onMac()
+    await rm(join(bin, 'claude'))
+    const { result } = await start()
+    const drivers = (await doctor()).checks.find(check => check.id === 'drivers')
     expect(drivers).toMatchObject({ status: 'fail', remedy: expect.stringContaining('OpenCode') })
-    expect(JSON.stringify(drivers)).not.toContain('Codex')
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Claude plan[\s\S]*A model on this machine[\s\S]*Install OpenCode/) } })
+    // Codex has a shell, with a key and with a ChatGPT login.
+    expect(JSON.stringify([drivers, result])).not.toMatch(/codex|chatgpt/i)
   })
 
   it('lets doctor say that this has only met a test login', async () => {
