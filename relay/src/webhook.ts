@@ -2190,6 +2190,8 @@ export async function publishWebhookJobOutputs(options: {
   const published: PublishedOutput[] = []
   let hasBlockingFindings = false
   let publishedPostReview = false
+  /** Nobody checked an earlier blocker on this commit, so nothing here may call it ready. */
+  let uncheckedBlocker = false
   let primaryReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   let prelimAssessment: PullRequestAssessment | undefined
   let preCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = 'pending'
@@ -2486,6 +2488,7 @@ export async function publishWebhookJobOutputs(options: {
           if (res._tag === 'Ok') {
             published.push(res.value)
             publishedPostReview = true
+            uncheckedBlocker = res.value.type === 'post_review' && res.value.uncheckedBlocker === true
           }
           else {
             writeFailure ??= res.error
@@ -2544,6 +2547,7 @@ export async function publishWebhookJobOutputs(options: {
     let ciFailing = preCiChecked && preCiStatus === 'failing'
     let ciNotPassing = preCiChecked && preCiStatus !== 'passing'
     let needsHumanReview = securityPassPending
+      || uncheckedBlocker
       || !coverageAndRevisionVerified
       || ciNotPassing
       || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
@@ -2612,11 +2616,13 @@ export async function publishWebhookJobOutputs(options: {
                           ? '🟡 Human review required (incomplete policy coverage)'
                           : !liveRevisionVerified
                               ? '🟡 Human review required (unverified revision)'
-                              : ciNotPassing
-                                ? '🟡 Waiting for required checks'
-                                : needsHumanReview
-                                  ? '🟡 Human review required'
-                                  : '🟢 Review complete'
+                              : uncheckedBlocker
+                                ? '🟡 Human review required (earlier problem not checked)'
+                                : ciNotPassing
+                                  ? '🟡 Waiting for required checks'
+                                  : needsHumanReview
+                                    ? '🟡 Human review required'
+                                    : '🟢 Review complete'
     const summary = revisionMovedDuringPublish
       ? `Pull request #${options.record.prNumber} changed before review finished. Stale review outputs were discarded.`
       : missingRequiredReview
@@ -2699,6 +2705,7 @@ export async function publishWebhookJobOutputs(options: {
       }
       else if (
         securityPassPending
+        || uncheckedBlocker
         || !coverageAndRevisionVerified
         || !readComplete
         || requiredContexts._tag === 'Unknown'
@@ -2767,6 +2774,7 @@ export async function publishWebhookJobOutputs(options: {
       deferredAutoMerge.length > 0
       && !hasBlockingFindings
       && !securityPassPending
+      && !uncheckedBlocker
       && coverageAndRevisionVerified
       && !options.autoMergePaused
       && effectivePolicy.valid

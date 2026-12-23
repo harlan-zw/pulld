@@ -29,7 +29,7 @@
                 See a real review
               </a>
               <a href="#try" class="pulld-pill-outline">
-                Run a review
+                Try it
               </a>
             </div>
           </div>
