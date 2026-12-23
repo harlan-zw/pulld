@@ -17,6 +17,7 @@ import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitS
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
+import { buildDriverSystemPrompt } from '../src/drivers/proposals.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -5963,6 +5964,26 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     ])('refuses %s', async (_name, content) => {
       expect((await answer(content))._tag).toBe('Err')
     })
+  })
+
+  it.each([
+    ['without a classification', undefined],
+    ['with the classification that the repository asked for', 'observe'],
+  ])('shows the fallback model the same review format as the daemon, %s', async (_name, classifierMode) => {
+    let system = ''
+    const spec = makeJobSpec({ allowedOutputs: ['post_review'], metadata: { prDiff: '+example', ...(classifierMode ? { classifierMode } : {}) } })
+    await executeFallbackJob({
+      spec,
+      config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
+      fetch: async (_url, init) => {
+        system = JSON.parse(String(init?.body)).messages[0].content
+        return Response.json({ choices: [{ message: { content: '' } }] })
+      },
+    })
+    const format = buildDriverSystemPrompt(spec).split('\n').find(line => line.startsWith('- post_review: '))!
+    expect(format).toContain('"severity":"critical"|"high"|"medium"|"low"')
+    expect(format.includes('"classification"')).toBe(classifierMode !== undefined)
+    expect(system).toContain(format)
   })
 
   it.each([

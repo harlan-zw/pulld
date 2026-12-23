@@ -106,3 +106,61 @@ Use these companion zero-LLM workflows to keep multi-repository fleets healthy:
 - [pulld-fleet-automations.yml](../../examples/workflows/pulld-fleet-automations.yml): Dispatches `workflow_dispatch` from a central clock so automation workflows stay active.
 - [pulld-fleet-digest.yml](../../examples/workflows/pulld-fleet-digest.yml): Updates one pinned GitHub issue (`<!-- pulld:state:fleet-digest -->`) with pull requests and state issues that need human attention.
 - [pulld-stack-retarget.yml](../../examples/workflows/pulld-stack-retarget.yml): Retargets open stacked pull requests when their parent pull request merges.
+
+## Add the full workflow
+
+Preview setup with `pulld onboard owner/repo --relay-url <url> --dry-run`, then rerun without `--dry-run` to apply.
+Or add `.github/workflows/pulld.yml` and set the `PULLD_RELAY_URL` and `PULLD_PUBLIC_KEY` repository variables:
+
+```yaml
+name: Pulld
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+
+jobs:
+  pulld:
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
+    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
+    secrets:
+      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
+      PULLD_LICENSE_KEY: ${{ secrets.PULLD_LICENSE_KEY }}
+```
+
+Optionally add `.pulld.yaml` on your default branch (see [Configure workflows](workflows.md) for all fields):
+
+```yaml
+preset: balanced # strict | balanced | frugal | rapid
+verify: pnpm check
+prConformance: true
+reviewers: [correctness, security]
+```
+
+## Reusable workflows (`@v0`)
+
+| Workflow | Purpose | Example |
+| --- | --- | --- |
+| `harlan-zw/pulld/.github/workflows/pulld.yml@v0` | Reviews, comment commands, threads, and issues. | [pulld.yml](../../examples/workflows/pulld.yml) |
+| `harlan-zw/pulld/.github/workflows/run.yml@v0` | Same-repo jobs with queue priority and branch repair. | [pulld-review.yml](../../examples/workflows/pulld-review.yml) |
+| `harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0` | Zero-checkout fork review (`untrusted`, read-only outputs). | [pulld-commands.yml](../../examples/workflows/pulld-commands.yml) |
+| `harlan-zw/pulld/.github/workflows/monitors.yml@v0` | Scheduled GitHub-native monitors and `script:` external monitors with `verify` and `state-key`. | [pulld-monitors.yml](../../examples/workflows/pulld-monitors.yml) |
+| `harlan-zw/pulld/.github/workflows/automations.yml@v0` | Deprecated compatibility alias for scheduled monitors (migrate new setups to `monitors.yml@v0`). | [pulld-automations.yml](../../examples/workflows/pulld-automations.yml) |
+| `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` | Post-release smoke checks that wake the daemon on failure. | [pulld-verify-release.yml](../../examples/workflows/pulld-verify-release.yml) |
+
+Fleet companions ([fleet automations](../../examples/workflows/pulld-fleet-automations.yml), [fleet digest](../../examples/workflows/pulld-fleet-digest.yml), [stack retarget](../../examples/workflows/pulld-stack-retarget.yml)) live in [examples/workflows](../../examples/workflows).

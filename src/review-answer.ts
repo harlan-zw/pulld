@@ -7,6 +7,18 @@ import { isPlainObject } from './types.ts'
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
 
+export function asksForClassification(classifierMode: unknown): boolean {
+  return classifierMode === 'observe' || classifierMode === 'enforce'
+}
+
+/** The review that this file reads, as every prompt shows it to an agent. */
+export function reviewFormat(withClassification: boolean): string {
+  const classification = withClassification
+    ? '"classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},'
+    : ''
+  return `{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise",${classification}"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}`
+}
+
 /** Agents copy code with real tabs into JSON strings. JSON allows only escaped ones. */
 function escapeRawControls(raw: string): string {
   const escapes: Record<string, string> = { '\t': '\\t', '\n': '\\n', '\r': '\\r' }

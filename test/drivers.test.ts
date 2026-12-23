@@ -533,7 +533,7 @@ describe('proposals & prompts', () => {
     ])
     // A wrong value or severity makes the review partial.
     expect(proposals.slice(1)).toEqual([
-      expect.objectContaining({ findings: [partialNotice('A part of the review could not be read: worth.')] }),
+      expect.objectContaining({ findings: [partialNotice('A part of the review could not be read: worth: 6.')] }),
       expect.objectContaining({ findings: [partialNotice('1 finding could not be read: "Bad severity rejected".')] }),
     ])
   })
@@ -1340,30 +1340,31 @@ describe('a finished review beside other text', () => {
     expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
   })
 
-  // Each fault comes from a real answer, or from a field that our prompt does not name.
+  // Each fault comes from a real answer.
   const place = { path: 'src/fee.ts', line: 9 }
   it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
     ['empty optional fields', { path: '', line: null, fix: ' ', suggestion: null, scope: '', side: '', tags: [] }, {}],
     ['a file finding on line 0', { path: 'src/fee.ts', line: 0 }, { path: 'src/fee.ts' }],
-    ['another name for the path', { path: null, filename: 'src/fee.ts', line: 9 }, place],
-    ['a second path', { ...place, file: 'src/db.ts' }, { ...place, proof: 'Two calls. (file: src/db.ts)' }],
+    ['other names for the place', { path: null, filename: 'src/fee.ts', startLine: 9 }, place],
     ['a side in lower case', { ...place, side: 'left' }, { ...place, side: 'LEFT' }],
-    ['an unknown side without a line', { path: 'src/fee.ts', side: 'both' }, { path: 'src/fee.ts' }],
-    ['fields that repeat the place', { ...place, endLine: 12, column: 3 }, place],
-    ['a blocking mark that agrees', { blocking: true }, {}],
-    // The proof keeps text that has no place of its own.
-    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, { proof: 'Two calls. (also: src/db.ts:9 has an SQL injection too.)' }],
-    ['a title over the limit', { summary: `  ${'x'.repeat(230)}` }, { summary: `${'x'.repeat(199)}…`, proof: `${'x'.repeat(230)} Two calls.` }],
-    ['an emoji at the limit', { summary: `${'x'.repeat(195)}👩‍👩‍👧‍👦${'x'.repeat(9)}` }, { summary: `${'x'.repeat(195)}…`, proof: `${'x'.repeat(195)}👩‍👩‍👧‍👦${'x'.repeat(9)} Two calls.` }],
+    ['more numbers for the place', { ...place, endLine: 12, column: 3 }, place],
+    ['a scope and a quote that we cannot read', { scope: 'pre-existing', quote: 5 }, {}],
   ])('keeps a finding with %s, and says nothing', async (_name, fault, shown) => {
     expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', body: '', findings: [{ ...finding, ...shown }] } } })
   })
 
+  const words = (length: number) => 'word '.repeat(length / 5).trim()
+  const key = `-----BEGIN PRIVATE KEY-----\n${'QUJD'.repeat(600)}\n-----END PRIVATE KEY-----`
   it.each<[string, Record<string, unknown>, Record<string, unknown>, string]>([
-    ['a long proof', { proof: 'x'.repeat(2_100) }, { proof: `${'x'.repeat(1_999)}…` }, 'a long proof'],
-    ['a long fix', { fix: 'x'.repeat(1_100) }, { fix: `${'x'.repeat(999)}…` }, 'a long fix'],
+    ['a long title', { summary: `  ${words(230)}` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long title with an emoji at the limit', { summary: `${words(195)} 👩‍👩‍👧‍👦👩‍👩‍👧‍👦 end` }, { summary: `${words(195)}…` }, 'a long title'],
+    ['a long proof', { proof: words(2_100) }, { proof: `${words(1_995)}…` }, 'a long proof'],
+    ['a long fix', { fix: words(1_100) }, { fix: `${words(995)}…` }, 'a long fix'],
+    // The scrubber finds a key by its last line, so a cut must come after it.
+    ['a long proof that quotes a key', { proof: `The file holds\n${key}` }, { proof: 'The file holds\n[REDACTED_PRIVATE_KEY]' }, 'a long proof'],
+    ['a fix that is a list', { fix: ['a', 'b'] }, {}, 'a fix'],
     ['a suggestion that we cannot show', { suggestion: '```ts\nfee()\n```' }, {}, 'a code suggestion'],
-    ['two of these', { proof: 'x'.repeat(2_100), suggestion: 5 }, { proof: `${'x'.repeat(1_999)}…` }, 'a long proof and a code suggestion'],
+    ['two of these', { proof: words(2_100), suggestion: 5 }, { proof: `${words(1_995)}…` }, 'a long proof and a code suggestion'],
   ])('tells the reader about %s', async (_name, fault, shown, lost) => {
     const result = await read(block([{ ...finding, ...fault }]))
     expect(result).toMatchObject({ _tag: 'Ok', value: { review: { body: `Pulldemon could not show all of this review. It cut or left out ${lost}.` } } })
@@ -1373,10 +1374,10 @@ describe('a finished review beside other text', () => {
 
   // Two findings with one title in one file share one thread.
   it('keeps two long titles apart when they are equal after the cut', async () => {
-    const long = (end: string) => ({ ...finding, summary: `${'x'.repeat(210)} ${end}` })
+    const long = (end: string) => ({ ...finding, summary: `${words(210)} ${end}` })
     const result = await read(block([long('one'), long('two')]))
     const titles = result._tag === 'Ok' ? result.value.review.findings!.map(({ summary }) => summary) : []
-    expect(titles).toEqual([`${'x'.repeat(199)}…`, `${'x'.repeat(193)}… (2)`])
+    expect(titles).toEqual([`${words(195)}…`, `${words(190)}… (2)`])
   })
 
   it('reads a raw tab in a string, and an empty list beside the review', async () => {
@@ -1388,57 +1389,81 @@ describe('a finished review beside other text', () => {
 
   // These faults can change the verdict, so nobody may guess. The other findings are still true.
   const other = { ...finding, summary: 'Auth is bypassed' }
+  const merge = { type: 'enable_auto_merge', prNumber: 42 }
+  const withMerge = (answer: string) => answer.replace(/\]\}\n```$/, `,${JSON.stringify(merge)}]}\n\`\`\``)
+  const partial = (reason: string, shown: unknown[] = [finding]) => ({ event: 'COMMENT', findings: [...shown, partialNotice(reason)] })
   it.each<[string, Record<string, unknown>]>([
     ['an unknown severity', { severity: 'urgent' }],
     ['a severity that is not text', { severity: 1 }],
     ['a confidence that is not a number', { confidence: 'high' }],
     ['no confidence', { confidence: null }],
-    ['a line that is not a number', { path: 'src/fee.ts', line: '12' }],
+    ['a line that is not a number', { ...place, line: '12' }],
     ['a path outside the repository', { path: '../secret' }],
-    ['a blocking mark that disagrees', { severity: 'low', blocking: true }],
-    ['a verdict in an unknown field', { extra: { event: 'REQUEST_CHANGES' } }],
-    ['a status that requests changes', { status: 'REQUEST_CHANGES' }],
-    ['a second spelling of a known field', { severity: 'low', Severity: 'critical' }],
-    ['an unknown flag', { mustFix: true }],
-    ['a flag that says no', { approved: false }],
-    ['a list of other problems', { related: [{ title: 'Auth is bypassed' }] }],
-    ['a high priority', { severity: 'low', priority: 'P0' }],
-    ['an unknown side on a line', { path: 'src/fee.ts', line: 9, side: 'old' }],
+    ['a side that we cannot read', { ...place, side: 'old' }],
+    ['text that we cannot cut safely', { proof: 'x'.repeat(2_100) }],
   ])('leaves out a finding with %s, names it, and approves nothing', async (_name, fault) => {
-    const merge = { type: 'enable_auto_merge', prNumber: 42 }
-    const answer = block([finding, { ...other, ...fault }]).replace(/\]\}\n```$/, `,${JSON.stringify(merge)}]}\n\`\`\``)
-    const result = await read(answer)
-    expect(result).toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', findings: [finding, partialNotice('1 finding could not be read: "Auth is bypassed".')] } } })
+    const result = await read(withMerge(block([finding, { ...other, ...fault }])))
+    expect(result).toMatchObject({ _tag: 'Ok', value: { review: partial('1 finding could not be read: "Auth is bypassed".') } })
+    if (result._tag === 'Ok')
+      expect(result.value.proposals).toEqual([result.value.review])
+  })
+
+  // An unknown field can hold a verdict or a second problem. The finding stays, and the reader sees the text.
+  it.each<[string, Record<string, unknown>, string]>([
+    ['a second path', { file: 'src/db.ts' }, 'file: src/db.ts'],
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, 'also: src/db.ts:9 has an SQL injection too.'],
+    ['a status', { status: 'CHANGES_REQUESTED' }, 'status: CHANGES_REQUESTED'],
+    ['a second spelling of a known field', { Severity: 'critical' }, 'Severity: critical'],
+    ['a blocking mark', { blocking: true }, 'blocking: true'],
+    ['a flag that says no', { approved: false }, 'approved: false'],
+    ['a verdict in an object', { extra: { event: 'REQUEST_CHANGES' } }, 'extra: {"event":"REQUEST_CHANGES"}'],
+    ['a list of other problems', { related: [{ title: 'SQL injection' }] }, 'related: [{"title":"SQL injection"}]'],
+    ['text in place of a column', { column: 'see src/db.ts:9' }, 'column: see src/db.ts:9'],
+    ['two unknown fields', { id: 'P0', tag: 5 }, 'id: P0, tag: 5'],
+    ['a long text', { note: words(200) }, `note: ${words(155)}…`],
+    ['a long text that we cannot cut safely', { note: 'x'.repeat(200) }, 'note: a long text'],
+  ])('keeps a finding with %s, shows the text, and approves nothing', async (_name, fields, text) => {
+    const kept = { ...other, ...place }
+    const result = await read(withMerge(block([finding, { ...kept, ...fields }])))
+    expect(result).toMatchObject({ _tag: 'Ok', value: { review: partial(`In "Auth is bypassed", this could not be read: ${text}.`, [finding, kept]) } })
     if (result._tag === 'Ok')
       expect(result.value.proposals).toEqual([result.value.review])
   })
 
   it.each<[string, unknown[], string]>([
     ['the only finding', [{ ...other, severity: 'urgent' }], '1 finding could not be read: "Auth is bypassed".'],
-    ['a finding with no title', [finding, { proof: 'It breaks.' }], '1 finding could not be read.'],
+    ['a finding with no title', [finding, { ...other, summary: '' }], '1 finding could not be read.'],
     ['two findings', [finding, { ...other, severity: 'urgent' }, 'Auth is bypassed too'], '2 findings could not be read: "Auth is bypassed".'],
+    ['a finding and a field', [{ ...finding, blocking: true }, { ...other, severity: 'urgent' }], `1 finding could not be read: "Auth is bypassed". In "${finding.summary}", this could not be read: blocking: true.`],
   ])('says so for %s', async (_name, findings, reason) => {
     const result = await read(block(findings))
     expect(result._tag === 'Ok' && takePartialNotice(result.value.review.findings!).reason).toBe(reason)
   })
 
-  it('keeps a veto, and keeps 100 findings when one more is broken', async () => {
+  it('keeps a veto', async () => {
     expect(await read(block([finding, { summary: 'No proof' }], 'REQUEST_CHANGES'))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES' } } })
-    const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
-    const result = await read(block([...many, { ...finding, summary: 'Small one', severity: 'low' }, { ...other, severity: 'urgent' }]))
-    const taken = result._tag === 'Ok' ? takePartialNotice(result.value.review.findings!) : undefined
-    expect(taken?.findings).toHaveLength(99)
-    expect(taken?.reason).toBe('2 findings could not be read: "Auth is bypassed", "Small one".')
   })
 
-  it.each<[string, Record<string, unknown>, string]>([
-    ['a classification in plain words', { classification: { risk: 'low', architecture: 'preserved' } }, 'classification'],
-    ['a classification with other field names', { classification: { risk: { level: 'low', reason: 'x' }, architecture: { status: 'preserved', reason: 'x' }, decisions: { human: true } } }, 'classification'],
-    ['a value out of range', { value: 101 }, 'value'],
-    ['an unknown field', { decision: 'A maintainer must decide.' }, 'decision'],
-  ])('shows the findings beside %s', async (_name, fields, name) => {
+  // The protocol allows 100 findings, and the partial notice is one of them.
+  it.each<[string, unknown[], string]>([
+    ['101 findings', [{ ...finding, summary: 'Another one' }], '2 findings are not shown, because the limit is 99: "Another one", "Small one".'],
+    ['100 findings and a broken one', [{ ...other, severity: 'urgent' }], '1 finding could not be read: "Auth is bypassed". 1 finding is not shown, because the limit is 99: "Small one".'],
+  ])('shows the most severe findings of %s', async (_name, more, reason) => {
+    const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
+    const result = await read(block([{ ...finding, summary: 'Small one', severity: 'low' }, ...many, ...more]))
+    expect(result._tag === 'Ok' && takePartialNotice(result.value.review.findings!)).toEqual({ findings: many, reason })
+  })
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a classification in plain words', { classification: { risk: 'low', architecture: 'preserved' } }],
+    ['a classification with other field names', { classification: { risk: { level: 'low', reason: 'x' }, decisions: { human: true } } }],
+    ['a value out of range', { value: 101 }],
+    ['an unknown field', { decision: 'A maintainer must decide.' }],
+  ])('shows the findings beside %s', async (_name, fields) => {
     const answer = block([finding]).replace('"type":"post_review"', `"type":"post_review",${JSON.stringify(fields).slice(1, -1)}`)
-    expect(await read(answer)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', findings: [finding, partialNotice(`A part of the review could not be read: ${name}.`)] } } })
+    const [name, value] = Object.entries(fields)[0]!
+    const text = `${name}: ${typeof value === 'string' ? value : JSON.stringify(value)}`
+    expect(await read(answer)).toMatchObject({ _tag: 'Ok', value: { review: partial(`A part of the review could not be read: ${text}.`) } })
   })
 
   it.each<[string, Record<string, unknown>]>([

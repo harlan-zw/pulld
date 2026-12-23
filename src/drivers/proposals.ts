@@ -6,11 +6,12 @@ import { isPartialReview } from '../partial-review.ts'
 import { extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
-import { parseProposalsJsonWithRecovery, splitProposalFences } from '../review-answer.ts'
+import { asksForClassification, parseProposalsJsonWithRecovery, reviewFormat, splitProposalFences } from '../review-answer.ts'
 import { repairReview } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+import { plainPrompt } from './plain-prompt.ts'
 
 export type DriverEffortLevel = 'low' | 'medium' | 'high'
 
@@ -38,9 +39,8 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
   }
 }
 
-const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
+const OUTPUT_SCHEMAS: Record<Exclude<SafeOutputType, 'post_review'>, string> = {
   comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
-  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
   propose_patch: [
@@ -53,16 +53,6 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   triage_issue: '{"type":"triage_issue","issueNumber":<int>,"outcome":"ready"|"needs_info"|"needs_spec"|"duplicate","duplicateOf":<optional int>,"worth":<0-5>,"ease":<0-5>,"summary":"<optional summary>","questions":["<optional question>"],"plan":"<optional markdown plan>","labels":["<optional label>"],"showImplementCheckbox":false}',
   update_pr: '{"type":"update_pr","prNumber":<int>,"title":"<optional single-line title>","body":"<optional markdown body>"}',
   report_harness_issue: '{"type":"report_harness_issue","category":"missing_file"|"tool_failure"|"credential"|"sandbox"|"config"|"other","summary":"<name what is broken>","details":"<optional diagnostic details; never include secret values or raw credentials>"}',
-}
-
-const POST_REVIEW_SCHEMA_WITH_CLASSIFICATION = '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}'
-
-function isClassifierModeActive(
-  job: JobSpec,
-  options?: { maxToolCalls?: number, classifierMode?: ClassifierMode },
-): boolean {
-  const mode = options?.classifierMode ?? job.metadata?.classifierMode
-  return mode === 'observe' || mode === 'enforce'
 }
 
 function formatToolArgTypePlaceholder(spec: ToolArgSpec): string {
@@ -91,7 +81,7 @@ export function buildDriverSystemPrompt(
   const allowedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
   const toolDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, allowedTools, job.trustTier)
   const effectiveMaxToolCalls = options?.maxToolCalls ?? job.limits.maxToolCalls
-  const classifierActive = isClassifierModeActive(job, options)
+  const classifierActive = asksForClassification(options?.classifierMode ?? job.metadata?.classifierMode)
   const reviewPr = job.trigger === 'pr_review' && allowed.includes('post_review') ? job.repo.prNumber : undefined
   const repoFullName = `${job.repo.owner}/${job.repo.name}`
 
@@ -116,7 +106,7 @@ export function buildDriverSystemPrompt(
   const schemaTypes: SafeOutputType[] = allowed.includes('report_harness_issue')
     ? allowed
     : [...allowed, 'report_harness_issue']
-  const schemaLines = schemaTypes.map(type => `- ${type}: ${type === 'post_review' && classifierActive ? POST_REVIEW_SCHEMA_WITH_CLASSIFICATION : OUTPUT_SCHEMAS[type]}`)
+  const schemaLines = schemaTypes.map(type => `- ${type}: ${type === 'post_review' ? reviewFormat(classifierActive) : OUTPUT_SCHEMAS[type]}`)
 
   const sections: string[] = [
     'You are running inside an isolated Pulld job sandbox.',
@@ -182,6 +172,9 @@ export function buildDriverSystemPrompt(
     '## Job Context',
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+    ...(reviewPr !== undefined
+      ? ['- Agent instruction files, such as `AGENTS.md`, are the base versions or are left out. Read the diff for changes to them.']
+      : []),
   )
 
   if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
@@ -521,5 +514,5 @@ export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
     '```',
   )
 
-  return lines.join('\n')
+  return plainPrompt(lines.join('\n'))
 }

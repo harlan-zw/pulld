@@ -3286,6 +3286,45 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it('logs what it could not read in a review', async () => {
+    const sockets: MockWebSocket[] = []
+    const finding = { summary: 'Wrong greeting', proof: 'It says bye.', severity: 'low', confidence: 70, blocking: true }
+    const review = { type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [finding] }
+    const logs: string[] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-partial',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async () => ok({ proposals: [], finalText: ['```pulld-proposals', JSON.stringify({ proposals: [review] }), '```'].join('\n') }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      sandboxBackend: 'bwrap',
+      onLog: line => logs.push(line),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ allowedOutputs: ['post_review'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      const line = 'Partial review: In "Wrong greeting", this could not be read: blocking: true.'
+      expect(logs.join('\n')).toContain(line)
+      expect(ws.sentFrames).toContainEqual(expect.objectContaining({ event: expect.objectContaining({ type: 'agent.log', summary: line }) }))
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('auto-captures workspaceDiff from external sealed baseline git edits, logs rejectedReasons on partial rejection, and gates job.round_ready on relay capability', async () => {
     const sockets: MockWebSocket[] = []
 

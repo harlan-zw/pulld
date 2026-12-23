@@ -41,7 +41,7 @@ import {
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
-import { isPartialReview } from './partial-review.ts'
+import { isPartialReview, takePartialNotice } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -2360,6 +2360,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (conflict) {
             finishWithStatus('failed', conflict, totalUsage)
             return
+          }
+        }
+        for (const proposal of effectiveProposals) {
+          const { reason } = takePartialNotice(proposal.type === 'post_review' ? proposal.findings ?? [] : [])
+          if (reason) {
+            log(`Partial review: ${reason}`)
+            emitJobEvent(job.id, { type: 'agent.log', stream: 'system', summary: `Partial review: ${reason}` })
           }
         }
         const proposalResult = await processAndEmitProposals(effectiveProposals, round)
