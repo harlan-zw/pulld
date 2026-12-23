@@ -25,6 +25,16 @@ You can also paste the address of the pull request.
 npx pulldemon review https://github.com/owner/repo/pull/123
 ```
 
+Your AI agent can open whole files at the newest commit of the pull request, so it can check code that the diff does not show. A model that you connect through `PULLD_HTTP_BASE_URL` gets only the diff.
+
+Your checkout stays unchanged. If it does not hold the commit, Pulldemon downloads the commit to a private temporary folder. It deletes the folder after the review, and also when you press Ctrl+C.
+
+A very large repository gets a review of the diff alone. Pulldemon tells you so, and never calls the change Ready. The limits are:
+
+- 60 seconds or 500 MB for the download
+- 25,000 files and folders, or 256 MB of files
+- 25 MB after packing
+
 ## Post the result
 
 ```bash
