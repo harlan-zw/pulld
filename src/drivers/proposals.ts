@@ -8,6 +8,7 @@ import { normalizeBaseBranch } from '../publisher/types.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+import { plainPrompt } from './plain-prompt.ts'
 
 export type DriverEffortLevel = 'low' | 'medium' | 'high'
 
@@ -37,7 +38,7 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
 
 const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
-  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
+  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
   propose_patch: [
@@ -52,7 +53,7 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   report_harness_issue: '{"type":"report_harness_issue","category":"missing_file"|"tool_failure"|"credential"|"sandbox"|"config"|"other","summary":"<name what is broken>","details":"<optional diagnostic details; never include secret values or raw credentials>"}',
 }
 
-const POST_REVIEW_SCHEMA_WITH_CLASSIFICATION = '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}'
+const POST_REVIEW_SCHEMA_WITH_CLASSIFICATION = '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"hasUnverifiedAssumptions":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"quote":"<exact text of that line>","side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}'
 
 function isClassifierModeActive(
   job: JobSpec,
@@ -150,6 +151,7 @@ export function buildDriverSystemPrompt(
       '- Blocking threshold: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise.',
       '- Severity anchors: `critical` = exploitable security flaw, data loss, or guaranteed crash; `high` = broken core behavior, silent corruption, or contract regression; `medium` = bounded edge case, degraded error handling, or missing guard; `low` = minor cleanup.',
       '- Confidence anchors: `90-100` = directly verified in the diff with a concrete failure path; `75-89` = strong code-backed defect with minor runtime assumptions; `60-74` = plausible risk needing confirmation; `< 60` = speculative (omit unless concrete).',
+      '- Set `line` to the line number in the source file, never the row number of the patch file. Copy that one line exactly into `quote`.',
       '- Avoid severity or confidence inflation: reserve blocking scores for verifiable defects you can prove from the changed code, not stylistic preferences or hypothetical refactors.',
       '',
       '## PR Value Calibration (0 to 100)',
@@ -178,6 +180,9 @@ export function buildDriverSystemPrompt(
     '## Job Context',
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+    ...(reviewPr !== undefined
+      ? ['- Agent instruction files, such as `AGENTS.md`, are the base versions or are left out. Read the diff for changes to them.']
+      : []),
   )
 
   if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
@@ -415,6 +420,22 @@ const reviewKeys = new Set([
 const reviewField = new RegExp(`["'](?:${[...reviewKeys].join('|')})["']\\s*:`, 'i')
 const reviewSignal = /\b(?:post_review|REQUEST_CHANGES|pulld-proposals)\b/i
 
+// Reviews of code quote code, so a brace alone proves nothing. These are the traces of review data that did not parse.
+const unquotedReviewField = /[{,\s]`?(?:proposals|findings|severity|confidence|classification|valueSignals|visionFit|scopeFit|worth|needsHuman)`?\s*:/i
+const unquotedFindingField = /[{,\s]`?(?:summary|proof|fix|path|line|event|value|type|body)`?\s*:\s*["'`]/i
+// The start of a JSON object or of a finding. An escaped quote means JSON inside a string.
+const objectStart = /\{\s*(?:\\?["'`“”‘’]|\\u|(?:summary|severity|confidence|proof)\b)/i
+
+function looksLikeReviewData(text: string): boolean {
+  return reviewField.test(text) || objectStart.test(text)
+    || (text.includes('{') && (text.includes('post_review') || unquotedReviewField.test(text) || unquotedFindingField.test(text)))
+}
+
+/** "No REQUEST_CHANGES needed" denies a veto. Any other mention can be one. */
+function statesVeto(text: string): boolean {
+  return /\bREQUEST_CHANGES\b/i.test(text.replace(/\b(?:no|not)(?: (?:a|any|need to|need for|reason to))? `?REQUEST_CHANGES\b(?!`?\s*:)/gi, ''))
+}
+
 // A bare JSON example in prose is fine unless it contains a misplaced verdict.
 function containsReviewData(value: unknown): boolean {
   const pending = [value]
@@ -448,6 +469,7 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
   if (fencedBlocks.length > 1 || FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
     return null
   let sawEnvelope = false
+  let vetoed = false
   for (const [index, block] of [...fencedBlocks, outside].entries()) {
     const whole = parseProposalsJsonWithRecovery(block)
     if (index < fencedBlocks.length && !whole)
@@ -460,10 +482,11 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
       unparsed.push(block.slice(cursor, start))
       cursor = start + candidate.length
       if (!envelope) {
-        // Keep plain JSON examples separate from the surrounding prose.
+        // Keep plain JSON and code examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
-        if (!isPlainObject(object) || containsReviewData(object))
+        if (isPlainObject(object) ? containsReviewData(object) : looksLikeReviewData(candidate))
           return null
+        vetoed ||= !isPlainObject(object) && statesVeto(candidate)
         continue
       }
       // Never infer a clean verdict from only the entries the output parser kept.
@@ -491,14 +514,15 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
         reviews.push(parsed.value)
       }
     }
-    // Every object must have parsed above. Stray delimiters and verdict
-    // fragments are ambiguous even when their field names are malformed.
+    // Finished objects were read above. What remains is prose, or data that was cut off.
     unparsed.push(block.slice(cursor))
-    for (const part of unparsed) {
-      if (/[{}]|\bREQUEST_CHANGES\b/i.test(part) || reviewField.test(part))
-        return null
-    }
+    if (unparsed.some(looksLikeReviewData))
+      return null
+    vetoed ||= unparsed.some(statesVeto)
   }
+  // Prose may explain a veto that the review states. It must not contradict the review.
+  if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
+    return null
   return reviews
 }
 
@@ -760,5 +784,5 @@ export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
     '```',
   )
 
-  return lines.join('\n')
+  return plainPrompt(lines.join('\n'))
 }

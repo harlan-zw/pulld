@@ -18,8 +18,8 @@ const faqItems = [
     a: 'Pulldemon can switch to another configured provider after a rate limit. If your machine sleeps, a review may time out. Check the daemon and retry when it reconnects.',
   },
   {
-    q: 'How do I run Pulldemon as a background service on macOS, Linux, or Windows?',
-    a: 'After login and setup, run npx pulldemon service install. The installer supports launchd on macOS and systemd user services on Linux. Windows has no native service installer.',
+    q: 'How do I run Pulldemon as a background service?',
+    a: 'After login and setup, run npx pulldemon service install. It sets up a systemd user service on Linux. Macs are not supported yet, and Windows has no native installer.',
   },
 ]
 </script>
@@ -90,50 +90,6 @@ const faqItems = [
       </div>
     </section>
 
-    <footer class="bg-obsidian text-chalk py-9">
-      <div class="pulld-wrap flex flex-wrap items-center justify-between gap-4">
-        <NuxtLink
-          to="/"
-          class="inline-flex items-center gap-2.5 min-h-11 font-extrabold text-[18px] tracking-[-0.04em] text-chalk"
-          aria-label="Pulldemon home"
-        >
-          <PulldemonMark :size="24" />
-          <span>Pulldemon</span>
-        </NuxtLink>
-
-        <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm font-medium text-chalk/72">
-          <a href="#how-it-works" class="inline-flex items-center min-h-11 hover:text-white transition-colors">How it works</a>
-          <a href="#sandbox" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Sandbox</a>
-          <a href="#policy" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Policy</a>
-          <a href="#providers" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Providers</a>
-          <a href="#monitors" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Monitors</a>
-          <a href="#compare" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Compare</a>
-          <a href="#license" class="inline-flex items-center min-h-11 hover:text-white transition-colors">License</a>
-          <a
-            href="https://github.com/harlan-zw/pulld/blob/main/COMPLIANCE.md"
-            target="_blank"
-            rel="noopener"
-            class="inline-flex items-center min-h-11 hover:text-white transition-colors"
-          >
-            Compliance
-          </a>
-          <a
-            href="https://github.com/harlan-zw/pulld"
-            target="_blank"
-            rel="noopener"
-            class="inline-flex items-center min-h-11 hover:text-white transition-colors"
-          >
-            GitHub
-          </a>
-          <NuxtLink
-            to="/raw"
-            class="inline-flex items-center min-h-11 sm:min-h-9 px-3 rounded-md border border-white/18 bg-white/5 font-mono text-[13px] font-bold text-chalk hover:border-hazard hover:text-hazard transition-colors"
-          >
-            /raw
-          </NuxtLink>
-          <span class="font-mono text-[13px] text-chalk/48">MIT License</span>
-        </div>
-      </div>
-    </footer>
+    <SiteFooter />
   </div>
 </template>

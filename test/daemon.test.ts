@@ -2619,6 +2619,46 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it('tells the relay which jobs a Mac can run, and says why it refuses the others', async () => {
+    const sockets: MockWebSocket[] = []
+    const kinds = ['claude', 'codex', 'opencode', 'agy', 'http'] as const
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-mac',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 1 },
+      sandboxBackend: 'seatbelt',
+      drivers: kinds.map((id): AgentDriver => ({
+        id,
+        probe: async () => ({ kind: id, id, ready: true }),
+        run: async () => ok({ finalText: 'should not run', proposals: [] }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      })),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const tiers = hello?._tag === 'DaemonHello' ? Object.fromEntries(hello.drivers.map(driver => [driver.kind, driver.trustTiers])) : {}
+      expect(tiers).toEqual({ claude: ['untrusted'], opencode: ['untrusted'], http: ['trusted', 'untrusted'], codex: [], agy: [] })
+
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-mac-trusted', backend: 'claude', trustTier: 'trusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+      const finished = () => ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === 'job-mac-trusted' && f.event.type === 'job.completed')
+      await waitFor(() => finished() !== undefined)
+      expect(finished()).toMatchObject({ event: { status: 'failed', message: expect.stringContaining('macOS lets an agent with a shell read secrets') } })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('enforces trustTiers declared by custom drivers across auto, pinned, and explicit selection', async () => {
     const sockets: MockWebSocket[] = []
     const ranDrivers: Array<{ jobId: string, driver: string }> = []
