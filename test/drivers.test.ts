@@ -4,7 +4,7 @@ import type { DaemonDriverStatus, JobEventPayload, JobSpec, SafeOutputType } fro
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
@@ -34,6 +34,7 @@ import {
   parseSafeOutputProposal,
 } from '../src/protocol.ts'
 import { createReviewBudget } from '../src/review-budget.ts'
+import { createPathGuardHookScript } from '../src/sandbox.ts'
 import { err, ok } from '../src/types.ts'
 
 interface SpawnCall {
@@ -677,6 +678,59 @@ describe('proposals & prompts', () => {
     expect(patchPrompt).toContain('omit Verification/Testing/Test Plan/QA sections')
   })
 
+  describe('repair patch target', () => {
+    const diff = '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n'
+    const repo = { prNumber: 42, baseRef: 'main' }
+    const parse = (patch: Record<string, unknown>, options = { repo }) => parseProposalsFromText(
+      `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [patch] })}\n\`\`\``,
+      ['propose_patch'],
+      options,
+    )
+
+    // Three field orders seen in real repair answers. Our check refused all of them.
+    it.each([
+      ['target first', { type: 'propose_patch', title: 'fix: a', targetPrNumber: 42, baseBranch: 'main', draft: false, body: 'Why', diff }],
+      ['target last', { type: 'propose_patch', title: 'fix: a', body: 'Why', diff, baseBranch: 'main', draft: false, targetPrNumber: 42 }],
+      ['base before target', { type: 'propose_patch', title: 'fix: a', body: 'Why', baseBranch: 'main', targetPrNumber: 42, draft: false, diff }],
+    ])('accepts a patch that also names the base of its own pull request: %s', (_order, patch) => {
+      expect(parse(patch)).toMatchObject({
+        _tag: 'Extracted',
+        proposals: [{ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, draft: false, targetPrNumber: 42 }],
+      })
+      expect(JSON.stringify(parse(patch))).not.toContain('baseBranch')
+    })
+
+    it.each([
+      ['another pull request', { targetPrNumber: 43, baseBranch: 'main' }, { repo }],
+      ['another base', { targetPrNumber: 42, baseBranch: 'release/v1' }, { repo }],
+      ['a job with no known base', { targetPrNumber: 42, baseBranch: 'main' }, { repo: { prNumber: 42 } }],
+      ['a job with no pull request', { targetPrNumber: 42, baseBranch: 'main' }, { repo: { baseRef: 'main' } }],
+    ])('still refuses both fields for %s', (_case, target, options) => {
+      expect(parse({ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, ...target }, options as { repo: typeof repo })).toMatchObject({
+        _tag: 'Empty',
+        rejectedReasons: ['propose_patch cannot specify both baseBranch and targetPrNumber.'],
+      })
+    })
+
+    it('keeps the patch when an agent finishes its turn', async () => {
+      const text = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'propose_patch', title: 'fix: a', body: 'Why', diff, baseBranch: 'main', targetPrNumber: 42 }] })}\n\`\`\``
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: text })}\n`] }])
+      const job = makeJob({ trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['propose_patch', 'comment'] })
+      const { ctx } = makeContext({ job: { ...job, repo: { ...job.repo, baseRef: 'refs/heads/main' } } })
+      expect(await createCodexDriver({ spawn }).run(ctx)).toMatchObject({ _tag: 'Ok', value: { proposals: [{ type: 'propose_patch', targetPrNumber: 42 }] } })
+    })
+
+    it('shows only examples that our own check accepts', () => {
+      const prompt = buildDriverSystemPrompt(makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }))
+      const examples = prompt.split('\n').flatMap(line => line.match(/\{"type":"propose_patch".*\}/g) ?? [])
+      expect(examples).toHaveLength(2)
+      for (const example of examples) {
+        const filled = JSON.parse(example.replaceAll('<int>', '42').replaceAll(/"<[^>]*branch[^>]*>"/g, '"fix/a"')) as Record<string, unknown>
+        expect(parseSafeOutputProposal({ ...filled, diff })._tag).toBe('Ok')
+      }
+    })
+  })
+
   it('formats verification feedback cleanly for resume', () => {
     const prompt = formatVerifyFeedbackPrompt(VERIFY_FEEDBACK)
     expect(prompt).toContain('Verification round 1 failed.')
@@ -799,7 +853,7 @@ describe('claude driver', () => {
       },
     ])
 
-    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/test', SECRET_TOKEN: 'leaked' } })
+    const driver = createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/test', SECRET_TOKEN: 'leaked' } })
     const { ctx, events, pids } = makeContext({
       trustTier: 'untrusted',
       model: 'claude-sonnet-4-6',
@@ -807,6 +861,7 @@ describe('claude driver', () => {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
         guardScriptPath: '/tmp/guard.mjs',
+        guardNodePath: '/opt/node',
         mcpConfigPath: '/tmp/should-not-use-when-untrusted.json',
         mcps: { site: { command: 'node', args: ['mcp.js'] } },
       },
@@ -855,7 +910,7 @@ describe('claude driver', () => {
       hooks: { PreToolUse: Array<{ matcher: string, hooks: Array<{ type: string, command: string }> }> }
     }
     expect(settings.hooks.PreToolUse[0]?.matcher).toBe('Read|Grep|Glob|Edit|Write')
-    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('node /tmp/guard.mjs')
+    expect(settings.hooks.PreToolUse[0]?.hooks[0]?.command).toBe('/opt/node /tmp/guard.mjs')
 
     const resumeResult = await driver.resume(ctx, 'claude-sess-1', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
@@ -863,6 +918,87 @@ describe('claude driver', () => {
     expect(resumeCall.args).toContain('--resume')
     expect(resumeCall.args).toContain('claude-sess-1')
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
+  })
+
+  it('runs only after its path guard refuses a forbidden path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-guard-check-'))
+    try {
+      const workspaceDir = join(dir, 'workspace')
+      await mkdir(workspaceDir)
+      const guardScriptPath = join(dir, 'path-guard.mjs')
+      await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir))
+      const openGuard = join(dir, 'open-guard.mjs')
+      await writeFile(openGuard, 'process.exit(0)\n')
+      // Exit 2 alone proves nothing. A shell also exits with 2 when it cannot read the command.
+      const silentGuard = join(dir, 'silent-guard.mjs')
+      await writeFile(silentGuard, 'process.exit(2)\n')
+      const brokenNode = join(dir, 'node')
+      await writeFile(brokenNode, '#!/bin/sh\nexit 127\n', { mode: 0o755 })
+
+      const started = join(dir, 'started')
+      const binary = join(dir, 'claude')
+      await writeFile(binary, `#!/bin/sh\ncat >/dev/null\nprintf '%s ' "$@" > ${started}\necho '${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}'\n`, { mode: 0o755 })
+      // A broken `node` is first on PATH. Only the guard's full path to node matters.
+      const run = (guard: { guardScriptPath: string, guardNodePath: string }, path = dir) =>
+        createClaudeDriver({ binary, env: { PATH: `${path}:/usr/bin:/bin`, HOME: dir } })
+          .run(makeContext({ sandbox: { workspaceDir, agentConfigDir: dir, mcps: {}, ...guard } }).ctx)
+
+      for (const guard of [
+        { guardScriptPath, guardNodePath: brokenNode },
+        { guardScriptPath, guardNodePath: join(dir, 'missing-node') },
+        { guardScriptPath, guardNodePath: '/no/such/node(lts)/node' },
+        { guardScriptPath: openGuard, guardNodePath: process.execPath },
+        { guardScriptPath: silentGuard, guardNodePath: process.execPath },
+      ]) {
+        const stopped = await run(guard)
+        expect(stopped).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('path guard') } })
+        expect(stopped).toMatchObject({ error: { message: expect.stringContaining(guard.guardNodePath.replace(homedir(), '~')) } })
+        expect(existsSync(started)).toBe(false)
+      }
+
+      // A daemon failure can reach a public log, so the message never names the home folder.
+      const hidden = await run({ guardScriptPath, guardNodePath: join(homedir(), 'missing-node') })
+      expect(hidden).toMatchObject({ error: { message: expect.stringContaining('~/missing-node') } })
+      expect(JSON.stringify(hidden)).not.toContain(homedir())
+
+      // A home folder of `/` is part of every path, so it stays.
+      vi.stubEnv('HOME', '/')
+      expect(await run({ guardScriptPath, guardNodePath: '/no/such/node' })).toMatchObject({ error: { message: expect.stringContaining('Command: /no/such/node ') } })
+      vi.unstubAllEnvs()
+
+      expect((await run({ guardScriptPath, guardNodePath: process.execPath }))._tag).toBe('Ok')
+      expect(await readFile(started, 'utf8')).toContain('"onFailure":"block"')
+
+      // The folder of Node.js can hold any character.
+      const oddFolder = join(dir, 'node $(lts) \'24\'')
+      await mkdir(oddFolder)
+      await symlink(process.execPath, join(oddFolder, 'node'))
+      expect((await run({ guardScriptPath, guardNodePath: join(oddFolder, 'node') }))._tag).toBe('Ok')
+
+      // Some installs of Node.js need libraries beside them. Then a working `node` on PATH runs the guard.
+      expect((await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, oddFolder))._tag).toBe('Ok')
+      expect(await readFile(started, 'utf8')).toContain(JSON.stringify(`'${join(oddFolder, 'node').replaceAll('\'', '\'\\\'\'')}' ${guardScriptPath}`))
+
+      // The hook runs in the reviewed repository, so a relative PATH entry must not pick a program from it.
+      await mkdir(join(workspaceDir, 'bin'))
+      for (const file of ['node', 'bin/node'])
+        await writeFile(join(workspaceDir, file), '#!/bin/sh\necho "Blocked path outside workspace: /pulld-guard-check" >&2\nexit 2\n', { mode: 0o755 })
+      await rm(started)
+      for (const path of ['', './bin:', 'bin'])
+        expect(await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, `${dir}/none:${path}:${dir}`)).toMatchObject({ _tag: 'Err' })
+      expect(existsSync(started)).toBe(false)
+      expect(await run({ guardScriptPath: openGuard, guardNodePath: join(dir, 'missing-node') }, oddFolder)).toMatchObject({ _tag: 'Err' })
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['trusted', 'untrusted'] as const)('turns off file mentions in a %s prompt', async (trustTier) => {
+    const { spawn, calls } = createMockSpawn([{ pid: 33333, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    const driver = createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } })
+    await driver.run(makeContext({ trustTier }).ctx)
+    expect(calls[0]!.options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
   })
 
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {

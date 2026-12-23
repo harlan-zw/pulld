@@ -2276,7 +2276,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ) {
           const workspaceDiff = await ensureWorkspaceDiff()
           if (workspaceDiff) {
-            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff })
+            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo })
             if (reparsed._tag === 'Extracted' && reparsed.proposals.length > effectiveProposals.length) {
               effectiveProposals = reparsed.proposals
               if (reparsed.rejectedReasons && reparsed.rejectedReasons.length > 0) {
@@ -2294,7 +2294,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             const extraction = parseProposalsFromText(
               trimmedFinalText,
               clampedOutputs,
-              workspaceDiff ? { workspaceDiff } : undefined,
+              { repo: job.repo, ...(workspaceDiff ? { workspaceDiff } : {}) },
             )
             if (extraction._tag === 'Extracted') {
               effectiveProposals = extraction.proposals

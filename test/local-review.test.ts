@@ -1,10 +1,12 @@
 import type { AgentDriver, DriverRunContext } from '../src/drivers/types.ts'
 import type { SafeOutputProposal } from '../src/protocol.ts'
+import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { createHttpDriver } from '../src/drivers/index.ts'
@@ -153,7 +155,7 @@ describe('local-first pulld review execution and security hardening', () => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree') {
-          const pathArg = args[3]
+          const pathArg = args.at(-1)
           if (pathArg === '.pulld.yaml' || pathArg === 'AGENTS.md')
             return { exitCode: 0, stdout: `100644 blob ${BASE_SHA}\t${pathArg}\n`, stderr: '' }
           return { exitCode: 0, stdout: '', stderr: '' }
@@ -865,7 +867,7 @@ describe('local-first pulld review execution and security hardening', () => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree') {
-          if (args[3] === '.pulld.yaml')
+          if (args.at(-1) === '.pulld.yaml')
             return { exitCode: 0, stdout: `100644 blob ${BASE_SHA}\t.pulld.yaml\n`, stderr: '' }
           return { exitCode: 0, stdout: '', stderr: '' }
         }
@@ -1451,8 +1453,8 @@ describe('local-first pulld review execution and security hardening', () => {
         if (cmd === 'git' && args.includes('diff') && args.includes(HEAD_SHA) && args.includes('--name-status'))
           return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree') {
-          lsTreeShas.push(args[2] ?? '')
-          if (args[2] === BASE_SHA && args[3] === '.pulld.yaml')
+          lsTreeShas.push(args.at(-2) ?? '')
+          if (args.at(-2) === BASE_SHA && args.at(-1) === '.pulld.yaml')
             return { exitCode: 0, stdout: `100644 blob ${BASE_SHA}\t.pulld.yaml\n`, stderr: '' }
           return { exitCode: 0, stdout: '', stderr: '' }
         }
@@ -1627,15 +1629,13 @@ describe('local-first pulld review execution and security hardening', () => {
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
 
-    const res = await runLocalReview({
+    const options = {
       prNumber: 77,
       preset: 'strict',
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
-      bwrapAvailable: false,
-      unsafeNoSandbox: true,
       drivers: [forkDriver],
-      exec: async (cmd, args) => {
+      exec: async (cmd: string, args: readonly string[]) => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
           return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'remote')
@@ -1681,8 +1681,18 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
         return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
       },
-    })
+    }
 
+    // A fork can be hostile, so --unsafe-no-sandbox never applies to one.
+    for (const bwrapAvailable of [true, false]) {
+      expect(await runLocalReview({ ...options, bwrapAvailable, unsafeNoSandbox: true })).toMatchObject({
+        _tag: 'Err',
+        error: { _tag: 'Configuration', message: expect.stringContaining('fork') },
+      })
+    }
+    expect(roundsRun).toBe(0)
+
+    const res = await runLocalReview({ ...options, bwrapAvailable: true })
     expect(res._tag).toBe('Ok')
     // Even for a plain src/utils.ts edit, external fork MUST trigger the round 2 dedicated security pass.
     expect(roundsRun).toBe(2)
@@ -3367,5 +3377,193 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(opencodeRes.error._tag).toBe('Configuration')
       expect(opencodeRes.error.message).toContain('OPENROUTER_API_KEY')
     }
+  })
+})
+
+describe('linked rule and policy files', () => {
+  /** Commits `files` and `links` on main, then leaves one uncommitted edit to review. */
+  async function linkedRepo(files: Record<string, string>, links: Record<string, string>): Promise<string> {
+    const repo = await mkdtemp(join(tmpdir(), 'pulld-linked-rules-'))
+    tempDirs.push(repo)
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, stdio: 'pipe' })
+    git('init', '-b', 'main')
+    for (const [path, content] of Object.entries({ 'README.md': 'hello\n', ...files })) {
+      await mkdir(dirname(join(repo, path)), { recursive: true })
+      await writeFile(join(repo, path), content, 'utf8')
+    }
+    for (const [path, target] of Object.entries(links))
+      await symlink(target, join(repo, path))
+    git('add', '-A')
+    git('commit', '-m', 'chore: init')
+    await writeFile(join(repo, 'README.md'), 'hello world\n', 'utf8')
+    return repo
+  }
+
+  function promptDriver(prompts: string[]): AgentDriver {
+    return {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async (ctx) => {
+        prompts.push(ctx.userPrompt)
+        return ok({
+          finalText: '',
+          proposals: [{ type: 'post_review', prNumber: ctx.job.repo.prNumber!, event: 'COMMENT', body: '', comments: [], findings: [] }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+  }
+
+  async function reviewLinkedRepo(repo: string) {
+    const prompts: string[] = []
+    const result = await runLocalReview({
+      cwd: repo,
+      env: { HOME: repo, XDG_CONFIG_HOME: repo },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [promptDriver(prompts)],
+    })
+    return { result, prompt: prompts[0] ?? '' }
+  }
+
+  it('reviews a repository whose CLAUDE.md links to AGENTS.md and sends the rules once', async () => {
+    const repo = await linkedRepo({ 'AGENTS.md': 'RULE_SENTINEL\n' }, { 'CLAUDE.md': 'AGENTS.md' })
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(prompt.split('RULE_SENTINEL')).toHaveLength(2)
+    expect(result).not.toHaveProperty('value.warnings')
+  })
+
+  it('follows a link into another folder, through a second link', async () => {
+    const repo = await linkedRepo(
+      { 'docs/rules/agents.md': 'NESTED_SENTINEL\n' },
+      { 'docs/current.md': 'rules/agents.md', 'AGENTS.md': './docs/current.md' },
+    )
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(prompt).toContain('--- AGENTS.md ---\nNESTED_SENTINEL')
+  })
+
+  it('follows a link to a file whose name is not ASCII', async () => {
+    const repo = await linkedRepo({ 'docs/règles.md': 'ACCENT_RULE\n' }, { 'CLAUDE.md': 'docs/règles.md' })
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(prompt).toContain('ACCENT_RULE')
+    expect(result).not.toHaveProperty('value.warnings')
+  })
+
+  it.each([
+    ['directly', { 'CLAUDE.md': '.env' }],
+    ['through a second link', { 'CLAUDE.md': 'notes.md', 'notes.md': 'config/.env.local' }],
+  ])('never sends a credential file that a rule file links to %s', async (_case, links) => {
+    const repo = await linkedRepo({ '.env': 'TOKEN=SECRET_SENTINEL\n', 'config/.env.local': 'TOKEN=SECRET_SENTINEL\n', 'AGENTS.md': 'KEPT_RULE\n' }, links)
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', warnings: [expect.stringContaining('CLAUDE.md')] } })
+    expect(prompt).toContain('KEPT_RULE')
+    expect(prompt).not.toContain('SECRET_SENTINEL')
+  })
+
+  it.each([
+    ['an absolute path', { 'CLAUDE.md': '/etc/passwd' }],
+    ['a path outside the repository', { 'CLAUDE.md': '../../etc/passwd' }],
+    ['a missing file', { 'CLAUDE.md': 'missing.md' }],
+    ['a folder', { 'CLAUDE.md': 'docs' }],
+    ['itself', { 'CLAUDE.md': 'CLAUDE.md' }],
+  ])('skips a rule file that links to %s and warns once', async (_case, links) => {
+    const repo = await linkedRepo({ 'AGENTS.md': 'KEPT_RULE\n', 'docs/note.md': 'note\n' }, links)
+    const { result, prompt } = await reviewLinkedRepo(repo)
+    expect(result).toMatchObject({
+      _tag: 'Ok',
+      value: { status: 'reviewed', warnings: [expect.stringContaining('CLAUDE.md')] },
+    })
+    expect(prompt).toContain('KEPT_RULE')
+    expect(prompt).not.toContain('--- CLAUDE.md ---')
+    expect(prompt).not.toContain('root:')
+  })
+
+  // GitHub answers with the text of the target and the blob hash of the link.
+  it.each([
+    { target: '/etc/passwd', followed: false, kept: false },
+    { target: '.env', followed: true, kept: false },
+    { target: 'docs/rules.md', followed: true, kept: true },
+  ])('reads a pull request rule file that links to $target (kept: $kept)', async ({ target, followed, kept }) => {
+    const prompts: string[] = []
+    const file = (text: string, sha = createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0${text}`).digest('hex')) =>
+      ({ type: 'file', encoding: 'base64', content: Buffer.from(text).toString('base64'), sha })
+    const linkSha = 'e'.repeat(40)
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-linked-pr-'))
+    tempDirs.push(dir)
+    const api: Record<string, unknown> = {
+      'repos/acme/app/pulls/7': {
+        number: 7,
+        state: 'open',
+        title: 'docs: hello',
+        changed_files: 1,
+        base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+        head: { ref: 'docs', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+      },
+      [`repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`]: { files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }] },
+      [`repos/acme/app/contents/AGENTS.md?ref=${BASE_SHA}`]: file('REGULAR_RULE\n'),
+      [`repos/acme/app/contents/CLAUDE.md?ref=${BASE_SHA}`]: followed ? file('TARGET_TEXT\n', linkSha) : { type: 'symlink', target, size: 11 },
+      [`repos/acme/app/git/blobs/${linkSha}`]: { encoding: 'base64', content: Buffer.from(target).toString('base64') },
+      [`repos/acme/app/contents/${target}?ref=${BASE_SHA}`]: file('TARGET_TEXT\n'),
+    }
+    const result = await runLocalReview({
+      prNumber: 7,
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [promptDriver(prompts)],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'gh' && args[1] === '-H')
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+        const body = cmd === 'gh' ? api[args[1] ?? ''] : undefined
+        return body
+          ? { exitCode: 0, stdout: JSON.stringify(body), stderr: '' }
+          : { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      },
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(prompts[0]).toContain('REGULAR_RULE')
+    if (kept) {
+      expect(prompts[0]).toContain('TARGET_TEXT')
+      expect(result).not.toHaveProperty('value.warnings')
+    }
+    else {
+      expect(prompts[0]).not.toContain('TARGET_TEXT')
+      expect(result).toMatchObject({ value: { warnings: [expect.stringContaining('CLAUDE.md')] } })
+    }
+  })
+
+  it('prints the warning on stderr so that JSON output stays clean', async () => {
+    const repo = await linkedRepo({}, { 'CLAUDE.md': '/etc/passwd' })
+    let out = ''
+    let errOut = ''
+    const code = await runCli(['review', '--unsafe-no-sandbox', '--json'], {
+      cwd: repo,
+      env: { HOME: repo, XDG_CONFIG_HOME: repo },
+      platform: 'linux',
+      probeSandbox: () => false,
+      drivers: [promptDriver([])],
+      stdout: (text) => { out += text },
+      stderr: (text) => { errOut += text },
+    })
+    expect(code).toBe(0)
+    expect(JSON.parse(out)).toMatchObject({ status: 'reviewed' })
+    expect(errOut).toContain('CLAUDE.md')
+  })
+
+  it('follows a linked .pulld.yaml, and stops the review when the link is bad', async () => {
+    const good = await linkedRepo({ 'config/pulld.yaml': 'preset: strict\n' }, { '.pulld.yaml': 'config/pulld.yaml' })
+    expect((await reviewLinkedRepo(good)).result).toMatchObject({ _tag: 'Ok', value: { preset: 'strict' } })
+
+    const bad = await linkedRepo({}, { '.pulld.yaml': '/etc/passwd' })
+    const { result, prompt } = await reviewLinkedRepo(bad)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('.pulld.yaml') } })
+    expect(prompt).toBe('')
   })
 })

@@ -25,10 +25,12 @@ interface Scenario {
   confirmed?: boolean
   autoMergeBy?: { login: string, type: string }
   botName?: string
+  /** The first pass finishes and the security pass reaches the limit. */
+  firstPassDone?: boolean
 }
 
 /** Runs one review that ends at a plan limit, on a fake GitHub, and returns what a person would see. */
-async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed = true, autoMergeBy, botName }: Scenario) {
+async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed = true, autoMergeBy, botName, firstPassDone }: Scenario) {
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
     comment: earlier
@@ -46,6 +48,7 @@ async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed
     autoMerge: autoMergeBy !== undefined,
   }
   let jobId = ''
+  let jobs = 0
   const repository = { full_name: 'acme/app' }
   const pull = (): JsonObject => ({
     number: 7,
@@ -85,6 +88,7 @@ async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed
       const body = init?.body ? JSON.parse(String(init.body)) : {}
       if (path === '/v1/jobs') {
         jobId = body.id
+        jobs++
         return Response.json({ id: jobId, connectedWorkers: 1 }, { status: 201 })
       }
       if (path === '/graphql') {
@@ -126,10 +130,16 @@ async function reviewAtLimit({ earlier, policy = 'preset: balanced\n', confirmed
         close: () => listeners.get('close')?.({}),
         addEventListener: (type, listener) => listeners.set(type, listener),
       }
-      const events: JobEventPayload[] = [
-        { type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
-        { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', retryAt: '2099-12-28T13:00:00.000Z', ...(confirmed ? { limitConfirmed: true } : {}) },
-      ]
+      const events: JobEventPayload[] = firstPassDone && jobs === 1
+        ? [
+            { type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
+            { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] } },
+            { type: 'job.completed', status: 'succeeded' },
+          ]
+        : [
+            { type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
+            { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', retryAt: '2099-12-28T13:00:00.000Z', ...(confirmed ? { limitConfirmed: true } : {}) },
+          ]
       queueMicrotask(() => {
         listeners.get('open')?.({})
         events.forEach((event, index) => listeners.get('message')?.({ data: JSON.stringify({ _tag: 'RelayEvent', event: { ...event, seq: index + 1, ts: index + 1, jobId } }) }))
@@ -155,6 +165,14 @@ it.each<[string, Scenario]>([
   expect(seen).toMatchObject({ check: 'neutral', jobFails: false, autoMerge: scenario.autoMergeBy !== undefined })
   expect(seen.comment).toContain('⚪ **Review incomplete** · The agent provider reached its usage limit.')
   expect(seen.comment).toContain('The limit resets on 28 December at 13:00 UTC. This limit does not block your merge.')
+})
+
+it('posts the finished first pass as partial and ends grey when only the security pass reaches the limit', async () => {
+  const seen = await reviewAtLimit({ firstPassDone: true, policy: 'preset: strict\nmergeRisk:\n  sensitivePaths: [src/a.ts]\n' })
+  expect(seen).toMatchObject({ check: 'neutral', jobFails: false, labels: ['pulld:needs-review'] })
+  expect(seen.comment).toContain('**Partial review.** The security review did not finish. The agent provider reached its usage limit.')
+  expect(seen.comment).toContain('This limit does not block your merge.')
+  expect(seen.comment).not.toContain('**Ready**')
 })
 
 it.each([undefined, 'Acme Reviewer'])('turns off its own auto-merge, also when the bot name is %s', async (botName) => {

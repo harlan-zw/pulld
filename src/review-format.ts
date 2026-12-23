@@ -119,11 +119,15 @@ export interface PartialReview {
   reason: string
   /** Changed files that did not fit in the review. */
   omittedFiles?: readonly string[]
+  /** The headline of an earlier review that blocked. A partial review does not clear it. */
+  previousBlocked?: string
   /** Set when a later run can finish the review. */
   retry?: ReviewRetry
 }
 
 const MAX_LISTED_OMITTED_FILES = 10
+
+export const PARTIAL_REVIEW_LEAD = '**Partial review.**'
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
@@ -135,9 +139,16 @@ export function describePartialReview(partial: PartialReview): string {
 
 /** A partial review always asks for a person, so no renderer can call it Ready. */
 function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview }): ReviewRiskFlag | undefined {
-  if (!input.partial || input.riskFlag?.kind === 'delicate')
-    return input.riskFlag
-  return { ...input.riskFlag, kind: 'review', label: 'partial review' }
+  return input.riskFlag ?? (input.partial ? { kind: 'review', label: 'partial review' } : undefined)
+}
+
+function partialReviewLines(partial: PartialReview | undefined, blocked: boolean): string[] {
+  if (!partial)
+    return []
+  const earlier = !blocked && partial.previousBlocked
+    ? ['An earlier review blocked this pull request. This review does not clear it.', '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
+    : []
+  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...earlier]
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
@@ -1334,7 +1345,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
-    ...(input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []),
+    ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1419,7 +1430,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const partialLines = input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []
+  const partialLines = partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES')
   const headerLines = [...markers, status, '', ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0

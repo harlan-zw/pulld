@@ -179,7 +179,7 @@ import {
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { fitReviewDiff, isGeneratedPath } from './review-diff.ts'
+import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
 import {
   commitLink,
   describePartialReview,
@@ -827,7 +827,7 @@ async function readRelayError(
   return { code: rawCode, detail }
 }
 
-function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void> {
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted)
       return resolve()
@@ -839,6 +839,40 @@ function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void
     }
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+const SNAPSHOT_UPLOAD_RETRY_DELAYS_MS = [1_000, 3_000]
+
+/**
+ * A gateway can fail once, or time out after the relay stored the snapshot. The relay never replaces a stored
+ * snapshot, so each try needs its own address.
+ */
+async function uploadSnapshot(options: {
+  snapshotId: string
+  endpoint: (snapshotId: string) => string
+  send: (endpoint: string) => Promise<Response>
+  signal: AbortSignal | undefined
+  log: (message: string) => void
+}): Promise<Result<{ endpoint: string, response: Response }>> {
+  const signal = options.signal ?? new AbortController().signal
+  // A gateway that never answers can hold each try for minutes. Leave time to post a finished review.
+  const retryUntil = Date.now() + 120_000
+  for (let attempt = 0; ; attempt++) {
+    const endpoint = options.endpoint(attempt === 0 ? options.snapshotId : `${options.snapshotId}-${attempt + 1}`)
+    const sent = await Promise.resolve().then(() => options.send(endpoint)).then(ok, () => err<TaskFailure>({
+      _tag: 'Transient',
+      message: 'Failed to upload stripped snapshot to relay.',
+    }))
+    const status = sent._tag === 'Ok' ? sent.value.status : undefined
+    const delayMs = SNAPSHOT_UPLOAD_RETRY_DELAYS_MS[attempt]
+    if (delayMs !== undefined && Date.now() < retryUntil && !signal.aborted && (status === undefined || [502, 503, 504].includes(status))) {
+      options.log(`[pulld] system: Snapshot upload failed (${status === undefined ? 'network error' : `HTTP ${status}`}). Trying again in ${delayMs / 1000}s.`)
+      await waitForRetry(delayMs, signal)
+      if (!signal.aborted)
+        continue
+    }
+    return sent._tag === 'Ok' ? ok({ endpoint, response: sent.value }) : sent
+  }
 }
 
 async function registerRelayJob(options: {
@@ -878,7 +912,7 @@ async function registerRelayJob(options: {
       const retryAt = Date.now() + delayMs
       if (attempt === 0 && delayMs > 0 && retryAt < deadline) {
         options.log(`[pulld] system: GitHub could not verify the pull request. Retrying registration in ${retryAfter}s.`)
-        await waitForRegistrationRetry(delayMs, signal)
+        await waitForRetry(delayMs, signal)
         if (Date.now() < deadline)
           continue
       }
@@ -3283,7 +3317,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(ignorePaths ? { ignorePaths } : {}),
         })
   }
-  if (!capturedDiff && !willUploadSnapshot && allowedOutputs.includes('post_review') && hasGitHubAuth) {
+  // A shallow checkout has no base commit, so ask GitHub for the diff.
+  if (!capturedDiff && allowedOutputs.includes('post_review') && hasGitHubAuth) {
     capturedDiff = await fetchPullRequestDiffFromGitHub({
       repoPath,
       ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
@@ -3326,11 +3361,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     || (usesContextFallbackDiff && contextFit?.truncated === true)
   const hasExplicitMetadataPrDiff = typeof baseMetadata?.prDiff === 'string' && baseMetadata.prDiff.trim().length > 0
   const securityDiffTruncated = capturedDiff?.truncated === true || effectivePrDiffTruncated
-  const omittedDiffFiles = [
+  const omittedDiffFiles = readingOrder([
     ...(capturedDiff?.omittedFiles ?? []),
     ...(metadataFit?.omittedFiles ?? []),
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
-  ]
+  ], path => isGeneratedPath(path, ignorePaths))
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff
     : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
@@ -3339,6 +3374,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     : !securityDiffDelivered
         ? 'Complete pinned PR diff could not be captured; complete diff coverage is required for security review.'
         : undefined
+  const partialDiffReason = securityDiffTruncated
+    ? 'The diff is too large to review in full'
+    : willUploadSnapshot
+      ? 'The review had no diff to read. If the checkout is shallow, set `fetch-depth: 0` in the `actions/checkout` step'
+      : 'GitHub did not return the diff. Run the workflow again. If the pull request is very large, split it'
   if (isDedicatedSecurityPass && securityDiffIncompleteReason) {
     const failure: TaskFailure = {
       _tag: 'Permanent',
@@ -3441,8 +3481,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     snapshotRules = built.value.ruleFiles
     strippedEntries = built.value.strippedFiles.length
-    const snapshotId = `snap-${jobId}`
-    const uploadEndpoint = `${relayBase}/v1/snapshots/${encodeURIComponent(snapshotId)}`
     let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
     let uploadContentType = 'application/gzip'
     if (encryptionPublicKey) {
@@ -3455,34 +3493,38 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       uploadBody = new Uint8Array(encodeSealedSnapshot(sealed.value))
       uploadContentType = 'application/octet-stream'
     }
-    const uploadRes = await Promise.resolve().then(() => fetchFn(uploadEndpoint, {
-      method: 'PUT',
-      headers: {
-        ...relayHeaders,
-        'content-type': uploadContentType,
-      },
-      body: uploadBody as BodyInit,
-      ...(options.signal ? { signal: options.signal } : {}),
-    })).then(ok, () => err<TaskFailure>({
-      _tag: 'Transient',
-      message: 'Failed to upload stripped snapshot to relay.',
-    }))
+    const uploadRes = await uploadSnapshot({
+      snapshotId: `snap-${jobId}`,
+      endpoint: id => `${relayBase}/v1/snapshots/${encodeURIComponent(id)}`,
+      send: endpoint => fetchFn(endpoint, {
+        method: 'PUT',
+        headers: {
+          ...relayHeaders,
+          'content-type': uploadContentType,
+        },
+        body: uploadBody as BodyInit,
+        ...(options.signal ? { signal: options.signal } : {}),
+      }),
+      signal: options.signal,
+      log,
+    })
     if (uploadRes._tag === 'Err') {
       await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', uploadRes.error.message)
       return uploadRes
     }
-    if (!uploadRes.value.ok) {
-      const detail = (await readRelayError(uploadRes.value, actionPrivateDetails))?.detail
+    const { endpoint: uploadEndpoint, response: uploadResponse } = uploadRes.value
+    if (!uploadResponse.ok) {
+      const detail = (await readRelayError(uploadResponse, actionPrivateDetails))?.detail
       const failure: TaskFailure = {
-        _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
+        _tag: uploadResponse.status >= 500 ? 'Transient' : uploadResponse.status === 401 || uploadResponse.status === 403 ? 'Authorization' : 'Permanent',
         message: detail
-          ? `Relay snapshot upload failed with HTTP ${uploadRes.value.status}: ${detail}`
-          : `Relay snapshot upload failed with HTTP ${uploadRes.value.status}.`,
+          ? `Relay snapshot upload failed with HTTP ${uploadResponse.status}: ${detail}`
+          : `Relay snapshot upload failed with HTTP ${uploadResponse.status}.`,
       }
       await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', failure.message)
       return err(failure)
     }
-    const uploadJson = await uploadRes.value.json().catch(() => null)
+    const uploadJson = await uploadResponse.json().catch(() => null)
     if (isPlainObject(uploadJson) && typeof uploadJson.snapshotUrl === 'string')
       snapshotUrl = uploadJson.snapshotUrl
     else if (isPlainObject(uploadJson) && typeof uploadJson.url === 'string')
@@ -5241,16 +5283,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
     // Always post a finished review. When it does not cover the whole change, post it as partial:
-    // it shows its findings, never reads as Ready and never merges. It fails the check unless a plan limit is the only cause.
-    if (postReviewProposal !== undefined && (securityDiffTruncated || securityPassIncompleteReason)
+    // it shows its findings, never reads as Ready, and never merges. It fails the check unless a plan limit is the only cause.
+    if (postReviewProposal !== undefined && (securityDiffIncompleteReason || securityPassIncompleteReason)
       && (!securityPassIncompleteReason || (postReviewProposal.findings !== undefined && !primaryHasUnstructuredReview))) {
       partialReview = {
-        reason: securityDiffTruncated
-          ? 'The diff is too large to review in full'
+        reason: securityDiffIncompleteReason
+          ? partialDiffReason
           : planLimit
             ? `The security review did not finish. ${planLimit.summary}`
             : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails }),
         omittedFiles: omittedDiffFiles,
+        ...(previousHeadline && isBlockingReviewHeadline(previousHeadline) ? { previousBlocked: previousHeadline } : {}),
         ...reviewRetryFor(securityCapacityReason),
       }
     }
@@ -6012,7 +6055,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
     if (partialReview && overview)
-      await reviewLabels.set(overview.verdict === 'blocked' || overview.verdict === 'dismiss' || planLimit?.block === 'earlier_problem' ? 'pulld:blocked' : 'pulld:needs-review')
+      await reviewLabels.set(partialReview.previousBlocked || overview.verdict === 'blocked' || overview.verdict === 'dismiss' ? 'pulld:blocked' : 'pulld:needs-review')
     else if (trigger === 'pr_review' && overview?.id && verifiedReviewInputs && (!result.shouldFail || postReviewGovernance?.changesRequested))
       await reviewLabels.settle(overview.id, checkRunId)
     else

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { capturePullRequestDiffText } from '../src/action/state.ts'
-import { fitReviewDiff } from '../src/review-diff.ts'
+import { fitReviewDiff, readingOrder } from '../src/review-diff.ts'
 
 const tempDirs: string[] = []
 
@@ -47,6 +47,10 @@ describe('fitting a pull request diff into the review limit', () => {
     expect(fitReviewDiff(large + small, 1000)).toEqual({ diff: small, truncated: true, omittedFiles: ['src/a-large.ts'] })
   })
 
+  it('names hand-written files before translations and generated files', () => {
+    expect(readingOrder(['a.snap', 'pnpm-lock.yaml', 'locales/de.json', 'src/app.ts', 'a.snap'])).toEqual(['src/app.ts', 'locales/de.json', 'a.snap', 'pnpm-lock.yaml'])
+  })
+
   it('shows the start of one file that is larger than the limit, and still names it', () => {
     const fitted = fitReviewDiff(addedFile('src/huge.ts', 5000), 1000)
     expect(fitted).toMatchObject({ truncated: true, omittedFiles: ['src/huge.ts'] })
@@ -57,6 +61,26 @@ describe('fitting a pull request diff into the review limit', () => {
   it('treats a line that looks like a header inside a change as content', () => {
     const tricky = `${addedFile('src/a.ts', 200)}+diff --git a/x b/x\n`
     expect(fitReviewDiff(tricky + addedFile('src/b.ts', 2000), 1000)).toEqual({ diff: tricky, truncated: true, omittedFiles: ['src/b.ts'] })
+  })
+
+  // JavaScript also starts a line after these characters. Git does not.
+  it.each(['\r', '\u2028', '\u2029'])('keeps hand-written code under its own name after %j', (separator) => {
+    const evil = `${addedFile('src/evil.ts', 200)}+// ${separator}diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n+export const BACKDOOR = 1\n+${'e'.repeat(900)}\n`
+    expect(fitReviewDiff(evil, 500).omittedFiles).toEqual(['src/evil.ts'])
+  })
+
+  it.each([
+    ['a longer name with the same start', 'diff --git a/foo.ts b/foo2.ts\nsimilarity index 90%\nrename from foo.ts\nrename to foo2.ts\n--- a/foo.ts\n+++ b/foo2.ts\n@@ -1 +1 @@\n', 'foo2.ts'],
+    ['a folder called a', 'diff --git a/a/foo.ts b/a/foo2.ts\nsimilarity index 90%\nrename from a/foo.ts\nrename to a/foo2.ts\n--- a/a/foo.ts\n+++ b/a/foo2.ts\n@@ -1 +1 @@\n', 'a/foo2.ts'],
+    ['a rename with no other change', 'diff --git a/foo.ts b/foo2.ts\nsimilarity index 100%\nrename from foo.ts\nrename to foo2.ts\n', 'foo2.ts'],
+    ['a deleted file', 'diff --git a/gone.ts b/gone.ts\ndeleted file mode 100644\n--- a/gone.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n', 'gone.ts'],
+    ['a binary file with a space', 'diff --git a/img one.png b/img one.png\nindex 1..2 100644\nBinary files a/img one.png and b/img one.png differ\n', 'img one.png'],
+    ['a mode change', 'diff --git a/bin/run b/bin/run\nold mode 100644\nnew mode 100755\n', 'bin/run'],
+    ['a space in a text file', 'diff --git a/a b.ts b/a b.ts\n--- a/a b.ts\t\n+++ b/a b.ts\t\n@@ -1 +1 @@\n', 'a b.ts'],
+    ['a quoted name', 'diff --git "a/r\\303\\250gles \\"x\\".md" "b/r\\303\\250gles \\"x\\".md"\n--- "a/r\\303\\250gles \\"x\\".md"\n+++ "b/r\\303\\250gles \\"x\\".md"\n@@ -1 +1 @@\n', 'règles "x".md'],
+    ['a quoted binary name', 'diff --git "a/\\303\\250.png" "b/\\303\\250.png"\nBinary files differ\n', 'è.png'],
+  ])('names %s', (_case, header, name) => {
+    expect(fitReviewDiff(`${header}+${'x'.repeat(500)}\n`, 100).omittedFiles).toEqual([name])
   })
 
   it('never reports a clipped text without headers as complete', () => {

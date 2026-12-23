@@ -31,7 +31,7 @@ import {
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
-import { fitReviewDiff, isGeneratedPath, splitDiffFiles } from '../review-diff.ts'
+import { fitReviewDiff, isGeneratedPath, readingOrder, splitDiffFiles } from '../review-diff.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
@@ -418,9 +418,20 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
         return undefined
       if (diffOutcome.stdout.length <= MAX_CAPTURED_PR_DIFF_CHARS)
         return { diff: diffOutcome.stdout, truncated: false, omittedFiles: [] }
-      const paths = splitDiffFiles(diffOutcome.stdout).flatMap(file => file.path ?? [])
-      const marked = await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), paths)
-      return fitReviewDiff(diffOutcome.stdout, MAX_CAPTURED_PR_DIFF_CHARS, path => marked.has(path) || isGeneratedPath(path, ignorePaths))
+      const names = await execFileAsync('git', ['diff', '--name-only', '-z', range, '--', '.', ':!dist/action.mjs'], {
+        cwd: workspaceDir,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+      }).then(r => r.stdout.split('\0').filter(Boolean), () => [])
+      const marked = await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), names)
+      const isGenerated = (path: string): boolean => marked.has(path) || isGeneratedPath(path, ignorePaths)
+      // When Git printed too much, its last file is cut and later files are missing.
+      const lastFile = diffOutcome.stdout.lastIndexOf('\ndiff --git ')
+      const whole = diffOutcome.maxBufferExceeded && lastFile >= 0 ? diffOutcome.stdout.slice(0, lastFile + 1) : diffOutcome.stdout
+      const fitted = fitReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, isGenerated)
+      const omitted = new Set(fitted.omittedFiles)
+      const shown = new Set(splitDiffFiles(fitted.diff).flatMap(file => file.path === undefined || omitted.has(file.path) ? [] : file.path))
+      return { diff: fitted.diff, truncated: true, omittedFiles: readingOrder([...omitted, ...names.filter(name => !shown.has(name))], isGenerated) }
     }
   }
   return undefined

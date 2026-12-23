@@ -417,12 +417,14 @@ describe('pulld action v1', () => {
     ['dry run', 'passed', 'ready'],
     ['partial', 'passed', 'needs-review'],
     ['partial with changes requested', 'passed', 'blocked'],
+    ['partial after a blocker', 'passed', 'blocked'],
+    ['no diff', 'passed', 'needs-review'],
   ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
-    const partial = scenario === 'partial' || scenario === 'partial with changes requested'
+    const partial = scenario === 'partial' || scenario === 'partial with changes requested' || scenario === 'partial after a blocker' || scenario === 'no diff'
     const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round' || scenario === 'partial with changes requested'
     const withApp = (veto || partial) && ci !== 'without App'
     let checkConclusion: string | undefined
@@ -440,7 +442,9 @@ describe('pulld action v1', () => {
     }
     let overview = reused
       ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [], changesRequested: veto })
-      : ''
+      : scenario === 'partial after a blocker'
+        ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: 'd'.repeat(40), baseRef: 'main', reviewedBaseSha: base.sha, prNumber: 47, findings: [], changesRequested: true })
+        : ''
     let liveHead = sha
     const supersede = () => {
       overview = overview.replace('**Ready**', '**Blocked**')
@@ -486,6 +490,8 @@ describe('pulld action v1', () => {
         user: { login: scenario === 'untrusted comment' ? 'other' : ci === 'previous App removed' ? 'github-actions[bot]' : 'pulld-bot[bot]' },
         ...(scenario === 'untrusted comment' || ci === 'previous App removed' ? {} : { performed_via_github_app: { id: 88 } }),
       }
+      if (path === '/issues/comments/91' && method === 'PATCH')
+        overview = body.body
       if (path === '/issues/comments/91')
         return Response.json(comment)
       if (path === '/issues/47/comments')
@@ -584,7 +590,7 @@ describe('pulld action v1', () => {
         repository: 'owner/repo',
         headSha: sha,
         reportReview: true,
-        metadata: { prDiff: '+updated', prDiffTruncated: partial },
+        metadata: scenario === 'no diff' ? {} : { prDiff: '+updated', prDiffTruncated: partial },
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
@@ -673,8 +679,9 @@ describe('pulld action v1', () => {
         expect(await action).toMatchObject({ value: { shouldFail: true } })
         expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
         expect(writes).not.toContain('pulld:ready')
-        expect(overview).toContain('**Partial review.** The diff is too large to review in full.')
+        expect(overview).toContain(`**Partial review.** ${scenario === 'no diff' ? 'GitHub did not return the diff.' : 'The diff is too large to review in full.'}`)
         expect(overview).not.toContain('Ready')
+        expect(overview.includes('An earlier review blocked this pull request.')).toBe(scenario === 'partial after a blocker')
         // Without the reviewed commit, no later run can reuse this result or turn it ready.
         expect(overview).not.toContain('pulld:reviewed-sha:')
       }
@@ -2060,6 +2067,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const res = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha,
@@ -3414,6 +3422,7 @@ describe('pulld action v1', () => {
     }
 
     const res = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -3484,6 +3493,7 @@ describe('pulld action v1', () => {
     // Verify pull_request_review_comment infers review_comment trigger and reply_review_comment output for maintainers
     submittedJob = null
     const rcRes = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -5153,6 +5163,7 @@ describe('pulld action v1', () => {
       }) as unknown as typeof globalThis.fetch
 
       const res = await runAction({
+        metadata: { prDiff: '+change' },
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,
@@ -5414,6 +5425,7 @@ describe('pulld action v1', () => {
       }) as unknown as typeof globalThis.fetch
 
       const res = await runAction({
+        metadata: { prDiff: '+change' },
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,
@@ -7058,6 +7070,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const skippedRes = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -7133,6 +7146,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const runMalformed = (commentBody: string) => runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -7238,6 +7252,7 @@ describe('pulld action v1', () => {
     }) as unknown as typeof globalThis.fetch
 
     const delicateRes = await runAction({
+      metadata: { prDiff: '+change' },
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
