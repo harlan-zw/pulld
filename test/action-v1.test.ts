@@ -26,6 +26,7 @@ import {
 } from '../src/review-format.ts'
 import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
+import { diffOf } from './fixtures/diff.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -419,12 +420,17 @@ describe('pulld action v1', () => {
     ['partial with changes requested', 'passed', 'blocked'],
     ['partial after a blocker', 'passed', 'blocked'],
     ['no diff', 'passed', 'needs-review'],
+    ['built file', 'passed', 'needs-review'],
+    ['only a built file', 'passed', 'needs-review'],
+    ['diff without a changed file', 'passed', 'needs-review'],
+    ['an answer that is no diff', 'passed', 'needs-review'],
+    ['no change', 'passed', null],
   ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
-    const partial = scenario === 'partial' || scenario === 'partial with changes requested' || scenario === 'partial after a blocker' || scenario === 'no diff'
+    const partial = scenario === 'partial' || scenario === 'partial with changes requested' || scenario === 'partial after a blocker' || scenario === 'no diff' || scenario === 'diff without a changed file' || scenario === 'an answer that is no diff'
     const veto = scenario === 'changes requested' || scenario === 'reuse blocked' || scenario === 'later clean round' || scenario === 'partial with changes requested'
     const withApp = (veto || partial) && ci !== 'without App'
     let checkConclusion: string | undefined
@@ -470,6 +476,21 @@ describe('pulld action v1', () => {
         const head = { sha: liveHead, repo: { full_name: scenario === 'fork' ? 'other/repo' : 'owner/repo' } }
         return Response.json({ state: 'open', head, base, merge_commit_sha: mergeSha, labels: [...labels].map(name => ({ name })) })
       }
+      if (path.startsWith('/compare/') && scenario.endsWith('built file')) {
+        return new Response(diffOf(...(scenario === 'built file' ? ['README.md'] : []), 'dist/action.mjs'))
+      }
+      if (path === '/pulls/47/files' && scenario.endsWith('built file')) {
+        const names = scenario === 'built file' ? ['README.md', 'dist/action.mjs'] : ['dist/action.mjs']
+        return Response.json(names.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1 })))
+      }
+      if (path.startsWith('/compare/') && scenario === 'diff without a changed file')
+        return new Response(diffOf('docs/other.md'))
+      if (path.startsWith('/compare/') && scenario === 'an answer that is no diff')
+        return new Response('<html>Unicorn</html>')
+      if (path.startsWith('/compare/') && scenario === 'no change')
+        return new Response('')
+      if (path === '/pulls/47/files' && scenario === 'no change')
+        return Response.json([])
       if (path === '/pulls/47/files' && scenario === 'missing files')
         return Response.json({}, { status: 503 })
       if (path === '/pulls/47/files' && scenario === 'new policy')
@@ -590,7 +611,7 @@ describe('pulld action v1', () => {
         repository: 'owner/repo',
         headSha: sha,
         reportReview: true,
-        metadata: scenario === 'no diff' ? {} : { prDiff: '+updated', prDiffTruncated: partial },
+        metadata: ['no diff', 'built file', 'only a built file', 'diff without a changed file', 'an answer that is no diff', 'no change'].includes(scenario) ? {} : { prDiff: '+updated', prDiffTruncated: partial },
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
@@ -679,11 +700,22 @@ describe('pulld action v1', () => {
         expect(await action).toMatchObject({ value: { shouldFail: true } })
         expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
         expect(writes).not.toContain('pulld:ready')
-        expect(overview).toContain(`**Partial review.** ${scenario === 'no diff' ? 'GitHub did not return the diff.' : 'The diff is too large to review in full.'}`)
+        expect(overview).toContain(`**Partial review.** ${scenario === 'no diff' || scenario === 'an answer that is no diff' ? 'GitHub did not return the diff.' : scenario === 'diff without a changed file' ? 'The diff does not contain every changed file. Left out: `README.md`.' : 'The diff is too large to review in full.'}`)
         expect(overview).not.toContain('Ready')
         expect(overview.includes('An earlier review blocked this pull request.')).toBe(scenario === 'partial after a blocker')
         // Without the reviewed commit, no later run can reuse this result or turn it ready.
         expect(overview).not.toContain('pulld:reviewed-sha:')
+      }
+      if (scenario === 'no change') {
+        expect(await action).toMatchObject({ value: { shouldFail: false } })
+        expect(overview).not.toContain('Partial review')
+      }
+      if (scenario.endsWith('built file')) {
+        expect(writes).not.toContain('pulld:ready')
+        expect(overview).toContain('Not read: `dist/action.mjs` (built file).')
+        expect(overview).not.toContain('Ready')
+        expect(await action).toMatchObject({ value: { shouldFail: false } })
+        expect(outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'review' })
       }
       if (scenario === 'new head' || ci === 'head changed during write' || ci === 'base changed during write')
         expect(outputs).toMatchObject({ 'review-status': 'incomplete', 'reviewed-sha': sha, 'review-reason': ci === 'base changed during write' ? 'base_changed' : 'head_changed', 'blocking-count': '' })
@@ -6912,7 +6944,7 @@ describe('pulld action v1', () => {
     }
   })
 
-  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base', 'Blocked before dismissal'])('checks the base before reusing %s on ignored files', async (verdict) => {
+  it.each(['Ready', 'Ready with a built file', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base', 'Blocked before dismissal'])('checks the base before reusing %s on ignored files', async (verdict) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
     tempDirs.push(repoDir)
 
@@ -6936,8 +6968,10 @@ describe('pulld action v1', () => {
     await execFileAsync('git', ['commit', '-am', 'feat: bump version'], { cwd: repoDir })
     const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
-    // Artifact-only commit touching dist/action.mjs and ignored generated/**
-    await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v2\n', 'utf8')
+    // A built file runs code, so only the ignored data file can reuse the earlier result.
+    const builtFile = verdict === 'Ready with a built file'
+    if (builtFile)
+      await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v2\n', 'utf8')
     await writeFile(join(repoDir, 'generated', 'schema.json'), '{"v":2}\n', 'utf8')
     await execFileAsync('git', ['commit', '-am', 'chore: rebuild dist/action.mjs'], { cwd: repoDir })
     const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
@@ -6983,7 +7017,7 @@ describe('pulld action v1', () => {
             `<!-- pulld:reviewed-base-sha:${reviewedBase} -->`,
             verdict === 'Review incomplete'
               ? '🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · changes requested</sub>'
-              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : verdict}** · V65`,
+              : `${verdict.startsWith('Ready') ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : builtFile ? 'Ready' : verdict}** · V65`,
             '<sub>pulld automated review</sub>',
           ].join('\n'),
         }, ...(dismissed ? [{ id: 9102, user: { login: 'github-actions[bot]' }, body: formatDismissedMarker('f'.repeat(64)) }] : [])]), { status: 200 })
@@ -7016,7 +7050,7 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
 
-    if (oldBase || dismissed) {
+    if (oldBase || dismissed || builtFile) {
       expect(relayCalled).toBe(true)
       expect(checkRunBodies).not.toContainEqual(expect.objectContaining({ conclusion: 'failure' }))
       return
@@ -7032,6 +7066,7 @@ describe('pulld action v1', () => {
       conclusion: verdict === 'Ready' ? 'neutral' : 'failure',
       output: {
         title: verdict === 'Ready' ? 'No reviewable changes since last review' : 'Changes needed',
+        summary: expect.stringContaining('Not read: `generated/schema.json` (ignored by this repository).'),
       },
     })
   })

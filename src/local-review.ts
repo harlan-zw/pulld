@@ -32,6 +32,7 @@ import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/rout
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
+import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
@@ -484,6 +485,7 @@ async function defaultLocalExec(
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(command === 'git' ? { env: withExplicitGitFolders(process.env) } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''
