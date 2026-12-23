@@ -1,41 +1,6 @@
 <template>
   <div class="hero-sweep flex flex-col justify-between">
-    <header class="pulld-wrap w-full pt-4 pb-1.5 flex items-center justify-between gap-4 relative z-20">
-      <NuxtLink
-        to="/"
-        class="inline-flex items-center gap-2.5 min-h-11 font-extrabold text-[19px] tracking-[-0.04em] text-ink"
-        aria-label="Pulldemon home"
-      >
-        <PulldemonMark :size="26" />
-        <span>Pulldemon</span>
-      </NuxtLink>
-
-      <nav class="hidden lg:flex items-center gap-4 lg:gap-6 text-sm font-semibold text-ink/72" aria-label="Primary">
-        <a href="#examples" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Real reviews</a>
-        <a href="#how-it-works" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">How it works</a>
-        <a href="#sandbox" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Sandbox</a>
-        <a href="#providers" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Providers</a>
-        <a href="#license" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">License</a>
-      </nav>
-
-      <div class="flex items-center gap-2">
-        <a
-          href="https://github.com/harlan-zw/pulld"
-          target="_blank"
-          rel="noopener"
-          class="inline-flex items-center gap-1.5 min-h-11 min-w-11 justify-center px-3.5 rounded-full border border-ink/18 bg-white/75 hover:bg-white hover:border-ink/40 font-mono text-[13px] font-semibold text-ink transition-colors"
-        >
-          <UIcon name="i-simple-icons-github" class="size-3.5" aria-hidden="true" />
-          <span class="max-[360px]:sr-only">GitHub</span>
-        </a>
-        <NuxtLink
-          to="/raw"
-          class="inline-flex items-center min-h-11 px-3.5 rounded-full border border-ink/18 bg-white/75 hover:bg-white hover:border-ink/40 font-mono text-[13px] font-semibold text-ink transition-colors"
-        >
-          /raw
-        </NuxtLink>
-      </div>
-    </header>
+    <SiteHeader />
 
     <section class="hero-stage-outer relative w-full max-w-[1440px] mx-auto flex flex-col justify-start overflow-hidden">
       <img
@@ -60,13 +25,11 @@
               <span class="block">It runs on your machine.</span>
             </p>
             <div class="notch-actions flex flex-wrap items-center gap-2.5">
-              <a href="#first-review" class="pulld-pill-ink">
-                <span class="size-2 rounded-full bg-mint inline-block" aria-hidden="true" />
-                Run first review
+              <a href="#examples" class="pulld-pill-ink">
+                See a real review
               </a>
-              <a href="#sandbox" class="pulld-pill-outline">
-                See the sandbox
-                <UIcon name="i-lucide-arrow-right" class="size-3.5" aria-hidden="true" />
+              <a href="#try" class="pulld-pill-outline">
+                Try it
               </a>
             </div>
           </div>
@@ -119,7 +82,7 @@
   min-height: 360px;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 899px) {
   .hero-stage-outer {
     min-height: 0;
   }

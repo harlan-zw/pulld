@@ -7,6 +7,7 @@ import type { RepoPulldConfig } from '../repo-policy.ts'
 import type { RepairLineageState, ReviewRiskFlag } from '../review-format.ts'
 import type { JsonObject, WorthTier } from '../types.ts'
 import { readFile } from 'node:fs/promises'
+import { blocksMerge, isFinished } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { evaluateClassifierPolicy } from '../presets/classifier.ts'
 import { isLockfilePath, isProsePath, isTestFilePath } from '../presets/merge-risk.ts'
@@ -16,10 +17,13 @@ import { isTrustedMaintainerAuthor } from '../publisher.ts'
 import {
   cleanFindingSummary,
   extractStatusHeadline,
+  extractUnclearedHeadline,
   findingFingerprint,
   formatReviewFooter,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
   patchReleaseReviewFlag,
+  PREVIOUS_HEADLINE_REGEX,
+  readReviewResult,
 } from '../review-format.ts'
 import { neutralizeGitHubMarkdown, redactSecrets } from '../scrubber.ts'
 import { isJsonValue, isPlainObject } from '../types.ts'
@@ -305,23 +309,16 @@ export function hasAutoMergeOptInLabel(
   return prLabels.some(label => label.trim().toLowerCase() === target)
 }
 
-export function isBlockingReviewHeadline(headline: string | undefined): boolean {
-  const verdict = headline?.split(' · ')[0]
-  return verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended'
-}
-
-const PREVIOUS_HEADLINE_SUB_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const PULLD_STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]+-->/i
 
 export function extractEffectivePreviousHeadline(overviewBody: string): string | undefined {
   const headline = extractStatusHeadline(overviewBody)
   if (!headline)
     return undefined
-  if (/^(?:Reviewing|Waiting|Deferred|Skipped|Error|Review incomplete|Security pass incomplete)\b/i.test(headline)) {
-    const prevMatch = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)
-    return prevMatch?.[1]?.trim() || undefined
-  }
-  return headline
+  const review = readReviewResult(overviewBody)
+  if (review && !isFinished(review))
+    return PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim() || undefined
+  return (blocksMerge(review) ? undefined : extractUnclearedHeadline(overviewBody)) ?? headline
 }
 
 export function renderDeterministicCommandReply(
