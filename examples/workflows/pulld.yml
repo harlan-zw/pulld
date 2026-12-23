@@ -3,6 +3,7 @@
 # Optional bot identity: set PULLD_APP_ID + PULLD_APP_PRIVATE_KEY, or PULLD_GITHUB_TOKEN.
 # Optional custom command mention handle: set PULLD_BOT_HANDLE (without @) to tighten @mention gating.
 # Customize review behavior in .pulld.yaml without editing this file.
+# Too many skipped runs? See https://github.com/harlan-zw/pulld/blob/main/docs/guides/workflows.md#stop-most-skipped-runs
 # Fork and draft pull_request runs are skipped at the caller job (and enforced again inside pulld.yml).
 
 name: Pull requests

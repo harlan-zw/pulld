@@ -118,6 +118,10 @@ inputs:
     description: Post inline code threads for non-blocking follow-ups (default false so required thread resolution never blocks merge).
     required: false
     default: 'false'
+  comment-boxes:
+    description: Show tick boxes in review comments. Set to false when the workflow does not listen for edited comments.
+    required: false
+    default: 'true'
   allow-push-to-pr-branch:
     description: Allow propose_patch with targetPrNumber to push verified commits directly to same-repo PR head branches.
     required: false
@@ -213,6 +217,7 @@ runs:
         INPUT_CONTEXT_FILE: ${{ inputs.context-file }}
         INPUT_STATE_KEY: ${{ inputs.state-key }}
         INPUT_INLINE_FOLLOW_UPS: ${{ inputs.inline-follow-ups }}
+        INPUT_COMMENT_BOXES: ${{ inputs.comment-boxes }}
         INPUT_ALLOW_PUSH_TO_PR_BRANCH: ${{ inputs.allow-push-to-pr-branch }}
         INPUT_POST_WORKING_COMMENT: ${{ inputs.post-working-comment }}
         INPUT_AUTOMATION_SCRIPT: ${{ inputs.automation-script }}

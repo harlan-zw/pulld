@@ -126,6 +126,7 @@ export function buildWorkflowTemplate(): string {
   return `# Zero-touch Pulld workflow.
 # Set PULLD_RELAY_URL once as an organization or repository variable.
 # Customize review behavior in .pulld.yaml without editing this file.
+# Too many skipped runs? See https://github.com/harlan-zw/pulld/blob/main/docs/guides/workflows.md#stop-most-skipped-runs
 
 name: Pull requests
 
@@ -798,6 +799,9 @@ export function formatOnboardTextOutput(result: OnboardRepoResult, options: { va
       ? `  gh variable set ${variable.name} --body ${variable.value} -R ${result.repo}`
       : `  set ${variable.name}=${variable.value}`)
   }
+  const names = result.variables.map(variable => variable.name)
+  if (names.includes('PULLD_APP_ID') && !names.includes('PULLD_BOT_HANDLE'))
+    lines.push('  Tip: add --bot-handle with your App name. Without it, every comment by a person that contains @ starts a runner.')
 
   if (result.secrets.length > 0) {
     lines.push('')

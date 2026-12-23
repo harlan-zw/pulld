@@ -429,6 +429,22 @@ describe('cli onboard command', () => {
     expect(parsed.writtenFiles).toEqual([])
   })
 
+  it.each([
+    { name: 'an App without a handle', args: ['--app-id', '424242'], tip: true },
+    { name: 'an App with a handle', args: ['--app-id', '424242', '--bot-handle', 'acme-review'], tip: false },
+    { name: 'no App', args: [], tip: false },
+  ])('says that comments can start a runner for $name: $tip', async ({ args, tip }) => {
+    let stdout = ''
+    const code = await runCli(['onboard', 'acme/app', '--relay-url', 'https://relay.example.com', '--dry-run', ...args], {
+      stdout: (chunk) => {
+        stdout += chunk
+      },
+      stderr: () => {},
+    })
+    expect(code).toBe(0)
+    expect(stdout.includes('add --bot-handle')).toBe(tip)
+  })
+
   it('sets variables via gh, pipes secrets strictly over stdin without leaking, and writes valid workflows', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-onboard-apply-'))
     tempDirs.push(dir)

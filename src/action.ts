@@ -282,6 +282,8 @@ export interface RunActionOptions {
   metadata?: JsonObject
   dryRun?: boolean
   inlineFollowUps?: boolean
+  /** Show tick boxes in comments. A box needs a workflow that listens for edited comments. Defaults to true. */
+  commentBoxes?: boolean
   allowPushToPrBranch?: boolean
   autoRepair?: boolean
   /** Set false to disable dispatching an isolated second security review turn. */
@@ -5412,6 +5414,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           && ((!securityPassIncompleteReason && !enforceIncompleteReason) || proposal.type !== 'post_review'),
       )
       .map((proposal) => {
+        if (proposal.type === 'triage_issue' && options.commentBoxes === false)
+          return { ...proposal, showImplementCheckbox: false }
         if (proposal.type !== 'post_review')
           return proposal
         const nextWorth = governance.effectiveWorth !== undefined && proposal.worth !== governance.effectiveWorth
@@ -5535,7 +5539,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
-        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
+        showControls: !reviewOnly && options.commentBoxes !== false,
+        ...(!reviewOnly && trigger === 'pr_review' ? { commands: ['@pulld review', '@pulld repair'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
@@ -6561,6 +6566,7 @@ export async function runActionFromEnv(
   const timeoutSec = overrides.timeoutSec ?? parseOptionalInt(env.INPUT_TIMEOUT_SEC) ?? 900
   const dryRun = overrides.dryRun ?? (env.INPUT_DRY_RUN === 'true')
   const inlineFollowUps = overrides.inlineFollowUps ?? (env.INPUT_INLINE_FOLLOW_UPS === 'true' ? true : undefined)
+  const commentBoxes = overrides.commentBoxes ?? env.INPUT_COMMENT_BOXES?.trim().toLowerCase() !== 'false'
   const rawAllowPush = env.INPUT_ALLOW_PUSH_TO_PR_BRANCH?.trim().toLowerCase()
   const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (
     rawAllowPush === 'true'
@@ -6744,6 +6750,7 @@ export async function runActionFromEnv(
     dryRun,
     postWorkingComment,
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
+    commentBoxes,
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
     ...(requireVerify ? { requireVerify: true } : {}),
     ...(autoRepair !== undefined ? { autoRepair } : {}),

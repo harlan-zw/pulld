@@ -47,6 +47,34 @@ This single caller handles four event groups:
 | `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
 | `issues` | `issue_opened` | Runs issue triage or implementation when configured. |
 
+### Stop most skipped runs
+
+GitHub adds a run to your Actions list for every new or edited comment, including comments by other bots.
+Pulldemon skips a bot's comment before a runner starts, so the run uses no minutes.
+GitHub cannot filter comments by author, so the skipped run stays in the list.
+
+Most of these runs come from bots that edit their own comment. To stop them, make both changes in your workflow:
+
+1. Remove `edited` from `issue_comment`.
+2. Turn off the tick boxes, because a ticked box needs that event.
+
+```yaml
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  pulld:
+    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
+    with:
+      comment-boxes: false
+```
+
+Comment commands such as `@pulld review` still work. The `comment-boxes` input needs Pulldemon 0.28 or later.
+
+If you use your own GitHub App, also set the `PULLD_BOT_HANDLE` variable to the App's name.
+Without it, every comment by a person that contains `@` starts a runner.
+
 ## Bot identity
 
 Pass only `PULLD_APP_PRIVATE_KEY` and `PULLD_GITHUB_TOKEN` explicitly under `secrets:` instead of `secrets: inherit`, so unrelated repository secrets never enter the workflow.
