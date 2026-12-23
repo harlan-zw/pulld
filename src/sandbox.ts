@@ -456,6 +456,9 @@ export interface DetectSandboxBackendOptions {
   requiredBinaries?: readonly string[]
 }
 
+/** The smallest sandbox. A machine that starts it can start the real one. */
+export const BWRAP_PROBE_ARGS = ['--unshare-pid', '--ro-bind', '/', '/', 'true']
+
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
     execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
@@ -489,7 +492,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Bubblewrap runs only on Linux. On macOS, pass --sandbox seatbelt or --sandbox docker.',
       })
     }
-    if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+    if (probe('bwrap', BWRAP_PROBE_ARGS))
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
@@ -546,7 +549,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   }
 
   // requested === 'auto': prefer a working per-job OS sandbox before outer-sandbox fallback.
-  if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+  if (platform === 'linux' && probe('bwrap', BWRAP_PROBE_ARGS))
     return ok('bwrap')
 
   if (platform === 'darwin' && probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
