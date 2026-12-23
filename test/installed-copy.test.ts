@@ -170,7 +170,7 @@ describe('a Node.js that belongs to the system', () => {
     expect(message()).not.toContain('EACCES')
     await chmod(join(root, 'usr/lib'), 0o555)
     try {
-      expect(message()).toContain('  pulldemon service install\n\nIf npm says EACCES, use this for the first command:\n  npm install --global --prefix ~/.local pulldemon')
+      expect(message()).toContain('  pulldemon service install\n\nIf npm says EACCES, run these instead:\n  npm install --global --prefix ~/.local pulldemon\n  ~/.local/bin/pulldemon service install')
     }
     finally {
       await chmod(join(root, 'usr/lib'), 0o755)
@@ -278,7 +278,11 @@ describe('the commands of the service', () => {
   it.each(['linux', 'darwin'] as const)('a service from a clone starts after the person chose it on %s', async (platform) => {
     const program = 'code/pulld/bin/pulld.mjs'
     const refused = await run(['service', 'install'], { platform, program })
-    expect(refused).toMatchObject({ code: 1, stderr: expect.stringContaining('service install --from-source'), changes: [] })
+    expect(refused).toMatchObject({ code: 1, stderr: expect.stringContaining('\n  node bin/pulld.mjs service install --from-source\n'), changes: [] })
+    // The step for a clone keeps the options too.
+    const step = '\n  node bin/pulld.mjs service install --force --with-catchup --from-source\n'
+    expect((await run(['service', 'install', '--with-catchup'], { platform, program, files: installedFiles(platform) })).stderr).toContain(step)
+    expect((await run(['service', 'install', '--from-source'], { platform, program: `.npm-global/lib/${PROGRAM}`, files: installedFiles(platform, { withCatchup: true }) })).stderr).toContain(step)
     const planned = await run(['service', 'install', '--from-source', '--with-catchup', '--dry-run', '--json'], { platform, program })
     const files = (JSON.parse(planned.stdout) as { plannedFiles: { content: string }[] }).plannedFiles.map(file => file.content)
     // Each file that starts Pulldemon carries the choice, so that the start does not refuse it.
@@ -289,7 +293,7 @@ describe('the commands of the service', () => {
 
     const service = platform === 'darwin' ? { XPC_SERVICE_NAME: 'dev.pulld.daemon' } : {}
     const seen = { ...cgroup('pulld-daemon.service'), ...installedFiles(platform, { program: `/HOME/${program}` }) }
-    expect((await run(['start'], { platform, program, files: seen, env: service })).stderr).toContain('service install --from-source')
+    expect((await run(['start'], { platform, program, files: seen, env: service })).stderr).toContain('service install --force --from-source')
     expect((await run(['start'], { platform, program, files: seen, env: { ...service, PULLD_SERVICE_FROM_SOURCE: '1' } })).stderr).not.toContain('npm install --global')
   })
 

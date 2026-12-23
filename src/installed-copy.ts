@@ -39,7 +39,8 @@ export interface CopyProblem {
 }
 
 const IN_PROJECT = 'belongs to a project, so a background service would change with it.'
-export const FROM_SOURCE_HINT = 'To run the service from your own clone of Pulldemon, run this inside it:\n  node bin/pulld.mjs service install --from-source'
+/** The step for a person's own clone, with the same options. `command` starts with "pulldemon". */
+export const explainFromSource = (command: string): string => `To run the service from your own clone of Pulldemon, run this inside it:\n  node bin/pulld.mjs ${command.slice('pulldemon '.length)} --from-source`
 
 /** Files that only the clone of an installer has at its top: nvm, Homebrew, asdf and nodenv. */
 const INSTALLER_FILES = ['nvm.sh', 'bin/brew', 'asdf.sh', 'bin/nodenv']
@@ -104,8 +105,8 @@ export function findCopyProblem({ program, startedFrom, node, command, env = pro
         remedy: [
           // In the same terminal, `npm install --global` would use the folder of the project again.
           `${place.inProject && place.isGlobal ? 'Open a new terminal in your home folder, then run:' : 'Install it, then try again:'}\n  npm install --global pulldemon\n  ${command}`,
-          ...(isGlobalFolderClosed(node) ? ['If npm says EACCES, use this for the first command:\n  npm install --global --prefix ~/.local pulldemon'] : []),
-          ...(canChoose ? [FROM_SOURCE_HINT] : []),
+          ...(isGlobalFolderClosed(node) ? [`If npm says EACCES, run these instead:\n  npm install --global --prefix ~/.local pulldemon\n  ~/.local/bin/${command}`] : []),
+          ...(canChoose ? [explainFromSource(command)] : []),
         ].join('\n\n'),
       }
 

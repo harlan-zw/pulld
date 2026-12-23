@@ -7,7 +7,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkInstalledCopy, explainCopyProblem, findCopyProblem, FROM_SOURCE_HINT } from './installed-copy.ts'
+import { checkInstalledCopy, explainCopyProblem, explainFromSource, findCopyProblem } from './installed-copy.ts'
 import { redactSecrets } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -1121,7 +1121,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     return copyRes
   // An installed copy would install itself, and not the clone that the person means.
   if (fromSource && findCopyProblem(copy) === undefined)
-    return err({ _tag: 'Configuration', message: FROM_SOURCE_HINT })
+    return err({ _tag: 'Configuration', message: explainFromSource(copy.command) })
   const uid = resolveUserUid(options.uid)
 
   const plannedFiles: PlannedServiceFile[] = []
