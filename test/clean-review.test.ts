@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { LEFT_OUT_SENTENCE } from '../src/drivers/claude-code-review.ts'
 import { formatLocalReviewTerminalOutput } from '../src/local-review.ts'
 import { ok } from '../src/types.ts'
 
@@ -68,6 +69,12 @@ describe('a local review that found nothing to fix', () => {
     ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No problems to fix\. 1 optional note\. 2 small or unsure ones are in --json\.\n/],
   ])('counts %s in the first line, because a real problem can hide there', async (_, findings, first) => {
     expect((await reviewEdit(findings)).out).toMatch(first)
+  })
+
+  it('says once that Claude left out smaller ones', async () => {
+    const { out } = await reviewEdit([], { words: LEFT_OUT_SENTENCE })
+    expect(out).toMatch(/^No important problems found\. Claude left out smaller ones\.\n/)
+    expect(out.match(/smaller ones/g)).toHaveLength(1)
   })
 
   it.each(['The new query is open to SQL injection.', 'I could not open a.ts.'])('points at the words of the reviewer when it wrote some: %s', async (words) => {
