@@ -1050,7 +1050,8 @@ describe('createSafeOutputsPublisher', () => {
     if (second._tag === 'Ok')
       expect(second.value).toMatchObject({ type: 'post_review', id: 9100, updated: true })
 
-    expect(store.trustedOverview?.body).toContain('- Previous blocker · Out-of-diff issue still shown in overview')
+    expect(store.trustedOverview?.body).toContain('- Not checked on this commit · Out-of-diff issue still shown in overview')
+    expect(store.trustedOverview?.body).not.toMatch(/\bfixed\b/i)
     expect(store.trustedOverview?.body).not.toContain('~~ fixed')
 
     const run2Requests = requests.slice(requestCountBeforeRun2)
@@ -1236,7 +1237,7 @@ describe('createSafeOutputsPublisher', () => {
     expect(overviewBody).toContain('<sub>Automated by harlan-github-agent[bot] · `claude` · `@pulld review` · `@pulld fix` · a person merges</sub>')
   })
 
-  it('auto-resolves fixed bot-owned inline threads via GraphQL and ignores GraphQL errors cleanly', async () => {
+  it('auto-resolves bot-owned inline threads that a check found fixed via GraphQL and ignores GraphQL errors cleanly', async () => {
     const headSha = '1234567890abcdef1234567890abcdef12345678'
     const fixedFp = findingFingerprint({ path: 'src/fixed.ts', summary: 'Fixed null crash' })
     const botShortLoginFixedFp = findingFingerprint({ path: 'src/fixed2.ts', summary: 'Fixed race condition' })
@@ -1372,6 +1373,7 @@ describe('createSafeOutputsPublisher', () => {
           line: 18,
         },
       ],
+      priorChecks: [fixedFp, botShortLoginFixedFp, humanFp].map(id => ({ id, answer: 'gone' as const })),
     })
 
     expect(res._tag).toBe('Ok')
@@ -1383,6 +1385,25 @@ describe('createSafeOutputsPublisher', () => {
     expect(patchedComments[0]?.body).toContain('🟢 **Fixed in [`1234567`](https://github.com/harlan-zw/pulld/commit/1234567890abcdef1234567890abcdef12345678)**')
     expect(patchedComments[0]?.body).toContain('~~Fixed null crash~~')
     expect(patchedComments[0]?.body).not.toContain('blocks merge')
+
+    // A partial review did not check every earlier finding, so it closes no thread and approves nothing.
+    resolvedThreadIds.length = 0
+    patchedComments.length = 0
+    const partialRes = await createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      allowApprove: true,
+      partial: { reason: 'The diff is too large to review in full', omittedFiles: ['pnpm-lock.yaml'] },
+      fetch: mockFetch,
+      graphql: mockGraphql,
+    }).publish({ type: 'post_review', prNumber: 33, event: 'APPROVE', body: '', comments: [], findings: [] })
+    expect(partialRes).toMatchObject({ _tag: 'Ok', value: { type: 'post_review', verdict: 'review' } })
+    expect(resolvedThreadIds).toEqual([])
+    expect(patchedComments).toEqual([])
+    expect(vi.mocked(mockFetch).mock.calls.some(([url]) => String(url).endsWith('/reviews'))).toBe(false)
 
     // GraphQL error must never fail review publication.
     const failingGraphqlPublisher = createSafeOutputsPublisher({
@@ -1519,6 +1540,7 @@ describe('createSafeOutputsPublisher', () => {
       body: '',
       comments: [],
       findings: [],
+      priorChecks: [{ id: fixedFp, answer: 'gone' }],
     })
 
     expect(res._tag).toBe('Ok')
@@ -1575,6 +1597,7 @@ describe('createSafeOutputsPublisher', () => {
       body: '',
       comments: [],
       findings: [],
+      priorChecks: [{ id: fixedFp, answer: 'gone' }],
     })
     expect(fallbackRes._tag).toBe('Ok')
     if (fallbackRes._tag === 'Ok')
@@ -2622,7 +2645,8 @@ describe('createSafeOutputsPublisher', () => {
 
     // Dismissed finding's open bot thread was auto-resolved in Step 3.
     expect(resolvedThreadIds).toEqual(['PRRT_dismissed_open'])
-    expect(patchedCommentIds).toEqual(['1006'])
+    // Dismissed is not fixed, so its text stays as it was.
+    expect(patchedCommentIds).toEqual([])
   })
 
   it('lazily resolves derivedAppAuth.identity as fallback actorLogin and degrades gracefully if identity fails', async () => {

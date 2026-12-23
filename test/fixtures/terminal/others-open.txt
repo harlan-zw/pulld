@@ -1,0 +1,19 @@
+Please check 1 problem from another reviewer.
+
+  src/export.ts:70
+  Still there: Two exports can write the same file.
+  Raised by review-bot.
+
+  src/export.ts:70
+  Gone: A write can erase an edit made while the request arrives.
+  Raised by review-bot.
+
+  src/export.ts:70
+  Gone: The export stays broken after the file is renamed.
+  Raised by octocat.
+
+  src/export.ts:70
+  Cannot tell: An old timer can clear a new preview.
+  Raised by octocat.
+
+Read all 27 changed files in pull request #175 at 96dd35d. Tests not run.

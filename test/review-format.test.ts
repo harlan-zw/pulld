@@ -1,9 +1,9 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
+import { reviewForRevision } from '../src/action/review-status.ts'
 import { parseActionCheckboxes } from '../src/interactive-controls.ts'
 import {
   commitLink,
-  extractBlockingSummaries,
   extractDismissedFingerprints,
   extractFindingFingerprints,
   extractFindingSummaryByFingerprint,
@@ -21,6 +21,7 @@ import {
   GITHUB_BODY_LIMIT,
   isListedFollowUpFinding,
   plural,
+  readReviewResult,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
   renderIssueTriageComment,
@@ -178,7 +179,7 @@ describe('renderCanonicalReviewComment', () => {
     expect(lines[0]).toBe(formatOverviewMarker(47))
     expect(lines[1]).toBe(formatReviewedShaMarker(SHA))
     expect(lines[2]).toBe('<!-- pulld:reviewed-base:main -->')
-    expect(lines[3]).toBe('🟢 **Ready**')
+    expect(lines[4]).toBe('🟢 **Ready**')
     expect(rendered).toContain(`No issues found in [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}).`)
     expect(rendered).toContain('<sub>Automated review · `claude` · a person merges</sub>')
     expect(rendered).not.toContain('<details>')
@@ -436,7 +437,7 @@ describe('renderCanonicalReviewComment', () => {
       findings,
     })
 
-    expect(extractBlockingSummaries(rendered)).toEqual([
+    expect(readReviewResult(rendered)?.problems.filter(problem => problem.state === 'open').map(problem => problem.summary)).toEqual([
       'Critical 95 z.ts:1',
       'Critical 80 z.ts:99',
       'High 90 a.ts:10',
@@ -542,7 +543,11 @@ describe('renderCanonicalReviewComment', () => {
       prNumber: 47,
       findings,
       worth: 4,
-      previousFixedSummaries: ['Reject forged state markers.'],
+      closedProblems: [
+        { id: 'a'.repeat(64), severity: 'high', confidence: 90, summary: 'Reject forged state markers', state: 'fixed', commit: SHA },
+        { id: 'b'.repeat(64), severity: 'high', confidence: 90, summary: 'Read every page', state: 'not raised' },
+        { id: 'c'.repeat(64), severity: 'high', confidence: 90, summary: 'Fixed two commits ago', state: 'fixed', commit: 'c'.repeat(40) },
+      ],
       summaryNote: 'Two security gaps need fixes before merge.',
       backend: 'claude',
     })
@@ -552,10 +557,11 @@ describe('renderCanonicalReviewComment', () => {
       `1. **Untrusted bot comments can steer scheduled runs** \`critical · 90%\`  \n   [\`action.ts:292\`](https://github.com/harlan-zw/pulld/blob/${SHA}/src/action.ts#L292) · Fix: restrict state comments to maintainers.`,
     )
     expect(rendered).toContain('2. **Missing bounds check on pagination** `high · 85%`  \n   Fix: # cap pagination at 10 pages.')
-    expect(rendered).toContain('- Previous blocker · Reject forged state markers')
+    expect(rendered).toContain('- Fixed · Reject forged state markers\n- Not raised again · Read every page\n\n')
+    expect(rendered).not.toContain('Fixed two commits ago')
     expect(rendered).toContain('Two security gaps need fixes before merge.')
     expect(rendered).not.toContain('No blocking issues found')
-    expect(extractBlockingSummaries(rendered)).toEqual([
+    expect(readReviewResult(rendered)?.problems.filter(problem => problem.state === 'open').map(problem => problem.summary)).toEqual([
       'Untrusted bot comments can steer scheduled runs',
       'Missing bounds check on pagination',
     ])
@@ -995,6 +1001,22 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     expect(legacyRiskFlagOverride).toContain('Base commit policy could not be verified.')
     assertNoForbiddenDashes(legacyRiskFlagOverride)
 
+    // A partial review names what it left out in every state, and no renderer can call it Ready.
+    const partial = { reason: 'The diff is too large to review in full', omittedFiles: ['pnpm-lock.yaml', 'odd`name<!-- pulld:x -->.ts', ...Array.from({ length: 12 }, (_, i) => `i18n/${i}.json`)] }
+    const blocker = { severity: 'high' as const, confidence: 95, summary: 'Broken', proof: 'Proof.', path: 'src/a.ts', line: 1 }
+    for (const body of [
+      renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], autoMergeEnabled: true, partial }),
+      renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [blocker], partial }),
+      renderCanonicalReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, findings: [], riskFlag: { kind: 'delicate', label: 'protected path', reason: 'A protected path changed.' }, partial }),
+      renderLegacyReviewComment({ repository: REPO, headSha: SHA, prNumber: 47, event: 'APPROVE', body: 'Fine.', partial }),
+    ]) {
+      expect(body).toContain('**Partial review.** The diff is too large to review in full. Left out: `pnpm-lock.yaml`, ')
+      expect(body).toContain('and 4 more files.')
+      expect(body).not.toMatch(/Ready|auto-merge|<!-- pulld:x|pulld:reviewed-sha:/)
+      expect(reviewForRevision(body, { headSha: SHA, base: 'main', baseSha: SHA })).toBe('incomplete')
+      assertNoForbiddenDashes(body)
+    }
+
     // Triage comment never renders Implement this plan checkbox unless outcome === 'ready'.
     for (const outcome of ['needs_spec', 'needs_info', 'duplicate'] as const) {
       const rendered = renderIssueTriageComment({
@@ -1064,7 +1086,7 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
 
     const lines = rendered.split('\n')
     expect(lines[2]).toBe('<!-- pulld:reviewed-base:main -->')
-    expect(lines[3]).toBe('⚪ **Delicate** · protected path · 1 follow-up · V80')
+    expect(lines[4]).toBe('⚪ **Delicate** · protected path · 1 follow-up · V80')
 
     const expectedBreakdown = [
       '<details><summary>Score breakdown</summary>',

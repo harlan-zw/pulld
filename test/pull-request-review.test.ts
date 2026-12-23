@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { downloadCommit } from '../src/commit-download.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
+import { readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
@@ -209,9 +210,10 @@ describe('review --pr reads whole files', () => {
     expect(files).not.toHaveProperty(['src/limits.ts'])
     expect(result).toMatchObject({ context: 'diff_only', verdict: 'review' })
     expect(result.warnings).toEqual([expect.stringContaining('only the diff')])
-    expect(result.renderedMarkdown).toContain('Diff and rules only')
-    expect(result.renderedMarkdown).not.toContain('🟢 **Ready**')
-    expect(formatLocalReviewTerminalOutput(result)).toContain('only the diff')
+    expect(result.renderedMarkdown).toContain('Read only the changed lines of ')
+    expect(readReviewResult(result.renderedMarkdown)).toBeDefined()
+    expect(readReviewResult(result.renderedMarkdown)?.result).not.toBe('ready')
+    expect(formatLocalReviewTerminalOutput(result).replaceAll(/\s+/g, ' ')).toContain('Read only the changed lines of ')
   })
 
   it('leaves no copy of the code behind', async () => {

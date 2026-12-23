@@ -4642,6 +4642,7 @@ export class BridgeRelay extends DurableObject<Env> {
         daemonId: 'relay-fallback',
         backend: config.provider === 'anthropic' ? 'claude' : 'codex',
         model: config.model,
+        checksEarlier: true,
       },
       'running',
       'relay-fallback',

@@ -1,12 +1,15 @@
+import type { DiffIndex } from '../finding-scope.ts'
 import type { SafeOutputProposal, SafeOutputType } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
+import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
 import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
+import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }
@@ -115,6 +118,43 @@ export function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Us
   }
 }
 
+function isReadOnly(allowed: readonly SafeOutputType[]): boolean {
+  return allowed.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
+}
+
+async function readReviewPatches(context: DriverRunContext): Promise<DiffIndex[]> {
+  const names = [...(context.job.metadata?.incremental === true ? ['.pulld-incremental.patch'] : []), '.pulld-diff.patch']
+  const patches = await Promise.all(names.map(name => readSafeWorkspaceTextFile(context.sandbox.workspaceDir, name)))
+  return patches.flatMap(patch => patch === null ? [] : [indexDiffLines(patch)])
+}
+
+/** Points every finding at a real source line. The quote is not needed after this step. */
+async function locateFindings(review: Review, patches: readonly DiffIndex[], context: DriverRunContext): Promise<Review> {
+  let unconfirmed = 0
+  const findings = await Promise.all((review.findings ?? []).map(async (finding) => {
+    const { quote: _quote, line: cited, ...rest } = finding
+    let line = cited
+    if (patches.length > 0 && finding.path !== undefined) {
+      const { path } = finding
+      // The workspace can hold the base commit. A changed file has other line numbers there.
+      const isHeadFile = context.job.metadata?.snapshotHeadVerified !== false || !patches.some(patch => patch.has(path))
+      const headFile = isHeadFile ? await readSafeWorkspaceTextFile(context.sandbox.workspaceDir, path) : null
+      line = resolveFindingLine(finding, patches, headFile ?? undefined)
+      if (line === undefined && cited !== undefined)
+        unconfirmed++
+    }
+    return { ...rest, ...(line !== undefined ? { line } : {}) }
+  }))
+  if (unconfirmed > 0) {
+    context.onEvent({
+      type: 'agent.log',
+      stream: 'system',
+      summary: `Line not confirmed for ${unconfirmed} ${unconfirmed === 1 ? 'finding' : 'findings'}. Showing the file only.`,
+    })
+  }
+  return { ...review, findings }
+}
+
 /** Validate every review before publication. Only retry empty, read-only turns. */
 export async function runReviewTurn(
   driver: AgentDriver,
@@ -129,6 +169,8 @@ export async function runReviewTurn(
 ): Promise<Result<ReviewTurn>> {
   let usage: Usage | undefined
   let correction: string | undefined
+  // Read the patch first. A trusted agent may edit its workspace.
+  const patches = await readReviewPatches(context)
   while (true) {
     // Some drivers stream assistant messages that are absent from the final answer.
     let streamedFeedback = false
@@ -147,7 +189,9 @@ export async function runReviewTurn(
     })
     if (result._tag === 'Err') {
       const total = mergeUsage(usage, result.error.usage)
-      if ((streamedFeedback || usedTool) && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
+      // Nothing is published yet. A read-only review can start again after a limit, here or with another provider.
+      const limited = result.error._tag === 'Capacity' && isReadOnly(context.job.allowedOutputs)
+      if ((streamedFeedback || usedTool) && !limited && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
         return err({ _tag: 'Permanent', message: `Review interrupted for PR #${prNumber}. Inspect the partial answer before retrying.`, ...(total ? { usage: total } : {}) })
       return total ? err({ ...result.error, usage: total }) : result
     }
@@ -155,8 +199,11 @@ export async function runReviewTurn(
     usage = mergeUsage(usage, turn.usage)
     const allowed = context.job.allowedOutputs
     const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback)
-    if (response._tag === 'Complete')
-      return ok({ ...turn, proposals: response.proposals, review: response.review, ...(usage ? { usage } : {}) })
+    if (response._tag === 'Complete') {
+      const review = await locateFindings(response.review, patches, context)
+      const proposals = response.proposals.map(p => p === response.review ? review : p)
+      return ok({ ...turn, proposals, review, ...(usage ? { usage } : {}) })
+    }
 
     const diagnostics = response.proposals.filter(p => p.type === 'report_harness_issue')
     if (diagnostics.length && options.onDiscard) {
@@ -164,8 +211,7 @@ export async function runReviewTurn(
       if (discarded._tag === 'Err')
         return err({ ...discarded.error, ...(usage ? { usage } : {}) })
     }
-    const readOnly = allowed.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
-    if (!readOnly || usedTool || response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
+    if (!isReadOnly(allowed) || usedTool || response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
       || Object.keys(context.sandbox.mcps).length > 0 || context.job.limits.maxTurns !== undefined) {
       return err({
         _tag: 'Permanent',

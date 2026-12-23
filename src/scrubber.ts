@@ -64,7 +64,7 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
-const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage):[^>]*-->/gi
+const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):[^>]*-->/gi
 
 function stripStateMarkers(input: string): string {
   let out = input
@@ -143,10 +143,12 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
                 summary: cleanBody(f.summary),
                 proof: cleanBody(f.proof),
                 ...(f.fix !== undefined ? { fix: cleanBody(f.fix) } : {}),
+                ...(f.quote !== undefined ? { quote: cleanBody(f.quote) } : {}),
                 ...(f.suggestion !== undefined ? { suggestion: cleanBody(f.suggestion) } : {}),
               })),
             }
           : {}),
+        ...(proposal.threadChecks ? { threadChecks: proposal.threadChecks.map(check => ({ ...check, ...(check.problem ? { problem: cleanBody(check.problem) } : {}) })) } : {}),
         ...(scrubbedClassification !== undefined ? { classification: scrubbedClassification } : {}),
       }
     }

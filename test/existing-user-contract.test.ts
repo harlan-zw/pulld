@@ -5,16 +5,16 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import { reviewForRevision } from '../src/action/review-status.ts'
-import { isBlockingReviewHeadline } from '../src/action/router.ts'
+import { blocksMerge } from '../src/core/result.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
 import { collectGitHubOutcomeRecords } from '../src/index.ts'
 import {
-  extractBlockingSummaries,
   extractFindingSummaryByFingerprint,
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
   extractStatusHeadline,
+  readReviewResult,
 } from '../src/review-format.ts'
 import workflowNames from './fixtures/workflow-names.json' with { type: 'json' }
 
@@ -62,7 +62,7 @@ describe('review comments that older releases wrote', () => {
   it.each(savedReviews)('$file keeps its meaning', async ({ file, headline, review, outcome }) => {
     const body = readSavedReview(file)
     expect(extractStatusHeadline(body)).toBe(headline)
-    expect(isBlockingReviewHeadline(headline)).toBe(review === 'Blocked')
+    expect(blocksMerge(readReviewResult(body))).toBe(review === 'Blocked')
 
     const headSha = extractReviewedSha(body)
     // The revision is always complete, so only the comment can make a review incomplete.
@@ -103,6 +103,17 @@ describe('review comments that older releases wrote', () => {
       summary: expect.stringContaining('Failed comment reads leave finished reviews stuck on Reviewing'),
       fix: 'Fall back to the PR comment list and verify the run marker before editing.',
     })
-    expect(extractBlockingSummaries(readSavedReview('0.26.0/blocked'))).toEqual(['Warning claims credential leak is fixed after v1.0.0-beta.7'])
+    expect(readReviewResult(readSavedReview('0.26.0/blocked'))?.problems).toMatchObject([{
+      summary: 'Warning claims credential leak is fixed after v1.0.0-beta.7',
+      severity: 'high',
+      confidence: 95,
+      path: 'docs/1.guide/guides/generating-static-reports.md',
+      line: 33,
+    }])
+    // The ids match the checkboxes that the old comment shows.
+    expect(readReviewResult(readSavedReview('0.24.3/delicate'))?.problems.map(problem => problem.id)).toEqual([
+      '22e882215c10c7f9390166ad57995827dbe606a69d3a852f31b8b0016a23a308',
+      '16d86e9e3aec829a7b494accd5a02101fcab919362e5a4fd443c831dc1854ad9',
+    ])
   })
 })

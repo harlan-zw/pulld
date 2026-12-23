@@ -33,7 +33,6 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { parseToolSecretsInput, runActionFromEnv } from './action.ts'
 import {
   filterVisibleDriverStatuses,
@@ -75,10 +74,12 @@ import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
-import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
+import { defaultLocalExec, formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
+import { findNextStep, formatNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
+import { readPackageVersion } from './package-version.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
@@ -424,27 +425,6 @@ function toWsBase(relayUrl: string): string {
     .replace(/\/+$/, '')
 }
 
-async function readPackageVersion(): Promise<string> {
-  const candidates = [
-    resolve(dirname(fileURLToPath(import.meta.url)), '../package.json'),
-    resolve(dirname(fileURLToPath(import.meta.url)), '../../package.json'),
-  ]
-  for (const candidate of candidates) {
-    const raw = await readFile(candidate, 'utf8').catch(() => '')
-    if (!raw)
-      continue
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      if (isPlainObject(parsed) && typeof parsed.version === 'string')
-        return parsed.version
-    }
-    catch {
-      // Try next candidate package.json.
-    }
-  }
-  return '0.0.0'
-}
-
 function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
   const lines = [
     'AGENT      STATUS   DETAIL',
@@ -589,6 +569,12 @@ export async function watchJobStream(options: {
   })
 }
 
+/** Colour and width only for a person at a real terminal. A log or a pipe gets plain text. */
+function terminalWindow(env: NodeJS.ProcessEnv): { color?: boolean, width?: number } {
+  const { isTTY, columns } = process.stdout
+  return isTTY ? { color: !env.NO_COLOR && env.TERM !== 'dumb', ...(columns ? { width: columns } : {}) } : {}
+}
+
 export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? process.env
   const cwd = deps.cwd ?? process.cwd()
@@ -603,6 +589,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const emitError = (failure: TaskFailure, json: boolean): number => {
     stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
     return 1
+  }
+
+  if (args.length === 0) {
+    stdout(await startScreen({ exec: deps.exec ?? defaultLocalExec, cwd }))
+    return 0
   }
 
   if (args[0] === 'service') {
@@ -1059,12 +1050,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
         post: command.post,
+        ...(command.follow ? { followProblems: true } : {}),
         ...(deps.platform ? { platform: deps.platform } : {}),
         ...(deps.probeSandbox ? { probeSandbox: deps.probeSandbox } : {}),
         ...(command.preset ? { preset: command.preset } : {}),
         ...(command.driver ? { driver: command.driver } : {}),
         ...(command.model ? { model: command.model } : {}),
         ...(command.unsafeNoSandbox ? { unsafeNoSandbox: true } : {}),
+        ...(command.json ? {} : { onStart: (line: string) => stderr(`${line}\n`) }),
         cwd,
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
@@ -1081,12 +1074,13 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       for (const warning of reviewRes.value.warnings ?? [])
         stderr(`${warning}\n`)
 
-      if (command.json) {
-        stdout(`${JSON.stringify(reviewRes.value)}\n`)
-      }
-      else {
-        stdout(formatLocalReviewTerminalOutput(reviewRes.value))
-      }
+      const nextStep = reviewRes.value.status === 'no_changes' && reviewRes.value.prNumber === undefined && command.baseRef !== 'HEAD~1'
+        ? await findNextStep({ exec: deps.exec ?? defaultLocalExec, cwd })
+        : undefined
+      if (command.json)
+        stdout(`${JSON.stringify({ ...reviewRes.value, ...(nextStep ? { nextStep } : {}) })}\n`)
+      else
+        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value, terminalWindow(env))}${nextStep ? `\n${formatNextStep(nextStep)}` : ''}`)
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${reviewRes.value.postError}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.

@@ -1915,6 +1915,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         daemonId,
         backend: activeDriver.id,
         ...(activeModel ? { model: activeModel } : {}),
+        checksEarlier: true,
       })
 
       let snapshotArchive: Buffer | undefined
@@ -2214,6 +2215,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   daemonId,
                   backend: activeDriver.id,
                   ...(activeModel ? { model: activeModel } : {}),
+                  checksEarlier: true,
                 })
                 turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
                 continue
@@ -2225,6 +2227,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             status: 'failed',
             message: turnOutcome.error.message,
             ...(failureTag === 'Capacity' ? { failureReason: 'provider_capacity' } : {}),
+            ...(failureTag === 'Capacity' && turnOutcome.error.retryAt ? { retryAt: turnOutcome.error.retryAt } : {}),
             ...(totalUsage ? { usage: totalUsage } : {}),
           }
           return

@@ -1,3 +1,5 @@
+import type { FollowedProblem } from './core/follow.ts'
+import type { ReviewResult, ReviewResultName, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
 import type {
@@ -10,6 +12,7 @@ import type {
   SafeOutputProposal,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
+import { formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
 import {
@@ -65,14 +68,22 @@ const ACTION_MARKER_ANY_REGEX = /<!--\s*pulld:action:/i
 const INDENTED_CHECKBOX_PREFIX_REGEX = /^\s*[-*]\s+\[[ x]\]\s/i
 const FOLLOW_UP_HEAD_REGEX = /^-\s+`(?:critical|high|medium|low)\s*·\s*\d+%`\s+(\S.*)$/
 const FOLLOW_UP_LOCATION_SUFFIX_REGEX = /\s+·\s+(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))$/
+const VISIBLE_BLOCKER_REGEX = /^\d+\. \*\*(?<summary>[^*]+)\*\* `(?<severity>critical|high|medium|low) · (?<confidence>\d{1,3})%`/
+const VISIBLE_FOLLOW_UP_REGEX = /^- `(?<severity>critical|high|medium|low) · (?<confidence>\d{1,3})%` (?<summary>\S.*)$/
+const FINDING_LINK_REGEX = /\[`[^`]+`\]\(https:\/\/github\.com\/[^/)]+\/[^/)]+\/blob\/[a-f\d]+\/([^)#]+)(?:#L(\d+))?\)/
 const BLOCKING_HEAD_REGEX = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/
 const BLOCKING_LOCATION_PREFIX_REGEX = /^(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))(?:\s+·\s+(\S.*))?$/
 const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
 const LEADING_PULLD_MARKER_REGEX = /^<!--\s*pulld:[^>]+-->$/
 const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
 const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
+export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
+/** Shown once, when the release that reviewed is too old to check earlier problems. */
+export const UPDATE_HINT = 'Update Pulldemon where your reviews run, and it checks this again.'
+const MAX_CLOSED_LINES = 10
+const CLOSED_LABELS = { 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' } as const
 const SECTION_OVERHEAD = 400
 const FIT_NOTES_RESERVE = 200
 const BODY_SAFETY_MARGIN = 64
@@ -112,6 +123,32 @@ export interface ReviewRiskFlag {
   kind: 'delicate' | 'review'
   label: string
   reason?: string
+}
+
+/** A review that did not cover the whole change. It shows its findings, but it is never Ready and its commit is never reused. */
+export interface PartialReview {
+  reason: string
+  /** Changed files that did not fit in the review. */
+  omittedFiles?: readonly string[]
+  /** Set when a later run can finish the review. */
+  retry?: ReviewRetry
+}
+
+const MAX_LISTED_OMITTED_FILES = 10
+
+/** Says why a review is partial, and names the files that a person still has to read. */
+export function describePartialReview(partial: PartialReview): string {
+  const files = [...new Set(partial.omittedFiles ?? [])].map(file => `\`${cleanLine(file).replaceAll('`', '')}\``)
+  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
+  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
+  return `${cleanLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+}
+
+/** A partial review always asks for a person, so no renderer can call it Ready. */
+function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview }): ReviewRiskFlag | undefined {
+  if (!input.partial || input.riskFlag?.kind === 'delicate')
+    return input.riskFlag
+  return { ...input.riskFlag, kind: 'review', label: 'partial review' }
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
@@ -159,6 +196,8 @@ export interface RepairLineageState {
   priorBlockingFingerprints: string[]
 }
 
+type IdentifiedFinding = ReviewFindingProposal & { id?: string }
+
 export interface CanonicalReviewInput extends ReviewBranding {
   reviewContext?: string[]
   repository?: string
@@ -166,7 +205,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   reviewedBaseSha?: string
   baseRef?: string
   prNumber: number
-  findings: readonly ReviewFindingProposal[]
+  /** `id` keeps the first fingerprint of a finding that came back with other words. */
+  findings: readonly IdentifiedFinding[]
   worth?: ReviewWorthTier
   value?: number
   valueSignals?: ReviewValueSignals
@@ -185,13 +225,21 @@ export interface CanonicalReviewInput extends ReviewBranding {
   policyUrl?: string
   disclosure?: string
   commands?: readonly string[]
-  previousFixedSummaries?: readonly string[]
+  /** Earlier problems that are no longer open, with the reason. */
+  closedProblems?: readonly StoredProblem[]
+  /** Problems of other reviewers. The marker keeps those that are gone. */
+  followed?: readonly FollowedProblem[]
+  /** What the next review needs to know. Nobody sees it. */
+  memory?: Pick<ReviewResult, 'about' | 'checks' | 'full' | 'settings'>
+  /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
+  suggestUpdate?: boolean
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
   observeShadow?: ObserveShadowMarkerState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
+  partial?: PartialReview
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
@@ -214,6 +262,7 @@ export interface LegacyReviewInput extends ReviewBranding {
   repairLineage?: RepairLineageState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
+  partial?: PartialReview
 }
 
 export interface InlineFindingRenderOptions {
@@ -259,7 +308,7 @@ function cleanFindingAction(value: string): string {
 }
 
 /** Escapes Markdown block openers so continuation lines stay inside their list item. */
-function escapeBlockStart(text: string): string {
+export function escapeBlockStart(text: string): string {
   return text
     .replace(/^(\d{1,9})([.)]\s)/, '$1\\$2')
     .replace(/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|`{3}|~{3}|<[a-z/!?])/i, '\\$&')
@@ -328,18 +377,25 @@ export function findingLocation(
   return `[\`${label}\`](https://github.com/${repository}/blob/${headSha}/${encodedPath}${hasLine ? `#L${line}` : ''})`
 }
 
-/** Extracts numbered blocking finding summaries from a prior canonical overview comment. */
-export function extractBlockingSummaries(overviewBody: string): string[] {
-  const summaries: string[] = []
-  for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
-    const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/.exec(line)
-    if (match?.[1]) {
-      const cleaned = match[1].trim()
-      if (cleaned.length > 0 && !summaries.includes(cleaned))
-        summaries.push(cleaned)
+/** The problems that a release before the stored result listed, with the same ids as its threads and checkboxes. */
+function readVisibleProblems(overviewBody: string): StoredProblem[] {
+  const problems: StoredProblem[] = []
+  const lines = overviewBody.split(/\r?\n/)
+  for (const [index, line] of lines.entries()) {
+    const blocking = VISIBLE_BLOCKER_REGEX.exec(line)
+    const row = blocking ?? VISIBLE_FOLLOW_UP_REGEX.exec(line)
+    if (!row?.groups)
+      continue
+    const { summary = '', severity, confidence } = row.groups
+    const link = FINDING_LINK_REGEX.exec(blocking ? lines[index + 1] ?? '' : line)
+    const finding = {
+      summary: cleanFindingSummary(link && !blocking ? summary.slice(0, summary.lastIndexOf(' · [`')) : summary),
+      ...(link?.[1] ? { path: decodeURIComponent(link[1]) } : {}),
+      ...(link?.[2] ? { line: Number(link[2]) } : {}),
     }
+    problems.push({ id: findingFingerprint(finding), severity: severity as StoredProblem['severity'], confidence: Number(confidence), ...finding, state: 'open' })
   }
-  return summaries
+  return problems
 }
 
 /** Stable 64-char sha256 fingerprint across line-number shifts. */
@@ -364,6 +420,9 @@ export function formatReviewedShaMarker(headSha: string): string {
 }
 
 function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput): string[] {
+  // A retry reads its marker from the second line, so it must come first.
+  if (input.partial)
+    return input.partial.retry ? [formatReviewRetryMarker(input.partial.retry)] : []
   if (input.omitReviewedShaMarker || !input.headSha?.trim())
     return []
   const markers = [formatReviewedShaMarker(input.headSha.trim())]
@@ -531,6 +590,7 @@ export function extractDismissedFingerprints(bodies: readonly string[]): Set<str
 export function extractFindingSummaryByFingerprint(
   overviewBody: string,
   fingerprint: string,
+  repository?: string,
 ): { summary: string, location?: string, fix?: string } | null {
   const targetFp = fingerprint.trim().toLowerCase()
   if (!targetFp || !/^[\w.-]{1,128}$/.test(targetFp))
@@ -555,7 +615,18 @@ export function extractFindingSummaryByFingerprint(
   }
   if (markerIdx === -1)
     return null
+  const visible = readVisibleFinding(lines, markerIdx)
+  if (visible)
+    return visible
+  const stored = readResultMarker(overviewBody)?.problems.find(problem => problem.id === targetFp)
+  if (!stored)
+    return null
+  const location = findingLocation(repository, extractReviewedSha(overviewBody), stored.path, stored.line)
+  return { summary: stored.summary, ...(location ? { location } : {}), ...(stored.fix ? { fix: stored.fix } : {}) }
+}
 
+/** Reads the finding above its checkbox, as releases up to 0.27 wrote it. */
+function readVisibleFinding(lines: readonly string[], markerIdx: number): { summary: string, location?: string, fix?: string } | null {
   let detailLine: string | undefined
   for (let i = markerIdx - 1; i >= 0; i--) {
     const line = lines[i]!
@@ -657,6 +728,26 @@ export function extractStatusHeadline(overviewBody: string): string | undefined 
   return undefined
 }
 
+/** The stored result, or what the visible words meant when an older release wrote the comment. */
+export function readReviewResult(overviewBody: string): ReviewResult | undefined {
+  const stored = readResultMarker(overviewBody)
+  if (stored)
+    return stored
+  const review = resultFromWords(extractStatusHeadline(overviewBody))
+  if (!review)
+    return
+  if (isFinished(review))
+    return { ...review, problems: readVisibleProblems(overviewBody) }
+  const previous = resultFromWords(PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim())
+  return previous && isFinished(previous) ? { ...review, previous } : review
+}
+
+/** The last review that reached a result. A new run keeps it until it has its own. */
+export function readFinishedReview(overviewBody: string): ReviewResult | undefined {
+  const review = readReviewResult(overviewBody)
+  return review && isFinished(review) ? review : review?.previous
+}
+
 /** Extracts all finding fingerprints embedded in a comment body. */
 export function extractFindingFingerprints(body: string): string[] {
   const out: string[] = []
@@ -702,12 +793,27 @@ function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   return trimmed
 }
 
+const PULLDEMON: ReviewBrand = { name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' }
+
 function brandLink(brand: ReviewBrand): string {
   const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   return `<a href="${escape(brand.url)}"><img src="${escape(brand.logoUrl)}" width="18" height="18" alt="" align="absmiddle"> <strong>${escape(brand.name)}</strong></a>`
 }
 
-export const DEFAULT_ATTRIBUTION_FOOTER = brandLink({ name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' })
+/** The words that a key holder asked for. */
+export function labelFooter(options: ReviewBranding): string {
+  return options.hideBranding && !options.reviewBrand ? cleanDisclosureText(options.customFooter) : ''
+}
+
+/** The link after "Automated review by". A paid key removes our name, our mark and our link, or shows the owner's own. */
+export function labelBrand(options: ReviewBranding): string {
+  const brand = options.reviewBrand && isReviewBrand(options.reviewBrand) ? options.reviewBrand : undefined
+  if (options.hideBranding && !brand)
+    return ''
+  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14"').replaceAll(/<\/?strong>/g, '')
+}
+
+export const DEFAULT_ATTRIBUTION_FOOTER = brandLink(PULLDEMON)
 
 export interface AttributionFooterOptions extends ReviewBranding {
   disclosure?: string
@@ -794,7 +900,7 @@ function formatFindingBadge(finding: Pick<ReviewFindingProposal, 'severity' | 'c
   return `\`${finding.severity} · ${sanitizeConfidence(finding.confidence)}%\``
 }
 
-function sortFindings(findings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] {
+function sortFindings(findings: readonly IdentifiedFinding[]): IdentifiedFinding[] {
   return sortReviewFindings(
     findings.map(finding => ({
       finding,
@@ -834,7 +940,7 @@ function formatBlockingRow(
 }
 
 interface FollowUpEntry {
-  finding: ReviewFindingProposal
+  finding: IdentifiedFinding
   head: string
   detail: string
   controls: readonly string[]
@@ -852,7 +958,7 @@ function formatFollowUpEntryLines(entry: FollowUpEntry): string[] {
 function buildFollowUpSection(
   repository: string | undefined,
   headSha: string | undefined,
-  listed: readonly ReviewFindingProposal[],
+  listed: readonly IdentifiedFinding[],
   hiddenCount: number,
   baseRef: string | undefined,
   budget: number,
@@ -867,7 +973,7 @@ function buildFollowUpSection(
     const head = `- ${formatFindingBadge(finding)} ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
-    const fp = findingFingerprint(finding)
+    const fp = problemId(finding)
     const controls = showControls
       ? [
           `  ${formatActionCheckbox({ kind: 'fix', fingerprint: fp }, 'Fix')}`,
@@ -1114,14 +1220,17 @@ function formatReviewRetryMarker(retry: ReviewRetry): string {
   return `<!-- pulld:retry:v1:${retry.reason}:${retry.headSha}:${retry.baseSha}:${ref} -->`
 }
 
+const RETRYABLE_RESULTS: ReadonlySet<ReviewResultName> = new Set(['waiting', 'deferred', 'incomplete', 'review', 'delicate'])
+
 export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry, 'reason'>): ReviewRetry | undefined {
   const marker = body.trimStart().split(/\r?\n/, 2)[1]
   if (!marker?.startsWith('<!-- pulld:retry:v1:') || !revision.baseRef
     || !/^[a-f0-9]{40}$/i.test(revision.headSha) || !/^[a-f0-9]{40}$/i.test(revision.baseSha)) {
     return
   }
-  const headline = extractStatusHeadline(body) ?? ''
-  if (!/^(?:Waiting|Deferred|Review incomplete|Security pass incomplete)(?: · |$)/.test(headline))
+  // A partial review can carry a retry, so its results count too.
+  const result = readReviewResult(body)?.result
+  if (!result || !RETRYABLE_RESULTS.has(result))
     return
   for (const reason of REVIEW_CAPACITY_REASONS) {
     const retry = { ...revision, reason }
@@ -1135,6 +1244,8 @@ type WorkingReviewComment = AttributionFooterOptions & {
   lastReviewedSha?: string
   repairLineage?: RepairLineageState
   previousHeadline?: string
+  /** The last finished review. It stays in the comment until this run has its own result. */
+  previousReview?: ReviewResult
   runUrl?: string
   policyUrl?: string
 } & ({ headSha: string, repository?: string } | { statusText: string, retry?: ReviewRetry })
@@ -1149,11 +1260,13 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
         ['⚪ **Reviewing**', commitLink(input.repository, input.headSha)].filter(Boolean).join(' '),
         ...(runUrl ? [`[view run](${runUrl})`] : []),
       ].join(' · ')
+  const current = resultFromWords(extractStatusHeadline(headline))
   return [
     formatOverviewMarker(input.prNumber),
     ...('retry' in input && input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    ...(current ? [formatResultMarker({ ...current, ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) })] : []),
     headline,
     ...(previous ? ['', `<sub>Previous: ${previous}</sub>`] : []),
     '',
@@ -1179,7 +1292,7 @@ export type ReviewVerdict = 'ready' | 'review' | 'delicate' | 'blocked' | 'dismi
 export function canonicalReview(input: CanonicalReviewInput) {
   const dismissed = input.dismissedFingerprints
   const activeFindings = dismissed && dismissed.size > 0
-    ? input.findings.filter(f => !dismissed.has(findingFingerprint(f)))
+    ? input.findings.filter(f => !dismissed.has(problemId(f)))
     : input.findings
   const blocking = sortFindings(activeFindings.filter(isBlockingFinding))
   const nonBlocking = activeFindings.filter(f => !isBlockingFinding(f))
@@ -1217,18 +1330,19 @@ export function canonicalReview(input: CanonicalReviewInput) {
 
   const valueBadge = effectiveValue !== undefined ? `V${effectiveValue}` : undefined
 
-  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
-  const riskReason = !isHardReject && blocking.length === 0 && input.riskFlag?.reason
-    ? cleanLine(input.riskFlag.reason)
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const riskReason = !isHardReject && blocking.length === 0 && riskFlag?.reason
+    ? cleanLine(riskFlag.reason)
     : ''
 
   const verdict: ReviewVerdict = isHardReject
     ? 'dismiss'
     : blocking.length || input.changesRequested
       ? 'blocked'
-      : input.riskFlag?.kind === 'delicate'
+      : riskFlag?.kind === 'delicate'
         ? 'delicate'
-        : input.riskFlag || advisoryRisk ? 'review' : 'ready'
+        : riskFlag || advisoryRisk ? 'review' : 'ready'
 
   const status = verdict === 'dismiss'
     ? statusLine('act', 'Dismissal recommended', valueBadge)
@@ -1236,10 +1350,10 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
       : input.changesRequested === true
         ? statusLine('act', 'Blocked', joinDetail('changes requested', valueBadge))
-        : input.riskFlag
+        : riskFlag
           ? statusLine(
               'work',
-              input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+              riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
               joinDetail(
                 riskLabel || undefined,
                 listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
@@ -1264,18 +1378,34 @@ export function canonicalReview(input: CanonicalReviewInput) {
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
     ...(input.observeShadow ? [formatObserveShadowMarker(input.observeShadow)] : []),
+    formatResultMarker({
+      result: verdict,
+      ...(input.partial ? { partial: true } : {}),
+      ...(riskLabel && (verdict === 'review' || verdict === 'delicate') ? { flag: riskLabel } : {}),
+      ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
+      ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
+      ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
+      problems: [...[...blocking, ...listedFollowUps].map(storedProblem), ...(input.closedProblems ?? [])],
+      ...(input.followed?.length ? { followed: [...input.followed] } : {}),
+      ...input.memory,
+    }),
   ]
 
-  const previousLines = (input.previousFixedSummaries ?? [])
-    .map(cleanFindingSummary)
-    .filter(summary => summary.length > 0)
-    .map(summary => `- Previous blocker · ${summary}`)
+  // A problem that was fixed on an earlier commit has had its line already.
+  const closed = (input.closedProblems ?? []).filter(problem => problem.state !== 'fixed' || problem.commit === input.headSha)
+  const previousLines = closed
+    .slice(0, MAX_CLOSED_LINES)
+    .map(problem => `- ${CLOSED_LABELS[problem.state]} · ${cleanFindingSummary(problem.summary)}`)
+  if (closed.length > MAX_CLOSED_LINES)
+    previousLines.push(`- ${closed.length - MAX_CLOSED_LINES} more from earlier reviews`)
 
   const commitRef = commitLink(input.repository, input.headSha)
   const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
-    ? listedFollowUps.length === 0 && !input.riskFlag
+    ? listedFollowUps.length === 0 && !riskFlag
       ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
-      : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+      : input.partial
+        ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
+        : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
     : ''
   const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
@@ -1299,7 +1429,9 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
+    ...(input.suggestUpdate ? [UPDATE_HINT, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
+    ...(input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1345,33 +1477,59 @@ export function canonicalReview(input: CanonicalReviewInput) {
     input.showControls === true,
   )
 
-  return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
+  return { header: markers.join('\n'), body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
+}
+
+function problemId(finding: IdentifiedFinding): string {
+  return finding.id ?? findingFingerprint(finding)
+}
+
+function storedProblem(finding: IdentifiedFinding): StoredProblem {
+  const why = cleanLine(finding.proof)
+  const fix = finding.fix ? cleanFindingAction(finding.fix) : ''
+  return {
+    id: problemId(finding),
+    severity: finding.severity,
+    confidence: sanitizeConfidence(finding.confidence),
+    summary: cleanFindingSummary(finding.summary),
+    ...(finding.path ? { path: finding.path } : {}),
+    // A line on the base side does not exist in the reviewed commit.
+    ...(finding.line !== undefined && finding.side !== 'LEFT' ? { line: finding.line } : {}),
+    ...(why ? { why } : {}),
+    ...(fix ? { fix } : {}),
+    state: 'open',
+  }
 }
 
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
 export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const commitRef = commitLink(input.repository, input.headSha)
-  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
-  const riskReason = input.event !== 'REQUEST_CHANGES' && input.riskFlag?.reason
-    ? cleanLine(input.riskFlag.reason)
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const riskReason = input.event !== 'REQUEST_CHANGES' && riskFlag?.reason
+    ? cleanLine(riskFlag.reason)
     : ''
   const status = input.event === 'REQUEST_CHANGES'
     ? statusLine('act', 'Changes needed', commitRef || undefined)
-    : input.riskFlag
+    : riskFlag
       ? statusLine(
           'work',
-          input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+          riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
           joinDetail(riskLabel || undefined, commitRef || undefined),
         )
       : input.event === 'APPROVE'
         ? statusLine('ready', 'Ready', commitRef || undefined)
         : statusLine('work', 'Review', commitRef || undefined)
+  const result = input.event === 'REQUEST_CHANGES'
+    ? 'blocked'
+    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [] }),
   ]
 
   const footer = formatSummaryFooter(input)
@@ -1383,7 +1541,8 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const headerLines = [...markers, status, '']
+  const partialLines = input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []
+  const headerLines = [...markers, status, '', ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0
     ? [
@@ -1414,10 +1573,10 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
 
 /** Renders one inline review thread card beside the code. */
 export function renderInlineFindingComment(
-  finding: ReviewFindingProposal,
+  finding: IdentifiedFinding,
   options: InlineFindingRenderOptions = {},
 ): string {
-  const fingerprint = findingFingerprint(finding)
+  const fingerprint = problemId(finding)
   const summary = cleanFindingSummary(finding.summary)
   const blocking = isBlockingFinding(finding)
   const detail = `${formatFindingBadge(finding)} · ${blocking ? 'blocks merge' : 'does not block merge'}`
@@ -1439,6 +1598,7 @@ export function renderInlineFindingComment(
   const lines: string[] = [
     formatFindingMarker(fingerprint),
     ...(options.headSha && options.headSha.trim().length > 0 ? [formatReviewedShaMarker(options.headSha.trim())] : []),
+    formatProblemMarker(storedProblem(finding)),
     statusLine(blocking ? 'act' : 'work', summary, detail),
     '',
     proof,
@@ -1461,6 +1621,15 @@ export function renderInlineFindingComment(
   return lines.join('\n')
 }
 
+/** True when we already wrote on this inline comment that its problem is fixed. */
+export function isFixedThread(body: string): boolean {
+  const stored = readProblemMarker(body)
+  if (stored)
+    return stored.state === 'fixed'
+  const visible = body.split(/\r?\n/).map(line => line.trim()).find(line => line !== '' && !LEADING_PULLD_MARKER_REGEX.test(line))
+  return visible !== undefined && RESOLVED_HEADER_LINE_REGEX.test(visible)
+}
+
 /** Header line added when a finding thread is resolved in a commit. */
 export function renderResolvedFindingHeader(repository: string | undefined, commitSha: string): string {
   return statusLine('ready', `Fixed in ${commitLink(repository, commitSha)}`)
@@ -1473,8 +1642,9 @@ export function renderResolvedThreadBody(existingBody: string, commitSha: string
 
   const leadingMarkers: string[] = []
   let idx = 0
+  const stored = readProblemMarker(existingBody)
   while (idx < rawLines.length && LEADING_PULLD_MARKER_REGEX.test(rawLines[idx]!.trim())) {
-    leadingMarkers.push(rawLines[idx]!)
+    leadingMarkers.push(stored && rawLines[idx]!.includes('pulld:problem:') ? formatProblemMarker({ ...stored, state: 'fixed' }) : rawLines[idx]!)
     idx++
   }
 

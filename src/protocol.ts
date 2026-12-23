@@ -173,6 +173,22 @@ export interface ReviewCommentItem {
   body: string
 }
 
+/** What the reviewer saw when it looked for one earlier problem in the newest commit. */
+export interface PriorCheck {
+  id: string
+  answer: 'gone' | 'still there' | 'cannot tell'
+  line?: number
+}
+
+/** The same question about a thread that another reviewer or a person opened. */
+export interface ThreadCheck {
+  id: string
+  answer: PriorCheck['answer'] | 'not a problem'
+  /** The problem in one short sentence. */
+  problem?: string
+  line?: number
+}
+
 export interface ReviewFindingProposal {
   summary: string
   proof: string
@@ -181,6 +197,8 @@ export interface ReviewFindingProposal {
   confidence: number
   path?: string
   line?: number
+  /** Text of the cited line. The first review turn uses it to find the real line, then removes it. */
+  quote?: string
   side?: 'LEFT' | 'RIGHT'
   scope?: 'change' | 'existing' | 'unknown'
   suggestion?: string
@@ -224,6 +242,10 @@ export type SafeOutputProposal
     visionFit?: ReviewVisionFit
     scopeFit?: ReviewScopeFit
     classification?: ReviewClassification
+    /** One answer for each earlier problem that the reviewer was asked about. */
+    priorChecks?: PriorCheck[]
+    /** One answer for each thread of another reviewer. */
+    threadChecks?: ThreadCheck[]
   }
   | {
     type: 'set_labels'
@@ -305,6 +327,8 @@ export type JobEventPayload
     daemonId: string
     backend: ConcreteAgentBackend
     model?: string
+    /** This release passes on `priorChecks`. Older ones drop it without a word. */
+    checksEarlier?: true
   }
   | {
     type: 'agent.log'
@@ -332,6 +356,8 @@ export type JobEventPayload
     type: 'job.completed'
     status: JobTerminalStatus
     failureReason?: 'provider_capacity'
+    /** ISO time when the provider limit resets, when the provider reports one. */
+    retryAt?: string
     message?: string
     usage?: Usage
   }
@@ -586,6 +612,27 @@ function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
 }
 
+function parseThreadCheck(raw: unknown): ThreadCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^\d{1,20}$/.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell' && raw.answer !== 'not a problem')
+    return
+  return {
+    id: raw.id,
+    answer: raw.answer,
+    ...(isNonEmptyString(raw.problem, 300) ? { problem: raw.problem.trim() } : {}),
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+  }
+}
+
+function parsePriorCheck(raw: unknown): PriorCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{64}$/i.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
+    return
+  return { id: raw.id.toLowerCase(), answer: raw.answer, ...(isPositiveInt(raw.line) ? { line: raw.line } : {}) }
+}
+
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max
 }
@@ -598,6 +645,7 @@ const OWNER_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
 const REPO_NAME_PATTERN = /^[\w.-]{1,100}$/
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const JOB_ID_PATTERN = /^[\w-]{4,128}$/
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 export function clampAllowedOutputsForTrustTier(
   outputs: readonly SafeOutputType[],
@@ -1178,6 +1226,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
           }
           if (f.line !== undefined && !isPositiveInt(f.line))
             return err({ _tag: 'Configuration', message: 'Review finding line must be a positive integer.' })
+          if (f.quote !== undefined && f.quote !== null && typeof f.quote !== 'string')
+            return err({ _tag: 'Configuration', message: 'Review finding quote must be a string.' })
           if (f.side !== undefined && f.side !== 'LEFT' && f.side !== 'RIGHT')
             return err({ _tag: 'Configuration', message: 'Review finding side must be LEFT or RIGHT.' })
           if (f.scope !== undefined && f.scope !== 'change' && f.scope !== 'existing' && f.scope !== 'unknown')
@@ -1192,6 +1242,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             confidence: f.confidence,
             ...(cleanPath !== undefined ? { path: cleanPath } : {}),
             ...(f.line !== undefined ? { line: f.line } : {}),
+            ...(typeof f.quote === 'string' && f.quote.trim() ? { quote: f.quote.slice(0, 1_000) } : {}),
             ...(f.side !== undefined ? { side: f.side } : {}),
             ...(f.scope !== undefined ? { scope: f.scope } : {}),
             ...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
@@ -1212,6 +1263,9 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
+        // A malformed answer counts as no answer. It must not cost the review.
+        ...(Array.isArray(raw.priorChecks) ? { priorChecks: raw.priorChecks.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
+        ...(Array.isArray(raw.threadChecks) ? { threadChecks: raw.threadChecks.map(parseThreadCheck).filter(check => check !== undefined).slice(0, 100) } : {}),
       })
     }
     case 'set_labels': {
@@ -1589,6 +1643,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         daemonId: raw.daemonId,
         backend: raw.backend as ConcreteAgentBackend,
         ...(raw.model !== undefined ? { model: raw.model } : {}),
+        ...(raw.checksEarlier === true ? { checksEarlier: true } : {}),
       })
     }
     case 'agent.log': {
@@ -1635,6 +1690,8 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         return err({ _tag: 'Configuration', message: 'Invalid job.completed status.' })
       if (raw.failureReason !== undefined && (raw.status !== 'failed' || raw.failureReason !== 'provider_capacity'))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed failure reason.' })
+      if (raw.retryAt !== undefined && (raw.failureReason === undefined || typeof raw.retryAt !== 'string' || !ISO_TIME.test(raw.retryAt)))
+        return err({ _tag: 'Configuration', message: 'Invalid job.completed retry time.' })
       if (raw.message !== undefined && (typeof raw.message !== 'string' || raw.message.length > 4096))
         return err({ _tag: 'Configuration', message: 'Invalid job.completed message.' })
       let usage: Usage | undefined
@@ -1656,6 +1713,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
+        ...(raw.retryAt !== undefined ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
       })
