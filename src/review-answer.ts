@@ -1,8 +1,8 @@
 import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
-import { takePartialMark } from './partial-review.ts'
+import { markPartialReview, takePartialMark } from './partial-review.ts'
 import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from './proposal-payload.ts'
 import { parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from './protocol.ts'
-import { repairReview } from './review-findings.ts'
+import { fieldText, leaveRoomForNotice, repairReview } from './review-findings.ts'
 import { isPlainObject } from './types.ts'
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
@@ -242,4 +242,26 @@ export function readReviewAnswer(text: string, progress = false, allowPartial = 
   if (vetoed && (reviews.length === 0 || reviews.some(review => (allowPartial ? takePartialMark(review).review : review).event !== 'REQUEST_CHANGES')))
     return null
   return { reviews, others, broken }
+}
+
+// Only these hold text that a person must not miss. A broken label or merge cannot hide a problem.
+const TEXT_TYPES = new Set<unknown>(['comment', 'reply_review_comment', 'create_issue', 'upsert_issue', 'triage_issue'])
+
+/**
+ * Marks a review as partial when text beside it would disappear: the proposal is broken, or this job does not allow it.
+ * That text can say "do not merge" beside a clean review.
+ */
+export function markLostText(review: Review, answer: ReviewAnswer, allowed: readonly SafeOutputType[]): Review {
+  const lost: Record<string, unknown>[] = [
+    ...answer.broken.filter(({ type }) => TEXT_TYPES.has(type)),
+    ...answer.others.filter(({ type }) => TEXT_TYPES.has(type) && !allowed.includes(type)).map(proposal => ({ ...proposal })),
+  ]
+  if (lost.length === 0)
+    return review
+  const { review: plain, reason: earlier } = takePartialMark(review)
+  const { shown, reason: notShown } = leaveRoomForNotice(plain.findings ?? [])
+  const texts = lost.slice(0, 2).map(({ type, body, summary, ...rest }) => fieldText(String(type), body ?? summary ?? rest))
+  const more = lost.length > 2 ? ` and ${lost.length - 2} more` : ''
+  const reason = `The reviewer also wrote text that has no place in this review: ${texts.join(', ')}${more}.`
+  return markPartialReview({ ...plain, findings: shown }, [earlier, notShown, reason].filter(Boolean).join('\n'))
 }

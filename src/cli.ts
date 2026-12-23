@@ -32,6 +32,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseToolSecretsInput, runActionFromEnv } from './action.ts'
 import {
@@ -145,10 +146,12 @@ export interface CliDeps {
   serviceFs?: ServiceFs
   /** The file of Pulldemon that a background service starts. */
   pulldBin?: string
+  wait?: (ms: number) => Promise<unknown>
   prompt?: RelayDeployPromptFn
   now?: () => number
 }
 
+const REFUSED_START_WAIT_MS = 60_000
 const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
 
 function resolveDefaultProfilePath(env: NodeJS.ProcessEnv): string {
@@ -632,6 +635,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           mode: parsedService.value.mode,
           withCatchup: parsedService.value.withCatchup,
           fromSource: parsedService.value.fromSource,
+          cwd,
           dryRun: parsedService.value.dryRun,
           force: parsedService.value.force,
         })
@@ -1022,6 +1026,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.checkSandbox ? { checkSandbox: deps.checkSandbox } : {}),
         ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
         ...(deps.pulldBin ? { program: deps.pulldBin } : {}),
+        cwd,
         fetch: fetchFn,
       })
       if (command.json)
@@ -1301,8 +1306,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
     case 'Start': {
       const copyRes = await checkServiceCopy(serviceDeps)
-      if (copyRes._tag === 'Err')
-        return emitError(copyRes.error, command.json)
+      if (copyRes._tag === 'Err') {
+        const code = emitError(copyRes.error, command.json)
+        // The service manager starts it again at once, and each start adds this text to the log.
+        await (deps.wait ?? wait)(REFUSED_START_WAIT_MS)
+        return code
+      }
       const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
       const profileRes = await loadDaemonProfile(profilePath)
       if (profileRes._tag === 'Err')

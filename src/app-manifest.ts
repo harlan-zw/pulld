@@ -136,6 +136,7 @@ export interface RunDoctorOptions {
   fs?: ServiceFs
   /** Our own file, to name a command that works. */
   program?: string
+  cwd?: string
   fetch?: typeof globalThis.fetch
 }
 
@@ -980,7 +981,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     ...(sandboxResult.remedy ? { remedy: sandboxResult.remedy } : {}),
   })
 
-  const service = await findServiceProblem({ platform, env, ...(options.fs ? { fs: options.fs } : {}) })
+  const service = await findServiceProblem({ platform, env, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.fs ? { fs: options.fs } : {}) })
   if (service) {
     checks.push({
       id: 'service',
