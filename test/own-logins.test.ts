@@ -104,6 +104,33 @@ describe.each(Object.keys(PROGRAMS) as (keyof typeof PROGRAMS)[])('a repair with
   })
 })
 
+it('renews the Claude login while a long job runs, and no longer', async () => {
+  let renewals = 0
+  const program = join(folder, 'claude')
+  await writeFile(program, `#!${process.execPath}\nsetTimeout(() => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'x', session_id: 's' })), 500)`, { mode: 0o755 })
+  const driver = createClaudeDriver({
+    binary: program,
+    env: { PATH: '/usr/bin:/bin', HOME: folder, PULLD_OUTER_SANDBOX: '1', PULLD_OWN_LOGINS: '1' },
+    checkAuth: async () => ({ _tag: 'Ok', value: { authenticated: true } }),
+    renewLogin: async () => { renewals++ },
+    renewalIntervalMs: 100,
+  })
+  await driver.run({
+    job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, trigger: 'repair', trustTier: 'trusted', backend: 'claude', prompt: '', allowedOutputs: ['comment'], limits: { timeoutSec: 20 } },
+    trustTier: 'trusted',
+    round: 1,
+    systemPrompt: '',
+    userPrompt: '',
+    sandbox: { workspaceDir: folder, agentConfigDir: join(folder, 'agent-config'), mcps: {} },
+    signal: new AbortController().signal,
+    onEvent: () => {},
+  })
+  expect(renewals).toBeGreaterThan(2)
+  const atTheEnd = renewals
+  await new Promise(resolve => setTimeout(resolve, 300))
+  expect(renewals).toBe(atTheEnd)
+})
+
 describe.runIf(process.platform === 'linux')('pulldemon service login', () => {
   const agents = () => join(folder, '.local/share/pulld/agents')
   async function signIn(program: string, script: string): Promise<{ code: number, text: string }> {
