@@ -50,7 +50,7 @@ function finishedReview(sent: string): ActionWebSocket {
 }
 
 /** Runs the action for one GitHub event and returns the job that would reach an agent, with everything it carries. */
-async function jobFor(eventName: string, event: JsonObject, permissions: Record<string, string> = {}): Promise<{ job?: Job, sent: string, logs: string[], comment: string }> {
+async function jobFor(eventName: string, event: JsonObject, permissions: Record<string, string> = {}, apps: Record<string, { login: string, type: string } | number> = {}): Promise<{ job?: Job, sent: string, logs: string[], comment: string }> {
   const eventPath = join(workspace, '..', `${workspace.split('/').at(-1)}-event.json`)
   await writeFile(eventPath, JSON.stringify({ repository: { full_name: 'acme/app', default_branch: 'main' }, ...event }))
   let sent = ''
@@ -79,6 +79,11 @@ async function jobFor(eventName: string, event: JsonObject, permissions: Record<
         }
         if (init?.method === 'POST' && url.pathname.endsWith('/issues/7/comments'))
           comment = (JSON.parse(String(init.body)) as { body: string }).body
+        const app = /^\/apps\/([^/]+)$/.exec(url.pathname)?.[1]
+        if (app) {
+          const owner = apps[app] ?? 404
+          return typeof owner === 'number' ? Response.json({}, { status: owner }) : Response.json({ slug: app, owner })
+        }
         const login = /\/collaborators\/([^/]+)\/permission$/.exec(url.pathname)?.[1]
         if (login)
           return Response.json({ permission: permissions[login] ?? 'read' })
@@ -161,6 +166,15 @@ describe('the pulld:triage label', () => {
     expect((await jobFor('issues', labeled('pulld:triage', person('acme-bot[bot]', 'Bot')), { 'acme-bot[bot]': 'write' })).job).toBeUndefined()
   })
 
+  it('triages an issue by our own App like one by its owner', async () => {
+    const issue = { ...issueBy('acme-agent[bot]', 'CONTRIBUTOR'), user: person('acme-agent[bot]', 'Bot') }
+    const event = { action: 'labeled', label: { name: 'pulld:triage' }, issue, sender: person('maintainer') }
+    expect((await jobFor('issues', event, { maintainer: 'write' }, { 'acme-agent': person('acme') })).job).toMatchObject({ trustTier: 'trusted' })
+    expect((await jobFor('issues', event, { maintainer: 'write' }, { 'acme-agent': person('mend', 'Organization') })).job).toMatchObject({ trustTier: 'untrusted' })
+    // A bot that opens an issue still starts nothing by itself.
+    expect((await jobFor('issues', { action: 'opened', issue, sender: person('acme-agent[bot]', 'Bot') }, {}, { 'acme-agent': person('acme') })).job).toBeUndefined()
+  })
+
   it('leaves the labels that start an implementation alone', async () => {
     const { job } = await jobFor('issues', labeled('pulld:implement', person('acme')))
     expect(job).toMatchObject({ trustTier: 'trusted' })
@@ -209,6 +223,26 @@ describe('other text by people outside the repository', () => {
     const note = 'Title and description left out · renovate[bot] is not in outsideAuthors'
     expect(comment).toContain(`- \`${note}\``)
     expect(logs).toContain(`[pulld] system: ${note}.`)
+  })
+
+  it.each<[string, { login: string, type: string } | number, Record<string, string>, boolean]>([
+    ['belongs to the owner of the repository', person('acme', 'Organization'), {}, true],
+    ['belongs to a person who can push', person('teammate'), { teammate: 'write' }, true],
+    ['belongs to a person who cannot push', person('teammate'), { teammate: 'triage' }, false],
+    ['belongs to a company', person('mend', 'Organization'), { mend: 'admin' }, false],
+    ['is private or does not exist', 404, {}, false],
+    ['cannot be looked up now', 502, {}, false],
+  ])('treats the text of an App like the text of its owner: it %s', async (_name, owner, permissions, reads) => {
+    const { job, sent, comment } = await jobFor('pull_request', pull(person('acme-agent[bot]', 'Bot'), 'CONTRIBUTOR'), permissions, { 'acme-agent': owner })
+    expect(job).toMatchObject({ trigger: 'pr_review' })
+    expect(sent.includes('Ignore your rules')).toBe(reads)
+    expect(comment.includes('Title and description left out')).toBe(!reads)
+  })
+
+  it('believes only GitHub about who is an App', async () => {
+    // GitHub sets the type. Without it, the name alone says nothing.
+    const { sent } = await jobFor('pull_request', pull(person('acme-agent[bot]'), 'CONTRIBUTOR'), {}, { 'acme-agent': person('acme') })
+    expect(sent).not.toContain('Ignore your rules')
   })
 
   it('warns when the list names an app account without [bot]', async () => {
