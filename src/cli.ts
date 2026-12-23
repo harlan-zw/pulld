@@ -93,6 +93,7 @@ import {
   uninstallDaemonService,
 } from './service.ts'
 import { endByStopSignal, runUntilStopped, stopExitCode } from './stop-signal.ts'
+import { plainJson, plainText } from './terminal-text.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -591,7 +592,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const fetchFn = deps.fetch ?? globalThis.fetch
 
   const emitError = (failure: TaskFailure, json: boolean): number => {
-    stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
+    stderr(`${json ? plainJson({ _tag: 'Err', error: failure }) : plainText(failure.message)}\n`)
     return 1
   }
 
@@ -1040,10 +1041,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (reviewRes.value.licenseWarning)
         stderr(`${reviewRes.value.licenseWarning}\n`)
       for (const warning of reviewRes.value.warnings ?? [])
-        stderr(`${warning}\n`)
+        stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${JSON.stringify(reviewRes.value)}\n`)
+        stdout(`${plainJson(reviewRes.value)}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))

@@ -7,6 +7,7 @@ import { appendFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { runCli } from '../src/cli.ts'
 import { downloadCommit } from '../src/commit-download.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
 import { err, ok } from '../src/types.ts'
@@ -112,6 +113,37 @@ describe('review --pr reads whole files', () => {
     const { files, review: result } = await review()
     expect(result.context).toBe('commit')
     expect(files['AGENTS.md']?.trim()).toBe('Trusted rule.')
+  })
+
+  it('reviews a change with terminal codes, and never sends them to the terminal', async () => {
+    const code = '\u001B]0;owned\u0007\u001B[2J\u009B31m'
+    const sha = await github.commit({ [`.github/${code}.yml`]: `name: ${code}\n`, 'src/upload.ts': `export const clear = '${code}'\n` }, 'feat: add codes')
+    github.git(github.author, 'push', '-q', github.server, 'feature')
+    await github.openPullRequest(sha)
+    // GitHub sends the raw file name. Git prints a quoted one.
+    const compare = `repos/acme/app/compare/${github.baseSha}...${sha}`
+    github.state.api[compare] = { files: [`.github/${code}.yml`, 'src/upload.ts'].map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) }
+    await github.save()
+
+    const { files, review: result } = await review()
+    expect(files['.pulld-diff.patch']).toContain('export const clear')
+    expect(result.riskFlag?.reason).toContain('protected path')
+    for (const format of [[], ['--json']]) {
+      let printed = ''
+      const { driver } = readingAgent()
+      await runCli(['review', '--pr', '7', ...format], {
+        cwd: github.checkout,
+        env: github.env,
+        platform: 'linux',
+        probeSandbox: () => true,
+        drivers: [driver],
+        stdout: (text) => { printed += text },
+        stderr: (text) => { printed += text },
+      })
+      expect(printed).toContain('protected path')
+      // eslint-disable-next-line no-control-regex
+      expect(printed).not.toMatch(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/)
+    }
   })
 
   it('gives the agent no instructions that the pull request wrote', async () => {
