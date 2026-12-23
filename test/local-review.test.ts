@@ -2993,26 +2993,6 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'unknown review field', rejection: null },
     { format: 'truncated array', rejection: null },
   ] as const)('never retries conflicting or rejected reviews ($format, $rejection)', async ({ format, rejection }) => {
-    // These answers hold one finished review beside data that nobody can read.
-    const isPartial = [
-      'invalid fence',
-      'empty fence',
-      'truncated stray finding',
-      'invalid bare json',
-      'unquoted keys',
-      'orphaned event',
-      'cut off object',
-      'second envelope',
-      'stray worth',
-      'stray value',
-      'stray scope',
-      'stray vision',
-      'stray decision',
-      'stray architecture',
-      'stray risk',
-      'truncated with clean',
-      'truncated after clean',
-    ].includes(format)
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
     tempDirs.push(dir)
     const proposals: Extract<SafeOutputProposal, { type: 'post_review' }>[] = [
@@ -3244,12 +3224,10 @@ describe('local-first pulld review execution and security hardening', () => {
       },
     })
 
+    expect(res._tag).toBe('Err')
     expect(attempts).toBe(1)
-    if (isPartial) {
-      expect(res).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', verdict: 'review', findings: [{ summary: 'Part of this review could not be read' }] } })
-      return
-    }
-    expect(res).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })
+    if (res._tag === 'Err')
+      expect(res.error.message).toContain('structured review')
   })
 
   it('withholds Ready when an active branch ruleset enforces required workflows', async () => {

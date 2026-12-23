@@ -1090,7 +1090,7 @@ describe('a finished review beside other text', () => {
   const finding = { summary: 'Fee is charged twice', proof: 'Two calls.', severity: 'high', confidence: 90 }
   const block = (findings: unknown[], event = 'APPROVE') =>
     `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event, findings }] })}\n\`\`\``
-  const notice = expect.objectContaining({ summary: 'Part of this review could not be read' })
+  const clean = block([])
 
   async function read(finalText: string, earlier: string[] = []) {
     const messages = [...earlier, finalText].map(text => ({ type: 'item.completed', item: { type: 'agent_message', text } }))
@@ -1099,48 +1099,62 @@ describe('a finished review beside other text', () => {
     return runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
   }
 
-  const prose = [
+  it.each([
     'Checked `run({ ctx })`.',
     // eslint-disable-next-line no-template-curly-in-string
     'The mount uses `${loginFile}`.',
     'No REQUEST_CHANGES needed.',
+    'There is no need to REQUEST_CHANGES.',
     'It calls `emit({ value, event })`, then `if (a) { return }`.',
-    'An open brace { never ends.',
+    'The template shows {{ title }} and `open({ retries: 3 })`.',
+    'An open brace { never ends, and a 5" gap.',
     'The API returns {"title":"New plans"}.',
-  ]
+  ])('shows the review: %s', async (text) => {
+    expect(await read(`${text}\n${block([finding])}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(`${block([finding])}\n${text}`)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
+    expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
+  })
 
-  it.each(prose)('shows the review and nothing else: %s', async (text) => {
-    for (const answer of [`${text}\n${block([finding])}`, `${block([finding])}\n${text}`]) {
-      expect(await read(answer)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'APPROVE', findings: [finding] } } })
-      expect(await read(block([finding]), [text])).toMatchObject({ _tag: 'Ok', value: { review: { findings: [finding] } } })
-    }
+  it('shows a blocked review that explains its verdict in prose', async () => {
+    expect(await read(`I set REQUEST_CHANGES because the fee is wrong.\n${block([finding], 'REQUEST_CHANGES')}`))
+      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES', findings: [finding] } } })
+  })
+
+  // Each text can be a problem that the agent did not finish writing, or a second verdict.
+  it.each([
+    ['a finding that ends inside its title', '{"summary":"Auth is bypassed when the token'],
+    ['a finding that ends before its severity', '{"summary":"Auth is bypassed when the token is empty","path":"src/auth.ts",'],
+    ['a list of findings that ends early', '[{"summary":"Auth is bypassed","path":"src/auth.ts",'],
+    ['a review that ends after its type', '{"type":"post_review","prNumber":42,'],
+    ['a finding with unquoted keys', '{summary: "Auth is bypassed", severity: "high"}'],
+    ['a finding with unquoted keys that ends early', '{summary: "Auth is bypassed", path: "src/auth.ts",'],
+    ['a verdict with unquoted keys', '{type: "post_review", body: "Auth is bypassed"}'],
+    ['a finding with keys in backticks', '{`severity`: "high"}'],
+    ['escaped keys', '{"\\u0073everity":"high","x":'],
+    ['a review inside a JSON string', '"{\\"event\\":\\"REQUEST_CHANGES\\"}"'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a verdict in backticks', 'My verdict is `REQUEST_CHANGES`.'],
+    ['a verdict after a denied check', 'No auth check, so REQUEST_CHANGES.'],
+    ['a second block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+    ['a second finished review', block([finding], 'REQUEST_CHANGES')],
+    ['a finished finding', JSON.stringify(finding)],
+  ])('refuses a clean review beside %s', async (_name, text) => {
+    for (const answer of [`${clean}\n${text}`, `${text}\n${clean}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err' })
   })
 
   it.each([
-    ['a later block that was cut off', `${block([finding])}\n${block([finding, finding]).slice(0, -40)}`],
-    ['a later block that is not valid', `${block([finding])}\n${block([{ summary: 'No proof' }])}`],
-    ['a loose score', `${block([finding])}\n{"value":0}`],
-    ['a key from an unfinished verdict', `"event":"REQUEST_\n${block([finding])}`],
-  ])('shows a finished review, says that a part is missing, and approves nothing: %s', async (_name, answer) => {
-    const merge = { type: 'enable_auto_merge', prNumber: 42 }
-    const result = await read(answer.replace(']}\n```', `,${JSON.stringify(merge)}]}\n\`\`\``))
-    expect(result).toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', body: 'Part of this review could not be read. Run the review again.', findings: [finding, notice] } } })
-    if (result._tag === 'Ok')
-      expect(result.value.proposals).toEqual([result.value.review])
+    ['a review that ends early', '{"type":"post_review","prNumber":42,'],
+    ['a verdict in a sentence', 'REQUEST_CHANGES: auth is bypassed in src/auth.ts:4.'],
+    ['a block that was cut off', block([finding], 'REQUEST_CHANGES').slice(0, -30)],
+  ])('refuses a clean review after a message with %s', async (_name, text) => {
+    expect(await read(clean, [text])).toMatchObject({ _tag: 'Err' })
   })
 
-  it('says that a part is missing when an earlier message was cut off', async () => {
-    expect(await read(block([]), [block([finding], 'REQUEST_CHANGES').slice(0, -30)]))
-      .toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', findings: [notice] } } })
-  })
-
-  it.each([
-    ['the only review was cut off', block([finding]).slice(0, -30)],
-    ['the only review was cut off after prose', `Checked \`run({ ctx })\`.\n${block([finding]).slice(0, -30)}`],
-    ['two finished reviews disagree', `${block([])}\n${block([finding], 'REQUEST_CHANGES')}`],
-    ['a finished finding sits outside the review', `${block([])}\n${JSON.stringify(finding)}`],
-  ])('refuses an answer when %s', async (_name, answer) => {
-    expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })
+  it('refuses a review that was cut off, also after prose with braces', async () => {
+    const cutOff = block([finding]).slice(0, -30)
+    for (const answer of [cutOff, `Checked \`run({ ctx })\`.\n${cutOff}`])
+      expect(await read(answer)).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review was cut off') } })
   })
 })
 
