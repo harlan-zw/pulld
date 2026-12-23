@@ -1,6 +1,6 @@
 # Review a pull request
 
-Review any pull request that you can open, on a public or private repository. Pulldemon posts nothing until you ask.
+Review a pull request on a public or private repository. Pulldemon posts nothing until you ask.
 
 ## Before you start
 
@@ -43,6 +43,18 @@ A very large repository gets a review of the diff alone. Pulldemon tells you so,
 - 60 seconds or 500 MB for the download
 - 25,000 files and folders, or 256 MB of files
 - 25 MB after packing
+
+## Whose pull request is it?
+
+From 0.29.0, you can review your own pull requests with your Claude login. A model on your machine can review any pull request.
+
+| Who opened it | Claude login | API key | Model on your machine |
+| --- | --- | --- | --- |
+| You, from a branch of the same repository | Yes | Yes | Yes |
+| A teammate or a bot | No | After you turn it on | Yes |
+| Anyone, from a fork | Never | After you turn it on | Yes |
+
+[Choose whose changes you review](guides/whose-changes.md) shows the settings, and how Pulldemon knows whose change it is.
 
 ## Post the result
 

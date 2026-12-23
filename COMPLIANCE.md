@@ -27,7 +27,7 @@ Your credentials stay on that machine. Pulldemon never offers your subscription 
 
 ## Your own Claude login in a local review
 
-On Linux, `npx pulldemon review` runs the unmodified Claude Code program that you installed.
+From 0.29.0, on Linux and WSL2, `npx pulldemon review` runs the unmodified Claude Code program that you installed.
 Claude Code uses the login that you already have. The review counts toward the limits of your plan.
 
 **Whose changes.** Pulldemon uses your login only for your own edits, for pull requests that you opened, and for accounts that you list in your own profile.

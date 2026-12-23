@@ -32,6 +32,8 @@ For the full workflow, use `init --with-workflow` instead.
 
 ## 2. Start the service
 
+The service needs an API key or a model on your machine. In its default sandbox, it cannot use your Claude login.
+
 Add your provider settings to `~/.config/pulld/daemon.env` before installing the service.
 Keep the existing login entries and file permissions (`0600`).
 Use plain `KEY=VALUE` lines without `export`. For the Ollama example, add these lines with your model name.
@@ -42,6 +44,7 @@ PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
 Install Pulldemon first, so that the service has a fixed copy.
+If npm stops with `EACCES`, follow [npm's own guide](https://docs.npmjs.com/resolving-eacces-permissions-errors-when-installing-packages-globally).
 
 ```bash
 npm install --global pulldemon
@@ -147,6 +150,18 @@ If GitHub limits read access, Pulldemon reports what it could verify.
 When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
 
 Use `@your-app configuration` for repository settings. On an issue, `@your-app status` still shows settings.
+
+## Update your service copy
+
+The service keeps its copy until you update it.
+
+```bash
+npm install --global pulldemon@latest
+pulldemon service restart
+```
+
+If you set up the service with `npx`, it still starts that older copy. Then run `pulldemon service install --force` before the restart.
+Add the options that you used the first time, such as `--with-catchup`.
 
 ## Next steps
 

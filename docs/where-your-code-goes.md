@@ -10,6 +10,7 @@ Your code goes to the AI model that you choose. We do not receive it when you re
 | GitHub | Nothing, unless you add `--post`. Then it receives one comment |
 | Us | Nothing. The command sends us no code, login or usage data |
 
+From 0.29.0, you can review with your own Claude login. Your AI provider is then Anthropic. Pulldemon does not read, copy or send that login.
 With a model on your own machine, there is no AI provider and your code does not leave.
 `npx` downloads Pulldemon from npm.
 
