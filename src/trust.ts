@@ -136,8 +136,10 @@ function decidePlanLogin(change: ReviewedChange, machine: ReviewMachine, owner: 
       ? ALLOWED
       : refuse('Pulldemon does not use your own login for a pull request without the sandbox. Run the review again without --unsafe-no-sandbox.')
   }
-  // Bubblewrap can mount the login file alone. The other sandboxes cannot yet.
-  return machine.sandbox === 'bwrap' ? ALLOWED : refuse('Pulldemon can use your own login only on Linux for now.')
+  // Bubblewrap holds the login file alone. Seatbelt opens the Keychain to Apple's `security` program alone.
+  return machine.sandbox === 'docker'
+    ? refuse('Pulldemon cannot use your own login in Docker. Run the review without --sandbox docker.')
+    : ALLOWED
 }
 
 export function decideProviderAccess({ change, person, machine }: {
