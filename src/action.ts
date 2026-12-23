@@ -134,7 +134,7 @@ import {
   PR_CONFORMANCE_DEFAULT_TEMPLATE,
   resolvePrConformanceAuthors,
 } from './pr-conformance.ts'
-import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
+import { BREAK_GLASS_INSTRUCTION, buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
@@ -2262,6 +2262,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let allowImplicitOwnedPatchPrConformance = false
   const agentTrace: AgentTraceEntry[] = []
   let agentTraceBytes = 0
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
+  /** The mode that the job carries. Without one, the daemon does not show the format of a classification. */
+  const jobClassifierMode = (): ClassifierMode | undefined => trigger === 'pr_review'
+    && !isDedicatedSecurityPass
+    && allowedOutputs.includes('post_review')
+    && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
+    ? (repoConfig.classifierMode ?? 'observe')
+    : undefined
   const isPrPreFlight = trigger === 'pr_review'
     || (trigger === 'repair' && effectivePrNumber !== undefined)
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
@@ -2655,8 +2667,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           : {}),
       }
 
-      if (trigger === 'pr_review' && classifierDecision.breakGlassActive) {
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode: classifierDecision.mode })}`
+      if (trigger === 'pr_review' && classifierDecision.breakGlassActive && !isDedicatedSecurityPass) {
+        const mode = jobClassifierMode()
+        const instruction = mode
+          ? buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode })
+          : BREAK_GLASS_INSTRUCTION
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${instruction}`
       }
       if (trigger === 'pr_review' && securityDecision._tag === 'Run' && !options.isSecurityPass) {
         pendingSecurityPass = securityDecision
@@ -2988,11 +3004,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
-  const isDedicatedSecurityPass = Boolean(
-    options.isSecurityPass
-    || options.metadata?.securityPass === true
-    || options.metadata?.passType === 'security',
-  )
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
     const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
     let existingOverview: { id: number, body: string } | null = null
@@ -3689,12 +3700,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     })
   }
 
-  const effectiveClassifierMode = trigger === 'pr_review'
-    && !isDedicatedSecurityPass
-    && allowedOutputs.includes('post_review')
-    && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
-    ? (repoConfig.classifierMode ?? 'observe')
-    : undefined
+  const effectiveClassifierMode = jobClassifierMode()
   const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
   const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
     ? {
