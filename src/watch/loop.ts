@@ -37,8 +37,7 @@ export interface RunWatchOptions {
   /** This loop owns and changes it. */
   state: WatchState
   save: (state: WatchState) => void
-  /** `signal` ends a question that GitHub does not answer. */
-  poll: (repository: string, signal: AbortSignal) => Promise<Result<PollSnapshot, TaskFailure>>
+  poll: (repository: string) => Promise<Result<PollSnapshot, TaskFailure>>
   steps: WatchSteps
   /** The trial end. No review starts after it. */
   until?: number
@@ -151,7 +150,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     if (slowDown && slowDown.retryAt > Date.now())
       return setProblem(repository, slowDown)
     slowDown = undefined
-    const answer = await Promise.race([poll(repository.name, signal), stopped])
+    const answer = await Promise.race([poll(repository.name), stopped])
     if (!answer)
       return
     const now = Date.now()
