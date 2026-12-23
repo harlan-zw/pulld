@@ -7,10 +7,9 @@ Choose a supported mode that matches your provider terms and repository trust bo
 
 | Mode | Configuration | Where credentials live | Best for |
 | --- | --- | --- | --- |
-| BYO API key | `provider: http` | GitHub Actions secret (`PULLD_API_KEY`) | Teams and public repositories |
-| Local open-weight models | `ollama` (direct or `relay-mode: chat`) | Local machine (no cloud quota) | Offline or zero-cost local models |
-| Job-Dispatch relay | `relay-url` + `relay-mode: job` | Local machine inside official CLIs | Personal subscriptions running reviews from CI |
-| Single-user Claude CLI in Actions | `provider: claude` + `CLAUDE_CODE_OAUTH_TOKEN` | GitHub Actions secret from `claude setup-token` | Single-user repositories using Anthropic's documented token flow |
+| Your own API key | `OPENAI_API_KEY` for Codex or OpenCode, or `PULLD_HTTP_API_KEY` with `--driver http` | Your machine | Teams and public repositories |
+| Local open-weight models | `--driver http` with `PULLD_HTTP_BASE_URL` and `PULLD_HTTP_MODEL` | Your machine (no cloud quota) | Offline or zero-cost local models |
+| Daemon and relay | `relay-url` in the workflow, and `pulld start` on your machine | Your machine | Pull request reviews from CI, with no provider key in GitHub |
 
 ## How Pulldemon handles provider credentials
 
@@ -21,31 +20,28 @@ You authenticate directly with each official CLI on your own machine:
 - Codex: `codex login`
 - Antigravity: `agy login`
 
-In `relay-mode: job` (the default when `relay-url` is set), GitHub Actions sends one review job payload to `/v1/jobs/review`.
-Your local bridge invokes the unmodified official CLI on your own machine and returns only the verified review report.
-Your credentials stay local, and Pulldemon never exposes an OpenAI-compatible proxy over consumer subscriptions.
-
-Reserve `relay-mode: chat` (`/v1/chat/completions`) for local open-weight servers such as Ollama or paid API endpoints.
+With a relay, GitHub Actions sends each review job to the relay, and your daemon picks it up.
+Your daemon runs the unmodified official CLI on your own machine and returns the review.
+Your credentials stay on that machine. Pulldemon never offers your subscription to other programs as an API.
 
 ## Provider-specific guidance
 
 ### Claude and Claude Max
 
-- Run the unmodified `claude` CLI directly (via Job-Dispatch on your machine or single-user `CLAUDE_CODE_OAUTH_TOKEN` created with `claude setup-token`).
+- Run the unmodified `claude` CLI on your own machine.
 - Do not route Claude Max quota through `claude-agent-acp` or third-party harnesses; Anthropic excludes third-party harnesses from Max subscription quota.
-- Keep `CLAUDE_CODE_OAUTH_TOKEN` limited to your own single-user repositories.
 
 ### OpenAI Codex
 
 - OpenAI documents CI/CD authentication at [learn.chatgpt.com/docs/auth/ci-cd-auth](https://learn.chatgpt.com/docs/auth/ci-cd-auth) for private repositories only.
-- When using a personal Codex login, prefer Job-Dispatch (`relay-mode: job`) so `auth.json` stays on your own machine and jobs run serially.
-- For public repositories or shared team CI, use a standard API key (`provider: http`).
+- Keep a personal Codex login on your own machine. Never put `auth.json` in a repository or a GitHub secret.
+- For public repositories or shared team CI, use an API key (`OPENAI_API_KEY`).
 
 ### Google Antigravity (`agy`)
 
 - Review the terms at [antigravity.google/terms](https://antigravity.google/terms) before automating headless runs.
-- Run only the unmodified headless `agy` CLI through Job-Dispatch (`relay-mode: job`).
-- Never expose `agy` behind a raw `/v1/chat/completions` proxy (`relay-mode: chat`).
+- Run only the unmodified headless `agy` CLI, on your own machine.
+- Never put `agy` behind an API proxy.
 
 ## Public repositories and fork pull requests
 
