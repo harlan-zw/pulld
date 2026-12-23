@@ -1,6 +1,7 @@
 import type { InteractiveAction } from '../src/interactive-controls.ts'
 import { describe, expect, it } from 'vitest'
 import { extractEffectivePreviousHeadline } from '../src/action/router.ts'
+import { formatResultMarker } from '../src/core/result.ts'
 import {
   detectCheckedControls,
   formatActionCheckbox,
@@ -149,6 +150,7 @@ describe('renderWorkingStatusComment', () => {
 
     expect(rendered).toBe([
       formatOverviewMarker(47),
+      formatResultMarker({ result: 'reviewing', problems: [], runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456' }),
       `⚪ **Reviewing** [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}) · [view run](https://github.com/harlan-zw/pulld/actions/runs/123456)`,
       '',
       '<sub>Previous: Blocked · 1 issue to fix before merge</sub>',
@@ -174,6 +176,7 @@ describe('renderWorkingStatusComment', () => {
     expect(rendered).toBe([
       formatOverviewMarker(47),
       formatReviewedShaMarker(prevSha),
+      formatResultMarker({ result: 'reviewing', problems: [], runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456' }),
       `⚪ **Reviewing** [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}) · [view run](https://github.com/harlan-zw/pulld/actions/runs/123456)`,
       '',
       `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
@@ -191,6 +194,7 @@ describe('renderWorkingStatusComment', () => {
     })
     expect(minimal).toBe([
       formatOverviewMarker(12),
+      formatResultMarker({ result: 'reviewing', problems: [] }),
       '⚪ **Reviewing** `186f9b7`',
       '',
       `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
