@@ -2013,10 +2013,11 @@ export function alwaysHasShell(id: AgentBackend): boolean {
 
 /**
  * How far to trust the agent, which is not the same as the change. A review only reads, so its agent gets no shell,
- * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.
+ * no network tool and no MCP server, even in a trusted job. An answer to a comment, and work on a change from outside, only read too.
  */
 export function resolveAgentTrustTier(job: JobSpec): TrustTier {
-  if (job.trustTier !== 'trusted' || job.trigger === 'pr_review')
+  // A maintainer can ask for a repair of a change from outside, but its files are still those of a stranger.
+  if (job.trustTier !== 'trusted' || job.trigger === 'pr_review' || job.metadata?.changeFromInside === false)
     return 'untrusted'
   if (job.allowedOutputs.includes('propose_patch'))
     return 'trusted'
