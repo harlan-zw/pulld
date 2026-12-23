@@ -11,10 +11,12 @@ on:
       - 'relay/**'
       - src/advisory/index.ts
       - src/agent-files.ts
+      - src/core/checks.ts
       - src/core/render.ts
       - src/core/report.ts
       - src/core/result.ts
       - src/core/settle.ts
+      - src/core/update-checks.ts
       - src/core/warn.ts
       - src/credential-path.ts
       - src/finding-scope.ts
@@ -63,10 +65,12 @@ on:
       - 'relay/**'
       - src/advisory/index.ts
       - src/agent-files.ts
+      - src/core/checks.ts
       - src/core/render.ts
       - src/core/report.ts
       - src/core/result.ts
       - src/core/settle.ts
+      - src/core/update-checks.ts
       - src/core/warn.ts
       - src/credential-path.ts
       - src/finding-scope.ts

@@ -22,7 +22,9 @@ import {
   fetchTrustedDefaultBranchRules,
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
+import { reportChecks } from '../../src/core/checks.ts'
 import { blocksMerge } from '../../src/core/result.ts'
+import { updateChecks } from '../../src/core/update-checks.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
@@ -2943,6 +2945,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
   }
 
   const updatedPrs: Array<{ prNumber: number, label: PulldStatusLabel }> = []
+  let commentFailure: TaskFailure | undefined
 
   for (const prNumber of options.event.prNumbers.slice(0, 5)) {
     const prRes = await github.request('read', `${repoPath}/pulls/${prNumber}`)
@@ -2980,6 +2983,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     ])
 
     let review: ReviewResult | undefined
+    let waiting: { id: number, body: string } | undefined
     if (commentsRes._tag === 'Ok' && Array.isArray(commentsRes.value.data)) {
       const marker = formatOverviewMarker(prNumber)
       const overview = commentsRes.value.data
@@ -3001,8 +3005,11 @@ export async function handleCheckSuiteCompletedWebhook(options: {
         const baseShaMatches = reviewedBaseSha !== undefined
           && liveBaseSha !== undefined
           && reviewedBaseSha.toLowerCase() === liveBaseSha.toLowerCase()
-        if (headMatches && baseRefMatches && baseShaMatches)
+        if (headMatches && baseRefMatches && baseShaMatches) {
           review = readReviewResult(overviewBody)
+          if (review?.checks === 'running' && githubId(overview?.id))
+            waiting = { id: overview!.id as number, body: overviewBody }
+        }
       }
     }
 
@@ -3013,6 +3020,27 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       requiredContexts,
       readComplete,
     })
+
+    // The comment waited for these checks, so it says what they said. No reviewer runs again.
+    if (waiting) {
+      const { checkRuns, commitStatuses } = combinedEvidence
+      const others = checkRuns.filter(run => run.appId !== options.appAuth.appId)
+      const checks = ci.status === 'failed'
+        ? reportChecks('failing', { checkRuns: others, commitStatuses })
+        : ci.status === 'passed' && ci.hasExternalCi && readComplete && requiredContexts._tag === 'Known' ? { state: 'passed' as const } : undefined
+      const next = checks && updateChecks(waiting.body, checks)
+      const commentPath = `${repoPath}/issues/comments/${waiting.id}`
+      if (next) {
+        const current = await github.request('comment', commentPath)
+        // Another review can write the comment while we read the checks.
+        const written = current._tag === 'Ok' && githubObject(current.value.data)?.body === waiting.body
+          ? await github.request('comment', commentPath, { method: 'PATCH', body: { body: next } })
+          : current
+        // A failure waits until the labels are set. Then the delivery runs again for the comment.
+        if (written._tag === 'Err')
+          commentFailure ??= written.error
+      }
+    }
 
     const existingStatusLabels: PulldStatusLabel[] = Array.isArray(pr.labels)
       ? pr.labels
@@ -3091,7 +3119,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     }
   }
 
-  return ok({ updatedPrs })
+  return commentFailure ? err(commentFailure) : ok({ updatedPrs })
 }
 
 /**
