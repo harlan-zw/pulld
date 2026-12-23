@@ -16,6 +16,7 @@ import type {
   ReviewFindingProposal,
   SafeOutputProposal,
 } from './protocol.ts'
+import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
@@ -51,6 +52,7 @@ import {
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { publishReviewComment } from './pull-request-comment.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
@@ -284,6 +286,9 @@ export interface LocalReviewResult extends ReviewBranding {
   usage?: Usage
   renderedMarkdown: string
   postedUrl?: string
+  postAction?: PublishedReviewComment['action']
+  /** Why `--post` could not publish this finished review. */
+  postError?: string
 }
 
 const PR_PATH_PATTERN = /^\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100})\/pull\/(\d+)(?:\/.*)?$/i
@@ -1384,7 +1389,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   }
 
   if (result.postedUrl)
-    lines.push('', `Posted review comment: ${result.postedUrl}`)
+    lines.push('', `${result.postAction === 'updated' ? 'Updated' : 'Posted'} review comment: ${result.postedUrl}`)
 
   const attribution = formatAttributionFooter(options)
   if (attribution) {
@@ -1414,6 +1419,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
+  if (options.post && prNumber === undefined) {
+    return err({
+      _tag: 'Configuration',
+      message: '--post needs a pull request. Run npx pulldemon review --pr <number> --post.',
+    })
+  }
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
   let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
@@ -2201,7 +2212,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   // Refresh live PR commit binding and CI requirements right before reporting Ready (and before --post).
   let stalePrReason: string | undefined
-  let livePrVerified = false
+  let postError: string | undefined
   const hasNonCiBlocker = isHardReject
     || blockingCount > 0
     || changesRequested
@@ -2220,14 +2231,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
     const verifyPrRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     if (verifyPrRes._tag === 'Err') {
-      if (options.post)
-        return verifyPrRes
       stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
     }
     else if (verifyPrRes.value.exitCode !== 0) {
-      const detail = (verifyPrRes.value.stderr || verifyPrRes.value.stdout).trim() || `exit code ${verifyPrRes.value.exitCode}`
-      if (options.post)
-        return err({ _tag: 'Permanent', message: `Failed to re-verify PR #${prNumber} head commit before posting: ${detail}` })
       stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
     }
     else {
@@ -2236,8 +2242,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         livePrObj = githubObject(JSON.parse(verifyPrRes.value.stdout))
       }
       catch {
-        if (options.post)
-          return err({ _tag: 'Permanent', message: `gh api returned invalid JSON when re-verifying PR #${prNumber}.` })
         stalePrReason = `Live PR #${prNumber} refresh returned invalid JSON.`
       }
       if (livePrObj) {
@@ -2259,52 +2263,22 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           && livePrObj.mergeable_state.trim().toLowerCase() === 'dirty'
 
         if (livePrObj.state !== 'open') {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post to PR #${prNumber}: the pull request is no longer open.`,
-            })
-          }
           stalePrReason = `PR #${prNumber} is no longer open.`
         }
         else if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Re-run pulld review.`,
-            })
-          }
           stalePrReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
         }
         else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)}. Re-run pulld review.`,
-            })
-          }
           stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
         }
         else if (baseRef && liveBaseRef && liveBaseRef !== baseRef) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: base branch changed from ${baseRef} to ${liveBaseRef}. Re-run pulld review.`,
-            })
-          }
           stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
+          postError = `Pull request #${prNumber} now targets ${liveBaseRef}. This review compared it with ${baseRef}.`
         }
         else if (mergeCommitSha && liveMergeSha?.toLowerCase() !== mergeCommitSha.toLowerCase()) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'}. Re-run pulld review.`,
-            })
-          }
           stalePrReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
         }
         else {
-          livePrVerified = true
           if (liveDraft || prDraft)
             stalePrReason = `PR #${prNumber} is still a draft.`
           else if (liveHasMergeConflicts || prHasMergeConflicts)
@@ -2486,31 +2460,22 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   })
   const renderedMarkdown = redactSecrets(rawRenderedMarkdown, { privateDetails })
 
-  let postedUrl: string | undefined
-  if (options.post) {
-    if (prNumber === undefined) {
-      return err({
-        _tag: 'Configuration',
-        message: '--post requires a pull request target. Pass --pr <number> or a GitHub PR URL.',
-      })
-    }
-    if (!repository || !headSha || !baseSha || !livePrVerified) {
-      return err({
-        _tag: 'Configuration',
-        message: 'Cannot verify pull request commit binding before posting.',
-      })
-    }
-
-    const repoTarget = githubHostname ? `${githubHostname}/${repository}` : repository
-    const commentArgs = ['pr', 'comment', String(prNumber), '--body-file', '-', '-R', repoTarget]
-    const postRes = await safeExec(execFn, 'gh', commentArgs, { cwd, input: renderedMarkdown })
-    if (postRes._tag === 'Err')
-      return postRes
-    if (postRes.value.exitCode !== 0) {
-      const detail = (postRes.value.stderr || postRes.value.stdout).trim() || `exit code ${postRes.value.exitCode}`
-      return err({ _tag: 'Permanent', message: `Failed to post review comment to PR #${prNumber}: ${detail}` })
-    }
-    postedUrl = postRes.value.stdout.trim() || undefined
+  // The review is finished and paid for. A problem with the comment must never hide it.
+  let posted: PublishedReviewComment | undefined
+  if (options.post && !postError && prNumber !== undefined && repository && headSha) {
+    const published = await publishReviewComment({
+      exec: execFn,
+      cwd,
+      repository,
+      ...(githubHostname ? { hostname: githubHostname } : {}),
+      prNumber,
+      headSha,
+      body: renderedMarkdown,
+    })
+    if (published._tag === 'Ok')
+      posted = published.value
+    else
+      postError = redactSecrets(published.error.message, { privateDetails })
   }
 
   return ok({
@@ -2541,7 +2506,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     assessment,
     ...(usage ? { usage } : {}),
     renderedMarkdown,
-    ...(postedUrl ? { postedUrl } : {}),
+    ...(posted ? { postedUrl: posted.url, postAction: posted.action } : {}),
+    ...(options.post && postError ? { postError } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     ...reviewBranding(resolvedLicense),

@@ -1042,6 +1042,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
+      if (reviewRes.value.postError) {
+        stderr(`The review was not posted. ${reviewRes.value.postError} To review and post again, run npx pulldemon review --pr ${reviewRes.value.prNumber} --post\n`)
+        return 1
+      }
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
     }
 

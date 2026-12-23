@@ -4,7 +4,19 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { vi } from 'vitest'
 
+export interface FakeComment {
+  id: string
+  url: string
+  body: string
+  /** GitHub's own answer to "did the signed-in account write this?" */
+  viewerDidAuthor: boolean
+  isMinimized: boolean
+}
+
 export interface FakeGitHubState {
+  comments: FakeComment[]
+  /** When set, GitHub refuses each comment write with this text. */
+  refuseWrites?: string
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -15,11 +27,49 @@ export interface FakeGitHubState {
 
 // Answers from state.json, like GitHub CLI does from the GitHub API.
 const GH_PROGRAM = `#!${process.execPath}
-const { appendFileSync, readFileSync } = require('node:fs')
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const args = process.argv.slice(2)
 const state = JSON.parse(readFileSync(join(__dirname, 'state.json'), 'utf8'))
 appendFileSync(join(__dirname, 'calls.log'), args.join(' ') + '\\n')
+const pick = (object, names) => Object.fromEntries(names.map(name => [name, object[name]]))
+function graphql({ query, variables }) {
+  if (query.startsWith('mutation')) {
+    if (state.refuseWrites) {
+      process.stderr.write('gh: ' + state.refuseWrites + '\\n')
+      process.exit(1)
+    }
+    let comment = state.comments.find(item => item.id === variables.id)
+    if (query.includes('addComment')) {
+      const id = 'IC_new' + state.comments.length
+      comment = { id, url: 'https://github.com/acme/app/pull/7#issuecomment-' + id, viewerDidAuthor: true, isMinimized: false }
+      state.comments.push(comment)
+    }
+    comment.body = variables.body
+    writeFileSync(join(__dirname, 'state.json'), JSON.stringify(state))
+    return query.includes('addComment')
+      ? { addComment: { commentEdge: { node: pick(comment, ['url']) } } }
+      : { updateIssueComment: { issueComment: pick(comment, ['url']) } }
+  }
+  if (query.includes('nodes(ids'))
+    return { nodes: state.comments.filter(item => variables.ids.includes(item.id)).map(item => pick(item, ['id', 'body'])) }
+  const end = variables.before ? Number(variables.before) : state.comments.length
+  const start = Math.max(0, end - 100)
+  const pull = state.api['repos/acme/app/pulls/7']
+  return { repository: { pullRequest: {
+    id: pull.node_id,
+    state: pull.state.toUpperCase(),
+    headRefOid: pull.head.sha,
+    comments: {
+      nodes: state.comments.slice(start, end).map(item => pick(item, ['id', 'viewerDidAuthor', 'isMinimized'])),
+      pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) },
+    },
+  } } }
+}
+if (args[1] === 'graphql') {
+  process.stdout.write(JSON.stringify({ data: graphql(JSON.parse(readFileSync(0, 'utf8'))) }))
+  process.exit(0)
+}
 if (args[0] === 'auth') {
   process.stdout.write(args[2] === 'get' ? state.credential : '')
   process.exit(0)
@@ -83,7 +133,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const headSha = await commit(change, 'feat: change')
   git(author, 'push', '-q', server, 'feature')
 
-  const state: FakeGitHubState = { api: {}, diff: {}, credential: '' }
+  const state: FakeGitHubState = { api: {}, diff: {}, credential: '', comments: [] }
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
   /** Makes GitHub report `sha` as the newest commit of pull request 7. */
   const openPullRequest = async (sha: string) => {
@@ -140,6 +190,8 @@ export async function fakeGitHub(base: Files, change: Files) {
     commit,
     openPullRequest,
     git,
+    /** The comments on the pull request, as GitHub holds them now. */
+    comments: async () => (JSON.parse(await readFile(join(bin, 'state.json'), 'utf8')) as FakeGitHubState).comments,
     env: { HOME: root, XDG_CONFIG_HOME: root } satisfies NodeJS.ProcessEnv,
     calls: async () => (await readFile(join(bin, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean),
     remove: async () => {
