@@ -154,10 +154,15 @@ describe('the review step of pulldemon watch', () => {
     expect(await steps(err(limit)).steps.review(request)).toEqual(err(limit))
   })
 
+  it('keeps no review that compared with another branch', async () => {
+    expect(await steps(ok(result({ baseRef: 'next' }))).steps.review(request))
+      .toEqual(err({ _tag: 'Transient', message: 'The pull request now targets next.' }))
+  })
+
   it('posts the saved review for the commit that it read', async () => {
     const { publish, steps: { post } } = steps(ok(result()))
     const review = { result: { _tag: 'Clear' as const }, headSha: 'c'.repeat(40), baseSha: 'b'.repeat(40), body: 'saved' }
     expect(await post(request, review)).toEqual(ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1' }))
-    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ repository: 'acme/app', prNumber: 12, headSha: 'c'.repeat(40), body: 'saved' }))
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ repository: 'acme/app', prNumber: 12, headSha: 'c'.repeat(40), baseRef: 'main', body: 'saved' }))
   })
 })
