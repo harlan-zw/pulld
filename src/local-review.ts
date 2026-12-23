@@ -32,6 +32,7 @@ import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/rout
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
+import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
@@ -63,7 +64,7 @@ import {
 } from './review-format.ts'
 import { prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
-import { buildStrippedSnapshot, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
+import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -82,7 +83,6 @@ const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
-const ROOT_TRUSTED_RULE_SET = new Set<string>(TRUSTED_RULE_FILES)
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -489,6 +489,7 @@ async function defaultLocalExec(
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(command === 'git' ? { env: withExplicitGitFolders(process.env) } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -1131,7 +1132,7 @@ async function stageCommit(cwd: string, stagingDir: string, sha: string) {
     if (!oid || !path || size > MAX_SNAPSHOT_FILE_BYTES || path.includes('\\') || path.includes('\uFFFD')
       || path.split('/').some(part => !part || part === '.' || part === '..')
       || isStrippedSnapshotPath(path) || isSensitiveCredentialPath(path)
-      || isRepoPulldConfigPath(path) || ROOT_TRUSTED_RULE_SET.has(path)) {
+      || isRepoPulldConfigPath(path) || isReviewInstructionPath(path)) {
       continue
     }
     files.push({ path, oid, size })
@@ -1177,7 +1178,7 @@ async function stageTrackedLocalWorkspace(options: {
     if (segments.some(seg => seg === '' || seg === '.' || seg === '..' || seg === '.git'))
       continue
     // Never stage working-tree copies of repo policy or root rule files; base-pinned copies are written below.
-    if (isRepoPulldConfigPath(relPath) || ROOT_TRUSTED_RULE_SET.has(relPath))
+    if (isRepoPulldConfigPath(relPath) || isReviewInstructionPath(relPath))
       continue
     if (isSensitiveCredentialPath(relPath) || isStrippedSnapshotPath(relPath))
       continue
@@ -1940,6 +1941,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     allowedOutputs: ['post_review'],
+    // The staged files hold only the rule files of the base commit.
+    metadata: { instructionsFromBase: true },
     limits: { timeoutSec: 300 },
   }
 
@@ -2049,7 +2052,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         trustTier: 'untrusted',
         round,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        systemPrompt: buildDriverSystemPrompt(job),
+        // The first prompt can ask for a classification, so it must also show its shape. The security turn asks for none.
+        systemPrompt: buildDriverSystemPrompt(job, undefined, round === 1 && effectiveClassifierMode ? { classifierMode: effectiveClassifierMode } : {}),
         userPrompt: job.prompt,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,
