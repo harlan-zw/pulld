@@ -26,6 +26,7 @@ export const footerLinks: SiteLink[] = [
   { label: 'Where your code goes', to: '/docs/where-your-code-goes/' },
   { label: 'Price', to: '/#license' },
   { label: 'Support', to: '/support/' },
+  { label: 'Security', to: '/security/' },
   { label: 'Privacy', to: '/privacy/' },
   { label: '/raw', to: '/raw/' },
 ]
