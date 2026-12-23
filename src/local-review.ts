@@ -2089,15 +2089,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       if (initial._tag === 'Err')
         return initial
       const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
-      const result = await runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
-      const clash = findClash?.()
-      if (clash)
-        warnings.push(clash)
-      return result
+      return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext }).finally(() => {
+        const clash = findClash?.()
+        if (clash)
+          warnings.push(clash)
+      })
     }
     const first = await attempt()
     // Claude on the host can replace the login file during a review. A second mount picks up the new one.
-    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' ? attempt() : first
+    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? attempt() : first
   }
 
   let rawPostReview: ReviewTurn['review']
