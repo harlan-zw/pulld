@@ -37,6 +37,7 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
+| `does not say which server it is for` | Your token is for a company server. Name the server, for example: `export GH_HOST=github.example.com` |
 | `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
 | `The review was not posted` | The same line says why. If someone pushed during the review, run it again. The review itself is in your terminal |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
