@@ -875,21 +875,26 @@ describe('claude driver', () => {
       await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir))
       const openGuard = join(dir, 'open-guard.mjs')
       await writeFile(openGuard, 'process.exit(0)\n')
+      // Exit 2 alone proves nothing. A shell also exits with 2 when it cannot read the command.
+      const silentGuard = join(dir, 'silent-guard.mjs')
+      await writeFile(silentGuard, 'process.exit(2)\n')
       const brokenNode = join(dir, 'node')
       await writeFile(brokenNode, '#!/bin/sh\nexit 127\n', { mode: 0o755 })
 
       const started = join(dir, 'started')
       const binary = join(dir, 'claude')
-      await writeFile(binary, `#!/bin/sh\ncat >/dev/null\ntouch ${started}\necho '${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}'\n`, { mode: 0o755 })
+      await writeFile(binary, `#!/bin/sh\ncat >/dev/null\nprintf '%s ' "$@" > ${started}\necho '${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}'\n`, { mode: 0o755 })
       // A broken `node` is first on PATH. Only the guard's full path to node matters.
-      const driver = createClaudeDriver({ binary, env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir } })
-      const run = (guard: { guardScriptPath: string, guardNodePath: string }) =>
-        driver.run(makeContext({ sandbox: { workspaceDir, agentConfigDir: dir, mcps: {}, ...guard } }).ctx)
+      const run = (guard: { guardScriptPath: string, guardNodePath: string }, path = dir) =>
+        createClaudeDriver({ binary, env: { PATH: `${path}:/usr/bin:/bin`, HOME: dir } })
+          .run(makeContext({ sandbox: { workspaceDir, agentConfigDir: dir, mcps: {}, ...guard } }).ctx)
 
       for (const guard of [
         { guardScriptPath, guardNodePath: brokenNode },
         { guardScriptPath, guardNodePath: join(dir, 'missing-node') },
+        { guardScriptPath, guardNodePath: '/no/such/node(lts)/node' },
         { guardScriptPath: openGuard, guardNodePath: process.execPath },
+        { guardScriptPath: silentGuard, guardNodePath: process.execPath },
       ]) {
         const stopped = await run(guard)
         expect(stopped).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('path guard') } })
@@ -902,8 +907,24 @@ describe('claude driver', () => {
       expect(hidden).toMatchObject({ error: { message: expect.stringContaining('~/missing-node') } })
       expect(JSON.stringify(hidden)).not.toContain(homedir())
 
+      // A home folder of `/` is part of every path, so it stays.
+      vi.stubEnv('HOME', '/')
+      expect(await run({ guardScriptPath, guardNodePath: '/no/such/node' })).toMatchObject({ error: { message: expect.stringContaining('Command: /no/such/node ') } })
+      vi.unstubAllEnvs()
+
       expect((await run({ guardScriptPath, guardNodePath: process.execPath }))._tag).toBe('Ok')
-      expect(existsSync(started)).toBe(true)
+      expect(await readFile(started, 'utf8')).toContain('"onFailure":"block"')
+
+      // The folder of Node.js can hold any character.
+      const oddFolder = join(dir, 'node $(lts) \'24\'')
+      await mkdir(oddFolder)
+      await symlink(process.execPath, join(oddFolder, 'node'))
+      expect((await run({ guardScriptPath, guardNodePath: join(oddFolder, 'node') }))._tag).toBe('Ok')
+
+      // Some installs of Node.js need libraries beside them. Then a working `node` on PATH runs the guard.
+      expect((await run({ guardScriptPath, guardNodePath: join(dir, 'missing-node') }, oddFolder))._tag).toBe('Ok')
+      expect(await readFile(started, 'utf8')).toContain(`"command":"node ${guardScriptPath}"`)
+      expect(await run({ guardScriptPath: openGuard, guardNodePath: join(dir, 'missing-node') }, oddFolder)).toMatchObject({ _tag: 'Err' })
     }
     finally {
       await rm(dir, { recursive: true, force: true })
