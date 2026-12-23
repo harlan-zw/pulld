@@ -2307,13 +2307,14 @@ describe('opencode driver', () => {
   const apiError = (statusCode: number, message: string) => ({ type: 'error', error: { name: 'APIError', data: { message, statusCode, isRetryable: true } } })
 
   it.each([
-    ['HTTP 429 from the provider', apiError(429, 'Too many requests'), '', true],
-    ['a request that is too large', apiError(429, 'Request too large on tokens per min (TPM)'), '', undefined],
-    ['another HTTP error that mentions a limit', apiError(500, 'rate limit service failed'), '', undefined],
-    ['text without a status', { type: 'error', message: 'usage limit reached' }, '', undefined],
-    ['a log line that mentions 429', apiError(500, 'failed'), 'statusCode: 429\n', undefined],
-  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, event, stderr, confirmed) => {
-    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify(event)}\n`], stderr }])
+    ['HTTP 429 from the provider', [apiError(429, 'Too many requests')], '', true],
+    ['a request that is too large', [apiError(429, 'Request too large on tokens per min (TPM)')], '', undefined],
+    ['another HTTP error that mentions a limit', [apiError(500, 'rate limit service failed')], '', undefined],
+    ['another HTTP error after a limit', [apiError(429, 'Too many requests'), apiError(401, 'Unauthorized')], '', undefined],
+    ['text without a status', [{ type: 'error', message: 'usage limit reached' }], '', undefined],
+    ['a log line that mentions 429', [apiError(500, 'failed')], 'statusCode: 429\n', undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, events, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: events.map(event => `${JSON.stringify(event)}\n`), stderr }])
     const result = await createOpenCodeDriver({ spawn }).run(makeContext({}).ctx)
     expect(result._tag).toBe('Err')
     expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)

@@ -383,7 +383,8 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
           errorLines.push(message.trim())
         // The status code comes from the provider's answer. A request that is too large fails again after any wait.
         const data = isPlainObject(parsed.error) && isPlainObject(parsed.error.data) ? parsed.error.data : undefined
-        limitConfirmed ||= data?.statusCode === 429 && !/too large/i.test(message)
+        if (data?.statusCode !== undefined)
+          limitConfirmed = data.statusCode === 429 && !/too large/i.test(message)
       }
     }
 
