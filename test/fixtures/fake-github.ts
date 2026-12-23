@@ -4,7 +4,27 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { vi } from 'vitest'
 
+export interface FakeComment {
+  id: string
+  url: string
+  body: string
+  /** GitHub's own answer to "did the signed-in account write this?" */
+  viewerDidAuthor: boolean
+  isMinimized: boolean
+}
+
 export interface FakeGitHubState {
+  /** Replaces the REST answer for the pull request. GraphQL still tells the truth. */
+  restPullRequest?: { json: unknown } | { error: string }
+  comments: FakeComment[]
+  /** Open pull requests of the signed-in account, newest first. Absent when GitHub CLI is not signed in. */
+  mine?: { number: number, title: string, isCrossRepository: boolean }[]
+  /** When set, GitHub refuses each comment write with this text. */
+  refuseWrites?: string
+  /** How long GitHub takes to answer a write. */
+  writeDelayMs?: number
+  /** How many writes to refuse. Absent means all of them. */
+  refusals?: number
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -15,13 +35,73 @@ export interface FakeGitHubState {
 
 // Answers from state.json, like GitHub CLI does from the GitHub API.
 const GH_PROGRAM = `#!${process.execPath}
-const { appendFileSync, readFileSync } = require('node:fs')
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const args = process.argv.slice(2)
 const state = JSON.parse(readFileSync(join(__dirname, 'state.json'), 'utf8'))
 appendFileSync(join(__dirname, 'calls.log'), args.join(' ') + '\\n')
+const pick = (object, names) => Object.fromEntries(names.map(name => [name, object[name]]))
+function graphql({ query, variables }) {
+  if (query.startsWith('mutation')) {
+    if (state.writeDelayMs)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, state.writeDelayMs)
+    if (state.refuseWrites && state.refusals !== 0) {
+      state.refusals = state.refusals === undefined ? undefined : state.refusals - 1
+      writeFileSync(join(__dirname, 'state.json'), JSON.stringify(state))
+      process.stderr.write('gh: ' + state.refuseWrites + '\\n')
+      process.exit(1)
+    }
+    let comment = state.comments.find(item => item.id === variables.id)
+    if (query.includes('addComment')) {
+      const id = 'IC_new' + state.comments.length
+      comment = { id, url: 'https://github.com/acme/app/pull/7#issuecomment-' + id, viewerDidAuthor: true, isMinimized: false }
+      state.comments.push(comment)
+    }
+    comment.body = variables.body
+    writeFileSync(join(__dirname, 'state.json'), JSON.stringify(state))
+    return query.includes('addComment')
+      ? { addComment: { commentEdge: { node: pick(comment, ['url']) } } }
+      : { updateIssueComment: { issueComment: pick(comment, ['url']) } }
+  }
+  if (query.includes('nodes(ids'))
+    return { nodes: state.comments.filter(item => variables.ids.includes(item.id)).map(item => pick(item, ['id', 'body'])) }
+  const end = variables.before ? Number(variables.before) : state.comments.length
+  const start = Math.max(0, end - 100)
+  const pull = state.api['repos/acme/app/pulls/7']
+  return { repository: { pullRequest: {
+    id: pull.node_id,
+    state: pull.state.toUpperCase(),
+    headRefOid: pull.head.sha,
+    baseRefName: pull.base.ref,
+    comments: {
+      nodes: state.comments.slice(start, end).map(item => pick(item, ['id', 'viewerDidAuthor', 'isMinimized'])),
+      pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) },
+    },
+  } } }
+}
+if (args[0] === 'pr' && args[1] === 'list' && args.includes('@me')) {
+  if (!state.mine) {
+    process.stderr.write('To get started with GitHub CLI, please run: gh auth login\\n')
+    process.exit(4)
+  }
+  process.stdout.write(JSON.stringify(state.mine))
+  process.exit(0)
+}
+if (args[1] === 'graphql') {
+  process.stdout.write(JSON.stringify({ data: graphql(JSON.parse(readFileSync(0, 'utf8'))) }))
+  process.exit(0)
+}
 if (args[0] === 'auth') {
   process.stdout.write(args[2] === 'get' ? state.credential : '')
+  process.exit(0)
+}
+const isPullRequest = args.includes('repos/acme/app/pulls/7')
+if (isPullRequest && state.restPullRequest) {
+  if (state.restPullRequest.error) {
+    process.stderr.write('gh: ' + state.restPullRequest.error + '\\n')
+    process.exit(1)
+  }
+  process.stdout.write(JSON.stringify(state.restPullRequest.json))
   process.exit(0)
 }
 const patch = args.includes('Accept: application/vnd.github.v3.diff')
@@ -92,7 +172,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const headSha = await commit(change, 'feat: change')
   git(author, 'push', '-q', server, 'feature')
 
-  const state: FakeGitHubState = { api: {}, diff: {}, credential: '' }
+  const state: FakeGitHubState = { api: {}, diff: {}, credential: '', comments: [] }
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
   /** Commits many paths that share one content. They go straight into the index, so no file is written. */
   const commitTree = async (content: string, paths: string[]) => {
@@ -159,6 +239,8 @@ export async function fakeGitHub(base: Files, change: Files) {
     commitTree,
     openPullRequest,
     git,
+    /** The comments on the pull request, as GitHub holds them now. */
+    comments: async () => (JSON.parse(await readFile(join(bin, 'state.json'), 'utf8')) as FakeGitHubState).comments,
     env: { HOME: root, XDG_CONFIG_HOME: root } satisfies NodeJS.ProcessEnv,
     calls: async () => (await readFile(join(bin, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean),
     remove: async () => {

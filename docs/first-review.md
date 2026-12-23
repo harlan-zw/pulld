@@ -42,7 +42,7 @@ The result stays in your terminal. Pulldemon picks the change like this:
 | --- | --- |
 | Commits that are not on the main branch | Those commits, without your uncommitted edits |
 | Only uncommitted edits | Your staged and unstaged edits |
-| Neither | Nothing. It tells you how to review the last commit |
+| Neither | Nothing. It names your newest open pull request, or your last commit |
 
 Pulldemon does not review new files that Git does not track. Run `git add` on them first.
 

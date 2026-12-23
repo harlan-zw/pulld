@@ -30,11 +30,13 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | --- | --- |
 | `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
-| `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
-| `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
-| `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
+| `This folder is not a Git project` | Go to the folder of your project, then run it again |
+| `Cannot find a main branch with a commit` | Commit your work first, or name the branch: `npx pulldemon review --base develop` |
+| `No changes to review` | Run the command on the next line. It names your newest open pull request, or your last commit |
+| `The GitHub CLI is not signed in` | Run `gh auth login`, then try again |
+| `GitHub did not find pull request` | Check the number, and that you can open the pull request |
 | `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
-| `Refusing to post stale review` | Someone pushed during the review. Run it again |
+| `The review was not posted` | The same line says why. If someone pushed during the review, run it again. The review itself is in your terminal |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
 | `HTTP turn timed out` | The model took over 5 minutes. Try a smaller change or a faster model |
 | `The structured review was cut off or malformed` | The model did not finish its answer. Run it again, or try a larger model |

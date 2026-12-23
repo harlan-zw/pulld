@@ -16,6 +16,7 @@ import type {
   ReviewFindingProposal,
   SafeOutputProposal,
 } from './protocol.ts'
+import type { PublishedReviewComment } from './pull-request-comment.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
 import type { PreparedSandbox } from './sandbox.ts'
@@ -54,6 +55,7 @@ import {
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
+import { publishReviewComment } from './pull-request-comment.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import {
@@ -85,6 +87,13 @@ const GITHUB_COMPARE_MAX_FILES = 300
 const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
+const PROVIDER_NAMES: Record<ConcreteAgentBackend, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  agy: 'Antigravity',
+  http: 'your HTTP provider',
+}
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 /** Rules that the review reads from the base commit, most useful first. Every other instruction file is left out. */
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const satisfies readonly (typeof TRUSTED_REPO_RULE_FILES)[number][]
@@ -253,6 +262,8 @@ export interface LocalReviewOptions {
   dedicatedSecurityPass?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
+  /** Receives one line when the agent starts, because a review can take minutes. */
+  onStart?: (line: string) => void
 }
 
 export interface LocalReviewResult extends ReviewBranding {
@@ -288,6 +299,9 @@ export interface LocalReviewResult extends ReviewBranding {
   usage?: Usage
   renderedMarkdown: string
   postedUrl?: string
+  postAction?: PublishedReviewComment['action']
+  /** Why `--post` could not publish this finished review. */
+  postError?: string
 }
 
 const PR_PATH_PATTERN = /^\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100})\/pull\/(\d+)(?:\/.*)?$/i
@@ -484,7 +498,7 @@ interface LocalExecResult {
   stderrTruncated?: boolean
 }
 
-async function defaultLocalExec(
+export async function defaultLocalExec(
   command: string,
   args: readonly string[],
   options: { input?: string, cwd?: string, signal?: AbortSignal } = {},
@@ -575,7 +589,7 @@ function isOutputTruncated(res: LocalExecResult): boolean {
   return res.stdoutTruncated === true || res.stdout.length >= MAX_EXEC_OUTPUT_CHARS
 }
 
-async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+export async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const res = await safeExec(execFn, 'git', ['rev-parse', '--show-toplevel'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const top = res.value.stdout.trim()
@@ -587,6 +601,17 @@ async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<s
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+/** Turns a failure of GitHub CLI into one next step. */
+function explainPullRequestReadFailure(detail: string, repository: string, prNumber: number): TaskFailure {
+  if (detail.includes('ENOENT'))
+    return { _tag: 'Configuration', message: 'Can\'t review yet. A pull request review needs the GitHub CLI.\n\nInstall it from https://cli.github.com, then run:\n  gh auth login' }
+  if (/gh auth login|HTTP 401/.test(detail))
+    return { _tag: 'Authorization', message: 'Can\'t review yet. The GitHub CLI is not signed in.\n\nRun this, then try again:\n  gh auth login' }
+  if (/HTTP 404/.test(detail))
+    return { _tag: 'Permanent', message: `GitHub did not find pull request #${prNumber} in ${repository}. Check the number. If the repository is private, check that your GitHub login can read it.` }
+  return { _tag: 'Permanent', message: `Could not read pull request #${prNumber} from GitHub: ${detail}` }
 }
 
 /**
@@ -601,7 +626,7 @@ async function readPatchViaGh(execFn: OnboardExecFn, cwd: string, path: string, 
     : first
 }
 
-async function detectOriginRepository(
+export async function detectOriginRepository(
   execFn: OnboardExecFn,
   cwd: string,
 ): Promise<{ repository: string, hostname?: string } | undefined> {
@@ -642,7 +667,7 @@ async function detectOriginRepository(
   return undefined
 }
 
-async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+export async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const symRef = await safeExec(execFn, 'git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd })
   if (symRef._tag === 'Ok' && symRef.value.exitCode === 0 && symRef.value.stdout.trim())
     return symRef.value.stdout.trim()
@@ -1374,10 +1399,9 @@ function buildLocalReviewPrompt(input: {
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
-    const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
-      ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
-      : ''
-    return `No changes to review (${result.targetLabel}).\n${hint}`
+    return result.targetLabel === `${result.baseRef}..HEAD`
+      ? `No changes to review. This branch adds nothing to ${result.baseRef}, and you have no uncommitted edits.\n`
+      : `No changes to review (${result.targetLabel}).\n`
   }
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
@@ -1469,7 +1493,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   }
 
   if (result.postedUrl)
-    lines.push('', `Posted review comment: ${result.postedUrl}`)
+    lines.push('', `${result.postAction === 'updated' ? 'Updated' : 'Posted'} review comment: ${result.postedUrl}`)
 
   const attribution = formatAttributionFooter(options)
   if (attribution) {
@@ -1498,10 +1522,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
     defaultLocalExec(command, args, { ...execOptions, ...(signal ? { signal } : {}) }))
   const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
-  const cwd = await resolveGitRepoRoot(execFn, initialCwd) ?? initialCwd
+  const repoRoot = await resolveGitRepoRoot(execFn, initialCwd)
+  const cwd = repoRoot ?? initialCwd
 
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
+  if (options.post && prNumber === undefined) {
+    return err({
+      _tag: 'Configuration',
+      message: '--post needs a pull request. Run npx pulldemon review --pr <number> --post.',
+    })
+  }
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
   let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
@@ -1597,10 +1628,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
     const prMetaRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     if (prMetaRes._tag === 'Err')
-      return prMetaRes
+      return err(explainPullRequestReadFailure(prMetaRes.error.message, repository, prNumber))
     if (prMetaRes.value.exitCode !== 0) {
       const detail = (prMetaRes.value.stderr || prMetaRes.value.stdout).trim() || `exit code ${prMetaRes.value.exitCode}`
-      return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })
+      return err(explainPullRequestReadFailure(detail, repository, prNumber))
     }
     let parsedMeta: unknown
     try {
@@ -1706,7 +1737,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (!resolvedBase) {
       return err({
         _tag: 'Configuration',
-        message: 'Cannot detect a default base branch (origin/HEAD, main, or master). Pass --base <ref> so policy and diff load from a trusted base commit.',
+        message: repoRoot === undefined
+          ? 'This folder is not a Git project. Go to your project folder, then run npx pulldemon review again.'
+          : 'Cannot find a main branch with a commit. Commit your work first, or name the branch to compare with: npx pulldemon review --base <branch>',
       })
     }
     baseRef = resolvedBase
@@ -2170,6 +2203,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
 
+  options.onStart?.(`Reviewing ${files.length} changed ${files.length === 1 ? 'file' : 'files'} with ${PROVIDER_NAMES[selectedDriver.id]}. This can take a few minutes.`)
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
@@ -2304,8 +2338,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const changesRequested = effectiveEvent === 'REQUEST_CHANGES'
 
   // Refresh live PR commit binding and CI requirements right before reporting Ready (and before --post).
+  // `movedReason` says that this review no longer describes the pull request exactly.
+  let movedReason: string | undefined
   let stalePrReason: string | undefined
-  let livePrVerified = false
   const hasNonCiBlocker = isHardReject
     || blockingCount > 0
     || changesRequested
@@ -2323,28 +2358,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
     const verifyPrRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
-    if (verifyPrRes._tag === 'Err') {
-      if (options.post)
-        return verifyPrRes
-      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
-    }
-    else if (verifyPrRes.value.exitCode !== 0) {
-      const detail = (verifyPrRes.value.stderr || verifyPrRes.value.stdout).trim() || `exit code ${verifyPrRes.value.exitCode}`
-      if (options.post)
-        return err({ _tag: 'Permanent', message: `Failed to re-verify PR #${prNumber} head commit before posting: ${detail}` })
-      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
-    }
-    else {
+    movedReason = `Could not check PR #${prNumber} again after the review.`
+    if (verifyPrRes._tag === 'Ok' && verifyPrRes.value.exitCode === 0) {
       let livePrObj: Record<string, unknown> | null = null
       try {
         livePrObj = githubObject(JSON.parse(verifyPrRes.value.stdout))
       }
       catch {
-        if (options.post)
-          return err({ _tag: 'Permanent', message: `gh api returned invalid JSON when re-verifying PR #${prNumber}.` })
-        stalePrReason = `Live PR #${prNumber} refresh returned invalid JSON.`
+        // `movedReason` already says that the check failed.
       }
       if (livePrObj) {
+        movedReason = undefined
         const liveHeadSha = typeof githubObject(livePrObj.head)?.sha === 'string'
           ? String(githubObject(livePrObj.head)?.sha).trim()
           : ''
@@ -2363,52 +2387,21 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           && livePrObj.mergeable_state.trim().toLowerCase() === 'dirty'
 
         if (livePrObj.state !== 'open') {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post to PR #${prNumber}: the pull request is no longer open.`,
-            })
-          }
-          stalePrReason = `PR #${prNumber} is no longer open.`
+          movedReason = `PR #${prNumber} is no longer open.`
         }
         else if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Re-run pulld review.`,
-            })
-          }
-          stalePrReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
-        }
-        else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)}. Re-run pulld review.`,
-            })
-          }
-          stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
+          movedReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
         }
         else if (baseRef && liveBaseRef && liveBaseRef !== baseRef) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: base branch changed from ${baseRef} to ${liveBaseRef}. Re-run pulld review.`,
-            })
-          }
-          stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
+          movedReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
+        }
+        else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
+          movedReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
         }
         else if (mergeCommitSha && liveMergeSha?.toLowerCase() !== mergeCommitSha.toLowerCase()) {
-          if (options.post) {
-            return err({
-              _tag: 'Authorization',
-              message: `Refusing to post stale review to PR #${prNumber}: test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'}. Re-run pulld review.`,
-            })
-          }
-          stalePrReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
+          movedReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
         }
         else {
-          livePrVerified = true
           if (liveDraft || prDraft)
             stalePrReason = `PR #${prNumber} is still a draft.`
           else if (liveHasMergeConflicts || prHasMergeConflicts)
@@ -2419,6 +2412,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
   }
+  stalePrReason ??= movedReason
 
   const assessment = assessPullRequest({
     changesRequested,
@@ -2536,6 +2530,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ? 'review'
         : 'ready'
 
+  // Another reason can hold the headline, so a posted review also says this in its text.
+  const movedNote = options.post && movedReason && riskFlag?.reason !== movedReason ? movedReason : ''
+  if (movedNote)
+    warnings.push(movedNote)
+
   const resolvedLicense = resolvePulldLicense({
     ...(effectiveEnvLicenseKey ? { envKey: effectiveEnvLicenseKey } : {}),
     ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
@@ -2572,7 +2571,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
     ...(changesRequested ? { changesRequested: true } : {}),
     ...(riskFlag ? { riskFlag } : {}),
-    ...(summaryNote ? { summaryNote } : {}),
+    ...(movedNote || summaryNote ? { summaryNote: `${movedNote} ${summaryNote}`.trim() } : {}),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     ...reviewBranding(resolvedLicense),
@@ -2590,31 +2589,31 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   })
   const renderedMarkdown = redactSecrets(rawRenderedMarkdown, { privateDetails })
 
-  let postedUrl: string | undefined
-  if (options.post) {
-    if (prNumber === undefined) {
-      return err({
-        _tag: 'Configuration',
-        message: '--post requires a pull request target. Pass --pr <number> or a GitHub PR URL.',
-      })
+  // The review is finished and paid for. A problem with the comment must never hide it.
+  let posted: PublishedReviewComment | undefined
+  let postError: string | undefined
+  if (options.post && prNumber !== undefined && repository && headSha && baseRef) {
+    const comment = {
+      exec: execFn,
+      cwd,
+      repository,
+      ...(githubHostname ? { hostname: githubHostname } : {}),
+      prNumber,
+      headSha,
+      baseRef,
+      body: renderedMarkdown,
     }
-    if (!repository || !headSha || !baseSha || !livePrVerified) {
-      return err({
-        _tag: 'Configuration',
-        message: 'Cannot verify pull request commit binding before posting.',
-      })
+    let published = await publishReviewComment(comment)
+    if (published._tag === 'Err' && published.error._tag === 'Transient' && !signal?.aborted)
+      published = await publishReviewComment(comment)
+    if (published._tag === 'Ok') {
+      posted = published.value
     }
-
-    const repoTarget = githubHostname ? `${githubHostname}/${repository}` : repository
-    const commentArgs = ['pr', 'comment', String(prNumber), '--body-file', '-', '-R', repoTarget]
-    const postRes = await safeExec(execFn, 'gh', commentArgs, { cwd, input: renderedMarkdown })
-    if (postRes._tag === 'Err')
-      return postRes
-    if (postRes.value.exitCode !== 0) {
-      const detail = (postRes.value.stderr || postRes.value.stdout).trim() || `exit code ${postRes.value.exitCode}`
-      return err({ _tag: 'Permanent', message: `Failed to post review comment to PR #${prNumber}: ${detail}` })
+    else {
+      postError = signal?.aborted
+        ? 'It was stopped before GitHub confirmed the comment.'
+        : redactSecrets(published.error.message, { privateDetails })
     }
-    postedUrl = postRes.value.stdout.trim() || undefined
   }
 
   return ok({
@@ -2645,7 +2644,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     assessment,
     ...(usage ? { usage } : {}),
     renderedMarkdown,
-    ...(postedUrl ? { postedUrl } : {}),
+    ...(posted ? { postedUrl: posted.url, postAction: posted.action } : {}),
+    ...(options.post && postError ? { postError } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     ...reviewBranding(resolvedLicense),
