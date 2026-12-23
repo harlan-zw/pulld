@@ -38,18 +38,17 @@ Each problem gets one of three answers.
 | **Cannot tell** | The code alone does not settle it |
 | **Gone** | The code changed, and the answer names the line that stops the problem |
 
-This is a real answer, shortened to two of the four problems, for [an earlier commit of unjs/unhead #1146](https://github.com/unjs/unhead/pull/1146). Someone had marked the second problem as fixed.
+This is a real answer, shortened to two of its five problems, for [unjs/unhead #1146](https://github.com/unjs/unhead/pull/1146) at an earlier commit, `23e965e`.
 
 > **4 still there, 1 gone**
 >
 > **Still there**
 >
-> 1. `patchBoundary.ts:2` A comment closed by `--!>` or `<!-->` is never seen as closed. Line 50 only clears on `-->`, so all later patches and body tags can be dropped.
-> 2. `server.ts:556` A patch can still land inside an SVG `title` attribute value. Quotes are escaped, but with a nonce, `nonce="…"` (line 134) ends the app's value and breaks its markup.
+> 1. `patchBoundary.ts:2` A comment that ends with `--!>` is never seen as closed. Every later patch waits, and at the end `wrapStream` skips the patch and the streamed body tags.
 >
 > **Gone**
 >
-> - `patchBoundary.ts:23` A large split script stopped all later updates. The cap was removed, and an 11-character tail now finds `</script>`.
+> - `patchBoundary.ts:23` A large split script no longer blocks later updates. The size cap is removed, and state is now carried in an 11-character tail.
 
 ## How far to trust it
 

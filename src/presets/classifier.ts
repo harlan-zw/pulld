@@ -333,6 +333,8 @@ export function evaluateClassifierPolicy(input: ClassifierPolicyInput): Classifi
   }
 }
 
+export const BREAK_GLASS_INSTRUCTION = 'Break glass is active: prioritize safety-critical defects and rollback regressions; skip non-essential style or conformance nits.'
+
 /** Builds concise review instructions for the 4-axis classifier grounded in the repository's System Profile. */
 export function buildFourAxisClassifierPrompt(
   profile?: SystemRiskProfile,
@@ -352,7 +354,7 @@ export function buildFourAxisClassifierPrompt(
     'Classify this PR in the structured `classification` field on `post_review` (keep `body` empty `""`) across 4 axes: (1) risk (low/medium/high blast radius and recovery cost), (2) architecture (preserved/concern/violated against invariants), (3) decisions (whether a human trade-off or product decision is being made), and (4) breakGlass (incident or revert urgency).',
   )
   if (options?.breakGlassActive)
-    lines.push('Break glass is active: prioritize safety-critical defects and rollback regressions; skip non-essential style or conformance nits.')
+    lines.push(BREAK_GLASS_INSTRUCTION)
   if (options?.mode === 'observe')
     lines.push('Classifier policy mode is observe (shadow): report classification objectively without forcing extra findings.')
   else if (options?.mode === 'enforce')
