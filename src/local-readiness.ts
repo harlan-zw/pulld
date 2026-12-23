@@ -373,11 +373,14 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   repositoryAgent?: AgentBackend
   /** Asks every provider, for a list of all of them. A review asks only the ones that it can choose. */
   probeAll?: boolean
+  /** Set when a review on Claude would use Claude Code's own review command. */
+  needsOwnReview?: boolean
   signal?: AbortSignal
 }): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
   const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
-  const claude = access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
-    ? checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined)
+  // The caller's own drivers do not ask Claude Code, so nobody would wait for its answer.
+  const claude = !options.drivers && access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
+    ? checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
     : undefined
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => ['planLogin', 'chatGptLogin'].includes(providerCredential(kind, env, sandboxed))

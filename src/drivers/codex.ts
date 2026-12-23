@@ -659,7 +659,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     if (outcome._tag === 'Stopped') {
       if (outcome.reason === 'cancelled')
         return err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
-      return err(lostConnection && !sawProgress ? cannotConnect : { _tag: 'Transient', message: 'Codex turn timed out.' })
+      return err(lostConnection && !sawProgress ? cannotConnect : { _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
     }
 
     const brokeOff = lastError !== undefined && !turnCompleted && assistantMessages.length === 0

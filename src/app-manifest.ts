@@ -950,6 +950,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       env,
       profile: profile.value,
       sandboxed: true,
+      needsOwnReview: true,
       access: ownEditsAccess(env, platform),
       platform,
       probeAll: true,
