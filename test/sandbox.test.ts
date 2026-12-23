@@ -706,7 +706,7 @@ describe('prepareJobSandbox', () => {
     ['no sandbox', { sandboxBackend: 'none', trustTier: 'untrusted' }],
   ] as const)('refuses a login file for %s', async (_name, { sandboxBackend, trustTier }) => {
     const prepared = await prepareJobSandbox({
-      job: makeJob({ trustTier }),
+      job: makeJob({ trustTier, ...(trustTier === 'trusted' ? { trigger: 'repair' } : {}) }),
       profile: DEFAULT_DAEMON_PROFILE,
       sandboxBackend,
       loginFile: '/home/ana/.claude/.credentials.json',

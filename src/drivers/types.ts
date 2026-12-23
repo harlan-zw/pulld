@@ -31,6 +31,8 @@ export interface DriverSandboxPaths {
   guardNodePath?: string
   /** The person's own login file, when it is mounted. The agent's tools must never read it. */
   loginFile?: string
+  /** True when the login file is there only to read. Claude outside the sandbox renews it before the review. */
+  loginIsReadOnly?: boolean
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */

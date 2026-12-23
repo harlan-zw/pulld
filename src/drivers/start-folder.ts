@@ -72,7 +72,7 @@ export function privateFolders(ctx: DriverRunContext, home: string | undefined):
   return isInside ? [] : homes
 }
 
-export function startFolder(ctx: DriverRunContext): string {
+function startFolder(ctx: DriverRunContext): string {
   return join(ctx.sandbox.agentConfigDir, 'start')
 }
 

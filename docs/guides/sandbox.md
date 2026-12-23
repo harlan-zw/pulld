@@ -72,6 +72,8 @@ For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCo
 With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
 `pulldemon status` shows which programs are not for reviews.
 
+In a sandbox for each job, a review with Claude Code gets your Claude login file to read, and nothing else from your home folder. It cannot change the file. Claude Code outside the sandbox renews it before each review. A repair gets no login, because it has a shell.
+
 With `PULLD_OUTER_SANDBOX=1`, all jobs share one home folder and one temporary folder. A review then starts with all other files closed.
 The agent program can open the project, its own login and the system folders. It cannot open the login of another program, your earlier sessions, the profile, or the files of another job.
 This needs Linux with util-linux 2.40 or later, such as Ubuntu 26.04 or Debian 13. `pulldemon status` says if it works on your machine.

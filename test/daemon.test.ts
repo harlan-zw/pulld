@@ -2672,6 +2672,49 @@ describe('startPulldDaemon', () => {
       expect(sentence).toContain(step)
   })
 
+  it.runIf(process.platform === 'linux').each([
+    ['a review', { trigger: 'pr_review', trustTier: 'trusted', allowedOutputs: ['post_review'] }, true],
+    ['a repair, because it has a shell', { trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['comment', 'propose_patch'] }, false],
+  ] as const)('gives Claude the one login file in a sandbox for each job: %s', async (_name, job, hasLogin) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const home = await mkdtemp(join(tmpdir(), 'pulld-login-'))
+    const login = join(home, '.claude/.credentials.json')
+    await mkdir(join(home, '.claude'))
+    await writeFile(login, 'made up', { mode: 0o600 })
+    const sandboxes: DriverRunContext['sandbox'][] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-one-login',
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'bwrap',
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async (ctx) => {
+          sandboxes.push(ctx.sandbox)
+          return ok({ finalText: '', proposals: [{ type: 'comment', target: 'pr', number: 7, body: 'done' }] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env: { ...process.env, HOME: home },
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], backend: 'auto', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(sandboxes.map(sandbox => [sandbox.loginFile, sandbox.loginIsReadOnly])).toEqual([hasLogin ? [login, true] : [undefined, undefined]])
+      const { args } = sandboxes[0]!.wrapCommand!('claude', [], { PATH: '/usr/bin:/bin' })
+      expect(args.filter(arg => arg.startsWith(home))).toEqual(hasLogin ? [login, login] : [])
+    }
+    finally {
+      await handle.stop()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
   it('shows only a whole sentence of its own in a public comment', () => {
     const job = makeJob({ backend: 'codex', model: 'gpt-5.5', allowedOutputs: ['post_review'] })
     const refusals = createRefusals(job, 'untrusted')

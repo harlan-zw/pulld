@@ -41,6 +41,9 @@ PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
 PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
+On Linux, a review can use your Claude plan instead. Run `claude auth login`, and add nothing to the file.
+A repair cannot, because it has a shell. [Whose changes](whose-changes.md#in-the-background-service) your plan may review has its own rule.
+
 ```bash
 npx pulldemon service install
 npx pulldemon status

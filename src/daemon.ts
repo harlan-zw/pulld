@@ -43,7 +43,7 @@ import {
 } from './drivers/proposals.ts'
 import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { createRefusals } from './job-refusal.ts'
-import { providerCredential } from './local-readiness.ts'
+import { findClaudeLogin, providerCredential } from './local-readiness.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { isPartialReview } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
@@ -2017,9 +2017,19 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
-      const prepareSandbox = (agent: ConcreteAgentBackend) => prepareJobSandbox({
+      /** A sandbox of its own hides the home folder, so a review with Claude gets the one login file. A program with a shell gets none. */
+      const findLoginFor = (agent: ConcreteAgentBackend): string | undefined => {
+        if (agent !== 'claude' || options.sandboxBackend !== 'bwrap' || agentTrustTier !== 'untrusted' || planLogin._tag === 'Refused')
+          return undefined
+        const login = findClaudeLogin(env)
+        if (login._tag === 'Err')
+          log(`${login.error.detail} Run: ${login.error.command}`)
+        return login._tag === 'Ok' ? login.value : undefined
+      }
+      const prepareSandbox = (agent: ConcreteAgentBackend, loginFile = findLoginFor(agent)) => prepareJobSandbox({
         job,
         agent,
+        ...(loginFile ? { loginFile, loginIsReadOnly: true } : {}),
         profile: effectiveProfile,
         ...(snapshotArchive ? { snapshotArchive } : {}),
         ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),

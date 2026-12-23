@@ -71,3 +71,15 @@ export function claudeEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
 export function claudeLoginPath(env: NodeJS.ProcessEnv): string {
   return resolve(env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), '.claude'), '.credentials.json')
 }
+
+/**
+ * A config folder for one review, with a link to the login. Claude writes only to the folders in `write`.
+ * The folder around them stays closed, so a review can neither replace nor renew the login.
+ */
+export function claudeReviewFolders(agentConfigDir: string): { home: string, config: string, link: string, tmp: string, write: string[] } {
+  const home = join(agentConfigDir, 'start')
+  const config = join(home, 'claude')
+  const tmp = join(home, 'tmp')
+  const names = ['projects', 'sessions', 'plugins', 'backups', 'debug', 'plans', 'todos', 'shell-snapshots']
+  return { home, config, link: join(config, '.credentials.json'), tmp, write: [...names.map(name => join(config, name)), tmp] }
+}
