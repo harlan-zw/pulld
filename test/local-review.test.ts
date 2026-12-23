@@ -2471,6 +2471,52 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
+  it.each(['observe', 'enforce'])('shows the agent the exact shape of the classification that %s mode asks for', async (mode) => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pulld-classifier-shape-'))
+    tempDirs.push(cwd)
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', ...args], { cwd, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    await writeFile(join(cwd, '.pulld.yaml'), `classifierMode: ${mode}\nreviewers: [correctness, security]\n`)
+    await mkdir(join(cwd, 'src/auth'), { recursive: true })
+    await writeFile(join(cwd, 'src/auth/session.ts'), 'export const minutes = 5\n')
+    git('add', '-A')
+    git('commit', '-qm', 'chore: start')
+    await writeFile(join(cwd, 'src/auth/session.ts'), 'export const minutes = 500\n')
+    const prompts: string[] = []
+    const result = await runLocalReview({
+      cwd,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+        run: async ({ systemPrompt }) => {
+          prompts.push(systemPrompt)
+          return ok({
+            finalText: '',
+            proposals: [{
+              type: 'post_review',
+              prNumber: 1,
+              event: 'COMMENT',
+              body: 'Checked.',
+              comments: [],
+              findings: [],
+              classification: {
+                risk: { level: 'low', reason: 'One constant.' },
+                architecture: { status: 'preserved', reason: 'No boundary changed.' },
+                decisions: { needsHuman: false },
+              },
+            }],
+          })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env: { HOME: cwd, XDG_CONFIG_HOME: cwd },
+      bwrapAvailable: true,
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    // The second turn looks only for security problems, and its prompt asks for no classification.
+    expect(prompts.map(prompt => prompt.includes('"classification"'))).toEqual([true, false])
+  })
+
   it.each(['main', 'main..reviewed', 'main...reviewed'])('reviews files and patch at the same commit for %s', async (target) => {
     const cwd = await mkdtemp(join(tmpdir(), 'pulld-commit-context-'))
     tempDirs.push(cwd)
