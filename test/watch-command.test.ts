@@ -137,12 +137,12 @@ describe('pulldemon watch', () => {
 
   it('stops within a second while GitHub hangs', async () => {
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('issuecomment'))
+    await eventually(() => session.output.out.includes('issuecomment'))
     await session.stop()
     // This `gh` accepts the question and never answers.
     await writeFile(join(github.root, 'bin', 'gh'), '#!/bin/sh\nexec sleep 60\n')
     const hanging = watch()
-    await until(() => hanging.output.out.includes('Watching'))
+    await eventually(() => hanging.output.out.includes('Watching'))
     await new Promise(resolve => setTimeout(resolve, 300))
     const start = Date.now()
     expect(await hanging.stop()).toBe(0)
