@@ -1,5 +1,5 @@
 import type { AgentDriver } from '../drivers/types.ts'
-import type { OnboardExecFn } from '../onboard.ts'
+import type { OnboardExecFn, OnboardExecOptions, OnboardExecResult } from '../onboard.ts'
 import type { DaemonProfile } from '../profile.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { WatchSettings } from './settings.ts'
@@ -30,10 +30,10 @@ export interface WatchCommandOptions {
   signal?: AbortSignal
 }
 
-/** Runs `gh`. The answer of a busy repo is larger than the limit of the other runners. */
-export const runProgram: OnboardExecFn = (command, args, options = {}) => {
+/** Runs `gh`. The answer of a busy repo is larger than the limit of the other runners, and a stop must end a silent one. */
+export function runProgram(command: string, args: readonly string[], options: OnboardExecOptions & { signal?: AbortSignal } = {}): Promise<OnboardExecResult> {
   return new Promise((resolve, reject) => {
-    const child = execFile(command, [...args], { cwd: options.cwd, timeout: EXEC_TIMEOUT_MS, maxBuffer: EXEC_MAX_BYTES }, (error, stdout, stderr) => {
+    const child = execFile(command, [...args], { cwd: options.cwd, signal: options.signal, timeout: EXEC_TIMEOUT_MS, maxBuffer: EXEC_MAX_BYTES }, (error, stdout, stderr) => {
       if (error && typeof error.code !== 'number')
         reject(error)
       else

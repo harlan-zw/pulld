@@ -2,7 +2,7 @@ import type { DaemonProfile } from '../src/profile.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -73,9 +73,10 @@ async function createTarGzBuffer(
 async function runGuardScript(
   scriptPath: string,
   payload: unknown,
+  env: Record<string, string> = {},
 ): Promise<{ code: number, stderr: string }> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [scriptPath], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(process.execPath, [scriptPath], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } })
     let stderr = ''
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8')
@@ -157,6 +158,23 @@ describe('validateGuardPath', () => {
 })
 
 describe('createPathGuardHookScript', () => {
+  it('blocks the tool when the guard itself crashes', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'pulld-guard-crash-'))
+    const scriptPath = join(tempDir, 'path-guard.mjs')
+    await writeFile(scriptPath, createPathGuardHookScript(tempDir))
+    const noHome = 'import os from "node:os"; import { syncBuiltinESMExports } from "node:module"; os.homedir = () => { throw new Error("no home") }; syncBuiltinESMExports()'
+    try {
+      const crashed = await runGuardScript(scriptPath, { tool_name: 'Read', tool_input: { file_path: '~/.claude/.credentials.json' } }, {
+        HOME: '',
+        NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(noHome)}`,
+      })
+      expect(crashed).toMatchObject({ code: 2, stderr: expect.stringContaining('no home') })
+    }
+    finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
   it('blocks escaping tool inputs with exit code 2 and allows workspace paths', async () => {
     const tempDir = await mkdtemp(join(tmpdir(), 'pulld-guard-test-'))
     const workspaceDir = join(tempDir, 'workspace')
@@ -198,13 +216,12 @@ describe('createPathGuardHookScript', () => {
       expect(blockedTraversal.code).toBe(2)
       expect(blockedTraversal.stderr).toContain('Blocked path outside workspace')
 
-      // Grep's `pattern` is text to look for. Its `path` and `glob` choose files.
+      // Grep's `pattern` is text to look for, and its `glob` only filters files under `path`.
       for (const [tool_input, code] of [
         [{ pattern: '/api/users' }, 0],
-        [{ pattern: '~/config', path: 'src', glob: '**/*.ts' }, 0],
+        [{ pattern: '~/config', path: 'src', glob: '/src/**/*.ts' }, 0],
         [{ pattern: 'root', path: '/etc' }, 2],
-        [{ pattern: 'root', glob: '/etc/**' }, 2],
-        [{ pattern: 'root', glob: '../../**' }, 2],
+        [{ pattern: 'root', path: '../..', glob: '**/*' }, 2],
       ] as const)
         expect(await runGuardScript(scriptPath, { tool_name: 'Grep', tool_input })).toMatchObject({ code })
     }
@@ -386,6 +403,11 @@ describe('buildBwrapCommand', () => {
     finally {
       await rm(tempRoot, { recursive: true, force: true })
     }
+  })
+
+  it('drops relative PATH entries, which point into the reviewed change', () => {
+    const wrapped = buildBwrapCommand({ workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', trustTier: 'untrusted' }, 'sh', [], { PATH: 'node_modules/.bin:/usr/bin::./bin:/bin' })
+    expect(wrapped.env.PATH).toBe('/usr/bin:/bin')
   })
 
   it('binds PULLD_TOOL_SOCKET read-write and resolves symlinked pulld targets in PATH inside bwrap', async () => {
@@ -689,6 +711,18 @@ describe('prepareJobSandbox', () => {
     expect(prepared).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('login') } })
   })
 
+  it('prepares a job when the running Node.js file is gone, and names no home folder', async () => {
+    const execPath = process.execPath
+    process.execPath = join(homedir(), 'removed-node')
+    const result = await prepareJobSandbox({ job: makeJob({ backend: 'codex' }), profile: DEFAULT_DAEMON_PROFILE, bwrapAvailable: true })
+      .finally(() => { process.execPath = execPath })
+    expect(result._tag).toBe('Ok')
+    if (result._tag === 'Ok') {
+      expect(result.value.paths.guardNodePath).toBeUndefined()
+      await result.value.cleanup()
+    }
+  })
+
   it('unpacks tarball, strips hostile agent configs & git hooks, projects permitted rules, and enforces untrusted MCP empty set', async () => {
     const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-host-assets-'))
     const ruleFile = join(hostAssets, 'GLOBAL_RULE.md')
@@ -769,8 +803,9 @@ describe('prepareJobSandbox', () => {
       const wrapped = paths.wrapCommand!('claude', ['--version'], { PATH: '/usr/bin' })
       expect(wrapped.command).toBe('bwrap')
       expect(wrapped.args).toContain(workspaceDir)
-      // The guard's own Node.js is mounted, so it does not depend on `node` on PATH.
-      expect(wrapped.args).toContain(paths.guardNodePath)
+      // The guard's own Node.js has a private place, so no folder above it can be moved or replaced.
+      expect(paths.guardNodePath).toBe('/run/pulld-guard-node')
+      expect(wrapped.args.join(' ')).toContain(`--ro-bind ${realpathSync(process.execPath)} /run/pulld-guard-node`)
 
       await cleanup()
       expect(existsSync(workspaceDir)).toBe(false)

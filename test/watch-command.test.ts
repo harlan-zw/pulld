@@ -83,7 +83,7 @@ describe('pulldemon watch', () => {
     await eventually(() => session.output.out.includes('issuecomment'))
     expect(session.output.out).toContain('Watching acme/app for your pull requests.')
     expect(session.output.out).toMatch(/\d\d:\d\d {2}GitHub answers\. You have 1 open pull request here\.\n/)
-    expect(session.output.out).toMatch(/acme\/app #7 {2}Found commit [0-9a-f]{7}\. The review starts within a minute\.\n/)
+    expect(session.output.out).toMatch(/acme\/app #7 {2}Found commit [0-9a-f]{7}\. Its review is in line\.\n/)
     expect(session.output.out).toMatch(/acme\/app #7 {2}Reviewing [0-9a-f]{7}\.\n/)
     expect(session.output.out).toMatch(/acme\/app #7 {2}No problems found\. https:\/\/github\.com\/acme\/app\/pull\/7#issuecomment-/)
     expect(await github.comments()).toHaveLength(1)
@@ -133,6 +133,20 @@ describe('pulldemon watch', () => {
     expect(output.out).toMatch(/Paused until (?:\d+ \w+ at )?\d\d:\d\d\. Claude reached its usage limit\.\n/)
     expect(output.out).toMatch(/ {4}Waiting until (?:\d+ \w+ at )?\d\d:\d\d\. Claude reached its usage limit\.\n/)
     expect(output.out).toContain('Reviews today: 0 of 20.')
+  })
+
+  it('stops within a second while GitHub hangs', async () => {
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('issuecomment'))
+    await session.stop()
+    // This `gh` accepts the question and never answers.
+    await writeFile(join(github.root, 'bin', 'gh'), '#!/bin/sh\nexec sleep 60\n')
+    const hanging = watch()
+    await until(() => hanging.output.out.includes('Watching'))
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const start = Date.now()
+    expect(await hanging.stop()).toBe(0)
+    expect(Date.now() - start).toBeLessThan(1000)
   })
 
   it('leaves the pull request of another person alone', async () => {
