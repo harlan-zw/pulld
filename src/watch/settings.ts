@@ -8,6 +8,8 @@ import { err, isPlainObject, ok } from '../types.ts'
 export interface WatchSettings {
   repositories: string[]
   dailyLimit: number
+  /** The last day of a trial, such as 2027-03-15. No review starts after it. */
+  until?: string
 }
 
 export const DEFAULT_DAILY_LIMIT = 20
@@ -28,7 +30,7 @@ export function readWatchSettings(path: string): Result<WatchSettings | undefine
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
     if (!isPlainObject(parsed) || !Array.isArray(parsed.repositories) || parsed.repositories.length === 0 || !parsed.repositories.every(name => typeof name === 'string'))
       return damaged
-    return ok({ repositories: parsed.repositories, dailyLimit: typeof parsed.dailyLimit === 'number' ? parsed.dailyLimit : DEFAULT_DAILY_LIMIT })
+    return ok({ repositories: parsed.repositories, dailyLimit: typeof parsed.dailyLimit === 'number' ? parsed.dailyLimit : DEFAULT_DAILY_LIMIT, ...(typeof parsed.until === 'string' ? { until: parsed.until } : {}) })
   }
   catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? ok(undefined) : damaged

@@ -1605,7 +1605,7 @@ Usage:
   pulld ps [--relay URL] [--token TOKEN] [--json]
   pulld action [--relay URL] [--prompt TEXT] [--agent auto] [--outputs LIST] [--verify CMD]
   pulld submit --repo owner/name --prompt TEXT [--trigger manual] [--trust-tier trusted] [--agent auto] [--outputs LIST] [--watch]
-  pulld watch [owner/repo ...] [--daily-limit N] [--install [--dry-run] | --uninstall] [--json]
+  pulld watch [owner/repo ...] [--daily-limit N] [--until YYYY-MM-DD] [--install [--dry-run] | --uninstall] [--json]
   pulld watch <job-id> [--after-seq N] [--relay URL] [--token TOKEN]
   pulld cancel <job-id> [--reason TEXT] [--relay URL] [--token TOKEN]
   pulld collect <ci-review|dependency-updates|stale-prs> [--repo owner/name] [--default-branch main] [--out FILE] [--json]

@@ -11,6 +11,7 @@ import { installWatchService, isWatchServiceInstalled, serviceEnvironment, unins
 import { watchPaths, writeWatchSettings } from './settings.ts'
 import { createReadyCheck, readRequestedSettings, runProgram } from './setup.ts'
 import { AI_RULE } from './text.ts'
+import { formatDay, formatTrialEnd, trialEndsAt } from './trial.ts'
 
 const START_WAIT_MS = 15_000
 const START_CHECK_MS = 250
@@ -64,7 +65,9 @@ export async function installWatch(options: InstallWatchOptions): Promise<Result
     if (running._tag === 'Ok' && running.value?.live)
       return refuse('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.')
   }
-  const { repositories } = settings.value
+  const { repositories, until } = settings.value
+  if (until !== undefined && Date.now() >= trialEndsAt(until))
+    return refuse(formatTrialEnd({ until, repositories, installed: true }).trimEnd())
   const checked = await checkBackground(options, repositories)
   if (checked._tag === 'Err')
     return checked
@@ -90,6 +93,7 @@ export async function installWatch(options: InstallWatchOptions): Promise<Result
     '  Stop it for good:  pulldemon watch --uninstall',
     '',
     ...(installed.value.stopsAtLogout ? ['Reviews stop when you log out of this machine. To keep them on, run:', '  loginctl enable-linger', ''] : []),
+    ...(until === undefined ? [] : [`The trial ends after ${formatDay(until)}.`, '']),
   ].join('\n'))
 }
 

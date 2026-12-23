@@ -80,6 +80,15 @@ describe('pulldemon status while watching', () => {
     expect(top({ kind: 'limit', reason: 'Old.', until: NOW - HOUR })).toBe('You have no open pull requests here.')
   })
 
+  it('shows the last day of a trial from the start, and what to do after it', () => {
+    const state = stateWith(EVERY_PROGRESS.clear!, { finished: 31 })
+    expect(formatWatchStatus(state, { live: true, now: NOW, until: '2026-12-24' })).toContain('The trial ends after 24 December 2026.')
+    const ended = formatWatchStatus(state, { live: false, now: NOW, until: '2026-12-23' })
+    expect(ended).toMatch(/^The trial ended on 23 December 2026, so reviews have stopped\. To review each push again, run:\n {2}npx pulldemon watch acme\/app\n/)
+    expect(ended).toContain('Finished in total: 31.')
+    expect(ended).not.toContain('is not running')
+  })
+
   it('names the review that runs first', () => {
     const text = formatWatchStatus(stateWith([EVERY_PROGRESS.due!, EVERY_PROGRESS.reviewing!]), { live: true, now: NOW })
     expect(text).toContain('Waiting for the review of #2 to finish.')
@@ -94,7 +103,7 @@ describe('pulldemon status while watching', () => {
   })
 
   it('reads well as a whole', () => {
-    const state = stateWith([EVERY_PROGRESS.clear!, EVERY_PROGRESS.reviewing!, EVERY_PROGRESS.draft!], { today: { date: '2026-12-24', started: 7 } })
+    const state = stateWith([EVERY_PROGRESS.clear!, EVERY_PROGRESS.reviewing!, EVERY_PROGRESS.draft!], { today: { date: '2026-12-24', started: 7 }, finished: 31 })
     state.repositories[0]!.others = 4
     expect(`\n${formatWatchStatus(state, { live: true, now: NOW })}`).toBe(`
 Watching acme/app. Last check: 20 seconds ago.
@@ -108,7 +117,7 @@ Watching acme/app. Last check: 20 seconds ago.
   acme/app #3  Export orders
     Not reviewed. It is a draft. Mark it ready to get a review.
 
-Reviews today: 7 of 20.
+Reviews today: 7 of 20. Finished in total: 31.
 Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.
 Other people opened 4 pull requests. Pulldemon does not review those.
 `)

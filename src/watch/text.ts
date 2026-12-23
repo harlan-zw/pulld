@@ -1,6 +1,7 @@
 import type { WatchEvent } from './loop.ts'
 import type { ReviewResult, WatchedPullRequest, WatchState } from './state.ts'
 import { localDate, QUIET_MS } from './state.ts'
+import { formatDay, formatTrialEnd, trialEndsAt } from './trial.ts'
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
@@ -111,13 +112,17 @@ function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: {
 const ORDER: Record<WatchedPullRequest['progress']['_tag'], number> = { Reviewing: 0, Unposted: 1, Waiting: 2, Retrying: 2, NotReviewed: 3, Reviewed: 3, Skipped: 4 }
 
 /** The answer to `pulldemon status`. `live` says if the watcher runs right now. */
-export function formatWatchStatus(state: WatchState, { live, now, installed = false }: { live: boolean, now: number, installed?: boolean }): string {
-  const { repositories, pullRequests, today, dailyLimit } = state
+export function formatWatchStatus(state: WatchState, { live, now, installed = false, until }: { live: boolean, now: number, installed?: boolean, until?: string }): string {
+  const { repositories, pullRequests, today, dailyLimit, finished } = state
   const lines: string[] = []
+  const ended = until !== undefined && now >= trialEndsAt(until)
   if (live) {
     const checks = repositories.map(item => item.checkedAt).filter(at => at !== undefined)
     const name = repositories.length === 1 ? repositories[0]!.name : `${repositories.length} repos`
     lines.push(`Watching ${name}. ${checks.length > 0 ? `Last check: ${ago(Math.max(...checks), now)}.` : 'GitHub has not answered yet.'}`)
+  }
+  else if (ended) {
+    lines.push(formatTrialEnd({ until, repositories: repositories.map(item => item.name), installed }).trimEnd())
   }
   else {
     lines.push('Pulldemon is not running on this machine. New commits wait.', '', 'Start it:', installed ? '  pulldemon watch --install' : '  npx pulldemon watch')
@@ -144,7 +149,9 @@ export function formatWatchStatus(state: WatchState, { live, now, installed = fa
   if (pullRequests.length === 0 && live)
     lines.push('', 'You have no open pull requests here.')
 
-  lines.push('', `Reviews today: ${today.date === localDate(now) ? today.started : 0} of ${dailyLimit}.`)
+  lines.push('', `Reviews today: ${today.date === localDate(now) ? today.started : 0} of ${dailyLimit}. Finished in total: ${finished}.`)
+  if (until !== undefined && !ended)
+    lines.push(`The trial ends after ${formatDay(until)}.`)
   lines.push(AI_RULE)
   const others = repositories.reduce((sum, item) => sum + item.others, 0)
   if (others > 0)

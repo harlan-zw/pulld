@@ -2,7 +2,7 @@ import type { CliDeps } from '../src/cli.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { TaskFailure } from '../src/types.ts'
 import type { FakeGitHub } from './fixtures/fake-github.ts'
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parseCliArguments } from '../src/cli-arguments.ts'
@@ -75,12 +75,12 @@ function watch(...args: string[]) {
   return { ...session, stop }
 }
 
-const until = (check: () => unknown) => vi.waitFor(async () => expect(await check()).toBeTruthy(), { timeout: 10_000, interval: 20 })
+const eventually = (check: () => unknown) => vi.waitFor(async () => expect(await check()).toBeTruthy(), { timeout: 10_000, interval: 20 })
 
 describe('pulldemon watch', () => {
   it('reviews your open pull request and posts one comment', async () => {
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('issuecomment'))
+    await eventually(() => session.output.out.includes('issuecomment'))
     expect(session.output.out).toContain('Watching acme/app for your pull requests.')
     expect(session.output.out).toMatch(/\d\d:\d\d {2}GitHub answers\. You have 1 open pull request here\.\n/)
     expect(session.output.out).toMatch(/acme\/app #7 {2}Found commit [0-9a-f]{7}\. The review starts within a minute\.\n/)
@@ -90,7 +90,7 @@ describe('pulldemon watch', () => {
 
     const { output, code } = cli(['status'])
     expect(await code).toBe(0)
-    expect(output.out).toMatch(/^Watching acme\/app\. Last check: just now\.\n\n {2}acme\/app #7 {2}feat: change\n {4}No problems found, just now\.\n\nReviews today: 1 of 20\.\nAutomatic reviews use Claude, .*\n$/)
+    expect(output.out).toMatch(/^Watching acme\/app\. Last check: just now\.\n\n {2}acme\/app #7 {2}feat: change\n {4}No problems found, just now\.\n\nReviews today: 1 of 20\. Finished in total: 1\.\nAutomatic reviews use Claude, .*\n$/)
 
     expect(await session.stop()).toBe(0)
     expect(session.output.out).toContain('Stopped. New commits wait until you start Pulldemon again.')
@@ -101,7 +101,7 @@ describe('pulldemon watch', () => {
 
   it('catches up after a restart, with the same settings and the same comment', async () => {
     const first = watch('acme/app', '--daily-limit', '5')
-    await until(() => first.output.out.includes('issuecomment'))
+    await eventually(() => first.output.out.includes('issuecomment'))
     await first.stop()
 
     await github.openPullRequest(await github.commit({ 'src/a.ts': 'export const a = 3\n' }, 'feat: next'))
@@ -110,7 +110,7 @@ describe('pulldemon watch', () => {
     await pushedAnHourAgo()
 
     const second = watch()
-    await until(() => second.output.out.includes('issuecomment'))
+    await eventually(() => second.output.out.includes('issuecomment'))
     expect(second.output.out).toContain('At most 5 reviews a day.')
     expect(reviews).toBe(2)
     const comments = await github.comments()
@@ -118,7 +118,7 @@ describe('pulldemon watch', () => {
     await second.stop()
 
     const third = watch()
-    await until(() => third.output.out.includes('GitHub answers.'))
+    await eventually(() => third.output.out.includes('GitHub answers.'))
     await third.stop()
     expect(reviews).toBe(2)
   })
@@ -126,7 +126,7 @@ describe('pulldemon watch', () => {
   it('posts nothing at a plan limit, and says until when it waits', async () => {
     failure = { _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', retryAt: new Date(Date.now() + 3_600_000).toISOString() }
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('Reviews go on at'))
+    await eventually(() => session.output.out.includes('Reviews go on at'))
     expect(await github.comments()).toHaveLength(0)
     const { output, code } = cli(['status'])
     await code
@@ -138,7 +138,7 @@ describe('pulldemon watch', () => {
   it('leaves the pull request of another person alone', async () => {
     await pushedAnHourAgo({ id: 2, login: 'ben', type: 'User' })
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('no open pull requests'))
+    await eventually(() => session.output.out.includes('no open pull requests'))
     await session.stop()
     expect(reviews).toBe(0)
     expect(await github.comments()).toHaveLength(0)
@@ -146,7 +146,7 @@ describe('pulldemon watch', () => {
 
   it('refuses a second watcher on the same machine', async () => {
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('GitHub answers.'))
+    await eventually(() => session.output.out.includes('GitHub answers.'))
     const second = cli(['watch', 'acme/app'])
     expect(await second.code).toBe(1)
     expect(second.output.err).toBe('Pulldemon already watches on this machine. See it with: npx pulldemon status\n')
@@ -154,12 +154,12 @@ describe('pulldemon watch', () => {
 
   it('starts again with a clear note when the saved progress is damaged', async () => {
     const first = watch('acme/app')
-    await until(() => first.output.out.includes('issuecomment'))
+    await eventually(() => first.output.out.includes('issuecomment'))
     await first.stop()
     const path = join(github.root, 'state', 'pulld', 'watch.json')
     await writeFile(path, '{"version":')
     const second = watch()
-    await until(() => second.output.out.includes('GitHub answers.'))
+    await eventually(() => second.output.out.includes('GitHub answers.'))
     expect(second.output.out).toContain(`The saved progress was damaged, so Pulldemon starts again. The old file is ${path}.damaged`)
     expect(await readFile(`${path}.damaged`, 'utf8')).toBe('{"version":')
   })
@@ -173,7 +173,7 @@ describe('pulldemon watch', () => {
     expect(await status.code).toBe(1)
 
     const first = watch('acme/app')
-    await until(() => first.output.out.includes('GitHub answers.'))
+    await eventually(() => first.output.out.includes('GitHub answers.'))
     await first.stop()
     const controller = new AbortController()
     const later = cli(['watch'], controller.signal, { drivers: [notReady] })
@@ -181,7 +181,7 @@ describe('pulldemon watch', () => {
       controller.abort()
       return later.code
     } })
-    await until(() => later.output.out.includes('GitHub answers.'))
+    await eventually(() => later.output.out.includes('GitHub answers.'))
     expect(later.output.out).toContain('Pulldemon checks again before each review.')
   })
 
@@ -189,6 +189,37 @@ describe('pulldemon watch', () => {
     const { output, code } = cli(['watch'])
     expect(await code).toBe(1)
     expect(output.err).toBe('Name the repos to watch, for example: npx pulldemon watch owner/repo\n')
+  })
+})
+
+describe('the trial end', () => {
+  it('stops after the last day, prints how to go on, and starts nothing', async () => {
+    const day = new Date(Date.now() - 86_400_000)
+    const until = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`
+    await mkdir(join(github.root, 'pulld'), { recursive: true })
+    await writeFile(join(github.root, 'pulld', 'watch.json'), JSON.stringify({ repositories: ['acme/app'], dailyLimit: 5, until }))
+    const ended = cli(['watch'])
+    expect(await ended.code).toBe(0)
+    expect(ended.output.out).toMatch(/^The trial ended on \d+ \w+ \d{4}, so reviews have stopped\. To review each push again, run:\n {2}npx pulldemon watch acme\/app\n$/)
+    expect(reviews).toBe(0)
+
+    const status = cli(['status'])
+    expect(await status.code).toBe(0)
+    expect(status.output.out).toContain('The trial ended on')
+
+    // The printed command names the repo, so it also drops the end date.
+    const again = watch('acme/app')
+    await eventually(() => again.output.out.includes('issuecomment'))
+    expect(again.output.out).not.toContain('trial')
+  })
+
+  it('shows the last day from the start', async () => {
+    const session = watch('acme/app', '--until', '2099-03-15')
+    await eventually(() => session.output.out.includes('GitHub answers.'))
+    expect(session.output.out).toContain('The trial ends after 15 March 2099.\n')
+    const status = cli(['status'])
+    await status.code
+    expect(status.output.out).toContain('The trial ends after 15 March 2099.')
   })
 })
 
@@ -226,7 +257,7 @@ Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks
 Reviews stop when you log out of this machine. To keep them on, run:
   loginctl enable-linger
 `)
-    await until(async () => (await github.comments()).length === 1)
+    await eventually(async () => (await github.comments()).length === 1)
     const gone = install(['--uninstall'])
     expect(await gone.code).toBe(0)
     expect(gone.output.out).toBe('Pulldemon no longer runs in the background. Your settings and past results stay on this machine.\n')
@@ -236,7 +267,7 @@ Reviews stop when you log out of this machine. To keep them on, run:
   it('never claims success when the service does not start', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const { output, code } = install(['acme/app', '--install'], { starts: false })
-    await until(() => ran.includes('loginctl show-user ana --property=Linger') || ran.length >= 4)
+    await eventually(() => ran.includes('loginctl show-user ana --property=Linger') || ran.length >= 4)
     vi.setSystemTime(Date.now() + 60_000)
     expect(await code).toBe(1)
     vi.useRealTimers()
@@ -264,7 +295,7 @@ Reviews stop when you log out of this machine. To keep them on, run:
 
   it('refuses while a terminal already watches', async () => {
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('GitHub answers.'))
+    await eventually(() => session.output.out.includes('GitHub answers.'))
     const { output, code } = install(['--install'])
     expect(await code).toBe(1)
     expect(output.err).toBe('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.\n')
@@ -299,6 +330,7 @@ describe('the arguments of watch', () => {
     [['acme/app', 'web'], '"web" is not a repo name. Write it as owner/repo.'],
     [['acme/app/x'], '"acme/app/x" is not a repo name. Write it as owner/repo.'],
     [['acme/app', '--daily-limit', '0'], '--daily-limit must be an integer between 1 and 500.'],
+    [['acme/app', '--until', 'soon'], '--until needs a day, for example: --until 2027-03-15'],
     [['job-1', '--daily-limit', '3'], '--daily-limit works only when you watch repos, for example: pulldemon watch owner/repo'],
     [['job-1', '--install'], '--install works only when you watch repos, for example: pulldemon watch owner/repo'],
     [['acme/app', '--dry-run'], '--dry-run works with --install only.'],
