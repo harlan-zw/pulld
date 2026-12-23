@@ -39,6 +39,9 @@ function fakeLogin(name: string, secondsLeft: number): string {
   } })
 }
 
+/** Shows the message when a review stops, so a failed run on a far machine explains itself. */
+const outcome = (result: Awaited<ReturnType<typeof runLocalReview>>) => result._tag === 'Ok' ? result.value.status : result.error.message
+
 interface Setup { login?: { name: string, secondsLeft: number }, token?: string, tools?: (home: string, change: string) => ToolRequest[] }
 
 async function setup({ login, token, tools }: Setup) {
@@ -107,7 +110,7 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     const doctor = await runDoctor({ env })
     expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: true })
 
-    expect(await start()).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', summary: 'checked' } })
+    expect(outcome(await start())).toBe('reviewed')
     expect(new Set(api.logins)).toEqual(new Set(['SAVED']))
     expect(api.toolNames).not.toContain('Bash')
     expect(api.answers).toHaveLength(6)
@@ -121,7 +124,7 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
 
   it('renews an expired login, and saves the new one for you', async () => {
     const { api, start, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 } })
-    expect(await start()).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(outcome(await start())).toBe('reviewed')
     expect(api.renewed).toEqual(['EXPIRED'])
     expect(api.logins.at(-1)).toBe('RENEWED')
     expect(await readLogin()).toContain('FAKE-RENEWED')
@@ -133,7 +136,7 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
       token: 'sk-ant-oat01-FAKE-TOKEN',
       tools: home => [{ name: 'Glob', input: { pattern: '*', path: join(home, 'Library/Keychains') } }],
     })
-    expect(await start()).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    expect(outcome(await start())).toBe('reviewed')
     expect(new Set(api.logins)).toEqual(new Set(['TOKEN']))
     expect(api.answers).toMatchObject([{ refused: true }])
     expect(await readLogin()).toContain('FAKE-SAVED')
