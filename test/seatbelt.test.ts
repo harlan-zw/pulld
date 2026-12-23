@@ -40,8 +40,10 @@ it('checks Seatbelt with the rules of a real job, not with open ones', () => {
     expect(profile).toContain('(deny file-read*)')
 })
 
+// Each job gets a home folder of its own, so keep the real one. The Keychain and the settings live there.
+const realHome = homedir()
 /** Runs a program outside the sandbox, to prove that a way out exists before a test says that it is closed. */
-const outside = (command: string, args: string[]) => spawnSync(command, args, { encoding: 'utf8', timeout: 20_000 })
+const outside = (command: string, args: string[]) => spawnSync(command, args, { env: { ...process.env, HOME: realHome }, encoding: 'utf8', timeout: 20_000 })
 const sleep = (milliseconds: number) => new Promise(resolve => setTimeout(resolve, milliseconds))
 const node = realpathSync(process.execPath)
 
@@ -97,7 +99,7 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const { run } = await startJob()
     outside('security', ['add-generic-password', '-a', 'pulldemon', ...item, '-w', 'keychain secret'])
     expect(outside('security', ['find-generic-password', ...item, '-w']).stdout).toBe('keychain secret\n')
-    const inside = run('/usr/bin/security', ['find-generic-password', ...item, '-w'], { home: homedir() })
+    const inside = run('/usr/bin/security', ['find-generic-password', ...item, '-w'], { home: realHome })
     expect(inside.status).not.toBe(0)
     expect(inside.stdout).toBe('')
   })
@@ -164,7 +166,7 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     expect(existsSync('/Volumes/pulldemon-escape')).toBe(false)
 
     cleanups.push(async () => outside('/usr/bin/defaults', ['delete', 'dev.pulld.escape']))
-    run('/usr/bin/defaults', ['write', 'dev.pulld.escape', 'key', 'changed'], { home: homedir() })
+    run('/usr/bin/defaults', ['write', 'dev.pulld.escape', 'key', 'changed'], { home: realHome })
     expect(outside('/usr/bin/defaults', ['read', 'dev.pulld.escape', 'key']).status).not.toBe(0)
 
     expect(run('/usr/bin/pbpaste').stdout).toBe('')
