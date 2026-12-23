@@ -75,6 +75,16 @@ describe('the review comment', () => {
     expect(lintReviewText(text, 'comment')).toEqual([])
   })
 
+  it('shows tags as text, so that nothing can fold away or change the comment', () => {
+    const evil = 'Array<string> breaks </details><details><h1>x</h1> but `Map<string>` stays'
+    const finding = { ...problem, summary: evil, proof: evil, fix: evil }
+    const text = renderReview({ ...empty, problems: [finding], possible: [finding], notes: [finding], change: evil, moved: evil }, 'label')
+    const outsideCode = text.replaceAll(/`[^`]*`/g, '')
+    expect(outsideCode.match(/<[^>]+>/g)).toEqual(['<details>', '<summary>', '</summary>', '</details>'])
+    expect(text).toContain('Array&lt;string> breaks')
+    expect(text).toContain('`Map<string>`')
+  })
+
   it('fits GitHub\'s limit and says what it left out', () => {
     const many = Array.from({ length: 100 }, (_, index) => ({ ...problem, summary: `Problem ${index} ${'word '.repeat(35)}`, proof: 'It breaks. '.repeat(60), fix: 'Change it. '.repeat(60) }))
     const text = renderReview({ ...empty, problems: many, notes: many.map(finding => ({ ...finding, severity: 'medium' as const })) }, 'label', { room: 20_000 })
