@@ -481,7 +481,7 @@ describe('pulld service builders and security invariants', () => {
       env: { HOME: '/Users/alice', PATH: '/opt/homebrew/bin:/usr/bin:/bin' },
       uid: 501,
       nodeBin: '/opt/homebrew/bin/node',
-      pulldBin: '/opt/homebrew/bin/pulld',
+      pulldBin: '/opt/homebrew/lib/node_modules/pulldemon/bin/pulld.mjs',
       tokenFile: '/tmp/mac-token.txt',
       withCatchup: true,
       fs: macMem.fs,
