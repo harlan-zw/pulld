@@ -579,6 +579,12 @@ export async function watchJobStream(options: {
   })
 }
 
+/** Colour and width only for a person at a real terminal. A log or a pipe gets plain text. */
+function terminalWindow(env: NodeJS.ProcessEnv): { color?: boolean, width?: number } {
+  const { isTTY, columns } = process.stdout
+  return isTTY ? { color: !env.NO_COLOR && env.TERM !== 'dumb', ...(columns ? { width: columns } : {}) } : {}
+}
+
 export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? process.env
   const cwd = deps.cwd ?? process.cwd()
@@ -1054,7 +1060,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (command.json)
         stdout(`${JSON.stringify({ ...reviewRes.value, ...(nextStep ? { nextStep } : {}) })}\n`)
       else
-        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value)}${nextStep ? `\n${formatNextStep(nextStep)}` : ''}`)
+        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value, terminalWindow(env))}${nextStep ? `\n${formatNextStep(nextStep)}` : ''}`)
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${reviewRes.value.postError}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.

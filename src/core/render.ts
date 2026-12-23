@@ -47,6 +47,8 @@ export interface ReviewLabel {
   policyUrl?: string
   /** The link and mark after "by". Empty for a paid key. */
   brand: string
+  /** The words of a key holder. */
+  footer?: string
 }
 
 const MAX_NAMED_FILES = 2
@@ -145,11 +147,12 @@ function problemBlock(report: ReviewReport, finding: ReportedFinding, index: num
   ].filter(Boolean).join('  \n')
 }
 
-export function renderReviewLabel({ agent, runUrl, policyUrl, brand }: ReviewLabel): string {
+export function renderReviewLabel({ agent, runUrl, policyUrl, brand, footer }: ReviewLabel): string {
   return `<sub>${[
     `Automated review${brand ? ` by ${brand}` : ''}${agent ? ` with ${agent}` : ''}`,
     runUrl && `[logs](${runUrl})`,
     policyUrl && `[AI policy](${policyUrl})`,
+    footer,
   ].filter(Boolean).join(' · ')}</sub>`
 }
 

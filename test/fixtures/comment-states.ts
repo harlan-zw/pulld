@@ -108,7 +108,7 @@ const rows: ReportedFinding = {
 export const terminalStates: Record<string, TerminalReview> = {
   'one-problem': { report: { ...edits, problems: [rows] }, target: { kind: 'edits' } },
   'clean': { report: edits, target: { kind: 'edits' }, noTest: true },
-  'clean-branch': { report: { ...edits, files: 4 }, target: { kind: 'branch', base: 'main' } },
+  'clean-branch': { report: { ...edits, files: 4, headSha: gate.headSha }, target: { kind: 'branch', base: 'main' } },
   'look': { report: release, target: { kind: 'pull request', number: 267 } },
   'three-problems': { report: { ...app, problems: [key, rows, { summary: 'Two exports can write the same file', proof: 'Both use one fixed name.', severity: 'high', confidence: 90 }] }, target: { kind: 'pull request', number: 175 }, posted: { url: 'https://github.com/harlan-zw/pulld/pull/175#issuecomment-1', updated: true } },
   'still-open': { report: { ...after, problems: [{ ...deploy, unconfirmed: true }], earlier: [old(key, 'fixed', after.headSha)] }, target: { kind: 'pull request', number: 193 } },

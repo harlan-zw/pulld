@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
 import { runLocalReview } from '../src/local-review.ts'
-import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
+import { lintReviewText } from './fixtures/comment-lint.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
 const MARKER = '<!-- pulld:cli-review:pr-7 -->'
@@ -81,6 +82,30 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
 }
 
 describe('review --pr --post', () => {
+  it('posts the result in plain words, with the label first because it comes from a person\'s account', async () => {
+    const { comments: [posted], out } = await post([BUG])
+    const visible = posted!.body.split('\n').filter(line => !line.startsWith('<!-- pulld:')).join('\n')
+    expect(visible).toMatch(/^<sub>Automated review by /)
+    expect(lintReviewText(visible.split('\n').slice(2).join('\n'), 'comment')).toEqual([])
+    expect(visible).toContain('🔴 **Fix 1 problem before you merge.**')
+    expect(lintReviewText(out, 'terminal')).toEqual([])
+    expect(out).toMatch(/^Fix 1 problem before you merge\.\n/)
+    expect(readReviewResult(posted!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: BUG.summary }] })
+  })
+
+  it('says that it found nothing, and still never stores Ready while a check runs', async () => {
+    const checks = github.state.api[`repos/acme/app/commits/${github.headSha}/check-runs?per_page=100`] as { check_runs: object[] }
+    checks.check_runs = [{ name: 'CI / test', status: 'in_progress', conclusion: null }]
+    await github.save()
+    const { comments: [posted], out } = await post()
+    expect(posted!.body).toContain('🟢 **No problems found.**')
+    expect(posted!.body).toContain('Your tests were not run.')
+    expect(readReviewResult(posted!.body)?.result).toBe('review')
+    expect(out).toMatch(/^No problems found\.\n/)
+    const json = JSON.parse((await post([], { args: ['--pr', '7', '--json'] })).out)
+    expect(json).toMatchObject({ outcome: 'clear', verdict: 'review', report: { problems: [] } })
+  })
+
   it('keeps one comment, edits it in place, and never touches the words of a person', async () => {
     const others = [
       comment('I will look at this tomorrow.'),
@@ -93,7 +118,7 @@ describe('review --pr --post', () => {
     const first = await post([BUG])
     expect(first.comments).toHaveLength(4)
     expect(first.comments.at(-1)!.body).toContain('counts bytes')
-    expect(first.out).toContain(`Posted review comment: ${first.comments.at(-1)!.url}`)
+    expect(first.out).toContain(`Posted to GitHub:\n  ${first.comments.at(-1)!.url}`)
 
     github.state.comments = [...first.comments, comment('Thanks, I see it.', { id: 'IC_reply' })]
     await github.save()
@@ -106,7 +131,7 @@ describe('review --pr --post', () => {
     expect(second.comments[3]!.body).not.toMatch(/fixed|previous blocker/i)
     expect(second.comments.slice(0, 3)).toEqual(others)
     expect(second.comments[4]!.body).toBe('Thanks, I see it.')
-    expect(second.out).toContain(`Updated review comment: ${first.comments[3]!.url}`)
+    expect(second.out).toContain(`Your comment on GitHub is up to date:\n  ${first.comments[3]!.url}`)
     expect(second.out).not.toMatch(/fixed/i)
 
     // One comment. No inline comments, no review, no closed threads.
@@ -162,7 +187,7 @@ describe('review --pr --post', () => {
       },
     })
     expect(result.comments).toEqual([])
-    expect(result.out).toContain('Checked the upload limit.')
+    expect(result.out).toContain('No problems found.')
     expect(result.errOut).toContain('no longer open')
     expect(result.errOut).not.toContain('npx pulldemon')
     expect(result.code).toBe(1)
@@ -211,7 +236,8 @@ describe('review --pr --post', () => {
       const result = await post(findings, { during: moveBase, ...(worth === undefined ? {} : { worth }) })
       expect(result.comments).toHaveLength(1)
       const { body } = result.comments[0]!
-      expect(body).not.toContain('🟢 **Ready**')
+      expect(readReviewResult(body)).toBeDefined()
+      expect(readReviewResult(body)?.result).not.toBe('ready')
       expect(body.split('base commit moved')).toHaveLength(2)
       expect(`${result.out}${result.errOut}`).toContain('base commit moved')
       expect(result.code).toBe(code)
@@ -229,7 +255,8 @@ describe('review --pr --post', () => {
         await github.save()
       },
     })
-    expect(result.comments[0]!.body).not.toContain('🟢 **Ready**')
+    expect(readReviewResult(result.comments[0]!.body)).toBeDefined()
+    expect(readReviewResult(result.comments[0]!.body)?.result).not.toBe('ready')
     expect(result.comments[0]!.body).toContain('Could not check')
   })
 
@@ -324,7 +351,7 @@ describe('review --post beside the Action, with one account', () => {
     await github.save()
     const clean = (await post()).comments
     const comments = order === 'after' ? clean : [...clean, actionComment()]
-    expect(clean.at(-1)!.body).not.toContain('Blocked')
+    expect(readReviewResult(clean.at(-1)!.body)?.result).toBe('ready')
 
     const labels = new Set(['pulld:blocked'])
     const head = { sha: github.headSha, repo: { full_name: 'acme/app' } }

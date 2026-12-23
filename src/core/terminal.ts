@@ -9,6 +9,8 @@ export interface TerminalReview {
   /** A code file changed, and no test file did. */
   noTest?: boolean
   posted?: { url: string, updated: boolean }
+  /** The words of a key holder. */
+  footer?: string
   color?: boolean
   /** Columns of the window. */
   width?: number
@@ -71,7 +73,7 @@ function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, widt
   ].join('\n')
 }
 
-export function renderTerminalReview({ report, target, noTest, posted, color, width: columns = MAX_WIDTH }: TerminalReview): string {
+export function renderTerminalReview({ report, target, noTest, posted, footer, color, width: columns = MAX_WIDTH }: TerminalReview): string {
   const width = Math.max(30, Math.min(columns, MAX_WIDTH))
   const wrap = wrapAt(width)
   const outcome = reviewOutcome(report)
@@ -82,10 +84,11 @@ export function renderTerminalReview({ report, target, noTest, posted, color, wi
     .replace(/^Please read \S+ yourself\./, `Please read ${report.read ? place(report.read) : ''} yourself.`))
   const optional = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
   const earlier = (report.earlier ?? []).filter(problem => problem.state !== 'fixed' || problem.commit === report.headSha)
+  const commit = report.headSha ? ` at ${report.headSha.slice(0, 7)}` : ''
   const where = {
     'edits': () => undefined,
-    'branch': () => target.kind === 'branch' ? ` since ${plain(target.base)}` : '',
-    'pull request': () => pullRequest ? ` in pull request #${target.number}${report.headSha ? ` at ${report.headSha.slice(0, 7)}` : ''}` : '',
+    'branch': () => target.kind === 'branch' ? ` since ${plain(target.base)}${commit}` : '',
+    'pull request': () => pullRequest ? ` in pull request #${target.number}${commit}` : '',
   }[target.kind]()
 
   return `${[
@@ -103,5 +106,6 @@ export function renderTerminalReview({ report, target, noTest, posted, color, wi
       outcome === 'problems' && `Next: fix ${report.problems.length === 1 ? 'it' : 'them'}, then review again:\n  ${again}`,
       posted && `${posted.updated ? 'Your comment on GitHub is up to date' : 'Posted to GitHub'}:\n  ${posted.url}`,
     ].filter(Boolean).join('\n'),
+    footer && plain(footer.replaceAll(/<[^>]+>/g, '')),
   ].filter(Boolean).join('\n\n')}\n`
 }

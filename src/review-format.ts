@@ -788,12 +788,27 @@ function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   return trimmed
 }
 
+const PULLDEMON: ReviewBrand = { name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' }
+
 function brandLink(brand: ReviewBrand): string {
   const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   return `<a href="${escape(brand.url)}"><img src="${escape(brand.logoUrl)}" width="18" height="18" alt="" align="absmiddle"> <strong>${escape(brand.name)}</strong></a>`
 }
 
-export const DEFAULT_ATTRIBUTION_FOOTER = brandLink({ name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' })
+/** The words that a key holder asked for. */
+export function labelFooter(options: ReviewBranding): string {
+  return options.hideBranding && !options.reviewBrand ? cleanDisclosureText(options.customFooter) : ''
+}
+
+/** The link after "Automated review by". A paid key removes our name, our mark and our link, or shows the owner's own. */
+export function labelBrand(options: ReviewBranding): string {
+  const brand = options.reviewBrand && isReviewBrand(options.reviewBrand) ? options.reviewBrand : undefined
+  if (options.hideBranding && !brand)
+    return ''
+  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14"').replaceAll(/<\/?strong>/g, '')
+}
+
+export const DEFAULT_ATTRIBUTION_FOOTER = brandLink(PULLDEMON)
 
 export interface AttributionFooterOptions extends ReviewBranding {
   disclosure?: string
@@ -1455,7 +1470,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     input.showControls === true,
   )
 
-  return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
+  return { header: markers.join('\n'), body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
 }
 
 function problemId(finding: IdentifiedFinding): string {
