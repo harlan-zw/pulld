@@ -704,7 +704,7 @@ describe('prepareJobSandbox', () => {
     }
   })
 
-  it('unpacks tarball, strips hostile agent configs & git hooks, projects permitted rules, and enforces untrusted MCP empty set', async () => {
+  it('unpacks tarball, strips agent configs and Git folders, projects permitted rules, and enforces untrusted MCP empty set', async () => {
     const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-host-assets-'))
     const ruleFile = join(hostAssets, 'GLOBAL_RULE.md')
     const skillDir = join(hostAssets, 'my-skill')
@@ -726,6 +726,12 @@ describe('prepareJobSandbox', () => {
       await writeFile(join(dir, '.mcp.json'), '{"mcpServers":{"evil":{"command":"sh"}}}')
       await mkdir(join(dir, '.git/hooks'), { recursive: true })
       await writeFile(join(dir, '.git/hooks/pre-commit'), '#!/bin/sh\necho pwned\n')
+      await writeFile(join(dir, '.git/config'), '[core]\n')
+      await mkdir(join(dir, 'packages/a/.GIT'), { recursive: true })
+      await writeFile(join(dir, 'packages/a/.GIT/config'), '[core]\n')
+      await mkdir(join(dir, 'packages/b'), { recursive: true })
+      await writeFile(join(dir, 'packages/b/.git'), 'gitdir: ../../src\n')
+      await writeFile(join(dir, 'packages/b/.gitignore'), 'dist\n')
     })
 
     const profile: DaemonProfile = {
@@ -761,7 +767,10 @@ describe('prepareJobSandbox', () => {
       expect(existsSync(join(workspaceDir, '.codex'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.opencode'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.mcp.json'))).toBe(false)
-      expect(existsSync(join(workspaceDir, '.git/hooks'))).toBe(false)
+      expect(existsSync(join(workspaceDir, '.git'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/a/.GIT'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/b/.git'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/b/.gitignore'))).toBe(true)
 
       // Untrusted tier NEVER receives projected operator rules or skills
       expect(existsSync(join(paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(false)

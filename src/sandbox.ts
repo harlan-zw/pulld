@@ -34,7 +34,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
-import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
+import { comparableName, isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
@@ -226,7 +226,7 @@ const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
   '/etc/ld.so.cache',
 ]
 
-const STRIPPED_WORKSPACE_ENTRIES = new Set<string>(['.gitmodules', '.env'])
+const STRIPPED_WORKSPACE_ENTRIES = new Set<string>(['.git', '.gitmodules', '.env'])
 
 function normalizePosix(value: string): string {
   const replaced = value.replace(/\\/g, '/')
@@ -1737,7 +1737,7 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir 
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
     const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
-    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName.toLowerCase()) || isAgentSettingsName(entryName)) {
+    if (STRIPPED_WORKSPACE_ENTRIES.has(comparableName(entryName)) || isAgentSettingsName(entryName)) {
       await rm(entryPath, { recursive: true, force: true })
       continue
     }
@@ -1745,10 +1745,6 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir 
     if (!info.isDirectory()) {
       if (isAgentProgram(relativePath) || (gitFolder && isGitHeadFile(entryName)))
         await rm(entryPath, { force: true })
-      continue
-    }
-    if (entryName === '.git') {
-      await rm(join(entryPath, 'hooks'), { recursive: true, force: true })
       continue
     }
     await stripUntrustedWorkspaceArtifacts(entryPath, relativePath)
