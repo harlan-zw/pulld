@@ -26,7 +26,7 @@ npm install --global pulldemon
 pulldemon watch owner/repo --install
 ```
 
-It starts again when you log in. On Linux, it stops when you log out. To keep it on, run `loginctl enable-linger`.
+It starts again when you log in. On Linux, it stops when you log out. To keep it on, run `loginctl enable-linger "$USER"`.
 To see the plan without a change, add `--dry-run`.
 
 The background service uses your Claude login. It cannot see a key or a model that you set in a terminal.
