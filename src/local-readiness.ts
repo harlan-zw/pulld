@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
-import { detectSandboxBackend, findProgram } from './sandbox.ts'
+import { detectSandboxBackend, findProgram, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
 import { checkClaude, explainMissingSandbox } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -166,6 +166,9 @@ function findHttpModel({ env, profile, model }: LocalDriverOptions): string | un
 function findStoppedProvider(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): DaemonDriverStatus | undefined {
   const { access, env, profile, sandboxed } = options
   return statuses.find(({ kind, ready }) => {
+    // Nobody can fix an agent that a Mac refuses, so it is not a stopped one.
+    if (onSeatbelt(options) && !seatbeltTrustTiers(kind).includes('untrusted'))
+      return false
     if (ready || (requested === 'auto' ? profile?.driverOrder.includes(kind) === false : requested !== kind))
       return false
     const credential = providerCredential(kind, env, sandboxed)
@@ -173,6 +176,10 @@ function findStoppedProvider(options: LocalDriverOptions, statuses: readonly Dae
       ? isHttpDriverEnabled(env, profile) && !options.ignoreOllama
       : credential === 'apiKey' && findProgram(kind, env.PATH) !== undefined)
   })
+}
+
+function onSeatbelt({ sandboxed, platform = process.platform }: Pick<LocalDriverOptions, 'sandboxed' | 'platform'>): boolean {
+  return sandboxed && platform === 'darwin'
 }
 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
@@ -190,6 +197,8 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
     // A local review never sees the OpenCode settings of the person, with or without a sandbox.
     return openCodeModelRemedy(model ?? profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
   }
+  if (onSeatbelt(options) && !seatbeltTrustTiers(kind).includes('untrusted'))
+    return `Pulldemon cannot review with ${kind === 'codex' ? 'Codex' : 'Antigravity'} on a Mac yet, because ${SEATBELT_SHELL_REASON}`
   // Codex checks its own sandbox requirements in its probe.
   if (!sandboxed || kind === 'codex')
     return
@@ -216,9 +225,11 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   })
 }
 
-function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string, sandboxed: boolean): string {
+function otherWays(options: LocalDriverOptions, reviewCommand: string): string {
+  const { planLogin, apiKey } = options.access
+  const keyAgent = onSeatbelt(options) ? 'opencode' : 'codex'
   // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
-  const key = sandboxed ? 'OPENAI_API_KEY' : 'CODEX_API_KEY'
+  const key = options.sandboxed ? `OPENAI_API_KEY${keyAgent === 'opencode' ? ' and PULLD_OPENCODE_MODEL' : ''}` : 'CODEX_API_KEY'
   return [
     ...(planLogin._tag === 'Allowed'
       ? ['Use one of these:', '', '  Your Claude plan', '    Install Claude Code from https://claude.com/claude-code. Then run:', '    claude auth login']
@@ -229,8 +240,8 @@ function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string,
     `    ${reviewCommand} --driver http`,
     '',
     '  An OpenAI key',
-    `    Install Codex. Set ${key}.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
-    `    ${reviewCommand} --driver codex`,
+    `    Install ${PROVIDER_LABELS[keyAgent]}. Set ${key}.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
+    `    ${reviewCommand} --driver ${keyAgent}`,
   ].join('\n')
 }
 
@@ -278,8 +289,8 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
-    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
-    next: otherWays(access, reviewCommand, sandboxed),
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${onSeatbelt(options) ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
+    next: otherWays(options, reviewCommand),
   }
 }
 
