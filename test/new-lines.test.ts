@@ -120,7 +120,7 @@ describe('a small review never makes an earlier result cleaner', () => {
     await push({ 'src/second.ts': lines('second') })
     const small = await review({ ...(priorChecks ? { priorChecks } : {}) })
     expect(isSmall(small)).toBe(true)
-    expect(small.turn.context).toMatchObject({ priorFindings: [{ fingerprint: id }] })
+    expect(small.turn.context).toMatchObject({ priorFindings: [{ fingerprint: id.slice(0, 8) }] })
     expect(small.value.verdict).toBe('blocked')
     expect(small.stored).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
     expect(small.body).not.toMatch(/fixed|no problems/i)
@@ -148,7 +148,7 @@ describe('a small review never makes an earlier result cleaner', () => {
 
     const small = await review({ ...(priorChecks ? { priorChecks } : {}) })
     expect(isSmall(small)).toBe(true)
-    expect(small.turn.context).toMatchObject({ priorFindings: [{ fingerprint: id }] })
+    expect(small.turn.context).toMatchObject({ priorFindings: [{ fingerprint: id.slice(0, 8) }] })
     expect(small.value.outcome).not.toBe('clear')
     expect(small.value.verdict).not.toBe('ready')
     expect(small.stored?.problems.map(problem => problem.id)).toEqual([id])

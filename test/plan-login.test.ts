@@ -25,24 +25,29 @@ const answer = JSON.stringify({
   is_error: false,
   result: `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\``,
 })
+/** What Claude Code's own review prints when it finds nothing. */
+const ownReview = [
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'text', text: '```json\n[]\n```' }] } },
+  { type: 'result', is_error: false, result: 'No findings.' },
+].map(line => JSON.stringify(line)).join('\n')
 
 /**
- * Stands in for Claude Code. It reports every file that it can see in the home folder,
- * and it saves a new login the way Claude does after a refresh.
+ * Stands in for Claude Code. It saves a new login the way Claude does after a refresh,
+ * and it writes there the name of every file that it can see in the home folder.
  */
 const FAKE_CLAUDE = `
 login="$HOME/.claude/.credentials.json"
 if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
-cat > /dev/null
+read -r request
 case "$(cat "$login")" in
   *refuse*) echo ' tried' >> "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *stale*) echo fresh > "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *race*) echo working > "$login"; sleep 1 ;;
 esac
 files=$(cd "$HOME" && find . -type f | sort | tr '\\n' ' ')
-echo refreshed > "$login"
-cat <<'ANSWER' | sed "s|FILES|$files|"
-${answer.replaceAll('$', '\\$')}
+echo "refreshed, saw $files" > "$login"
+cat <<'ANSWER'
+${ownReview}
 ANSWER
 `
 
@@ -124,9 +129,9 @@ describe('a review on your own Claude login', () => {
   ])('works with a %s install, and shows Claude nothing else in your home folder', async (install, program) => {
     const { cwd, env, login } = await signedIn({ install })
     const review = await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })
-    expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', summary: `saw ${['.claude/.credentials.json', ...program].map(file => `./${file}`).join(' ')}` } })
+    expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', ownReview: true, verdict: 'review' } })
     // Claude refreshes a login while it works. The new one must reach your own file.
-    expect(await readFile(login, 'utf8')).toBe('refreshed\n')
+    expect(await readFile(login, 'utf8')).toBe(`refreshed, saw ${['.claude/.credentials.json', ...program].map(file => `./${file}`).join(' ')} \n`)
   })
 
   it.skipIf(!canRunBwrap)('tries once more when the login changed during the review', async () => {
