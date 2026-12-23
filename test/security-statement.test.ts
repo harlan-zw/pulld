@@ -121,12 +121,12 @@ async function startClaude(guard: 'works' | 'fails') {
     round: 1,
     systemPrompt: '',
     userPrompt: job.prompt,
-    sandbox: { workspaceDir: tmpdir(), agentConfigDir: tmpdir(), guardScriptPath: '/guard.mjs', mcps: {} },
+    sandbox: { workspaceDir: tmpdir(), agentConfigDir: tmpdir(), guardScriptPath: '/guard.mjs', guardNodePath: process.execPath, mcps: {} },
     signal: new AbortController().signal,
     onEvent: () => {},
   }
   await createClaudeDriver({
-    env: { PATH: '/usr/bin' },
+    env: { PATH: '/nowhere' },
     checkGuard: async () => guard === 'works' ? ok(undefined) : err({ _tag: 'Configuration', message: 'The guard did not run.' }),
     spawn: ((_command: string, args: string[]) => {
       starts.push(args)
