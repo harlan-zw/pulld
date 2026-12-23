@@ -1,0 +1,41 @@
+name: Comment probe
+on:
+  push:
+    branches: [ci/comment-probe]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - run: npm install --no-save --ignore-scripts yaml@2.9.1
+      - name: Post twice, with other comments from the same account
+        run: |
+          for _ in $(seq 20); do number=$(gh pr list --head ci/comment-probe --state open --json number --jq ".[0].number"); [ -n "$number" ] && break; sleep 3; done
+          echo "number=$number" >> "$GITHUB_ENV"
+          say() { gh api "repos/$REPO/issues/$number/comments" -f body="$1" --jq .id; }
+          list() { gh api "repos/$REPO/issues/$number/comments" --jq '.[] | {id, by: .user.login, created_at, updated_at, start: (.body | .[0:90]), hash: (.body | @base64 | length), fixed: (.body | test("fixed"; "i"))}'; }
+          say 'A note from the same account. Leave it alone.'
+          say "> <!-- pulld:overview:pr-$number --> A quote of the marker."
+          node scripts/probe/comment.ts "$number" bug
+          echo '--- after the first review'; list
+          say 'A reply after the first review.'
+          node scripts/probe/comment.ts "$number" silent
+          echo '--- after the second review'; list
+          git status --short
+      - name: Delete the test comments
+        if: always()
+        run: |
+          gh api "repos/$REPO/issues/$number/comments" --jq '.[] | select(.user.login == "github-actions[bot]") | .id' |
+            while read -r id; do gh api -X DELETE "repos/$REPO/issues/comments/$id"; done
