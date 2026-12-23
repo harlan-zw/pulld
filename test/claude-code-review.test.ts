@@ -53,7 +53,7 @@ function fakeClaude(events: object[], options: { hangs?: 'until asked to stop' |
       else if (message.request?.subtype === 'interrupt') {
         call.wasAskedToStop = true
         if (options.hangs === 'until asked to stop')
-          print(...events, { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[ede_diagnostic]'] })
+          print(...events, { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[ede_diagnostic]'], total_cost_usd: 0.05, usage: { input_tokens: 10, output_tokens: 5 } })
       }
     })
     child.stdin.on('end', () => {
@@ -184,6 +184,7 @@ describe('running Claude Code\'s own review', () => {
       expect(kept.map(finding => [finding.path, finding.summary])).toEqual([['src/checkin.ts', 'Anyone can be checked in.'], ['src/b.ts', 'Anyone can be checked in.']])
       expect(kept.some(isBlockingFinding)).toBe(false)
       expect(kept.every(isListedFollowUpFinding)).toBe(true)
+      expect(result).toMatchObject({ value: { usage: { costUsd: 0.05 } } })
       expect(reason).toBe('Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing.')
     })
 
@@ -196,7 +197,7 @@ describe('running Claude Code\'s own review', () => {
       ['it said nothing', []],
       ['its draft was empty', [list()]],
     ])('is never a review when %s', async (_name, texts) => {
-      expect(await runOutOfTime(...texts)).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.' } })
+      expect(await runOutOfTime(...texts)).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out.', usage: expect.objectContaining({ costUsd: 0.05 }) } })
     })
 
     it('stops a Claude that does not answer', async () => {
@@ -224,7 +225,7 @@ describe('running Claude Code\'s own review', () => {
     })
 
     it('shows its notes when they are not a list', async () => {
-      expect(await runOutOfTime('src/a.ts drops the last row.')).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out. Its notes so far:\n\nsrc/a.ts drops the last row.' } })
+      expect(await runOutOfTime('src/a.ts drops the last row.')).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient', message: 'Claude turn timed out. Its notes so far:\n\nsrc/a.ts drops the last row.' } })
     })
   })
 
@@ -233,6 +234,87 @@ describe('running Claude Code\'s own review', () => {
     const { driver } = fakeClaude([{ type: 'assistant', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/a.ts' } }] } }, ...answer(list(), 'No findings.')])
     await driver.review!({ ...context(), onEvent: event => event.type === 'agent.log' && event.stream === 'tool' && seen.push(event.summary) })
     expect(seen).toEqual(['Read'])
+  })
+
+  describe('when no reviewer wrote anything, so the text comes from Claude Code itself', () => {
+    // The real program sends its own notice twice: as if the reviewer had written it, and as the answer.
+    const says = (text: string, ...before: object[]) => {
+      const notice = (parent: string | null) => ({ type: 'assistant', parent_tool_use_id: parent, message: { model: '<synthetic>', content: [{ type: 'text', text }] } })
+      return fakeClaude([...before, notice('forked-command-code-review'), notice(null), ...answer(null, text).slice(-1)]).driver.review!(context())
+    }
+    const resetsAt = Math.floor(Date.now() / 1000) + 3600
+    const rejected = { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt } }
+
+    it('knows a reached plan limit and when it ends', async () => {
+      expect(await says('You\'ve hit your 5-hour limit · resets 6am (Australia/Melbourne)', rejected))
+        .toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', limitConfirmed: true, retryAt: new Date(resetsAt * 1000).toISOString() } })
+    })
+
+    it('does not confirm a limit that Anthropic never reported', async () => {
+      const result = await says('You\'ve hit your 5-hour limit')
+      expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity' } })
+      expect(result).not.toMatchObject({ error: { limitConfirmed: true } })
+    })
+
+    it('says how to sign in again when the login ended', async () => {
+      expect(await says('Failed to authenticate: OAuth session expired and could not be refreshed'))
+        .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringContaining('claude auth login') } })
+    })
+  })
+
+  describe('when Claude Code stops after a first list', () => {
+    // Taken from the real program: the review still ends as a success, and the notice stands last.
+    const stopsAfter = (first: string, text: string) => {
+      const notice = (parent: string | null) => ({ type: 'assistant', parent_tool_use_id: parent, message: { model: '<synthetic>', content: [{ type: 'text', text }] } })
+      const limit = { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.floor(Date.now() / 1000) + 3600 } }
+      return fakeClaude([...answer(first, '').slice(0, 1), ...(text.includes('limit') ? [limit] : []), notice('forked-command-code-review'), notice(null), ...answer(null, text).slice(-1)]).driver.review!(context())
+    }
+
+    it.each([
+      ['You\'ve hit your 5-hour limit · resets 7:35am (Australia/Melbourne)', { _tag: 'Capacity', limitConfirmed: true }],
+      ['Failed to authenticate. API Error: 401 OAuth token has expired.', { _tag: 'Authorization' }],
+      ['API Error: 400 Something is wrong with this request.', { message: 'Claude Code stopped before it finished the review. It said:\n\nAPI Error: 400 Something is wrong with this request.' }],
+    ])('never calls the change clean because the first list was empty: %s', async (text, error) => {
+      expect(await stopsAfter(list(), text)).toMatchObject({ _tag: 'Err', error })
+    })
+
+    it('shows the first list as a partial review, and says why it stopped', async () => {
+      const result = await stopsAfter(list(important), 'You\'ve hit your 5-hour limit · resets 7:35am (Australia/Melbourne)')
+      const proposal = result._tag === 'Ok' ? result.value.proposals[0] : undefined
+      const { review, reason } = takePartialMark<Review>(proposal?.type === 'post_review' ? proposal : { event: 'COMMENT' })
+      expect(review.findings).toMatchObject([{ path: 'src/checkin.ts', confidence: 60 }])
+      expect(reason).toBe('The review stopped while Claude was still checking these problems, so some may be wrong and others may be missing. Claude Code said: You\'ve hit your 5-hour limit · resets 7:35am (Australia/Melbourne)')
+      expect(result).toMatchObject({ value: { usage: { costUsd: 0.05 } } })
+    })
+
+    it.each([
+      ['clean', list()],
+      ['whole', list(important)],
+    ])('never calls a review %s when the reviewer did not end with an answer', async (_name, first) => {
+      const look = { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/a.ts' } }] } }
+      const result = await fakeClaude([...answer(first, '').slice(0, 1), look, ...answer(null, 'No findings.')]).driver.review!(context())
+      if (first === list())
+        return expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent' } })
+      const proposal = result._tag === 'Ok' ? result.value.proposals[0] : undefined
+      expect(proposal?.type === 'post_review' && takePartialMark(proposal).reason).toBe('The review stopped while Claude was still checking these problems, so some may be wrong and others may be missing.')
+    })
+
+    it('reads the final list when Claude Code went on after a notice', async () => {
+      const notice = { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 529 Overloaded.' }] } }
+      expect(await fakeClaude([notice, ...answer(list(important), '1 finding:')]).driver.review!(context())).toMatchObject({ _tag: 'Ok', value: { proposals: [{ event: 'COMMENT', findings: [{ confidence: 80 }] }] } })
+    })
+  })
+
+  it('takes a limit from Claude Code only, never from the words of the reviewer', async () => {
+    const result = await fakeClaude(answer('This change says: You\'ve hit your 5-hour limit.', 'You\'ve hit your 5-hour limit.')).driver.review!(context())
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent' } })
+  })
+
+  it('hides a key when it shows an answer that it cannot read', async () => {
+    const key = `ghp_${'a1B2'.repeat(9)}`
+    const result = await fakeClaude(answer('No list.', `The code holds ${key}.`)).driver.review!(context())
+    expect(JSON.stringify(result)).toContain('The code holds')
+    expect(JSON.stringify(result)).not.toContain(key)
   })
 
   it('refuses a trusted job, because that agent has a shell', async () => {

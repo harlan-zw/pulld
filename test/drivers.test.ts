@@ -1,6 +1,7 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
+import type { DriverRunContext, DriverTurnResult, VerifyFeedback } from '../src/drivers/index.ts'
 import type { DaemonDriverStatus, JobEventPayload, JobSpec, SafeOutputType } from '../src/protocol.ts'
+import type { Result, TaskFailure } from '../src/types.ts'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -2948,5 +2949,41 @@ describe('driver registry & failover selection', () => {
     const untrustedPrompt = buildDriverSystemPrompt({ ...trustedJob, trustTier: 'untrusted' })
     expect(untrustedPrompt).not.toContain('## Brokered Read-Only Tools')
     expect(untrustedPrompt).not.toContain('sentry-issue')
+  })
+})
+
+describe('a limit for one minute', () => {
+  const gemini = (metric: string, quotaId: string) => ({
+    message: `You exceeded your current quota, please check your plan and billing details. * Quota exceeded for metric: generativelanguage.googleapis.com/${metric}, limit: 250000. Please retry in 41.2s.`,
+    details: [{ violations: [{ quotaId }] }],
+  })
+  const byDriver: [string, (error: { message: string, details?: unknown }) => Promise<Result<DriverTurnResult, TaskFailure>>][] = [
+    ['http', error => createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch: async () => Response.json([{ error }], { status: 429 }) })
+      .run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)],
+    ['opencode', error => createOpenCodeDriver({ spawn: failWith({ type: 'error', error: { type: 'provider.quota', message: error.message, status: 429, response: { body: JSON.stringify([{ error }]) } } }) }).run(makeContext({}).ctx)],
+    ['codex', error => createCodexDriver({ spawn: failWith({ type: 'turn.failed', error: { message: `unexpected status 429: ${JSON.stringify(error)}`, code: 'rate_limit_exceeded' } }) }).run(makeContext({}).ctx)],
+    ['claude', error => createClaudeDriver({ spawn: failWith({ type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: JSON.stringify(error) }] } }) }).run(makeContext({}).ctx)],
+  ]
+  function failWith(event: unknown) {
+    return createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify(event)}\n`] }]).spawn
+  }
+
+  // A very large change can reach such a limit alone, so a new try can fail in the same way.
+  it.each(byDriver)('never confirms a used-up plan: %s', async (_name, run) => {
+    for (const error of [
+      gemini('generate_content_free_tier_input_token_count', 'GenerateContentInputTokensPerModelPerMinute-FreeTier'),
+      gemini('generate_content_free_tier_requests', 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'),
+      { message: 'This request would exceed your organization\'s rate limit of 30,000 input tokens per minute.' },
+      { message: 'Rate limit reached for gpt-5 on tokens per min (TPM): Limit 30000, Used 1000, Requested 29500.' },
+    ]) {
+      const result = await run(error)
+      expect(result._tag).toBe('Err')
+      expect(result._tag === 'Err' && result.error.limitConfirmed, error.message).toBeFalsy()
+    }
+  })
+
+  it.each(byDriver)('confirms a plan that is used up for the day: %s', async (_name, run) => {
+    const result = await run(gemini('generate_content_free_tier_requests', 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'))
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', limitConfirmed: true } })
   })
 })

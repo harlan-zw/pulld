@@ -11,8 +11,8 @@ import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, readCodeReview, readUnfinishedReview, TIME_RAN_OUT } from './claude-code-review.ts'
-import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
+import { CODE_REVIEW_COMMAND, readCodeReview, readUnfinishedReview, STILL_CHECKING, TIME_RAN_OUT } from './claude-code-review.ts'
+import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -195,6 +195,8 @@ function parseLimitReset(resetsAt: unknown): string | undefined {
   return wait > 0 && wait < MAX_LIMIT_WINDOW_MS ? new Date(resetsAt * 1000).toISOString() : undefined
 }
 
+const isLimitNotice = (text: string): boolean => /(?:hit|reached) your .{0,60}limit/i.test(text) && !isMinuteLimit(text)
+
 function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retryAt?: string }): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
   if (limit)
@@ -322,10 +324,13 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let resultText: string | undefined
     let usage: Usage | undefined
     let limitReset: string | undefined
+    let limitRejected = false
     let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
     const reviewerTexts: string[] = []
+    /** Set while the last message about the review is not an answer. Holds the notice of Claude Code, such as a reached limit. */
+    let endedBy: string | undefined
     const textDeltas: string[] = []
     const errorLines: string[] = []
 
@@ -358,7 +363,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       if (parsed.type === 'rate_limit_event') {
         // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
         const info = parsed.rate_limit_info
-        limitReset = isPlainObject(info) && info.status === 'rejected' ? parseLimitReset(info.resetsAt) : undefined
+        limitRejected = isPlainObject(info) && info.status === 'rejected'
+        limitReset = limitRejected && isPlainObject(info) ? parseLimitReset(info.resetsAt) : undefined
         return
       }
 
@@ -366,7 +372,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
-          limitConfirmed = true
+          limitConfirmed = !isMinuteLimit(JSON.stringify(parsed.message.content))
           errorLines.push('Claude rate limit')
           return
         }
@@ -386,8 +392,13 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
         }
+        // Claude Code writes its own notices under this model name, also in place of the reviewer.
+        const isNotice = parsed.message.model === '<synthetic>'
+        const fromReviewer = ownReview && Boolean(parsed.parent_tool_use_id) && !isNotice
+        if (ownReview && parsed.parent_tool_use_id)
+          endedBy = isNotice ? message.join('').trim() : message.join('').trim() ? undefined : ''
         if (message.length)
-          (ownReview && parsed.parent_tool_use_id ? reviewerTexts : assistantTextParts).push(message.join(''))
+          (fromReviewer ? reviewerTexts : assistantTextParts).push(message.join(''))
         return
       }
 
@@ -568,18 +579,25 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       }
     })
 
+    /** What the reviewer listed before the review ended too early. Undefined when it listed no problem. */
+    const readUnfinished = (reason: string): Result<DriverTurnResult, TaskFailure> | undefined => {
+      const findings = readUnfinishedReview(reviewerTexts, ctx.sandbox.workspaceDir)
+      if (findings.length === 0)
+        return undefined
+      const review = { type: 'post_review' as const, prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT' as const, body: '', findings, comments: [] }
+      return ok({ finalText: '', proposals: [markPartialReview(review, reason)], ...(usage ? { usage } : {}) })
+    }
+
     if (outcome._tag === 'Unavailable')
       return err({ _tag: 'Configuration', message: outcome.message })
     if (outcome._tag === 'Stopped') {
       if (outcome.reason === 'cancelled')
         return err({ _tag: 'Permanent', message: 'Claude turn was cancelled.' })
-      const findings = readUnfinishedReview(reviewerTexts, ctx.sandbox.workspaceDir)
-      if (findings.length > 0) {
-        const review = { type: 'post_review' as const, prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT' as const, body: '', findings, comments: [] }
-        return ok({ finalText: '', proposals: [markPartialReview(review, TIME_RAN_OUT)] })
-      }
+      const unfinished = readUnfinished(TIME_RAN_OUT)
+      if (unfinished)
+        return unfinished
       const notes = toShownText(reviewerTexts.at(-1) ?? '')
-      return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes}` : ''}` })
+      return err({ _tag: 'Transient', message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes}` : ''}`, ...(usage ? { usage } : {}) })
     }
 
     if (outcome.exitCode !== 0 || isError) {
@@ -589,10 +607,23 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (ownReview) {
       const printed = resultText ?? ''
-      const answer = readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir)
+      // Claude Code calls the review a success also when a limit, an ended login or an error cut it short.
+      // The last list is then only a draft. An empty one does not mean that the change is clean.
+      const unfinished = endedBy === undefined ? undefined : readUnfinished(`The review stopped ${STILL_CHECKING}${endedBy && ` Claude Code said: ${toShownText(endedBy)}`}`)
+      if (unfinished)
+        return unfinished
+      const answer = endedBy === undefined ? readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir) : { _tag: 'Unreadable' as const }
       if (answer._tag === 'Unreadable') {
+        // The command runs apart from the main turn, so a limit or an ended login arrives here as plain text.
+        // Only Claude Code itself can have written it when it had the last word, or when its reviewer wrote nothing.
+        if (endedBy || reviewerTexts.length === 0) {
+          const limit = limitRejected && isLimitNotice(printed) ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined
+          const failure = classifyClaudeFailure(printed, usage, limit)
+          if (failure._tag === 'Err' && failure.error._tag !== 'Permanent')
+            return failure
+        }
         const text = toShownText(printed || reviewerTexts.at(-1) || 'No answer.')
-        return err({ _tag: 'Permanent', message: `Claude Code finished, but Pulldemon could not read its list of problems. Its answer:\n\n${text}`, ...(usage ? { usage } : {}) })
+        return err({ _tag: 'Permanent', message: `${endedBy === undefined ? 'Claude Code finished, but Pulldemon could not read its list of problems. Its answer:' : 'Claude Code stopped before it finished the review. It said:'}\n\n${text}`, ...(usage ? { usage } : {}) })
       }
       return ok({
         ...(sessionId !== undefined ? { sessionId } : {}),

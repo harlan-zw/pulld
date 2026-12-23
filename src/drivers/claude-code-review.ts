@@ -19,8 +19,9 @@ const KINDS = {
   pre_existing: { severity: 'medium', confidence: 60, scope: 'existing' },
 } as const satisfies Record<string, Pick<ReviewFindingProposal, 'severity' | 'confidence' | 'scope'>>
 
-/** Why a review that ran out of time is partial. */
-export const TIME_RAN_OUT = 'Time ran out while Claude was still checking these problems, so some may be wrong and others may be missing.'
+/** A part of the reason for every review that ended before Claude finished it. */
+export const STILL_CHECKING = 'while Claude was still checking these problems, so some may be wrong and others may be missing.'
+export const TIME_RAN_OUT = `Time ran out ${STILL_CHECKING}`
 
 /** Listed, but below the level that blocks. */
 const UNCHECKED_CONFIDENCE = 60
@@ -58,7 +59,7 @@ function findLists(reviewerTexts: readonly string[]): string[] {
 }
 
 /**
- * Reads the last whole list of a review that ran out of time. The reviewer had not finished checking it,
+ * Reads the last whole list of a review that ended too early. The reviewer had not finished checking it,
  * so every problem becomes a note, and the caller must mark the review as partial.
  */
 export function readUnfinishedReview(reviewerTexts: readonly string[], workspaceDir: string): ReviewFindingProposal[] {

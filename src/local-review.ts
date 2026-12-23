@@ -32,7 +32,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
-import { TIME_RAN_OUT } from './drivers/claude-code-review.ts'
+import { STILL_CHECKING } from './drivers/claude-code-review.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { withExplicitGitFolders } from './git-folders.ts'
@@ -2239,9 +2239,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
       if (securityPassDecision._tag === 'Run') {
-        // A first turn that ran out of time is partial already. A second one would only cost more time.
-        const ranOutOfTime = unreadReasons.some(reason => reason.includes(TIME_RAN_OUT))
-        if (options.dedicatedSecurityPass === false || ranOutOfTime) {
+        // A first turn that ended too early is partial already. A second one would meet the same limit.
+        const endedEarly = unreadReasons.some(reason => reason.includes(STILL_CHECKING))
+        if (options.dedicatedSecurityPass === false || endedEarly) {
           securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
         }
         else {
