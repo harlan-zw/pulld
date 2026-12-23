@@ -36,9 +36,10 @@ for (const event of ${JSON.stringify(events)})
   await chmod(file, 0o755)
 }
 
-async function run(driver: AgentDriver, trustTier: TrustTier, model: string | undefined = 'openai/gpt-5.5'): Promise<{ start: Start, body: string | undefined }> {
+/** `trustTier` is for the agent. The daemon sets it lower than the trust in the job for a review. */
+async function run(driver: AgentDriver, trustTier: TrustTier, model: string | undefined = 'openai/gpt-5.5', jobTier = trustTier): Promise<{ start: Start, body: string | undefined }> {
   const ctx: DriverRunContext = {
-    job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), issueNumber: 1 }, trigger: 'issue_opened', trustTier, backend: 'auto', prompt: 'Triage.', allowedOutputs: ['comment'], limits: { timeoutSec: 20 } },
+    job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), issueNumber: 1 }, trigger: 'issue_opened', trustTier: jobTier, backend: 'auto', prompt: 'Triage.', allowedOutputs: ['comment'], limits: { timeoutSec: 20 } },
     trustTier,
     round: 1,
     ...(model ? { model } : {}),
@@ -132,6 +133,21 @@ it('gives OpenCode only our settings, and lets it read only the project', async 
     [sandbox.workspaceDir, 'allow'],
     [`${sandbox.workspaceDir}/*`, 'allow'],
   ])
+})
+
+it('lets OpenCode read the skills of the operator when it reviews a trusted change', async () => {
+  await install('opencode', 'Fine.')
+  const { start } = await run(createOpenCodeDriver({ binary: join(root, 'bin/opencode') }), 'untrusted', undefined, 'trusted')
+  const { permission } = JSON.parse(start.env.OPENCODE_CONFIG_CONTENT!) as { permission: Record<string, unknown> }
+  const skills = join(sandbox.agentConfigDir, 'skills')
+  expect(Object.keys(permission).filter(tool => permission[tool] === 'allow')).toEqual(['read', 'glob', 'grep'])
+  expect(permission.external_directory).toEqual({
+    '*': 'deny',
+    [sandbox.workspaceDir]: 'allow',
+    [`${sandbox.workspaceDir}/*`]: 'allow',
+    [skills]: 'allow',
+    [`${skills}/*`]: 'allow',
+  })
 })
 
 it('gives OpenCode a home folder of its own, and keeps the login', async () => {

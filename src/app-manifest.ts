@@ -13,8 +13,9 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
-import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { alwaysHasShell } from './sandbox.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_APP_NAME_CHARS = 34
@@ -863,10 +864,10 @@ export function filterVisibleDriverStatuses(
   return statuses.filter(driver => driver.kind !== 'agy' || driver.ready || showAgy)
 }
 
-function defaultCheckSandbox(platform: NodeJS.Platform): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
-  const sandbox = detectLocalSandbox({ platform })
+function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
+  const sandbox = detectLocalSandbox({ platform, env })
   if (sandbox._tag === 'Err')
-    return { status: 'fail', ...sandbox.error }
+    return { status: 'fail', detail: sandbox.error.detail, remedy: sandbox.error.remedy }
   const name = sandbox.value === 'seatbelt' ? 'macOS Seatbelt (sandbox-exec)' : 'Bubblewrap (bwrap)'
   return { status: 'pass', detail: `${name} is ready.` }
 }
@@ -931,7 +932,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     })
   }
 
-  const sandboxResult = options.checkSandbox?.() ?? defaultCheckSandbox(platform)
+  const sandboxResult = options.checkSandbox?.() ?? defaultCheckSandbox(platform, env)
   const profilePath = options.profilePath ?? localProfilePath(env)
   const profile = await loadDaemonProfile(profilePath)
   let visibleDrivers: DaemonDriverStatus[] = []
@@ -949,6 +950,8 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       env,
       profile: profile.value,
       sandboxed: true,
+      access: ownEditsAccess(env, platform),
+      platform,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
@@ -959,7 +962,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       label: 'Agent providers',
       ...(selection._tag === 'Ok'
         ? { status: 'pass', detail: `Local review will use ${selection.value.id}.` }
-        : { status: 'fail', ...selection.error }),
+        : { status: 'fail', detail: selection.error.detail, remedy: selection.error.remedy }),
     })
   }
 
@@ -1075,6 +1078,8 @@ export function formatDoctorReport(report: DoctorReport): string {
     for (const driver of report.drivers) {
       const state = driver.ready ? 'ready' : 'unavailable'
       lines.push(`  ${driver.kind.padEnd(9)}  ${state.padEnd(7)}  ${driver.detail ?? ''}`.trimEnd())
+      if (driver.ready && alwaysHasShell(driver.kind))
+        lines.push(`${' '.repeat(22)}The background service does not use it for reviews, because it always has a shell.`)
     }
   }
   return `${lines.join('\n')}\n`

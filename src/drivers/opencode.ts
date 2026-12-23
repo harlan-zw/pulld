@@ -208,7 +208,7 @@ function mergeUsage(prev: Usage | undefined, next: Usage): Usage {
   }
 }
 
-function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
+function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean, ownSettings: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
   if (limitConfirmed)
     return err({ _tag: 'Capacity', message: 'OpenCode reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
@@ -221,7 +221,7 @@ function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, l
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
     return err({ _tag: 'Transient', message: 'OpenCode could not complete the request. Retry the run.', ...withUsage })
   if (/unknown (?:option|flag|model)|invalid (?:option|flag|model|argument)|unrecognized option|model.*(?:unavailable|not found|not exist)/i.test(diagnostic))
-    return err({ _tag: 'Configuration', message: 'OpenCode rejected its configuration. Check the CLI version and model.', ...withUsage })
+    return err({ _tag: 'Configuration', message: `OpenCode rejected its configuration. Check the CLI version and model.${ownSettings ? '' : ' This job does not read your opencode.json, so name a provider that OpenCode knows by itself, such as openai.'}`, ...withUsage })
   return err({ _tag: 'Permanent', message: diagnostic.trim() || 'OpenCode failed to complete the turn.', ...withUsage })
 }
 
@@ -531,7 +531,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed)
+      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed, seesOwnSettings(ctx))
     }
 
     const finalText = relativeToProject(ctx, textChunks.join('\n').trim())

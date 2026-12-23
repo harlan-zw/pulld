@@ -25,7 +25,8 @@ If the user requests a preview only, skip the CLI.
 
 ## Run Pulldemon
 
-Use Node.js 24+ and Bubblewrap on Linux or Seatbelt on macOS.
+Use Node.js 24+ and Bubblewrap on Linux.
+On a Mac, skip the CLI and offer a chat preview. Reviews do not work there yet, even when `doctor` reports a ready sandbox.
 Check readiness with `npx pulldemon doctor --json`.
 Inspect the `node`, `drivers` and `sandbox` checks. A local review needs no relay.
 
