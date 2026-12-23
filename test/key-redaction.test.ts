@@ -43,6 +43,8 @@ const forms: Record<string, (key: string) => string> = {
   'a web page that writes a plus as a code': key => key.replaceAll('+', '&#43;').replaceAll('/', '&#x2F;'),
   'a form that was sent': key => key.replaceAll('+', '%2B').replaceAll('/', '%2F').replaceAll('=', '%3D'),
   'letters that nobody can see': key => key.split('\n').map(line => line.startsWith('-') ? line : line.replace(/.{10}/g, '$&\u200B')).join('\n'),
+  'lines that end with a sign': key => key.trimEnd().split('\n').map(line => `${line}$`).join('\n'),
+  'one line with semicolons': key => key.trimEnd().replaceAll('\n', ';'),
   'narrow lines': key => key.replace(/(?<=-----\n)[^:]+?(?=\n-----END)/, body => wrap(body.replaceAll('\n', ''), 20)),
   'a log with a lot of text before each line': eachLine(number => `Build and deploy the website\tPrint the configuration of the deployment\t2026-12-24T05:19:${String(number % 60).padStart(2, '0')}.1234567Z `),
   'one line with spaces': key => key.trimEnd().replaceAll('\n', ' '),
@@ -107,6 +109,15 @@ describe('a private key', () => {
   it('is hidden in the answer of a tool, also when the end is cut off', () => {
     expect(scrubToolText(`log\n${keys.RSA!.slice(0, 300)}`)).toBe(`log\n${MARK}`)
   })
+})
+
+it('hides the first line of a key when the rest is only three dots', () => {
+  for (const [kind, key] of Object.entries(keys)) {
+    const lines = key.trimEnd().split('\n')
+    const first = lines.findIndex((line, index) => index > 0 && line && !line.includes(':'))
+    const text = [...lines.slice(0, first), `${lines[first]}...`, lines.at(-1)].join('\n')
+    expect(redactSecrets(text), kind).not.toContain(lines[first]!.slice(0, 40))
+  }
 })
 
 describe('text that is no key', () => {

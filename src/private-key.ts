@@ -5,7 +5,7 @@ const MARKER = /-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/g
 const BACKSLASHES = String.raw`\\{1,64}`
 // Start only at the first backslash, so a long row of them is read once.
 const ESCAPE = String.raw`(?<!\\)${BACKSLASHES}`
-const INVISIBLE = String.raw`\u00AD\u200B-\u200D\u2060\uFEFF`
+const INVISIBLE = String.raw`\u00AD\u200B-\u200F\u2060\uFEFF`
 /** One letter of a key that a program wrote in another way. */
 const REWRITTEN = String.raw`${ESCAPE}(?:\/|u00(?:2b|2f|3d))|&(?:#(?:43|47|61|x2b|x2f|x3d)|plus|sol|equals);|%(?:2b|2f|3d)|=3d`
 const WORD_OR_LINE_END = new RegExp(String.raw`${ESCAPE}[nrt]|((?:[a-z0-9+/${INVISIBLE}]|${REWRITTEN})+={0,2})`, 'gi')
@@ -57,9 +57,12 @@ function findKeyLines(body: string, hasEnd: boolean): [start: number, end: numbe
       break
     const rest = body.slice(end, end + 200)
     const word = piece[1].replace(INVISIBLE_LETTER, '').replace(REWRITTEN_LETTER, '+')
-    const isFullLine = !GOES_ON.test(rest) && (looksRandom(word) || (width === undefined
+    // A name can look random too. But the start of a key, or a line as long as the one before it, is no name, whatever follows it.
+    const isKeyLine = width === undefined
       ? KEY_START.test(word) || (word.length >= 16 && AFTER_HEADERS.test(gap))
-      : word.length >= 16 && word.length === width))
+      : word.length >= 16 && word.length === width
+    // Names of 56 letters and more go on with a dot, as in a path. A key line can end with `$` or `;`.
+    const isFullLine = isKeyLine || (looksRandom(word) && (!GOES_ON.test(rest) || (word.length >= 56 && /^[$;:@]/.test(rest))))
     // The last line of a key is shorter. When it stands alone, only one line can be it, so a list of words after a key stays.
     const standsAlone = !hasShortLine && gap.length < MAX_GAP_CHARS && LINE_END.test(gap) && BETWEEN_LINES.test(gap) && ENDS_LINE.test(rest)
     const isLastLine = !isFullLine && width !== undefined && (
