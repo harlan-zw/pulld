@@ -146,6 +146,8 @@ export interface CliDeps {
   serviceFs?: ServiceFs
   /** The file of Pulldemon that a background service starts. */
   pulldBin?: string
+  /** The path that the person started. */
+  startedFrom?: string
   wait?: (ms: number) => Promise<unknown>
   prompt?: RelayDeployPromptFn
   now?: () => number
@@ -636,6 +638,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           withCatchup: parsedService.value.withCatchup,
           fromSource: parsedService.value.fromSource,
           cwd,
+          ...(deps.startedFrom ? { startedFrom: deps.startedFrom } : {}),
           dryRun: parsedService.value.dryRun,
           force: parsedService.value.force,
         })
@@ -667,14 +670,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
 
       case 'status': {
-        const res = await getDaemonServiceStatus(serviceDeps)
+        const res = await getDaemonServiceStatus({ ...serviceDeps, cwd })
         if (res._tag === 'Err')
           return emitError(res.error, parsedService.value.json)
         if (parsedService.value.json) {
           stdout(`${JSON.stringify(res.value)}\n`)
         }
         else {
-          stdout(`Manager: ${res.value.manager}\nInstalled: ${res.value.installed ? 'yes' : 'no'} (${res.value.unitPath})\nActive: ${res.value.active ? 'yes' : 'no'}\nCatch-up timer: ${res.value.catchupInstalled ? 'installed' : 'not installed'}\nDetail: ${res.value.detail}\n`)
+          stdout(`Manager: ${res.value.manager}\nInstalled: ${res.value.installed ? 'yes' : 'no'} (${res.value.unitPath})\nActive: ${res.value.active ? 'yes' : 'no'}\nCatch-up timer: ${res.value.catchupInstalled ? 'installed' : 'not installed'}\nDetail: ${res.value.detail}\n${res.value.problem ? `\n${res.value.problem}\n` : ''}`)
         }
         return res.value.active ? 0 : 1
       }
@@ -682,6 +685,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       case 'restart': {
         const res = await restartDaemonService({
           ...serviceDeps,
+          cwd,
           dryRun: parsedService.value.dryRun,
         })
         if (res._tag === 'Err')
@@ -690,6 +694,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           stdout(`${JSON.stringify(res.value)}\n`)
         else
           stdout(`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}\n`)
+        if (res.value.problem)
+          stderr(`${res.value.problem}\n`)
         return 0
       }
 
@@ -752,6 +758,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     const copyRes = await checkServiceCopy(serviceDeps)
     if (copyRes._tag === 'Err')
       return emitError(copyRes.error, parsedMonitors.value.json)
+    if (copyRes.value.warning)
+      stderr(`${copyRes.value.warning}\n`)
     const res = await runMonitorsCatchup({
       ...(parsedMonitors.value.repos.length > 0 ? { repos: parsedMonitors.value.repos } : {}),
       ...(parsedMonitors.value.workflow ? { workflow: parsedMonitors.value.workflow } : {}),
@@ -1312,6 +1320,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         await (deps.wait ?? wait)(REFUSED_START_WAIT_MS)
         return code
       }
+      if (copyRes.value.warning)
+        stderr(`${copyRes.value.warning}\n`)
       const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
       const profileRes = await loadDaemonProfile(profilePath)
       if (profileRes._tag === 'Err')
@@ -2123,6 +2133,7 @@ export async function runCliMain(argv: readonly string[] = process.argv.slice(2)
     }
     process.exitCode = await runCli(start.value.args, {
       env: start.value.env,
+      ...(process.argv[1] ? { startedFrom: process.argv[1] } : {}),
       stdout: (text) => {
         answered = true
         process.stdout.write(text)

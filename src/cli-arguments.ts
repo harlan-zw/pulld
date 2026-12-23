@@ -1526,6 +1526,9 @@ Usage:
   pulld service restart [--dry-run] [--json]
   pulld service logs [--lines N] [--json]
   pulld service uninstall [--dry-run] [--json]
+
+Options:
+  --from-source                   Run the service from your own clone of Pulldemon. Every branch that you check out there becomes the service.
 `
 
 export const RELAY_HELP_TEXT = `pulld relay: Deploy a self-hosted Pulld relay Worker to your own Cloudflare account
