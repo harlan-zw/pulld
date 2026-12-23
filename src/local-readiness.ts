@@ -134,7 +134,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const problem = statuses.find(driver => driver.kind === requested)?.detail
   const { planLogin, apiKey } = options.access
   const detail = requested === 'auto'
-    ? planLogin._tag === 'Refused' ? planLogin.reason : 'No configured agent provider is ready for a local review.'
+    ? planLogin._tag === 'Refused' && !alternative ? planLogin.reason : 'No configured agent provider is ready for a local review.'
     : `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
   const remedy = alternative
     ? `Run "pulld review --driver ${alternative.kind}" or update your profile.`

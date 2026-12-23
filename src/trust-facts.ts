@@ -30,13 +30,14 @@ export async function readLocalChange(read: ReadCommand, headSpec: string): Prom
   const remote = await read('git', ['config', '--get', `branch.${branch}.remote`])
   const mergeRef = await read('git', ['config', '--get', `branch.${branch}.merge`])
   // `git fetch origin pull/12/head:name` leaves no branch settings. Only this log remembers it.
+  // Other log lines quote commit messages, so read only the ones where Git itself names a source.
   const log = await read('git', ['reflog', 'show', '--format=%gs', `refs/heads/${branch}`]) ?? ''
   return {
     _tag: 'LocalChange',
     branch,
     ...(remote ? { remote } : {}),
     ...(mergeRef ? { mergeRef } : {}),
-    fetchedFromPullRequest: /\bpull\/\d+\/(?:head|merge)\b|\bFETCH_HEAD\b/.test(log),
+    fetchedFromPullRequest: /^(?:fetch|pull|merge|branch: Created from|reset: moving to) .*(?:\bpull\/\d+\/(?:head|merge)\b|\bFETCH_HEAD\b)/m.test(log),
   }
 }
 
