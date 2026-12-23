@@ -192,7 +192,6 @@ import {
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
-  extractStatusHeadline,
   findingFingerprint,
   formatDismissedMarker,
   formatReviewFooter,
