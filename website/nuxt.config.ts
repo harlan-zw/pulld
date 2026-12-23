@@ -45,12 +45,10 @@ export default defineNuxtConfig({
           content: 'See a real finding and fix. Try a review in your terminal before connecting GitHub.',
         },
         { property: 'og:type', content: 'website' },
-        { property: 'og:url', content: 'https://pulld.dev/' },
         { property: 'og:image', content: 'https://pulld.dev/brand/github-social-preview.jpg' },
       ],
       link: [
         { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
-        { rel: 'canonical', href: 'https://pulld.dev/' },
       ],
     },
   },
