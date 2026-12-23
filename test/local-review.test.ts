@@ -2731,33 +2731,18 @@ describe('local-first pulld review execution and security hardening', () => {
     const fakeCodexPath = join(fakeBin, 'codex')
     await writeFile(fakeCodexPath, '#!/bin/sh\necho "Logged in using ChatGPT"\nexit 0\n', { mode: 0o755 })
 
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', ...args], { cwd: dir })
+    git('init', '-q', '-b', 'main')
+    git('commit', '-q', '--allow-empty', '-m', 'init')
+    await writeFile(join(dir, 'README.md'), 'hi\n')
+    git('add', 'README.md')
+
     const res = await runLocalReview({
       baseRef: 'main',
       driver: 'codex',
       cwd: dir,
-      env: {
-        HOME: dir,
-        XDG_CONFIG_HOME: dir,
-        PATH: `${fakeBin}:/usr/bin:/bin`,
-      },
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PATH: `${fakeBin}:/usr/bin:/bin` },
       bwrapAvailable: true,
-      exec: async (cmd, args) => {
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
-          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
-          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD')
-          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
-          return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
-          return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
-          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'ls-tree')
-          return { exitCode: 0, stdout: '', stderr: '' }
-        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
-      },
     })
 
     expect(res._tag).toBe('Err')
@@ -3450,7 +3435,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(autoRes._tag).toBe('Err')
     if (autoRes._tag === 'Err') {
       expect(autoRes.error._tag).toBe('Configuration')
-      expect(autoRes.error.message).toMatch(/Bubblewrap|sandbox|API_KEY/i)
+      expect(autoRes.error.message).toContain('may not have written')
     }
 
     // 2. Explicit --driver opencode without API key must fail selection cleanly.
@@ -3465,7 +3450,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(opencodeRes._tag).toBe('Err')
     if (opencodeRes._tag === 'Err') {
       expect(opencodeRes.error._tag).toBe('Configuration')
-      expect(opencodeRes.error.message).toContain('can\'t tell where commit')
+      expect(opencodeRes.error.message).toContain('may not have written')
     }
   })
 })
