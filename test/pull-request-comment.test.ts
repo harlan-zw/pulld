@@ -264,6 +264,8 @@ describe('review --pr --post', () => {
       expect(posted!.body).toContain('Part of the answer was lost, so run the review again. One finding could not be read: "The limit is still wrong".')
       expect(posted!.body).not.toMatch(/\bfixed\b/i)
       expect(readReviewResult(posted!.body)?.problems).toMatchObject([{ id, state: 'open' }])
+      // A later review of only the new lines must not build on this one.
+      expect(readReviewResult(posted!.body)?.full).toBeUndefined()
       expect(code).toBe(1)
     })
 
