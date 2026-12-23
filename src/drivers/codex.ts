@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -152,7 +152,7 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
 /** Reads only the error that Codex reports for the turn. A request that is too large fails again after any wait. */
 function isCodexLimit(message: string, code: unknown): boolean {
   return /^You(?:['’]ve)? (?:hit|reached) your\b/.test(message)
-    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !/too large/i.test(message))
+    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !isMinuteLimit(message))
 }
 
 function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
