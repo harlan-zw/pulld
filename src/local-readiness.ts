@@ -7,6 +7,7 @@ import type { Result } from './types.ts'
 import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { CODEX_SIGNED_OUT } from './drivers/codex.ts'
 import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
@@ -109,7 +110,7 @@ function hasLoopbackEndpoint(env: NodeJS.ProcessEnv): boolean {
 }
 
 /** What an agent provider spends when it runs. A CLI with no key falls back to the person's own login. */
-function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv): ProviderCredential {
+export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv): ProviderCredential {
   const hasKey = (...names: string[]): boolean => names.some(name => env[name]?.trim())
   switch (kind) {
     case 'http':
@@ -132,13 +133,13 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
   if (sandboxed && credential === 'planLogin') {
     if (kind === 'opencode')
       return `Sandboxed OpenCode requires ${OPENCODE_KEYS.slice(0, -1).join(', ')}, or ${OPENCODE_KEYS.at(-1)}.`
-    // Codex checks its own sandbox requirements in its probe.
-    if (kind === 'codex')
-      return
   }
   const decision = access[credential]
   if (decision._tag === 'Refused')
     return decision.reason
+  // Codex keeps the login outside our sandbox. Its probe tests the sandbox for its commands.
+  if (kind === 'codex' && credential === 'planLogin' && !findProgram('codex', env.PATH))
+    return 'Codex is not installed.'
   if (sandboxed && kind === 'agy')
     return 'The local review sandbox cannot use Antigravity host logins.'
   if (sandboxed && kind === 'claude') {
@@ -150,7 +151,9 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
-  return createDefaultDrivers(options).map((driver) => {
+  // A provider that the access rules refuse never gets as far as its login.
+  const codexPlanLogin = options.access.planLogin._tag === 'Allowed' && providerCredential('codex', options.env) === 'planLogin'
+  return createDefaultDrivers({ ...options, codexPlanLogin }).map((driver) => {
     const detail = providerRequirement(driver.id, options)
     if (!detail)
       return driver
@@ -161,10 +164,17 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   })
 }
 
-function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string): string {
+function otherWays({ planLogin, apiKey }: ProviderAccess, reviewCommand: string, codexInstalled: boolean): string {
   return [
     ...(planLogin._tag === 'Allowed'
-      ? ['Use one of these:', '', '  Your Claude plan', '    Install Claude Code from https://claude.com/claude-code. Then run:', '    claude auth login']
+      ? [
+          'Use one of these:',
+          '',
+          '  Your Claude plan',
+          '    Install Claude Code from https://claude.com/claude-code. Then run:',
+          '    claude auth login',
+          ...(codexInstalled ? [] : ['', '  Your ChatGPT plan', '    Install Codex from https://learn.chatgpt.com/docs/codex/cli. Then run:', '    codex login']),
+        ]
       : ['Use one of these instead:']),
     '',
     '  A model on this machine',
@@ -200,11 +210,14 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
     return { detail, remedy: `Run ${command}.`, next: runThis(command) }
   }
 
+  if ((requested === 'auto' || requested === 'codex') && statuses.some(driver => driver.detail === CODEX_SIGNED_OUT))
+    return { detail: CODEX_SIGNED_OUT, remedy: 'Run codex login.', next: runThis('codex login') }
+
   const { planLogin, apiKey } = access
   return {
     detail: requested !== 'auto' ? unavailable : planLogin._tag === 'Refused' ? planLogin.reason : 'No AI provider is set up.',
     remedy: `${apiKey._tag === 'Refused' ? `${apiKey.reason} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
-    next: otherWays(access, reviewCommand),
+    next: otherWays(access, reviewCommand, findProgram('codex', env.PATH) !== undefined),
   }
 }
 

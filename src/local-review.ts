@@ -37,7 +37,7 @@ import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview } from './local-readiness.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential } from './local-readiness.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -2075,10 +2075,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Authorization' && loginFile) {
+      const ownLogin = loginFile
+        ? { name: 'Claude', command: 'claude auth login' }
+        : selectedDriver.id === 'codex' && providerCredential('codex', env) === 'planLogin'
+          ? { name: 'Codex', command: 'codex login' }
+          : undefined
+      if (turnResult.error._tag === 'Authorization' && ownLogin) {
         return err({
           _tag: 'Authorization',
-          message: 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
+          message: `The review stopped. ${ownLogin.name} did not accept your login.\n\nRun this, then try again:\n  ${ownLogin.command}\n\nNo files changed.`,
         })
       }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {

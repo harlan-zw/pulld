@@ -34,6 +34,17 @@ Pulldemon finds Claude Code from its own installer, npm, nvm or fnm.
 Only the login file enters the sandbox, and the reviewer's tools cannot read it.
 Read [how Pulldemon handles your login](../../COMPLIANCE.md#your-own-claude-login-in-a-local-review) before you use it.
 
+You can use your ChatGPT login instead. Install Codex, then sign in.
+
+```bash
+codex login
+npx pulldemon review --driver codex
+```
+
+The review counts toward the limits of your ChatGPT plan. One review runs at a time.
+The login stays with Codex. The commands that Codex runs cannot read it or use the network.
+Read [how Pulldemon uses your ChatGPT login](../../COMPLIANCE.md#your-own-chatgpt-login-in-a-local-review) before you use it.
+
 For a local model, start Ollama and use the name of an installed model.
 
 ```bash
@@ -41,8 +52,8 @@ export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
 export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
-For sandboxed Codex or OpenCode, install the CLI and set a local provider key such as `OPENAI_API_KEY`.
-Their CLI logins alone won't work yet. On a Mac, a Claude login won't work yet either.
+For OpenCode, install the CLI and set a local provider key such as `OPENAI_API_KEY`. Its login alone won't work yet.
+On a Mac, your Claude or ChatGPT login won't work yet.
 
 For Codex, `CODEX_API_KEY` takes precedence over `OPENAI_API_KEY`.
 `doctor` checks the CLI and local configuration. The first review checks provider access.
