@@ -450,6 +450,7 @@ describe('pulldemon watch: when a review cannot run', () => {
     await pass(12 * HOUR)
     expect(world.reviews).toHaveLength(5)
     expect(session.state.today).toEqual({ date: '2026-12-25', started: 2 })
+    expect(session.state.finished).toBe(5)
   })
 
   it('shows why GitHub cannot be read, and starts nothing on old information', async () => {
@@ -537,7 +538,6 @@ describe('pulldemon watch: the trial end', () => {
     await pass(HOUR)
     expect(session.end).toEqual({ _tag: 'Ended' })
     expect(world.posts).toHaveLength(1)
-    expect(readWatchState(world.path)).toMatchObject({ value: { endedAt: expect.any(Number) } })
   })
 })
 

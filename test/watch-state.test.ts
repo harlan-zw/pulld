@@ -46,10 +46,11 @@ describe('the saved state of pulldemon watch', () => {
     state.pullRequests.push({ ...reviewed, repository: REPO, number: 1 }, { ...reviewed, repository: 'acme/old', number: 2 })
     state.pause = { kind: 'limit', reason: 'limit', until: START + HOUR }
     state.today.started = 4
+    state.finished = 31
     writeWatchState(join(dir, 'deep', 'watch.json'), state)
     const saved = readWatchState(join(dir, 'deep', 'watch.json'))
     const resumed = resumeWatchState(saved._tag === 'Ok' ? saved.value! : state, [REPO, 'acme/new'], 5, START + MINUTE)
-    expect(resumed).toMatchObject({ dailyLimit: 5, today: { started: 4 }, pause: { until: START + HOUR }, pullRequests: [{ number: 1, progress: { _tag: 'Reviewed' } }] })
+    expect(resumed).toMatchObject({ dailyLimit: 5, finished: 31, today: { started: 4 }, pause: { until: START + HOUR }, pullRequests: [{ number: 1, progress: { _tag: 'Reviewed' } }] })
     expect(resumed.repositories.map(repository => repository.name)).toEqual([REPO, 'acme/new'])
   })
 
