@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
-import { readReviewResult } from '../src/review-format.ts'
+import { findingFingerprint, readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
@@ -65,9 +65,9 @@ async function readFiles(turn: DriverRunContext) {
 /** Reviews with a stand-in for Claude Code. `found` is the answer of its own review, `check` the answer to our questions. */
 async function review(found: ReviewFindingProposal[], options: Partial<LocalReviewOptions> & { check?: AgentDriver['run'], own?: false } = {}) {
   const { check = readFiles, own, ...rest } = options
-  const turns: { kind: 'own review' | 'our prompt', model: string | undefined, prompt: string, system: string, ids: string[] }[] = []
+  const turns: { kind: 'own review' | 'our prompt', model: string | undefined, prompt: string, system: string, ids: string[], found: unknown }[] = []
   const turn = (kind: (typeof turns)[number]['kind'], run: AgentDriver['run']): AgentDriver['run'] => async (context) => {
-    turns.push({ kind, model: context.model, prompt: context.userPrompt, system: context.systemPrompt, ids: (await questions(context)).priorFindings?.map(({ fingerprint }) => fingerprint) ?? [] })
+    turns.push({ kind, model: context.model, prompt: context.userPrompt, system: context.systemPrompt, ids: (await questions(context)).priorFindings?.map(({ fingerprint }) => fingerprint) ?? [], found: await readFile(join(context.sandbox.workspaceDir, '.pulld-new-findings.json'), 'utf8').then(JSON.parse, () => undefined) })
     return run(context)
   }
   const result = await runLocalReview({
@@ -162,6 +162,36 @@ describe('earlier problems after Claude Code\'s own review', () => {
     expect(result.warnings?.join(' ')).toContain(message)
     // The next review asks again.
     expect((await review([])).comment).toMatch(/Fixed at /)
+  })
+
+  describe('when its own review finds an open problem again in other words', () => {
+    // A real run did this on every push, because its own review never sees the earlier words.
+    const reworded = { ...retry, summary: 'A failing call is repeated for ever.', proof: 'The loop has no limit.', line: 3 }
+    const sameAs = (finding: ReviewFindingProposal, answer: 'still there' | 'gone' = 'still there'): AgentDriver['run'] => async turn => answerWith({
+      priorChecks: (await questions(turn)).priorFindings!.map(({ fingerprint, path }) => ({ id: fingerprint, answer: path === reworded.path ? answer : 'gone' as const, line: 3, sameAs: findingFingerprint({ ...finding, summary: finding.summary }).slice(0, 8) })),
+    })
+
+    it('shows it once, with its first id and the new words', async () => {
+      const first = await review([limit, retry])
+      await fixOneOfTwo()
+      const { comment, problems, turns } = await review([reworded], { check: sameAs(reworded) })
+      expect(comment).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(comment).toContain('**A failing call is repeated for ever.**')
+      expect(comment).toMatch(/Fixed at /)
+      expect(problems?.find(problem => problem.path === retry.path)?.id).toBe(first.problems?.find(problem => problem.path === retry.path)?.id)
+      expect(turns[1]!.found).toMatchObject([{ id: expect.stringMatching(/^[a-f\d]{8}$/), path: retry.path, summary: expect.stringContaining('A failing call') }])
+    })
+
+    it.each<[string, ReviewFindingProposal, AgentDriver['run']]>([
+      ['the other finding is in another file', { ...reworded, path: 'src/upload.ts' }, sameAs({ ...reworded, path: 'src/upload.ts' })],
+      ['the reviewer names a finding that does not exist', reworded, sameAs({ ...reworded, summary: 'Something else' })],
+      ['the reviewer says that the old one is gone', { ...reworded, line: 30 }, sameAs({ ...reworded, line: 30 }, 'gone')],
+    ])('keeps both apart when %s', async (_name, finding, check) => {
+      await review([retry])
+      await fixOneOfTwo()
+      const { problems } = await review([finding], { check })
+      expect(problems).toHaveLength(2)
+    })
   })
 
   it('shows no proof line that the file does not have', async () => {

@@ -87,6 +87,16 @@ export function settleProblems(input: {
       unknown.push(finding)
     return { ...withFirstRating(finding, problem), id: problem?.id ?? findingFingerprint(finding) }
   })
+  // Only the reviewer can say that a new finding is an old problem in other words. Then it shows once, with its first id.
+  for (const problem of left) {
+    const { answer, sameAs } = readAnswer(problem, input.checks, input.before) ?? {}
+    const twin = answer === 'still there' && sameAs ? open.findIndex((finding, index) => unknown.includes(input.raised[index]!) && finding.path === problem.path && finding.id.startsWith(sameAs)) : -1
+    if (twin < 0)
+      continue
+    unknown.splice(unknown.indexOf(input.raised[twin]!), 1)
+    open[twin] = { ...withFirstRating(open[twin]!, problem), id: problem.id }
+    left.delete(problem)
+  }
   const closed: StoredProblem[] = []
   for (const problem of left) {
     if (problem.state === 'fixed') {

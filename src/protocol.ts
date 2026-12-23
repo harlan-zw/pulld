@@ -179,6 +179,8 @@ export interface PriorCheck {
   id: string
   answer: 'gone' | 'still there' | 'cannot tell'
   line?: number
+  /** The new finding that says the same in other words, when the reviewer saw both. */
+  sameAs?: string
 }
 
 /** The same question about a thread that another reviewer or a person opened. */
@@ -633,7 +635,12 @@ function parsePriorCheck(raw: unknown): PriorCheck | undefined {
     return
   if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
     return
-  return { id: raw.id.toLowerCase(), answer: raw.answer, ...(isPositiveInt(raw.line) ? { line: raw.line } : {}) }
+  return {
+    id: raw.id.toLowerCase(),
+    answer: raw.answer,
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+    ...(typeof raw.sameAs === 'string' && /^[a-f\d]{8,64}$/i.test(raw.sameAs) ? { sameAs: raw.sameAs.toLowerCase() } : {}),
+  }
 }
 
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {

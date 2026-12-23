@@ -40,7 +40,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, hasBlockingReviewOutcome } from './action/router.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { reportChecks } from './core/checks.ts'
-import { confirmLines, EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt } from './core/earlier-check.ts'
+import { confirmLines, EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt, NEW_FINDINGS_FILE, newFindingsContext, SHORT_ID_CHARS } from './core/earlier-check.ts'
 import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
 import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
@@ -100,8 +100,6 @@ const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
-/** A small model mistypes ids of 64 characters. Twins with the same start get no answer. */
-const SHORT_ID_CHARS = 8
 const MAX_CI_API_PAGES = 10
 const CI_API_PAGE_SIZE = 100
 const GITHUB_COMPARE_MAX_FILES = 300
@@ -2175,7 +2173,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ? selectedDriver.review
     : undefined
 
-  const runPass = async (job: JobSpec, round: number, turn: Partial<Pick<DriverRunContext, 'model' | 'systemPrompt'>> = {}): Promise<Result<ReviewTurn>> => {
+  const runPass = async (job: JobSpec, round: number, { files = {}, ...turn }: Partial<Pick<DriverRunContext, 'model' | 'systemPrompt'>> & { files?: Record<string, string> } = {}): Promise<Result<ReviewTurn>> => {
     const freshContext = async (): Promise<Result<DriverRunContext>> => {
       if (signal?.aborted)
         return stopped
@@ -2190,6 +2188,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         return prepared
       sandboxes.push(prepared.value)
       await stripSensitiveCredentialFilesFromDir(prepared.value.workspaceDir)
+      for (const [name, text] of Object.entries(files))
+        await writeFile(join(prepared.value.workspaceDir, name), text, 'utf8')
       if (!prepared.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
         return err({
           _tag: 'Configuration',
@@ -2284,7 +2284,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
     let answer = ownReview ? undefined : scrubbedProposal
-    const questions = { prNumber: driverPrNumber, own: toCheck.length > 0, others: Boolean(others?.threads.length) }
+    const found = sanitizeFindings(scrubbedProposal.findings ?? [])
+    const questions = { prNumber: driverPrNumber, own: toCheck.length > 0, others: Boolean(others?.threads.length), found: found.length > 0 }
     // "Gone" needs the whole files and a whole review, so do not pay for a question that nobody can answer.
     if (ownReview && (questions.own || questions.others) && !partial && unreadReasons.length === 0 && context !== 'diff_only' && !signal?.aborted
       && !securityPassIncompleteReason && securityPassResult?._tag !== 'Err') {
@@ -2292,7 +2293,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const earlierCheck = await runPass(
         { ...jobSpec, id: `${jobSpec.id}-earlier`, prompt: earlierCheckPrompt(questions) },
         2,
-        { systemPrompt: EARLIER_CHECK_SYSTEM_PROMPT, ...(model ? { model } : {}) },
+        {
+          systemPrompt: EARLIER_CHECK_SYSTEM_PROMPT,
+          ...(model ? { model } : {}),
+          ...(questions.own && questions.found ? { files: { [NEW_FINDINGS_FILE]: JSON.stringify(newFindingsContext(found), null, 2) } } : {}),
+        },
       )
       usage = mergeUsage(usage, earlierCheck._tag === 'Ok' ? earlierCheck.value.usage : earlierCheck.error.usage)
       // The review itself is finished and paid for. Keep it, and trust no answer with a gap.
