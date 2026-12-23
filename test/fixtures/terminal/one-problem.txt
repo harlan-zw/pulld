@@ -10,6 +10,6 @@ Fix 1 problem before you push.
   Fix: Keep the for...of loop with await, or return
   Promise.all(rows.map(write)).
 
-Covers your uncommitted changes. Your tests were not run.
+Read your uncommitted changes. Tests not run.
 Next: fix it, then review again:
   npx pulldemon review

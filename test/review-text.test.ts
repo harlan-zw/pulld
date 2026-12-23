@@ -1,6 +1,6 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
-import { agentName, renderNotReviewed, renderReview, reviewOutcome } from '../src/core/render.ts'
+import { agentName, describeCoverage, renderNotReviewed, renderReview, reviewOutcome } from '../src/core/render.ts'
 import { renderTerminalReview } from '../src/core/terminal.ts'
 import { GITHUB_BODY_LIMIT } from '../src/review-format.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
@@ -35,6 +35,33 @@ describe('the review comment', () => {
       if (!name.startsWith('fixed'))
         expect(text).not.toMatch(/\bfixed\b/i)
     }
+  })
+
+  it('never starts green when a check failed or still runs', () => {
+    const failed = renderReview({ ...empty, checks: { state: 'failed', name: 'CI / test', url: 'https://github.com/acme/app/runs/1' } }, '')
+    expect(failed).toMatch(/^🟡 \*\*No problems found, but a check failed\.\*\*\n\n\[`CI \/ test`\]\(https:\/\/github\.com\/acme\/app\/runs\/1\) failed on this commit\./u)
+    expect(renderReview({ ...empty, checks: { state: 'running' } }, '')).toMatch(/^🟡 \*\*No problems found so far\. Checks are still running\.\*\*/u)
+    const fixed = { id: 'a'.repeat(64), severity: 'high' as const, confidence: 90, summary: 'It crashed', state: 'fixed' as const, commit: empty.headSha }
+    expect(renderReview({ ...empty, earlier: [fixed], checks: { state: 'failed' } }, '')).toMatch(/^🟡 \*\*No problems left, but a check failed\.\*\*/u)
+  })
+
+  it('names a failed check also when something else comes first', () => {
+    const checks = { state: 'failed' as const, name: 'CI / test' }
+    expect(renderReview({ ...empty, problems: [problem], checks }, '')).toContain('`CI / test` failed on this commit.')
+    expect(renderReview({ ...empty, problems: [problem], checks: { state: 'running' } }, '')).toContain('Checks are still running.')
+  })
+
+  it('says what ran in two words, and claims a pass only when it read one', () => {
+    expect(describeCoverage(empty, ' at x')).toBe('Read all 3 changed files at x. Tests not run.')
+    expect(describeCoverage({ ...empty, checks: { state: 'passed' } }, ' at x')).toBe('Read all 3 changed files at x. Checks passed.')
+    expect(describeCoverage({ ...empty, checks: { state: 'failed' } }, ' at x')).toBe('Read all 3 changed files at x.')
+    expect(describeCoverage({ ...empty, linesOnly: true }, ' at x')).toBe('Read only the changed lines of 3 files at x. Tests not run.')
+    expect(describeCoverage({ ...empty, files: 1 })).toBe('Read your uncommitted changes. Tests not run.')
+  })
+
+  it('keeps the change to two short sentences', () => {
+    const change = 'The export now runs in the background. It keeps the old file until the new one is ready. It also renames three helpers. And more.'
+    expect(renderReview({ ...empty, change }, '')).toContain('**This change:** The export now runs in the background. It keeps the old file until the new one is ready.  \n')
   })
 
   it('shows every finding, whatever the result is', () => {
@@ -96,7 +123,10 @@ describe('the review comment', () => {
 
   it.each([
     ['clear', {}],
-    ['clear', { checksFailed: true }],
+    ['clear', { checks: { state: 'passed' } }],
+    ['look', { checks: { state: 'failed', name: 'CI / test' } }],
+    ['running', { checks: { state: 'running' } }],
+    ['problems', { checks: { state: 'running' }, problems: [problem] }],
     ['look', { possible: [problem] }],
     ['look', { doubt: 'It exists already.' }],
     ['partial', { partial: { reason: 'Too large' } }],

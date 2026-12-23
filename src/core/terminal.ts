@@ -1,6 +1,6 @@
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { plural } from '../review-format.ts'
-import { describeCoverage, reviewHeadline, reviewOutcome } from './render.ts'
+import { describeCoverage, describeFailedCheck, reviewHeadline, reviewOutcome } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -18,7 +18,7 @@ export interface TerminalReview {
 
 /** Longer lines are hard to read, even in a wide window. */
 const MAX_WIDTH = 76
-const COLORS = { clear: 32, look: 33, partial: 33, problems: 31 } as const
+const COLORS = { clear: 32, running: 33, look: 33, partial: 33, problems: 31 } as const
 
 /** Markdown reads badly in a terminal. Control characters can move the cursor or hide text. */
 function plain(text: string): string {
@@ -97,6 +97,7 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
     outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.doubt && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
+    report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
     report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${sentence(finding.summary)}`, '    ', '  '))].join('\n'),

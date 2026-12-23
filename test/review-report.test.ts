@@ -65,9 +65,18 @@ describe('the report of a finished review', () => {
     expect(reviewOutcome(report)).toBe('look')
   })
 
-  it('asks for nothing when checks still run, and says when one failed', () => {
-    expect(reviewOutcome(buildReviewReport({ ...base, checks: 'pending' }))).toBe('clear')
-    expect(buildReviewReport({ ...base, checks: 'failing' }).checksFailed).toBe(true)
+  it.each([
+    ['The export now runs in the background', 'feat(export): run the export in the background'],
+    ['Runs exports in the background.', 'Run exports in the background'],
+    ['This change adds a retry to the upload.', 'feat: add retry to upload'],
+  ])('drops "%s" when it only repeats the title', (body, title) => {
+    expect(buildReviewReport({ ...base, review: { ...review, body }, title }).change).toBeUndefined()
+  })
+
+  it('keeps a change line that says more than the title', () => {
+    const body = 'Exports no longer block the page. A failed export keeps the old file.'
+    expect(buildReviewReport({ ...base, review: { ...review, body }, title: 'feat(export): run the export in the background' }).change).toBe(body)
+    expect(buildReviewReport({ ...base, title: '' }).change).toBe(review.body)
   })
 
   it('marks an old problem that the reviewer could not judge', () => {
