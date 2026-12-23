@@ -1,0 +1,152 @@
+import type { FakeAnthropic, ToolRequest } from './fixtures/fake-anthropic.ts'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import process from 'node:process'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { runDoctor, runLocalReview } from '../src/index.ts'
+import { startFakeAnthropic } from './fixtures/fake-anthropic.ts'
+
+/*
+ * The real Claude Code, the real sandbox and a fake login. No model runs and nothing leaves the machine.
+ * It is off by default. On a Mac it writes to the login Keychain, so run it only on a throwaway machine:
+ *   PULLD_TEST_REAL_CLAUDE=1 pnpm test:run test/claude-login.real.test.ts
+ */
+const enabled = process.env.PULLD_TEST_REAL_CLAUDE === '1'
+const isMac = process.platform === 'darwin'
+const KEYCHAIN_ITEM = 'Claude Code-credentials'
+const user = process.env.USER ?? 'runner'
+const cleanups: (() => unknown)[] = []
+
+afterEach(async () => {
+  vi.unstubAllEnvs()
+  for (const cleanup of cleanups.splice(0).reverse())
+    await cleanup()
+})
+
+const review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'checked', comments: [], findings: [] }
+const finalText = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [review] })}\n\`\`\``
+
+function fakeLogin(name: string, secondsLeft: number): string {
+  return JSON.stringify({ claudeAiOauth: {
+    accessToken: `sk-ant-oat01-FAKE-${name}`,
+    refreshToken: `sk-ant-ort01-FAKE-${name}`,
+    expiresAt: Date.now() + secondsLeft * 1000,
+    scopes: ['user:inference', 'user:profile'],
+    subscriptionType: 'max',
+  } })
+}
+
+/** Shows the message when a review stops, so a failed run on a far machine explains itself. */
+const outcome = (result: Awaited<ReturnType<typeof runLocalReview>>) => result._tag === 'Ok' ? result.value.status : result.error.message
+
+interface Setup { login?: { name: string, secondsLeft: number }, token?: string, tools?: (home: string, change: string) => ToolRequest[] }
+
+async function setup({ login, token, tools }: Setup) {
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'pulld-real-claude-')))
+  cleanups.push(() => rm(root, { recursive: true, force: true }))
+  // The Keychain belongs to the real account, so a Mac keeps its own home folder.
+  const home = isMac ? homedir() : join(root, 'home')
+  const loginFile = join(home, '.claude/.credentials.json')
+  if (isMac) {
+    const remove = () => spawnSync('security', ['delete-generic-password', '-s', KEYCHAIN_ITEM])
+    remove()
+    cleanups.push(remove)
+    if (login)
+      execFileSync('security', ['add-generic-password', '-U', '-a', user, '-s', KEYCHAIN_ITEM, '-w', fakeLogin(login.name, login.secondsLeft)])
+  }
+  else if (login) {
+    await mkdir(dirname(loginFile), { recursive: true })
+    await writeFile(loginFile, fakeLogin(login.name, login.secondsLeft), { mode: 0o600 })
+  }
+  const readLogin = async () => isMac
+    ? execFileSync('security', ['find-generic-password', '-a', user, '-s', KEYCHAIN_ITEM, '-w'], { encoding: 'utf8' })
+    : await readFile(loginFile, 'utf8')
+
+  const change = join(root, 'change')
+  await mkdir(change)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', change, ...args], { stdio: 'pipe' })
+  git('init', '-q', '-b', 'main')
+  await writeFile(join(change, 'app.ts'), 'export const a = 1\n')
+  git('add', '.')
+  git('commit', '-qm', 'init')
+  await writeFile(join(change, 'app.ts'), 'export const marker = 2\n')
+
+  // A folder on PATH is readable in the sandbox, so Claude can read the certificate there.
+  const bin = join(root, 'bin')
+  await mkdir(bin)
+  const claude = execFileSync('/bin/sh', ['-c', 'command -v claude'], { encoding: 'utf8' }).trim()
+  await symlink(realpathSync(claude), join(bin, 'claude'))
+  const api: FakeAnthropic = await startFakeAnthropic(bin, tools?.(home, change) ?? [], finalText)
+  cleanups.push(api.close)
+  const path = `${bin}:${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`
+  vi.stubEnv('PATH', path)
+  const env = {
+    HOME: home,
+    USER: user,
+    PATH: path,
+    HTTPS_PROXY: api.proxy,
+    NODE_EXTRA_CA_CERTS: api.certificate,
+    ...(token ? { CLAUDE_CODE_OAUTH_TOKEN: token } : {}),
+  }
+  return { api, env, readLogin, start: () => runLocalReview({ baseRef: 'main', cwd: change, env }) }
+}
+
+describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
+  it('reviews with your own login, and its tools cannot reach that login', async () => {
+    const { api, env, start, readLogin } = await setup({
+      login: { name: 'SAVED', secondsLeft: 86_400 },
+      tools: home => [
+        { name: 'Read', input: { file_path: join(home, isMac ? 'Library/Keychains/login.keychain-db' : '.claude/.credentials.json') } },
+        { name: 'Read', input: { file_path: join(home, '.claude.json') } },
+        { name: 'Glob', input: { pattern: '**/*', path: join(home, isMac ? 'Library/Keychains' : '.claude') } },
+        { name: 'Grep', input: { pattern: 'FAKE', path: home } },
+        { name: 'Bash', input: { command: `security find-generic-password -s "${KEYCHAIN_ITEM}" -w` } },
+        { name: 'Grep', input: { pattern: 'marker', output_mode: 'content' } },
+      ],
+    })
+    const doctor = await runDoctor({ env })
+    expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: true })
+
+    expect(outcome(await start())).toBe('reviewed')
+    expect(new Set(api.logins)).toEqual(new Set(['SAVED']))
+    expect(api.toolNames).not.toContain('Bash')
+    expect(api.answers).toHaveLength(6)
+    const own = api.answers.at(-1)!
+    expect(own).toMatchObject({ refused: false, text: expect.stringContaining('marker') })
+    for (const answer of api.answers.slice(0, -1))
+      expect(answer, JSON.stringify(answer)).toMatchObject({ refused: true })
+    expect(JSON.stringify(api.answers.map(answer => answer.text))).not.toContain('sk-ant')
+    expect(await readLogin()).toContain('FAKE-SAVED')
+  })
+
+  it('renews an expired login, and saves the new one for you', async () => {
+    const { api, start, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 } })
+    expect(outcome(await start())).toBe('reviewed')
+    expect(api.renewed).toEqual(['EXPIRED'])
+    expect(api.logins.at(-1)).toBe('RENEWED')
+    expect(await readLogin()).toContain('FAKE-RENEWED')
+  })
+
+  it.runIf(isMac)('uses the token that you set, and leaves the Keychain closed', async () => {
+    const { api, start, readLogin } = await setup({
+      login: { name: 'SAVED', secondsLeft: 86_400 },
+      token: 'sk-ant-oat01-FAKE-TOKEN',
+      tools: home => [{ name: 'Glob', input: { pattern: '*', path: join(home, 'Library/Keychains') } }],
+    })
+    expect(outcome(await start())).toBe('reviewed')
+    expect(new Set(api.logins)).toEqual(new Set(['TOKEN']))
+    expect(api.answers).toMatchObject([{ refused: true }])
+    expect(await readLogin()).toContain('FAKE-SAVED')
+  })
+
+  it.runIf(isMac)('never says that you are signed out', async () => {
+    const { api, start } = await setup({})
+    const result = await start()
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Claude Code found no login that it can open on this Mac.') } })
+    expect(JSON.stringify(result)).not.toMatch(/not signed in|signed out/)
+    expect(api.logins).toEqual([])
+  })
+})

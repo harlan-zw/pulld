@@ -42,6 +42,7 @@ import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential, watchClaudeLogin } from './local-readiness.ts'
+import { refreshMacLogin } from './mac-login.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -1999,7 +2000,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     platform,
     reviewCommand: prNumber === undefined ? 'npx pulldemon review' : `npx pulldemon review ${options.target ?? `--pr ${prNumber}`}`,
     sandboxed: sandbox.value !== 'none',
-    requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
+    ...(options.driver ? { requested: options.driver } : {}),
+    ...(repoConfig.agent ? { repositoryAgent: repoConfig.agent } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
@@ -2010,7 +2012,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const login = selectedDriver.id === 'claude' && sandbox.value !== 'none' && access.planLogin._tag === 'Allowed'
     ? findClaudeLogin(env, platform)
     : undefined
-  const loginFile = login?._tag === 'Ok' ? login.value : undefined
+  const ownLogin = login?._tag === 'Ok' ? login.value : undefined
+  const loginFile = ownLogin && 'loginFile' in ownLogin ? ownLogin.loginFile : undefined
+  const macLogin = ownLogin && 'macLogin' in ownLogin ? ownLogin.macLogin : undefined
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
@@ -2044,6 +2048,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     allowedOutputs: ['post_review'],
+    // The staged files hold only the rule files of the base commit.
+    metadata: { instructionsFromBase: true },
     limits: { timeoutSec: 300 },
   }
 
@@ -2152,7 +2158,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         snapshotArchive,
         sandboxBackend: sandbox.value,
         requireSandbox: options.unsafeNoSandbox !== true,
-        ...(loginFile ? { loginFile } : {}),
+        ...ownLogin,
       })
       if (prepared._tag === 'Err')
         return prepared
@@ -2191,8 +2197,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     }
     const first = await attempt()
-    // Claude on the host can replace the login file during a review. A second mount picks up the new one.
-    return loginFile && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted ? attempt() : first
+    // A token does not change on its own, so trying it again cannot help.
+    if (!ownLogin || macLogin === 'token' || first._tag === 'Ok' || first.error._tag !== 'Authorization' || effectiveSignal.aborted)
+      return first
+    if (macLogin === 'keychain')
+      await refreshMacLogin(env)
+    // Claude on the host can replace the login during a review. A second sandbox picks up the new one.
+    return attempt()
   }
 
   let rawPostReview: ReviewTurn['review']
@@ -2204,15 +2215,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      const ownLogin = loginFile
+      const usedLogin = ownLogin
         ? { name: 'Claude', command: 'claude auth login' }
         : selectedDriver.id === 'codex' && providerCredential('codex', env, sandbox.value !== 'none') === 'chatGptLogin'
           ? { name: 'Codex', command: 'codex login' }
           : undefined
-      if (turnResult.error._tag === 'Authorization' && ownLogin) {
+      if (turnResult.error._tag === 'Authorization' && usedLogin) {
         return err({
           _tag: 'Authorization',
-          message: `The review stopped. ${ownLogin.name} did not accept your login.\n\nRun this, then try again:\n  ${ownLogin.command}\n\nNo files changed.`,
+          message: `The review stopped. ${usedLogin.name} did not accept your login.\n\nRun this, then try again:\n  ${usedLogin.command}\n\nNo files changed.`,
         })
       }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {

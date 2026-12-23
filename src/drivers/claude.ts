@@ -122,8 +122,8 @@ async function findGuardCommand(
 
 function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
   return JSON.stringify({
-    // A second lock on the login, inside Claude itself. The path is a pattern there, so escape its brackets.
-    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '\\$&')})`] },
+    // A second lock on the login, inside Claude itself. The path is a pattern there, so "?" stands for its special characters.
+    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '?')})`] },
     ...(guardCommand
       ? {
           hooks: {
@@ -138,6 +138,17 @@ function buildSettingsJson(loginFile: string, guardCommand: string | undefined):
         }
       : {}),
   })
+}
+
+/**
+ * Hands Claude the token that the person set, and a settings folder of its own.
+ * With that folder it never looks in the Keychain or in the home folder.
+ */
+export function macTokenEnv(source: NodeJS.ProcessEnv, sandbox: Pick<DriverRunContext['sandbox'], 'agentConfigDir' | 'sessionDir'>): Record<string, string> {
+  return {
+    CLAUDE_CODE_OAUTH_TOKEN: source.CLAUDE_CODE_OAUTH_TOKEN?.trim() ?? '',
+    CLAUDE_CONFIG_DIR: join(sandbox.sessionDir ?? sandbox.agentConfigDir, 'claude'),
+  }
 }
 
 function resolveMcpConfigArg(ctx: DriverRunContext): string {
@@ -282,10 +293,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
       CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
       CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+      ...(ctx.sandbox.macLogin === 'token' ? macTokenEnv(baseEnv, ctx.sandbox) : {}),
     }
 
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
-    if (ctx.sandbox.loginFile && !guardScriptPath)
+    if ((ctx.sandbox.loginFile || ctx.sandbox.macLogin) && !guardScriptPath)
       return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
     const guard = guardScriptPath ? await findGuardCommand(guardScriptPath, ctx, env, checkGuard) : undefined
     if (guard?._tag === 'Err')
