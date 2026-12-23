@@ -151,6 +151,12 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(await readLogin()).toContain('FAKE-RENEWED')
   })
 
+  it('says that your login ended, and what to run', async () => {
+    const { api, start } = await setup({ login: { name: 'ENDED', secondsLeft: -3600 } })
+    expect(await start()).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringContaining('claude auth login') } })
+    expect(api.renewed).toEqual([])
+  })
+
   it.runIf(isMac)('uses the token that you set, and leaves the Keychain closed', async () => {
     const { api, start, readLogin } = await setup({
       login: { name: 'SAVED', secondsLeft: 86_400 },

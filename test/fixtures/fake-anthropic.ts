@@ -20,7 +20,7 @@ export interface FakeAnthropic {
   proxy: string
   /** The certificate that Claude must trust, through NODE_EXTRA_CA_CERTS. */
   certificate: string
-  /** Names of the fake logins that asked a model, such as `KEYCHAIN` for `sk-ant-oat01-FAKE-KEYCHAIN`. */
+  /** Names of the fake logins that asked a model, such as `KEYCHAIN` for `sk-ant-oat01-FAKE-KEYCHAIN`. `ENDED` cannot be renewed. */
   logins: string[]
   /** Names of the fake logins that were renewed. */
   renewed: string[]
@@ -51,6 +51,10 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
   const respond = (request: IncomingMessage, body: string, response: ServerResponse): void => {
     const json = (status: number, value: unknown) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value))
     if (request.url?.endsWith('/oauth/token')) {
+      if (nameLogin(body) === 'ENDED') {
+        json(400, { error: 'invalid_grant', error_description: 'Refresh token not found or invalid' })
+        return
+      }
       seen.renewed.push(nameLogin(body))
       json(200, { token_type: 'Bearer', access_token: 'sk-ant-oat01-FAKE-RENEWED', refresh_token: 'sk-ant-ort01-FAKE-RENEWED', expires_in: 28_800, scope: 'user:inference user:profile' })
       return
@@ -61,7 +65,7 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
     }
     const login = nameLogin(String(request.headers.authorization ?? ''))
     seen.logins.push(login)
-    if (login === 'EXPIRED') {
+    if (login === 'EXPIRED' || login === 'ENDED') {
       json(401, { type: 'error', error: { type: 'authentication_error', message: 'OAuth token has expired.' } })
       return
     }

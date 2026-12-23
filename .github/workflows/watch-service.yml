@@ -1,0 +1,65 @@
+name: Background service
+# `pulldemon watch --install` on real machines, with the real Claude Code and a made-up login. No model runs.
+# It takes about 30 minutes, so it runs only when its own code changes, or on request.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/watch-service]
+permissions:
+  contents: read
+concurrency:
+  group: watch-service-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  service:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: TEMPORARY facts about this machine
+        if: runner.os == 'Linux'
+        run: |
+          id; echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR DBUS=$DBUS_SESSION_BUS_ADDRESS XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
+          systemctl --version | head -1
+          loginctl list-sessions; loginctl show-user "$USER" || true; ls -la /run/user || true
+          systemctl --user is-system-running || true
+          loginctl enable-linger; echo "enable-linger: $?"
+          loginctl show-user "$USER" --property=Linger || true
+          timeout 5 tail -f /dev/null || true
+          systemctl --user is-system-running || true
+          systemctl --user show-environment || true
+          loginctl disable-linger; echo "disable-linger: $?"
+          timeout 15 tail -f /dev/null || true
+          loginctl show-user "$USER" || true
+          systemctl --user is-system-running || true
+      - name: Install Bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install Pulldemon like a person does
+        run: |
+          pnpm build
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          npm install --global "$RUNNER_TEMP"/pulldemon-*.tgz
+      - name: Use the background service
+        run: claude --version && pnpm test:run test/claude-login.real.test.ts test/watch-service.real.test.ts --testTimeout 120000 --no-file-parallelism
+        env:
+          PULLD_TEST_REAL_CLAUDE: '1'
+          PULLD_TEST_SERVICE: throwaway-machine
