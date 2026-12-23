@@ -18,7 +18,7 @@ claude plugin marketplace add harlan-zw/pulld
 claude plugin install pulldemon@pulldemon
 ```
 
-Then start a new Claude Code session.
+Then start a new Claude Code session. In Claude Code 2.1.275 or later, you can also type `/plugin install pulldemon --marketplace harlan-zw/pulld`.
 
 ## Use it
 
