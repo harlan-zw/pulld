@@ -17,7 +17,7 @@ if (world.fail)
 
 if (args[0] === 'pr' && args[1] === 'view') {
   if (args.includes('statusCheckRollup'))
-    process.stdout.write(JSON.stringify({ statusCheckRollup: world.checks ?? [] }))
+    process.stdout.write(JSON.stringify({ statusCheckRollup: world.checks === undefined ? [] : world.checks }))
   else if (world.current === null)
     fail('no pull requests found for branch "topic"')
   else

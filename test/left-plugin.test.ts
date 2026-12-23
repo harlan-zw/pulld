@@ -18,7 +18,7 @@ interface World {
   comments: Record<string, unknown>[]
   commits: Record<string, unknown>[]
   current?: null
-  checks?: Record<string, unknown>[]
+  checks?: Record<string, unknown>[] | null
   fail?: string
   resolved?: number[]
 }
@@ -235,6 +235,13 @@ describe('problems', () => {
     expect(run(['problems', '12']).text).not.toContain('Conflicts')
   })
 
+  it('carries on when GitHub gives no list of checks', () => {
+    world.checks = null
+    const { status, text } = run(['problems', '12'])
+    expect(status).toBe(0)
+    expect(text).toContain('Checks: none')
+  })
+
   it('says when the person has work that is not pushed', () => {
     commit({ 'src/more.ts': 'more()\n' }, 'feat: more')
     writeFileSync(join(checkout, 'src/login.ts'), 'edited\n')
@@ -329,6 +336,17 @@ describe('reading code', () => {
     expect(text).toContain('-log(token)')
     expect(text).toContain('+log("signed in")')
     expect(run(['diff', `acme/app@${head}`, first, 'src/same.ts']).text).toContain('No change')
+  })
+
+  it('sees the whole repository when it runs in a subfolder', () => {
+    const kept = commit({ 'docs/guide.md': 'guide\n' }, 'docs: add a guide')
+    const cwd = join(checkout, 'docs')
+    git(checkout, 'config', 'diff.relative', 'true')
+    expect(run(['find', `acme/app@${kept}`, 'moved(2)'], { cwd }).text).toContain('src/new.ts:2:moved(2)')
+    expect(run(['find', `acme/app@${kept}`, 'moved(2)', 'src/new.ts'], { cwd }).text).toContain('src/new.ts:2:moved(2)')
+    expect(run(['diff', `acme/app@${kept}`, first, 'src/login.ts'], { cwd }).text).toContain('+log("signed in")')
+    world.inline = [inline(1, {})]
+    expect(entry(run(['problems', '12'], { cwd }).text, 'T1')).toContain('changed since this comment')
   })
 
   it('refuses anything that is not a repository and a commit', () => {

@@ -38,6 +38,7 @@ A problem is a claim that something in the change is wrong, missing or risky.
 - The same fault from three reviewers, or repeated in each review, is one problem.
 - A question from a person counts if nobody answered it.
 - Skip praise, descriptions of the change, status messages and deploy links.
+- A review that failed, hit a limit or is still running read nothing. Do not count it as a review.
 - Skip a point that a person raised and then took back. When a bot takes a point back, check it anyway.
 
 ## 3. Check each one

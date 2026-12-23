@@ -118,7 +118,7 @@ async function checks(pull) {
     return 'Checks: could not read them'
   // A check that ran again appears twice. The last run counts.
   const latest = new Map()
-  for (const check of answer.statusCheckRollup.toSorted((a, b) => String(a.startedAt).localeCompare(String(b.startedAt))))
+  for (const check of (answer.statusCheckRollup ?? []).toSorted((a, b) => String(a.startedAt).localeCompare(String(b.startedAt))))
     latest.set(check.name ?? check.context, check)
   const groups = { passed: [], failed: [], running: [] }
   for (const [name, check] of latest) {
@@ -194,7 +194,8 @@ async function fetchCommits(dir, source, commits) {
 async function codeFolder(source, older = []) {
   const wanted = [...new Set([source.commit, ...older])]
   const missingFrom = async dir => (await Promise.all(wanted.map(async commit => await hasCommit(dir, commit) ? [] : [commit]))).flat()
-  const here = process.cwd()
+  // The top folder, because Git searches only the folder that it runs in.
+  const here = await gitText(process.cwd(), 'rev-parse', '--show-toplevel').catch(() => process.cwd())
   const missingHere = await missingFrom(here)
   if (!missingHere.length)
     return here
@@ -222,7 +223,7 @@ async function codeFolder(source, older = []) {
 
 /** What happened to each path between two commits: a status letter and the path it has now. */
 async function changedPaths(dir, older, newer) {
-  const fields = (await git(dir, ['diff', '--no-ext-diff', '--name-status', '-M', '-z', older, newer])).toString('utf8').split('\0')
+  const fields = (await git(dir, ['diff', '--no-ext-diff', '--no-relative', '--name-status', '-M', '-z', older, newer])).toString('utf8').split('\0')
   const changes = new Map()
   for (let index = 0; fields[index];) {
     const status = fields[index++][0]
@@ -549,7 +550,7 @@ async function diff(source, dir, older, path) {
   const now = (await changedPaths(dir, older, source.commit)).get(path)
   if (!now)
     return `No change in ${path} since ${older.slice(0, 7)}`
-  const text = await git(dir, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M', '-U5', older, source.commit, '--', path, now.now])
+  const text = await git(dir, ['diff', '--no-ext-diff', '--no-relative', '--no-textconv', '--no-color', '-M', '-U5', older, source.commit, '--', path, now.now])
   const lines = plain(text.toString('utf8')).trimEnd()
   return lines.length > PART_SIZE ? `${lines.slice(0, PART_SIZE)}\n[The rest is not printed. Read the file instead.]` : lines
 }
