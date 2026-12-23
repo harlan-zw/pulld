@@ -43,8 +43,11 @@ export interface InstalledWatchService {
   unitPath: string
   content: string
   commands: string[]
-  /** Linux ends the services of a user at log out, unless the user turned on lingering. */
-  stopsAtLogout: boolean
+  /**
+   * Linux ends the services of a user at log out, unless this command ran once. Absent when nothing is needed.
+   * It names the user, because without a name it fails in a terminal that has no login session, as on WSL2.
+   */
+  lingerCommand?: string
 }
 
 interface Command { command: string, args: string[], mayFail?: boolean }
@@ -201,7 +204,7 @@ export async function installWatchService(options: WatchServiceOptions = {}): Pr
   if (content._tag === 'Err')
     return content
   const { unitPath, start } = planned.value
-  const result: InstalledWatchService = { unitPath, content: content.value, commands: start.map(show), stopsAtLogout: false }
+  const result: InstalledWatchService = { unitPath, content: content.value, commands: start.map(show) }
   if (options.dryRun)
     return ok(result)
 
@@ -220,8 +223,9 @@ export async function installWatchService(options: WatchServiceOptions = {}): Pr
   }
   if (platform !== 'linux')
     return ok(result)
-  const linger = await exec('loginctl', ['show-user', env.USER?.trim() || userInfo().username, '--property=Linger']).catch(() => undefined)
-  return ok({ ...result, stopsAtLogout: linger?.stdout.trim() === 'Linger=no' })
+  const user = env.USER?.trim() || userInfo().username
+  const linger = await exec('loginctl', ['show-user', user, '--property=Linger']).catch(() => undefined)
+  return ok({ ...result, ...(linger?.stdout.trim() === 'Linger=no' ? { lingerCommand: `loginctl enable-linger ${user}` } : {}) })
 }
 
 export function isWatchServiceInstalled(options: WatchServiceOptions = {}): boolean {

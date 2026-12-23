@@ -73,9 +73,9 @@ describe('pulldemon watch --install on Linux', () => {
 
   it('tells the person when a log out would stop the reviews', async () => {
     answers['loginctl show-user ana --property=Linger'] = { exitCode: 0, stdout: 'Linger=no\n' }
-    expect(await installWatchService(options('linux'))).toMatchObject({ value: { stopsAtLogout: true } })
+    expect(await installWatchService(options('linux'))).toMatchObject({ value: { lingerCommand: 'loginctl enable-linger ana' } })
     answers['loginctl show-user ana --property=Linger'] = { exitCode: 0, stdout: 'Linger=yes\n' }
-    expect(await installWatchService(options('linux'))).toMatchObject({ value: { stopsAtLogout: false } })
+    expect(await installWatchService(options('linux'))).not.toHaveProperty('value.lingerCommand')
   })
 
   it('explains a system without user services, and leaves no file behind', async () => {
@@ -122,7 +122,7 @@ describe('pulldemon watch --install on macOS', () => {
 
   it('writes one launch agent that starts at login and restarts after a crash', async () => {
     const result = await installWatchService(options('darwin'))
-    expect(result).toMatchObject({ _tag: 'Ok', value: { unitPath: plist(), stopsAtLogout: false } })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { unitPath: plist() } })
     const text = readFileSync(plist(), 'utf8')
     expect(text).toContain('<string>/usr/lib/node_modules/pulldemon/bin/pulld.mjs</string>\n    <string>watch</string>')
     expect(text).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/)
