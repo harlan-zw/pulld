@@ -2,11 +2,12 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
+import { isPartialReview } from '../partial-review.ts'
 import { extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
 import { normalizeBaseBranch } from '../publisher/types.ts'
 import { parseProposalsJsonWithRecovery, splitProposalFences } from '../review-answer.ts'
-import { repairReviewFindings } from '../review-findings.ts'
+import { repairReview } from '../review-findings.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
@@ -342,7 +343,7 @@ export function parseProposalsFromText(
       candidate = workspaceDiff && missingDiff ? { ...patch, diff: workspaceDiff } : patch
     }
 
-    const parsed = parseSafeOutputProposal(repairReviewFindings(candidate))
+    const parsed = parseSafeOutputProposal(repairReview(candidate))
     if (parsed._tag === 'Ok') {
       if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
         validated.push(parsed.value)
@@ -353,6 +354,10 @@ export function parseProposalsFromText(
       rejectedReasons.push(parsed.error.message)
     }
   }
+
+  // A partial review can miss a problem, so nothing in its answer may merge or change the pull request.
+  if (validated.some(proposal => proposal.type === 'post_review' && isPartialReview(proposal.findings)))
+    validated.splice(0, Infinity, ...validated.filter(({ type }) => type === 'post_review' || type === 'report_harness_issue'))
 
   if (validated.length === 0) {
     return {

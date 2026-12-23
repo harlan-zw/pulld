@@ -1,7 +1,8 @@
 import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import { isPartialReview } from './partial-review.ts'
 import { containsNestedProposals, containsReviewData, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely, reviewKeys } from './proposal-payload.ts'
 import { parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from './protocol.ts'
-import { repairReviewFindings } from './review-findings.ts'
+import { repairReview } from './review-findings.ts'
 import { isPlainObject } from './types.ts'
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
@@ -218,7 +219,7 @@ export function readReviewAnswer(text: string, progress = false): ReviewAnswer |
             others.push(other.value)
           continue
         }
-        const repaired = repairReviewFindings(proposal)
+        const repaired = repairReview(proposal)
         const parsed = parseSafeOutputProposal(repaired)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
@@ -236,5 +237,6 @@ export function readReviewAnswer(text: string, progress = false): ReviewAnswer |
   // Prose may explain a veto that the review states. It must not contradict the review.
   if (vetoed && (reviews.length === 0 || reviews.some(review => review.event !== 'REQUEST_CHANGES')))
     return null
-  return { reviews, others }
+  // A partial review can miss a problem, so nothing beside it may merge or change the pull request.
+  return { reviews, others: reviews.some(review => isPartialReview(review.findings)) ? [] : others }
 }

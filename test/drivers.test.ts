@@ -28,6 +28,7 @@ import {
   summarizeVerifyFailure,
 } from '../src/drivers/index.ts'
 import { runReviewTurn } from '../src/drivers/review.ts'
+import { partialNotice, takePartialNotice } from '../src/partial-review.ts'
 import {
   clampAllowedOutputsForTrustTier,
   parseJobSpec,
@@ -505,7 +506,7 @@ describe('proposals & prompts', () => {
     ].join('\n')
 
     const proposals = extractProposalsFromText(text, ['post_review'])
-    expect(proposals).toEqual([
+    expect(proposals.slice(0, 1)).toEqual([
       {
         type: 'post_review',
         prNumber: 42,
@@ -529,6 +530,11 @@ describe('proposals & prompts', () => {
           },
         ],
       },
+    ])
+    // A wrong value or severity makes the review partial.
+    expect(proposals.slice(1)).toEqual([
+      expect.objectContaining({ findings: [partialNotice('A part of the review could not be read: worth.')] }),
+      expect.objectContaining({ findings: [partialNotice('1 finding could not be read: "Bad severity rejected".')] }),
     ])
   })
 
@@ -1380,7 +1386,8 @@ describe('a finished review beside other text', () => {
     expect(await read(answer.replace(/\}\n```$/, ',"comments":[]}\n```'))).toMatchObject({ _tag: 'Ok', value: { review: { findings: [quoted] } } })
   })
 
-  // These faults can change the verdict, so nobody may guess.
+  // These faults can change the verdict, so nobody may guess. The other findings are still true.
+  const other = { ...finding, summary: 'Auth is bypassed' }
   it.each<[string, Record<string, unknown>]>([
     ['an unknown severity', { severity: 'urgent' }],
     ['a severity that is not text', { severity: 1 }],
@@ -1388,7 +1395,6 @@ describe('a finished review beside other text', () => {
     ['no confidence', { confidence: null }],
     ['a line that is not a number', { path: 'src/fee.ts', line: '12' }],
     ['a path outside the repository', { path: '../secret' }],
-    ['no title', { summary: '' }],
     ['a blocking mark that disagrees', { severity: 'low', blocking: true }],
     ['a verdict in an unknown field', { extra: { event: 'REQUEST_CHANGES' } }],
     ['a status that requests changes', { status: 'REQUEST_CHANGES' }],
@@ -1398,8 +1404,51 @@ describe('a finished review beside other text', () => {
     ['a list of other problems', { related: [{ title: 'Auth is bypassed' }] }],
     ['a high priority', { severity: 'low', priority: 'P0' }],
     ['an unknown side on a line', { path: 'src/fee.ts', line: 9, side: 'old' }],
-  ])('refuses a finding with %s', async (_name, fault) => {
-    expect(await read(block([{ ...finding, ...fault }]))).toMatchObject({ _tag: 'Err' })
+  ])('leaves out a finding with %s, names it, and approves nothing', async (_name, fault) => {
+    const merge = { type: 'enable_auto_merge', prNumber: 42 }
+    const answer = block([finding, { ...other, ...fault }]).replace(/\]\}\n```$/, `,${JSON.stringify(merge)}]}\n\`\`\``)
+    const result = await read(answer)
+    expect(result).toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', findings: [finding, partialNotice('1 finding could not be read: "Auth is bypassed".')] } } })
+    if (result._tag === 'Ok')
+      expect(result.value.proposals).toEqual([result.value.review])
+  })
+
+  it.each<[string, unknown[], string]>([
+    ['the only finding', [{ ...other, severity: 'urgent' }], '1 finding could not be read: "Auth is bypassed".'],
+    ['a finding with no title', [finding, { proof: 'It breaks.' }], '1 finding could not be read.'],
+    ['two findings', [finding, { ...other, severity: 'urgent' }, 'Auth is bypassed too'], '2 findings could not be read: "Auth is bypassed".'],
+  ])('says so for %s', async (_name, findings, reason) => {
+    const result = await read(block(findings))
+    expect(result._tag === 'Ok' && takePartialNotice(result.value.review.findings!).reason).toBe(reason)
+  })
+
+  it('keeps a veto, and keeps 100 findings when one more is broken', async () => {
+    expect(await read(block([finding, { summary: 'No proof' }], 'REQUEST_CHANGES'))).toMatchObject({ _tag: 'Ok', value: { review: { event: 'REQUEST_CHANGES' } } })
+    const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
+    const result = await read(block([...many, { ...finding, summary: 'Small one', severity: 'low' }, { ...other, severity: 'urgent' }]))
+    const taken = result._tag === 'Ok' ? takePartialNotice(result.value.review.findings!) : undefined
+    expect(taken?.findings).toHaveLength(99)
+    expect(taken?.reason).toBe('2 findings could not be read: "Auth is bypassed", "Small one".')
+  })
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['a classification in plain words', { classification: { risk: 'low', architecture: 'preserved' } }, 'classification'],
+    ['a classification with other field names', { classification: { risk: { level: 'low', reason: 'x' }, architecture: { status: 'preserved', reason: 'x' }, decisions: { human: true } } }, 'classification'],
+    ['a value out of range', { value: 101 }, 'value'],
+    ['an unknown field', { decision: 'A maintainer must decide.' }, 'decision'],
+  ])('shows the findings beside %s', async (_name, fields, name) => {
+    const answer = block([finding]).replace('"type":"post_review"', `"type":"post_review",${JSON.stringify(fields).slice(1, -1)}`)
+    expect(await read(answer)).toMatchObject({ _tag: 'Ok', value: { review: { event: 'COMMENT', findings: [finding, partialNotice(`A part of the review could not be read: ${name}.`)] } } })
+  })
+
+  it.each<[string, Record<string, unknown>]>([
+    ['an unknown event', { event: 'BLOCK' }],
+    ['a second review in an unknown field', { review: { type: 'post_review', event: 'REQUEST_CHANGES' } }],
+    ['findings that are not a list', { findings: { summary: 'Auth is bypassed' } }],
+    ['comments that are not a list', { comments: 'Auth is bypassed' }],
+  ])('refuses a review with %s', async (_name, fields) => {
+    const proposal = { type: 'post_review', prNumber: 42, event: 'APPROVE', findings: [finding], ...fields }
+    expect(await read(`\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\``)).toMatchObject({ _tag: 'Err' })
   })
 
   it('refuses a review that was cut off, also after prose with braces', async () => {
