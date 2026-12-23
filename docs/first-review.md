@@ -12,7 +12,7 @@ From 0.29.0, you can use the Claude Code login that you already have. You need n
   Ubuntu 24.04 needs [one more step](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - [Claude Code](https://claude.com/claude-code), signed in. If you are not, run `claude auth login`.
 
-You do not use Claude Code? [Use a model on your machine](#use-a-model-on-your-machine).
+You do not use Claude Code? [Use your ChatGPT login](#use-your-chatgpt-login), or [a model on your machine](#use-a-model-on-your-machine).
 
 ## Review a change
 
@@ -88,7 +88,30 @@ Then [tell us what it says](https://github.com/harlan-zw/pulld/issues/new). The 
 ## On Windows
 
 Install Node.js, Git, Bubblewrap and Claude Code inside WSL2, and keep your repository there.
-We have tested Ubuntu 24.04 in WSL2 with a made-up Claude login. We have not tested a real login there, or a repository under `/mnt/c`.
+We have tested Ubuntu 24.04 in WSL2 with a made-up Claude login. We have not tested a real login there, a ChatGPT login, or a repository under `/mnt/c`.
+
+## Use your ChatGPT login
+
+From 0.29.0, this works on Linux. It does not work on a Mac yet. You need no API key.
+Install [Codex](https://learn.chatgpt.com/docs/codex/cli) 0.147.0 or newer, and sign in with `codex login`.
+
+```bash
+npx pulldemon review --driver codex
+```
+
+- Each review counts toward the limits of your ChatGPT plan.
+- If Codex is all that you set up, you can leave out `--driver codex`. If you also use Claude Code, Claude comes first.
+- One review runs at a time. A second one waits for up to 10 minutes.
+- Your login stays with Codex. The commands that Codex runs cannot read it or use the network.
+- The same rules decide [which changes count as yours](guides/whose-changes.md).
+
+If you have set `OPENAI_API_KEY`, Pulldemon chooses the key. To use your ChatGPT login, leave the key out:
+
+```bash
+env -u OPENAI_API_KEY npx pulldemon review --driver codex
+```
+
+Read [how Pulldemon protects this login](../COMPLIANCE.md#your-own-chatgpt-login-in-a-local-review).
 
 ## Use a model on your machine
 

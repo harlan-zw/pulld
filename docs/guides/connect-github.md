@@ -32,7 +32,7 @@ For the full workflow, use `init --with-workflow` instead.
 
 ## 2. Start the service
 
-The service needs an API key or a model on your machine. In its default sandbox, it cannot use your Claude login.
+The service needs an API key or a model on your machine. In its default sandbox, it cannot use your Claude or ChatGPT login.
 
 Add your provider settings to `~/.config/pulld/daemon.env` before installing the service.
 Keep the existing login entries and file permissions (`0600`).

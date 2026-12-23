@@ -27,6 +27,8 @@ You can also paste the address of the pull request.
 npx pulldemon review https://github.com/owner/repo/pull/123
 ```
 
+If your company has its own GitHub server and you use `GH_ENTERPRISE_TOKEN`, paste the address, or set `GH_HOST` to the name of the server.
+
 If you have already checked out another person's branch, install Pulldemon once, and start it without `npx`:
 
 ```bash
@@ -46,9 +48,9 @@ A very large repository gets a review of the diff alone. Pulldemon tells you so,
 
 ## Whose pull request is it?
 
-From 0.29.0, you can review your own pull requests with your Claude login. A model on your machine can review any pull request.
+From 0.29.0, you can review your own pull requests with your Claude or ChatGPT login. A model on your machine can review any pull request.
 
-| Who opened it | Claude login | API key | Model on your machine |
+| Who opened it | Claude or ChatGPT login | API key | Model on your machine |
 | --- | --- | --- | --- |
 | You, from a branch of the same repository | Yes | Yes | Yes |
 | A teammate or a bot | No | After you turn it on | Yes |

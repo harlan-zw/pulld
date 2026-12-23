@@ -8,6 +8,7 @@ Choose a supported mode that matches your provider terms and repository trust bo
 | Mode | Configuration | Where credentials live | Best for |
 | --- | --- | --- | --- |
 | Your own Claude Code login | `npx pulldemon review` on Linux or a Mac | Your machine (`~/.claude/.credentials.json`, or your Keychain on a Mac) | Your own changes, before or after you open a pull request |
+| Your own ChatGPT login | `npx pulldemon review --driver codex` on Linux | Your machine (`~/.codex/auth.json`) | Your own changes, when you start the review yourself |
 | Your own API key | `OPENAI_API_KEY` for Codex or OpenCode, or `PULLD_HTTP_API_KEY` with `--driver http` | Your machine | Teams and public repositories |
 | Local open-weight models | `--driver http` with `PULLD_HTTP_BASE_URL` and `PULLD_HTTP_MODEL` | Your machine (no cloud quota) | Offline or zero-cost local models |
 | Daemon and relay | `relay-url` in the workflow, and `pulld start` on your machine | Your machine | Pull request reviews from CI, with no provider key in GitHub |
@@ -34,7 +35,7 @@ Claude Code uses the login that you already have. The review counts toward the l
 It never uses your login for a fork, in CI, or as root.
 A pull request from a teammate or a bot needs an API key or a local model.
 
-**When.** A model or an API key that you set up comes first. Pulldemon uses your Claude login only when you set up nothing else, or when you name it with `--driver claude`.
+**When.** A model or an API key that you set up comes first. Pulldemon uses your Claude login only when you set up neither, or when you name it with `--driver claude`.
 If your model or key is not ready, the review stops. Your code does not go to Claude instead.
 A repository cannot choose your login. `agent: claude` in a `.pulld.yaml` does nothing here.
 
@@ -57,10 +58,35 @@ A mention of a file in the prompt stays plain text.
 The same file can also hold logins for tools that you connected to Claude Code.
 On a Mac, such a flaw is worse if it can start other programs. It could then reach other Keychain items that `security` may open.
 If Claude Code on your machine saves a new login during a review, the two copies can clash. Pulldemon warns you, and `claude auth login` fixes it.
-If you prefer to keep your login out of reviews, use an API key with Codex or a local model.
+If you prefer to keep your login out of reviews, use an API key or a local model.
 With `--unsafe-no-sandbox`, Claude Code runs with your full access. Pulldemon then uses your login for your own local edits only.
 
 `pulldemon start` and the background service do not use this path.
+
+## Your own ChatGPT login in a local review
+
+From 0.29.0, on Linux, `npx pulldemon review --driver codex` runs the unmodified Codex program that you installed.
+Codex uses the login that you already have. The review counts toward the limits of your ChatGPT plan.
+The same rules decide whose changes may use it: your own, never a fork, never in CI, never as root.
+
+**When it is used.** Only for a review that you start yourself. OpenAI asks for an API key when a program runs Codex on its own.
+
+**Where the login stays.** Codex runs outside the Pulldemon sandbox and keeps its own login. No login enters a sandbox.
+OpenAI documents that `codex exec` [reuses your saved login](https://learn.chatgpt.com/docs/non-interactive-mode#authenticate-in-automation).
+
+**What the reviewer can do.** Codex reads files with shell commands. Those commands run in the Codex sandbox.
+They can read the review files, the Codex program and system programs. They cannot change files, use the network, or see your home folder.
+Pulldemon turns off web search, apps, plugins, hooks, the browser and other agents. It ignores your saved command rules, and a pull request cannot pull in your Codex skills.
+
+**How we check.** Before every review, a test command runs in the Codex sandbox.
+If it can see your login, change files or use your network, Codex does not start.
+Codex also stops when it does not know one of the settings that Pulldemon needs. Then update Codex.
+
+**One at a time.** OpenAI says not to share one login file between jobs that run at the same time. A second review waits until Codex has ended.
+When you stop a review, or it crashes, Codex stops too.
+
+**What remains.** Codex must hold your login to work. A flaw in that program could still expose it.
+Codex also adds your personal `~/.codex/AGENTS.md` to the review. It has no setting to leave that file out.
 
 ## Provider-specific guidance
 
@@ -72,6 +98,7 @@ With `--unsafe-no-sandbox`, Claude Code runs with your full access. Pulldemon th
 ### OpenAI Codex
 
 - OpenAI documents CI/CD authentication at [learn.chatgpt.com/docs/auth/ci-cd-auth](https://learn.chatgpt.com/docs/auth/ci-cd-auth) for private repositories only.
+- For your own changes on your own machine, `npx pulldemon review --driver codex` can use your ChatGPT login. See the section above.
 - Keep a personal Codex login on your own machine. Never put `auth.json` in a repository or a GitHub secret.
 - For public repositories or shared team CI, use an API key (`OPENAI_API_KEY`).
 

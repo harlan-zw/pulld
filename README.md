@@ -41,7 +41,7 @@ From 0.29.0, Pulldemon runs the Claude Code that you installed, on your own Clau
 Claude Code sends the change and the files it opens to Anthropic, under your account. We receive nothing.
 
 [Run your first review](https://pulld.dev/docs/first-review/) explains each step.
-You do not use Claude Code? [Use a model on your own machine](https://pulld.dev/docs/first-review/#use-a-model-on-your-machine).
+A [ChatGPT login](https://pulld.dev/docs/first-review/#use-your-chatgpt-login) works too, on Linux. So does [a model on your own machine](https://pulld.dev/docs/first-review/#use-a-model-on-your-machine).
 
 To review your pull request, sign in to the GitHub CLI. Add `--post` to leave the result as a comment.
 
@@ -68,7 +68,7 @@ Claude Code sends the comments and the code to Anthropic, under your account. We
 
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
-- It uses your Claude login only for your own changes, never for a fork.
+- It uses your Claude or ChatGPT login only for your own changes, never for a fork.
 - It cannot review while your machine is off.
 - A real Claude login on a real Mac is not tested yet. We have used a made-up one on hosted Macs.
 - On Windows, reviews need WSL2.
