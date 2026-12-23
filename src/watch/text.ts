@@ -1,6 +1,7 @@
 import type { WatchEvent } from './loop.ts'
-import type { ReviewResult, WatchedPullRequest, WatchState } from './state.ts'
+import type { WatchedPullRequest, WatchState } from './state.ts'
 import { localDate, MAX_ATTEMPTS } from './state.ts'
+import { formatDay, formatTrialEnd, trialEndsAt } from './trial.ts'
 import { compareTurns, dueAt } from './turns.ts'
 
 const MINUTE_MS = 60_000
@@ -52,19 +53,6 @@ function explainPause(pause: NonNullable<WatchState['pause']>, now: number, lead
   }
 }
 
-function describeResult(result: ReviewResult, when?: string): string {
-  switch (result._tag) {
-    case 'Clear':
-      return `No problems found${when ? `, ${when}` : ''}.`
-    case 'Problems':
-      return `Fix ${count(result.count, 'problem')}.${when ? ` Reviewed ${when}.` : ''}`
-    case 'Look':
-      return `Please look. ${sentence(result.reason)}${when ? ` Reviewed ${when}.` : ''}`
-    case 'Partial':
-      return `Only partly reviewed${when ? `, ${when}` : ''}. ${sentence(result.reason)}`
-  }
-}
-
 const isSilent = (repository: string, state: WatchState): boolean => state.repositories.some(item => item.name === repository && item.problem)
 
 /** What keeps every review of this repo from starting now, or undefined when nothing does. */
@@ -92,7 +80,7 @@ function describeTurn(entry: WatchedPullRequest, state: WatchState, now: number,
   if (running)
     return `Waiting for the review of ${running.repository === entry.repository ? '' : `${running.repository} `}#${running.number} to finish.`
   const left = (dueAt(entry) ?? now) - now
-  const ahead = state.pullRequests.filter(item => item !== entry && !isSilent(item.repository, state) && (dueAt(item) ?? Infinity) <= now && (left > 0 || compareTurns(item, entry) < 0)).length
+  const ahead = state.pullRequests.filter(item => item !== entry && (item.progress._tag === 'Waiting' || item.progress._tag === 'Retrying') && !isSilent(item.repository, state) && (dueAt(item) ?? Infinity) <= now && (left > 0 || compareTurns(item, entry) < 0)).length
   if (inLog && (ahead > 0 || left <= 0))
     return 'Its review is in line.'
   if (ahead > 0)
@@ -121,7 +109,7 @@ function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: {
         return 'Reviewed, but the comment is not on GitHub yet. Waiting for GitHub to answer.'
       return `Reviewed, but the comment is not on GitHub yet. ${sentence(progress.reason)}${live ? ` Next try ${progress.retryAt > now ? `at ${formatTime(progress.retryAt, now)}` : 'within a minute'}.` : ''}`
     case 'Reviewed':
-      return `${describeResult(progress.result, ago(progress.at, now))}${progress.commentUrl ? '' : ' It closed before the comment was posted.'}`
+      return `${progress.result.headline} Reviewed ${ago(progress.at, now)}.${progress.commentUrl ? '' : ' It closed before the comment was posted.'}`
     case 'NotReviewed':
       return `Not reviewed. ${sentence(progress.reason)}${progress.cause === 'closed' ? '' : `\nTry again: npx pulldemon review ${entry.url} --post`}`
     case 'Skipped':
@@ -132,16 +120,20 @@ function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: {
 const ORDER: Record<WatchedPullRequest['progress']['_tag'], number> = { Reviewing: 0, Unposted: 1, Waiting: 2, Retrying: 2, NotReviewed: 3, Reviewed: 3, Skipped: 4 }
 
 /** The answer to `pulldemon status`. `live` says if the watcher runs right now. */
-export function formatWatchStatus(state: WatchState, { live, now }: { live: boolean, now: number }): string {
-  const { repositories, pullRequests, today, dailyLimit } = state
+export function formatWatchStatus(state: WatchState, { live, now, installed = false, until }: { live: boolean, now: number, installed?: boolean, until?: string }): string {
+  const { repositories, pullRequests, today, dailyLimit, finished } = state
   const lines: string[] = []
+  const ended = until !== undefined && now >= trialEndsAt(until)
   if (live) {
     const checks = repositories.map(item => item.checkedAt).filter(at => at !== undefined)
     const name = repositories.length === 1 ? repositories[0]!.name : `${repositories.length} repos`
     lines.push(`Watching ${name}. ${checks.length > 0 ? `Last check: ${ago(Math.max(...checks), now)}.` : 'GitHub has not answered yet.'}`)
   }
+  else if (ended) {
+    lines.push(formatTrialEnd({ until, repositories: repositories.map(item => item.name), installed }).trimEnd())
+  }
   else {
-    lines.push('Pulldemon is not running on this machine. New commits wait.', '', 'Start it:', '  npx pulldemon watch')
+    lines.push('Pulldemon is not running on this machine. New commits wait.', '', 'Start it:', installed ? '  pulldemon watch --install' : '  npx pulldemon watch')
   }
 
   if (live && state.pause && state.pause.until > now) {
@@ -165,7 +157,9 @@ export function formatWatchStatus(state: WatchState, { live, now }: { live: bool
   if (live && pullRequests.length === 0 && repositories.every(item => item.checkedAt !== undefined && !item.problem))
     lines.push('', 'You have no open pull requests here.')
 
-  lines.push('', `Reviews today: ${today.date === localDate(now) ? today.started : 0} of ${dailyLimit}.`)
+  lines.push('', `Reviews today: ${today.date === localDate(now) ? today.started : 0} of ${dailyLimit}. Finished in total: ${finished}.`)
+  if (until !== undefined && !ended)
+    lines.push(`The trial ends after ${formatDay(until)}.`)
   lines.push(AI_RULE)
   const others = repositories.reduce((sum, item) => sum + item.others, 0)
   if (others > 0)
@@ -185,7 +179,7 @@ export function formatWatchEvent(event: WatchEvent, state: WatchState, now: numb
       if (progress._tag === 'Reviewing')
         return line(`${name}  Reviewing ${headSha.slice(0, 7)}.`)
       if (progress._tag === 'Reviewed' && progress.commentUrl)
-        return line(`${name}  ${describeResult(progress.result)} ${progress.commentUrl}`)
+        return line(`${name}  ${progress.result.headline} ${progress.commentUrl}`)
       return line(`${name}  ${describe(event.pullRequest, state, { live: true, now }).replace('\n', '\n       ')}`)
     }
     case 'Repository': {

@@ -7,12 +7,18 @@ const MINUTE_MS = 60_000
 export const RETRY_MS = [MINUTE_MS, 10 * MINUTE_MS]
 export const POST_RETRY_MS = [MINUTE_MS, 10 * MINUTE_MS, 60 * MINUTE_MS]
 export const LIMIT_WITHOUT_RESET_MS = 30 * MINUTE_MS
-export const LOGIN_RETRY_MS = 15 * MINUTE_MS
+/** The check is free, so a person who signs in does not wait long. */
+export const LOGIN_RETRY_MS = 5 * MINUTE_MS
+
+/** Asks for the checks of a repository again. It costs a few GitHub calls and no AI run. */
+export const RECHECK_MS = [MINUTE_MS, 15 * MINUTE_MS] as const
 
 /** When a pull request may start its next step, or undefined when nothing is left to do. */
 export function dueAt({ progress }: WatchedPullRequest): number | undefined {
   if (progress._tag === 'Waiting')
     return progress.pushedAt + QUIET_MS
+  if (progress._tag === 'Reviewed')
+    return progress.recheckAt
   return progress._tag === 'Retrying' || progress._tag === 'Unposted' ? progress.retryAt : undefined
 }
 
@@ -47,6 +53,8 @@ export function shortenWaits({ pullRequests, pause }: WatchState, now: number): 
       progress.retryAt = Math.min(progress.retryAt, now + RETRY_MS.at(-1)!)
     else if (progress._tag === 'Unposted')
       progress.retryAt = Math.min(progress.retryAt, now + POST_RETRY_MS.at(-1)!)
+    else if (progress._tag === 'Reviewed' && progress.recheckAt !== undefined)
+      progress.recheckAt = Math.min(progress.recheckAt, now + RECHECK_MS[1])
   }
   // The provider names the end of a plan limit, so that time stays as it is.
   if (pause && pause.kind !== 'limit')

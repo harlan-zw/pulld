@@ -6,7 +6,7 @@ import { formatWatchEvent, formatWatchStatus } from '../src/watch/text.ts'
 const NOW = new Date(2026, 11, 24, 14, 0, 0).getTime()
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
-const review = { result: { _tag: 'Problems' as const, count: 2 }, headSha: 'a', baseSha: 'b', body: '' }
+const review = { result: { outcome: 'problems' as const, headline: 'Fix 2 problems before you merge.' }, headSha: 'a', baseSha: 'b', body: '' }
 
 const EVERY_PROGRESS: Record<string, Progress> = {
   quiet: { _tag: 'Waiting', pushedAt: NOW - 40_000 },
@@ -14,11 +14,11 @@ const EVERY_PROGRESS: Record<string, Progress> = {
   reviewing: { _tag: 'Reviewing', startedAt: NOW - 2 * MINUTE },
   retrying: { _tag: 'Retrying', reason: 'The answer was cut off.', retryAt: NOW + 10 * MINUTE },
   unposted: { _tag: 'Unposted', review, reason: 'GitHub did not answer.', retryAt: NOW + MINUTE, tries: 1 },
-  clear: { _tag: 'Reviewed', result: { _tag: 'Clear' }, at: NOW - 4 * MINUTE, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
+  clear: { _tag: 'Reviewed', result: { outcome: 'clear', headline: 'No problems found.' }, at: NOW - 4 * MINUTE, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
   problems: { _tag: 'Reviewed', result: review.result, at: NOW - 26 * HOUR, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
-  one: { _tag: 'Reviewed', result: { _tag: 'Problems', count: 1 }, at: NOW - 30_000, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
-  look: { _tag: 'Reviewed', result: { _tag: 'Look', reason: 'It changes who can deploy.' }, at: NOW - 3 * HOUR, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
-  partial: { _tag: 'Reviewed', result: { _tag: 'Partial', reason: '2 files were too large.' }, at: NOW - 3 * HOUR, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
+  one: { _tag: 'Reviewed', result: { outcome: 'problems', headline: 'Fix 1 problem before you merge.' }, at: NOW - 30_000, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
+  look: { _tag: 'Reviewed', result: { outcome: 'look', headline: 'Please read release.yml yourself. No problems found.' }, at: NOW - 3 * HOUR, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
+  partial: { _tag: 'Reviewed', result: { outcome: 'partial', headline: 'Please read the rest yourself. No problems found in the part reviewed.' }, at: NOW - 3 * HOUR, commentUrl: 'https://github.com/acme/app/pull/1#issuecomment-1' },
   uncommented: { _tag: 'Reviewed', result: review.result, at: NOW - 3 * HOUR },
   failed: { _tag: 'NotReviewed', cause: 'failed', reason: 'The answer was cut off.', at: NOW - HOUR },
   closed: { _tag: 'NotReviewed', cause: 'closed', reason: 'It closed before the review finished.', at: NOW - HOUR },
@@ -44,12 +44,12 @@ describe('pulldemon status while watching', () => {
     ['reviewing', 'Reviewing now. It started 2 min ago.'],
     ['retrying', 'Not reviewed yet. The answer was cut off. Next try at 14:10.'],
     ['unposted', 'Reviewed, but the comment is not on GitHub yet. GitHub did not answer. Next try at 14:01.'],
-    ['clear', 'No problems found, 4 min ago.'],
-    ['problems', 'Fix 2 problems. Reviewed 1 day ago.'],
-    ['one', 'Fix 1 problem. Reviewed 30 seconds ago.'],
-    ['look', 'Please look. It changes who can deploy. Reviewed 3 h ago.'],
-    ['partial', 'Only partly reviewed, 3 h ago. 2 files were too large.'],
-    ['uncommented', 'Fix 2 problems. Reviewed 3 h ago. It closed before the comment was posted.'],
+    ['clear', 'No problems found. Reviewed 4 min ago.'],
+    ['problems', 'Fix 2 problems before you merge. Reviewed 1 day ago.'],
+    ['one', 'Fix 1 problem before you merge. Reviewed 30 seconds ago.'],
+    ['look', 'Please read release.yml yourself. No problems found. Reviewed 3 h ago.'],
+    ['partial', 'Please read the rest yourself. No problems found in the part reviewed. Reviewed 3 h ago.'],
+    ['uncommented', 'Fix 2 problems before you merge. Reviewed 3 h ago. It closed before the comment was posted.'],
     ['failed', 'Not reviewed. The answer was cut off.\nTry again: npx pulldemon review https://github.com/acme/app/pull/1 --post'],
     ['closed', 'Not reviewed. It closed before the review finished.'],
     ['draft', 'Not reviewed. It is a draft. Mark it ready to get a review.'],
@@ -78,6 +78,15 @@ describe('pulldemon status while watching', () => {
     expect(top({ kind: 'limit', reason: 'Claude reached its usage limit. Retry after capacity returns.', until: NOW + HOUR })).toBe('Paused until 15:00. Claude reached its usage limit.')
     expect(top({ kind: 'login', reason: 'Claude Code is not signed in. Run claude auth login.', until: NOW + HOUR })).toBe('Paused. Claude Code is not signed in. Run claude auth login. Next try at 15:00.')
     expect(top({ kind: 'limit', reason: 'Old.', until: NOW - HOUR })).toBe('You have no open pull requests here.')
+  })
+
+  it('shows the last day of a trial from the start, and what to do after it', () => {
+    const state = stateWith(EVERY_PROGRESS.clear!, { finished: 31 })
+    expect(formatWatchStatus(state, { live: true, now: NOW, until: '2026-12-24' })).toContain('The trial ends after 24 December 2026.')
+    const ended = formatWatchStatus(state, { live: false, now: NOW, until: '2026-12-23' })
+    expect(ended).toMatch(/^The trial ended on 23 December 2026, so reviews have stopped\. Pick one to go on:\n/)
+    expect(ended).toContain('Finished in total: 31.')
+    expect(ended).not.toContain('is not running')
   })
 
   it('names the review that runs now, and promises a start only to the next one', () => {
@@ -144,7 +153,7 @@ describe('pulldemon status while watching', () => {
   })
 
   it('reads well as a whole', () => {
-    const state = stateWith([EVERY_PROGRESS.clear!, EVERY_PROGRESS.reviewing!, EVERY_PROGRESS.draft!], { today: { date: '2026-12-24', started: 7 } })
+    const state = stateWith([EVERY_PROGRESS.clear!, EVERY_PROGRESS.reviewing!, EVERY_PROGRESS.draft!], { today: { date: '2026-12-24', started: 7 }, finished: 31 })
     state.repositories[0]!.others = 4
     expect(`\n${formatWatchStatus(state, { live: true, now: NOW })}`).toBe(`
 Watching acme/app. Last check: 20 seconds ago.
@@ -153,12 +162,12 @@ Watching acme/app. Last check: 20 seconds ago.
     Reviewing now. It started 2 min ago.
 
   acme/app #1  Export orders
-    No problems found, 4 min ago.
+    No problems found. Reviewed 4 min ago.
 
   acme/app #3  Export orders
     Not reviewed. It is a draft. Mark it ready to get a review.
 
-Reviews today: 7 of 20.
+Reviews today: 7 of 20. Finished in total: 31.
 Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.
 Other people opened 4 pull requests. Pulldemon does not review those.
 `)
@@ -172,7 +181,7 @@ Other people opened 4 pull requests. Pulldemon does not review those.
   })
 
   it('hides older results, and says how many', () => {
-    const text = formatWatchStatus(stateWith(Array.from({ length: 14 }, (_, index) => ({ _tag: 'Reviewed', result: { _tag: 'Clear' }, at: NOW - index * HOUR, commentUrl: 'x' }))), { live: true, now: NOW })
+    const text = formatWatchStatus(stateWith(Array.from({ length: 14 }, (_, index) => ({ _tag: 'Reviewed', result: { outcome: 'clear', headline: 'No problems found.' }, at: NOW - index * HOUR, commentUrl: 'x' }))), { live: true, now: NOW })
     expect(text.match(/No problems found/g)).toHaveLength(10)
     expect(text).toContain('4 older results are not shown. See them with npx pulldemon status --json.')
   })

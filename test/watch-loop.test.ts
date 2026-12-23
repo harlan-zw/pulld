@@ -1,7 +1,7 @@
 import type { Result, TaskFailure } from '../src/types.ts'
 import type { OpenPullRequest } from '../src/watch/github.ts'
-import type { ReviewFailure, RunWatchOptions, WatchEnd } from '../src/watch/loop.ts'
-import type { FinishedReview, WatchState } from '../src/watch/state.ts'
+import type { ReviewFailure, RunWatchOptions, WatchEnd, WatchSteps } from '../src/watch/loop.ts'
+import type { FinishedReview, ReviewResult, WatchState } from '../src/watch/state.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,6 +20,9 @@ const sha = (name: string): string => name.padEnd(40, '0')
 /** The provider itself said that the plan is used up. */
 const LIMIT: ReviewFailure = { _tag: 'Capacity', message: 'limit', limitConfirmed: true }
 
+const CLEAR = { outcome: 'clear', headline: 'No problems found.' } as const
+const RUNNING = { outcome: 'running', headline: 'No problems found so far. Checks are still running.' } as const
+
 type Pull = Partial<OpenPullRequest> & { number: number, headSha: string }
 
 /** GitHub and the reviewer, in memory. Time is fake, so a day passes in a moment. */
@@ -36,6 +39,10 @@ class World {
   reviewMs = 2 * MINUTE
   onReview: (number: number, headSha: string) => ReviewFailure | undefined = () => undefined
   onPost: () => TaskFailure | undefined = () => undefined
+  result: ReviewResult = CLEAR
+  /** What GitHub says about the checks when watch asks again. */
+  checks: () => Awaited<ReturnType<WatchSteps['recheck']>> = () => ok(undefined)
+  rechecks: number[] = []
 
   constructor(readonly path: string) {}
 
@@ -57,6 +64,10 @@ class World {
   }
 
   steps: RunWatchOptions['steps'] = {
+    recheck: async () => {
+      this.rechecks.push(Date.now())
+      return this.checks()
+    },
     review: async ({ number, headSha, signal }): Promise<Result<FinishedReview, ReviewFailure>> => {
       const entry: World['reviews'][number] = { number, headSha, at: Date.now() }
       this.reviews.push(entry)
@@ -71,7 +82,7 @@ class World {
       if (cancelled)
         return err({ _tag: 'Permanent', message: 'The review was cancelled.' })
       const failure = this.onReview(number, headSha)
-      return failure ? err(failure) : ok({ result: { _tag: 'Clear' }, headSha, baseSha: sha('base'), body: `review of ${headSha}` })
+      return failure ? err(failure) : ok({ result: this.result, headSha, baseSha: sha('base'), body: `review of ${headSha}` })
     },
     post: async ({ number, headSha }, review) => {
       const failure = this.onPost()
@@ -156,7 +167,7 @@ describe('pulldemon watch: when a review starts', () => {
 
     expect(world.reviews.map(review => review.headSha)).toEqual([sha('cc')])
     expect(world.posts).toEqual([{ number: 1, headSha: sha('cc') }])
-    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: { _tag: 'Clear' } })
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: CLEAR })
   })
 
   it('starts within two minutes of a push, and never before 90 quiet seconds', async () => {
@@ -556,6 +567,20 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(progress(session)).toMatchObject({ _tag: 'Reviewed', commentUrl: expect.any(String) })
   })
 
+  it('never blames one pull request for a login that locks again and again', async () => {
+    // For example a Mac Keychain, which locks after every sleep. The setup check finds it before a review starts.
+    const locked = { _tag: 'Authorization', message: 'Your Keychain is locked. Sign in to this Mac.', beforeStart: true } as const
+    const session = start()
+    for (let round = 1; round <= 5; round++) {
+      world.push(1, `a${round}`, { pushedAt: Date.now() - HOUR })
+      world.push(2, `b${round}`, { pushedAt: Date.now() - 2 * HOUR })
+      const until = Date.now() + 45 * MINUTE
+      world.onReview = number => number === 1 && Date.now() < until ? locked : undefined
+      await pass(75 * MINUTE)
+      expect(progress(session, 1)).toMatchObject({ _tag: 'Reviewed' })
+    }
+  })
+
   it('stops at the daily limit, and goes on the next day', async () => {
     for (let number = 1; number <= 5; number++)
       world.push(number, `a${number}`, { pushedAt: START - HOUR })
@@ -583,6 +608,71 @@ describe('pulldemon watch: when a review cannot run', () => {
     await pass(5 * MINUTE)
     expect(session.state.repositories[0]!.problem).toBeUndefined()
     expect(world.posts).toHaveLength(1)
+  })
+})
+
+describe('pulldemon watch: checks that still run', () => {
+  it('looks again until they finish, updates the comment once, and pays for no second review', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.result = RUNNING
+    const session = start()
+    await pass(12 * MINUTE)
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: RUNNING })
+    const early = world.rechecks.length
+    expect(early).toBeGreaterThan(1)
+
+    world.checks = () => ok(CLEAR)
+    await pass(6 * MINUTE)
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: CLEAR, commentUrl: expect.any(String) })
+    const done = world.rechecks.length
+    await pass(3 * HOUR)
+    expect(world.rechecks).toHaveLength(done)
+    expect(world.reviews).toHaveLength(1)
+    expect(session.log.filter(line => line === '#1 aa Reviewed')).toHaveLength(2)
+  })
+
+  it('asks less often as time passes, and stops after a day', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.result = RUNNING
+    start()
+    await pass(48 * HOUR)
+    expect(world.rechecks.length).toBeLessThan(110)
+    expect(world.rechecks.at(-1)! - START).toBeLessThan(25 * HOUR)
+  })
+
+  it('goes on after a restart, and forgets it on a new commit', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.result = RUNNING
+    const first = start()
+    await pass(5 * MINUTE)
+    await first.stop()
+    const before = world.rechecks.length
+    const session = start()
+    await pass(20 * MINUTE)
+    expect(world.rechecks.length).toBeGreaterThan(before)
+    world.result = CLEAR
+    world.push(1, 'bb')
+    await pass(10 * MINUTE)
+    const after = world.rechecks.length
+    await pass(HOUR)
+    expect(world.rechecks).toHaveLength(after)
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: CLEAR })
+  })
+
+  it('keeps the review when GitHub does not answer, and works during a plan limit', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.result = RUNNING
+    const session = start()
+    await pass(3 * MINUTE)
+    world.push(2, 'bb', { pushedAt: Date.now() - HOUR })
+    world.onReview = () => LIMIT
+    world.checks = () => err({ _tag: 'Transient', message: 'GitHub did not answer.' })
+    await pass(10 * MINUTE)
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: RUNNING })
+    world.checks = () => ok(CLEAR)
+    await pass(10 * MINUTE)
+    expect(session.state.pause).toBeDefined()
+    expect(progress(session)).toMatchObject({ result: CLEAR })
   })
 })
 
@@ -654,7 +744,7 @@ describe('pulldemon watch: when something else breaks', () => {
     await pass(2.5 * MINUTE)
     world.pulls = []
     await pass(5 * MINUTE)
-    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: { _tag: 'Clear' }, unposted: { body: `review of ${sha('aa')}` } })
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed', result: CLEAR, unposted: { body: `review of ${sha('aa')}` } })
     expect(progress(session)).not.toHaveProperty('commentUrl')
   })
 

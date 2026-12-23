@@ -40,7 +40,7 @@ describe('the saved state of pulldemon watch', () => {
 
   it('reads every kind of progress back', () => {
     const path = join(dir, 'watch.json')
-    const review = { result: { _tag: 'Clear' as const }, headSha: 'a', baseSha: 'b', body: 'text' }
+    const review = { result: { outcome: 'clear' as const, headline: 'No problems found.' }, headSha: 'a', baseSha: 'b', body: 'text' }
     const all: Progress[] = [
       { _tag: 'Waiting', pushedAt: 1 },
       { _tag: 'Reviewing', startedAt: 1 },
@@ -85,7 +85,7 @@ describe('the saved state of pulldemon watch', () => {
 
   it('continues from the last run, but drops repositories that the person removed', () => {
     const state = createWatchState([REPO, 'acme/old'], 20, START)
-    const reviewed = { title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewed' as const, result: { _tag: 'Clear' as const }, at: START } }
+    const reviewed = { title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewed' as const, result: { outcome: 'clear' as const, headline: 'No problems found.' }, at: START } }
     state.pullRequests.push({ ...reviewed, repository: REPO, number: 1 }, { ...reviewed, repository: 'acme/old', number: 2 })
     state.pause = { kind: 'limit', reason: 'limit', until: START + HOUR }
     state.today.started = 4
@@ -115,7 +115,7 @@ describe('the saved state of pulldemon watch', () => {
   it('keeps the ten newest closed pull requests, and every open one', () => {
     const state = createWatchState([REPO], 20, START)
     for (let number = 1; number <= 15; number++)
-      state.pullRequests.push({ repository: REPO, number, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewed', result: { _tag: 'Clear' }, at: START } })
+      state.pullRequests.push({ repository: REPO, number, title: '', url: '', headSha: sha('aa'), baseRef: 'main', attempts: 1, progress: { _tag: 'Reviewed', result: { outcome: 'clear' as const, headline: 'No problems found.' }, at: START } })
     pruneClosed(state, entry => entry.number === 1)
     expect(state.pullRequests.map(entry => entry.number)).toEqual([1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
   })

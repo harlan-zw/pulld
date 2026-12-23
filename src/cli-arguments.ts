@@ -216,7 +216,7 @@ interface TokenizedFlags {
   booleans: Set<string>
 }
 
-function tokenizeArgs(
+export function tokenizeArgs(
   args: readonly string[],
   valueFlags: ReadonlySet<string>,
   booleanFlags: ReadonlySet<string>,
@@ -266,7 +266,7 @@ function tokenizeArgs(
   return ok({ positionals, values, booleans })
 }
 
-function parseIntFlag(raw: string | undefined, name: string, min: number, max: number): Result<number | undefined, TaskFailure> {
+export function parseIntFlag(raw: string | undefined, name: string, min: number, max: number): Result<number | undefined, TaskFailure> {
   if (raw === undefined)
     return ok(undefined)
   const parsed = Number(raw)
@@ -1607,6 +1607,7 @@ Usage:
   pulld ps [--relay URL] [--token TOKEN] [--json]
   pulld action [--relay URL] [--prompt TEXT] [--agent auto] [--outputs LIST] [--verify CMD]
   pulld submit --repo owner/name --prompt TEXT [--trigger manual] [--trust-tier trusted] [--agent auto] [--outputs LIST] [--watch]
+  pulld watch [owner/repo ...] [--daily-limit N] [--follow] [--until YYYY-MM-DD] [--install [--dry-run] | --uninstall] [--json]
   pulld watch <job-id> [--after-seq N] [--relay URL] [--token TOKEN]
   pulld cancel <job-id> [--reason TEXT] [--relay URL] [--token TOKEN]
   pulld collect <ci-review|dependency-updates|stale-prs> [--repo owner/name] [--default-branch main] [--out FILE] [--json]
