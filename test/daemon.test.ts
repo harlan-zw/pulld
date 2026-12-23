@@ -2654,10 +2654,18 @@ describe('startPulldDaemon', () => {
       const tiers = hello?._tag === 'DaemonHello' ? Object.fromEntries(hello.drivers.map(driver => [driver.kind, driver.trustTiers])) : {}
       expect(tiers).toEqual({ claude: ['untrusted'], opencode: ['untrusted'], http: ['trusted', 'untrusted'], codex: [], agy: [] })
 
-      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-mac-trusted', backend: 'claude', trustTier: 'trusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
-      const finished = () => ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === 'job-mac-trusted' && f.event.type === 'job.completed')
-      await waitFor(() => finished() !== undefined)
-      expect(finished()).toMatchObject({ event: { status: 'failed', message: expect.stringContaining('macOS lets an agent with a shell read secrets') } })
+      const refused = [
+        { id: 'claude-trusted', backend: 'claude', trustTier: 'trusted' },
+        { id: 'codex-untrusted', backend: 'codex', trustTier: 'untrusted' },
+        { id: 'pinned-model', backend: 'auto', model: 'gpt-6.2-sol', trustTier: 'untrusted' },
+        { id: 'pinned-claude', backend: 'auto', model: 'claude-opus-5-5', trustTier: 'trusted' },
+      ] as const
+      for (const job of refused) {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ ...job, allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+        const finished = () => ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === job.id && f.event.type === 'job.completed')
+        await waitFor(() => finished() !== undefined)
+        expect(finished(), job.id).toMatchObject({ event: { status: 'failed', message: `This Mac cannot run this ${job.trustTier} job, because macOS lets an agent with a shell read secrets from your other programs. Run the daemon with --sandbox docker, or on Linux.` } })
+      }
     }
     finally {
       await handle.stop()

@@ -110,7 +110,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
     : requested === 'http'
       ? 'Check PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL for the HTTP provider.'
       : onSeatbelt(options)
-        ? 'Start Ollama and set PULLD_HTTP_MODEL. Then run "npx pulldemon review --driver http". Or configure OpenCode with OPENAI_API_KEY.'
+        ? 'Start Ollama and set PULLD_HTTP_MODEL. Then run "npx pulldemon review --driver http". Or configure OpenCode with OPENAI_API_KEY, which nobody has tested on a Mac yet.'
         : 'Configure Codex or OpenCode with OPENAI_API_KEY locally, or select a local model with "pulld review --driver http".'
   return { statuses, selection: err({ detail, remedy }) }
 }

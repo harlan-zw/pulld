@@ -1831,7 +1831,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
       if (!activeDriver) {
-        if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
+        const isBlockedHere = ({ kind, ready }: DaemonDriverStatus): boolean => ready && (job.backend === 'auto' || job.backend === kind) && isDriverBlockedForJob(kind, job)
+        // A Mac has one reason for every agent that it does not start, so it comes before the others.
+        if (options.sandboxBackend === 'seatbelt' && [...driverStatuses.values()].some(isBlockedHere)) {
+          finishWithStatus(
+            'failed',
+            `This Mac cannot run this ${job.trustTier} job, because ${SEATBELT_SHELL_REASON} Run the daemon with --sandbox docker, or on Linux.`,
+          )
+        }
+        else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus(
             'failed',
             'Codex read-only sandbox cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; use backend "auto" or "claude".',
@@ -1840,7 +1848,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
           finishWithStatus(
             'failed',
-            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon.${options.sandboxBackend === 'seatbelt' ? ` This is a Mac, and ${SEATBELT_SHELL_REASON}` : ''}`,
+            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon.`,
           )
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
