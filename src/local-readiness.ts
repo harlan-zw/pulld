@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
 import { CODEX_SIGNED_OUT } from './drivers/codex.ts'
-import { createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { createDefaultDrivers, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { detectSandboxBackend, findProgram } from './sandbox.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -61,13 +61,15 @@ export function detectLocalSandbox(options: {
 
 type ClaudeLogin = Result<string, { detail: string, command: string }>
 
+const quotePath = (path: string): string => /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replaceAll('\'', '\'\\\'\'')}'`
+
 function findLinuxClaudeLogin(env: NodeJS.ProcessEnv): ClaudeLogin {
   const file = claudeLoginPath(env)
   const info = statSync(file, { throwIfNoEntry: false })
   if (!info?.isFile())
     return err({ detail: 'Claude Code is not signed in.', command: 'claude auth login' })
   if ((info.mode & 0o077) !== 0 || info.uid !== process.getuid?.())
-    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${file}` })
+    return err({ detail: 'Other users on this machine can read your Claude login.', command: `chmod 600 ${quotePath(file)}` })
   return ok(file)
 }
 
@@ -147,6 +149,17 @@ export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.Proce
   }
 }
 
+/** A provider that the person set up, with an address or a key, and that may review this change but is not ready. */
+function findStoppedProvider(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[]): DaemonDriverStatus | undefined {
+  const { access, env, profile, sandboxed } = options
+  return statuses.find(({ kind, ready }) => {
+    const credential = providerCredential(kind, env, sandboxed)
+    return !ready && access[credential]._tag === 'Allowed' && (profile?.driverOrder.includes(kind) ?? true) && (kind === 'http'
+      ? isHttpDriverEnabled(env, profile)
+      : credential === 'apiKey' && findProgram(kind, env.PATH) !== undefined)
+  })
+}
+
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
   const { env, profile, model, sandboxed, access } = options
   const credential = providerCredential(kind, env, sandboxed)
@@ -214,6 +227,15 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
   const problem = statuses.find(driver => driver.kind === requested)?.detail
   const unavailable = `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
 
+  const stopped = requested === 'auto' ? findStoppedProvider(options, statuses) : undefined
+  if (stopped) {
+    const useLogin = access.planLogin._tag === 'Allowed' ? ` To use your Claude login instead, run:\n  ${reviewCommand} --driver claude` : ''
+    return {
+      detail: `You set up ${stopped.kind}, but it is not ready. ${stopped.detail ?? ''}`.trim(),
+      remedy: `Fix ${stopped.kind}, or run "pulld review --driver claude" to use your Claude login.`,
+      next: `Fix it, then run the review again.${useLogin}`,
+    }
+  }
   const alternative = statuses.find(driver => driver.ready)
   if (alternative) {
     return {
@@ -254,9 +276,9 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   const statuses = await probeAllDrivers(drivers, options.signal)
   const requested = options.requested ?? options.profile.defaultAgent
   const select = (candidates: readonly DaemonDriverStatus[]) => selectReadyDriver(drivers, candidates, requested, options.profile.driverOrder)
-  // A model or a key that the person set up wins. Their own login is the last choice, unless they name it.
+  // A model or a key that the person set up wins. If it is not ready, their code must not go to another company.
   const setUp = statuses.filter(({ kind }) => !options.sandboxed || !['planLogin', 'chatGptLogin'].includes(providerCredential(kind, options.env, true)))
-  const selected = select(setUp) ?? select(statuses)
+  const selected = select(setUp) ?? (requested === 'auto' && findStoppedProvider(options, statuses) ? null : select(statuses))
   if (selected)
     return { statuses, selection: ok(selected) }
 

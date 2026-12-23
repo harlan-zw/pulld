@@ -1018,7 +1018,7 @@ describe('claude driver', () => {
     expect(await driver.run(makeContext({ sandbox }).ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
     expect(calls).toHaveLength(0)
 
-    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs' } }).ctx)
+    await driver.run(makeContext({ sandbox: { ...sandbox, guardScriptPath: '/tmp/cfg/path-guard.mjs', guardNodePath: '/opt/node' } }).ctx)
     const { args, options } = calls[0]!
     expect(options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
     expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toMatchObject({ permissions: { deny: ['Read(//home/ana/.claude/.credentials.json)'] } })
@@ -1149,6 +1149,106 @@ describe('claude driver', () => {
     expect(auth._tag).toBe('Err')
     if (auth._tag === 'Err')
       expect(auth.error._tag).toBe('Authorization')
+  })
+})
+
+describe('review finding lines', () => {
+  const finding = { summary: 'Bug', proof: 'It breaks.', severity: 'high', confidence: 90 }
+  const review = (findings: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings }] })
+
+  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string) {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-lines-'))
+    try {
+      for (const [name, text] of Object.entries(files))
+        await writeFile(join(workspaceDir, name), text)
+      if (linkTo)
+        await symlink(linkTo, join(workspaceDir, 'link'))
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings) })}\n`] }])
+      const { ctx, events } = makeContext({
+        job: makeJob({ allowedOutputs: ['post_review'], metadata }),
+        sandbox: { workspaceDir, agentConfigDir: '/tmp/pulld-config', mcps: {} },
+      })
+      const result = await runReviewTurn(createCodexDriver({ spawn }), ctx, 42, { freshContext: async () => ok(ctx) })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      return { result: result.value, events }
+    }
+    finally {
+      await rm(workspaceDir, { recursive: true, force: true })
+    }
+  }
+
+  const patch = [
+    'diff --git a/a.ts b/a.ts',
+    '--- a/a.ts',
+    '+++ b/a.ts',
+    '@@ -101,1 +101,3 @@',
+    ' const before = 1',
+    '+const added = 2',
+    '+const last = 3',
+    '',
+  ].join('\n')
+
+  it('turns a patch row into the source line and keeps a correct line', async () => {
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 1, quote: 'const added = 2' },
+    ])
+    const expected = [
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 103 },
+      { ...finding, path: 'a.ts', line: 102 },
+    ]
+    expect(result.review.findings).toEqual(expected)
+    expect(result.proposals).toMatchObject([{ type: 'post_review', findings: expected }])
+  })
+
+  it('reads the incremental patch first and the head file for lines outside the change', async () => {
+    const { result } = await reviewWith({
+      '.pulld-incremental.patch': patch,
+      '.pulld-diff.patch': patch.replace('diff --git a/a.ts b/a.ts', 'diff --git a/a.ts b/a.ts\nindex 1111111..2222222 100644'),
+      'b.ts': 'one\ntwo\nthree',
+    }, [
+      { ...finding, path: 'a.ts', line: 7 },
+      { ...finding, path: 'b.ts', line: 1, quote: 'three' },
+    ], { incremental: true })
+    expect(result.review.findings).toMatchObject([{ path: 'a.ts', line: 103 }, { path: 'b.ts', line: 3 }])
+  })
+
+  it('keeps the finding but drops a line that nothing confirms', async () => {
+    const { result, events } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'a.ts', line: 900 }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts' }])
+    expect(events).toContainEqual({ type: 'agent.log', stream: 'system', summary: 'Line not confirmed for 1 finding. Showing the file only.' })
+  })
+
+  // GitHub reviews can unpack the base commit. Its line numbers differ in a changed file.
+  it('trusts a changed file only from the reviewed commit', async () => {
+    const files = { '.pulld-diff.patch': patch, 'a.ts': 'x\n'.repeat(200), 'b.ts': 'one\ntwo\nthree' }
+    const findings = [{ ...finding, path: 'a.ts', line: 150 }, { ...finding, path: 'b.ts', line: 1, quote: 'three' }]
+    const head = await reviewWith(files, findings, { snapshotHeadVerified: true })
+    expect(head.result.review.findings).toMatchObject([{ path: 'a.ts', line: 150 }, { path: 'b.ts', line: 3 }])
+    const base = await reviewWith(files, findings, { snapshotHeadVerified: false })
+    expect(base.result.review.findings).toEqual([{ ...finding, path: 'a.ts' }, { ...finding, path: 'b.ts', line: 3 }])
+  })
+
+  it('never reads through a folder link that leaves the workspace', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'pulld-outside-'))
+    await writeFile(join(outside, 'secret.txt'), 'one\nsecret text\n')
+    const { result } = await reviewWith({ '.pulld-diff.patch': patch }, [{ ...finding, path: 'link/secret.txt', line: 1, quote: 'secret text' }], {}, outside)
+      .finally(() => rm(outside, { recursive: true, force: true }))
+    expect(result.review.findings).toEqual([{ ...finding, path: 'link/secret.txt' }])
+  })
+
+  it('leaves lines alone when the workspace has no patch', async () => {
+    const { result } = await reviewWith({}, [{ ...finding, path: 'a.ts', line: 7, quote: 'const last = 3' }])
+    expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts', line: 7 }])
+  })
+
+  it('asks for the source line and its text', () => {
+    const prompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
+    expect(prompt).toContain('"quote":')
+    expect(prompt).toMatch(/never the row number of the patch/i)
   })
 })
 

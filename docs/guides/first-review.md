@@ -32,7 +32,7 @@ npx pulldemon review
 Skip the first command if you are signed in. The review counts toward the limits of your Claude plan.
 Pulldemon finds Claude Code from its own installer, npm, nvm or fnm.
 From your Claude folder, only the login file enters the sandbox. The reviewer's tools cannot read it.
-If you also set up a local model or an API key, Pulldemon uses that first. To choose Claude, add `--driver claude`.
+If you also set up a local model or an API key, Pulldemon uses that. If it is not ready, the review stops, and your code does not go to Claude instead. To choose Claude, add `--driver claude`.
 Read [how Pulldemon handles your login](../../COMPLIANCE.md#your-own-claude-login-in-a-local-review) before you use it.
 
 You can use your ChatGPT login instead. Install Codex, then sign in.
@@ -138,7 +138,8 @@ git config --add pulldemon.mine upstream/main
 
 If you clone a stranger's repository, its branches are on your main remote, so they count as yours.
 A change that you apply and commit yourself counts as yours, also when someone else wrote it.
-In both cases, use a local model if you do not trust the code.
+The same is true for a pull request that you or a bot copied to a branch of your main remote, for example to run CI.
+In these cases, use a local model if you do not trust the code.
 Without the sandbox, Pulldemon spends a login or a key only on your own changes.
 
 ## Connect GitHub
