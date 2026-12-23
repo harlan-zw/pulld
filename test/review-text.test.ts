@@ -178,8 +178,13 @@ describe('the terminal text', () => {
 
   it('cannot be tricked into moving the cursor or hiding text', () => {
     const evil = { ...problem, summary: 'Hidden \u001B[2J\u001B[1A text', proof: 'a\rb', quote: '\u001B[8msecret', path: 'src/\u001B[0m.ts' }
-    const text = renderTerminalReview({ report: { ...empty, problems: [evil], notes: [evil] }, target: { kind: 'edits' } })
-    expect(text.includes('\u001B') || text.includes('\r')).toBe(false)
+    const url = 'https://example.com/\u001B[2J'
+    const checks = { state: 'failed' as const, name: 'CI \u001B[8m', url }
+    for (const report of [{ ...empty, problems: [evil], notes: [evil], checks }, { ...empty, checks }]) {
+      const text = renderTerminalReview({ report, target: { kind: 'branch', base: 'main\u001B[1A' }, posted: { url, updated: true }, footer: 'Reviewer \u009B8m' })
+      // eslint-disable-next-line no-control-regex
+      expect(text).not.toMatch(/[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/)
+    }
   })
 
   it('colours only the first line, and only when asked', () => {

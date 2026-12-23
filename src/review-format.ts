@@ -12,7 +12,7 @@ import type {
   SafeOutputProposal,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
-import { formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
+import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
 import {
@@ -130,11 +130,18 @@ export interface PartialReview {
   reason: string
   /** Changed files that did not fit in the review. */
   omittedFiles?: readonly string[]
+  /** The headline of an earlier review that blocked. A partial review does not clear it. */
+  previousBlocked?: string
+  /** The stored result behind that headline. */
+  previousReview?: ReviewResult
   /** Set when a later run can finish the review. */
   retry?: ReviewRetry
 }
 
 const MAX_LISTED_OMITTED_FILES = 10
+
+const PARTIAL_REVIEW_LEAD = '**Partial review.**'
+const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
@@ -144,11 +151,45 @@ export function describePartialReview(partial: PartialReview): string {
   return `${cleanLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
 }
 
-/** A partial review always asks for a person, so no renderer can call it Ready. */
-function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview }): ReviewRiskFlag | undefined {
-  if (!input.partial || input.riskFlag?.kind === 'delicate')
+const UNREAD_FILE_LABEL = 'file not read'
+
+/** Names files that a rule left out, in one line. */
+export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository'): string | undefined {
+  if (files.length === 0)
+    return undefined
+  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).map(file => `\`${cleanLine(file).replaceAll('`', '')}\``).join(', ')
+  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
+  return `Not read: ${listed}${more} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`
+}
+
+/** A review that missed a file always asks for a person, so no renderer can call it Ready. */
+function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string }): ReviewRiskFlag | undefined {
+  if (input.riskFlag)
     return input.riskFlag
-  return { ...input.riskFlag, kind: 'review', label: 'partial review' }
+  if (input.partial)
+    return { kind: 'review', label: 'partial review' }
+  return input.notRead ? { kind: 'review', label: UNREAD_FILE_LABEL } : undefined
+}
+
+/**
+ * Reads the blocking headline that a partial review did not clear.
+ * Reviewer text can imitate these lines, so a comment that names a reviewed commit never counts.
+ */
+export function extractUnclearedHeadline(overviewBody: string): string | undefined {
+  if (extractReviewedSha(overviewBody))
+    return undefined
+  const lines = overviewBody.split(/\r?\n/)
+  const at = lines.indexOf(NOT_CLEARED_LINE)
+  return at < 0 ? undefined : /^<sub>Previous: ([^<]+)<\/sub>$/.exec(lines[at + 2] ?? '')?.[1]
+}
+
+function partialReviewLines(partial: PartialReview | undefined, blocked: boolean): string[] {
+  if (!partial)
+    return []
+  const earlier = !blocked && partial.previousBlocked
+    ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
+    : []
+  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...earlier]
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
@@ -238,6 +279,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
   partial?: PartialReview
+  /** Names the files that a rule left out of the review. Such a review is never Ready. */
+  notRead?: string
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
@@ -261,6 +304,8 @@ export interface LegacyReviewInput extends ReviewBranding {
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
   partial?: PartialReview
+  /** Names the files that a rule left out of the review. Such a review is never Ready. */
+  notRead?: string
 }
 
 export interface InlineFindingRenderOptions {
@@ -734,16 +779,23 @@ export function readReviewResult(overviewBody: string): ReviewResult | undefined
   const review = resultFromWords(extractStatusHeadline(overviewBody))
   if (!review)
     return
-  if (isFinished(review))
-    return { ...review, problems: readVisibleProblems(overviewBody) }
-  const previous = resultFromWords(PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim())
-  return previous && isFinished(previous) ? { ...review, previous } : review
+  const finished = isFinished(review)
+  const read = finished ? { ...review, problems: readVisibleProblems(overviewBody) } : review
+  const previous = resultFromWords(finished ? extractUnclearedHeadline(overviewBody) : PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim())
+  return previous && isFinished(previous) ? { ...read, ...(finished ? { partial: true } : {}), previous } : read
 }
 
-/** The last review that reached a result. A new run keeps it until it has its own. */
+/** The last review that reached a result. A new run keeps it until it has its own, and a partial review does not clear a blocker. */
 export function readFinishedReview(overviewBody: string): ReviewResult | undefined {
   const review = readReviewResult(overviewBody)
-  return review && isFinished(review) ? review : review?.previous
+  if (!review || !isFinished(review))
+    return review?.previous
+  const { previous } = review
+  if (!review.partial || blocksMerge(review) || !previous || !blocksMerge(previous))
+    return review
+  // The blocker stands, and the partial review knows the newest state of each problem.
+  const known = new Set(review.problems.map(problem => problem.id))
+  return { ...previous, problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))] }
 }
 
 /** Extracts all finding fingerprints embedded in a comment body. */
@@ -972,9 +1024,9 @@ function buildFollowUpSection(
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
     const fp = problemId(finding)
+    // No Fix box until repairs land reliably. A ticked Fix box in an older comment still works.
     const controls = showControls
       ? [
-          `  ${formatActionCheckbox({ kind: 'fix', fingerprint: fp }, 'Fix')}`,
           `  ${formatActionCheckbox({ kind: 'file-issue', fingerprint: fp }, 'File issue')}`,
           `  ${formatActionCheckbox({ kind: 'dismiss', fingerprint: fp }, 'Dismiss')}`,
         ]
@@ -1385,6 +1437,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
       problems: [...[...blocking, ...listedFollowUps].map(storedProblem), ...(input.closedProblems ?? [])],
       ...(input.followed?.length ? { followed: [...input.followed] } : {}),
+      ...unclearedReview(input.partial, verdict),
     }),
   ]
 
@@ -1428,7 +1481,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
     ...(input.suggestUpdate ? [UPDATE_HINT, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
-    ...(input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []),
+    ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
+    ...(input.notRead ? [input.notRead, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1481,6 +1535,11 @@ function problemId(finding: IdentifiedFinding): string {
   return finding.id ?? findingFingerprint(finding)
 }
 
+/** Keeps the earlier blocker, unless this review blocks by itself. */
+function unclearedReview(partial: PartialReview | undefined, result: ReviewResultName): Pick<ReviewResult, 'previous'> {
+  return partial?.previousReview && !blocksMerge({ result, problems: [] }) ? { previous: partial.previousReview } : {}
+}
+
 function storedProblem(finding: IdentifiedFinding): StoredProblem {
   const why = cleanLine(finding.proof)
   const fix = finding.fix ? cleanFindingAction(finding.fix) : ''
@@ -1526,7 +1585,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [] }),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [], ...unclearedReview(input.partial, result) }),
   ]
 
   const footer = formatSummaryFooter(input)
@@ -1538,7 +1597,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const partialLines = input.partial ? [`**Partial review.** ${describePartialReview(input.partial)}`, ''] : []
+  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : [])]
   const headerLines = [...markers, status, '', ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0

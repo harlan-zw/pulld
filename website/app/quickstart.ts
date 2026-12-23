@@ -1,4 +1,11 @@
 export const reviewCommand = 'npx pulldemon review'
+/** Ollama's own address. The person replaces the model name. */
+export const firstReviewCommands = [
+  'export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434',
+  'export PULLD_HTTP_MODEL=qwen2.5-coder:32b',
+  reviewCommand,
+].join('\n')
+export const pullRequestCommand = 'npx pulldemon review --pr 123'
 export const doctorCommand = 'npx pulldemon doctor'
 export const uiCommand = 'npx pulldemon ui'
 export const selfHostCommand = 'npx pulldemon relay deploy --dir ./relay --owners <github-login>'

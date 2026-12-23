@@ -27,7 +27,7 @@ import type { TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path'
@@ -45,6 +45,7 @@ import { renderTerminalReview } from './core/terminal.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
+import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
@@ -524,6 +525,7 @@ export async function defaultLocalExec(
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(command === 'git' ? { env: withExplicitGitFolders(process.env) } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -631,6 +633,18 @@ function explainPullRequestReadFailure(detail: string, repository: string, prNum
   return { _tag: 'Permanent', message: `Could not read pull request #${prNumber} from GitHub: ${detail}` }
 }
 
+/**
+ * Reads a patch. New versions of GitHub CLI refuse one with terminal codes, because they expect a terminal.
+ * This text goes to the agent, and `plainText` cleans everything that we print. Old versions do not know the option.
+ */
+async function readPatchViaGh(execFn: OnboardExecFn, cwd: string, path: string, hostname?: string): Promise<Result<LocalExecResult, TaskFailure>> {
+  const accept = ['-H', 'Accept: application/vnd.github.v3.diff']
+  const first = await safeExec(execFn, 'gh', ghApiArgs(path, hostname, accept), { cwd })
+  return first._tag === 'Ok' && first.value.exitCode !== 0 && first.value.stderr.includes('--allow-escape-sequences')
+    ? safeExec(execFn, 'gh', ghApiArgs(path, hostname, [...accept, '--allow-escape-sequences']), { cwd })
+    : first
+}
+
 export async function detectOriginRepository(
   execFn: OnboardExecFn,
   cwd: string,
@@ -697,12 +711,16 @@ function normalizeCommitPath(relativePath: string): string {
   return relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
 }
 
-/** Resolves a link inside its commit. Returns undefined when the target leaves the repository. */
-function resolveCommitLink(linkPath: string, target: string): string | undefined {
+type CommitLink = { path: string } | { problem: string }
+
+/** Resolves a link inside its commit. A link must not leave the repository or reach a credential file. */
+function resolveCommitLink(linkPath: string, target: string): CommitLink {
   if (!target || target.includes('\0') || target.includes('\\') || posix.isAbsolute(target))
-    return undefined
-  const resolved = posix.join(posix.dirname(linkPath), target)
-  return resolved === '.' || resolved === '..' || resolved.startsWith('../') ? undefined : resolved
+    return { problem: 'links outside the repository' }
+  const path = posix.join(posix.dirname(linkPath), target)
+  if (path === '.' || path === '..' || path.startsWith('../'))
+    return { problem: 'links outside the repository' }
+  return isSensitiveCredentialPath(path) ? { problem: 'links to a credential file' } : { path }
 }
 
 function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha: string): BaseFileReader {
@@ -711,21 +729,21 @@ function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha
     const requestedPath = normalizeCommitPath(relativePath)
     let path = requestedPath
     for (let step = 0; step <= MAX_COMMIT_LINK_STEPS; step++) {
-      const treeRes = await safeExec(execFn, 'git', ['ls-tree', '--', commitSha, path], { cwd })
+      const treeRes = await safeExec(execFn, 'git', ['ls-tree', '-z', '--', commitSha, path], { cwd })
       if (treeRes._tag === 'Err')
         return treeRes
       if (treeRes.value.exitCode !== 0)
         return err({ _tag: 'Configuration', message: `Cannot inspect ${path} at base commit ${shortSha}.` })
-      const trimmed = treeRes.value.stdout.trim()
-      if (trimmed.length === 0) {
+      // With -z, Git prints each name as it is instead of quoting it.
+      const entry = treeRes.value.stdout.split('\0')[0]!.trim()
+      if (entry.length === 0) {
         return ok(step === 0
           ? { _tag: 'Missing' }
           : { _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} links to a missing file.` })
       }
-      const firstLine = trimmed.split('\n')[0] ?? ''
-      const tabIndex = firstLine.indexOf('\t')
-      const meta = tabIndex >= 0 ? firstLine.slice(0, tabIndex) : ''
-      const pathCol = tabIndex >= 0 ? firstLine.slice(tabIndex + 1) : ''
+      const tabIndex = entry.indexOf('\t')
+      const meta = tabIndex >= 0 ? entry.slice(0, tabIndex) : ''
+      const pathCol = tabIndex >= 0 ? entry.slice(tabIndex + 1) : ''
       const mode = /^(100644|100755|120000) blob [0-9a-f]+$/.exec(meta)?.[1]
       if (!mode || pathCol !== path)
         return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} must be a regular file.` })
@@ -738,10 +756,10 @@ function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha
       if (mode !== '120000')
         return ok({ _tag: 'File', content: showRes.value.stdout })
 
-      const target = resolveCommitLink(path, showRes.value.stdout)
-      if (!target)
-        return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} links outside the repository.` })
-      path = target
+      const link = resolveCommitLink(path, showRes.value.stdout)
+      if ('problem' in link)
+        return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} ${link.problem}.` })
+      path = link.path
     }
     return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} has more than ${MAX_COMMIT_LINK_STEPS} links to follow.` })
   }
@@ -754,38 +772,57 @@ function createGhCommitFileReader(
   commitSha: string,
   hostname?: string,
 ): BaseFileReader {
-  return async (relativePath) => {
-    const normalizedPath = normalizeCommitPath(relativePath)
-    const encodedPath = normalizedPath.split('/').map(encodeURIComponent).join('/')
-    const res = await safeExec(
-      execFn,
-      'gh',
-      ghApiArgs(`repos/${repository}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`, hostname),
-      { cwd },
-    )
+  const shortSha = commitSha.slice(0, 7)
+  const readJson = async (endpoint: string, path: string): Promise<Result<Record<string, unknown> | null | 'missing', TaskFailure>> => {
+    const res = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/${endpoint}`, hostname), { cwd })
     if (res._tag === 'Err')
       return res
     if (res.value.exitCode !== 0) {
       const detail = `${res.value.stderr} ${res.value.stdout}`.toLowerCase()
       if (detail.includes('404') || detail.includes('not found'))
-        return ok({ _tag: 'Missing' })
-      return err({ _tag: 'Permanent', message: `Cannot read ${normalizedPath} at base commit ${commitSha.slice(0, 7)} via gh api.` })
+        return ok('missing')
+      return err({ _tag: 'Permanent', message: `Cannot read ${path} at base commit ${shortSha} via gh api.` })
     }
-    let parsed: unknown
     try {
-      parsed = JSON.parse(res.value.stdout)
+      return ok(githubObject(JSON.parse(res.value.stdout)))
     }
     catch {
-      return err({ _tag: 'Permanent', message: `Invalid JSON reading ${normalizedPath} at ${commitSha.slice(0, 7)}.` })
+      return err({ _tag: 'Permanent', message: `Invalid JSON reading ${path} at ${shortSha}.` })
     }
-    // GitHub follows a link to a regular file in the repository. Every other link keeps the type "symlink".
-    const obj = githubObject(parsed)
-    if (!obj || obj.type !== 'file' || typeof obj.content !== 'string')
-      return ok({ _tag: 'Unusable', reason: `${normalizedPath} at base commit ${commitSha.slice(0, 7)} must be a regular file.` })
-    const content = obj.encoding === 'base64'
-      ? Buffer.from(obj.content.replaceAll(/\s+/g, ''), 'base64').toString('utf8')
-      : obj.content
-    return ok({ _tag: 'File', content })
+  }
+
+  return async (relativePath) => {
+    const requestedPath = normalizeCommitPath(relativePath)
+    let path = requestedPath
+    for (let step = 0; step <= MAX_COMMIT_LINK_STEPS; step++) {
+      const encodedPath = path.split('/').map(encodeURIComponent).join('/')
+      const res = await readJson(`contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`, path)
+      if (res._tag === 'Err')
+        return res
+      if (res.value === 'missing') {
+        return ok(step === 0
+          ? { _tag: 'Missing' }
+          : { _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} links to a missing file.` })
+      }
+      const file = res.value
+      if (!file || file.type !== 'file' || typeof file.content !== 'string' || file.encoding === 'none')
+        return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} must be a regular file under 1 MB.` })
+      const content = file.encoding === 'base64' ? Buffer.from(file.content.replaceAll(/\s+/g, ''), 'base64') : Buffer.from(file.content)
+      const hash = createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex')
+      if (typeof file.sha !== 'string' || file.sha === hash)
+        return ok({ _tag: 'File', content: content.toString('utf8') })
+
+      // GitHub answers a link with the text of its target and the hash of the link itself.
+      const blob = await readJson(`git/blobs/${encodeURIComponent(file.sha)}`, path)
+      if (blob._tag === 'Err')
+        return blob
+      const target = blob.value !== 'missing' && typeof blob.value?.content === 'string' ? Buffer.from(blob.value.content, 'base64').toString('utf8') : ''
+      const link = resolveCommitLink(path, target)
+      if ('problem' in link)
+        return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} ${link.problem}.` })
+      path = link.path
+    }
+    return ok({ _tag: 'Unusable', reason: `${requestedPath} at base commit ${shortSha} has more than ${MAX_COMMIT_LINK_STEPS} links to follow.` })
   }
 }
 
@@ -1583,7 +1620,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const comparePath = `repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
     const [compareJsonRes, compareDiffRes] = await Promise.all([
       safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname), { cwd }),
-      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname, ['-H', 'Accept: application/vnd.github.v3.diff']), { cwd }),
+      readPatchViaGh(execFn, cwd, comparePath, githubHostname),
     ])
     if (compareJsonRes._tag === 'Err')
       return compareJsonRes
@@ -1981,6 +2018,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
     allowedOutputs: ['post_review'],
+    // The staged files hold only the rule files of the base commit.
+    metadata: { instructionsFromBase: true },
     limits: { timeoutSec: 300 },
   }
 
@@ -2107,7 +2146,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         trustTier: 'untrusted',
         round,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        systemPrompt: buildDriverSystemPrompt(job),
+        // The first prompt can ask for a classification, so it must also show its shape. The security turn asks for none.
+        systemPrompt: buildDriverSystemPrompt(job, undefined, round === 1 && effectiveClassifierMode ? { classifierMode: effectiveClassifierMode } : {}),
         userPrompt: job.prompt,
         sandbox: prepared.value.paths,
         signal: effectiveSignal,

@@ -22,7 +22,7 @@ export interface ReviewResult {
   followed?: FollowedProblem[]
   /** Problems left out to fit GitHub's size limit. */
   omitted?: number
-  /** The last finished review, kept while the comment shows a later run. */
+  /** The last finished review, while a later run writes the comment or a partial review did not clear its blocker. */
   previous?: ReviewResult
 }
 

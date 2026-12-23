@@ -1,6 +1,7 @@
 import type { FollowedProblem } from './follow.ts'
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { plural } from '../review-format.ts'
+import { plainText } from '../terminal-text.ts'
 import { describeCoverage, describeFailedCheck, FOLLOW_FAILED, reviewHeadline, reviewOutcome, stillThere } from './render.ts'
 
 export interface TerminalReview {
@@ -103,8 +104,7 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     'pull request': () => pullRequest ? ` in pull request #${target.number}${commit}` : '',
   }[target.kind]()
 
-  return `${[
-    color ? `\u001B[1;${COLORS[outcome]}m${headline}\u001B[0m` : headline,
+  const text = plainText([
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
@@ -122,5 +122,6 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
       posted && `${posted.updated ? 'Your comment on GitHub is up to date' : 'Posted to GitHub'}:\n  ${posted.url}`,
     ].filter(Boolean).join('\n'),
     footer && plain(footer.replaceAll(/<[^>]+>/g, '')),
-  ].filter(Boolean).join('\n\n')}\n`
+  ].filter(Boolean).join('\n\n'))
+  return `${color ? `\u001B[1;${COLORS[outcome]}m${headline}\u001B[0m` : headline}\n\n${text}\n`
 }
