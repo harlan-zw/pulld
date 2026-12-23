@@ -1,6 +1,6 @@
-🟡 **Please check 2 earlier problems.**
+🟡 **Please check the earlier problems.**
 
-2 problems of an earlier review are no longer in this comment, so nobody checked them again.
+We lost some problems of an earlier review and cannot tell if they were checked again. If every earlier problem is repaired, delete this comment and start a new review.
 
 **This change:** The site now says Pulldemon everywhere. Commands and file paths stay the same.  
 Read all 10 changed files at [`9a38d07`](https://github.com/harlan-zw/pulld/commit/9a38d07af893ac7a72a2351b871d335cf790ddca). Tests not run.

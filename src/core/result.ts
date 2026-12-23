@@ -11,6 +11,8 @@ export interface ReviewResult {
   result: ReviewResultName
   /** The review did not read the whole change. It is never `ready`. */
   partial?: true
+  /** The commit of a partial review whose check failed. A plan limit must not turn that check grey. */
+  failedCommit?: string
   /** Why a person must look, when the result is `review` or `delicate`. */
   flag?: string
   value?: number
@@ -160,6 +162,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
   return {
     result: value.result as ReviewResultName,
     ...(value.partial === true ? { partial: true } : {}),
+    ...(/^[a-f\d]{40}$/i.test(String(value.failedCommit)) ? { failedCommit: String(value.failedCommit) } : {}),
     ...(typeof value.flag === 'string' ? { flag: value.flag } : {}),
     ...(Number.isSafeInteger(value.value) ? { value: value.value as number } : {}),
     ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),

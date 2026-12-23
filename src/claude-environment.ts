@@ -1,3 +1,6 @@
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+
 const inheritedVariables = [
   'HOME',
   'PATH',
@@ -62,4 +65,9 @@ const inheritedVariables = [
 /** Keep stored-login settings. Exclude controller secrets, injected code, and alternate authentication or backend settings. */
 export function claudeEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(inheritedVariables.flatMap(name => source[name] === undefined ? [] : [[name, source[name]]]))
+}
+
+/** Where Claude Code keeps its login on Linux. */
+export function claudeLoginPath(env: NodeJS.ProcessEnv): string {
+  return resolve(env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), '.claude'), '.credentials.json')
 }

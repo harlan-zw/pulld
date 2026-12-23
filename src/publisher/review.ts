@@ -2,6 +2,7 @@ import type { StoredProblem } from '../core/result.ts'
 import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
+import { readProblemMarker } from '../core/result.ts'
 import { isUncheckedBlocker, settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
@@ -28,7 +29,7 @@ import {
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { readOwnOpenThread, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
+import { readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
 import {
   decorateBody,
@@ -164,9 +165,6 @@ export async function publishPostReview(
         : neutralizedFindings)
     : undefined
   const dismissed = options.dismissedFingerprints
-  const activeScopedFindings = scopedFindings !== undefined && dismissed && dismissed.size > 0
-    ? scopedFindings.filter(finding => !dismissed.has(findingFingerprint(finding)))
-    : scopedFindings
 
   // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
   let existingOverview: Record<string, unknown> | undefined
@@ -194,12 +192,11 @@ export async function publishPostReview(
     return overviewSearch
 
   const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
-  const { problems: before, lostBlockers } = recallProblems({
+  const { problems: before, threads: ownThreads, lostBlockers } = recallProblems({
     review: readFinishedReview(String(existingOverview?.body ?? '')),
     threads,
     trustOptions,
-    dismissed,
-    diffText: options.diffText,
+    renames: options.renames ?? readRenames(undefined, options.diffText),
   })
   // The mark can be dismissed like a finding, so look for it in everything that arrived.
   const partial = Boolean(options.partial) || isPartialReview(proposal.findings)
@@ -208,10 +205,11 @@ export async function publishPostReview(
     raised,
     checks: proposal.priorChecks,
     partial,
+    dismissed,
     ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
     ...(options.headSha ? { headSha: options.headSha } : {}),
   })
-  const settled = activeScopedFindings !== undefined ? settle(before, activeScopedFindings) : undefined
+  const settled = scopedFindings !== undefined ? settle(before, scopedFindings) : undefined
   // A review without a list of findings, from an old release, says nothing about earlier problems.
   const closedProblems = settled?.closed ?? settle(before, []).closed
   const uncheckedBlocker = lostBlockers > 0 || closedProblems.some(isUncheckedBlocker)
@@ -348,9 +346,9 @@ export async function publishPostReview(
     const fileLines = addedLines.get(normalizeInlinePath(path))
     return fileLines !== undefined && fileLines.has(line)
   }
-  if (settled !== undefined && activeScopedFindings !== undefined) {
+  if (settled !== undefined && scopedFindings !== undefined) {
     // The rest of the open list comes from earlier reviews, and those have a thread already.
-    for (const finding of settled.open.slice(0, activeScopedFindings.length)) {
+    for (const finding of settled.open.slice(0, settled.raised)) {
       const shouldThread = isBlockingFinding(finding)
         || (options.inlineFollowUps === true && isListedFollowUpFinding(finding))
       if (!shouldThread)
@@ -511,14 +509,10 @@ export async function publishPostReview(
   // for review-only installations that lack contents:write.
   let resolvedThreads = 0
   // A partial review did not check every earlier finding, so silence proves nothing.
-  if (!partial && activeScopedFindings !== undefined && options.headSha && threads !== undefined) {
+  if (!partial && scopedFindings !== undefined && options.headSha && threads !== undefined) {
     let resolveAccess: 'contents_write' | 'review' = 'contents_write'
-    for (const node of threads) {
-      const thread = readOwnOpenThread(node, trustOptions)
-      if (!thread)
-        continue
-      const { problem, comment } = thread
-      const { closed } = settle(before.some(({ id }) => id === problem.id) ? before : [...before, problem], activeScopedFindings)
+    for (const { id: threadId, comment, problem } of ownThreads) {
+      const { closed } = settled ?? settle(before, [])
       const fixed = closed.find(({ id }) => id === problem.id)?.state === 'fixed'
       if (!fixed && !dismissed?.has(problem.id))
         continue
@@ -529,7 +523,7 @@ export async function publishPostReview(
       let resolved = await githubGraphql(
         resolveAccess,
         RESOLVE_REVIEW_THREAD_MUTATION,
-        { threadId: thread.id },
+        { threadId },
         signal,
       )
       if (resolved._tag === 'Err' && resolveAccess === 'contents_write') {
@@ -537,14 +531,14 @@ export async function publishPostReview(
         resolved = await githubGraphql(
           resolveAccess,
           RESOLVE_REVIEW_THREAD_MUTATION,
-          { threadId: thread.id },
+          { threadId },
           signal,
         )
       }
       if (resolved._tag === 'Ok')
         resolvedThreads++
       // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication, and neither may this edit.
-      const words = fixed && !isFixedThread(comment.body) ? renderResolvedThreadBody(comment.body, options.headSha, options.repository) : comment.body
+      const words = fixed && readProblemMarker(comment.body)?.commit === undefined ? renderResolvedThreadBody(comment.body, options.headSha, options.repository) : comment.body
       const body = resolved._tag === 'Ok' ? `${words}\n${THREAD_CLOSED_MARKER}` : words
       if (githubId(comment.id) && body !== comment.body)
         await github.request('review', `${repoPath}/pulls/comments/${comment.id}`, { method: 'PATCH', body: { body }, signal })

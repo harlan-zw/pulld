@@ -1,4 +1,5 @@
 import type { OnboardExecFn } from './onboard.ts'
+import { GIT_DIFF_NAMES } from './git-diff.ts'
 import { githubObject } from './github-auth.ts'
 import { detectDefaultBaseRef, detectOriginRepository, resolveGitRepoRoot } from './local-review.ts'
 
@@ -73,7 +74,7 @@ async function hasChanges(project: Project): Promise<boolean> {
   if (!base)
     return true
   for (const range of [`${base}...HEAD`, 'HEAD']) {
-    if ((await read(project, 'git', ['diff', '--quiet', range]))?.exitCode === 1)
+    if ((await read(project, 'git', [...GIT_DIFF_NAMES, '--quiet', range]))?.exitCode === 1)
       return true
   }
   return false
@@ -86,10 +87,13 @@ export function formatNextStep(step: NextStep): string {
 /** What a person sees when they type only the name of the program. It starts no agent. */
 export async function startScreen(project: Project): Promise<string> {
   const review = 'npx pulldemon review'
-  const step = (await resolveGitRepoRoot(project.exec, project.cwd)).root === undefined
-    ? { text: 'Go to your project folder. Then review your changes:', command: review }
-    : await hasChanges(project)
-      ? { text: 'Review your changes:', command: review }
-      : await findNextStep(project)
+  const { root, isBare } = await resolveGitRepoRoot(project.exec, project.cwd)
+  const step = isBare
+    ? { text: 'This is a bare Git repository. Create a worktree of your branch. Then review your changes there:', command: review }
+    : root === undefined
+      ? { text: 'Go to your project folder. Then review your changes:', command: review }
+      : await hasChanges(project)
+        ? { text: 'Review your changes:', command: review }
+        : await findNextStep(project)
   return `Pulldemon reviews code changes with the AI tools on your machine.\n\n${formatNextStep(step)}\nAll commands: npx pulldemon --help\n`
 }
