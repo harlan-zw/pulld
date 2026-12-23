@@ -10,9 +10,10 @@ Canonical user-visible copy for `pulldemon.*`.
 | Hero H1 | `THE PR REVIEWER YOU OWN.` | Landing hero poster (2 lines) |
 | Hero Subhead | `Open source and free on private repos. It runs on your machine.` | Landing hero beside Line 1 |
 | Primary CTA | `See a real review` | Hero primary dark pill |
-| Secondary CTA | `Run a review` | Hero secondary light pill |
+| Secondary CTA | `Try it` | Hero secondary light pill |
+| Closing CTA | `Try it on a pull request` | Closing poster |
 | Search Description | `Open source AI code review for GitHub pull requests, on your own machine. MIT licensed, and free on private repos.` | Meta description, social cards |
-| Quickstart Command | `npx pulldemon review` | Try section, closing dock, docs, `/raw` |
+| Quickstart Command | `npx pulldemon review` | Docs, `/raw`. The try section shows it first |
 | Self-Host Relay Command | `npx pulldemon relay deploy --dir ./relay --owners <github-login>` | `/raw` |
 | Local UI Command | `npx pulldemon ui` | `/raw` |
 | Closing Poster H2 | `OWN YOUR PR REVIEWER.` | Pre-footer closing poster |
@@ -22,7 +23,7 @@ Canonical user-visible copy for `pulldemon.*`.
 ## Section Headings
 
 - **Real review:** `This is what your team sees.`
-- **Try:** `Run a review in one command.`
+- **Try:** `Try it on your own code.`
 - **Your code:** `You own the code, the machine and the rules.`
 - **Limits:** `What to know before you start.`
 - **Price:** `Free. Pay once if you want our name off.`
@@ -39,7 +40,7 @@ Canonical user-visible copy for `pulldemon.*`.
 
 | Never use | Use instead | Reason |
 | --- | --- | --- |
-| `Get started`, `Learn more` | Verb-first action (`Run a review`, `See a real review`, `Read it on GitHub`) | Names the real next step. |
+| `Get started`, `Learn more` | Verb-first action (`Try it on a pull request`, `See a real review`, `Read it on GitHub`) | Names the real next step. |
 | `Routine` (for a scheduled or event-driven definition) | `monitor` or `workflow` | `GLOSSARY.md` reserves `Monitor` for `monitors.yml@v0`. |
 | `worker` (for an LLM runner) | `agent provider` | `GLOSSARY.md` separates scheduling from model execution. |
 | `session` (for one execution) | `workflow run` | Provider sessions span multiple turns. |

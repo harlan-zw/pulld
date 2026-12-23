@@ -5,14 +5,14 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- Linux, or Windows with WSL2. Macs are not supported yet.
-- Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
+- Linux, a Mac, or Windows with WSL2.
+- On Linux and WSL2: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
   Ubuntu 24.04 needs [three more commands](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - An AI model. Pick one below.
 
 ### Use your Claude login
 
-This works on Linux. You need no API key.
+You need no API key. Nobody has tried a real Claude login on a Mac yet. We tested it with a made-up one.
 
 ```bash
 claude auth login

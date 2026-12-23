@@ -9,7 +9,7 @@
           <li class="py-3.5">It can miss a bug, and it does not run your tests.</li>
           <li class="py-3.5">It reviews only while your machine is on.</li>
           <li class="py-3.5">It does not approve or merge, unless you turn that on.</li>
-          <li class="py-3.5">Macs are not supported yet.</li>
+          <li class="py-3.5">Nobody has tried a real Claude login on a Mac yet.</li>
         </ul>
         <NuxtLink to="/docs/limits-and-failures/" class="inline-flex min-h-11 items-center font-bold underline underline-offset-4 hover:text-vermilion-aa">
           See all limits

@@ -51,7 +51,16 @@ This is a real answer, shortened to two of the four problems, for [an earlier co
 >
 > - `patchBoundary.ts:23` A large split script stopped all later updates. The cap was removed, and an 11-character tail now finds `</script>`.
 
-It can be wrong. Read the line that it names before you merge something that matters.
+## How far to trust it
+
+It is a careful reader, not a test run. It can be wrong. Read the line that it names before you merge something that matters.
+
+We test it on [52 real problems with known answers](../test/fixtures/left/cases.json).
+
+- In 16 of them the problem was still there. It called none of those gone.
+- In 34 the problem was fixed. It missed 2 of those.
+
+That is a small set. Earlier rules got one wrong, and we made them stricter for that case.
 
 ## What it does with your code
 
