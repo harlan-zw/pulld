@@ -469,6 +469,9 @@ export interface DetectSandboxBackendOptions {
 /** macOS keeps this program in one place. */
 const SEATBELT_PROGRAM = '/usr/bin/sandbox-exec'
 
+/** The smallest sandbox. A machine that starts it can start the real one. */
+export const BWRAP_PROBE_ARGS = ['--unshare-pid', '--ro-bind', '/', '/', 'true']
+
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
     // Other programs can call this without the command line, so leave out relative folders here too.
@@ -504,7 +507,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Bubblewrap runs only on Linux. On macOS, pass --sandbox seatbelt or --sandbox docker.',
       })
     }
-    if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+    if (probe('bwrap', BWRAP_PROBE_ARGS))
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
@@ -561,7 +564,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   }
 
   // requested === 'auto': prefer a working per-job OS sandbox before outer-sandbox fallback.
-  if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+  if (platform === 'linux' && probe('bwrap', BWRAP_PROBE_ARGS))
     return ok('bwrap')
 
   if (platform === 'darwin' && probe(SEATBELT_PROGRAM, seatbeltProbeArgs()))
@@ -572,7 +575,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
 
   return err({
     _tag: 'Configuration',
-    message: 'No OS sandbox is available. On Linux, install bubblewrap; on macOS, enable sandbox-exec; or pass --sandbox docker. For local testing only, pass --unsafe-no-sandbox.',
+    message: 'No OS sandbox is available. Run "pulldemon doctor" to see why, and how to fix it. You can also pass --sandbox docker.',
   })
 }
 
