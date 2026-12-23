@@ -15,7 +15,7 @@ const TURN_ON_RULE = [
   'sudo apt update; cd "$(mktemp -d)" &&',
   'apt-get download apparmor-profiles &&',
   'dpkg-deb -x apparmor-profiles_*.deb . &&',
-  'sudo cp usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap &&',
+  'sudo cp --remove-destination usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap &&',
   'sudo apparmor_parser -r /etc/apparmor.d/bwrap; cd -',
 ].join('\n')
 
@@ -46,12 +46,16 @@ describe('ubuntu blocks Bubblewrap', () => {
     expect(explain(blocked)).toEqual({
       detail: 'Bubblewrap, the sandbox for reviews, is installed, but AppArmor blocks it.',
       command: TURN_ON_RULE,
-      note: 'This turns on Ubuntu\'s own rule for Bubblewrap. Nothing changes for other programs. It needs sudo, because the rule is part of the system.',
+      note: [
+        'This turns on Ubuntu\'s own rule for Bubblewrap. It counts for every program that uses Bubblewrap, such as Flatpak. Other programs do not change.',
+        'It needs sudo, because the rule is part of the system.',
+        'More about it: https://pulld.dev/docs/limits-and-failures/#ubuntu-2404-blocks-the-sandbox',
+      ].join('\n'),
     })
   })
 
   it('downloads nothing when the rule is already on the disk', () => {
-    expect(explain({ ...blocked, files: [RULE] }).command).toBe(`sudo cp ${RULE} /etc/apparmor.d/bwrap &&\nsudo apparmor_parser -r /etc/apparmor.d/bwrap`)
+    expect(explain({ ...blocked, files: [RULE] }).command).toBe(`sudo cp --remove-destination ${RULE} /etc/apparmor.d/bwrap &&\nsudo apparmor_parser -r /etc/apparmor.d/bwrap`)
   })
 
   it('never installs the whole package, because it also locks down Samba, PHP and other programs', () => {
@@ -59,7 +63,10 @@ describe('ubuntu blocks Bubblewrap', () => {
   })
 
   it.each(['/etc/apparmor.d/bwrap-userns-restrict', '/etc/apparmor.d/bwrap'])('only turns on the rule in %s when it is there and off', (file) => {
-    expect(explain({ ...blocked, files: [file] }).command).toBe(`sudo apparmor_parser -r ${file}`)
+    const problem = explain({ ...blocked, files: [file] })
+    expect(problem.command).toBe(`sudo apparmor_parser -r ${file}`)
+    // It can be a rule that the person who manages the machine wrote.
+    expect(problem.note).toMatch(/^This turns on the rule in that file\.\n/)
   })
 
   it('names a copy that no rule covers', () => {

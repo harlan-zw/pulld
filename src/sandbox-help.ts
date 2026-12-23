@@ -71,7 +71,8 @@ function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
   const ready = RULES.find(file => system.read(file) !== undefined)
   const turnOn = `sudo apparmor_parser -r ${ready ?? RULE}`
   // A copy, because an upgrade of Ubuntu removes the original. A link to nothing then stops the AppArmor service.
-  const copy = (from: string): string => `sudo cp ${from} ${RULE}`
+  // An older guide made such a link, so take it away first.
+  const copy = (from: string): string => `sudo cp --remove-destination ${from} ${RULE}`
   // The package also turns on rules for Samba, PHP and other programs, so take this one file and install nothing.
   const steps = ready
     ? [turnOn]
@@ -82,7 +83,13 @@ function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
     detail: `${SANDBOX} AppArmor blocks it.`,
     // The shell reads all lines before it runs the first one, so a password question cannot swallow the rest.
     command: steps.join(' &&\n'),
-    note: 'This turns on Ubuntu\'s own rule for Bubblewrap. Nothing changes for other programs. It needs sudo, because the rule is part of the system.',
+    note: [
+      ready
+        ? 'This turns on the rule in that file.'
+        : 'This turns on Ubuntu\'s own rule for Bubblewrap. It counts for every program that uses Bubblewrap, such as Flatpak. Other programs do not change.',
+      'It needs sudo, because the rule is part of the system.',
+      'More about it: https://pulld.dev/docs/limits-and-failures/#ubuntu-2404-blocks-the-sandbox',
+    ].join('\n'),
   }
 }
 

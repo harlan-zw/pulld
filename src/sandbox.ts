@@ -570,7 +570,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
 
   return err({
     _tag: 'Configuration',
-    message: 'No OS sandbox is available. On Linux, install bubblewrap; on macOS, enable sandbox-exec; or pass --sandbox docker. For local testing only, pass --unsafe-no-sandbox.',
+    message: 'No OS sandbox is available. Run "pulldemon doctor" to see why, and how to fix it. You can also pass --sandbox docker.',
   })
 }
 

@@ -156,6 +156,14 @@ describe.skipIf(!enabled)('a fresh Ubuntu', () => {
     await expectReview()
   }, 300_000)
 
+  it.runIf(enabled && ubuntu() === '24.04')('replaces a link to nothing, which the older steps can leave', async () => {
+    const { cwd, expectReview, refusal } = await startPerson()
+    shell('sudo apparmor_parser -R /etc/apparmor.d/bwrap; sudo rm /etc/apparmor.d/bwrap; sudo ln -s /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap')
+    paste(readCommand(await refusal()), cwd)
+    expect(shell('stat -c %F /etc/apparmor.d/bwrap')).toBe('regular file')
+    await expectReview()
+  }, 300_000)
+
   it.runIf(enabled && ubuntu() === '26.04')('still works after an upgrade from 24.04, with the rule that a person copied there', async () => {
     const { expectReview } = await startPerson()
     const rule = shell('docker run --rm ubuntu:24.04 bash -c "apt-get update -qq && cd /tmp && apt-get download -qq apparmor-profiles && dpkg-deb -x apparmor-profiles_*.deb . && cat usr/share/apparmor/extra-profiles/bwrap-userns-restrict" 2>/dev/null')

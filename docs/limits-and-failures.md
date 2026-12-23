@@ -54,19 +54,23 @@ Copy all lines together. They work from any folder.
 sudo apt update; cd "$(mktemp -d)" &&
 apt-get download apparmor-profiles &&
 dpkg-deb -x apparmor-profiles_*.deb . &&
-sudo cp usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap &&
+sudo cp --remove-destination usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap &&
 sudo apparmor_parser -r /etc/apparmor.d/bwrap; cd -
 ```
 
-Nothing changes for other programs. It needs `sudo`, because the rule is part of the system.
+This turns on Ubuntu's own rule for Bubblewrap. It counts for every program that uses Bubblewrap, such as Flatpak.
+Other programs do not change. It needs `sudo`, because the rule is part of the system.
 Do not install the whole package. It also turns on rules that limit Samba, PHP and other programs.
 
 Then run `npx pulldemon doctor` again. The sandbox line says `[PASS]`.
 
 This guide had older steps with `sudo ln -s`. If you ran those, undo them, restart your machine, and copy the lines above.
 
+Leave out the second line if you used this package before. It also deletes changes that you made to its rules.
+
 ```bash
-sudo rm /etc/apparmor.d/bwrap; sudo apt purge apparmor-profiles
+[ -L /etc/apparmor.d/bwrap ] && sudo rm /etc/apparmor.d/bwrap
+sudo apt purge apparmor-profiles
 ```
 
 ## Get help
