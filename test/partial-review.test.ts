@@ -167,6 +167,22 @@ describe('an answer that we cannot read in full', () => {
   })
 })
 
+it('takes only its own mark, so an agent cannot lose a problem by naming it like the mark', () => {
+  const { summary } = markPartialReview(whole, reason).findings!.at(-1)!
+  const mine = { ...finding, summary, severity: 'critical' as const, path: 'src/a.ts' }
+  for (const findings of [[mine], [mine, finding], [{ ...mine, confidence: 60, fix: 'Run the review again.' }]]) {
+    const review: Review = { ...veto, findings }
+    expect(takePartialMark(review)).toEqual({ review })
+    expect(isPartialReview(findings)).toBe(false)
+  }
+})
+
+it('keeps both reasons when a review is marked twice', () => {
+  const twice = markPartialReview(markPartialReview(veto, reason), 'A comment could not be read.')
+  expect(twice.findings).toHaveLength(2)
+  expect(takePartialMark(twice)).toEqual({ review: veto, reason: `${reason}\nA comment could not be read.` })
+})
+
 describe('a local review that is partial', () => {
   /** Runs `pulldemon review` on a change that would be Ready but for CI. Each pass gets the next answer. */
   async function review(answers: (Review | string)[], args: string[] = [], policy = 'preset: balanced\n') {

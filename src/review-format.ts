@@ -127,6 +127,10 @@ export interface ReviewRiskFlag {
 /** A review that did not cover the whole change. It shows its findings, but it is never Ready and its commit is never reused. */
 export interface PartialReview {
   reason: string
+  /** What is missing from the reviewer's answer, one entry for each part. */
+  unreadParts?: readonly string[]
+  /** Set when this review fails the check of its commit. */
+  failedCommit?: string
   /** Changed files that did not fit in the review. */
   omittedFiles?: readonly string[]
   /** The headline of an earlier review that blocked. A partial review does not clear it. */
@@ -148,6 +152,17 @@ export function describePartialReview(partial: PartialReview): string {
   const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
   const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
   return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+}
+
+const MAX_LISTED_UNREAD_PARTS = 10
+
+/** Names each part of the answer that nobody could read, one on each line. */
+export function listUnreadParts({ unreadParts = [] }: PartialReview): string[] {
+  const more = unreadParts.length - MAX_LISTED_UNREAD_PARTS
+  return [
+    ...unreadParts.slice(0, MAX_LISTED_UNREAD_PARTS).map(part => `- ${cleanLongLine(part)}`),
+    ...(more > 0 ? [`- ${plural(more, 'more part')} ${more === 1 ? 'is' : 'are'} not shown.`] : []),
+  ]
 }
 
 const UNREAD_FILE_LABEL = 'file not read'
@@ -191,7 +206,8 @@ function partialReviewLines(partial: PartialReview | undefined, blocked: boolean
   const earlier = !blocked && partial.previousBlocked
     ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
     : []
-  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...earlier]
+  const parts = listUnreadParts(partial)
+  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
@@ -1455,6 +1471,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     formatResultMarker({
       result: verdict,
       ...(input.partial ? { partial: true } : {}),
+      ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}),
       ...(riskLabel && (verdict === 'review' || verdict === 'delicate') ? { flag: riskLabel } : {}),
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
@@ -1611,7 +1628,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers ? { lostBlockers: input.lostBlockers } : {}), ...unclearedReview(input.partial, result) }),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers ? { lostBlockers: input.lostBlockers } : {}), ...unclearedReview(input.partial, result) }),
   ]
 
   const footer = formatSummaryFooter(input)
