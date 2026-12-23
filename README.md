@@ -28,7 +28,8 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 
 ### Review a change
 
-You need Node.js 24, Linux with Bubblewrap, and [Claude Code](https://claude.com/claude-code), signed in. You need no API key.
+You need Node.js 24 and [Claude Code](https://claude.com/claude-code), signed in. You need no API key.
+It works on Linux and on a Mac. Linux also needs Bubblewrap.
 Run this in a Git repository with a change.
 
 ```bash
@@ -69,7 +70,8 @@ Claude Code sends the comments and the code to Anthropic, under your account. We
 - It does not approve or merge, unless you turn that on.
 - It uses your Claude login only for your own changes, never for a fork.
 - It cannot review while your machine is off.
-- Reviews do not work on a Mac yet. The Claude Code plugin does. On Windows, reviews need WSL2.
+- On a Mac, we have tested reviews only with a made-up Claude login. A real one is not tested yet.
+- On Windows, reviews need WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 

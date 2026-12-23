@@ -9,7 +9,8 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
 - From 0.29.0, it can use your Claude login. It does that only for [your own changes](guides/whose-changes.md), never for a fork.
-- Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does. On Windows, reviews need WSL2.
+- [On a Mac](first-review.md#on-a-mac), we have tested reviews only with a made-up Claude login. A real one is not tested yet. Codex and Antigravity do not work there.
+- On Windows, reviews need WSL2.
 
 ## Size limits
 
@@ -36,6 +37,8 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `The sandbox for reviews can't start inside this container.` | Run the review on the machine itself |
 | `No AI provider is set up.` | [Sign in to Claude Code](first-review.md#what-you-need), or [use a model on your machine](first-review.md#use-a-model-on-your-machine) |
 | `Claude Code is not signed in.` | Run `claude auth login` |
+| `Your Keychain is locked` | On a Mac, run `security unlock-keychain` |
+| `Claude Code cannot open your login inside the sandbox.` | On a Mac, run `claude setup-token`. Set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints |
 | `Your Claude Code is too old` | Run `claude update` |
 | `You set up …, but it is not ready.` | Start that model or fix that key. To use your Claude login instead, add `--driver claude` |
 | `that you may not have written` | Read that code. If you trust it, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |

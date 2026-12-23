@@ -4,7 +4,7 @@ Get a review on every pull request, posted by GitHub Actions and written by the 
 
 [Review a local change](../first-review.md) first, so that you know your provider works.
 
-Reviews and the background service do not work on a Mac yet. The [Claude Code plugin](../claude-code-plugin.md) does.
+On a Mac, the background service cannot use a Claude login, Codex or Antigravity. It needs OpenCode with an API key, or a model on your machine. We have not tested this service on a Mac.
 
 For automatic reviews, use a public repository you own personally.
 Run these commands from its checkout with the same provider settings as your local review.

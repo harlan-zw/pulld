@@ -7,8 +7,8 @@ From 0.29.0, you can use the Claude Code login that you already have. You need n
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- Linux, or [Windows with WSL2](#on-windows). Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does.
-- Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
+- Linux, [a Mac](#on-a-mac), or [Windows with WSL2](#on-windows).
+- On Linux and WSL2: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
   Ubuntu 24.04 needs [one more step](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - [Claude Code](https://claude.com/claude-code), signed in. If you are not, run `claude auth login`.
 
@@ -65,6 +65,23 @@ Read [what the sandbox can see of your login](../COMPLIANCE.md#your-own-claude-l
 
 Pulldemon starts Claude's own `/code-review`. The review can read your files, but it cannot run commands.
 Every other AI model gets Pulldemon's own instructions. Claude gets them too when your `.pulld.yaml` sets `reviewPrompt` or `classifierMode: enforce`.
+
+## On a Mac
+
+Pulldemon uses the sandbox that macOS has, so you install nothing for it.
+We have tested this on hosted Macs with macOS 15 and 26, and with a made-up Claude login. **A real person's login is not tested yet.**
+
+Run this first. It opens your login inside the sandbox, and it does not use your plan.
+
+```bash
+npx pulldemon doctor
+```
+
+Then [tell us what it says](https://github.com/harlan-zw/pulld/issues/new). The output holds no login.
+
+- Over SSH, macOS keeps your Keychain locked. Run `security unlock-keychain` first.
+- You can use a token instead of the saved login. Run `claude setup-token`, then set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints. The sandbox then never opens your Keychain.
+- Codex and Antigravity do not work on a Mac yet. The background service cannot use a Claude login there.
 
 ## On Windows
 
