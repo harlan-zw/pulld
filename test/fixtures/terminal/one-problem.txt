@@ -11,4 +11,5 @@ Fix 1 problem before you push.
   Promise.all(rows.map(write)).
 
 Covers your uncommitted changes. Your tests were not run.
-Next: fix it, then run npx pulldemon review again.
+Next: fix it, then review again:
+  npx pulldemon review

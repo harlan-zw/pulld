@@ -3,11 +3,11 @@ Fix 3 problems before you merge.
   1. .github/workflows/pulld-review.yml:39
 
   Anyone who can push a branch here can use the App's signing key.
-  A pull request can change the workflow that receives the key. The key
-  also signs in to the App's other installations.
+  A pull request can change the workflow that receives the key. The key also
+  signs in to the App's other installations.
 
-  Fix: Keep the key in a trusted publisher. Give pull requests a
-  short-lived key for this repository only.
+  Fix: Keep the key in a trusted publisher. Give pull requests a short-lived
+  key for this repository only.
 
   2. src/export.ts:2
     rows.forEach(async row => write(row))
@@ -22,7 +22,9 @@ Fix 3 problems before you merge.
   3. Two exports can write the same file.
   Both use one fixed name.
 
-Covers all 27 changed files in pull request #175 at 96dd35d. Your tests
-were not run.
-Next: fix them, then run npx pulldemon review --pr 175 --post again.
-Your comment on GitHub is up to date: https://github.com/harlan-zw/pulld/pull/175#issuecomment-1
+Covers all 27 changed files in pull request #175 at 96dd35d. Your tests were
+not run.
+Next: fix them, then review again:
+  npx pulldemon review --pr 175 --post
+Your comment on GitHub is up to date:
+  https://github.com/harlan-zw/pulld/pull/175#issuecomment-1
