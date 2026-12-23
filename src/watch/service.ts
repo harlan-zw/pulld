@@ -63,9 +63,11 @@ function plan({ platform = process.platform, env = process.env, uid }: WatchServ
   const home = readHome(env)
   if (platform === 'linux') {
     const systemctl = (...args: string[]): Command => ({ command: 'systemctl', args: ['--user', ...args] })
+    const unitPath = join(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'systemd', 'user', UNIT)
     return ok({
-      unitPath: join(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'systemd', 'user', UNIT),
-      start: [{ ...systemctl('stop', UNIT), mayFail: true }, systemctl('daemon-reload'), systemctl('enable', UNIT), systemctl('restart', UNIT)],
+      unitPath,
+      // A terminal can move the settings folder, and systemd does not know that. With the path, it still finds the unit.
+      start: [{ ...systemctl('stop', UNIT), mayFail: true }, systemctl('daemon-reload'), systemctl('enable', unitPath), systemctl('restart', UNIT)],
       stop: [systemctl('disable', '--now', UNIT)],
       afterRemoval: [{ ...systemctl('daemon-reload'), mayFail: true }],
     })

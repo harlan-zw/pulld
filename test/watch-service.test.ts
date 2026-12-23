@@ -50,7 +50,8 @@ describe('pulldemon watch --install on Linux', () => {
     expect(ran).toEqual([
       'systemctl --user stop pulldemon-watch.service',
       'systemctl --user daemon-reload',
-      'systemctl --user enable pulldemon-watch.service',
+      // The path, because systemd does not know the settings folder of this terminal.
+      `systemctl --user enable ${unit()}`,
       'systemctl --user restart pulldemon-watch.service',
       'loginctl show-user ana --property=Linger',
     ])
@@ -85,8 +86,8 @@ describe('pulldemon watch --install on Linux', () => {
   })
 
   it('shows the reason when the service manager refuses', async () => {
-    answers['systemctl --user enable pulldemon-watch.service'] = { exitCode: 1, stderr: 'Unit is masked.' }
-    expect(await installWatchService(options('linux'))).toMatchObject({ _tag: 'Err', error: { message: 'systemctl --user enable pulldemon-watch.service failed: Unit is masked.' } })
+    answers[`systemctl --user enable ${unit()}`] = { exitCode: 1, stderr: 'Unit is masked.' }
+    expect(await installWatchService(options('linux'))).toMatchObject({ _tag: 'Err', error: { message: `systemctl --user enable ${unit()} failed: Unit is masked.` } })
     expect(ran.at(-1)).toBe('systemctl --user disable --now pulldemon-watch.service')
     expect(existsSync(unit())).toBe(false)
   })
