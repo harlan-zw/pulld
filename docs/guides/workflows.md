@@ -70,7 +70,7 @@ The same setting covers the title and description of pull requests by bots and o
 By default, a review reads the changes but leaves that text out. A maintainer can include it for one pull request: add the `pulld:review` label, or ask your GitHub App for a review in a comment.
 List your own agent here if it opens pull requests and you want the reviewer to read its descriptions.
 
-Workflows created before 0.28 filter labels themselves. Add `pulld:triage` beside `pulld:implement` in the `if:` line of your workflow, or copy the [example](../../examples/workflows/pulld.yml) again.
+Workflows created before 0.28.1 filter labels themselves. Add `pulld:triage` beside `pulld:implement` in the `if:` line of your workflow, or copy the [example](../../examples/workflows/pulld.yml) again.
 
 ## Bot identity
 
