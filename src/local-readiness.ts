@@ -14,7 +14,7 @@ import { codexHome } from './drivers/codex-login.ts'
 import { CODEX_KEY_READS_NOTHING, CODEX_SIGNED_OUT } from './drivers/codex.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
-import { buildBwrapCommand, detectSandboxBackend, findProgram } from './sandbox.ts'
+import { buildBwrapCommand, detectSandboxBackend, findProgram, SEATBELT_SHELL_REASON, seatbeltTrustTiers } from './sandbox.ts'
 import { blocksNestedSandbox, checkClaude, explainMissingSandbox } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -169,6 +169,9 @@ function findHttpModel({ env, profile, model }: LocalDriverOptions): string | un
 function findStoppedProvider(options: LocalDriverOptions, statuses: readonly DaemonDriverStatus[], requested: AgentBackend): DaemonDriverStatus | undefined {
   const { access, env, profile, sandboxed } = options
   return statuses.find(({ kind, ready }) => {
+    // Nobody can fix an agent that a Mac refuses, so it is not a stopped one.
+    if (onSeatbelt(options) && !seatbeltTrustTiers(kind).includes('untrusted'))
+      return false
     if (ready || (requested === 'auto' ? profile?.driverOrder.includes(kind) === false : requested !== kind))
       return false
     const credential = providerCredential(kind, env, sandboxed)
@@ -176,6 +179,10 @@ function findStoppedProvider(options: LocalDriverOptions, statuses: readonly Dae
       ? isHttpDriverEnabled(env, profile) && !options.ignoreOllama
       : credential === 'apiKey' && findProgram(kind, env.PATH) !== undefined)
   })
+}
+
+function onSeatbelt({ sandboxed, platform = process.platform }: Pick<LocalDriverOptions, 'sandboxed' | 'platform'>): boolean {
+  return sandboxed && platform === 'darwin'
 }
 
 function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOptions): string | undefined {
@@ -193,6 +200,8 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
     // A local review never sees the OpenCode settings of the person, with or without a sandbox.
     return openCodeModelRemedy(model ?? profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
   }
+  if (onSeatbelt(options) && !seatbeltTrustTiers(kind).includes('untrusted'))
+    return `Pulldemon cannot review with ${kind === 'codex' ? 'Codex' : 'Antigravity'} on a Mac yet, because ${SEATBELT_SHELL_REASON}`
   // Codex keeps the login outside our sandbox. Its probe tests the sandbox for its commands.
   if (kind === 'codex')
     return credential === 'chatGptLogin' && !findProgram('codex', env.PATH) ? 'Codex is not installed.' : undefined
@@ -226,13 +235,17 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   })
 }
 
-function otherWays({ planLogin, chatGptLogin, apiKey }: ProviderAccess, reviewCommand: string, sandboxed: boolean, codexInstalled: boolean): string {
-  const setting = apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''
-  // With a key, Codex could not read a file on some systems, so do not send a person there.
-  const keyRoute = sandboxed && blocksNestedSandbox()
-    ? { steps: 'Install OpenCode. Set OPENAI_API_KEY, and set PULLD_OPENCODE_MODEL to a model, such as openai/gpt-5.5.', driver: 'opencode' }
-    // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
-    : { steps: `Install Codex. Set ${sandboxed ? 'OPENAI_API_KEY' : 'CODEX_API_KEY'}.`, driver: 'codex' }
+/** The agent that can use an OpenAI key here. On some systems Codex could not read a file with one. */
+function keyAgent(options: LocalDriverOptions): 'codex' | 'opencode' {
+  return onSeatbelt(options) || (options.sandboxed && blocksNestedSandbox()) ? 'opencode' : 'codex'
+}
+
+function otherWays(options: LocalDriverOptions, reviewCommand: string): string {
+  const { planLogin, chatGptLogin, apiKey } = options.access
+  const agent = keyAgent(options)
+  // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
+  const key = options.sandboxed ? `OPENAI_API_KEY${agent === 'opencode' ? ' and PULLD_OPENCODE_MODEL' : ''}` : 'CODEX_API_KEY'
+  const codexInstalled = findProgram('codex', options.env.PATH) !== undefined
   return [
     ...(planLogin._tag === 'Allowed'
       ? [
@@ -250,8 +263,8 @@ function otherWays({ planLogin, chatGptLogin, apiKey }: ProviderAccess, reviewCo
     `    ${reviewCommand} --driver http`,
     '',
     '  An OpenAI key',
-    `    ${keyRoute.steps}${setting} Then run:`,
-    `    ${reviewCommand} --driver ${keyRoute.driver}`,
+    `    Install ${PROVIDER_LABELS[agent]}. Set ${key}.${apiKey._tag === 'Refused' && apiKey.setting ? ` ${apiKey.setting}` : ''} Then run:`,
+    `    ${reviewCommand} --driver ${agent}`,
   ].join('\n')
 }
 
@@ -279,7 +292,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
     return {
       detail: CODEX_KEY_READS_NOTHING,
       remedy: useLogin ? `Unset ${keys.replaceAll('-u ', '').replace(' ', ' and ')} to use your ChatGPT login, or choose another provider with --driver.` : 'Choose another provider with --driver.',
-      next: [useLogin, useInstead].filter(Boolean).join('\n\n') || otherWays(access, reviewCommand, sandboxed, true),
+      next: [useLogin, useInstead].filter(Boolean).join('\n\n') || otherWays(options, reviewCommand),
     }
   }
   if (stopped) {
@@ -325,7 +338,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
     return {
       detail: codex.detail,
       remedy: 'Fix that, or choose another provider with --driver.',
-      next: ['Fix that, then run the review again.', requested === 'auto' && otherWays(access, reviewCommand, sandboxed, true)].filter(Boolean).join('\n\n'),
+      next: ['Fix that, then run the review again.', requested === 'auto' && otherWays(options, reviewCommand)].filter(Boolean).join('\n\n'),
     }
   }
   if (needsModel && decision._tag === 'Allowed' && (requested === 'auto' || requested === 'opencode'))
@@ -333,8 +346,8 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
-    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}Sign in to Claude Code, configure Codex or OpenCode with OPENAI_API_KEY, or select a local model with "pulld review --driver http".`,
-    next: otherWays(access, reviewCommand, sandboxed, findProgram('codex', env.PATH) !== undefined),
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${keyAgent(options) === 'opencode' ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
+    next: otherWays(options, reviewCommand),
   }
 }
 
