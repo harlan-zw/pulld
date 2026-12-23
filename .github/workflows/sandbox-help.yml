@@ -10,8 +10,10 @@ on:
       - src/sandbox-help.ts
       - src/sandbox.ts
       - src/local-readiness.ts
+      - src/machine-folders.ts
       - test/sandbox-help.real.test.ts
       - test/fixtures/fake-anthropic.ts
+      - test/machine-folders.test.ts
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths: *paths
@@ -49,5 +51,9 @@ jobs:
           npm install --global "$RUNNER_TEMP"/pulldemon-*.tgz
       - name: Follow the printed commands
         run: pnpm test:run test/sandbox-help.real.test.ts
+        env:
+          PULLD_TEST_SANDBOX_HELP: throwaway-machine
+      - name: Review a pull request inside the sandbox
+        run: pnpm test:run test/machine-folders.test.ts
         env:
           PULLD_TEST_SANDBOX_HELP: throwaway-machine

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -13,15 +13,17 @@ const execFileAsync = promisify(execFile)
 const cliEntry = fileURLToPath(new URL('../src/cli-entry.ts', import.meta.url))
 // Started by its full path, so that nothing else beside it can stand in for a missing program.
 const npxProgram = (process.env.PATH ?? '').split(delimiter).map(folder => join(folder, 'npx')).find(existsSync) ?? 'npx'
+// The workflow that sets up the sandbox must never skip this.
+const canRunBwrap = process.env.PULLD_TEST_SANDBOX_HELP !== undefined || (process.platform === 'linux' && spawnSync('/usr/bin/bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).status === 0)
 const roots: string[] = []
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-const answer = (prNumber: number) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"","comments":[],"findings":[]}]}\n\`\`\``
+const answer = (prNumber: number, body = '') => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"${body}","comments":[],"findings":[]}]}\n\`\`\``
 const claudeReview = JSON.stringify({ type: 'result', result: answer(1), usage: { input_tokens: 1, output_tokens: 1 } })
-const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7), usage: { input_tokens: 1, output_tokens: 1 } })
+const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7, 'SEEN'), usage: { input_tokens: 1, output_tokens: 1 } })
 const pulldemonProgram = `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types "${cliEntry}" "$@"\n`
 
 async function writeProgram(path: string, text: string) {
@@ -176,10 +178,12 @@ describe('a change of another person', () => {
     await writeProgram(join(github.checkout, 'node_modules/.bin/pulldemon'), pulldemonProgram)
     // It checks that it can read the change, and that nothing there can run or change a setting.
     await writeProgram(join(github.root, 'own/codex'), `#!/bin/sh
-case "$*" in "login status") echo "Logged in using an API key"; exit 0;; esac
-[ -f git ] && [ ! -x git ] && [ ! -e node_modules ] && [ ! -e .npmrc ] && echo "own codex beside the change" >> ${log}
+case "$*" in "login status") echo "Logged in using an API key"; exit 0;; --version) echo "codex-cli 0.200.0"; exit 0;; esac
+[ -f git ] && [ ! -x git ] && [ ! -e node_modules ] && [ ! -e .npmrc ] && place="beside the change"
+[ -e "${github.root}/checkout" ] && where=machine || where=sandbox
+[ $where = machine ] && echo "own codex $place" >> ${log}
 cat > /dev/null
-cat <<'REVIEW'
+sed "s#SEEN#$where, $place, $(command -v git) $(command -v tar)#" <<'REVIEW'
 ${codexReview}
 REVIEW
 `)
@@ -200,6 +204,17 @@ REVIEW
     expect(run.stderr).not.toContain('--global')
     expect(JSON.parse(run.stdout)).toMatchObject({ status: 'reviewed', context: 'commit' })
     expect(await started()).toEqual(['own codex beside the change'])
+  })
+
+  it.skipIf(!canRunBwrap)('review --pr uses the programs of the machine around and inside Bubblewrap', async () => {
+    const { github, direct, npx, started } = await pullRequest()
+    for (const name of programs)
+      await writeProgram(join(github.checkout, 'node_modules/.bin', name), `#!/bin/sh\necho "project ${name}" >> ${join(github.root, 'started.log')}\nexit 1\n`)
+    for (const review of [npx, direct]) {
+      const run = await review(['review', '--pr', '7', '--driver', 'codex', '--json'])
+      expect(await started()).toEqual([])
+      expect(JSON.parse(run.stdout)).toMatchObject({ status: 'reviewed', context: 'commit', summary: 'sandbox, beside the change, /usr/bin/git /usr/bin/tar' })
+    }
   })
 
   it('says how to review it when npx runs on the branch itself', async () => {
