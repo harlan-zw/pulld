@@ -181,6 +181,8 @@ export interface ReviewFindingProposal {
   confidence: number
   path?: string
   line?: number
+  /** Text of the cited line. The first review turn uses it to find the real line, then removes it. */
+  quote?: string
   side?: 'LEFT' | 'RIGHT'
   scope?: 'change' | 'existing' | 'unknown'
   suggestion?: string
@@ -1178,6 +1180,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
           }
           if (f.line !== undefined && !isPositiveInt(f.line))
             return err({ _tag: 'Configuration', message: 'Review finding line must be a positive integer.' })
+          if (f.quote !== undefined && f.quote !== null && typeof f.quote !== 'string')
+            return err({ _tag: 'Configuration', message: 'Review finding quote must be a string.' })
           if (f.side !== undefined && f.side !== 'LEFT' && f.side !== 'RIGHT')
             return err({ _tag: 'Configuration', message: 'Review finding side must be LEFT or RIGHT.' })
           if (f.scope !== undefined && f.scope !== 'change' && f.scope !== 'existing' && f.scope !== 'unknown')
@@ -1192,6 +1196,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             confidence: f.confidence,
             ...(cleanPath !== undefined ? { path: cleanPath } : {}),
             ...(f.line !== undefined ? { line: f.line } : {}),
+            ...(typeof f.quote === 'string' && f.quote.trim() ? { quote: f.quote.slice(0, 1_000) } : {}),
             ...(f.side !== undefined ? { side: f.side } : {}),
             ...(f.scope !== undefined ? { scope: f.scope } : {}),
             ...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
