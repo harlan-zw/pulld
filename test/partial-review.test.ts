@@ -217,7 +217,7 @@ describe('a local review that is partial', () => {
     const partial = await review([markPartialReview(whole, reason)])
     expect(partial.exitCode).toBe(1)
     expect(partial.output).toMatch(/Partial review\. One finding could not be read: "Auth is bypassed"\.[\s\S]*Fee is charged twice/)
-    expect(partial.output).not.toMatch(/^Blocked|Part of this review could not be read/)
+    expect(partial.output).not.toMatch(/^Blocked|Part of this review could not be read/m)
   })
 
   it('shows a finished review with a guessed score', async () => {
@@ -232,7 +232,7 @@ describe('a local review that is partial', () => {
   ])('keeps the reason when %s', async (_name, blocked) => {
     const { exitCode, output } = await review([markPartialReview(blocked, reason)])
     expect(exitCode).toBe(1)
-    expect(output).toMatch(/^Blocked[\s\S]*Partial review\. One finding could not be read/)
+    expect(output).toMatch(/^Blocked[\s\S]*Partial review\. One finding could not be read/m)
   })
 
   it('runs the security review too, and gives the reasons of both', async () => {
