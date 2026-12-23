@@ -5,11 +5,11 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { claudeEnvironment } from '../claude-environment.ts'
+import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { hideHomeFolder, isContentPolicyRefusal } from './errors.ts'
+import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -28,8 +28,13 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+/** Removes Base64 text that holds an Anthropic token, at each of its three alignments. Plain tokens are scrubbed later. */
+function hideEncodedTokens(text: string): string {
+  return text.replace(/[\w+/=-]{12,}/g, run => /c2stYW50L|NrLWFudC|zay1hbnQt/.test(run) ? '[redacted]' : run)
+}
+
 function truncateSummary(text: string): string {
-  const trimmed = text.trim()
+  const trimmed = hideEncodedTokens(text.trim())
   if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
     return trimmed
   return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
@@ -116,23 +121,23 @@ async function findGuardCommand(
   return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
 }
 
-function buildGuardSettingsJson(guardCommand: string): string {
+function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
   return JSON.stringify({
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: 'Read|Grep|Glob|Edit|Write',
-          hooks: [
-            {
-              type: 'command',
-              command: guardCommand,
-              // Without this, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
-              onFailure: 'block',
-            },
-          ],
-        },
-      ],
-    },
+    // A second lock on the login, inside Claude itself. The path is a pattern there, so "?" stands for its special characters.
+    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '?')})`] },
+    ...(guardCommand
+      ? {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: 'Read|Grep|Glob|Edit|Write',
+                // Without onFailure, Claude Code runs the tool when the hook crashes. Versions before 2.1.295 ignore it.
+                hooks: [{ type: 'command', command: guardCommand, onFailure: 'block' }],
+              },
+            ],
+          },
+        }
+      : {}),
   })
 }
 
@@ -293,14 +298,14 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     })
 
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
-    if (guardScriptPath) {
-      const guard = await findGuardCommand(guardScriptPath, ctx, env, checkGuard)
-      if (guard._tag === 'Err')
-        return guard
-      args.push('--settings', buildGuardSettingsJson(guard.value))
-      if (ctx.signal.aborted)
-        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
-    }
+    if (ctx.sandbox.loginFile && !guardScriptPath)
+      return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
+    const guard = guardScriptPath ? await findGuardCommand(guardScriptPath, ctx, env, checkGuard) : undefined
+    if (guard?._tag === 'Err')
+      return guard
+    if (ctx.signal.aborted)
+      return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
+    args.push('--settings', buildSettingsJson(ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv), guard?.value))
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
@@ -345,7 +350,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
-          limitConfirmed = true
+          limitConfirmed = !isMinuteLimit(JSON.stringify(parsed.message.content))
           errorLines.push('Claude rate limit')
           return
         }
@@ -360,7 +365,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
           else if (block.type === 'text' && typeof block.text === 'string') {
-            message.push(block.text)
+            message.push(hideEncodedTokens(block.text))
             if (block.text.trim())
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
@@ -395,7 +400,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           else {
             if (resultText)
               assistantTextParts.push(resultText)
-            resultText = parsed.result
+            resultText = hideEncodedTokens(parsed.result)
           }
         }
         if (parsed.is_error === true)
@@ -538,7 +543,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ...(sessionId !== undefined ? { sessionId } : {}),
       finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
       ...(usage !== undefined ? { usage } : {}),
-    }, textDeltas.length ? [...assistantTextParts, textDeltas.join('')] : assistantTextParts)
+    }, textDeltas.length ? [...assistantTextParts, hideEncodedTokens(textDeltas.join(''))] : assistantTextParts)
   }
 
   return {

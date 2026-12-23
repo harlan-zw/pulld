@@ -2,7 +2,7 @@ import type { ReviewFindingProposal } from '../protocol.ts'
 import type { FollowedProblem } from './follow.ts'
 import type { StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
-import { commitLink, escapeBlockStart, findingLocation, GITHUB_BODY_LIMIT, plural, UPDATE_HINT } from '../review-format.ts'
+import { commitLink, describeLostBlockers, escapeBlockStart, findingLocation, GITHUB_BODY_LIMIT, plural, UPDATE_HINT } from '../review-format.ts'
 
 /** What a person needs to know. No score, no setting and no inside word goes in here. */
 export interface ReviewReport {
@@ -22,6 +22,8 @@ export interface ReviewReport {
   followedLeft?: number
   /** GitHub did not return their comments. */
   followFailed?: boolean
+  /** Blocking problems of an earlier review that our comment lost, and that nobody found again. */
+  lostBlockers?: number
   /** The one file that a person should read. */
   read?: FileToRead
   /** Why the change itself may be wrong. */
@@ -33,10 +35,14 @@ export interface ReviewReport {
   newLines?: { since: string, fullAt: string }
   /** Changed files that nobody can read as text, such as an image. */
   unreadable?: readonly string[]
+  /** Changed files that a tool wrote. The reviewer does not read them. */
+  built?: readonly string[]
   /** The reviewer saw the changed lines and not the files around them. */
   linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
   partial?: { reason: string, omittedFiles?: readonly string[] }
+  /** What went missing when we could not read the whole answer of the reviewer. */
+  lostAnswer?: string
   /** The checks on this commit, as GitHub reported them. Missing when nobody read a result. */
   checks?: ReportedChecks
   /** What changed on GitHub during the review. It belongs in every result. */
@@ -86,11 +92,15 @@ export function reviewOutcome(report: ReviewReport): ReviewOutcome {
 
 /** Something in the change itself, apart from its checks. */
 function needsLook(report: ReviewReport): boolean {
-  return stillThere(report).length > 0 || Boolean(report.read || report.doubt) || report.possible.length > 0 || uncheckedProblems(report).length > 0
+  return stillThere(report).length > 0 || Boolean(report.read || report.doubt || report.lostAnswer) || report.possible.length > 0 || uncheckedCount(report) > 0 || Boolean(report.built?.length)
 }
 
 export function stillThere(report: ReviewReport): FollowedProblem[] {
   return (report.followed ?? []).filter(problem => problem.state === 'still there')
+}
+
+function uncheckedCount(report: ReviewReport): number {
+  return uncheckedProblems(report).length + (report.lostBlockers ?? 0)
 }
 
 function uncheckedProblems(report: ReviewReport): StoredProblem[] {
@@ -129,19 +139,23 @@ export function reviewHeadline(report: ReviewReport): string {
     return `Fix ${plural(report.problems.length, 'problem')} before you merge.`
   if (outcome === 'partial')
     return 'Please read the rest yourself. No problems found in the part reviewed.'
+  if (report.lostAnswer)
+    return 'Please run the review again. Part of its answer was lost.'
   if (report.doubt)
     return 'Please check that you want this change.'
   if (report.possible.length > 0)
     return `Please check ${plural(report.possible.length, 'possible problem')}.`
-  const unchecked = uncheckedProblems(report)
-  if (unchecked.length > 0)
-    return `Please check ${plural(unchecked.length, 'earlier problem')}.`
+  const unchecked = uncheckedCount(report)
+  if (unchecked > 0)
+    return `Please check ${(report.lostBlockers ?? 0) > 1 ? 'the earlier problems' : plural(unchecked, 'earlier problem')}.`
   const open = stillThere(report).length
   if (open > 0)
     return `Please check ${plural(open, 'problem')} from ${new Set(stillThere(report).map(problem => problem.author)).size === 1 ? 'another reviewer' : 'other reviewers'}.`
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
+  if (report.built?.length)
+    return `Please check that ${report.built.length === 1 ? `\`${report.built[0]!.replaceAll('`', '')}\` matches` : `the ${report.built.length} built files match`} the code. ${fixed ? 'The earlier problem is fixed.' : 'No problems found.'}`
   return checksHeadline(fixed, report.checks?.state)
 }
 
@@ -161,6 +175,13 @@ function followedDetails(report: ReviewReport): string {
   const count = (state: FollowedProblem['state']) => (report.followed ?? []).filter(problem => problem.state === state).length
   const summary = [['gone', count('gone')], ['cannot tell', count('cannot tell')]].filter(([, number]) => number).map(([state, number]) => `${number} ${state}`).join(', ')
   return lines.length > 0 ? `<details><summary>From other reviewers${summary ? `: ${summary}` : ''}</summary>\n\n${lines.join('\n')}\n\n</details>` : ''
+}
+
+/** Says what is missing. When another line comes first, it also says what to do about it. */
+export function describeLostAnswer(report: ReviewReport): string {
+  if (!report.lostAnswer)
+    return ''
+  return `${reviewOutcome(report) === 'look' ? '' : 'Part of the answer was lost, so run the review again. '}${sentence(report.lostAnswer)}`
 }
 
 /** Names the file. The link opens the line. */
@@ -204,7 +225,8 @@ export function describeFailedCheck(checks: ReportedChecks | undefined): string 
 }
 
 function describeReading(report: ReviewReport, at?: string): string {
-  const { files, partial, linesOnly, newLines, unreadable = [] } = report
+  const { files, partial, linesOnly, newLines, built = [] } = report
+  const unreadable = [...report.unreadable ?? [], ...built]
   const commit = (sha: string | undefined) => commitLink(report.repository, sha)
   const read = partial
     ? `Read part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
@@ -220,6 +242,7 @@ function describeReading(report: ReviewReport, at?: string): string {
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
+    built.length > 0 && 'Pulldemon does not read built files.',
   ].filter(Boolean).join(' ')
 }
 
@@ -270,7 +293,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const change = report.change ? brief(report.change, 35, 2) : ''
   // Next to a real problem, an uncertain one is only a note. It must still show.
   const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
-  const fileFirst = outcome === 'look' && !report.doubt && report.possible.length === 0 && uncheckedProblems(report).length === 0 && stillThere(report).length === 0
+  const fileFirst = outcome === 'look' && !report.lostAnswer && !report.doubt && report.possible.length === 0 && uncheckedCount(report) === 0 && stillThere(report).length === 0
   const readLine = !report.read || outcome === 'problems'
     ? ''
     : fileFirst ? report.read.reason : `Please also read ${readLink(report)}. ${report.read.reason}`
@@ -285,9 +308,11 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       `${DOTS[outcome]} **${reviewHeadline(report)}**${outcome === 'running' ? CHECKS_SPOTS[fixedNow(report).length > 0 ? 'left' : 'found'] : ''}`,
       ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
+      describeLostAnswer(report),
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
       ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),
+      report.lostBlockers && describeLostBlockers(report.lostBlockers),
       report.suggestUpdate && UPDATE_HINT,
       stillThere(report).slice(0, MAX_STILL_THERE).map(problem => `**Still there:** ${followedLine(problem)}`).join('  \n'),
       readLine,

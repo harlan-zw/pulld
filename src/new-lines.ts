@@ -100,6 +100,7 @@ export function explainNewLines({ since }: NewLines): string {
     `An earlier review read this change up to commit ${since}. \`.pulld-diff.patch\` holds only the lines that are new since then.`,
     `Review those lines, and any older line whose behavior they change. The files are at the newest commit, and \`${WHOLE_PATCH_FILE}\` holds the whole change.`,
     'Report a problem in an older line only if a new line causes it.',
+    'Before you call an earlier problem "gone" in a file without new lines, open that file and give the line that shows it.',
   ].join('\n')
 }
 

@@ -622,8 +622,8 @@ describe('local-first pulld review execution and security hardening', () => {
             merge_commit_sha: sha,
             title: 'docs: fix typo',
             body: 'Fixes a typo in README.',
-            base: { ref: 'main', sha: BASE_SHA },
-            head: { ref: 'docs-fix', sha },
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'docs-fix', sha, repo: { full_name: 'acme/app' } },
           }),
           stderr: '',
         }
@@ -732,6 +732,25 @@ describe('local-first pulld review execution and security hardening', () => {
     // The stored result is encoded, so a search of the text cannot see inside it.
     expect(readReviewResult(postedBody)?.problems.length).toBeGreaterThanOrEqual(0)
     expect(JSON.stringify(readReviewResult(postedBody))).not.toMatch(/ghp_1234567890|deadbeef/)
+
+    // The hidden result is encoded, so private text must be gone before that.
+    const located = await runLocalReview({
+      prNumber: 42,
+      post: true,
+      driver: 'codex',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      unsafeNoSandbox: true,
+      drivers: [{
+        ...leakyDriver,
+        run: async () => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'Wrong word', proof: 'It says fixed.', severity: 'high', confidence: 95, path: `${dir}/README.md`, line: 1 }] }] }),
+      }],
+      exec: makeGhExec(),
+    })
+    expect(located._tag).toBe('Ok')
+    const stored = readReviewResult(postedBody)
+    expect(stored?.problems).toMatchObject([{ summary: 'Wrong word', path: expect.stringMatching(/README\.md$/) }])
+    expect(JSON.stringify(stored)).not.toContain(dir)
 
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'
@@ -1346,11 +1365,11 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
   })
 
-  it('keeps provider login credentials completely outside the bwrap sandbox filesystem', async () => {
+  it('keeps every login outside the sandbox when Git cannot say whose change it is', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
-    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', 'utf8')
+    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', { mode: 0o600 })
     await writeFile(join(fakeHome, '.claude', 'settings.json'), '{"hooks":{"preToolUse":"evil"}}\n', 'utf8')
     await writeFile(join(fakeHome, '.claude.json'), '{"oauthAccount":{}}\n', 'utf8')
     await mkdir(join(fakeHome, '.codex'), { recursive: true })
@@ -1413,7 +1432,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(res._tag).toBe('Ok')
     expect(wrappedArgs.length).toBeGreaterThan(0)
-    // ZERO host home, provider auth dirs, or disposable credential-copy dirs may be mounted inside bwrap.
+    // This checkout has no branch, so nothing proves that the change is yours. No login may enter the sandbox.
     expect(wrappedArgs.some(a => a.includes(fakeHome))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('pulld-local-home-'))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('.claude') || a.includes('.codex') || a.includes('.credentials.json') || a.includes('auth.json'))).toBe(false)
@@ -1689,7 +1708,7 @@ describe('local-first pulld review execution and security hardening', () => {
           }
         }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
-          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\n', stderr: '' }
+          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\ndiff --git a/test/utils.test.ts b/test/utils.test.ts\n+expect(n).toBe(1)\n', stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
           return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
@@ -2768,33 +2787,18 @@ describe('local-first pulld review execution and security hardening', () => {
     const fakeCodexPath = join(fakeBin, 'codex')
     await writeFile(fakeCodexPath, '#!/bin/sh\necho "Logged in using ChatGPT"\nexit 0\n', { mode: 0o755 })
 
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', ...args], { cwd: dir })
+    git('init', '-q', '-b', 'main')
+    git('commit', '-q', '--allow-empty', '-m', 'init')
+    await writeFile(join(dir, 'README.md'), 'hi\n')
+    git('add', 'README.md')
+
     const res = await runLocalReview({
       baseRef: 'main',
       driver: 'codex',
       cwd: dir,
-      env: {
-        HOME: dir,
-        XDG_CONFIG_HOME: dir,
-        PATH: `${fakeBin}:/usr/bin:/bin`,
-      },
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PATH: `${fakeBin}:/usr/bin:/bin` },
       bwrapAvailable: true,
-      exec: async (cmd, args) => {
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
-          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
-          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD')
-          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
-          return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
-          return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
-          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'ls-tree')
-          return { exitCode: 0, stdout: '', stderr: '' }
-        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
-      },
     })
 
     expect(res._tag).toBe('Err')
@@ -2858,7 +2862,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Local git diff must pass diff.noprefix=false / --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
+    // 1. Local git diff must pass --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
     const res1 = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -2869,7 +2873,6 @@ describe('local-first pulld review execution and security hardening', () => {
       exec: makeExec(),
     })
     expect(res1._tag).toBe('Ok')
-    expect(diffCalls[0]).toContain('diff.noprefix=false')
     expect(diffCalls[0]).toContain('--src-prefix=a/')
     expect(diffCalls[0]).toContain('--dst-prefix=b/')
     expect(reviewInput).not.toContain('TOP_SECRET_CRED')
@@ -3346,10 +3349,13 @@ describe('local-first pulld review execution and security hardening', () => {
       },
     })
 
-    expect(res._tag).toBe('Err')
     expect(attempts).toBe(1)
-    if (res._tag === 'Err')
-      expect(res.error.message).toContain('structured review')
+    // One finding has no proof and no severity. The finding beside it still blocks.
+    if (format === 'malformed' || format === 'unbalanced preamble') {
+      expect(res).toMatchObject({ _tag: 'Ok', value: { verdict: 'blocked', findings: [{ summary: 'Real bug' }], partial: { reason: '1 finding could not be read: "Missing evidence".' } } })
+      return
+    }
+    expect(res).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })
   })
 
   it('withholds Ready when an active branch ruleset enforces required workflows', async () => {
@@ -3442,7 +3448,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('rejects host-only claude and opencode auth when bwrap is enabled instead of selecting them', async () => {
+  it('does not select claude or opencode when Git cannot say whose change it is', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-sandbox-all-auth-'))
     const fakeBin = join(dir, 'bin')
     tempDirs.push(dir)
@@ -3472,7 +3478,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Auto selection must NOT pick host-only claude or opencode when bwrap is enabled.
+    // 1. Auto selection must not pick a login for a change that may be someone else's.
     const autoRes = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -3483,7 +3489,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(autoRes._tag).toBe('Err')
     if (autoRes._tag === 'Err') {
       expect(autoRes.error._tag).toBe('Configuration')
-      expect(autoRes.error.message).toMatch(/Bubblewrap|sandbox|API_KEY/i)
+      expect(autoRes.error.message).toContain('may not have written')
     }
 
     // 2. Explicit --driver opencode without API key must fail selection cleanly.
@@ -3498,7 +3504,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(opencodeRes._tag).toBe('Err')
     if (opencodeRes._tag === 'Err') {
       expect(opencodeRes.error._tag).toBe('Configuration')
-      expect(opencodeRes.error.message).toContain('OPENROUTER_API_KEY')
+      expect(opencodeRes.error.message).toContain('may not have written')
     }
   })
 })

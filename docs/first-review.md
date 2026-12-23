@@ -5,9 +5,9 @@ Review a change on your machine before anyone else sees it. Nothing is posted to
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- Linux, or Windows with WSL2. Macs are not supported yet.
+- Linux, or Windows with WSL2. Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does.
 - Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
-  Ubuntu 24.04 needs [three more commands](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
+  Ubuntu 24.04 [blocks it by default](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
 - An AI model on your machine. The steps below use [Ollama](https://ollama.com).
 
 Start Ollama and name a model that you have installed.
@@ -54,8 +54,18 @@ npx pulldemon review --base HEAD~1
 
 ## Read the result
 
-A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.
-A review can miss a bug, and it does not run your tests.
+The first line says what to do.
+
+| First line | What it means |
+| --- | --- |
+| `No problems found.` | Nothing to fix |
+| `Fix 1 problem before you push.` | The review shows the place, the reason and a fix |
+| `Please check 1 possible problem.` | It could be serious, but the reviewer could not confirm it |
+| `Please read deploy.yml yourself.` | A mistake in this file could do real harm, so a person should read it |
+| `Please run the review again.` | Part of its answer was lost. The review shows the rest |
+| `Please read the rest yourself.` | The change was too large, or a part was left out. The review names it |
+
+Optional notes can wait. A review can miss a bug, and it does not run your tests.
 
 ## Ask your coding agent
 

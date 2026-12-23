@@ -2,7 +2,7 @@ import type { SafeOutputType } from './protocol.ts'
 import { VALID_SAFE_OUTPUTS } from './protocol.ts'
 import { isPlainObject } from './types.ts'
 
-export const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
+export const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:json[ \t]+)?pulld-proposals\b/im
 
 // Keep the same verdict vocabulary for decoded objects and incomplete messages.
 export const reviewKeys = new Set([
@@ -66,7 +66,8 @@ function isReviewFinding(value: unknown): boolean {
   return isPlainObject(value) && 'severity' in value && 'confidence' in value
 }
 
-function hasProposalOrVerdict(object: unknown): boolean {
+/** True when a decoded value holds a proposal, a whole finding or a request for changes at any depth. */
+export function containsVerdict(object: unknown): boolean {
   const pending = [object]
   while (pending.length) {
     const item = pending.pop()
@@ -111,7 +112,7 @@ function commentContainsProposals(body: unknown): boolean {
     const decoded = parseJsonSafely(text)
     if (decoded === null)
       unparsed.push(text)
-    else if (hasProposalOrVerdict(decoded))
+    else if (containsVerdict(decoded))
       return true
   }
   unparsed.push(body.slice(cursor))

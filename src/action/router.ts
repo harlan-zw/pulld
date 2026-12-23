@@ -23,6 +23,7 @@ import {
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
   patchReleaseReviewFlag,
   PREVIOUS_HEADLINE_REGEX,
+  problemId,
   readReviewResult,
 } from '../review-format.ts'
 import { neutralizeGitHubMarkdown, redactSecrets } from '../scrubber.ts'
@@ -642,7 +643,7 @@ export function evaluatePostReviewGovernance(input: {
   const autoMergeOptIn = hasAutoMergeOptInLabel(input.prLabels, effectiveAutoMergeLabel)
   const activeFindings = postReview?.findings !== undefined
     ? (dismissedFingerprints.size > 0
-        ? postReview.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+        ? postReview.findings.filter(f => !dismissedFingerprints.has(problemId(f)))
         : postReview.findings)
     : undefined
   const lineageStats = collectBlockingLineageStats(activeFindings, input.repairLineage)
@@ -1062,7 +1063,7 @@ export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRe
 
   const rawFindings = input.postReview.findings ?? []
   const activeFindings = input.dismissedFingerprints && input.dismissedFingerprints.size > 0
-    ? rawFindings.filter(f => !input.dismissedFingerprints!.has(findingFingerprint(f)))
+    ? rawFindings.filter(f => !input.dismissedFingerprints!.has(problemId(f)))
     : rawFindings
   const stats = collectBlockingLineageStats(activeFindings, input.repairLineage)
   if (stats.blockingFindings.length === 0)
@@ -1213,7 +1214,7 @@ export function hasBlockingReviewOutcome(
       return true
     if (proposal.findings !== undefined) {
       const active = dismissedFingerprints && dismissedFingerprints.size > 0
-        ? proposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+        ? proposal.findings.filter(f => !dismissedFingerprints.has(problemId(f)))
         : proposal.findings
       if (active.some(isBlockingFinding))
         return true

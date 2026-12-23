@@ -183,6 +183,15 @@ describe('the stored review result', () => {
     expect(readReviewResult(comment())?.partial).toBeUndefined()
   })
 
+  it('lets a person make our result stricter with the known words, and never softer', () => {
+    const ready = comment()
+    const blocked = comment({ findings: [blocker] })
+    expect(readReviewResult(ready.replace('🟢 **Ready**', '🟠 **Blocked**'))).toMatchObject({ result: 'blocked', value: 72 })
+    expect(readReviewResult(ready.replace('🟢 **Ready**', '🟠 **Changes needed**'))?.result).toBe('blocked')
+    expect(readReviewResult(blocked.replace('🟠 **Blocked**', '🟢 **Ready**'))?.result).toBe('blocked')
+    expect(readReviewResult(ready.replace('🟢 **Ready**', '🟠 **Fix 1 problem before you merge.**'))?.result).toBe('ready')
+  })
+
   it('never stores ready when a file was not read', () => {
     const notRead = 'Not read: `dist/action.mjs` (built file).'
     for (const body of [
@@ -245,6 +254,9 @@ describe('an inline comment about one finding', () => {
     const fixed = renderResolvedThreadBody(open, 'c'.repeat(40), 'acme/app')
     expect(isFixedThread(rewordVisibleText(open))).toBe(false)
     expect(isFixedThread(rewordVisibleText(fixed))).toBe(true)
+    // Release 0.26.0 changes the words and leaves the hidden line as it was.
+    const visible = fixed.split('\n').find(line => line.startsWith('🟢'))!
+    expect(isFixedThread(open.replace(/^🟠.*$/mu, visible))).toBe(true)
     expect(isFixedThread('<!-- pulld:finding:1 -->\n🟢 **Fixed in `abc1234`**')).toBe(true)
     expect(isFixedThread('🟠 **Fixed in tests only** · `high · 90%`')).toBe(false)
   })

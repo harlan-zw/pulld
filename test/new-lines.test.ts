@@ -129,9 +129,22 @@ describe('a small review never makes an earlier result cleaner', () => {
   it('closes an earlier problem only with the answer "gone"', async () => {
     await review({ findings: [BUG], event: 'REQUEST_CHANGES' })
     await push({ 'src/second.ts': lines('second') })
-    const small = await review({ priorChecks: [{ id, answer: 'gone' }] })
+    const small = await review({ priorChecks: [{ id, answer: 'gone', line: 3 }] })
     expect(isSmall(small)).toBe(true)
     expect(small.stored).toMatchObject({ problems: [{ id, state: 'fixed' }] })
+  })
+
+  it('believes "gone" without a line only for a file with new lines', async () => {
+    await review({ findings: [BUG], event: 'REQUEST_CHANGES' })
+    await push({ 'src/second.ts': lines('second') })
+    const elsewhere = await review({ priorChecks: [{ id, answer: 'gone' }] })
+    expect(isSmall(elsewhere)).toBe(true)
+    expect(elsewhere.stored).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
+
+    await push({ 'src/first.ts': `${lines('first')}export const fixed = true\n` })
+    const there = await review({ priorChecks: [{ id, answer: 'gone' }] })
+    expect(isSmall(there)).toBe(true)
+    expect(there.stored).toMatchObject({ problems: [{ id, state: 'fixed' }] })
   })
 
   it.each([

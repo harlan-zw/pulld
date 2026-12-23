@@ -17,10 +17,13 @@ export interface FinishedReview {
   open: readonly OpenFinding[]
   closed: readonly StoredProblem[]
   suggestUpdate?: boolean
+  lostBlockers?: number
   files: number
   /** The whole change, before any limit cut it. */
   diffText: string
+  built?: readonly string[]
   partial?: ReviewReport['partial']
+  lostAnswer?: string
   linesOnly?: boolean
   checks?: ReviewReport['checks']
   /** Set when the reviewer read only the lines that came after `since`. */
@@ -60,13 +63,16 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     notes: listed.filter(finding => !serious(finding)),
     earlier: closed,
     ...(input.suggestUpdate ? { suggestUpdate: true } : {}),
+    ...(input.lostBlockers ? { lostBlockers: input.lostBlockers } : {}),
     ...(read ? { read } : {}),
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
     files: input.files,
     ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
+    ...(input.built?.length ? { built: input.built } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
+    ...(input.lostAnswer ? { lostAnswer: input.lostAnswer } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),

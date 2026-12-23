@@ -17,7 +17,8 @@ import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitS
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
-import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { buildDriverSystemPrompt } from '../src/drivers/proposals.ts'
+import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
 vi.mock('cloudflare:workers', () => {
@@ -1434,6 +1435,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       pull_request: {
         number: 77,
         draft: false,
+        user: { login: 'contributor', type: 'User' },
+        author_association: 'COLLABORATOR',
         head: { sha: 'c'.repeat(40), repo: { full_name: 'contributor/pulld' } },
         base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
       },
@@ -2463,6 +2466,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
   it('verifies commenter write permission before granting trusted execution on PR comments and review comment replies', async () => {
     const webhookSecret = 'whsec_commenter_perm_001'
+    let githubDown = true
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
     const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
 
@@ -2482,6 +2487,13 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       }
       if (url.pathname.endsWith('/collaborators/outsider/permission'))
         return new Response(JSON.stringify({ permission: 'read' }), { status: 200 })
+      if (url.pathname.endsWith('/collaborators/unreachable/permission'))
+        return Response.json({}, { status: 502 })
+      if (url.pathname.endsWith('/collaborators/hidden-member/permission')) {
+        const answer = Response.json({ permission: 'write' }, { status: githubDown ? 502 : 200 })
+        githubDown = false
+        return answer
+      }
       if (url.pathname.endsWith('/collaborators/harlan-zw/permission'))
         return new Response(JSON.stringify({ permission: 'write' }), { status: 200 })
       if (url.pathname.endsWith('/pulls/33')) {
@@ -2578,6 +2590,45 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(byId.get('wh_deliv-perm-cmd-maint')?.trustTier).toBe('trusted')
     expect(byId.get('wh_deliv-perm-reply-outsider')?.trustTier).toBe('untrusted')
     expect(byId.get('wh_deliv-perm-reply-maint')?.trustTier).toBe('trusted')
+
+    const issue = (login: string) => ({
+      action: 'opened',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login, type: 'User' },
+      issue: { number: 50, title: 'Bug', body: '', user: { login, type: 'User' }, author_association: 'NONE' },
+    })
+    const { db, relay } = h.getDo('default')
+    const stored = (id: string) => db.prepare('SELECT state, reason FROM webhook_deliveries WHERE delivery_id = ?').get(id)
+    // The daemon already has as many jobs as it can take, so look at the queue.
+    const started = (id: string) => db.prepare('SELECT id FROM jobs WHERE id = ?').get(`wh_${id}`) !== undefined
+
+    // An outside issue starts nothing, and the owner can see why.
+    await deliver('issues', 'deliv-issue-outsider', issue('outsider'))
+    const reason = 'outsider opened #50 from outside the repository. Add the label pulld:triage, or list the login in outsideAuthors.'
+    expect(started('deliv-issue-outsider')).toBe(false)
+    expect(stored('deliv-issue-outsider')).toEqual({ state: 'processed', reason })
+    // A shared relay serves many people, so its log names no repository and no person.
+    expect(warn).toHaveBeenLastCalledWith('[pulld] Delivery deliv-issue-outsider: started nothing, because it comes from outside the repository.')
+
+    // One failed read of the permission is tried again. It never counts as "outside".
+    await deliver('issues', 'deliv-issue-member', issue('hidden-member'))
+    expect(stored('deliv-issue-member')).toMatchObject({ state: 'pending', reason: null })
+    const retry = async (id: string) => {
+      db.prepare('UPDATE webhook_deliveries SET next_retry_at = 1 WHERE delivery_id = ?').run(id)
+      await relay.alarm()
+      await h.flushWaitUntil('default')
+    }
+    await retry('deliv-issue-member')
+    expect(started('deliv-issue-member')).toBe(true)
+
+    // After the last try, the log and the stored delivery say so.
+    await deliver('issues', 'deliv-issue-unreachable', issue('unreachable'))
+    await retry('deliv-issue-unreachable')
+    expect(stored('deliv-issue-unreachable')).toMatchObject({ state: 'pending' })
+    await retry('deliv-issue-unreachable')
+    expect(started('deliv-issue-unreachable')).toBe(false)
+    expect(stored('deliv-issue-unreachable')).toEqual({ state: 'failed', reason: expect.stringContaining('502') })
+    expect(warn).toHaveBeenLastCalledWith('[pulld] Delivery deliv-issue-unreachable: failed after 3 tries.')
   })
 
   it('persists webhook publish_state, retries failed GitHub writes via alarm(), and finalizes check run on terminal failure', async () => {
@@ -4506,6 +4557,66 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
   })
 
+  it.each([false, true])('gitHub App review with an unchecked earlier blocker (%s) is never ready', async (blockedBefore) => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const webhookSecret = 'whsec-unchecked'
+    const head = '5'.repeat(40)
+    const merge = '6'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const repo = { full_name: 'harlan-zw/pulld', default_branch: 'main' }
+    const pull = { number: 114, state: 'open', draft: false, changed_files: 1, base: { ref: 'main', sha: baseSha, repo }, head: { sha: head, repo }, merge_commit_sha: merge, labels: [] }
+    const earlier = renderCanonicalReviewComment({ repository: repo.full_name, prNumber: 114, headSha: '1'.repeat(40), baseRef: 'main', reviewedBaseSha: baseSha, findings: [{ summary: 'Fees are charged twice', proof: 'Two calls.', severity: 'high', confidence: 95, path: 'README.md', line: 1 }] })
+    let overview = ''
+    let check: unknown
+    const labels: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const { pathname } = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      const path = pathname.replace('/repos/harlan-zw/pulld', '')
+      if (path.endsWith('/installations/999/access_tokens'))
+        return Response.json({ token: 'ghs_unchecked', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' }, repositories: [{ full_name: repo.full_name }] }, { status: 201 })
+      if ((method === 'PATCH' && path === '/issues/comments/11401') || (method === 'POST' && path === '/issues/114/comments'))
+        overview = body.body
+      if (method === 'PATCH' && path === '/check-runs/114001')
+        check = body
+      if (method === 'POST' && path === '/issues/114/labels')
+        labels.push(...body.labels)
+      return Response.json(({
+        '/app': { id: 12345, slug: 'pulld-app' },
+        '/installation': { id: 999 },
+        '/graphql': { data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } }, f7: { text: 'preset: balanced\n', byteSize: 17, isBinary: false } } } },
+        '/pulls/114': pull,
+        [`/compare/${baseSha}...${head}`]: { files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+doc' }] },
+        '/rules/branches/main': [],
+        '/branches/main': { protection: { required_status_checks: { contexts: ['ci'] } } },
+        [`/commits/${head}/check-runs`]: { total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] },
+        [`/commits/${merge}/check-runs`]: { total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] },
+        [`/commits/${head}/status`]: { statuses: [] },
+        [`/commits/${merge}/status`]: { statuses: [] },
+        '/check-runs': { id: 114001 },
+        '/issues/114/comments': blockedBefore && method === 'GET' ? [{ id: 11401, user: { login: 'pulld-app[bot]' }, body: overview || earlier }] : method === 'GET' ? [] : { id: 11401 },
+      } as Record<string, unknown>)[path] ?? {})
+    })
+    const h = await createDoHarness({ PULLD_WEBHOOK_SECRET: webhookSecret, PULLD_APP_ID: '12345', PULLD_APP_PRIVATE_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() })
+    const daemon = await h.connectDaemon({ daemonId: 'daemon-unchecked', maxConcurrency: 1, drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const event = JSON.stringify({ action: 'opened', installation: { id: 999 }, repository: repo, sender: { login: 'harlan-zw', type: 'User' }, pull_request: pull })
+    expect((await h.fetch('/webhooks/github', { method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-github-delivery': 'deliv-unchecked', 'x-hub-signature-256': await signGitHubWebhookPayload(event, webhookSecret) }, body: event })).status).toBe(202)
+    await h.flushWaitUntil('default')
+    const job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')!.job
+    for (const item of [
+      { type: 'job.claimed', daemonId: 'daemon-unchecked', backend: 'claude' },
+      { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 114, event: 'APPROVE', body: 'ok', comments: [], findings: [], worth: 3, visionFit: 'Aligned', scopeFit: 'Focused' } },
+      { type: 'job.completed', status: 'succeeded' },
+    ] as const)
+      await daemon.send({ _tag: 'DaemonEvent', jobId: job.id, event: item })
+    await h.flushWaitUntil('default')
+
+    expect(readReviewResult(overview)?.result).toBe(blockedBefore ? 'review' : 'ready')
+    expect(labels.includes('pulld:ready')).toBe(!blockedBefore)
+    expect(check).toMatchObject({ conclusion: blockedBefore ? 'neutral' : 'success', output: expect.objectContaining({ title: blockedBefore ? '🟡 Human review required (earlier problem not checked)' : '🟢 Review complete' }) })
+  })
+
   it('round 6 (3): enforces tenant rate limits and fallback budgets across all pools via owner-scoped quota DO', async () => {
     const jwksUrl = 'https://jwks-r6-quota.example.test/jwks'
     const { privateKey, publicKey } = await crypto.subtle.generateKey(
@@ -5932,6 +6043,63 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     ]) {
       expect((await runWithContent(invalid))._tag).toBe('Err')
     }
+  })
+
+  describe('worker fallback answers with text around the review', () => {
+    const finding = { summary: 'Wrong fee', proof: 'Expected 600', severity: 'high', confidence: 95 }
+    const review = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [finding] }
+    const fence = (proposals: unknown[], header = 'json pulld-proposals') => `\`\`\`${header}\n${JSON.stringify({ proposals })}\n\`\`\``
+    const answer = (content: string) => executeFallbackJob({
+      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example' } }),
+      config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
+      fetch: async () => Response.json({ choices: [{ message: { content } }] }),
+    })
+
+    it.each([
+      ['our fence', `Checked \`run({ ctx })\`.\n${fence([review])}\nCI decides.`],
+      ['the fence of the other routes', `I read the diff.\n\n${fence([review], 'pulld-proposals')}`],
+      ['no fence', `Here is the review: ${JSON.stringify({ proposals: [review] })}`],
+      ['a fence that closes on the last line of JSON', fence([review]).replace('\n```', '```')],
+      ['a small fault in a finding', `Done.\n${fence([{ ...review, findings: [{ ...finding, endLine: 3 }] }])}`],
+    ])('reads the review with %s', async (_name, content) => {
+      expect(await answer(content)).toMatchObject({ _tag: 'Ok', value: { proposals: [review] } })
+    })
+
+    it('keeps a comment that came with the review', async () => {
+      const comment = { type: 'comment', target: 'pr', number: 42, body: 'Thanks.' }
+      expect(await answer(`Done.\n${fence([review, comment])}`)).toMatchObject({ _tag: 'Ok', value: { proposals: [review, comment] } })
+    })
+
+    it.each([
+      ['a review that was cut off', `Done.\n${fence([review]).slice(0, -30)}`],
+      ['a second finding that was cut off', `${fence([review])}\n{"summary":"Auth is bypassed","path":"src/auth.ts",`],
+      ['a veto in the prose', `REQUEST_CHANGES: the fee is wrong.\n${fence([review])}`],
+      ['a broken comment beside the review', fence([{ ...review, event: 'APPROVE', findings: [] }, { type: 'comment', body: 'Do not merge. Auth is bypassed.' }])],
+      ['another pull request', `Done.\n${fence([{ ...review, prNumber: 7 }])}`],
+    ])('refuses %s', async (_name, content) => {
+      expect((await answer(content))._tag).toBe('Err')
+    })
+  })
+
+  it.each([
+    ['without a classification', undefined],
+    ['with the classification that the repository asked for', 'observe'],
+  ])('shows the fallback model the same formats as the daemon, %s', async (_name, classifierMode) => {
+    let system = ''
+    const spec = makeJobSpec({ allowedOutputs: ['post_review', 'comment', 'reply_review_comment'], metadata: { prDiff: '+example', ...(classifierMode ? { classifierMode } : {}) } })
+    await executeFallbackJob({
+      spec,
+      config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
+      fetch: async (_url, init) => {
+        system = JSON.parse(String(init?.body)).messages[0].content
+        return Response.json({ choices: [{ message: { content: '' } }] })
+      },
+    })
+    const formats = buildDriverSystemPrompt(spec).split('\n').filter(line => spec.allowedOutputs.some(type => line.startsWith(`- ${type}: `)))
+    expect(formats).toHaveLength(3)
+    expect(formats[0]).toContain('"severity":"critical"|"high"|"medium"|"low"')
+    expect(formats[0]!.includes('"classification"')).toBe(classifierMode !== undefined)
+    expect(system).toContain(formats.join('\n'))
   })
 
   it.each([
