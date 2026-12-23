@@ -238,7 +238,7 @@ Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks
   Stop it for good:  pulldemon watch --uninstall
 
 Reviews stop when you log out of this machine. To keep them on, run:
-  loginctl enable-linger
+  loginctl enable-linger ana
 `)
     await until(async () => (await github.comments()).length === 1)
     const gone = install(['--uninstall'])
