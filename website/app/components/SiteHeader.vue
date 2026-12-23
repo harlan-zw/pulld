@@ -36,7 +36,7 @@ watch(() => route.fullPath, () => open.value = false)
         </nav>
         <a :href="repositoryUrl" class="pulld-pill-quiet">
           <UIcon name="i-simple-icons-github" class="size-4" aria-hidden="true" />
-          GitHub
+          <span class="max-[379px]:sr-only">GitHub</span>
         </a>
         <button
           ref="menuButton"
