@@ -61,6 +61,7 @@ import {
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { requestControl } from './control.ts'
+import { findSecretHolder, hideStartSecrets, ignoreDebuggerSignal } from './daemon-start.ts'
 import { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { formatToolSignature } from './drivers/proposals.ts'
@@ -84,7 +85,7 @@ import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDesc
 import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
-import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
+import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   formatServiceInstallText,
   getDaemonServiceStatus,
@@ -202,9 +203,8 @@ function formatDaemonStatusCard(
       ? local.drivers.map((d) => {
           if (!d.ready)
             return `${d.id} (unavailable)`
-          if (d.cooldownRemainingSec > 0)
-            return `${d.id} (cooldown ${d.cooldownRemainingSec}s)`
-          return `${d.id} (ready)`
+          const limit = d.reviews === false ? ', not for reviews' : ''
+          return `${d.id} (${d.cooldownRemainingSec > 0 ? `cooldown ${d.cooldownRemainingSec}s` : 'ready'}${limit})`
         }).join(', ')
       : 'none'
     lines.push(`Providers: ${providers}`)
@@ -447,6 +447,8 @@ function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
     const detail = driver.detail ?? ''
     lines.push(`${driver.kind.padEnd(9)}  ${status.padEnd(7)}  ${detail}`)
   }
+  if (statuses.some(({ kind, ready }) => ready && alwaysHasShell(kind)))
+    lines.push('', 'The background service uses Codex for repairs, not for reviews.')
   return lines.join('\n')
 }
 
@@ -1353,6 +1355,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')
         : sandboxBackend
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
+      const holder = sandboxBackend === 'none' && outerSandbox && (deps.platform ?? process.platform) === 'linux' ? findSecretHolder(token) : undefined
+      if (holder)
+        stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --secrets-file, as docs/guides/sandbox.md shows.\n`)
 
       const daemonStateDir = resolveDefaultStateDir(env)
       const controlSocketPath = command.noControlSocket
@@ -2054,8 +2059,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 }
 
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  ignoreDebuggerSignal()
   try {
-    process.exitCode = await runCli(argv)
+    const start = argv[0] === 'start' ? hideStartSecrets(argv) : ok({ args: [...argv], env: process.env })
+    if (start._tag === 'Err')
+      throw new Error(start.error.message)
+    process.exitCode = await runCli(start.value.args, { env: start.value.env })
     await endByStopSignal(process.exitCode)
   }
   catch (error: unknown) {
