@@ -265,6 +265,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** Id of the reviewed change. A later push with the same id keeps this review. */
+  changeId?: string
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
@@ -442,6 +444,10 @@ export function formatReviewedShaMarker(headSha: string): string {
   return `<!-- pulld:reviewed-sha:${headSha} -->`
 }
 
+function formatReviewedBaseShaMarker(baseSha: string): string {
+  return `<!-- pulld:reviewed-base-sha:${baseSha} -->`
+}
+
 function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput): string[] {
   // A retry reads its marker from the second line, so it must come first.
   if (input.partial)
@@ -450,7 +456,7 @@ function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput):
     return []
   const markers = [formatReviewedShaMarker(input.headSha.trim())]
   if (input.reviewedBaseSha && /^[a-f\d]{40}$/i.test(input.reviewedBaseSha))
-    markers.push(`<!-- pulld:reviewed-base-sha:${input.reviewedBaseSha} -->`)
+    markers.push(formatReviewedBaseShaMarker(input.reviewedBaseSha))
   return markers
 }
 
@@ -773,6 +779,32 @@ export function readFinishedReview(overviewBody: string): ReviewResult | undefin
   if (!review || !isFinished(review))
     return review?.previous
   return review.partial && !blocksMerge(review) && blocksMerge(review.previous) ? review.previous : review
+}
+
+const NOTE_START = '<sub>The newest '
+
+/** Puts one line about the newest commit or run under the result. It replaces the line that was there before. */
+export function noteUnderResult(body: string, note: string): string {
+  const lines = body.split(/\r?\n/).filter(line => !line.startsWith(NOTE_START))
+  const status = lines.findIndex(line => STATUS_HEADLINE_REGEX.test(line))
+  return [...lines.slice(0, status + 1), `${NOTE_START}${note}</sub>`, ...lines.slice(status + 1)].join('\n')
+}
+
+/** Moves a finished review to a new commit that makes the same change. The result and its problems stay as they are. */
+export function moveReviewToCommit(body: string, target: { repository: string, headSha: string, baseSha: string }): string | undefined {
+  const reviewed = extractReviewedSha(body)
+  const reviewedBase = extractReviewedBaseSha(body)
+  const lines = body.trimStart().split(/\r?\n/)
+  const status = lines.findIndex(line => STATUS_HEADLINE_REGEX.test(line))
+  if (!reviewed || !reviewedBase || status < 0)
+    return
+  const header = lines.slice(0, status).map(line => line === formatReviewedShaMarker(reviewed)
+    ? formatReviewedShaMarker(target.headSha)
+    : line === formatReviewedBaseShaMarker(reviewedBase) ? formatReviewedBaseShaMarker(target.baseSha) : line)
+  return noteUnderResult(
+    [...header, ...lines.slice(status)].join('\n'),
+    `commit ${commitLink(target.repository, target.headSha)} makes the same change, so this review still applies.`,
+  )
 }
 
 /** Extracts all finding fingerprints embedded in a comment body. */
@@ -1397,6 +1429,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
+      ...(input.changeId && input.headSha && !input.partial && !input.omitReviewedShaMarker ? { change: { id: input.changeId, commit: input.headSha.trim() } } : {}),
       problems: [...blocking, ...listedFollowUps].map(storedProblem),
       ...unclearedReview(input.partial, verdict),
     }),

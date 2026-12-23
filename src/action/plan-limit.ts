@@ -1,5 +1,6 @@
 import type { GitHubRestHelper } from '../github.ts'
 import { githubObject } from '../github-auth.ts'
+import { noteUnderResult } from '../review-format.ts'
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
 
@@ -52,14 +53,9 @@ export function describePlanLimit(options: { result: string, retryAt?: string | 
   }
 }
 
-const STATUS_LINE = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
-const NOTE_START = '<sub>The newest review stopped. '
-
 /** Shows the earlier review again, with its problems, and says under the result why there is no newer one. */
 export function noteOnEarlierReview(body: string, limit: PlanLimit): string {
-  const lines = body.split(/\r?\n/).filter(line => !line.startsWith(NOTE_START))
-  const status = lines.findIndex(line => STATUS_LINE.test(line))
-  return [...lines.slice(0, status + 1), `${NOTE_START}${limit.summary}</sub>`, ...lines.slice(status + 1)].join('\n')
+  return noteUnderResult(body, `review stopped. ${limit.summary}`)
 }
 
 const DISABLE_AUTO_MERGE = `mutation($pullRequestId: ID!) {

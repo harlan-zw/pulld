@@ -12,7 +12,7 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `reviewed-sha` | Commit targeted by this review. A reused review reports its original commit. |
 | `review-verdict` | Only completed reviews report `ready`, `review`, `delicate`, `blocked` or `dismiss`. |
 | `blocking-count` | Active blocking findings after dismissals. Empty unless completed. Explicit change requests can block with zero findings. |
-| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed` or `partial_review`. |
+| `review-reason` | For example, `same_head`, `same_change`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed` or `partial_review`. |
 | `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
@@ -53,6 +53,19 @@ if: >-
 For a composite action step with `id: review`, use `steps.review.outputs` instead.
 Check the status first. GitHub can treat an empty value as zero in numeric comparisons.
 These outputs leave the repository's approval and merge rules unchanged.
+
+### After a rebase
+
+A rebase that leaves your change the same keeps its review. No agent runs. The comment shows the new commit, and the label follows the current CI result.
+The output is `reused` with the reason `same_change`, and `reviewed-sha` is the commit that the agent read. A blocker stays a blocker.
+
+A new review runs when any of these is different:
+
+- A changed file, before or after your change. This includes an edit on the base branch to the same file.
+- The base branch, `.pulld.yaml`, or a rule file such as `AGENTS.md`.
+- The earlier review did not finish, or covered only a part of the change.
+
+Reuse is off with `classifierMode: enforce` or `reuseApprovalOnSameIntent: false`. To force a review, ask your GitHub App for a full review in a comment.
 
 ### When the plan limit is reached
 

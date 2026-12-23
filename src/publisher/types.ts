@@ -95,6 +95,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. */
   notRead?: string
+  /** Id of the reviewed change. A later push with the same id keeps this review. */
+  changeId?: string
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch

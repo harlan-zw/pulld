@@ -16,6 +16,8 @@ export interface ReviewResult {
   riskReasons?: string[]
   /** The run that writes this comment now. */
   runUrl?: string
+  /** What was reviewed: an id for the change, and the commit that the agent read. Only a complete review has it. */
+  change?: { id: string, commit: string }
   problems: StoredProblem[]
   /** Problems left out to fit GitHub's size limit. */
   omitted?: number
@@ -130,6 +132,9 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),
     ...(Array.isArray(value.riskReasons) ? { riskReasons: value.riskReasons.filter(reason => typeof reason === 'string') } : {}),
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
+    ...(isRecord(value.change) && /^[a-f\d]{64}$/.test(String(value.change.id)) && /^[a-f\d]{40}$/i.test(String(value.change.commit))
+      ? { change: { id: String(value.change.id), commit: String(value.change.commit) } }
+      : {}),
     problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
     ...(Number.isSafeInteger(value.omitted) ? { omitted: value.omitted as number } : {}),
     ...(previous ? { previous } : {}),
