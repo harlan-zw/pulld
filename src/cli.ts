@@ -209,6 +209,8 @@ function formatDaemonStatusCard(
         }).join(', ')
       : 'none'
     lines.push(`Providers: ${providers}`)
+    if (local.planLoginNotFor?.length)
+      lines.push(`Plan login: not for changes from ${local.planLoginNotFor.join(', ')}`)
     if (local.reviewBudget) {
       const budget = local.reviewBudget
       lines.push(`Review budget preview · ${budget.starts} provider starts across ${budget.runs} runs on this daemon`)
@@ -1671,6 +1673,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         limits: {
           timeoutSec: command.timeoutSec ?? 900,
         },
+        // A person at a terminal asks for this. In a workflow, nobody can tell where the change comes from.
+        metadata: env.GITHUB_ACTIONS === 'true' ? { changeFromInside: null, changeAuthors: null } : { changeFromInside: true, changeAuthors: [] },
       }
 
       const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()

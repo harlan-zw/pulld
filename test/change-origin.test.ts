@@ -35,6 +35,7 @@ describe('readChangeOrigin', () => {
     // Pull requests
     ['a branch of the repository', 'pull_request', { action: 'opened', sender: user('ana'), pull_request: pull(inside) }, 7, undefined, true, ['ana']],
     ['a branch of a bot that a person opens again', 'pull_request_target', { action: 'reopened', sender: user('ana'), pull_request: pull(inside, 'renovate[bot]') }, 7, undefined, true, ['renovate[bot]', 'ana']],
+    ['a branch that a bot labels', 'pull_request', { action: 'labeled', sender: user('helper[bot]'), label: { name: 'pulld:repair' }, pull_request: pull(inside) }, 7, undefined, true, ['ana', 'helper[bot]']],
     ['a fork', 'pull_request_target', { action: 'opened', pull_request: pull(fork, 'visitor') }, 7, undefined, false, ['visitor']],
     ['another repository with the old name', 'pull_request_target', { action: 'opened', pull_request: pull({ ...inside, id: 9 }) }, 7, undefined, false, ['ana']],
     ['another pull request than the one in the event', 'pull_request_target', { action: 'opened', pull_request: { ...pull(inside), number: 8 } }, 7, pull(fork, 'visitor'), false, ['visitor']],
@@ -59,6 +60,7 @@ describe('readChangeOrigin', () => {
     ['an issue of a visitor', 'issues', { action: 'opened', ...issue('visitor') }, undefined, undefined, false, ['visitor']],
     ['an issue of a visitor that a member labels', 'issues', { action: 'labeled', sender: user('ana'), ...issue('visitor') }, undefined, undefined, true, ['visitor', 'ana']],
     ['an issue of a visitor that a bot labels', 'issues', { action: 'labeled', sender: user('helper[bot]'), ...issue('visitor') }, undefined, undefined, false, ['visitor', 'helper[bot]']],
+    ['an issue of a member that a bot labels', 'issues', { action: 'labeled', sender: user('helper[bot]'), ...issue('ana') }, undefined, undefined, true, ['ana', 'helper[bot]']],
     ['a box in our own comment on an issue that a member ticks', 'issue_comment', { action: 'edited', sender: user('ana'), ...issue('visitor'), ...comment('github-actions[bot]') }, undefined, undefined, true, ['visitor', 'github-actions[bot]', 'ana']],
     // Everything else
     ['a run that a person starts', 'workflow_dispatch', { sender: user('ana'), inputs: {} }, undefined, undefined, true, ['ana']],

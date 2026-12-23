@@ -42,7 +42,7 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { keepLostText, mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
-import { createRefusals } from './job-refusal.ts'
+import { chooseAnotherProgram, createRefusals } from './job-refusal.ts'
 import { providerCredential } from './local-readiness.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { isPartialReview, takePartialMark, withoutActions } from './partial-review.ts'
@@ -171,6 +171,8 @@ export interface DaemonControlStatus {
     patch: DaemonControlLaneStatus
   }
   drivers: DaemonControlDriverStatus[]
+  /** Accounts that the owner took off. Their changes never use the plan login. */
+  planLoginNotFor: string[]
   recentJobs: DaemonControlRecentJob[]
 }
 
@@ -1889,13 +1891,21 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
         }
         else if (planLogin._tag === 'Refused' && candidates.some(({ kind }) => lacksPermission(kind, job))) {
-          const isUnknown = Object.values<string>(UNKNOWN_ORIGIN).includes(planLogin.reason)
-          const shell = hidesLogins(job) ? '' : ' A repair also needs a sandbox for each job, because its shell could open the login.'
           // A change from outside is not a failure and not a clean review, so the Action shows a grey check for it.
-          if (isUnknown)
+          if (Object.values<string>(UNKNOWN_ORIGIN).includes(planLogin.reason)) {
             finishWithStatus('failed', planLogin.reason)
-          else
-            finishWithStatus('cancelled', `[pulld:deferred:outside_change] Not reviewed. ${planLogin.reason}${shell}`)
+          }
+          else {
+            const isReview = job.trigger === 'pr_review' || job.allowedOutputs.includes('post_review')
+            const namesProgram = job.backend !== 'auto' || job.model?.trim()
+            const otherIsReady = namesProgram && [...driverStatuses.values()].some(({ kind, ready }) => ready && !lacksPermission(kind, job))
+            const steps = [
+              hidesLogins(job) ? '' : 'A repair also needs a sandbox for each job, because its shell could open the login.',
+              // This job names a program that needs the login, and another one could do the work.
+              otherIsReady ? chooseAnotherProgram(job) : '',
+            ].filter(Boolean)
+            finishWithStatus('cancelled', `[pulld:deferred:outside_change] ${[isReview ? 'Not reviewed.' : 'Not started.', planLogin.reason, ...steps].join(' ')}`)
+          }
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus('failed', refusals.codex())
@@ -2817,6 +2827,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       pool: connectedPool ?? effectivePool ?? 'default',
       relayUrl: options.relayUrl,
       mode: effectiveProfile.mode ?? null,
+      planLoginNotFor: effectiveProfile.planLoginNotFor ?? [],
       uptimeSec: Math.max(0, Math.floor((currentTime - startedAtMs) / 1000)),
       ...(limit !== undefined ? { reviewBudget: { ...reviewBudget.preview(limit) } } : {}),
       connected: helloSent && currentWs !== null && currentWs.readyState === 1,

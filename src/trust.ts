@@ -174,8 +174,8 @@ const normalizeLogin = (login: string): string => login.trim().toLowerCase().rep
 /** Nobody could say where a change comes from. A person can fix each of these, so the check is red, and not grey. */
 export const UNKNOWN_ORIGIN = {
   oldAction: 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.',
-  noAnswer: 'GitHub did not say where this change comes from. Run the review again.',
-  noAuthor: 'GitHub did not say who wrote this change, and this machine does not review the changes of everybody. Run the review again.',
+  noAnswer: 'GitHub did not say where this change comes from. Try again.',
+  noAuthor: 'GitHub did not say who wrote this change, and this machine does not work on the changes of everybody. Try again.',
 } as const
 
 /** Why the daemon may not spend the plan login of its owner on this job. Undefined when it may. */
@@ -189,7 +189,7 @@ function refusePlanLogin({ trustTier, metadata, repo, trigger }: DaemonJob, notF
   if (changeFromInside === null)
     return UNKNOWN_ORIGIN.noAnswer
   if (changeFromInside !== true)
-    return 'This change is from outside, and this machine reviews outside changes only with an API key or a local model.'
+    return 'This change is from outside. This machine works on such a change only with an API key or a local model.'
   if (notFor.length === 0)
     return undefined
   if (!Array.isArray(changeAuthors))
@@ -198,7 +198,7 @@ function refusePlanLogin({ trustTier, metadata, repo, trigger }: DaemonJob, notF
   const listed = new Set(notFor.map(normalizeLogin))
   const author = changeAuthors.find(login => typeof login === 'string' && listed.has(normalizeLogin(login)))
   return typeof author === 'string'
-    ? `This machine reviews changes from ${author.replace(/[^\w[\]-]/g, '')} only with an API key or a local model.`
+    ? `This machine works on changes from ${author.replace(/[^\w[\]-]/g, '')} only with an API key or a local model.`
     : undefined
 }
 

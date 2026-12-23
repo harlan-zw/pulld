@@ -48,7 +48,7 @@ import {
   publishReplyReviewComment,
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
-import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
+import { formatIdempotencyMarker, isReviewAuthor, MAX_STATE_ISSUE_PAGES } from '../../src/publisher/types.ts'
 import { loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import { reviewContext } from '../../src/review-context.ts'
 import {
@@ -2052,6 +2052,40 @@ async function evaluateFreshPrRevisionAndCi(options: {
   }
 }
 
+/**
+ * GitHub can merge after a grey check. So the check of a change that nobody reviewed stays red after an earlier problem,
+ * and when auto-merge is on without a person behind it. That is the rule of the Action too.
+ */
+async function findWhyRed({ repoPath, prNumber, labels, mergesItself, github, trustOptions }: {
+  repoPath: string
+  prNumber: number
+  labels: PulldStatusLabel[] | undefined
+  mergesItself: boolean
+  github: GitHubRestHelper
+  trustOptions: TrustedStateAuthorOptions
+}): Promise<string | undefined> {
+  // The App sets no label on a fork, so there only its own comment knows the earlier result.
+  let earlier: ReviewResult | undefined
+  const marker = formatOverviewMarker(prNumber)
+  const read = await github.paginate('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
+    maxPages: MAX_STATE_ISSUE_PAGES,
+    requireArray: true,
+    onPage: (items) => {
+      const body = items.map(githubObject).find(item => typeof item?.body === 'string' && item.body.trimStart().startsWith(marker) && isReviewAuthor(item, trustOptions))?.body
+      earlier = typeof body === 'string' ? readReviewResult(body) : undefined
+      return body === undefined
+    },
+  })
+  const reviews = [earlier, earlier?.previous]
+  if (labels?.includes('pulld:blocked') || reviews.some(blocksMerge))
+    return 'An earlier review found a problem. This check stays red until a new review finishes.'
+  if (reviews.some(review => review?.partial))
+    return 'The last review was only partial. This check stays red until a new review finishes.'
+  if (labels === undefined || !trustOptions.actorLogin || read._tag === 'Err' || read.value.truncated)
+    return 'GitHub did not say what an earlier review found, so this check stays red. Run the review again.'
+  return mergesItself ? 'Auto-merge is on, so this check stays red. Turn it off before you merge.' : undefined
+}
+
 export async function publishWebhookJobOutputs(options: {
   record: WebhookJobRecord
   proposals: readonly SafeOutputProposal[]
@@ -2657,13 +2691,9 @@ export async function publishWebhookJobOutputs(options: {
   if (options.record.checkRunId !== undefined) {
     // The daemon starts this message with a mark for programs. A person gets only the sentence.
     const notReviewed = options.status === 'cancelled' ? /^\[pulld:deferred:outside_change\]([\s\S]+)$/.exec(options.message ?? '')?.[1]?.trim() : undefined
-    // GitHub can merge after a grey check. So it stays red after an earlier blocker, or when GitHub did not say.
-    // The same with auto-merge on, but not when a person turned it on. That is the rule of the Action too.
-    const keepsRed = existingPrStatusLabels === undefined
-      ? 'GitHub did not say what an earlier review found, so this check stays red. Run the review again.'
-      : existingPrStatusLabels.includes('pulld:blocked')
-        ? 'An earlier review found a problem. This check stays red until a new review finishes.'
-        : livePrMergesItself ? 'Auto-merge is on, so this check stays red. Turn it off before you merge.' : undefined
+    const keepsRed = notReviewed && options.record.prNumber !== undefined
+      ? await findWhyRed({ repoPath, prNumber: options.record.prNumber, labels: existingPrStatusLabels, mergesItself: livePrMergesItself, github, trustOptions: await resolveTrustOptions() })
+      : undefined
     const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
     const missingRequiredReview = !revisionMovedDuringPublish && options.status === 'succeeded' && (expectsReview || nestedVerdict) && !publishedPostReview
     let ciFailing = preCiChecked && preCiStatus === 'failing'

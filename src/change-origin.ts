@@ -82,7 +82,9 @@ export async function readChangeOrigin({ eventName, event, repository, owner, re
   }
   else if (issue) {
     // A label is an order, so a maintainer can ask for work on the issue of a visitor. A comment gets its own answer below.
-    answers.push(event.action === 'labeled' ? await belongs({ user: event.sender }) : comment ? true : await belongs(issue))
+    const asked = comment !== null || (event.action === 'labeled' && await belongs({ user: event.sender }))
+    const written = asked === true || await belongs(issue)
+    answers.push(written || asked === null ? written || null : false)
   }
   else {
     answers.push(OWN_EVENTS.has(eventName ?? ''))
