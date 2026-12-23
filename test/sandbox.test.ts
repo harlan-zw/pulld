@@ -1296,7 +1296,7 @@ describe('prepareJobSandbox', () => {
 
   it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {
     const sb = await prepareJobSandbox({
-      job: makeJob({ id: 'job-seatbelt-retry', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      job: makeJob({ id: 'job-seatbelt-retry' }),
       profile: DEFAULT_DAEMON_PROFILE,
       sandboxBackend: 'seatbelt',
     })

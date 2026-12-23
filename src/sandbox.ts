@@ -935,7 +935,7 @@ const SEATBELT_SERVICES: readonly string[] = [
 
 /**
  * Facts about the machine that programs read when they start. A trailing dot means every name below it.
- * Never add `kern.procargs2`. It returns the arguments and environment of any program that you run.
+ * `kern.proc` stays out, so a job cannot list your other programs.
  */
 const SEATBELT_SYSCTLS: readonly string[] = [
   'hw.',
@@ -2009,6 +2009,13 @@ export async function prepareJobSandbox(
     return err({
       _tag: 'Configuration',
       message: 'Job execution requires an OS sandbox, but sandbox mode is "none". Enable bwrap, seatbelt, or docker.',
+    })
+  }
+  // Seatbelt has no rule for `kern.procargs2`, which returns the arguments and environment of any program you run.
+  if (effectiveBackend === 'seatbelt' && options.job.trustTier === 'trusted') {
+    return err({
+      _tag: 'Configuration',
+      message: 'On a Mac, Pulldemon runs only agents that have no shell. macOS lets a shell read the environment of your other programs. For jobs that need a shell, pass --sandbox docker.',
     })
   }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {

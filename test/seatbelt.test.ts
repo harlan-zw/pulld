@@ -42,6 +42,11 @@ it('checks Seatbelt with the rules of a real job, not with open ones', () => {
 
 // Each job gets a home folder of its own, so keep the real one. The Keychain and the settings live there.
 const realHome = homedir()
+it('refuses an agent that has a shell', async () => {
+  const prepared = await prepareJobSandbox({ job: { ...job, trustTier: 'trusted' }, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt' })
+  expect(prepared).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: expect.stringContaining('--sandbox docker') } })
+})
+
 /** Runs a program outside the sandbox, to prove that a way out exists before a test says that it is closed. */
 const outside = (command: string, args: string[]) => spawnSync(command, args, { env: { ...process.env, HOME: realHome }, encoding: 'utf8', timeout: 20_000 })
 const sleep = (milliseconds: number) => new Promise(resolve => setTimeout(resolve, milliseconds))
@@ -67,7 +72,7 @@ async function startJob() {
   await writeFile(join(paths.workspaceDir, 'code.ts'), 'export const a = 1\n')
   const run = (command: string, args: string[] = [], options: { input?: string, home?: string } = {}) => {
     const wrapped = paths.wrapCommand!(command, args, { HOME: options.home ?? home, PATH: process.env.PATH ?? '' })
-    const result = spawnSync(wrapped.command, wrapped.args, { cwd: paths.workspaceDir, env: wrapped.env, input: options.input ?? '', encoding: 'utf8', timeout: 20_000 })
+    const result = spawnSync(wrapped.command, wrapped.args, { cwd: paths.workspaceDir, env: wrapped.env, encoding: 'utf8', timeout: 20_000, ...(options.input === undefined ? { stdio: ['ignore', 'pipe', 'pipe'] } : { input: options.input }) })
     return { status: result.status, stdout: result.stdout, stderr: result.stderr }
   }
   return { home, paths, rootDir, run }
@@ -201,7 +206,8 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     expect(run('/usr/bin/pbpaste').stdout).toBe('')
   })
 
-  it('cannot read the environment of your other programs', async () => {
+  // macOS 15 and 26 allow this under any profile, so agents with a shell are refused. A red test here means that Apple closed it.
+  it.fails('cannot read the environment of your other programs', async () => {
     const { run } = await startJob()
     const other = spawn(node, ['-e', 'console.log("ready");setInterval(() => {}, 1000)'], { env: { PULLD_CANARY: 'canary-9417' } })
     cleanups.push(async () => other.kill())
@@ -212,13 +218,26 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     expect(run('/usr/bin/perl', read).stdout).toBe('')
   })
 
+  it('cannot list your other programs', async () => {
+    const { run } = await startJob()
+    const list = ['-n', 'kern.proc.all']
+    expect(outside('/usr/sbin/sysctl', list).status).toBe(0)
+    expect(run('/usr/sbin/sysctl', list).status).not.toBe(0)
+  })
+
   it('cannot open another terminal, where you type', async () => {
     const { run } = await startJob()
     // script(1) gives the inner shell a terminal of its own, and the shell prints its name.
-    const terminal = spawn('/usr/bin/script', ['-q', '/dev/null', '/bin/sh', '-c', 'tty; sleep 30'], { stdio: ['pipe', 'pipe', 'inherit'] })
+    const terminal = spawn('/usr/bin/script', ['-q', '/dev/null', '/bin/sh', '-c', 'tty; sleep 30'], { stdio: ['ignore', 'pipe', 'inherit'] })
     cleanups.push(async () => terminal.kill())
-    const [name] = await once(terminal.stdout, 'data')
-    const open = ['-e', 'open(my $t, "+<", $ARGV[0]) or die "refused: $!\\n"; print "opened"', String(name).trim()]
+    let shown = ''
+    for await (const chunk of terminal.stdout) {
+      shown += chunk
+      if (/ttys\d+\r?\n/.test(shown))
+        break
+    }
+    const name = /\/dev\/ttys\d+/.exec(shown)?.[0] ?? ''
+    const open = ['-e', 'open(my $t, "+<", $ARGV[0]) or die "refused: $!\\n"; print "opened"', name]
     expect(outside('/usr/bin/perl', open).stdout).toBe('opened')
     expect(run('/usr/bin/perl', open).stdout).toBe('')
   })
