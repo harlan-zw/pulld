@@ -14,9 +14,13 @@ export interface FakeComment {
 }
 
 export interface FakeGitHubState {
+  /** Replaces the REST answer for the pull request. GraphQL still tells the truth. */
+  restPullRequest?: { json: unknown } | { error: string }
   comments: FakeComment[]
   /** When set, GitHub refuses each comment write with this text. */
   refuseWrites?: string
+  /** How long GitHub takes to answer a write. */
+  writeDelayMs?: number
   /** How many writes to refuse. Absent means all of them. */
   refusals?: number
   /** GitHub API path to JSON answer. */
@@ -37,6 +41,8 @@ appendFileSync(join(__dirname, 'calls.log'), args.join(' ') + '\\n')
 const pick = (object, names) => Object.fromEntries(names.map(name => [name, object[name]]))
 function graphql({ query, variables }) {
   if (query.startsWith('mutation')) {
+    if (state.writeDelayMs)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, state.writeDelayMs)
     if (state.refuseWrites && state.refusals !== 0) {
       state.refusals = state.refusals === undefined ? undefined : state.refusals - 1
       writeFileSync(join(__dirname, 'state.json'), JSON.stringify(state))
@@ -64,6 +70,7 @@ function graphql({ query, variables }) {
     id: pull.node_id,
     state: pull.state.toUpperCase(),
     headRefOid: pull.head.sha,
+    baseRefName: pull.base.ref,
     comments: {
       nodes: state.comments.slice(start, end).map(item => pick(item, ['id', 'viewerDidAuthor', 'isMinimized'])),
       pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) },
@@ -76,6 +83,15 @@ if (args[1] === 'graphql') {
 }
 if (args[0] === 'auth') {
   process.stdout.write(args[2] === 'get' ? state.credential : '')
+  process.exit(0)
+}
+const isPullRequest = args.includes('repos/acme/app/pulls/7')
+if (isPullRequest && state.restPullRequest) {
+  if (state.restPullRequest.error) {
+    process.stderr.write('gh: ' + state.restPullRequest.error + '\\n')
+    process.exit(1)
+  }
+  process.stdout.write(JSON.stringify(state.restPullRequest.json))
   process.exit(0)
 }
 const patch = args.includes('Accept: application/vnd.github.v3.diff')
@@ -130,7 +146,7 @@ export async function fakeGitHub(base: Files, change: Files) {
 
   git(root, 'init', '-q', '--bare', server)
   git(root, 'init', '-q', author)
-  const baseSha = await commit(base, 'chore: start')
+  const firstBase = await commit(base, 'chore: start')
   git(author, 'push', '-q', server, 'main')
   git(root, 'clone', '-q', server, checkout)
   git(checkout, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git')
@@ -139,10 +155,19 @@ export async function fakeGitHub(base: Files, change: Files) {
   const headSha = await commit(change, 'feat: change')
   git(author, 'push', '-q', server, 'feature')
 
-  const state: FakeGitHubState = { api: {}, diff: {}, credential: '', comments: [] }
+  const state: FakeGitHubState = { api: { user: 1 }, diff: {}, credential: '', comments: [] }
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
+  /** Commits many paths that share one content. They go straight into the index, so no file is written. */
+  const commitTree = async (content: string, paths: string[]) => {
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: author, input: content, encoding: 'utf8' }).trim()
+    execFileSync('git', ['update-index', '--index-info'], { cwd: author, input: paths.map(path => `100644 ${blob}\t${path}\n`).join('') })
+    git(author, 'commit', '-qm', 'chore: add many files')
+    const sha = git(author, 'rev-parse', 'HEAD')
+    git(author, 'push', '-qf', server, 'HEAD')
+    return sha
+  }
   /** Makes GitHub report `sha` as the newest commit of pull request 7. */
-  const openPullRequest = async (sha: string) => {
+  const openPullRequest = async (sha: string, baseSha = firstBase) => {
     const compare = `repos/acme/app/compare/${baseSha}...${sha}`
     const names = git(author, 'diff', '--name-only', baseSha, sha).split('\n')
     state.api['repos/acme/app/pulls/7'] = {
@@ -190,11 +215,12 @@ export async function fakeGitHub(base: Files, change: Files) {
     server,
     author,
     checkout,
-    baseSha,
+    baseSha: firstBase,
     headSha,
     state,
     save,
     commit,
+    commitTree,
     openPullRequest,
     git,
     /** The comments on the pull request, as GitHub holds them now. */

@@ -76,7 +76,7 @@ export function createReviewSteps({ env, cwd, exec, checkReady, runReview = runL
   publish?: (comment: ReviewComment) => Promise<Result<{ url: string }, TaskFailure>>
 }): WatchSteps {
   return {
-    review: async ({ url, signal }) => {
+    review: async ({ url, signal, baseRef }) => {
       const ready = await checkReady()
       if (ready._tag === 'Err')
         return err({ _tag: 'Authorization', message: `${ready.error.detail} ${ready.error.remedy}` })
@@ -84,12 +84,15 @@ export function createReviewSteps({ env, cwd, exec, checkReady, runReview = runL
       if (answer._tag === 'Err')
         return err(toOneLine(answer.error))
       const { headSha, baseSha, renderedMarkdown } = answer.value
+      // The next check finds the new target and starts again. A comment must never describe another comparison.
+      if (answer.value.baseRef && answer.value.baseRef !== baseRef)
+        return err({ _tag: 'Transient', message: `The pull request now targets ${answer.value.baseRef}.` })
       return headSha && baseSha
         ? ok({ result: readResult(answer.value), headSha, baseSha, body: renderedMarkdown })
         : err({ _tag: 'Permanent', message: 'The review did not say which commit it read.' })
     },
-    post: async ({ repository, number }, { headSha, body }) => {
-      const posted = await publish({ exec, cwd, repository, prNumber: number, headSha, body })
+    post: async ({ repository, number, baseRef }, { headSha, body }) => {
+      const posted = await publish({ exec, cwd, repository, prNumber: number, headSha, baseRef, body })
       return posted._tag === 'Ok' ? ok({ url: posted.value.url }) : posted
     },
   }
