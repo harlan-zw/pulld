@@ -7,7 +7,8 @@ import { ok } from './types.ts'
 /** Whose text may reach the agent besides people in the repository: nobody, these logins, or everybody. */
 export type OutsideAuthors = boolean | readonly string[]
 
-const LOGIN = /^[a-z\d][a-z\d-]{0,38}(?:\[bot\])?$/
+/** An account that a company manages has an underscore. */
+const LOGIN = /^[a-z\d][\w-]{0,38}(?:\[bot\])?$/
 
 export function parseOutsideAuthors(value: unknown): OutsideAuthors | undefined {
   return typeof value === 'boolean' ? value : parseLogins(value)
