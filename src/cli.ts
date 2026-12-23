@@ -61,6 +61,7 @@ import {
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { requestControl } from './control.ts'
+import { findSecretHolder, hideStartSecrets, ignoreDebuggerSignal } from './daemon-start.ts'
 import { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { formatToolSignature } from './drivers/proposals.ts'
@@ -1354,6 +1355,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')
         : sandboxBackend
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
+      const holder = sandboxBackend === 'none' && outerSandbox && (deps.platform ?? process.platform) === 'linux' ? findSecretHolder(token) : undefined
+      if (holder)
+        stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --secrets-file, as docs/guides/sandbox.md shows.\n`)
 
       const daemonStateDir = resolveDefaultStateDir(env)
       const controlSocketPath = command.noControlSocket
@@ -2055,8 +2059,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 }
 
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  ignoreDebuggerSignal()
   try {
-    process.exitCode = await runCli(argv)
+    const start = argv[0] === 'start' ? hideStartSecrets(argv) : ok({ args: [...argv], env: process.env })
+    if (start._tag === 'Err')
+      throw new Error(start.error.message)
+    process.exitCode = await runCli(start.value.args, { env: start.value.env })
     await endByStopSignal(process.exitCode)
   }
   catch (error: unknown) {
