@@ -21,7 +21,7 @@ export interface RecordCount {
   kept: number
 }
 
-const TABLES = `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('daemon_owners', 'do_identity', 'license_deliveries', 'license_delivery_attempts', 'jobs')`
+const TABLES = `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('daemon_owners', 'do_identity', 'license_deliveries', 'license_delivery_attempts', 'tenant_rate_limits', 'jobs')`
 
 /** One SELECT that counts the old records and all records of each kind. */
 function countQuery(tables: ReadonlyMap<string, string>, now: number): string {
@@ -30,10 +30,12 @@ function countQuery(tables: ReadonlyMap<string, string>, now: number): string {
   const isInUse = ['daemon_owners', 'jobs'].filter(table => tables.has(table)).map(table => `EXISTS (SELECT 1 FROM ${table} WHERE updated_at > ${idle})`).join(' OR ') || '0'
   const old: Record<string, string> = {
     daemon_owners: `updated_at <= ${idle}`,
-    // Before this release, an account had no time. Then the last sign of its computers and jobs counts.
+    // An old relay kept no time for an account. The relay then takes the last sign of its computers and jobs, and so does this.
     do_identity: tables.get('do_identity')?.includes('updated_at') ? `updated_at <= ${idle}` : `NOT (${isInUse})`,
     license_deliveries: `delivered_at <= ${order}`,
     license_delivery_attempts: `started_at * 1000 <= ${order}`,
+    // A request counter has the account number in its name.
+    tenant_rate_limits: `reset_at <= ${now}`,
   }
   const columns = Object.entries(old).filter(([table]) => tables.has(table)).flatMap(([table, condition]) => [
     `(SELECT COUNT(*) FROM ${table} WHERE ${condition}) AS ${table}_old`,
@@ -44,7 +46,7 @@ function countQuery(tables: ReadonlyMap<string, string>, now: number): string {
 
 const KINDS = {
   'Names of computers': ['daemon_owners'],
-  'Account numbers': ['do_identity'],
+  'Account numbers': ['do_identity', 'tenant_rate_limits'],
   'Order numbers': ['license_deliveries', 'license_delivery_attempts'],
 }
 

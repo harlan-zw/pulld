@@ -276,6 +276,12 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       },
     })
 
+    // The steps in relay/README.md make the same key by hand. The provider and the tier are part of it.
+    const byHand = (order: string, tier: 'pro' | 'team') => signPulldLicense({ tier, sub: `order:${createHash('sha256').update(order).digest('hex')}`, hideBranding: true }, keys.privateKeyPem)
+    expect(byHand('polar:ord_polar_123', 'team')).toEqual({ _tag: 'Ok', value: mintedKey })
+    expect(byHand('ord_polar_123', 'team')).not.toEqual({ _tag: 'Ok', value: mintedKey })
+    expect(byHand('polar:ord_polar_123', 'pro')).not.toEqual({ _tag: 'Ok', value: mintedKey })
+
     // Non-order.paid Polar event is acknowledged and ignored without calling delivery.
     const ignoredPayload = JSON.stringify({ type: 'order.created', data: { id: 'ord_polar_124' } })
     const ignoredRes = await handleLicenseWebhook({

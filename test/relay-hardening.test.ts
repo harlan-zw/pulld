@@ -661,9 +661,6 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     vi.spyOn(Date, 'now').mockImplementation(() => now)
     const h = await createDoHarness()
     const { db, getAlarm } = h.getDo('default')
-    // A relay from before this rule kept the account without a time.
-    db.exec('CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL)')
-    db.exec('INSERT INTO do_identity VALUES (1, \'123\', \'default\')')
     const kept = () => ({
       computers: db.prepare('SELECT daemon_id FROM daemon_owners').all().map(row => row.daemon_id),
       accounts: db.prepare('SELECT id FROM do_identity').all().length,
@@ -673,7 +670,13 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       await h.getDo('default').relay.alarm()
     }
     const connect = () => h.connectDaemon({ daemonId: 'anas-laptop', drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const register = (id: string) => h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id })),
+    })
     const daemon = await connect()
+    expect((await register('job_first')).status).toBe(201)
     expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
     // Nothing else may wake this relay again.
     expect(getAlarm()).toBeLessThanOrEqual(now + 30 * DAY)
@@ -681,7 +684,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     // A connected computer is in use, however long ago it connected.
     await pass(31)
     expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 0 })
-    expect(getAlarm()).toBe(now + 30 * DAY)
+    expect(getAlarm()).toBeGreaterThan(now)
+    expect(getAlarm()).toBeLessThanOrEqual(now + 30 * DAY)
 
     await pass(5)
     await daemon.close()
@@ -691,12 +695,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(kept()).toEqual({ computers: [], accounts: 0 })
 
     const back = await connect()
-    const job = await h.fetch('/v1/jobs', {
-      method: 'POST',
-      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
-      body: JSON.stringify(makeJobSpec({ id: 'job_after_a_break' })),
-    })
-    expect(job.status).toBe(201)
+    expect((await register('job_after_a_break')).status).toBe(201)
     expect(back.frames().some(frame => frame._tag === 'JobAssign' && frame.job.id === 'job_after_a_break')).toBe(true)
     expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
   })
@@ -720,6 +719,23 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(orders()).toBe(0)
   })
 
+  it('forgets the account number in a request counter one day after the counter ends', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const { db, relay, getAlarm } = h.getDo('quota:123')
+    const count = (body: object) => relay.fetch(new Request('https://internal.pulld/internal/quota', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }))
+    await count({ bucket: 'tenant:123', limit: 60, windowMs: 60_000 })
+    await count({ githubOwnerId: '123' })
+    const rows = () => db.prepare('SELECT bucket FROM tenant_rate_limits').all().length
+    expect(rows()).toBe(2)
+    expect(getAlarm()).toBeLessThanOrEqual(now + DAY + 60_000)
+    now = getAlarm()! + 60_000
+    await relay.alarm()
+    expect(rows()).toBe(0)
+  })
+
   it('counts beforehand exactly what the relay then forgets, and changes nothing', async () => {
     const DAY = 24 * 60 * 60 * 1000
     const now = 1_760_000_000_000
@@ -731,20 +747,36 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     db.exec(`INSERT INTO do_identity (id, tenant_owner_id, pool, updated_at) VALUES (1, '123', 'default', ${now - 40 * DAY})`)
     db.exec(`INSERT INTO license_deliveries VALUES ('a', 'stripe', 'a', 'pro', ${now - 91 * DAY}), ('b', 'stripe', 'b', 'pro', ${now - 80 * DAY})`)
     db.exec(`INSERT INTO license_delivery_attempts VALUES ('c', 'Email', ${(now - 95 * DAY) / 1000})`)
-    // A part from before this rule has no time for its account. Another part has no tables at all.
-    const before = new DatabaseSync(':memory:')
-    before.exec(`CREATE TABLE do_identity (id INTEGER, tenant_owner_id TEXT, pool TEXT); INSERT INTO do_identity VALUES (1, '456', 'default')`)
-    const parts = { default: db, before, empty: new DatabaseSync(':memory:') }
+    db.exec(`INSERT INTO tenant_rate_limits VALUES ('tenant:123', 4, ${now - 2 * DAY}), ('tenant:124', 1, ${now + 1000})`)
+    // These parts are from before this rule, so their accounts have no time. Only the second one has a computer that was there lately.
+    const beforeRule = async (name: string, lastSeen: number) => {
+      const part = h.getDo(name)
+      part.db.exec(`CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL); INSERT INTO do_identity VALUES (1, '456', 'default')`)
+      part.db.exec(`CREATE TABLE daemon_owners (daemon_id TEXT PRIMARY KEY, instance_id TEXT, draining INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); INSERT INTO daemon_owners VALUES ('laptop', NULL, 0, ${lastSeen})`)
+      return part
+    }
+    const left = await beforeRule('left', now - 200 * DAY)
+    const active = await beforeRule('active', now - 3 * DAY)
+    const parts = { default: db, left: left.db, active: active.db, empty: new DatabaseSync(':memory:') }
     const count = () => countIdleRecords(Object.keys(parts), async (id, sql) => parts[id as keyof typeof parts].prepare(sql).all() as Record<string, unknown>[], now)
 
     const changes = db.prepare('SELECT total_changes() AS n')
     const untouched = changes.get()
-    expect(await count()).toEqual({ 'Names of computers': { old: 2, kept: 1 }, 'Account numbers': { old: 2, kept: 0 }, 'Order numbers': { old: 2, kept: 1 } })
+    expect(await count()).toEqual({ 'Names of computers': { old: 3, kept: 2 }, 'Account numbers': { old: 3, kept: 2 }, 'Order numbers': { old: 2, kept: 1 } })
     expect(changes.get()).toEqual(untouched)
 
     await relay.alarm()
-    before.exec('DELETE FROM do_identity')
-    expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 1 }, 'Account numbers': { old: 0, kept: 0 }, 'Order numbers': { old: 0, kept: 1 } })
+    // Any visit wakes an old part, also one that only reads. Then the part plans its own clean-up.
+    for (const part of [left, active]) {
+      expect(part.getAlarm()).toBeNull()
+      await part.relay.fetch(new Request(`${RELAY_ORIGIN}/v1/ps`, { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } }))
+      await Promise.all(part.waitUntils.splice(0))
+    }
+    expect(left.getAlarm()).toBeLessThan(now + 60_000)
+    expect(active.getAlarm()).toBe(now + 27 * DAY)
+    await left.relay.alarm()
+    await active.relay.alarm()
+    expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 2 }, 'Account numbers': { old: 0, kept: 2 }, 'Order numbers': { old: 0, kept: 1 } })
     expect(readFileSync('scripts/count-idle-relay-records.ts', 'utf8')).not.toMatch(/\b(?:DELETE|DROP|UPDATE|INSERT|REPLACE|ALTER|CREATE|PRAGMA)\b/)
   })
 

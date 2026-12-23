@@ -35,6 +35,8 @@ This is what our relay sees when you follow [Connect GitHub](guides/connect-gith
 | The name of your computer, and your GitHub account name and number | Yes | 30 days after you last use the relay |
 | Your Claude, ChatGPT or other AI login | It is never sent | |
 
+We started the 30 days at the end of 2026. If you stopped using the relay before that, [we still have both](remove.md#on-our-relay).
+
 The encryption needs your public key. **Connect GitHub** sets it for you, in the variable `PULLD_PUBLIC_KEY`.
 Cloudflare runs the relay for us. It keeps request logs, which can hold IP addresses, for up to 7 days.
 

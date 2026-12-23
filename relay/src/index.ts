@@ -380,6 +380,8 @@ const WEBHOOK_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000
 const IDLE_RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000
 /** An order number stops a second key when the payment provider sends the same order again. It does that for weeks, not months. */
 const ORDER_TTL_MS = 90 * 24 * 60 * 60 * 1000
+/** A request counter names an account. One clean-up a day is enough for it. */
+const COUNTER_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_TENANT_RATE_LIMIT_PER_MIN = 60
 const TENANT_RATE_WINDOW_MS = 60_000
@@ -1261,7 +1263,8 @@ export class BridgeRelay extends DurableObject<Env> {
     `)
     if (!sql.exec<{ name: string }>('PRAGMA table_info(do_identity)').toArray().some(col => col.name === 'updated_at')) {
       sql.exec('ALTER TABLE do_identity ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
-      sql.exec('UPDATE do_identity SET updated_at = ?', Date.now())
+      // The last sign of its computers and jobs says when somebody used this account.
+      sql.exec('UPDATE do_identity SET updated_at = COALESCE((SELECT MAX(updated_at) FROM (SELECT updated_at FROM daemon_owners UNION ALL SELECT updated_at FROM jobs)), 0)')
     }
     sql.exec(`
       CREATE TABLE IF NOT EXISTS repo_outcomes (
@@ -1309,6 +1312,23 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     `)
     this.schemaReady = true
+    // A part from before the clean-up has no alarm. Any visit wakes it, so plan the clean-up now.
+    const forgetAt = this.nextForgetAt()
+    if (forgetAt !== null)
+      this.scheduleBackgroundWork(this.scheduleCleanupAlarm(Math.max(forgetAt, Date.now() + 1_000)))
+  }
+
+  /** When the next record of a computer, an account or an order is old enough to go. */
+  private nextForgetAt(): number | null {
+    return this.ctx.storage.sql.exec<MinTsRow>(
+      `SELECT MIN(at) AS min_ts FROM (
+         SELECT updated_at + ${IDLE_RECORD_TTL_MS} AS at FROM daemon_owners
+         UNION ALL SELECT updated_at + ${IDLE_RECORD_TTL_MS} FROM do_identity
+         UNION ALL SELECT delivered_at + ${ORDER_TTL_MS} FROM license_deliveries
+         UNION ALL SELECT started_at * 1000 + ${ORDER_TTL_MS} FROM license_delivery_attempts
+         UNION ALL SELECT reset_at + ${COUNTER_TTL_MS} FROM tenant_rate_limits
+       )`,
+    ).toArray()[0]?.min_ts ?? null
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -1690,20 +1710,10 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()[0]
       ?.min_ts ?? null
 
-    const nextIdleRecord = this.ctx.storage.sql
-      .exec<MinTsRow>('SELECT MIN(updated_at) AS min_ts FROM (SELECT updated_at FROM daemon_owners UNION ALL SELECT updated_at FROM do_identity)')
-      .toArray()[0]
-      ?.min_ts ?? null
-    const nextOrder = this.ctx.storage.sql
-      .exec<MinTsRow>('SELECT MIN(at) AS min_ts FROM (SELECT delivered_at AS at FROM license_deliveries UNION ALL SELECT started_at * 1000 FROM license_delivery_attempts)')
-      .toArray()[0]
-      ?.min_ts ?? null
-
     const candidates: number[] = []
-    if (nextIdleRecord !== null)
-      candidates.push(nextIdleRecord + IDLE_RECORD_TTL_MS)
-    if (nextOrder !== null)
-      candidates.push(nextOrder + ORDER_TTL_MS)
+    const nextForget = this.nextForgetAt()
+    if (nextForget !== null)
+      candidates.push(nextForget)
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
     if (nextLazySnapshot !== null)
@@ -1892,7 +1902,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     const { githubOwnerId, bucket, limit, windowMs } = bodyRes.value
     if (typeof githubOwnerId === 'string' && /^\d{1,20}$/.test(githubOwnerId))
-      return jsonResponse(this.reserveGitHubRead(githubOwnerId), 200)
+      return this.answerQuota(this.reserveGitHubRead(githubOwnerId))
     if (
       !isNonEmptyString(bucket)
       || typeof limit !== 'number'
@@ -1904,7 +1914,13 @@ export class BridgeRelay extends DurableObject<Env> {
     ) {
       return errorResponse(400, 'invalid_request_error', 'Invalid quota request parameters.')
     }
-    const decision = this.consumeLocalQuota(bucket.trim(), limit, windowMs)
+    return this.answerQuota(this.consumeLocalQuota(bucket.trim(), limit, windowMs))
+  }
+
+  private async answerQuota(decision: { allowed: boolean, retryAfterSec?: number }): Promise<Response> {
+    const forgetAt = this.nextForgetAt()
+    if (forgetAt !== null)
+      await this.scheduleCleanupAlarm(forgetAt)
     return jsonResponse(decision, 200)
   }
 
