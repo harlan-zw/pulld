@@ -236,6 +236,11 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       next: ['Fix that, then run the review again.', useInstead].filter(Boolean).join('\n\n'),
     }
   }
+  const { apiKey } = access
+  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
+  // A change of unknown origin has its own next step. Other advice would only hide it.
+  if (decision._tag === 'Refused' && decision.next)
+    return { detail: decision.reason, remedy: decision.next, next: decision.next }
   if (alternative) {
     return {
       detail: requested === 'auto'
@@ -245,9 +250,6 @@ function explainNotReady(options: LocalDriverOptions, statuses: readonly DaemonD
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
-  const { apiKey } = access
-  const decision = access[requested === 'auto' ? 'planLogin' : providerCredential(requested, env, sandboxed)]
-
   // Signing in is the shortest way to a review, so name only that when Claude Code is installed.
   if (sandboxed && access.planLogin._tag === 'Allowed' && (requested === 'auto' || requested === 'claude') && findProgram('claude', env.PATH)) {
     const login = findClaudeLogin(env, options.platform)

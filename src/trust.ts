@@ -56,24 +56,39 @@ export interface ReviewMachine {
 
 export type AccessDecision
   = | { _tag: 'Allowed' }
-    /** `setting` is how the person can turn this on in their own profile. */
-    | { _tag: 'Refused', reason: string, setting?: string }
+    /**
+     * `next` holds exact next steps that replace all other advice. `setting` is how the person can turn
+     * this on in their own profile.
+     */
+    | { _tag: 'Refused', reason: string, next?: string, setting?: string }
 export type ProviderCredential = 'planLogin' | 'apiKey' | 'localModel'
 export type ProviderAccess = Record<ProviderCredential, AccessDecision>
 
-type Owner = { _tag: 'You' } | { _tag: 'Other', scope: KeyScope, reason: string }
+type Owner = { _tag: 'You' } | { _tag: 'Other', scope: KeyScope, reason: string, next?: string }
 
 const ALLOWED: AccessDecision = { _tag: 'Allowed' }
 const refuse = (reason: string): AccessDecision => ({ _tag: 'Refused', reason })
+const refuseFor = ({ reason, next }: Extract<Owner, { _tag: 'Other' }>): Extract<AccessDecision, { _tag: 'Refused' }> => ({ _tag: 'Refused', reason, ...(next ? { next } : {}) })
 
 function findOwner(change: ReviewedChange, person: TrustedPerson): Owner {
   if (change._tag === 'LocalChange') {
     if (!change.unknownCommit)
       return { _tag: 'You' }
-    const { sha, tip, foundOn } = change.unknownCommit
-    return { _tag: 'Other', scope: 'forks', reason: foundOn
-      ? `Commit ${sha.slice(0, 7)} comes from ${foundOn}, which is not your main remote. If you trust everyone who can push there, run git config --add pulldemon.mine ${foundOn}, then try again.`
-      : `Pulldemon can't tell where commit ${sha.slice(0, 7)} came from, so it may be someone else's code. If it is all yours, run git config --add pulldemon.mine ${tip}, then try again.` }
+    const { tip, count, first, foundOn } = change.unknownCommit
+    const which = foundOn
+      ? `from ${foundOn}, which is not your main remote.`
+      : 'that you may not have written.'
+    return {
+      _tag: 'Other',
+      scope: 'forks',
+      reason: count > 1 ? `This change has ${count} commits ${which} The first is:` : `This change has a commit ${which}`,
+      next: [
+        `  ${first}`,
+        '',
+        `If you trust ${foundOn ? 'everyone who can push there' : 'this code'}, run this, then try again:`,
+        `  git config --add pulldemon.trust ${foundOn ?? tip}`,
+      ].join('\n'),
+    }
   }
 
   const { author } = change
@@ -95,7 +110,7 @@ function findOwner(change: ReviewedChange, person: TrustedPerson): Owner {
 
 function decidePlanLogin(change: ReviewedChange, machine: ReviewMachine, owner: Owner): AccessDecision {
   if (owner._tag === 'Other')
-    return refuse(owner.reason)
+    return refuseFor(owner)
   if (machine.ci)
     return refuse('This is a CI job. Pulldemon uses your own login only on your own machine.')
   if (machine.root)
@@ -117,14 +132,16 @@ export function decideProviderAccess({ change, person, machine }: {
   const owner = findOwner(change, person)
   if (owner._tag === 'Other' && machine.sandbox === 'none') {
     const isPullRequest = change._tag === 'PullRequest'
-    const never = refuse(`Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason}${isPullRequest ? ' Run the review again without --unsafe-no-sandbox.' : ''}`)
+    const never = isPullRequest
+      ? refuse(`Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason} Run the review again without --unsafe-no-sandbox.`)
+      : refuseFor(owner)
     return { planLogin: never, apiKey: never, localModel: isPullRequest && change.fork ? never : ALLOWED }
   }
   return {
     planLogin: decidePlanLogin(change, machine, owner),
     apiKey: owner._tag === 'You' || person.allowKeyFor.includes(owner.scope)
       ? ALLOWED
-      : { _tag: 'Refused', reason: owner.reason, setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
+      : { ...refuseFor(owner), setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
     localModel: ALLOWED,
   }
 }

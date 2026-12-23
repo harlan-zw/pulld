@@ -2,7 +2,11 @@
 
 `npx pulldemon review` adds no settings and no background service. npm keeps a copy in its cache, and that is all.
 
+<<<<<<< HEAD
 Follow these steps only if you watched repositories, connected GitHub or installed a background service.
+=======
+Follow these steps only if you connected GitHub, or installed the background service or the Claude Code plugin.
+>>>>>>> docs/claude-login
 
 ## On your machine
 
@@ -32,6 +36,13 @@ npm uninstall --global pulldemon
 ```
 
 If you added the review skill to a project, delete its `pulld-review` folder from that project.
+
+If you installed the Claude Code plugin, remove it.
+
+```bash
+claude plugin uninstall pulldemon@pulldemon
+claude plugin marketplace remove pulldemon
+```
 
 ## On GitHub
 

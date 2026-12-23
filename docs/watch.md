@@ -29,7 +29,8 @@ pulldemon watch owner/repo --install
 It starts again when you log in. On Linux, it stops when you log out. To keep it on, run `loginctl enable-linger`.
 To see the plan without a change, add `--dry-run`.
 
-The background service needs your Claude login. With only an API key or a local model, keep a terminal open instead.
+The background service uses your Claude login. It cannot see a key or a model that you set in a terminal.
+To use one of those, run the install command once. It names a private file, `~/.config/pulld/watch.env`, and the lines to add. Add your values, then run the command again.
 
 To turn it off, run this.
 
@@ -61,6 +62,8 @@ npx pulldemon status
 | --- | --- |
 | You push several times | Waits for 90 quiet seconds, then reviews the last commit |
 | You push during a review | Stops that review and starts on the new commit |
+| You push again after a review | Reads only the new lines when that is safe, and checks each earlier problem |
+| A pull request had no push for 7 days when you first start | Leaves it alone |
 | Your machine sleeps | Reviews the newest commits after it wakes |
 | Your plan reaches its limit | Posts nothing, waits for the reset, then goes on |
 | A review fails | Tries three times. Then `status` names the reason |
