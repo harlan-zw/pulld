@@ -176,8 +176,20 @@ function parseClaudeUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyClaudeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+const MAX_LIMIT_WINDOW_MS = 40 * 24 * 60 * 60 * 1000
+
+/** Claude reports the reset time in Unix seconds. A time outside a billing month is a mistake, so nobody waits for it. */
+function parseLimitReset(resetsAt: unknown): string | undefined {
+  if (!isNonNegativeInt(resetsAt))
+    return undefined
+  const wait = resetsAt * 1000 - Date.now()
+  return wait > 0 && wait < MAX_LIMIT_WINDOW_MS ? new Date(resetsAt * 1000).toISOString() : undefined
+}
+
+function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retryAt?: string }): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limit)
+    return err({ _tag: 'Capacity', message: 'Claude reached its usage limit. Retry after capacity returns.', ...limit, limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Claude refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|\b401\b|\b403\b/i.test(diagnostic))
@@ -297,6 +309,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let sessionId: string | undefined = resumeSessionId
     let resultText: string | undefined
     let usage: Usage | undefined
+    let limitReset: string | undefined
+    let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
     const textDeltas: string[] = []
@@ -320,10 +334,18 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       if (typeof parsed.session_id === 'string' && parsed.session_id.trim().length > 0)
         sessionId = parsed.session_id.trim()
 
+      if (parsed.type === 'rate_limit_event') {
+        // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
+        const info = parsed.rate_limit_info
+        limitReset = isPlainObject(info) && info.status === 'rejected' ? parseLimitReset(info.resetsAt) : undefined
+        return
+      }
+
       if (parsed.type === 'assistant' && isPlainObject(parsed.message) && Array.isArray(parsed.message.content)) {
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
+          limitConfirmed = true
           errorLines.push('Claude rate limit')
           return
         }
@@ -509,7 +531,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyClaudeFailure(diagnostic, usage)
+      return classifyClaudeFailure(diagnostic, usage, limitConfirmed ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined)
     }
 
     return finishAssistantTurn(ctx, {
