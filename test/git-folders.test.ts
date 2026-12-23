@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+import { runCli } from '../src/cli.ts'
 import { createAgyDriver, createClaudeDriver, createCodexDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
 import { withExplicitGitFolders } from '../src/git-folders.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
@@ -151,4 +152,16 @@ describe('files that look like a Git folder', () => {
       await sandbox.value.cleanup()
     }
   })
+})
+
+it.each([[[]], [['--base', 'main']], [['--pr', '5']]])('says how to review in a bare repository: review %j', async (args) => {
+  const dir = await tempDir()
+  const git = (...rest: string[]) => execFileAsync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', ...rest], { cwd: dir })
+  await git('init', '-q', '-b', 'main', 'app')
+  await git('-C', 'app', 'commit', '-q', '--allow-empty', '-m', 'init')
+  await git('clone', '-q', '--bare', 'app', 'app.git')
+  const output: string[] = []
+  const exitCode = await runCli(['review', ...args], { cwd: join(dir, 'app.git'), env: { HOME: dir }, stdout: text => output.push(text), stderr: text => output.push(text) })
+  expect(exitCode).not.toBe(0)
+  expect(output.join('')).toContain('This is a bare Git repository, so it has no files to review. Create a worktree of your branch, then start the review in that folder.')
 })
