@@ -8,7 +8,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- It does not run on a Mac yet, or on Windows without WSL2.
+- Macs are not supported yet. On Windows, it needs WSL2.
 
 ## Size limits
 
