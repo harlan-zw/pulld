@@ -17,6 +17,6 @@ jobs:
           node-version: 24
       - run: npx --yes pnpm@11.22.0 install --frozen-lockfile >/dev/null && npx pnpm@11.22.0 build | tail -3
       - run: curl -fsSL https://claude.ai/install.sh | bash && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - run: npx vitest run test/claude-login.real.test.ts test/watch-mac.real.test.ts --testTimeout 120000
+      - run: npx vitest run test/claude-login.real.test.ts test/watch-mac.real.test.ts --testTimeout 120000 --no-file-parallelism
         env:
           PULLD_TEST_REAL_CLAUDE: '1'
