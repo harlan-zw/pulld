@@ -309,15 +309,21 @@ describe('an earlier problem after a new push', () => {
     expect(approvals).toEqual([])
   })
 
-  it.each<[string, Partial<ReviewFindingProposal>]>([
-    ['a renamed file', { path: 'src/auth.ts' }],
-    ['another place, in nearly the same words', { line: 90, summary: 'The token is still written to the log' }],
-  ])('says no "Fixed" when the same problem is found in %s', async (_name, change) => {
+  it('says no "Fixed" when the same problem is found in a file with a new name', async () => {
     const pr = pullRequest()
     await pr.review([blocker])
-    const { comment, result } = await pr.review([{ ...blocker, ...change }], [{ id, answer: 'gone' }])
+    const { comment, result } = await pr.review([{ ...blocker, path: 'src/auth.ts' }], [{ id, answer: 'gone' }])
     expect(result).toBe('blocked')
     expect(comment).not.toMatch(/\bfixed\b/i)
+  })
+
+  it('counts a repair when another place has the same kind of fault', async () => {
+    const pr = pullRequest()
+    const first = { ...blocker, summary: 'Nobody checks the role in saveUser()' }
+    await pr.review([first])
+    const { comment, result } = await pr.review([{ ...first, summary: 'Nobody checks the role in saveTeam()', line: 90 }], [{ id: findingFingerprint(first), answer: 'gone' }])
+    expect(result).toBe('blocked')
+    expect(comment).toContain('- Fixed · Nobody checks the role in saveUser()')
   })
 
   it('believes a "gone" when only a small note is raised beside the repaired line', async () => {

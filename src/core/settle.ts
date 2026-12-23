@@ -28,20 +28,13 @@ function isNearby(problem: StoredProblem, finding: ReviewFindingProposal): boole
     && Math.abs(problem.line - finding.line) <= NEARBY_LINES
 }
 
-function longWords(text: string): Set<string> {
-  return new Set(text.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu))
-}
-
-/** Most of the shorter text is in the other one. A fault keeps its words when its file gets a new name or its code moves. */
-function similarWords(problem: StoredProblem, finding: ReviewFindingProposal): boolean {
-  const [short, long] = [longWords(problem.summary), longWords(finding.summary)].sort((a, b) => a.size - b.size) as [Set<string>, Set<string>]
-  const shared = [...short].filter(word => long.has(word)).length
-  return shared >= 2 && shared / short.size >= 0.75
-}
-
-/** A new finding that may be the old problem makes a "gone" doubtful. A smaller remark beside a repaired line does not. */
+/**
+ * A new finding that may be the old problem makes a "gone" doubtful: the same words in another file, or a blocker in the same place.
+ * Nothing else does. Two faults of one kind often have titles that look alike, and then no repair would ever count.
+ */
 function castsDoubt(problem: StoredProblem, finding: ReviewFindingProposal): boolean {
-  return similarWords(problem, finding) || (isNearby(problem, finding) && (isBlockingFinding(finding) || !isBlockingFinding(problem)))
+  return finding.summary.trim().toLowerCase() === problem.summary.trim().toLowerCase()
+    || (isNearby(problem, finding) && (isBlockingFinding(finding) || !isBlockingFinding(problem)))
 }
 
 const CARE = ['still there', 'cannot tell', 'gone'] as const
