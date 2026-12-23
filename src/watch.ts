@@ -1,3 +1,4 @@
+import type { OnboardExecFn } from './onboard.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import type { WatchSettings } from './watch/settings.ts'
 import type { WatchCommandOptions } from './watch/setup.ts'
@@ -91,7 +92,8 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
       print(`${opened.notice}\n\n`)
     print(`Watching ${repositories.join(', ')} for your pull requests.\nReviews run on this machine, so they arrive only while it is on.\n${AI_RULE}\nAt most ${dailyLimit} reviews a day. They never block a merge. Press Ctrl+C to stop.\n\n`)
 
-    const exec = options.exec ?? runProgram
+    // A stop ends each `gh` call too. A half-sent comment is safe to send again at the next start.
+    const exec: OnboardExecFn = options.exec ?? ((command, args, execOptions) => runProgram(command, args, { ...execOptions, signal: stop.signal }))
     if (ready._tag === 'Err')
       print(`Can't review yet. ${ready.error.detail} ${ready.error.remedy}\nPulldemon checks again before each review.\n\n`)
 
