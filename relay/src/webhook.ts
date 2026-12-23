@@ -7,6 +7,7 @@ import type {
 } from '../../src/advisory/index.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
+import type { OutsideAuthors } from '../../src/outside-authors.ts'
 import type { PullRequestFile } from '../../src/presets/merge-risk.ts'
 import type { ReviewPolicy } from '../../src/presets/policy.ts'
 import type { PullRequestAssessment } from '../../src/presets/scoring.ts'
@@ -23,6 +24,7 @@ import {
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
+import { allowsOutsideAuthor, isInsideAuthor } from '../../src/outside-authors.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -43,7 +45,7 @@ import {
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
 import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
-import { loadEffectiveRepoPulldConfigFromReader, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
+import { loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import { reviewContext } from '../../src/review-context.ts'
 import {
   extractReviewedBaseRef,
@@ -1294,6 +1296,27 @@ function removeReadyLabelIfPresent(
   return removeLabelIfPresent(repoPath, prNumber, 'pulld:ready', github)
 }
 
+/**
+ * People outside the repository start a run only when a maintainer or the policy on the default branch lets them in.
+ * A command is an order, so the policy never covers it.
+ */
+async function isInvited(
+  event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>,
+  repository: { repoPath: string, github: GitHubRestHelper, readPolicy: () => Promise<OutsideAuthors | undefined> },
+): Promise<boolean> {
+  const { repoPath, github, readPolicy } = repository
+  if (event._tag === 'CommentCommand')
+    return isInsideAuthor({ user: { login: event.actor }, author_association: event.authorAssociation }, { owner: event.owner, repoPath, github })
+  if (event._tag === 'TriageIssue' && event.action === 'labeled')
+    return isMaintainerActor(repoPath, event.actor, github)
+  // Someone with write access pushed a branch in this repository. A reply already passed the author check.
+  if (event._tag === 'ReviewCommentReply' || (event._tag === 'ReviewPr' && (!event.isFork || !event.authored)))
+    return true
+  const item = { ...event.authored }
+  return await isInsideAuthor(item, { owner: event.owner, repoPath, github })
+    || allowsOutsideAuthor(await readPolicy(), item.user?.login)
+}
+
 export async function preparePlane1WebhookJob(options: {
   event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>
   deliveryId: string
@@ -1306,7 +1329,7 @@ export async function preparePlane1WebhookJob(options: {
   apiUrl?: string
   fetch?: typeof globalThis.fetch
   nowMs?: number
-}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string }, TaskFailure>> {
+}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string } | { _tag: 'OutsideAuthor' }, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
   const now = options.nowMs ?? Date.now()
@@ -1323,6 +1346,26 @@ export async function preparePlane1WebhookJob(options: {
   const readTokenRes = await options.appAuth.token(options.event.repo, 'read', undefined)
   if (readTokenRes._tag === 'Err')
     return readTokenRes
+
+  const invited = await isInvited(options.event, {
+    repoPath,
+    github,
+    readPolicy: async () => {
+      const files = await fetchTrustedDefaultBranchRules({
+        owner: options.event.owner,
+        name: options.event.name,
+        token: readTokenRes.value.token,
+        files: [PULLD_CONFIG_FILENAME],
+        apiUrl,
+        fetch: fetchFn,
+      })
+      const text = files._tag === 'Ok' ? files.value.files[PULLD_CONFIG_FILENAME] : undefined
+      const policy = text === undefined ? undefined : parseRepoPulldConfigYaml(text)
+      return policy?._tag === 'Ok' ? policy.value.outsideAuthors : undefined
+    },
+  })
+  if (!invited)
+    return ok({ _tag: 'OutsideAuthor' })
 
   if (options.event._tag === 'ReviewPr') {
     // 1. Resolve verified PR base/head revisions and live fork status FIRST.
