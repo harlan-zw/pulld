@@ -17,11 +17,12 @@ async function publish(proposals: SafeOutputProposal[], earlier = true) {
   const author = { user: { login: 'pulld-test[bot]', type: 'Bot' }, performed_via_github_app: { id: 123 } }
   const overview = renderCanonicalReviewComment({ repository: 'acme/repo', prNumber: 12, headSha: oldSha, baseRef: 'main', reviewedBaseSha: baseSha, findings: [auth] })
   const thread = renderInlineFindingComment(auth, { headSha: oldSha })
-  const seen = { comment: '', threadChanged: false, threadClosed: false, labels: [earlier ? 'pulld:blocked' : 'pulld:ready'], check: undefined as { conclusion?: string, output?: { title: string, summary: string } } | undefined }
+  const seen = { comment: '', threadChanged: false, threadClosed: false, merged: false, labels: [earlier ? 'pulld:blocked' : 'pulld:ready'], check: undefined as { conclusion?: string, output?: { title: string, summary: string } } | undefined }
+  const repo = { full_name: 'acme/repo' }
   const path = earlier ? 'src/a.ts' : 'docs/fees.md'
   const file = { filename: path, path, status: 'modified', previousFilename: null, additions: 1, deletions: 1 }
   await publishWebhookJobOutputs({
-    record: { trustedPolicyYaml: 'preset: rapid\n', nestedPolicies: [], jobId: 'j', repo: 'acme/repo', prNumber: 12, checkRunId: 42, headSha, baseSha, baseRef: 'main', isFork: false, allowedOutputs: ['post_review', 'comment'], changedFiles: [file], securityPassCompleted: true } as never,
+    record: { trustedPolicyYaml: 'preset: rapid\nautoMerge: true\n', nestedPolicies: [], jobId: 'j', repo: 'acme/repo', prNumber: 12, checkRunId: 42, headSha, baseSha, baseRef: 'main', isFork: false, allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], changedFiles: [file], securityPassCompleted: true } as never,
     proposals,
     status: 'succeeded',
     autoMergePaused: false,
@@ -32,11 +33,14 @@ async function publish(proposals: SafeOutputProposal[], earlier = true) {
       const body = init?.body ? JSON.parse(String(init.body)) : {}
       if (path === '/graphql') {
         seen.threadClosed ||= String(body.query).includes('resolveReviewThread')
+        seen.merged ||= String(body.query).includes('enablePullRequestAutoMerge')
         const nodes = earlier ? [{ id: 'T', isResolved: false, comments: { nodes: [{ databaseId: 900, body: thread, author: { __typename: 'Bot', login: 'pulld-test' } }] } }] : []
         return Response.json({ data: { resolveReviewThread: { thread: { id: 'T', isResolved: true } }, repository: { pullRequest: { reviewThreads: { nodes } } } } })
       }
       if (path === '/pulls/12')
-        return Response.json({ state: 'open', number: 12, node_id: 'PR', head: { sha: headSha }, base: { ref: 'main', sha: baseSha }, labels: seen.labels.map(name => ({ name })) })
+        return Response.json({ state: 'open', number: 12, node_id: 'PR', head: { sha: headSha, repo }, base: { ref: 'main', sha: baseSha, repo }, labels: seen.labels.map(name => ({ name })) })
+      if (path === '/pulls/12/files')
+        return Response.json([file])
       if (path === '/issues/12/comments' && method === 'GET')
         return Response.json(earlier ? [{ id: 91, body: overview, ...author }] : [])
       if (path === '/pulls/12/comments')
@@ -75,10 +79,11 @@ it('keeps an open problem open when a review could only be read in part', async 
   expect(seen.check).toMatchObject({ conclusion: 'action_required', output: { title: '🟡 Partial review', summary: 'Part of the answer could not be read. Run the review again.' } })
 })
 
-it('never calls a partly read review Ready', async () => {
-  expect(await publish([review()], false)).toMatchObject({ labels: ['pulld:ready'], check: { conclusion: 'success' } })
-  expect(await publish([markPartialReview(review(), 'A part of the review could not be read: value: 74/100.')], false))
-    .toMatchObject({ labels: ['pulld:needs-review'], check: { conclusion: 'action_required' } })
+it('never calls a partly read review Ready, and never merges after it', async () => {
+  const merge: SafeOutputProposal = { type: 'enable_auto_merge', prNumber: 12 }
+  expect(await publish([review(), merge], false)).toMatchObject({ merged: true, labels: ['pulld:ready'], check: { conclusion: 'success' } })
+  expect(await publish([markPartialReview(review(), 'A part of the review could not be read: value: 74/100.'), merge], false))
+    .toMatchObject({ merged: false, labels: ['pulld:needs-review'], check: { conclusion: 'action_required' } })
 })
 
 it('closes the thread when a whole review no longer finds the problem', async () => {

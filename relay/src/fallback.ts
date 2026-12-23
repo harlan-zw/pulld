@@ -2,7 +2,6 @@ import type { ConcreteAgentBackend, JobSpec, SafeOutputProposal, SafeOutputType 
 import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
 import { asksForClassification, outputFormat } from '../../src/output-format.ts'
-import { readsPartialReview } from '../../src/partial-review.ts'
 import { parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
 import { markLostText, readReviewAnswer } from '../../src/review-answer.ts'
@@ -141,7 +140,7 @@ function unwrapAnswer(text: string): string {
 
 /** Reads a review with the same rules as the daemon and the local review. */
 function parseFallbackReview(text: string, spec: JobSpec): Result<SafeOutputProposal[], FallbackError> {
-  const allowPartial = readsPartialReview(spec)
+  const allowPartial = spec.readsPartialReview === true
   const answer = readReviewAnswer(unwrapAnswer(text), false, allowPartial)
   if (!answer)
     return err({ _tag: 'FallbackError', message: 'Fallback review was cut off, malformed, or holds a second verdict.' })

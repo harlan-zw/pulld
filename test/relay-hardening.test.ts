@@ -204,6 +204,7 @@ function makeJobSpec(overrides: Partial<JobSpec> = {}): JobSpec {
     limits: overrides.limits ?? { timeoutSec: 120 },
     ...(overrides.priority !== undefined ? { priority: overrides.priority } : {}),
     ...(overrides.metadata !== undefined ? { metadata: overrides.metadata } : {}),
+    ...(overrides.readsPartialReview ? { readsPartialReview: true } : {}),
   }
 }
 
@@ -1965,6 +1966,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     const assigned = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
     expect(assigned).toBeDefined()
+    // The relay publishes this review itself, and it reads the mark of a partial review.
+    expect(assigned!.job.readsPartialReview).toBe(true)
     expect(assigned!.job.metadata).toMatchObject({
       prContext: { prNumber: 55, baseRef: 'release/v2', baseSha: '1'.repeat(40) },
     })
@@ -5990,8 +5993,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const finding = { summary: 'Wrong fee', proof: 'Expected 600', severity: 'high', confidence: 95 }
     const review = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [finding] }
     const fence = (proposals: unknown[], header = 'json pulld-proposals') => `\`\`\`${header}\n${JSON.stringify({ proposals })}\n\`\`\``
-    const answer = (content: string, metadata = {}) => executeFallbackJob({
-      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example', ...metadata } }),
+    const answer = (content: string, job: Partial<JobSpec> = {}) => executeFallbackJob({
+      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example' }, ...job }),
       config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
       fetch: async () => Response.json({ choices: [{ message: { content } }] }),
     })
@@ -6013,6 +6016,15 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       expect(await answer(content, { readsPartialReview: true })).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
       // An older Action calls an open problem fixed when a review leaves it out.
       expect(await answer(content)).toMatchObject({ _tag: 'Err' })
+    })
+
+    it('shows a text beside the review that has no place in it', async () => {
+      const comment = { type: 'comment', target: 'pr', number: 42, body: 'Do not merge. Auth is bypassed.' }
+      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, 'The reviewer also wrote text that has no place in this review: comment: Do not merge. Auth is bypassed.')
+      // The first comment is broken, and the second job does not allow a comment.
+      const cases: [unknown, Partial<JobSpec>][] = [[{ type: 'comment', body: comment.body }, {}], [comment, { allowedOutputs: ['post_review'] }]]
+      for (const [proposal, job] of cases)
+        expect(await answer(fence([review, proposal]), { readsPartialReview: true, ...job })).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
     })
 
     it('keeps a comment that came with the review', async () => {

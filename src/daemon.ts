@@ -41,14 +41,10 @@ import {
   parseProposalsFromText,
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
-<<<<<<< HEAD
 import { keepLostText, mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
-=======
-import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { createRefusals } from './job-refusal.ts'
->>>>>>> origin/main
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
-import { isPartialReview, readsPartialReview, takePartialMark, withoutActions } from './partial-review.ts'
+import { isPartialReview, takePartialMark, withoutActions } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -2070,7 +2066,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       const requiresReview = requiresReviewVerdict(job.trigger, clampedOutputs)
       // Another job, such as a repair, still publishes its patch when a review beside it is broken.
-      const allowPartialReview = requiresReview && readsPartialReview(job)
+      const allowPartialReview = requiresReview && job.readsPartialReview === true
       const makeContext = (round: number, model: string | undefined): DriverRunContext => ({
         job,
         trustTier: agentTrustTier,

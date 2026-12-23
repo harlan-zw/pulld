@@ -112,7 +112,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       if (path === '/v1/jobs') {
         jobId = body.id
         started++
-        readsPartialReview &&= body.metadata?.readsPartialReview === true
+        readsPartialReview &&= body.readsPartialReview === true
         return Response.json({ id: jobId, connectedWorkers: 1 }, { status: 201 })
       }
       if (path === '/graphql') {

@@ -26,6 +26,12 @@ describe('neutralizeGitHubMarkdown', () => {
     expect(neutralizeGitHubMarkdown(text, { mode: 'pr-body' })).toContain('@acme/admins')
   })
 
+  // A person copies this command.
+  it.each(['Run `pnpm add @acme/ui` first.', '```sh\npnpm add @acme/ui\n```'])('keeps a package of the repository inside code: %s', (text) => {
+    for (const mode of ['pr-body', 'comment'] as const)
+      expect(neutralizeGitHubMarkdown(text, { mode, repository: 'acme/app' })).toBe(text)
+  })
+
   it('defuses unintended @mentions while preserving emails, scoped npm packages, URLs, and package versions', () => {
     const input = [
       'Ping @alice and (@harlan-zw) and **@Bob_1**.',

@@ -3617,14 +3617,14 @@ describe('startPulldDaemon', () => {
     }
 
     it('publishes it as partial, without the merge, when the publisher can read the mark', async () => {
-      const { sent, logs } = await runJob({ metadata: { readsPartialReview: true } }, [[review, comment, merge]])
+      const { sent, logs } = await runJob({ readsPartialReview: true }, [[review, comment, merge]])
       expect(sent.map(event => event.proposal)).toMatchObject([{ type: 'post_review', event: 'REQUEST_CHANGES' }, { type: 'comment' }])
       expect(logs).toContain(reason)
     })
 
-    // An older Action or relay calls an open problem fixed when a review leaves it out.
-    it('refuses it when the publisher does not say that it can read the mark', async () => {
-      const { sent, logs, status } = await runJob({}, [[review, comment, merge]])
+    // An older Action or relay calls an open problem fixed when a review leaves it out. An owner can set metadata there.
+    it.each([{}, { metadata: { readsPartialReview: true } }])('refuses it when the publisher does not say that it can read the mark: %o', async (job) => {
+      const { sent, logs, status } = await runJob(job, [[review, comment, merge]])
       expect(sent).toEqual([])
       expect(status).toMatchObject({ status: 'failed' })
       expect(logs).not.toContain('Partial review')
@@ -3632,7 +3632,7 @@ describe('startPulldDaemon', () => {
 
     // Here the merge is the work, and the review is only an extra.
     it('leaves another job as it was', async () => {
-      const { sent } = await runJob({ trigger: 'issue_comment', metadata: { readsPartialReview: true } }, [[review, comment, merge]])
+      const { sent } = await runJob({ trigger: 'issue_comment', readsPartialReview: true }, [[review, comment, merge]])
       expect(sent.map(event => event.proposal.type)).toEqual(['comment', 'enable_auto_merge'])
     })
 
@@ -3640,7 +3640,7 @@ describe('startPulldDaemon', () => {
       const patch = { type: 'propose_patch', title: 'fix: greet', body: 'Says hello.', diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new', targetPrNumber: 7 }
       const clean = { ...review, findings: [readable] }
       const { sent } = await runJob(
-        { trustTier: 'trusted', allowedOutputs: ['post_review', 'comment', 'propose_patch'], metadata: { readsPartialReview: true } },
+        { trustTier: 'trusted', allowedOutputs: ['post_review', 'comment', 'propose_patch'], readsPartialReview: true },
         [[clean, patch], [clean, patch, { type: 'comment', body: 'Do not merge. Auth is bypassed.' }]],
       )
       const [first, second] = sent.filter(event => event.proposal.type === 'post_review')

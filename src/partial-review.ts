@@ -1,4 +1,4 @@
-import type { JobSpec, SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import { neutralizeGitHubMarkdown } from './markdown-neutralize.ts'
 import { redactSecrets } from './scrubber.ts'
@@ -56,16 +56,6 @@ export function takePartialMark<T extends Review>(review: T): { review: T, reaso
     },
     reason: notice.proof,
   }
-}
-
-/**
- * A publisher adds this to a job when it reads the mark. An older one does not know the mark, so it calls an open
- * problem fixed when a review leaves it out. Without this, the daemon and the relay refuse a partial review.
- */
-export const READS_PARTIAL_REVIEW = { readsPartialReview: true } as const
-
-export function readsPartialReview(job: Pick<JobSpec, 'metadata'>): boolean {
-  return job.metadata?.readsPartialReview === true
 }
 
 export const PARTIAL_ANSWER_REASON = 'Part of the answer could not be read. Run the review again.'

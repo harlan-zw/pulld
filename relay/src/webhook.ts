@@ -27,7 +27,7 @@ import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRe
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
 import { allowsOutsideAuthor, canPush, isInsideAuthor } from '../../src/outside-authors.ts'
-import { PARTIAL_ANSWER_REASON, READS_PARTIAL_REVIEW, readUnreadParts, takePartialMark } from '../../src/partial-review.ts'
+import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from '../../src/partial-review.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -1529,9 +1529,9 @@ export async function preparePlane1WebhookJob(options: {
       allowedOutputs,
       limits: { timeoutSec: 300 },
       idempotencyKey: `webhook:${options.deliveryId}`,
+      readsPartialReview: true,
       metadata: {
         webhookOrigin: true,
-        ...READS_PARTIAL_REVIEW,
         deliveryId: options.deliveryId,
         stripTopLevelDir: true,
         trustedOverlay: overlayJson,

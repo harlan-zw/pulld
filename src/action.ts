@@ -122,7 +122,7 @@ import { detectCheckedControls } from './interactive-controls.ts'
 import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
-import { PARTIAL_ANSWER_REASON, READS_PARTIAL_REVIEW, readUnreadParts, takePartialMark } from './partial-review.ts'
+import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -3718,7 +3718,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(baseMetadata ?? {}),
     ...(trigger === 'pr_review' && !isDedicatedSecurityPass ? { reviewRunId: jobId } : {}),
     ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
-    ...(allowedOutputs.includes('post_review') ? READS_PARTIAL_REVIEW : {}),
     ...(allowIncrementalCoverage ? { incremental: true } : {}),
     ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
     ...(effectivePrDiffTruncated ? { prDiffTruncated: true } : {}),
@@ -3774,6 +3773,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+    ...(allowedOutputs.includes('post_review') ? { readsPartialReview: true } : {}),
   }
 
   const registrationBody = JSON.stringify(jobSpec)
