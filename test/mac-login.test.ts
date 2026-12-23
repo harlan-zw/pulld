@@ -51,7 +51,7 @@ ANSWER
 
 type State = 'yes' | 'no' | 'silent' | 'expired'
 
-async function onMac(options: { inside?: State, outside?: State, token?: string } = {}) {
+async function onMac(options: { inside?: State, outside?: State, token?: string, keychain?: 'locked' | 'open' | 'unknown' } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'pulld-mac-login-'))
   dirs.push(home)
   const bin = join(home, 'bin')
@@ -60,6 +60,9 @@ async function onMac(options: { inside?: State, outside?: State, token?: string 
   await mkdir(cwd)
   await writeFile(join(bin, 'sandbox-exec'), FAKE_SEATBELT, { mode: 0o755 })
   await writeFile(join(bin, 'claude'), FAKE_CLAUDE, { mode: 0o755 })
+  // 1 means open, 2 means that it may be read once it is open. macOS answers this without a password window.
+  const status = { locked: 'echo 0 2', open: 'echo 0 3', unknown: 'exit 1' }[options.keychain ?? 'open']
+  await writeFile(join(bin, 'osascript'), `#!/bin/sh\n${status}\n`, { mode: 0o755 })
   await writeFile(join(bin, 'inside'), options.inside ?? 'yes')
   await writeFile(join(bin, 'outside'), options.outside ?? 'yes')
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Ana', '-c', 'user.email=ana@example.com', '-C', cwd, ...args], { stdio: 'pipe' })
@@ -76,7 +79,7 @@ async function onMac(options: { inside?: State, outside?: State, token?: string 
   }
   const start = async () => {
     const result = await runLocalReview({ baseRef: 'main', cwd, env, platform: 'darwin', probeSandbox: () => true })
-    return { result, calls: (await readFile(join(bin, 'calls'), 'utf8')).trim().split('\n') }
+    return { result, calls: (await readFile(join(bin, 'calls'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean) }
   }
   const doctor = () => runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
   return { start, doctor }
@@ -123,6 +126,26 @@ describe('your own Claude login on a Mac', () => {
     const report = await doctor()
     expect(report.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail, remedy: expect.stringContaining(command) })
     expect(JSON.stringify([result, report])).not.toMatch(/not signed in|signed out/)
+  })
+
+  it('says that the Keychain is locked, and never makes macOS ask for a password', async () => {
+    const { start, doctor } = await onMac({ keychain: 'locked' })
+    const { result, calls } = await start()
+    expect(result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/Your Keychain is locked[\s\S]*\n {2}security unlock-keychain\n/) } })
+    const report = await doctor()
+    expect(report.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: 'Your Keychain is locked, so Claude Code cannot open your login.', remedy: expect.stringContaining('Unlock this Mac') })
+    // Starting Claude Code or `security` would open a password window. A background service would do that all day.
+    expect(calls).toEqual([])
+  })
+
+  it('needs no Keychain when you set a token', async () => {
+    const { start } = await onMac({ keychain: 'locked', token: 'my-token' })
+    expect((await start()).result).toMatchObject({ _tag: 'Ok' })
+  })
+
+  it('asks Claude Code when macOS does not say if the Keychain is locked', async () => {
+    const { start } = await onMac({ keychain: 'unknown' })
+    expect((await start()).result).toMatchObject({ _tag: 'Ok' })
   })
 
   it('offers only agents that a Mac may start', async () => {
