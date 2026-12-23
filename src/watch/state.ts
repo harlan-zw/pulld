@@ -90,7 +90,8 @@ export function resumeWatchState(saved: WatchState, repositories: readonly strin
   const { pause, today } = saved
   return {
     ...createWatchState(repositories, dailyLimit, now),
-    ...(pause && pause.until > now ? { pause } : {}),
+    // Only a reset time that the provider gave is worth keeping. The person may have fixed the rest before this start.
+    ...(pause?.kind === 'limit' && pause.until > now ? { pause } : {}),
     ...(today.date === localDate(now) ? { today } : {}),
     finished: saved.finished,
     pullRequests: saved.pullRequests
@@ -116,6 +117,39 @@ export function pruneClosed(state: WatchState, isOpen: (pullRequest: WatchedPull
   state.pullRequests = state.pullRequests.toReversed().filter(entry => isOpen(entry) || ++closed <= MAX_CLOSED_RECORDS).toReversed()
 }
 
+const isTime = (value: unknown): boolean => typeof value === 'number' && Number.isFinite(value)
+const isText = (value: unknown): boolean => typeof value === 'string'
+
+const PROGRESS_FIELDS: Record<Progress['_tag'], (progress: Record<string, unknown>) => boolean> = {
+  Waiting: progress => isTime(progress.pushedAt),
+  Reviewing: progress => isTime(progress.startedAt),
+  Retrying: progress => isTime(progress.retryAt) && isText(progress.reason),
+  Unposted: progress => isTime(progress.retryAt) && isText(progress.reason) && isPlainObject(progress.review) && isText(progress.review.body),
+  Reviewed: progress => isTime(progress.at) && isPlainObject(progress.result),
+  NotReviewed: progress => isTime(progress.at) && isText(progress.reason),
+  Skipped: progress => isText(progress.reason),
+}
+
+function isPullRequest(value: unknown): boolean {
+  if (!isPlainObject(value) || !isPlainObject(value.progress) || !isTime(value.number) || !isTime(value.attempts))
+    return false
+  const { progress } = value
+  return [value.repository, value.title, value.url, value.headSha, value.baseRef].every(isText)
+    && Object.hasOwn(PROGRESS_FIELDS, String(progress._tag))
+    && PROGRESS_FIELDS[progress._tag as Progress['_tag']](progress)
+}
+
+/** A person or a full disk can leave anything in this file. A bad entry must not stop the watcher later. */
+function isWatchState(value: unknown): boolean {
+  return isPlainObject(value)
+    && value.version === 1
+    && Array.isArray(value.repositories) && value.repositories.every(item => isPlainObject(item) && isText(item.name) && isTime(item.others))
+    && Array.isArray(value.pullRequests) && value.pullRequests.every(isPullRequest)
+    && isPlainObject(value.today) && isText(value.today.date) && isTime(value.today.started)
+    && isTime(value.finished) && isTime(value.dailyLimit)
+    && (value.pause === undefined || (isPlainObject(value.pause) && isTime(value.pause.until) && isText(value.pause.reason)))
+}
+
 export function readWatchState(path: string): Result<WatchState | undefined, TaskFailure> {
   let text: string
   try {
@@ -128,8 +162,8 @@ export function readWatchState(path: string): Result<WatchState | undefined, Tas
   }
   try {
     const parsed: unknown = JSON.parse(text)
-    if (isPlainObject(parsed) && parsed.version === 1 && Array.isArray(parsed.repositories) && Array.isArray(parsed.pullRequests) && isPlainObject(parsed.today))
-      return ok(parsed as unknown as WatchState)
+    if (isWatchState(parsed))
+      return ok(parsed as WatchState)
   }
   catch {
     // Damaged text gets the same answer as an unknown shape.

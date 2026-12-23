@@ -62,7 +62,7 @@ const method = ref<(typeof methods)[number]>('Coding agent')
             <summary class="min-h-11 py-2.5 font-bold cursor-pointer hover:text-vermilion-aa">
               Check provider requirements
             </summary>
-            <p>A CLI review needs Node.js 24+ and Bubblewrap on Linux or Seatbelt on macOS.</p>
+            <p>A CLI review needs Node.js 24+ and Linux with Bubblewrap. Macs are not supported yet.</p>
             <p>Run <code class="font-mono text-sm">{{ doctorCommand }}</code> to check your setup.</p>
             <p class="mt-2">
               Sandboxed Codex and OpenCode need a local API key. A CLI login alone won’t work.
