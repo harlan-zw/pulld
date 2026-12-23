@@ -173,7 +173,7 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
-import { readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { followRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
 import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
@@ -201,6 +201,7 @@ import {
   hasRepairLineage,
   listUnreadParts,
   normalizeBranchRefName,
+  problemId,
   readFinishedReview,
   readReviewResult,
   renderWorkingStatusComment,
@@ -3050,12 +3051,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         const read = await githubRest('review', '/graphql', { method: 'POST', body: { query, variables } })
         return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
       }, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number: effectivePrNumber })
-      const recalled = recallProblems({ review: previousReview, threads, trustOptions, dismissed: dismissedFingerprints })
-      earlierProblems = openProblems(recalled.problems)
+      const recalled = recallProblems({ review: previousReview, threads, trustOptions })
+      earlierProblems = recalled.problems
       lostBlockers = recalled.lostBlockers
     }
     const priorFindings = new Map<string, JsonObject>()
-    for (const problem of earlierProblems) {
+    for (const problem of openProblems(earlierProblems, dismissedFingerprints)) {
       priorFindings.set(problem.id, {
         fingerprint: problem.id,
         ...(problem.path ? { path: problem.path } : {}),
@@ -5101,6 +5102,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   const published: PublishedOutput[] = []
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
+  let uncheckedBlocker = false
   let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
   let autoRepairSummary: AutoRepairRunSummary | undefined
   let skippedRepairReason: string | undefined
@@ -5158,7 +5160,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
       || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
     // The label was set by the last finished review, so it still counts when the comments cannot be read.
-    const blocked = blocksMerge(previousReview) || lostBlockers > 0 || earlierProblems.some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+    const blocked = blocksMerge(previousReview) || lostBlockers > 0 || openProblems(earlierProblems, dismissedFingerprints).some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
       ['earlier_problem', blocked],
       ['partial_review', partialOnThisCommit],
@@ -5236,7 +5238,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
-    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, earlierProblems, capturedDiff?.skippedFiles)
+    const currentProblems = followRenames(earlierProblems, capturedDiff?.diff)
+    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
     const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
       const scrubbedPrimary = addOpenProblems(primaryReview)
@@ -5479,7 +5482,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       : undefined
     const postReviewActiveFindings = postReviewProposal?.findings !== undefined
       ? (dismissedFingerprints.size > 0
-          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(problemId(f)))
           : postReviewProposal.findings)
       : undefined
     const postReviewClassifierDecision: ClassifierPolicyDecision | undefined = mergeRiskFloor
@@ -5525,8 +5528,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
-    const uncheckedBlocker = lostBlockers > 0
-      || settleProblems({ before: earlierProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks }).closed.some(isUncheckedBlocker)
+    uncheckedBlocker = lostBlockers > 0
+      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
     // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
     const hold = notRead
       ? { reason: notRead, label: 'file not read' }
@@ -6139,6 +6142,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ? 'Review the latest commit before merging.'
           : 'Review the findings and push a fix or explain your decision.')
         await completeCheckRun('neutral', 'Changes needed', summary.join(' '))
+      }
+      else if (uncheckedBlocker && postReviewPublished) {
+        await completeCheckRun('neutral', 'Earlier problem not checked', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge, so a person must look, or a new review.')
       }
       else if (postReviewGovernance?.riskFlag) {
         const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'

@@ -181,6 +181,8 @@ export interface PriorCheck {
 }
 
 export interface ReviewFindingProposal {
+  /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
+  id?: string
   summary: string
   proof: string
   fix?: string

@@ -495,6 +495,18 @@ export function findingFingerprint(finding: Pick<ReviewFindingProposal, 'path' |
     .digest('hex')
 }
 
+/**
+ * One file can have the same title twice. The first problem keeps the plain fingerprint, which is the only id that older
+ * releases know. The others get a number, so that one repair never clears two problems.
+ */
+export function numberId(fingerprint: string, used: Set<string>): string {
+  let id = fingerprint
+  for (let number = 2; used.has(id); number++)
+    id = createHash('sha256').update(`${fingerprint}:${number}`, 'utf8').digest('hex')
+  used.add(id)
+  return id
+}
+
 export function formatOverviewMarker(prNumber: number): string {
   return `<!-- pulld:overview:pr-${prNumber} -->`
 }
@@ -1521,7 +1533,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...(previousLines.length > 0 ? [...previousLines, ''] : []),
-    ...(input.lostBlockers ? [`${plural(input.lostBlockers, 'problem')} of an earlier review ${input.lostBlockers === 1 ? 'is no longer in this comment, so nobody checked it' : 'are no longer in this comment, so nobody checked them'} again.`, ''] : []),
+    ...(input.lostBlockers ? [`${plural(input.lostBlockers, 'problem')} of an earlier review ${input.lostBlockers === 1 ? 'is no longer in this comment, so nobody checked it again. If it is' : 'are no longer in this comment, so nobody checked them again. If they are'} repaired, delete this comment and start a new review.`, ''] : []),
     ...(input.suggestUpdate ? ['Update Pulldemon where your reviews run. Then it checks earlier problems on each new commit.', ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
@@ -1574,7 +1586,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
   return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
 }
 
-function problemId(finding: IdentifiedFinding): string {
+/** The id that a problem keeps. Two problems can share a title, so its fingerprint alone is not enough. */
+export function problemId(finding: Pick<ReviewFindingProposal, 'id' | 'path' | 'summary'>): string {
   return finding.id ?? findingFingerprint(finding)
 }
 
@@ -1743,7 +1756,7 @@ export function renderResolvedThreadBody(existingBody: string, commitSha: string
   let idx = 0
   const stored = readProblemMarker(existingBody)
   while (idx < rawLines.length && LEADING_PULLD_MARKER_REGEX.test(rawLines[idx]!.trim())) {
-    leadingMarkers.push(stored && rawLines[idx]!.includes('pulld:problem:') ? formatProblemMarker({ ...stored, state: 'fixed' }) : rawLines[idx]!)
+    leadingMarkers.push(stored && rawLines[idx]!.includes('pulld:problem:') ? formatProblemMarker({ ...stored, state: 'fixed', commit: commitSha }) : rawLines[idx]!)
     idx++
   }
 

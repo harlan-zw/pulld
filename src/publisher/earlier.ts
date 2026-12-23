@@ -4,7 +4,7 @@ import type { TrustedStateAuthorOptions } from './types.ts'
 import { readProblemMarker } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
-import { extractFindingFingerprints, isFixedThread, readVisibleFindingStatus } from '../review-format.ts'
+import { extractFindingFingerprints, findingFingerprint, isFixedThread, numberId, readVisibleFindingStatus } from '../review-format.ts'
 import { isReviewAuthor } from './types.ts'
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
@@ -86,6 +86,12 @@ function readAuthorLogin(author: Record<string, unknown> | null): string | undef
   return author?.__typename === 'Bot' && !login.toLowerCase().endsWith('[bot]') ? `${login}[bot]` : login
 }
 
+/** The diff can give a file a new name. The problem in it goes along, and so does its link. */
+export function followRenames(problems: readonly StoredProblem[], diffText: string | undefined): StoredProblem[] {
+  const renamed = new Map([...(diffText ?? '').matchAll(/^rename from (.+)\nrename to (.+)$/gm)].map(([, from, to]) => [from!, to!]))
+  return problems.map(problem => problem.path !== undefined && renamed.has(problem.path) ? { ...problem, path: renamed.get(problem.path)! } : problem)
+}
+
 /**
  * What we know about earlier problems, from our comment and from our open threads.
  *
@@ -96,36 +102,34 @@ export function recallProblems(input: {
   review: ReviewResult | undefined
   threads: readonly unknown[] | undefined
   trustOptions: TrustedStateAuthorOptions
-  dismissed?: ReadonlySet<string> | undefined
   diffText?: string | undefined
-}): { problems: StoredProblem[], lostBlockers: number } {
-  const renamed = new Map([...(input.diffText ?? '').matchAll(/^rename from (.+)\nrename to (.+)$/gm)].map(([, from, to]) => [from!, to!]))
-  const problems = new Map((input.review?.problems ?? []).map(problem => [problem.id, problem]))
+}): { problems: StoredProblem[], threads: OwnThread[], lostBlockers: number } {
+  const used = new Set<string>()
+  const problems = (input.review?.problems ?? []).map(problem => ({ ...problem, id: numberId(problem.id, used) }))
+  const matched = new Set<number>()
+  const threads: OwnThread[] = []
   let found = 0
   for (const node of input.threads ?? []) {
     const thread = readOwnOpenThread(node, input.trustOptions)
     if (!thread)
       continue
-    const { problem } = thread
-    // We closed it, and a person opened it again. They do not believe that it is fixed.
-    const reopened = thread.comment.body.includes(THREAD_CLOSED_MARKER)
-    const known = problems.get(problem.id)
-    if (known) {
-      problems.set(problem.id, {
-        ...known,
-        ...(problem.line !== undefined ? { path: problem.path!, line: problem.line } : {}),
-        ...(reopened && known.state === 'fixed' ? { state: 'not checked' as const } : {}),
-      })
-    }
-    else if (problem.state !== 'fixed') {
-      problems.set(problem.id, problem)
-      found += isBlockingFinding(problem) ? 1 : 0
-    }
+    // Older releases gave two problems with one title the same id, so the closest line decides.
+    const at = problems
+      .map((problem, index) => ({ index, problem, far: Math.abs((problem.line ?? 0) - (thread.problem.line ?? problem.line ?? 0)) }))
+      .filter(({ index, problem }) => !matched.has(index) && (problem.id === thread.problem.id || findingFingerprint(problem) === thread.problem.id))
+      .sort((a, b) => a.far - b.far)[0]
+      ?.index ?? problems.length
+    const known = problems[at]
+    const problem = known
+      ? { ...known, ...(thread.problem.line !== undefined ? { path: thread.problem.path!, line: thread.problem.line } : {}) }
+      : { ...thread.problem, id: numberId(thread.problem.id, used) }
+    // Two threads say "fixed" without proof: one that a person opened again, and one that an older release closed on silence.
+    if (problem.state === 'fixed' && (thread.comment.body.includes(THREAD_CLOSED_MARKER) || problem.commit === undefined))
+      problem.state = 'not checked'
+    matched.add(at)
+    problems[at] = problem
+    threads.push({ ...thread, problem })
+    found += !known && isBlockingFinding(problem) && problem.state !== 'fixed' ? 1 : 0
   }
-  return {
-    problems: [...problems.values()]
-      .filter(problem => !input.dismissed?.has(problem.id))
-      .map(problem => problem.path !== undefined && renamed.has(problem.path) ? { ...problem, path: renamed.get(problem.path)! } : problem),
-    lostBlockers: Math.max(0, (input.review?.lostBlockers ?? 0) - found),
-  }
+  return { problems: followRenames(problems, input.diffText), threads, lostBlockers: Math.max(0, (input.review?.lostBlockers ?? 0) - found) }
 }
