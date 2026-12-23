@@ -1042,7 +1042,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
-      return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
+      return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
 
     case 'AppCreate': {

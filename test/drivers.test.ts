@@ -1,6 +1,7 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
+import type { DriverRunContext, DriverTurnResult, VerifyFeedback } from '../src/drivers/index.ts'
 import type { DaemonDriverStatus, JobEventPayload, JobSpec, SafeOutputType } from '../src/protocol.ts'
+import type { Result, TaskFailure } from '../src/types.ts'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -1581,7 +1582,9 @@ describe('codex driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).toEqual([
+    // test/start-folder.test.ts covers the settings.
+    const withoutSettings = (args: string[]): string[] => args.filter((arg, index) => arg !== '-c' && args[index - 1] !== '-c')
+    expect(withoutSettings(untrustedCall.args)).toEqual([
       'exec',
       '-s',
       'read-only',
@@ -1591,14 +1594,15 @@ describe('codex driver', () => {
       '-C',
       '/tmp/ws',
       '--ignore-user-config',
+      '--ignore-rules',
       '-',
     ])
-    expect(untrustedCall.args).not.toContain('-c')
+    expect(untrustedCall.args.join(' ')).not.toContain('mcp')
 
     const resumeResult = await driver.resume(ctx, 'thread-abc', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '-'])
+    expect(withoutSettings(resumeCall.args)).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '-'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const codexMcpDir = await mkdtemp(join(tmpdir(), 'pulld-codex-mcp-'))
@@ -1919,7 +1923,7 @@ describe('agy driver', () => {
       {
         pid: 33001,
         stdoutChunks: [
-          `${JSON.stringify({ event: 'init', conversation_id: 'conv-agy-99', init: { cwd: '/tmp/ws' } })}\n`,
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-agy-99', init: { cwd: '/tmp/ws', agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -1965,6 +1969,7 @@ describe('agy driver', () => {
       {
         pid: 33002,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'result',
             result: { conversation_id: 'conv-agy-99', status: 'SUCCESS', response: VALID_COMMENT_BLOCK },
@@ -2052,7 +2057,7 @@ describe('agy driver', () => {
       const untrustedStat = await stat(untrustedSettingsPath)
       expect(untrustedStat.mode & 0o777).toBe(0o600)
       expect(JSON.parse(await readFile(untrustedSettingsPath, 'utf8'))).toEqual({
-        permissions: { deny: ['mcp(*)'] },
+        permissions: { deny: expect.arrayContaining(['mcp(*)']) },
       })
       const untrustedStdin = JSON.parse(untrustedCall.stdinText.trim()) as { event: string, message: { content: string } }
       expect(untrustedStdin.event).toBe('user')
@@ -2102,7 +2107,7 @@ describe('agy driver', () => {
       {
         pid: 33010,
         stdoutChunks: [
-          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated' })}\n`,
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -2170,6 +2175,7 @@ describe('agy driver', () => {
       {
         pid: 33020,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'result',
             result: { conversation_id: 'conv-missing-status', response: VALID_COMMENT_BLOCK },
@@ -2179,6 +2185,7 @@ describe('agy driver', () => {
       {
         pid: 33021,
         stdoutChunks: [
+          `${JSON.stringify({ event: 'init', init: { agent: 'pulldemon' } })}\n`,
           `${JSON.stringify({
             event: 'step_update',
             step_update: {
@@ -2304,6 +2311,31 @@ describe('agy driver', () => {
 })
 
 describe('opencode driver', () => {
+  // This shape is recorded from OpenCode 2.0.27, against a local server that answers with an error.
+  const providerError = (type: string, status: number, message: string, code: string | number) => ({
+    type: 'error',
+    timestamp: 1798046936073,
+    sessionID: 'ses_d5c0d153effehNdzLAvLWANtR7',
+    error: { type, message, status, response: { body: JSON.stringify({ error: { message, code } }) } },
+  })
+  const usedUp = providerError('provider.quota', 429, 'You have hit your usage limit', 'usage_limit_reached')
+
+  it.each([
+    ['a used-up plan', [usedUp], '', true],
+    ['a request that is too large', [providerError('provider.invalid-request', 429, 'Request too large for gpt-5 on tokens per min (TPM): Limit 30000, Requested 90000', 'rate_limit_exceeded')], '', undefined],
+    ['too many requests in one minute', [providerError('provider.rate-limit', 429, 'Rate limit reached for requests per min (RPM)', 'rate_limit_exceeded')], '', undefined],
+    ['an account without credits', [providerError('provider.quota', 402, 'Insufficient credits. Add more to continue.', 402)], '', undefined],
+    ['another error after a limit', [usedUp, { type: 'error', message: 'crash' }], '', undefined],
+    ['text that mentions a limit', [{ type: 'error', message: 'usage limit reached' }], '', undefined],
+    ['a message that holds the event', [{ type: 'error', message: JSON.stringify(usedUp) }], '', undefined],
+    ['a log line that holds the event', [{ type: 'error', message: 'crash' }], `${JSON.stringify(usedUp)}\n`, undefined],
+  ])('reports limitConfirmed only for proof from the provider: %s', async (_name, events, stderr, confirmed) => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stdoutChunks: events.map(event => `${JSON.stringify(event)}\n`), stderr }])
+    const result = await createOpenCodeDriver({ spawn }).run(makeContext({ model: 'openai/gpt-5.5' }).ctx)
+    expect(result._tag).toBe('Err')
+    expect(result._tag === 'Err' && result.error.limitConfirmed).toBe(confirmed)
+  })
+
   it('sets OPENCODE_FILEWATCHER_DISABLE and OPENCODE_CONFIG_CONTENT per trustTier, streams NDJSON, and resumes with --session', async () => {
     const { spawn, calls } = createMockSpawn([
       { stdoutChunks: ['opencode 1.2.3\n'], exitCode: 0 },
@@ -2340,6 +2372,7 @@ describe('opencode driver', () => {
 
     const { ctx, events, pids } = makeContext({
       trustTier: 'untrusted',
+      model: 'openai/gpt-5.5',
       sandbox: {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
@@ -2369,7 +2402,7 @@ describe('opencode driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).toEqual(['run', '--standalone', '--format', 'json'])
+    expect(untrustedCall.args).toEqual(['run', '--standalone', '--format', 'json', '--model', 'openai/gpt-5.5'])
     expect(untrustedCall.options.env?.OPENCODE_FILEWATCHER_DISABLE).toBe('true')
     const untrustedConfig = JSON.parse(untrustedCall.options.env!.OPENCODE_CONFIG_CONTENT!) as {
       instructions: string[]
@@ -2385,7 +2418,7 @@ describe('opencode driver', () => {
     const resumeResult = await driver.resume(ctx, 'oc-sess-7', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['run', '--standalone', '--format', 'json', '--session', 'oc-sess-7'])
+    expect(resumeCall.args).toEqual(['run', '--standalone', '--format', 'json', '--session', 'oc-sess-7', '--model', 'openai/gpt-5.5'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const { ctx: trustedCtx } = makeContext({
@@ -2923,5 +2956,41 @@ describe('driver registry & failover selection', () => {
     const untrustedPrompt = buildDriverSystemPrompt({ ...trustedJob, trustTier: 'untrusted' })
     expect(untrustedPrompt).not.toContain('## Brokered Read-Only Tools')
     expect(untrustedPrompt).not.toContain('sentry-issue')
+  })
+})
+
+describe('a limit for one minute', () => {
+  const gemini = (metric: string, quotaId: string) => ({
+    message: `You exceeded your current quota, please check your plan and billing details. * Quota exceeded for metric: generativelanguage.googleapis.com/${metric}, limit: 250000. Please retry in 41.2s.`,
+    details: [{ violations: [{ quotaId }] }],
+  })
+  const byDriver: [string, (error: { message: string, details?: unknown }) => Promise<Result<DriverTurnResult, TaskFailure>>][] = [
+    ['http', error => createHttpDriver({ baseUrl: 'http://127.0.0.1:9/v1', env: {}, fetch: async () => Response.json([{ error }], { status: 429 }) })
+      .run(makeContext({ model: 'local', job: makeJob({ metadata: { prDiff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n' } }) }).ctx)],
+    ['opencode', error => createOpenCodeDriver({ spawn: failWith({ type: 'error', error: { type: 'provider.quota', message: error.message, status: 429, response: { body: JSON.stringify([{ error }]) } } }) }).run(makeContext({ model: 'google/gemini-3-pro' }).ctx)],
+    ['codex', error => createCodexDriver({ spawn: failWith({ type: 'turn.failed', error: { message: `unexpected status 429: ${JSON.stringify(error)}`, code: 'rate_limit_exceeded' } }) }).run(makeContext({}).ctx)],
+    ['claude', error => createClaudeDriver({ spawn: failWith({ type: 'assistant', error: 'rate_limit', message: { model: '<synthetic>', content: [{ type: 'text', text: JSON.stringify(error) }] } }) }).run(makeContext({}).ctx)],
+  ]
+  function failWith(event: unknown) {
+    return createMockSpawn([{ exitCode: 1, stdoutChunks: [`${JSON.stringify(event)}\n`] }]).spawn
+  }
+
+  // A very large change can reach such a limit alone, so a new try can fail in the same way.
+  it.each(byDriver)('never confirms a used-up plan: %s', async (_name, run) => {
+    for (const error of [
+      gemini('generate_content_free_tier_input_token_count', 'GenerateContentInputTokensPerModelPerMinute-FreeTier'),
+      gemini('generate_content_free_tier_requests', 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'),
+      { message: 'This request would exceed your organization\'s rate limit of 30,000 input tokens per minute.' },
+      { message: 'Rate limit reached for gpt-5 on tokens per min (TPM): Limit 30000, Used 1000, Requested 29500.' },
+    ]) {
+      const result = await run(error)
+      expect(result._tag).toBe('Err')
+      expect(result._tag === 'Err' && result.error.limitConfirmed, error.message).toBeFalsy()
+    }
+  })
+
+  it.each(byDriver)('confirms a plan that is used up for the day: %s', async (_name, run) => {
+    const result = await run(gemini('generate_content_free_tier_requests', 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'))
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Capacity', limitConfirmed: true } })
   })
 })

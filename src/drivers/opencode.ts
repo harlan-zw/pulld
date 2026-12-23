@@ -6,9 +6,11 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
+import { openCodeModelRemedy } from '../model-tier.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
+import { describeProjectFolder, prepareStart, readOnlyProjectRule, relativeToProject, separateHome } from './start-folder.ts'
 
 export interface OpenCodeDriverOptions {
   binary?: string
@@ -113,15 +115,23 @@ function mapOpenCodeMcps(mcps: Record<string, McpServerConfig>): Record<string, 
   return mapped
 }
 
-function buildOpenCodeConfigContent(ctx: DriverRunContext): string {
+/** OpenCode finds the settings of the person only in a trusted job that no sandbox surrounds. */
+function seesOwnSettings(ctx: DriverRunContext): boolean {
+  return ctx.trustTier === 'trusted' && !ctx.sandbox.wrapCommand
+}
+
+function buildOpenCodeConfigContent(ctx: DriverRunContext, model: string | undefined): string {
   const trusted = ctx.trustTier === 'trusted'
   const config = {
+    // Only a person can choose this hosted service, by naming one of its models.
+    ...(seesOwnSettings(ctx) || model?.startsWith('opencode/') ? {} : { disabled_providers: ['opencode'] }),
     instructions: trusted ? [join(ctx.sandbox.agentConfigDir, 'rules', '**', '*.md')] : [],
     skills: trusted ? [join(ctx.sandbox.agentConfigDir, 'skills')] : [],
     mcp: trusted ? mapOpenCodeMcps(ctx.sandbox.mcps) : {},
     permission: trusted
       ? { edit: 'allow', bash: 'allow', webfetch: 'deny' }
-      : { edit: 'deny', bash: 'deny', webfetch: 'deny' },
+      // The last rule that matches wins. The first one also covers tools that a later version adds.
+      : { '*': 'deny', 'edit': 'deny', 'bash': 'deny', 'webfetch': 'deny', 'read': 'allow', 'glob': 'allow', 'grep': 'allow', 'external_directory': readOnlyProjectRule(ctx) },
   }
   return JSON.stringify(config)
 }
@@ -198,8 +208,10 @@ function mergeUsage(prev: Usage | undefined, next: Usage): Usage {
   }
 }
 
-function classifyOpenCodeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+function classifyOpenCodeFailure(diagnostic: string, usage: Usage | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (limitConfirmed)
+    return err({ _tag: 'Capacity', message: 'OpenCode reached its usage limit. Retry after capacity returns.', limitConfirmed: true, ...withUsage })
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'OpenCode refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
@@ -278,28 +290,41 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     if (ctx.signal.aborted)
       return err({ _tag: 'Permanent', message: 'OpenCode turn was cancelled before starting.' })
 
-    const model = ctx.model ?? ctx.job.model
+    const model = (ctx.model ?? ctx.job.model ?? baseEnv.PULLD_OPENCODE_MODEL)?.trim()
+    const remedy = openCodeModelRemedy(model, seesOwnSettings(ctx))
+    if (remedy) {
+      const cause = model ? '' : ', because this job does not use your OpenCode settings and names no model'
+      return err({ _tag: 'Configuration', message: `OpenCode was not started${cause}. ${remedy}` })
+    }
     const args: string[] = ['run', '--standalone', '--format', 'json']
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--session', resumeSessionId.trim())
-    if (model && model.trim().length > 0)
-      args.push('--model', model.trim())
+    if (model)
+      args.push('--model', model)
 
+    const inheritedEnv = sanitizeOpenCodeEnv(baseEnv)
+    if (ctx.trustTier !== 'trusted')
+      delete inheritedEnv.OPENCODE_CONFIG_DIR
     const env = withExplicitGitFolders({
-      ...sanitizeOpenCodeEnv(baseEnv),
+      ...inheritedEnv,
+      ...separateHome(ctx, inheritedEnv),
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
-      OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
+      OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx, model),
+      // An untrusted job uses only our settings.
+      ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true' }),
     })
 
-    const wrapped = ctx.sandbox.wrapCommand
-      ? ctx.sandbox.wrapCommand(binary, args, env)
-      : { command: binary, args, env }
+    const start = await prepareStart(ctx, binary, args, env)
+    if (start._tag === 'Err')
+      return start
+    const wrapped = start.value
 
     let sessionId: string | undefined = resumeSessionId
     let usage: Usage | undefined
     let isError = false
     const textChunks: string[] = []
+    let limitConfirmed = false
     const errorLines: string[] = []
 
     const handleNdjsonLine = (rawLine: string): void => {
@@ -378,6 +403,9 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
                 : ''
         if (message.trim().length > 0)
           errorLines.push(message.trim())
+        // OpenCode calls a used-up plan `provider.quota`. It also uses that name when a provider's own words say "quota" for one minute.
+        limitConfirmed = isPlainObject(parsed.error) && parsed.error.type === 'provider.quota' && parsed.error.status === 429
+          && !isMinuteLimit(JSON.stringify(parsed.error))
       }
     }
 
@@ -390,7 +418,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       let child: ChildProcess
       try {
         child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
+          cwd: wrapped.cwd,
           env: wrapped.env,
           detached: true,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -503,10 +531,10 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyOpenCodeFailure(diagnostic, usage)
+      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed)
     }
 
-    const finalText = textChunks.join('\n').trim()
+    const finalText = relativeToProject(ctx, textChunks.join('\n').trim())
     const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
@@ -587,7 +615,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       })
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      return executeTurn(ctx, buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt))
+      return executeTurn(ctx, buildCombinedPrompt(`${ctx.systemPrompt}${describeProjectFolder(ctx)}`, ctx.userPrompt))
     },
     resume(
       ctx: DriverRunContext,
