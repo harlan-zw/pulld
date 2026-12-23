@@ -26,12 +26,11 @@ interface Machine {
   files?: string[] | Record<string, string>
   /** What each program says when it fails. A program that is not here works. */
   says?: Record<string, string>
-  env?: NodeJS.ProcessEnv
 }
 
-function explain({ programs = { 'bwrap': '/usr/bin/bwrap', 'apt-get': '/usr/bin/apt-get' }, settings = {}, files = [], says = {}, env = {} }: Machine) {
+function explain({ programs = { 'bwrap': '/usr/bin/bwrap', 'apt-get': '/usr/bin/apt-get' }, settings = {}, files = [], says = {} }: Machine) {
   const texts: Record<string, string> = Array.isArray(files) ? Object.fromEntries(files.map(file => [file, ''])) : files
-  return explainMissingSandbox('linux', env, {
+  return explainMissingSandbox('linux', undefined, {
     find: name => programs[name],
     read: file => texts[file] ?? settings[file.replace('/proc/sys/', '')],
     run: program => says[program],
@@ -114,16 +113,8 @@ describe('another reason', () => {
     expect(problem.note).toContain(name)
   })
 
-  it('moves WSL 1 to WSL 2, with the name of this Linux', () => {
-    const wsl = { 'kernel/osrelease': '4.4.0-26100-Microsoft' }
-    expect(explain({ settings: wsl, programs: {}, env: { WSL_DISTRO_NAME: 'Ubuntu-24.04' } })).toEqual({
-      detail: 'This is WSL 1, and the sandbox for reviews needs WSL 2.',
-      note: 'Change it in PowerShell on Windows, then try again:\n  wsl --set-version Ubuntu-24.04 2',
-    })
-  })
-
   it('treats WSL 2 like any other Linux, although systemd calls it a container', () => {
-    const wsl: Machine = { settings: { 'kernel/osrelease': '6.18.58.1-microsoft-standard-WSL2' }, files: { '/run/systemd/container': 'wsl' } }
+    const wsl: Machine = { files: { '/run/systemd/container': 'wsl' } }
     expect(explain({ ...wsl, programs: { 'apt-get': '/usr/bin/apt-get' } }).command).toBe('sudo apt update; sudo apt install bubblewrap')
     expect(explain({ ...wsl, says: { '/usr/bin/bwrap': 'bwrap: new' } }).detail).toContain('it does not start')
   })

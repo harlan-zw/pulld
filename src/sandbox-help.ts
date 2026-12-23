@@ -86,21 +86,15 @@ function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
   }
 }
 
-function explainLinux(env: NodeJS.ProcessEnv, system: LinuxSystem): SandboxProblem {
-  if ((readSetting(system, 'kernel/osrelease') ?? '').endsWith('-Microsoft')) {
-    return {
-      detail: 'This is WSL 1, and the sandbox for reviews needs WSL 2.',
-      note: `Change it in PowerShell on Windows, then try again:\n  wsl --set-version ${env.WSL_DISTRO_NAME?.trim() || '<name of this Linux>'} 2`,
-    }
-  }
+function explainLinux(path: string | undefined, system: LinuxSystem): SandboxProblem {
   const insideContainer: SandboxProblem | undefined = isContainer(system)
     ? { detail: 'The sandbox for reviews can\'t start inside this container.', note: 'Open a terminal on the machine itself, outside the container, and try again there.' }
     : undefined
-  const program = system.find('bwrap', env.PATH)
+  const program = system.find('bwrap', path)
   if (!program) {
     if (insideContainer && system.run('unshare', ['--user', 'true']) !== undefined)
       return insideContainer
-    const install = INSTALL_BUBBLEWRAP.find(([manager]) => system.find(manager, env.PATH))
+    const install = INSTALL_BUBBLEWRAP.find(([manager]) => system.find(manager, path))
     return { detail: 'Bubblewrap is not installed.', command: install?.[1] ?? INSTALL_WITH_APT }
   }
   if (insideContainer)
@@ -125,8 +119,8 @@ function explainLinux(env: NodeJS.ProcessEnv, system: LinuxSystem): SandboxProbl
 }
 
 /** Finds out why the sandbox does not start, from what really fails on this machine. */
-export function explainMissingSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, system: LinuxSystem = THIS_SYSTEM): SandboxProblem {
+export function explainMissingSandbox(platform: NodeJS.Platform, path: string | undefined, system: LinuxSystem = THIS_SYSTEM): SandboxProblem {
   return platform === 'darwin'
     ? { detail: 'The macOS sandbox does not start.', command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true' }
-    : explainLinux(env, system)
+    : explainLinux(path, system)
 }

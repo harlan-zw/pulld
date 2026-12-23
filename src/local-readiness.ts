@@ -65,7 +65,7 @@ export function detectLocalSandbox(options: {
   })
   if (detected._tag === 'Ok')
     return detected
-  return err(describeSandbox(explainMissingSandbox(platform, options.env ?? process.env)))
+  return err(describeSandbox(explainMissingSandbox(platform, (options.env ?? process.env).PATH)))
 }
 
 type ClaudeLogin = Result<string, SetupProblem>
