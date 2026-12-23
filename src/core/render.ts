@@ -28,6 +28,8 @@ export interface ReviewReport {
   linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
   partial?: { reason: string, omittedFiles?: readonly string[] }
+  /** What went missing when we could not read the whole answer of the reviewer. */
+  lostAnswer?: string
   /** The checks on this commit, as GitHub reported them. Missing when nobody read a result. */
   checks?: ReportedChecks
   /** What changed on GitHub during the review. It belongs in every result. */
@@ -75,7 +77,7 @@ export function reviewOutcome(report: ReviewReport): ReviewOutcome {
 
 /** Something in the change itself, apart from its checks. */
 function needsLook(report: ReviewReport): boolean {
-  return Boolean(report.read || report.doubt) || report.possible.length > 0 || uncheckedProblems(report).length > 0
+  return Boolean(report.read || report.doubt || report.lostAnswer) || report.possible.length > 0 || uncheckedProblems(report).length > 0
 }
 
 function uncheckedProblems(report: ReviewReport): StoredProblem[] {
@@ -114,6 +116,8 @@ export function reviewHeadline(report: ReviewReport): string {
     return `Fix ${plural(report.problems.length, 'problem')} before you merge.`
   if (outcome === 'partial')
     return 'Please read the rest yourself. No problems found in the part reviewed.'
+  if (report.lostAnswer)
+    return 'Please run the review again. Part of its answer was lost.'
   if (report.doubt)
     return 'Please check that you want this change.'
   if (report.possible.length > 0)
@@ -130,6 +134,13 @@ export function reviewHeadline(report: ReviewReport): string {
   if (report.checks?.state === 'running')
     return `${result} so far. ${CHECKS_RUNNING}`
   return fixed ? 'Fixed. No problems left.' : 'No problems found.'
+}
+
+/** Says what is missing. When another line comes first, it also says what to do about it. */
+export function describeLostAnswer(report: ReviewReport): string {
+  if (!report.lostAnswer)
+    return ''
+  return `${reviewOutcome(report) === 'look' ? '' : 'Part of the answer was lost, so run the review again. '}${sentence(report.lostAnswer)}`
 }
 
 /** Names the file. The link opens the line. */
@@ -208,7 +219,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   const change = report.change ? brief(report.change, 35, 2) : ''
   // Next to a real problem, an uncertain one is only a note. It must still show.
   const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
-  const fileFirst = outcome === 'look' && !report.doubt && report.possible.length === 0 && uncheckedProblems(report).length === 0
+  const fileFirst = outcome === 'look' && !report.lostAnswer && !report.doubt && report.possible.length === 0 && uncheckedProblems(report).length === 0
   const readLine = !report.read || outcome === 'problems'
     ? ''
     : fileFirst ? report.read.reason : `Please also read ${readLink(report)}. ${report.read.reason}`
@@ -223,6 +234,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       `${DOTS[outcome]} **${reviewHeadline(report)}**`,
       ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
+      describeLostAnswer(report),
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
       ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
       ...uncheckedProblems(report).map(problem => `Not checked on this commit: ${sentence(problem.summary)}`),

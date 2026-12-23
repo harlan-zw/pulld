@@ -66,6 +66,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'paid-key': [release, { agent: 'Codex', brand: '' }],
   'one-problem': [{ ...heading, problems: [deploy] }],
   'own-account': [{ ...heading, problems: [deploy] }, { runUrl: undefined }, { labelFirst: true }],
+  'answer-lost': [{ ...gate, lostAnswer: 'One finding could not be read: "The key is printed in the log".' }],
   'several': [{ ...app, problems: [key], notes }, { agent: 'Codex', runUrl: run(49583191747) }],
   'three-problems': [{ ...app, problems: [
     key,
@@ -112,6 +113,7 @@ export const terminalStates: Record<string, TerminalReview> = {
   'clean': { report: edits, target: { kind: 'edits' }, noTest: true },
   'check-failed': { report: { ...gate, checks: { state: 'failed', name: 'check / test', url: `${run(50933044036)}/job/1` } }, target: { kind: 'pull request', number: 214 } },
   'checks-running': { report: { ...gate, checks: { state: 'running' } }, target: { kind: 'pull request', number: 214 } },
+  'answer-lost': { report: { ...edits, lostAnswer: 'One finding could not be read: "The key is printed in the log".', problems: [key] }, target: { kind: 'branch', base: 'main' } },
   'clean-branch': { report: { ...edits, files: 4, headSha: gate.headSha }, target: { kind: 'branch', base: 'main' } },
   'look': { report: release, target: { kind: 'pull request', number: 267 } },
   'three-problems': { report: { ...app, problems: [key, rows, { summary: 'Two exports can write the same file', proof: 'Both use one fixed name.', severity: 'high', confidence: 90 }] }, target: { kind: 'pull request', number: 175 }, posted: { url: 'https://github.com/harlan-zw/pulld/pull/175#issuecomment-1', updated: true } },
