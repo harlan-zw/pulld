@@ -1,5 +1,6 @@
 import type { CopyProblem } from './installed-copy.ts'
 import type { OnboardExecFn, OnboardExecOptions, OnboardExecResult } from './onboard.ts'
+import type { ServiceOutcome } from './service-watch.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -9,6 +10,7 @@ import { dirname, isAbsolute, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkInstalledCopy, explainCopyProblem, explainFromSource, findCopyProblem } from './installed-copy.ts'
 import { redactSecrets } from './scrubber.ts'
+import { FINISHES_JOB, readLastWords, readUnit, watchUnit } from './service-watch.ts'
 import { err, ok } from './types.ts'
 
 export type ServiceMode = 'laptop' | 'server'
@@ -761,10 +763,13 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     ...(options.fromSource ? [`Environment=${quoteSystemdEnvAssignment(FROM_SOURCE, '1')}`] : []),
     `ExecStart=${execStartLine}`,
     'KillSignal=SIGTERM',
+    // Only the daemon gets the signal. Otherwise systemd also stops the agent program, and the job that runs fails.
+    'KillMode=mixed',
     `TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`,
     'Restart=always',
     'RestartSec=5',
-    'PrivateTmp=yes',
+    // No PrivateTmp: in a user unit it makes a user namespace, and Ubuntu 24.04 and later then block each sandbox that
+    // we start. It gave no private /tmp there. Our folders in /tmp are closed, and each job has its own /tmp.
     '',
     '[Install]',
     'WantedBy=default.target',
@@ -834,6 +839,7 @@ export interface ServiceCommonOptions {
   fs?: ServiceFs
   exec?: ServiceExecFn
   uid?: number
+  wait?: (ms: number) => Promise<unknown>
 }
 
 export interface InstallDaemonServiceOptions extends ServiceCommonOptions {
@@ -865,6 +871,7 @@ export interface PlannedServiceFile {
 
 export interface ServiceInstallResult {
   action: 'installed' | 'dry_run'
+  outcome?: ServiceOutcome
   platform: NodeJS.Platform
   manager: ServiceManagerKind
   mode: ServiceMode
@@ -880,6 +887,7 @@ export interface ServiceInstallResult {
 
 export interface ServiceUninstallResult {
   action: 'uninstalled' | 'dry_run'
+  outcome?: ServiceOutcome
   platform: NodeJS.Platform
   manager: ServiceManagerKind
   removedFiles: string[]
@@ -900,6 +908,7 @@ export interface ServiceStatusResult {
 
 export interface ServiceRestartResult {
   action: 'restarted' | 'dry_run'
+  outcome?: ServiceOutcome
   platform: NodeJS.Platform
   manager: ServiceManagerKind
   commands: string[]
@@ -1064,6 +1073,32 @@ export async function findServiceProblem(options: ServiceCommonOptions & { cwd?:
   return found && { kind: found.kind, detail: `The background service starts ${found.file}. That ${found.problem}`, remedy: found.remedy }
 }
 
+/**
+ * Says what to do when an older version wrote our service file with PrivateTmp=yes. No sandbox can start in such a
+ * service. The next step replaces the file, so this looks only at a file that we wrote.
+ */
+export async function explainOldServiceFile(options: ServiceCommonOptions = {}): Promise<string | undefined> {
+  const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
+  const paths = resolveDefaultPaths(env, options.homeDir)
+  if (platform !== 'linux' || !await isServiceProcess(platform, env, paths, fs))
+    return undefined
+  const [daemon] = describeOwnServices(platform, paths)
+  return /^PrivateTmp=yes$/m.test(await readOwnService(daemon!, fs))
+    ? `An older Pulldemon wrote PrivateTmp=yes into the service file, and then no sandbox can start in this service.\n\nRun this:\n  ${installCommand(await readInstalledChoices(platform, paths, fs))}`
+    : undefined
+}
+
+/** "Installed" alone would be wrong for a service that ended a moment later. */
+async function explainDown(exec: ServiceExecFn): Promise<Result<never, TaskFailure>> {
+  const words = await readLastWords(exec, SERVICE_SYSTEMD_UNIT)
+  const said = words.length > 0 ? ` Its last words were:\n\n${words.map(line => `  ${line}`).join('\n')}` : ''
+  return err({ _tag: 'Permanent', message: `The service did not stay up.${said}\n\nSee the whole log:\n  pulldemon service logs` })
+}
+
+export function describeOutcome(outcome: ServiceOutcome | undefined): string[] {
+  return outcome === 'running' ? ['The service is running.'] : outcome === 'finishes_job' ? [FINISHES_JOB] : []
+}
+
 export async function installDaemonService(options: InstallDaemonServiceOptions = {}): Promise<Result<ServiceInstallResult, TaskFailure>> {
   const platform = options.platform ?? process.platform
   const managerRes = resolveServiceManager(platform)
@@ -1207,11 +1242,12 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     plannedFiles.push({ path: paths.systemdServicePath, mode: 0o644, content: unitRes.value })
     commandsToRun.push(
       { command: 'systemctl', args: ['--user', 'daemon-reload'] },
-      { command: 'systemctl', args: ['--user', 'enable', '--now', SERVICE_SYSTEMD_UNIT] },
+      // Do not block: systemctl waits for a job that runs, for longer than we wait for a command.
+      { command: 'systemctl', args: ['--user', 'enable', '--now', '--no-block', SERVICE_SYSTEMD_UNIT] },
     )
     if (force) {
       commandsToRun.push(
-        { command: 'systemctl', args: ['--user', 'restart', SERVICE_SYSTEMD_UNIT] },
+        { command: 'systemctl', args: ['--user', 'restart', '--no-block', SERVICE_SYSTEMD_UNIT] },
       )
     }
 
@@ -1300,6 +1336,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     writtenFiles.push(file.path)
   }
 
+  const before = manager === 'systemd' ? (await readUnit(exec, SERVICE_SYSTEMD_UNIT))?.pid ?? 0 : 0
   for (const cmd of commandsToRun) {
     const res = await Promise.resolve().then(() => exec(cmd.command, cmd.args)).then(ok, (error: unknown) => err<TaskFailure>({
       _tag: 'Transient',
@@ -1317,8 +1354,13 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     }
   }
 
+  const outcome = manager === 'systemd' ? await watchUnit(exec, SERVICE_SYSTEMD_UNIT, force ? before : 0, options.wait) : 'unknown'
+  if (outcome === 'down')
+    return explainDown(exec)
+
   return ok({
     action: 'installed',
+    outcome,
     platform,
     manager,
     mode,
@@ -1359,7 +1401,7 @@ export async function uninstallDaemonService(
         { command: 'launchctl', args: ['bootout', `gui/${uid}`, paths.launchdCatchupPlistPath], ignoreFailure: true },
       ]
     : [
-        { command: 'systemctl', args: ['--user', 'disable', '--now', SERVICE_SYSTEMD_UNIT], ignoreFailure: true },
+        { command: 'systemctl', args: ['--user', 'disable', '--now', '--no-block', SERVICE_SYSTEMD_UNIT], ignoreFailure: true },
         { command: 'systemctl', args: ['--user', 'disable', '--now', SERVICE_SYSTEMD_CATCHUP_TIMER], ignoreFailure: true },
       ]
 
@@ -1367,8 +1409,7 @@ export async function uninstallDaemonService(
     ? [{ command: 'systemctl', args: ['--user', 'daemon-reload'], ignoreFailure: true }]
     : []
 
-  const allCommands = [...preRemoveCommands, ...postRemoveCommands]
-  const formattedCommands = allCommands.map(c => `${c.command} ${c.args.join(' ')}`)
+  const format = (commands: typeof preRemoveCommands) => commands.map(c => `${c.command} ${c.args.join(' ')}`)
   const existingFiles = candidateFiles.filter(f => fs.exists(f))
 
   if (dryRun) {
@@ -1377,7 +1418,7 @@ export async function uninstallDaemonService(
       platform,
       manager,
       removedFiles: existingFiles,
-      commands: formattedCommands,
+      commands: format([...preRemoveCommands, ...postRemoveCommands]),
     })
   }
 
@@ -1390,16 +1431,20 @@ export async function uninstallDaemonService(
     removedFiles.push(filePath)
   }
 
-  // Reload systemd only after the removed unit/timer files are deleted from disk.
-  for (const cmd of postRemoveCommands)
+  const outcome = manager === 'systemd' ? await watchUnit(exec, SERVICE_SYSTEMD_UNIT, 0, options.wait) : 'unknown'
+  // Reload systemd only after the removed unit/timer files are deleted from disk. During a job, leave it out: without
+  // the file, systemd forgets how long the job may take. It drops the unit by itself when the job is done.
+  const lastCommands = outcome === 'finishes_job' ? [] : postRemoveCommands
+  for (const cmd of lastCommands)
     await Promise.resolve().then(() => exec(cmd.command, cmd.args)).catch(() => null)
 
   return ok({
     action: 'uninstalled',
+    ...(outcome === 'finishes_job' ? { outcome } : {}),
     platform,
     manager,
     removedFiles,
-    commands: formattedCommands,
+    commands: format([...preRemoveCommands, ...lastCommands]),
   })
 }
 
@@ -1485,7 +1530,7 @@ export async function restartDaemonService(
 
   const cmd = manager === 'launchd'
     ? { command: 'launchctl', args: ['kickstart', '-k', `gui/${uid}/${SERVICE_LAUNCHD_LABEL}`] }
-    : { command: 'systemctl', args: ['--user', 'restart', SERVICE_SYSTEMD_UNIT] }
+    : { command: 'systemctl', args: ['--user', 'restart', '--no-block', SERVICE_SYSTEMD_UNIT] }
   const formatted = [`${cmd.command} ${cmd.args.join(' ')}`]
 
   if (dryRun) {
@@ -1498,6 +1543,7 @@ export async function restartDaemonService(
     })
   }
 
+  const before = manager === 'systemd' ? (await readUnit(exec, SERVICE_SYSTEMD_UNIT))?.pid ?? 0 : 0
   const res = await Promise.resolve().then(() => exec(cmd.command, cmd.args)).then(ok, (error: unknown) => err<TaskFailure>({
     _tag: 'Transient',
     message: `Failed to restart service: ${error instanceof Error ? error.message : String(error)}`,
@@ -1509,8 +1555,13 @@ export async function restartDaemonService(
     return err({ _tag: 'Permanent', message: `Failed to restart daemon service: ${redactSecrets(detail)}` })
   }
 
+  const outcome = manager === 'systemd' ? await watchUnit(exec, SERVICE_SYSTEMD_UNIT, before, options.wait) : 'unknown'
+  if (outcome === 'down')
+    return explainDown(exec)
+
   return ok({
     action: 'restarted',
+    outcome,
     platform,
     manager,
     commands: formatted,
@@ -1586,6 +1637,7 @@ export function formatServiceInstallText(result: ServiceInstallResult): string {
     `Unit: ${result.unitPath}`,
     ...(result.fromSource ? ['Every branch that you check out in this clone becomes the service.'] : []),
     `Credentials file (chmod 600): ${result.daemonEnvPath}`,
+    ...describeOutcome(result.outcome),
     '',
     result.action === 'dry_run' ? 'Planned files:' : 'Written files:',
     ...result.plannedFiles.map(file => `  - ${file.path} (0${file.mode.toString(8)})`),

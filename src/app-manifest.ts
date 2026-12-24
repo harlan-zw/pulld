@@ -955,13 +955,14 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     })
   }
   else {
-    const { statuses, selection } = await probeLocalReview({
+    const { statuses, selection, notice } = await probeLocalReview({
       env,
       profile: profile.value,
       sandboxed: true,
       needsOwnReview: true,
       access: ownEditsAccess(env, platform),
       platform,
+      probeAll: true,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
@@ -971,7 +972,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'drivers',
       label: 'Agent providers',
       ...(selection._tag === 'Ok'
-        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.${selection.value.id === 'claude' && platform === 'darwin' ? ` ${MAC_LOGIN_NOTE}` : ''}` }
+        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.${selection.value.id === 'claude' && platform === 'darwin' ? ` ${MAC_LOGIN_NOTE}` : ''}${notice ? ` ${notice}` : ''}` }
         : { status: 'fail', detail: selection.error.detail, remedy: selection.error.remedy }),
     })
   }

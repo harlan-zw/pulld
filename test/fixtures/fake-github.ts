@@ -24,6 +24,8 @@ export interface FakeGitHubState {
   writeDelayMs?: number
   /** How many writes to refuse. Absent means all of them. */
   refusals?: number
+  /** When true, `gh` has no login for the server. */
+  signedOut?: boolean
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -40,6 +42,11 @@ const { join } = require('node:path')
 const args = process.argv.slice(2)
 const state = JSON.parse(readFileSync(join(__dirname, 'state.json'), 'utf8'))
 appendFileSync(join(__dirname, 'calls.log'), args.join(' ') + '\\n')
+appendFileSync(join(__dirname, 'tokens.log'), (process.env.GH_ENTERPRISE_TOKEN || process.env.GITHUB_ENTERPRISE_TOKEN || 'none') + '\\n')
+if (state.signedOut) {
+  process.stderr.write('To get started with GitHub CLI, please run:  gh auth login\\n')
+  process.exit(4)
+}
 const pick = (object, names) => Object.fromEntries(names.map(name => [name, object[name]]))
 function graphql({ query, variables }) {
   if (query.startsWith('mutation')) {
@@ -235,6 +242,8 @@ export async function fakeGitHub(base: Files, change: Files) {
     /** The comments on the pull request, as GitHub holds them now. */
     comments: async () => (JSON.parse(await readFile(join(bin, 'state.json'), 'utf8')) as FakeGitHubState).comments,
     env: { HOME: root, XDG_CONFIG_HOME: root } satisfies NodeJS.ProcessEnv,
+    /** The enterprise token that each `gh` call had, or `none`. */
+    tokens: async () => (await readFile(join(bin, 'tokens.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean),
     calls: async () => (await readFile(join(bin, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean),
     remove: async () => {
       vi.unstubAllEnvs()
