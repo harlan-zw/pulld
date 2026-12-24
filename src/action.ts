@@ -1876,8 +1876,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   ) {
     const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson
     effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
-    const login = String(githubObject(payloadPr.user)?.login ?? 'the author').replace(/[^\w[\]-]/g, '').slice(0, 64)
-    textLeftOut = `Title and description left out · ${login} is not in outsideAuthors`
+    // A deleted account has no login.
+    const login = String(githubObject(payloadPr.user)?.login ?? '').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    textLeftOut = `Title and description left out · ${login ? `${login} is not in outsideAuthors` : 'the author is outside the repository'}`
     log(`[pulld] system: ${textLeftOut}.`)
     if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
       log(`[pulld] system: Warning: outsideAuthors lists this account without [bot]. Write ${login}.`)
@@ -2862,6 +2863,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             currentBody: resolvedPrBody,
           },
         }
+        // The policy lists this author for title and description fixes, so the agent gets the text after all.
+        textLeftOut = undefined
         const identityConformanceDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
           ? resolvedIdentity.disclosure.trim()
           : undefined
