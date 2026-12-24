@@ -1,7 +1,7 @@
 import type { ActionWebSocket, RunActionOptions } from '../../src/action.ts'
 import type { JobEventPayload, JobSpec, ReviewFindingProposal, SafeOutputProposal } from '../../src/protocol.ts'
 import { Buffer } from 'node:buffer'
-import { preparePlane1WebhookJob, publishWebhookJobOutputs } from '../../relay/src/webhook.ts'
+import { answerBoxWebhook, preparePlane1WebhookJob, publishWebhookJobOutputs } from '../../relay/src/webhook.ts'
 import { runAction } from '../../src/action.ts'
 import { classifyWebhookEvent } from '../../src/advisory/index.ts'
 import { ok } from '../../src/types.ts'
@@ -86,6 +86,9 @@ export function threadGitHub(route: Route, bot = APP) {
     refuses: undefined as RegExp | undefined,
     calls: [] as string[],
     queries: [] as string[],
+    refusesMemories: false,
+    /** The repository wants a thread for each small remark too. Only the Action follows this. */
+    inlineFollowUps: false,
     /** GitHub does not let us close a thread. */
     refusesResolve: false,
     /** Who wrote our main comment. */
@@ -202,6 +205,8 @@ export function threadGitHub(route: Route, bot = APP) {
     }
     if (path === '/graphql') {
       state.queries.push(sent.query)
+      if (state.refusesMemories && sent.query.includes('pullRequests('))
+        return Response.json({ data: null, errors: [{ message: 'Something went wrong' }] })
       if (sent.query.includes('unresolveReviewThread')) {
         state.resolved.delete(Number(sent.variables.threadId.slice(1)))
         return Response.json({ data: { unresolveReviewThread: { thread: { id: sent.variables.threadId, isResolved: false } } } })
@@ -221,6 +226,16 @@ export function threadGitHub(route: Route, bot = APP) {
         return Response.json({ data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } }, ...state.policy ? Object.fromEntries(rules) : {} } } })
       }
       const author = ({ login, type }: ReviewComment['user']) => ({ __typename: type, login: login.replace('[bot]', '') })
+      if (sent.query.includes('pullRequests(')) {
+        const nodes = [...state.labels].filter(([, labels]) => labels.has(sent.variables.label)).map(([number]) => ({
+          number,
+          comments: { nodes: state.notes.filter(note => note.pull === number).slice(-100).map(note => ({ body: note.body, url: note.html_url, createdAt: note.created_at, lastEditedAt: note.edited_at, author: author(note.user) })) },
+          reviewThreads: { nodes: state.comments.filter(comment => comment.pull === number && !comment.in_reply_to_id).slice(-50).map(root => ({
+            comments: { nodes: [root, ...state.comments.filter(comment => comment.in_reply_to_id === root.id)].slice(-10).map(comment => ({ body: comment.body, url: comment.html_url, createdAt: comment.created_at, lastEditedAt: comment.updated_at === comment.created_at ? null : comment.updated_at, replyTo: comment.in_reply_to_id ? { databaseId: comment.in_reply_to_id } : null, author: author(comment.user) })) },
+          })) },
+        })).toReversed().slice(0, 20)
+        return Response.json({ data: { repository: { pullRequests: { nodes } } } })
+      }
       const nodes = state.comments.filter(comment => comment.pull === sent.variables?.number && !comment.in_reply_to_id).map(root => ({
         id: `T${root.id}`,
         isResolved: state.resolved.has(root.id),
@@ -262,6 +277,8 @@ export function threadGitHub(route: Route, bot = APP) {
     const eventPayload = { repository: { full_name: repository, default_branch: 'main' }, installation: { id: 1 }, ...payload }
     if (route === 'GitHub App') {
       const event = classifyWebhookEvent({ eventName, payload: eventPayload, botHandle: 'pulld' } as never)
+      if (event._tag === 'InteractiveControl')
+        await answerBoxWebhook({ event, appAuth, fetch: answer })
       if (event._tag !== 'ReviewPr' && event._tag !== 'ReviewCommentReply')
         return
       const prepared = await preparePlane1WebhookJob({ event, deliveryId: `d${++lastId}`, origin: 'https://relay.example', pool: 'default', autoMergePaused: false, appAuth, fetch: answer })
@@ -302,6 +319,7 @@ export function threadGitHub(route: Route, bot = APP) {
       eventPayload: eventPayload as never,
       relayToken: 'client-token',
       skipSnapshot: true,
+      inlineFollowUps: state.inlineFollowUps,
       ...setup,
       ...(bot === JOB_TOKEN ? { githubToken: 'ghs_job_token' } : { appAuth }),
       onLog: line => state.logs.push(line),
@@ -360,7 +378,7 @@ export function threadGitHub(route: Route, bot = APP) {
       const before = edit(state.overviews.get(number)!)
       const lines = before.split('\n')
       const at = lines.findIndex(line => line.includes(summary) && !line.startsWith('<!--'))
-      const box = lines.findIndex((line, index) => index > at && /pulld:action:dismiss:/.test(line))
+      const box = lines.findIndex((line, index) => index > at && /pulld:action:(?:dismiss|remember):/.test(line))
       const after = lines.with(box, lines[box]!.replace('[ ]', '[x]')).join('\n')
       state.overviews.set(number, after)
       await send('issue_comment', { action: 'edited', comment: { id: 9_000 + number, body: after, user: state.overviewBy, author_association: 'NONE' }, changes: { body: { from: before } }, issue: { number, pull_request: {} }, sender: { login, type } }, () => [])

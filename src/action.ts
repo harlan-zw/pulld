@@ -4,6 +4,7 @@ import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { ClosedFinding } from './core/closing.ts'
+import type { Memory } from './core/memory.ts'
 import type { ReportedChecks } from './core/render.ts'
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
@@ -110,7 +111,7 @@ import { resolveBuiltinAutomation } from './automations/index.ts'
 import { closedBlockers } from './core/closing.ts'
 import { notReviewedHeadline } from './core/render.ts'
 import { replyQuestion } from './core/reply.ts'
-import { blocksMerge, formatDecisionMarker, readResultMarker } from './core/result.ts'
+import { blocksMerge } from './core/result.ts'
 import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -182,7 +183,8 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
-import { closedContext, followRenames, keepApart, readClosed, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { closedContext, followRenames, keepApart, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { answerBox, memoryContext, readMemories } from './publisher/memory.ts'
 import { readReplyThread } from './publisher/reply.ts'
 import {
   autoMergeEligibilityInstruction,
@@ -207,7 +209,6 @@ import {
   extractReviewedBaseSha,
   extractReviewedSha,
   findingFingerprint,
-  formatDismissedMarker,
   formatReviewFooter,
   hasRepairLineage,
   listUnreadParts,
@@ -1070,6 +1071,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   })
   const githubRest = githubHelper.request
 
+  const askGitHub = async (query: string, variables: Record<string, unknown>) => {
+    const read = await githubRest('review', '/graphql', { method: 'POST', body: { query, variables } })
+    return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
+  }
+  const readThreads = async (number: number) => readReviewThreads(askGitHub, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number })
+
   const isDedicatedBotLogin = (login: string): boolean => {
     const normalized = login.trim().toLowerCase()
     return normalized.endsWith('[bot]') && normalized !== 'github-actions[bot]'
@@ -1472,38 +1479,27 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         await writeSummaryIfConfigured(options.summaryPath, result)
         return ok(result)
       }
-      else if (control.kind === 'dismiss') {
-        const dismissedMarker = formatDismissedMarker(control.fingerprint)
-        const by = githubObject(eventPayload?.sender)?.login
-        const problem = readResultMarker(commentBody)?.problems.find(({ id }) => id === control.fingerprint)
-        const dismissBody = [
-          dismissedMarker,
-          // The box alone holds only an id. With the problem itself, a worse one with the same title still counts.
-          ...(problem ? [formatDecisionMarker({ id: problem.id, thread: commentTargetNumber ?? 0, decision: 'dismissed', by: typeof by === 'string' ? by : undefined, problem })] : []),
-          '⚪ **Dismissed** · finding suppressed on future runs.',
-          '',
-          formatReviewFooter({
-            disclosure: options.identity?.disclosure ?? 'Pulldemon interactive control',
-            ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
-            ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
-            includeMergeNote: false,
-          }),
-        ].join('\n')
+      else if (control.kind === 'dismiss' || control.kind === 'remember') {
         const publishedItems: PublishedOutput[] = []
         if (hasGitHubAuth && commentTargetNumber !== undefined && !options.dryRun) {
-          const posted = await githubRest('comment', `${repoPath}/issues/${commentTargetNumber}/comments`, {
-            method: 'POST',
-            body: { body: dismissBody },
+          const trust = getTrustOptions()
+          const sender = githubObject(eventPayload?.sender)
+          const [comments, threads] = await Promise.all([readEarlierComment(githubHelper, repoPath, commentTargetNumber, trust), readThreads(commentTargetNumber)])
+          const posted = await answerBox({ github: githubHelper, repoPath, prNumber: commentTargetNumber, trustOptions: trust }, control, {
+            comment: payloadComment,
+            closed: readClosed({ threads, comments: comments?.own ?? [], trustOptions: trust }),
+            person: { login: String(sender?.login ?? ''), isPerson: sender?.type === 'User' },
+            footer: formatReviewFooter({
+              disclosure: options.identity?.disclosure ?? 'Pulldemon interactive control',
+              ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+              ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+              includeMergeNote: false,
+            }),
           })
-          if (posted._tag === 'Ok') {
-            const obj = githubObject(posted.value.data)
-            const id = githubId(obj?.id) ? obj.id : 0
-            const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
-            publishedItems.push({ type: 'comment', id, ...(url ? { url } : {}), updated: false })
-          }
-          else {
+          if (posted._tag === 'Err')
             log(`[pulld] system: Warning: failed to post dismissed finding marker: ${posted.error.message}`)
-          }
+          else if (posted.value)
+            publishedItems.push({ type: 'comment', ...posted.value, updated: false })
         }
         const result: ActionRunResult = {
           jobId,
@@ -3024,12 +3020,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let workingRunMarker: string | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
+  /** What people called intentional on other pull requests. */
+  let memories: Memory[] = []
   /** What people closed on this pull request, as GitHub shows it now. */
   let closed: ClosedFinding[] = []
-  const readThreads = async (prNumber: number) => readReviewThreads(async (query, variables) => {
-    const read = await githubRest('review', '/graphql', { method: 'POST', body: { query, variables } })
-    return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
-  }, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number: prNumber })
   const updateClosed = (threads: readonly unknown[] | undefined, comments: readonly Record<string, unknown>[]) => {
     closed = readClosed({ threads, comments, trustOptions })
     dismissedFingerprints = new Set(closed.map(({ id }) => id))
@@ -3338,6 +3332,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           }
         }
       }
+    }
+
+    // The security check looks at everything again, so it gets none of them.
+    if (!isDedicatedSecurityPass) {
+      const read = await readMemories({ github: githubHelper, graphql: askGitHub, repoPath, owner: parsedRepo.value.owner, name: parsedRepo.value.name, prNumber: effectivePrNumber, trustOptions })
+      if (read._tag === 'Err')
+        log(`[pulld] system: Warning: failed to read the memories of this repository, so this review folds nothing away: ${read.error.message}`)
+      memories = read._tag === 'Ok' ? read.value : []
+      if (memories.length > 0)
+        effectiveContextJson = { ...effectiveContextJson, remembered: memoryContext(memories) }
     }
 
     await reviewLabels?.set('pulld:working')
@@ -3892,6 +3896,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         // A review without a snapshot has no context file, as for a fork. The question needs its list.
         ...(Array.isArray(effectiveContextJson?.priorFindings) ? { priorFindings: effectiveContextJson.priorFindings.slice(0, 100) } : {}),
         ...(Array.isArray(effectiveContextJson?.closedRemarks) ? { closedRemarks: effectiveContextJson.closedRemarks } : {}),
+        ...(memories.length > 0 ? { remembered: memoryContext(memories) } : {}),
         ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
     : undefined
@@ -3956,6 +3961,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
     ...(allowedOutputs.includes('post_review') ? { readsPartialReview: true } : {}),
     ...(hasEarlierProblems ? { hasEarlierProblems: true } : {}),
+    ...(memories.length > 0 ? { hasMemories: true } : {}),
   }
 
   const registrationBody = JSON.stringify(jobSpec)
@@ -5453,7 +5459,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
-          ...(effectiveContextJson ? { contextJson: Object.fromEntries(Object.entries(effectiveContextJson).filter(([key]) => key !== 'closedRemarks' && key !== 'closedFindings')) } : {}),
+          ...(effectiveContextJson ? { contextJson: Object.fromEntries(Object.entries(effectiveContextJson).filter(([key]) => !['closedRemarks', 'closedFindings', 'remembered'].includes(key))) } : {}),
           metadata: {
             reviewRunId: jobId,
             ...(hasExplicitMetadataPrDiff ? { prDiff: baseMetadata!.prDiff! } : {}),
@@ -5953,7 +5959,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints, closed } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
-        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review'] } : {}),
+        ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, remembers: trustTier === 'trusted', memories, commands: ['@pulld review'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),

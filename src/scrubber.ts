@@ -230,6 +230,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
       return {
         ...proposal,
         body: cleanBody(proposal.body),
+        ...(proposal.remember !== undefined ? { remember: cleanBody(proposal.remember) } : {}),
       }
     case 'enable_auto_merge':
       return proposal

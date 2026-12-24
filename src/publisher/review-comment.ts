@@ -4,8 +4,10 @@ import type { SafeOutputProposal } from '../protocol.ts'
 import type { ReviewRiskFlag } from '../review-format.ts'
 import type { SafePublisherOptions } from './types.ts'
 import { closedBlockers, describeClosed } from '../core/closing.ts'
+import { findRemembered } from '../core/memory.ts'
 import { agentName, asksPerson, checkTitle, renderReview, renderReviewLabel } from '../core/render.ts'
 import { buildReviewReport } from '../core/report.ts'
+import { isUncheckedBlocker } from '../core/settle.ts'
 import { hasAdvisoryFindingRisk } from '../presets/scoring.ts'
 import { splitDiffFiles } from '../review-diff.ts'
 import { cleanDisclosureText, GITHUB_BODY_LIMIT, labelBrand, labelFooter, programName, sanitizeHttpsUrl } from '../review-format.ts'
@@ -107,6 +109,12 @@ export function reportReview(options: SafePublisherOptions, proposal: Review, se
     ...(partial?.previousBlocked ? { notCleared: true } : {}),
     ...(options.autoMergeEnabled ? { autoMerge: true } : {}),
   })
+  // Everything is decided from the full list. While something blocks, every remark stays in sight.
+  if (report.problems.length === 0 && !settled.lostBlockers && !settled.closed.some(isUncheckedBlocker)) {
+    const remembered = findRemembered(report.notes, options.memories ?? [])
+    report.folded = [...remembered].map(([{ summary }, { url }]) => ({ summary, url }))
+    report.notes = report.notes.filter(note => !remembered.has(note))
+  }
   const closed = closedBlockers(options.closed ?? [])
   if (closed.length > 0)
     report.closed = closed.map(one => describeClosed({ ...one, problem: { ...one.problem, summary: clean(one.problem.summary) } }))
@@ -131,6 +139,6 @@ export function renderReviewComment(options: SafePublisherOptions, report: Revie
     brand: labelBrand(options),
     footer: [disclosure, labelFooter(options)].filter(Boolean).join(' · '),
   })
-  const body = `${header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - header.length - 100, controls: options.showControls ?? true, canDismiss: options.showControls === true, program: programName(options) })}`
+  const body = `${header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - header.length - 100, controls: options.showControls ?? true, canDismiss: options.showControls === true, ...(options.remembers ? { remembers: true } : {}), program: programName(options) })}`
   return { body, title: checkTitle(report) }
 }

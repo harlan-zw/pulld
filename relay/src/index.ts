@@ -69,6 +69,7 @@ import {
 } from './oidc.ts'
 import { requestQuota } from './quota.ts'
 import {
+  answerBoxWebhook,
   completeReviewCheckRun,
   dispatchPlane2Workflow,
   handleCheckSuiteCompletedWebhook,
@@ -5328,7 +5329,8 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!appAuth)
       return errorResponse(503, 'configuration_error', 'GitHub App credentials (PULLD_APP_ID and PULLD_APP_PRIVATE_KEY) are not configured.')
 
-    if (classified._tag === 'InteractiveControl' && classified.plane !== 'plane2') {
+    // Only the boxes that dismiss a remark do something here.
+    if (classified._tag === 'InteractiveControl' && classified.plane !== 'plane2' && !classified.actions.some(({ kind }) => kind === 'dismiss' || kind === 'remember')) {
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO webhook_deliveries (delivery_id, event_name, repo, state, payload_json, origin, pool, attempts, next_retry_at, received_at, expires_at)
          VALUES (?, ?, ?, 'processed', NULL, NULL, NULL, 1, NULL, ?, ?)`,
@@ -5492,7 +5494,11 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       if (classified._tag === 'InteractiveControl') {
-        markProcessed()
+        const res = await answerBoxWebhook({ event: classified, appAuth, ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}) })
+        if (res._tag === 'Ok')
+          markProcessed()
+        else
+          await markFailure(res.error._tag !== 'Configuration' && res.error._tag !== 'Authorization', res.error.message)
         return
       }
 
