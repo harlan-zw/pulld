@@ -89,6 +89,7 @@ import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
+  describeOutcome,
   explainOldServiceFile,
   formatServiceInstallText,
   getDaemonServiceStatus,
@@ -142,6 +143,7 @@ export interface CliDeps {
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  wait?: (ms: number) => Promise<unknown>
   /** The daemon stopped, and no job of it is left. */
   onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
@@ -618,6 +620,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(deps.platform ? { platform: deps.platform } : {}),
       ...(deps.exec ? { exec: deps.exec } : {}),
       ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+      ...(deps.wait ? { wait: deps.wait } : {}),
     }
 
     switch (parsedService.value.action) {
@@ -654,6 +657,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           stdout(`${res.value.action === 'dry_run' ? 'Dry run for pulld service uninstall' : 'Uninstalled pulld daemon service'} (${res.value.manager})\n`)
           for (const filePath of res.value.removedFiles)
             stdout(`  ${res.value.action === 'dry_run' ? 'would remove' : 'removed'} ${filePath}\n`)
+          for (const line of describeOutcome(res.value.outcome))
+            stdout(`${line}\n`)
         }
         return 0
       }
@@ -681,7 +686,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         if (parsedService.value.json)
           stdout(`${JSON.stringify(res.value)}\n`)
         else
-          stdout(`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}\n`)
+          stdout(`${[`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}`, ...describeOutcome(res.value.outcome)].join('\n')}\n`)
         return 0
       }
 

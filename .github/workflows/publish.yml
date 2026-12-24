@@ -7,7 +7,13 @@ permissions:
   contents: read
   id-token: write
 jobs:
+  # A service that does not start must not reach a release.
+  service:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/service.yml
   publish:
+    needs: service
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
