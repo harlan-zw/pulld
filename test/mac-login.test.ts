@@ -56,6 +56,7 @@ if [ "$place" = outside ]; then
 fi
 read -r request
 echo "inside review token=$CLAUDE_CODE_OAUTH_TOKEN settings=\${CLAUDE_CONFIG_DIR##*/}" >> "$folder/calls"
+echo "$FORCE_PROMPT_CACHING_5M" > "$folder/cache"
 [ "$state" = endless ] && { echo $$ > "$folder/pid"; sleep 300; }
 [ "$state" = expired ] && { echo 'OAuth token has expired (401)' >&2; exit 1; }
 cat <<'ANSWER'
@@ -102,10 +103,11 @@ async function onMac(options: { inside?: State, outside?: State, token?: string 
 
 describe('your own Claude login on a Mac', () => {
   it('asks Claude Code inside the sandbox, then reviews', async () => {
-    const { start } = await onMac()
+    const { start, bin } = await onMac()
     const { result, calls } = await start()
     expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude' } })
     expect(calls).toEqual(['inside auth', 'inside review token= settings='])
+    expect(await readFile(join(bin, 'cache'), 'utf8')).toBe('1\n')
   })
 
   it('passes on the token that you set, with a settings folder of its own', async () => {

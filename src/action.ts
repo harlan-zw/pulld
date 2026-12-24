@@ -159,6 +159,7 @@ import {
   isValidGitBranchRef,
   isValidStateKey,
   isValidToolName,
+  LONG_WAIT_MS,
   MAX_ALLOWED_TOOLS,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ERROR_CHARS,
@@ -190,6 +191,7 @@ import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
   defaultRepoPulldConfig,
+  describeUnknownSettings,
   gitHubPolicyReader,
   loadEffectiveRepoPulldConfig,
   loadEffectiveRepoPulldConfigFromReader,
@@ -220,7 +222,7 @@ import {
   UNCHECKED_PROBLEM_LABEL,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
-import { decideSkip, publishSkip } from './skip-review.ts'
+import { changesOnlyDocs, decideSkip, publishSkip } from './skip-review.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import {
   createBuiltinReadTools,
@@ -272,6 +274,8 @@ export interface RunActionOptions {
   pool?: string
   repository: string
   headSha: string
+  /** A person started this run of GitHub Actions again, so they want its result. */
+  isRestarted?: boolean
   prompt?: string
   promptFile?: string
   trigger?: JobTrigger
@@ -2677,6 +2681,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
       const autoMergeOptIn = hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
       const repoAllowsAutoMerge = repoConfig.autoMerge !== false || autoMergeOptIn
+      // The tier says only how the job runs. A review of our own change can be `untrusted` too, so ask GitHub who wrote it.
+      const pull = liveReviewPr ?? payloadPr ?? resolvedCheckRunPr
+      // The payload of a comment names no head, so a fork shows only here. A deleted fork has no name.
+      const comesFromFork = isExternalFork || githubObject(pull?.head)?.repo === null
+        || extractEventMetadata({ pull_request: pull as JsonObject | null }, options.repository).isFork === true
+      const isOurs = async () => pull ? await isKnownInsideAuthor(pull, authorSource) || await isOwnApp(pull.user, authorSource) : trustTier === 'trusted'
       const securityDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files: collectedFiles.files,
@@ -2687,8 +2697,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           || autoMergeOptIn
         ),
         isCveFastTrack: cveFastTrack._tag === 'Eligible',
-        isExternalFork,
-        trustTier,
+        isExternalFork: comesFromFork,
+        isOutsideAuthor: !comesFromFork && repoConfig.policy.reviewers.includes('security') && !await isOurs(),
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
 
@@ -2752,6 +2763,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
   }
+
+  // The security pass and a repair read the same settings again.
+  const unknownSettings = options.isSecurityPass || options.requirePatchTargetPrNumber !== undefined ? undefined : describeUnknownSettings(repoConfig.unknownSettings)
+  if (unknownSettings)
+    log(`[pulld] system: Warning: ${unknownSettings}`)
 
   // Route issue triage and scheduled ci-review scans through modelTier instead of defaulting every non-PR job to flagship.
   if (!effectiveModel && effectiveModelTier === undefined) {
@@ -3233,16 +3249,22 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ? { allowed: repoConfig.allowSkipReview !== false, floor: mergeRiskFloor }
           : undefined)
       : { _tag: 'NotAsked' }
-    if (lastReviewedSha && isAutomaticPrEvent && sameHead && (canReuse || skip._tag === 'Skip')) {
+    // A second start of the same run is a person who asks for a review now too. An open problem needs one.
+    const onlyDocs = skip._tag !== 'Skip' && repoConfig.skipProseOnly === true && isAutomaticPrEvent && eventAction !== 'labeled' && !options.isRestarted
+      && allowedOutputs.includes('post_review') && !isDedicatedSecurityPass && verifiedReviewInputs
+      && !priorOverviewLookupFailed && priorFindingsRes._tag === 'Ok' && priorFindings.size === 0 && !hasEarlierBlocker()
+      && reviewFiles !== undefined && mergeRiskFloor !== undefined && changesOnlyDocs(reviewFiles, mergeRiskFloor)
+    const skipsReview = skip._tag === 'Skip' || onlyDocs
+    if (lastReviewedSha && isAutomaticPrEvent && sameHead && (canReuse || skipsReview)) {
       if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
         await reviewLabels?.settle(existingOverview.id)
       else
         await reviewLabels?.set(null)
       return reusePreviousReview(lastReviewedSha, 'same_head', `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
     }
-    if (skip._tag === 'Skip') {
+    if (skipsReview) {
       if (options.dryRun)
-        return returnNeutralNoOp('The author asked for no review.')
+        return returnNeutralNoOp(onlyDocs ? 'Only documentation changed.' : 'The author asked for no review.')
       const isBlocked = hasEarlierBlocker()
       await reviewLabels?.set(isBlocked ? 'pulld:blocked' : null)
       const posted = await publishSkip({
@@ -3252,7 +3274,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         prNumber: effectivePrNumber,
         overviewId: existingOverview?.id,
         ownLogin: await readOwnLogin(),
-        reason: skip.reason,
+        ...(skip._tag === 'Skip' ? { reason: skip.reason } : { skippedFor: 'docs' }),
         isBlocked,
         repository: options.repository,
         headSha: options.headSha,
@@ -3265,7 +3287,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       })
       if (posted._tag === 'Err')
         return posted
-      return endWithoutReview(posted.value.blocks, posted.value.title, posted.value.summary, { status: 'incomplete', sha: options.headSha, reason: 'author_asked' })
+      return endWithoutReview(posted.value.blocks, posted.value.title, posted.value.summary, { status: 'incomplete', sha: options.headSha, reason: onlyDocs ? 'only_docs' : 'author_asked' })
     }
     if (skip._tag === 'Refused') {
       skipRefused = skip.why
@@ -3900,9 +3922,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
     : undefined
+  const queuedAt = Date.now()
   const mergedMetadata: JsonObject = {
     ...(baseMetadata ?? {}),
-    ...(trigger === 'pr_review' && !isDedicatedSecurityPass ? { reviewRunId: jobId } : {}),
+    ...(trigger === 'pr_review' && !isDedicatedSecurityPass ? { reviewRunId: jobId, queuedAt } : {}),
     ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
     ...(allowIncrementalCoverage ? { incremental: true } : {}),
     ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
@@ -4066,6 +4089,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && effectiveDiffBaseSha && explicitPolicyBaseBranch
     ? Math.min(300, jobSpec.limits.timeoutSec - effectiveClaimWaitSec)
     : 0
+  // A security pass that stops here would turn its finished review red.
+  const canBeStale = trigger === 'pr_review' && !isDedicatedSecurityPass && hasGitHubAuth && effectivePrNumber !== undefined
   let retriedClaim = false
   let stoppedReview: string | undefined
   const checkQueuedReview = async () => {
@@ -4077,6 +4102,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     if (pr?.state !== 'open' || pr.draft !== false)
       return 'The pull request is closed or a draft.'
     if (githubObject(pr.head)?.sha !== options.headSha || base?.sha !== effectiveDiffBaseSha || base?.ref !== explicitPolicyBaseBranch)
+      return 'The pull request has changed since. Its newest commit needs its own review.'
+  }
+  /** Reads the pull request again when a machine takes a review that waited. No answer does not stop the review. */
+  const checkTakenReview = async () => {
+    const res = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+    const pr = res._tag === 'Ok' ? githubObject(res.value.data) : undefined
+    if (pr?.state === 'closed')
+      return 'The pull request is closed.'
+    const head = githubObject(pr?.head)?.sha
+    if (typeof head === 'string' && head.toLowerCase() !== options.headSha.toLowerCase())
       return 'The pull request has changed since. Its newest commit needs its own review.'
   }
 
@@ -4931,8 +4966,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       sendFrame({ _tag: 'ClientCancel', jobId: effectiveJobId, reason: 'No daemon claimed job within wait timeout.' })
       finish(ok(undefined))
     }
-    const verifyQueuedReview = async () => {
-      const reason = await checkQueuedReview()
+    const verifyQueuedReview = async (check: () => Promise<string | undefined> = checkQueuedReview) => {
+      const reason = await check()
       if (finished || !reason)
         return
       stoppedReview = reason
@@ -4947,7 +4982,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       retriedClaim = true
       daemonTimer = setTimeout(stopWaiting, retryWaitSec * 1000)
       // Serialize with incoming claims, including claims that race the GitHub read.
-      eventQueue = eventQueue.then(verifyQueuedReview).then(() => {
+      eventQueue = eventQueue.then(() => verifyQueuedReview()).then(() => {
         if (!finished)
           log(`[pulld] system: Daemon busy. Keeping the same review queued for up to ${retryWaitSec}s more.`)
       })
@@ -5034,12 +5069,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           lastSeq = frame.event.seq
           const event = frame.event
           // Stop the queue timer when the claim arrives. GitHub verification may finish later.
-          if (retriedClaim && event.type !== 'job.queued')
+          const wasTakenLate = event.type === 'job.claimed' && canBeStale && Date.now() - queuedAt > LONG_WAIT_MS
+          if ((retriedClaim && event.type !== 'job.queued') || wasTakenLate)
             clearTimeout(daemonTimer)
           eventQueue = eventQueue.then(async () => {
             if (retriedClaim && !claimed && event.type !== 'job.queued' && !finished)
               await verifyQueuedReview()
-            if (!retriedClaim || !finished)
+            else if (wasTakenLate && !claimed && !finished)
+              await verifyQueuedReview(checkTakenReview)
+            if ((!retriedClaim && !stoppedReview) || !finished)
               await handleEvent(event)
             if (event.type === 'job.completed')
               finish(ok(undefined))
@@ -5157,7 +5195,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     return finishWaiting(effectiveJobId, daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline', verifyRounds, waited)
   }
 
-  if (retriedClaim) {
+  if (retriedClaim || stoppedReview) {
     const reason = stoppedReview ?? await checkQueuedReview()
     if (reason) {
       await stopReview({ result: 'skipped', state: reason === UNREAD_PULL_REQUEST ? 'failed' : 'skipped', cause: reason }, reason)
@@ -5185,10 +5223,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     if (!reviews.length || reviews.some(review => review.prNumber !== effectivePrNumber || !Array.isArray(review.findings))) {
       finalStatus = 'failed'
       terminalMessage = 'Review incomplete. The daemon did not return a structured review for this pull request.'
-    }
-    else if (repoConfig.classifierMode === 'enforce' && reviews.some(review => review.classification === undefined)) {
-      finalStatus = 'failed'
-      terminalMessage = 'Review incomplete. Classifier enforce mode requires a structured classification for each review.'
     }
   }
 
@@ -5318,6 +5352,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && repoConfig.classifierMode === 'enforce'
     && allowedOutputs.includes('post_review')
   let enforceIncompleteReason: string | undefined
+  let lacksOnlyClassification = false
   let enforceFailureCheckCompleted = false
   let enforceFailureStatusUpdated = false
   if (finalStatus === 'succeeded' && !options.dryRun && securityPassRequired && finalProposals.length === 0) {
@@ -5397,11 +5432,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     // In enforce mode, require structured classification and findings from the primary review
     // before running or merging the dedicated security pass so the secondary pass cannot backfill it.
-    const primaryMissingEnforceEvidence = enforceReviewEvidenceRequired
+    // With only the view of the risk missing, the findings are still worth reading. The review is partial, so it is never Ready.
+    lacksOnlyClassification = enforceReviewEvidenceRequired && mergeRiskFloor !== undefined
+      && postReviewProposal?.findings !== undefined && samePrReviews.some(review => review.classification === undefined)
+    if (lacksOnlyClassification && unreadParts.length === 0)
+      unreadParts.push('The reviewer did not say how risky this change is, and this repository requires that.')
+    const primaryMissingEnforceEvidence = enforceReviewEvidenceRequired && !lacksOnlyClassification
       && (
         mergeRiskFloor === undefined
         || postReviewProposal === undefined
-        || postReviewProposal.classification === undefined
         || postReviewProposal.findings === undefined
       )
     if (primaryMissingEnforceEvidence && !securityPassIncompleteReason) {
@@ -5409,9 +5448,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ? 'Classifier enforce mode requires a verified merge risk floor.'
         : postReviewProposal === undefined
           ? 'Classifier enforce mode requires a structured post_review proposal.'
-          : postReviewProposal.classification === undefined
-            ? 'Classifier enforce mode requires structured post_review classification from the primary review.'
-            : 'Classifier enforce mode requires structured post_review findings from the primary review.'
+          : 'Classifier enforce mode requires structured post_review findings from the primary review.'
     }
 
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
@@ -5419,7 +5456,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
     securityCheckSkipped = securityPassRequired && primaryAlreadyBlocked
-    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
+    // A person must run this review again, so a second pass now would only cost.
+    if (securityPassRequired && !primaryAlreadyBlocked && lacksOnlyClassification)
+      unreadParts.push('The separate security check did not run. It runs with the next review.')
+    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason && !lacksOnlyClassification) {
       if (securityDiffIncompleteReason) {
         securityPassIncompleteReason = securityDiffIncompleteReason
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -5662,7 +5702,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       trustTier,
       isExternalFork,
       dismissedFingerprints,
-      repoConfig,
+      repoConfig: lacksOnlyClassification ? { ...repoConfig, classifierMode: 'observe' } : repoConfig,
       ciStatus: effectiveCiStatus,
       requiredChecksEnforced: effectiveRequiredChecksEnforced,
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
@@ -6469,10 +6509,6 @@ function mergeReviewClassifications(
   const archWinner = ARCHITECTURE_STATUS_STRICTNESS[next.architecture.status] > ARCHITECTURE_STATUS_STRICTNESS[current.architecture.status]
     ? next.architecture
     : current.architecture
-  const invariantsChecked = [...new Set([
-    ...(current.architecture.invariantsChecked ?? []),
-    ...(next.architecture.invariantsChecked ?? []),
-  ])]
   const needsHuman = current.decisions.needsHuman || next.decisions.needsHuman
   const hasUnverifiedAssumptions = current.decisions.hasUnverifiedAssumptions === true || next.decisions.hasUnverifiedAssumptions === true
     ? true
@@ -6492,7 +6528,6 @@ function mergeReviewClassifications(
     architecture: {
       status: archWinner.status,
       reason: archWinner.reason,
-      ...(invariantsChecked.length > 0 ? { invariantsChecked } : {}),
     },
     decisions: {
       needsHuman,
@@ -7225,6 +7260,7 @@ async function runActionWithEnv(
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),
     ...(runUrl ? { runUrl } : {}),
+    ...(Number(env.GITHUB_RUN_ATTEMPT) > 1 ? { isRestarted: true } : {}),
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
     ...(licenseKey ? { licenseKey } : {}),
     ...(licensePublicKeyPem ? { licensePublicKeyPem } : {}),

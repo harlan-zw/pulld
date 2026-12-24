@@ -79,12 +79,16 @@ export interface RepoPulldConfig {
   reuseApprovalOnSameIntent?: boolean
   /** False takes away the `[skip review]` line, so every pull request gets a review. */
   allowSkipReview?: boolean
+  /** `gate.skipProseOnly`: a pull request that changes only documentation gets no review. */
+  skipProseOnly?: boolean
   /** Authors outside the repository whose text may reach the agent. Only the root file sets this. Nobody by default. */
   outsideAuthors?: OutsideAuthors
   /** Exact names of checks that a person does not wait for. Only the root file sets this, because checks belong to the whole commit. */
   optionalChecks?: string[]
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
+  /** Settings that no code reads, such as `gate.directionMode`. They change nothing, and the owner should know. */
+  unknownSettings?: string[]
   /** Ancestor `.pulld.yaml` paths merged to produce this effective configuration. */
   sourcePolicyFiles?: string[]
 }
@@ -140,6 +144,71 @@ export function defaultRepoPulldConfig(): RepoPulldConfig {
   return {
     policy: BUILTIN_REVIEW_POLICIES.balanced,
   }
+}
+
+interface KnownSettings { [name: string]: true | KnownSettings }
+const MERGE_RISK: KnownSettings = { sensitivePaths: { add: true }, ignorePaths: true, containedPaths: true }
+/** Every setting that code reads. `version` changes nothing, but nobody expects that it does. */
+const KNOWN_SETTINGS: KnownSettings = {
+  ...Object.fromEntries([
+    'version',
+    'preset',
+    'verify',
+    'reviewPrompt',
+    'inlineFollowUps',
+    'allowPushToPrBranch',
+    'autoRepair',
+    'autoMerge',
+    'autoMergeLabel',
+    'agent',
+    'model',
+    'protectedPaths',
+    'ignorePaths',
+    'aiPolicyUrl',
+    'classifierMode',
+    'nested',
+    'breakGlassLabels',
+    'reuseApprovalOnSameIntent',
+    'allowSkipReview',
+    'outsideAuthors',
+    'optionalChecks',
+    'licenseKey',
+    // An unknown name in here is an error already.
+    'prConformance',
+  ].map(name => [name, true as const])),
+  sensitivePaths: { add: true },
+  labels: { ready: true, spec: true, needsInfo: true, autoMerge: true },
+  review: { roles: true, ignorePaths: true, mergeRisk: MERGE_RISK },
+  mergeRisk: MERGE_RISK,
+  reviewers: { set: true, add: true },
+  policy: {
+    fastMerge: { minEase: true, minConfidence: true, allowSanityProof: true, docsAndDepsOnly: true, requireTestChange: true },
+    sensitivePaths: { add: true },
+    ignorePaths: true,
+    containedPaths: true,
+    repairMaxRounds: true,
+  },
+  systemProfile: { productType: true, description: true, highCostFailureModes: true, invariants: true },
+  gate: { enabled: true, skipProseOnly: true },
+}
+
+function findUnknownSettings(raw: Record<string, unknown>, known = KNOWN_SETTINGS, prefix = ''): string[] {
+  return Object.entries(raw).flatMap(([name, value]) => {
+    const inside = Object.hasOwn(known, name) ? known[name]! : undefined
+    if (inside === undefined)
+      return [prefix + name.replaceAll(/[^\w-]/g, '?').slice(0, 60)]
+    return inside !== true && isPlainObject(value) ? findUnknownSettings(value, inside, `${prefix}${name}.`) : []
+  })
+}
+
+const MAX_NAMED_SETTINGS = 20
+
+/** One sentence for the log and for `pulldemon doctor`, or nothing when every setting works. */
+export function describeUnknownSettings(names: readonly string[] | undefined): string | undefined {
+  if (!names?.length)
+    return
+  const more = names.length - MAX_NAMED_SETTINGS
+  return `Pulldemon does not know ${names.length === 1 ? 'this setting' : 'these settings'} in .pulld.yaml, so ${names.length === 1 ? 'it does' : 'they do'} nothing: ${names.slice(0, MAX_NAMED_SETTINGS).join(', ')}${more > 0 ? ` and ${more} more` : ''}.`
 }
 
 /** Parses `.pulld.yaml` text into a validated `RepoPulldConfig`, defaulting to `balanced` when empty. */
@@ -377,6 +446,16 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
   if (raw.allowSkipReview !== undefined && typeof raw.allowSkipReview !== 'boolean')
     return err(configError('allowSkipReview must be a boolean.'))
 
+  let skipProseOnly: boolean | undefined
+  if (raw.gate !== undefined) {
+    if (!isPlainObject(raw.gate))
+      return err(configError('gate must be an object.'))
+    const { enabled, skipProseOnly: skips } = raw.gate
+    if ((enabled !== undefined && typeof enabled !== 'boolean') || (skips !== undefined && typeof skips !== 'boolean'))
+      return err(configError('gate.enabled and gate.skipProseOnly must be booleans.'))
+    skipProseOnly = enabled === false ? false : skips
+  }
+
   const outsideAuthors = parseOutsideAuthors(raw.outsideAuthors)
   if (raw.outsideAuthors !== undefined && outsideAuthors === undefined)
     return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins. An app account ends with [bot].'))
@@ -397,8 +476,10 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     licenseKey = raw.licenseKey.trim()
   }
 
+  const unknownSettings = findUnknownSettings(raw)
   return ok({
     policy: policyResult.value,
+    ...(unknownSettings.length > 0 ? { unknownSettings } : {}),
     ...(verify !== undefined ? { verify } : {}),
     ...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
@@ -417,6 +498,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(breakGlassLabels !== undefined ? { breakGlassLabels } : {}),
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
     ...(raw.allowSkipReview !== undefined ? { allowSkipReview: raw.allowSkipReview } : {}),
+    ...(skipProseOnly !== undefined ? { skipProseOnly } : {}),
     ...(outsideAuthors !== undefined ? { outsideAuthors } : {}),
     ...(optionalChecks !== undefined ? { optionalChecks } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
@@ -661,6 +743,7 @@ export function mergeNestedRepoPulldConfig(
     ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
     ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
     ...(inherit && parent.allowSkipReview === false ? { allowSkipReview: false } : {}),
+    ...(inherit && parent.skipProseOnly === false ? { skipProseOnly: false } : {}),
     sourcePolicyFiles: sources,
   }
 }
@@ -780,6 +863,8 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
       ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
       ...(next.allowSkipReview === false ? { allowSkipReview: false } : {}),
+      // One folder that wants a review is enough.
+      skipProseOnly: acc.skipProseOnly === true && next.skipProseOnly === true,
       sourcePolicyFiles: [...new Set([...(acc.sourcePolicyFiles ?? []), ...(next.sourcePolicyFiles ?? [])])],
     }
   }
@@ -867,6 +952,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
     return ok(rootConfig)
 
   const parsedByDir = new Map<string, RepoPulldConfig>()
+  const unknownSettings = [...parsedRoot.unknownSettings ?? []]
   for (const dir of ancestorDirs) {
     const relPath = `${dir}/${PULLD_CONFIG_FILENAME}`
     const layerFile = await readLayer(relPath)
@@ -880,6 +966,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
         ...parsed.value,
         sourcePolicyFiles: [relPath],
       })
+      unknownSettings.push(...(parsed.value.unknownSettings ?? []).map(name => `${name} (${relPath})`))
     }
   }
 
@@ -920,6 +1007,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
   return ok({
     ...combined,
     ...(rootConfig.optionalChecks ? { optionalChecks: rootConfig.optionalChecks } : {}),
+    ...(unknownSettings.length > 0 ? { unknownSettings } : {}),
     policy: {
       ...combined.policy,
       mergeRisk: {

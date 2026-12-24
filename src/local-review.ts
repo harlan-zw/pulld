@@ -79,7 +79,7 @@ import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { readRenames, recallProblems } from './publisher/earlier.ts'
 import { publishReviewComment, readReviewComment } from './pull-request-comment.ts'
 import { collectPullThreads } from './pull-request-threads.ts'
-import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
+import { describeUnknownSettings, loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import { checkPatchReads, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
@@ -1945,6 +1945,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const repoConfig = configRes.value
   if (judgeChecks)
     ({ status: ciStatus, checks } = judgeChecks(repoConfig.optionalChecks))
+  const unknownSettings = describeUnknownSettings(repoConfig.unknownSettings)
+  if (unknownSettings)
+    options.onLog?.(`[pulld] Warning: ${unknownSettings}`)
 
   if (diffText.trim().length === 0) {
     return ok({
@@ -2452,6 +2455,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       floor,
       isAutoMergeCandidate: false,
       ...(isFork ? { isExternalFork: true } : {}),
+      ...(repoConfig.protectedPaths ? { protectedPaths: repoConfig.protectedPaths } : {}),
       ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
     })
     if (hasBlockingReviewOutcome([scrubbedProposal])) {

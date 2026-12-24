@@ -268,6 +268,23 @@ describe('first local review', () => {
     expect(doctor.ok).toBe(false)
   })
 
+  it('warns about review settings that do nothing, and still passes', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pulld-settings-'))
+    const settings = async (yaml: string) => {
+      await writeFile(join(cwd, '.pulld.yaml'), yaml)
+      const doctor = await runDoctor({ cwd, drivers: [readyDriver], checkSandbox })
+      return { ok: doctor.ok, check: doctor.checks.find(({ id }) => id === 'settings') }
+    }
+    try {
+      expect(await settings('preset: balanced\n')).toEqual({ ok: true, check: undefined })
+      expect(await settings('gate:\n  directionMode: live\n')).toMatchObject({ ok: true, check: { status: 'warn', detail: 'Pulldemon does not know this setting in .pulld.yaml, so it does nothing: gate.directionMode.', remedy: expect.stringContaining('workflows.md') } })
+      expect(await settings('autoMerge: perhaps\n')).toMatchObject({ ok: true, check: { status: 'warn', detail: 'autoMerge must be a boolean.' } })
+    }
+    finally {
+      await rm(cwd, { recursive: true })
+    }
+  })
+
   it('preserves an explicit zero daemon count from a private relay', async () => {
     const report = await runDoctor({
       relayUrl: 'https://relay.example.com',

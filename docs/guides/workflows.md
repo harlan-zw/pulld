@@ -197,9 +197,12 @@ Supported `.pulld.yaml` fields:
 | `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. The reviewer still reads these files when they fit, after the other files. |
 | `protectedPaths` | Glob patterns that block agent patch proposals. |
 | `optionalChecks` | Exact names of checks that you do not wait for, such as a preview. See [Checks that do not count](#checks-that-do-not-count). |
+| `gate.skipProseOnly` | Set `true` to start no review when [only documentation changes](../review-a-pull-request.md#skip-changes-to-documentation). In a subfolder, it counts for the files in it. Defaults to `false`. |
 | `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
 | `allowSkipReview` | Set `false` to review every pull request, also when its author writes [`[skip review]`](../review-a-pull-request.md#skip-the-review-of-one-pull-request). In a subfolder, `false` counts for the files in it. Defaults to `true`. |
 | `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
+
+If the file has a setting that Pulldemon does not know, the review still runs. The log of the run and `npx pulldemon doctor` name it.
 
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
 

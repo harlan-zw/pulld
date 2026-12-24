@@ -1032,6 +1032,37 @@ describe('claude driver', () => {
     expect(calls[0]!.options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
   })
 
+  it.each<[string, Record<string, string>, Partial<JobSpec>, Record<string, string>]>([
+    ['a review', {}, {}, { FORCE_PROMPT_CACHING_5M: '1' }],
+    ['a person who chose a time', { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' }, {}, { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' }],
+    ['a person who turned the cache off', { DISABLE_PROMPT_CACHING_OPUS: '1' }, {}, { DISABLE_PROMPT_CACHING_OPUS: '1' }],
+    // A repair waits for the checks between two answers, and that can take longer than five minutes.
+    ['a repair', {}, { trigger: 'repair' }, {}],
+  ])('asks for the short prompt cache in %s', async (_name, chosen, job, expected) => {
+    const { spawn, calls } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana', ...chosen } }).run(makeContext({ job: makeJob(job) }).ctx)
+    expect(Object.fromEntries(Object.entries(calls[0]!.options.env!).filter(([name]) => /PROMPT_CACH/.test(name)))).toEqual(expected)
+  })
+
+  it.each([['a job that has skills', true], ['a job without skills', false]])('lets Claude open the skills of the operator in %s', async (_name, hasSkills) => {
+    const agentConfigDir = await mkdtemp(join(tmpdir(), 'pulld-skills-'))
+    const skills = join(agentConfigDir, 'skills')
+    if (hasSkills)
+      await mkdir(skills)
+    try {
+      const { spawn, calls } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+      await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } }).run(makeContext({ job: makeJob({ trustTier: 'trusted' }), sandbox: { workspaceDir: '/tmp/ws', agentConfigDir, mcps: {} } }).ctx)
+      const { args } = calls[0]!
+      expect(args.includes('--add-dir')).toBe(hasSkills)
+      // The option takes every word after it, so another option must follow.
+      if (hasSkills)
+        expect(args.slice(args.indexOf('--add-dir') + 1).slice(0, 2)).toEqual([skills, expect.stringMatching(/^--/)])
+    }
+    finally {
+      await rm(agentConfigDir, { recursive: true, force: true })
+    }
+  })
+
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
     const { spawn, calls } = createMockSpawn([
       {

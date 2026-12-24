@@ -161,6 +161,15 @@ function separateTitles(findings: Record<string, unknown>[], raw: readonly unkno
   })
 }
 
+/** We asked for this list before, and nobody read it. An agent can still write it, also in the wrong place. */
+function withoutInvariants(part: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(part)
+    .filter(([name]) => name !== 'invariantsChecked')
+    .map(([name, value]) => [name, name === 'architecture' && isPlainObject(value) ? withoutInvariants(value) : value]))
+}
+
+const CLASSIFICATION_FIELDS = new Set(['risk', 'architecture', 'decisions', 'breakGlass'])
+
 const MAX_FINDINGS = 100
 // The parser refuses a review when one of these is wrong.
 const REVIEW_FIELDS = new Set(['type', 'prNumber', 'event', 'body', 'comments', 'findings'])
@@ -174,6 +183,12 @@ function removeUnreadableFields(review: Record<string, unknown>): string[] {
     const parsed = parseSafeOutputProposal({ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [], [key]: value })
     if (parsed._tag === 'Ok' && !droppedReviewFields({ [key]: value }, parsed.value))
       return []
+    // The parts that we know still count. An unknown one can hold a verdict, so the reader sees it.
+    if (key === 'classification' && isPlainObject(value) && parsed._tag === 'Ok' && parsed.value.type === 'post_review' && parsed.value.classification) {
+      review[key] = parsed.value.classification
+      const unknown = Object.entries(value).filter(([name]) => !CLASSIFICATION_FIELDS.has(name))
+      return unknown.length > 0 ? unknown.map(([name, text]) => fieldText(`classification.${name}`, text)) : [fieldText(key, value)]
+    }
     delete review[key]
     return [fieldText(key, value)]
   })
@@ -208,6 +223,8 @@ export function repairReview(proposal: unknown, allowPartial = false): unknown {
   const threadChecks = parseThreadChecks(others)
   if (threadChecks)
     review.threadChecks = threadChecks
+  if (isPlainObject(review.classification))
+    review.classification = withoutInvariants(review.classification)
   const lost = new Set<string>()
   const unread: Unread[] = []
   const findings: Record<string, unknown>[] = []

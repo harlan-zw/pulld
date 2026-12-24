@@ -1448,7 +1448,7 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
     ...(input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, problems: [], ...(status.state === 'declined' && input.headSha ? { skippedCommit: input.headSha } : {}), ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
+    formatResultMarker({ result, problems: [], ...(status.state === 'declined' && input.headSha ? { skippedCommit: input.headSha, ...(status.skippedFor ? { skippedFor: status.skippedFor } : {}) } : {}), ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
     renderNotReviewed({
       ...status,
       program: programName(input),

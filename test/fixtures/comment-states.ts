@@ -148,6 +148,8 @@ const pending: Record<string, NotReviewed> = {
   'declined': { state: 'declined', reason: 'Only a version bump.', ...waiting },
   'declined-app': { state: 'declined', repository, headSha: waiting.headSha },
   'declined-after-problem': { state: 'declined', reason: 'Only docs', blocks: true, last: { result: 'blocked', problems: [old(deploy, 'open')] }, ...waiting },
+  'only-docs': { state: 'declined', skippedFor: 'docs', ...waiting },
+  'only-docs-app': { state: 'declined', skippedFor: 'docs', repository, headSha: waiting.headSha },
   'failed-tool': { state: 'failed', cause: 'A tool setting of this repository does not work.', blocks: true, ...waiting },
   'github-down': { state: 'failed', cause: 'GitHub could not confirm this pull request.', resets: '15 December at 11:06 UTC', blocks: true, ...waiting },
   'waiting-after-problem': { state: 'waiting', last: { result: 'blocked', problems: [old(deploy, 'open')] }, ...waiting },

@@ -67,6 +67,17 @@ export function claudeEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
   return Object.fromEntries(inheritedVariables.flatMap(name => source[name] === undefined ? [] : [[name, source[name]]]))
 }
 
+const CACHE_VARIABLE = /^(?:CLAUDE_CODE_(?:SUBAGENT_)?PROMPT_CACHE_TTL|(?:FORCE|ENABLE|DISABLE)_PROMPT_CACHING(?:_[A-Z\d]+)*)$/
+
+/**
+ * On a plan, Claude Code keeps its prompt cache for one hour, and each write then costs more than with five minutes.
+ * A review ends long before that, so the short time saves about a quarter. A person who set one of these variables knows better.
+ */
+export function reviewCacheEnvironment(source: NodeJS.ProcessEnv): Record<string, string> {
+  const chosen = Object.entries(source).filter((entry): entry is [string, string] => CACHE_VARIABLE.test(entry[0]) && Boolean(entry[1]?.trim()))
+  return chosen.length > 0 ? Object.fromEntries(chosen) : { FORCE_PROMPT_CACHING_5M: '1' }
+}
+
 /** Where Claude Code keeps its login on Linux. */
 export function claudeLoginPath(env: NodeJS.ProcessEnv): string {
   return resolve(env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), '.claude'), '.credentials.json')

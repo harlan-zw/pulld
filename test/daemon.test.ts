@@ -1,6 +1,6 @@
 import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
-import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
+import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame, SafeOutputType } from '../src/protocol.ts'
 import type { TaskFailure } from '../src/types.ts'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -483,6 +483,59 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it.each([
+    ['waited and is cancelled when a machine takes it', { waited: 60_000, cancel: true, runs: false }],
+    ['waited and nobody cancels', { waited: 60_000, cancel: false, runs: true }],
+    ['did not wait', { waited: 100, cancel: false, runs: true }],
+  ])('starts the agent only for a review somebody still needs (%s)', async (_name, { waited, cancel, runs }) => {
+    const sockets: MockWebSocket[] = []
+    let startedAt: number | undefined
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => {
+        startedAt = Date.now()
+        return err({ _tag: 'Permanent', message: 'done' })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'ws://127.0.0.1:8787',
+      token: 'tok',
+      daemonId: 'daemon-late',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-late', metadata: { queuedAt: Date.now() - waited } }) })
+      const sent = (type: string) => ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === type ? [f.event] : [])
+      await waitFor(() => sent('job.claimed').length > 0)
+      const claimedAt = Date.now()
+      if (cancel) {
+        // GitHub needs a moment to answer.
+        await new Promise(resolve => setTimeout(resolve, 500))
+        ws.receiveFromRelay({ _tag: 'JobCancel', jobId: 'job-late', reason: 'The pull request is closed.' })
+      }
+      await waitFor(() => sent('job.completed').length > 0, 8_000)
+      expect(startedAt !== undefined).toBe(runs)
+      if (cancel)
+        expect(sent('job.completed')).toMatchObject([{ status: 'cancelled', message: 'The pull request is closed.' }])
+      else
+        expect(startedAt! - claimedAt >= 2_000).toBe(waited > 10_000)
+    }
+    finally {
+      await handle.stop()
+    }
+  }, 15_000)
 
   it('enforces plugin.authorizeJob rejection and plugin.filterProposal mutation', async () => {
     const sockets: MockWebSocket[] = []
@@ -2459,6 +2512,55 @@ describe('startPulldDaemon', () => {
       expect(untrustedPrompt).not.toContain('## Operator Rules')
       expect(untrustedPrompt).not.toContain('## Operator Skills')
       expect(untrustedPrompt).not.toContain('Use plain words and short sentences.')
+    }
+    finally {
+      await handle.stop()
+      await rm(hostAssets, { recursive: true, force: true })
+    }
+  })
+
+  it.each<[string, SafeOutputType[], boolean, boolean]>([
+    ['only writes a review', ['post_review', 'enable_auto_merge'], false, false],
+    ['can also write the description', ['post_review', 'update_pr'], false, true],
+    ['has skills of its own lane', ['post_review'], true, true],
+  ])('names the skills of the operator in a review that %s', async (_name, allowedOutputs, ownSkills, isNamed) => {
+    const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-review-skills-'))
+    const ruleFile = join(hostAssets, 'WRITING.md')
+    const skillDir = join(hostAssets, 'pull-request-summary')
+    await mkdir(skillDir)
+    await writeFile(ruleFile, 'Use plain words.\n')
+    await writeFile(join(skillDir, 'SKILL.md'), '---\nname: pull-request-summary\ndescription: Drafts a description.\n---\n')
+    let systemPrompt = ''
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        systemPrompt = ctx.systemPrompt
+        return err({ _tag: 'Permanent', message: 'done' })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const sockets: MockWebSocket[] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-review-skills',
+      profile: { ...DEFAULT_DAEMON_PROFILE, globalRules: [ruleFile], ...(ownSkills ? { lanes: { review: { skills: [skillDir] } } } : { skills: [skillDir] }) },
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-review-skills', allowedOutputs }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(systemPrompt).toContain('Use plain words.')
+      expect(systemPrompt.includes('## Operator Skills')).toBe(isNamed)
     }
     finally {
       await handle.stop()

@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runAction } from '../../src/action.ts'
+import { runAction, runActionFromEnv } from '../../src/action.ts'
 import { reviewOutputs } from '../../src/action/review-outputs.ts'
 import { markPartialReview } from '../../src/partial-review.ts'
 import { renderCanonicalReviewComment } from '../../src/review-format.ts'
@@ -69,14 +69,18 @@ export interface Scenario {
   descriptionBefore?: string
   /** Who opened the pull request, and what GitHub says about them. `appOwner` is for an App. */
   author?: { login: string, type: string, association?: string, permission?: string, appOwner?: { login: string, type: string } }
+  /** The change comes from this repository. `null` is a fork that is gone. */
+  fork?: string | null
+  /** The workflow asks for a job that can only read. */
+  trustTier?: 'untrusted' | undefined
   /** How a person asks for a review. Without it, a push starts the run. */
-  askedBy?: 'command' | 'label' | 'button'
+  askedBy?: 'command' | 'label' | 'button' | 'restart' | undefined
   /** The patch of the one file. */
   patch?: string
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b' }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier }: Scenario) {
   const hasCi = largeDiff !== undefined || checks !== undefined
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
@@ -99,6 +103,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   let jobId = ''
   let job: JobSpec | undefined
   let started = 0
+  const logged: string[] = []
   let readsPartialReview = true
   const repository = { full_name: 'acme/app' }
   const pull = (body = description): JsonObject => ({
@@ -110,7 +115,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     user: { login: opener.login, type: opener.type },
     ...(opener.association ? { author_association: opener.association } : {}),
     labels: [...seen.labels].map(name => ({ name })),
-    head: { sha: HEAD, ref: 'change', repo: { full_name: 'acme/app' } },
+    head: { sha: HEAD, ref: 'change', repo: fork === null ? null : { full_name: fork ?? 'acme/app' } },
     base: { sha: baseSha, ref: 'main', repo: { full_name: 'acme/app' } },
     ...(hasCi ? { merge_commit_sha: 'c'.repeat(40) } : {}),
     auto_merge: seen.autoMerge && autoMergeBy ? { enabled_by: autoMergeBy } : null,
@@ -120,7 +125,9 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     execFileSync('git', ['init', '--quiet', '-b', 'main'], { cwd: workspaceDir })
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'base'], { cwd: workspaceDir })
   }
-  const result = await runAction({
+  // GitHub counts how often a person started the same run.
+  const start: typeof runAction = askedBy === 'restart' ? options => runActionFromEnv({ GITHUB_RUN_ATTEMPT: '2' }, options) : runAction
+  const result = await start({
     relayUrl: 'https://relay.example.com',
     repository: 'acme/app',
     headSha: HEAD,
@@ -131,13 +138,14 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       ? { eventName: 'issue_comment', eventPayload: { action: 'created', issue: { ...pull(), pull_request: {} }, comment: { id: 3, body: '@pulld review', user: { login: 'lead', type: 'User' }, author_association: 'MEMBER' }, sender: { login: 'lead', type: 'User' }, repository } }
       : askedBy === 'label'
         ? { eventName: 'pull_request', eventPayload: { action: 'labeled', label: { name: 'pulld:review' }, number: 7, pull_request: pull(), repository } }
-        : askedBy === 'button' || (earlier?.commit === HEAD && description === undefined)
+        : askedBy === 'button' || (earlier?.commit === HEAD && description === undefined && !policy?.includes('skipProseOnly'))
           ? { eventName: 'check_run', eventPayload: { action: 'rerequested', check_run: { name: 'pulld / review', head_sha: HEAD, pull_requests: [pull()] }, repository } }
           : { eventName: 'pull_request', eventPayload: { action: 'synchronize', number: 7, pull_request: pull(descriptionBefore), repository } }),
+    ...(trustTier ? { trustTier } : {}),
     relayToken: 'static-client-token',
     skipSnapshot: largeDiff === undefined,
     reportReview: true,
-    onLog: () => {},
+    onLog: line => logged.push(line),
     ...(botName ? { identity: { actorLogin: botName } } : {}),
     appAuth: {
       appId: 42,
@@ -240,5 +248,5 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   if (result._tag === 'Err')
     throw new Error(result.error.message)
   const value: ActionRunResult = result.value
-  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, job, readsPartialReview }
+  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, job, logged, readsPartialReview }
 }

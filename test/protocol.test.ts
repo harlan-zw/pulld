@@ -659,7 +659,7 @@ describe('parseJobSpec', () => {
         risk: { level: 'low', reason: '  Scoped parser fix with tests.  ' },
         architecture: {
           status: 'preserved',
-          invariantsChecked: ['Policy files read from baseRef', 'Policy files read from baseRef'],
+          invariantsChecked: ['An older daemon still sends this list'],
           reason: '  No trust boundary changed.  ',
         },
         decisions: { needsHuman: false, question: '   ' },
@@ -679,7 +679,6 @@ describe('parseJobSpec', () => {
           risk: { level: 'low', reason: 'Scoped parser fix with tests.' },
           architecture: {
             status: 'preserved',
-            invariantsChecked: ['Policy files read from baseRef'],
             reason: 'No trust boundary changed.',
           },
           decisions: { needsHuman: false },
@@ -751,7 +750,6 @@ describe('parseJobSpec', () => {
       { ...baseClassification, risk: { level: 'low', reason: '   ' } },
       { ...baseClassification, architecture: { status: 'broken', reason: 'Invalid status' } },
       { ...baseClassification, architecture: { status: 'preserved', reason: '' } },
-      { ...baseClassification, architecture: { status: 'preserved', reason: 'ok', invariantsChecked: [''] } },
       { ...baseClassification, decisions: { needsHuman: 'no' } },
       { ...baseClassification, decisions: { needsHuman: false, hasUnverifiedAssumptions: 'yes' } },
       { ...baseClassification, decisions: { needsHuman: true, question: 123 } },
@@ -786,7 +784,6 @@ describe('parseJobSpec', () => {
         architecture: {
           status: 'violated',
           reason: `${'x'.repeat(492)} abcd`,
-          invariantsChecked: ['<!-- pulld:state:foo -->', `${'y'.repeat(272)} abcd`],
         },
         decisions: { needsHuman: true, question: '<!-- pulld:overview:pr-42 -->' },
         breakGlass: { active: true, trigger: 'revert', reason: `${'z'.repeat(492)} abcd` },
@@ -797,8 +794,6 @@ describe('parseJobSpec', () => {
     if (reparsed._tag === 'Ok' && reparsed.value.type === 'post_review') {
       expect(reparsed.value.classification?.risk.reason).toBe('[redacted]')
       expect(reparsed.value.classification?.architecture.reason.length).toBeLessThanOrEqual(500)
-      expect(reparsed.value.classification?.architecture.invariantsChecked).toHaveLength(1)
-      expect(reparsed.value.classification?.architecture.invariantsChecked?.[0]?.length).toBeLessThanOrEqual(280)
       expect(reparsed.value.classification?.decisions.question).toBeUndefined()
       expect(reparsed.value.classification?.breakGlass?.reason?.length).toBeLessThanOrEqual(500)
       expect(reparsed.value.findings).toHaveLength(1)

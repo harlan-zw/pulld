@@ -12,7 +12,7 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `reviewed-sha` | Commit targeted by this review. A reused review reports its original commit. |
 | `review-verdict` | Only completed reviews report `ready`, `review`, `delicate`, `blocked` or `dismiss`. |
 | `blocking-count` | Active blocking findings after dismissals. Empty unless completed. Explicit change requests can block with zero findings. |
-| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed`, `author_asked` or `partial_review`. |
+| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed`, `author_asked`, `only_docs` or `partial_review`. |
 | `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
@@ -35,6 +35,12 @@ Check in CI that the committed file matches a fresh build.
 After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
 The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
 So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
+
+With the `security` reviewer, a second pass looks only for security problems. It costs about a third of a review, so it needs a reason:
+
+- The change comes from a fork, or from somebody whom GitHub does not name as one of you.
+- It touches a sensitive or protected path, or a file with a name such as `auth`, `session` or `webhook`. `COPY.md` alone is no reason.
+- It can merge by itself.
 
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
@@ -212,6 +218,9 @@ The JSON field `reviewBudget.providers` shows reported token counts across the e
 Check `missingUsage` before comparing providers. It includes pending starts and starts without a usage report.
 Cached input counts are part of input where providers report them.
 
+A review with Claude keeps its prompt cache for five minutes, because a longer time costs more and a review ends sooner.
+To choose another time, set `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` where Pulldemon starts.
+
 Use `reviewBudget.pullRequests` to see how many distinct PRs the budget covers.
 The preview counts PRs by repository and number. Unlinked runs consume starts but do not count as PRs.
 
@@ -264,6 +273,9 @@ lanes:
     skills: []
 ```
 
+A review reads the top-level `skills` only when it can also write the title or description of the pull request.
+To give every review a skill, list it in `lanes.review.skills`.
+
 Default lane budgets by `pulld init --mode`:
 
 | Mode | `lanes.review` | `lanes.patch` |
@@ -311,6 +323,10 @@ For a PR review, Pulldemon checks that the PR remains open, ready for review and
 If that check passes, Pulldemon keeps the same job queued for up to five more minutes.
 Pulldemon checks the head commit, base commit and target branch again at claim and before publication.
 If a check fails, Pulldemon skips the review.
+
+A review that waits more than ten seconds also gets a check when a daemon claims it.
+If the pull request closed or has a newer commit, Pulldemon cancels the review.
+The daemon gives this check three seconds before it starts the agent. If GitHub needs longer, the agent can start first.
 
 The extra wait stays within the job timeout. An explicit `INPUT_QUEUE_WAIT_SEC` sets a single hard limit.
 If the review still shows **Waiting** after the timeout, rerun the workflow when a daemon has capacity.

@@ -107,3 +107,19 @@ To tell your coding agents about it, paste this into your `AGENTS.md`:
 ```text
 If a pull request needs no review by Pulldemon, start one line of its description with `[skip review]` and a short reason. Do this before you open the pull request.
 ```
+
+## Skip changes to documentation
+
+To spend nothing on a pull request that changes only documentation, add this to `.pulld.yaml` on the base branch:
+
+```yaml
+gate:
+  skipProseOnly: true
+```
+
+No AI model runs then. Our comment says that nobody reviewed the commit, and the check is grey. GitHub lets you merge with a grey check.
+
+- **What counts:** Markdown, licenses and changelogs. Every changed file must be one of them.
+- **What always gets a review:** files that an agent or a program reads, such as `AGENTS.md`, `REVIEW.md`, a `skills` folder, `.mdx` and `robots.txt`. So does a protected or sensitive file.
+- **After a review that found a problem:** the next push gets a review, until no problem is open.
+- **To get a review anyway:** run the workflow again. With the App, run the check `pulld / review` again. The review command in a comment works too.

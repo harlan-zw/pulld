@@ -52,6 +52,7 @@ import {
   parseRepoPulldConfigYaml,
 } from '../src/repo-policy.ts'
 import {
+  extractReviewedSha,
   formatObserveShadowMarker,
   formatRepairLineageMarker,
 } from '../src/review-format.ts'
@@ -1505,7 +1506,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(monotonicSensitive.autoMergeGraphqlCalls).toBe(0)
     expect(resultOf(monotonicSensitive.postedComments[0])).toMatchObject({ result: 'delicate' })
 
-    // 5. Duplicate prose-only reviews and legacy APPROVE without findings fail the check run and withhold Ready / reviewed-sha / auto-merge.
+    // 5. Duplicate reviews without a classification are partial, and a legacy APPROVE without findings is no review. Neither is Ready.
     const proseConsolidation = await runEnforceCase({
       files: [
         { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
@@ -1537,11 +1538,9 @@ describe('structured post_review classification in observe mode', () => {
     if (proseConsolidation.res._tag === 'Ok')
       expect(proseConsolidation.res.value.shouldFail).toBe(true)
     expect(proseConsolidation.autoMergeGraphqlCalls).toBe(0)
-    expect(proseConsolidation.postedComments).toHaveLength(0)
-    expect(proseConsolidation.completedCheckRuns.at(-1)).toMatchObject({
-      conclusion: 'failure',
-      title: 'Not reviewed. The review stopped before it finished.',
-    })
+    expect(proseConsolidation.postedComments.map(resultOf)).toMatchObject([{ result: 'review', partial: true }])
+    expect(extractReviewedSha(proseConsolidation.postedComments[0]!)).toBeUndefined()
+    expect(proseConsolidation.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Please run the review again. A part of it is missing.' })
 
     // No verdict can borrow a classification from another verdict.
     const unclassified = { type: 'post_review' as const, prNumber: 29, event: 'COMMENT' as const, body: '', comments: [], findings: [], value: 82 }
@@ -1564,9 +1563,9 @@ describe('structured post_review classification in observe mode', () => {
         ],
       })
       expect(mixed.res).toMatchObject({ _tag: 'Ok', value: { shouldFail: true } })
-      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Not reviewed. The review stopped before it finished.' })
+      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Please run the review again. A part of it is missing.' })
       expect(mixed.autoMergeGraphqlCalls).toBe(0)
-      expect(mixed.postedComments).toHaveLength(0)
+      expect(mixed.postedComments.map(resultOf)).toMatchObject([{ result: 'review', partial: true }])
     }
 
     const legacyApproveNoFindings = await runEnforceCase({
@@ -1642,7 +1641,7 @@ describe('structured post_review classification in observe mode', () => {
       title: 'Not reviewed. The review stopped before it finished.',
     })
 
-    // 7. Primary review without classification fails before merging security pass (security pass cannot backfill classification).
+    // 7. A first review without classification is partial, and the security pass cannot fill that in.
     const missingPrimaryClass = await runEnforceCase({
       files: [
         { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -1683,11 +1682,9 @@ describe('structured post_review classification in observe mode', () => {
       expect(missingPrimaryClass.res.value.shouldFail).toBe(true)
     expect(missingPrimaryClass.jobCount).toBe(1)
     expect(missingPrimaryClass.autoMergeGraphqlCalls).toBe(0)
-    expect(missingPrimaryClass.postedComments).toHaveLength(0)
-    expect(missingPrimaryClass.completedCheckRuns.at(-1)).toMatchObject({
-      conclusion: 'failure',
-      title: 'Not reviewed. The review stopped before it finished.',
-    })
+    expect(missingPrimaryClass.postedComments.map(resultOf)).toMatchObject([{ result: 'review', partial: true }])
+    expect(extractReviewedSha(missingPrimaryClass.postedComments[0]!)).toBeUndefined()
+    expect(missingPrimaryClass.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Please run the review again. A part of it is missing.' })
 
     // 8. Patchless file with unknown binary status blocks relaxation and withholds Ready in enforce mode.
     const unknownBinaryEnforce = await runEnforceCase({

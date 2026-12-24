@@ -19,6 +19,7 @@ import { describeOwnCommands, describePlace } from './installed-copy.ts'
 import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
 import { describeOwnCopy } from './own-release.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { describeUnknownSettings, loadRepoPulldConfig } from './repo-policy.ts'
 import { alwaysHasShell } from './sandbox.ts'
 import { findServiceProblem, resolveDefaultPulldBin } from './service.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -114,7 +115,7 @@ export interface AppCreateResult {
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'skip'
 
 export interface DoctorCheck {
-  id: 'version' | 'node' | 'drivers' | 'sandbox' | 'service' | 'relay'
+  id: 'version' | 'node' | 'drivers' | 'sandbox' | 'service' | 'settings' | 'relay'
   label: string
   status: DoctorCheckStatus
   detail: string
@@ -1005,6 +1006,18 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       status: service.kind === 'project' || service.kind === 'gone' ? 'fail' : 'warn',
       detail: service.detail,
       remedy: service.remedy,
+    })
+  }
+
+  const settings = options.cwd ? await loadRepoPulldConfig(options.cwd) : undefined
+  const settingsProblem = settings?._tag === 'Err' ? settings.error.message : describeUnknownSettings(settings?.value.unknownSettings)
+  if (settingsProblem) {
+    checks.push({
+      id: 'settings',
+      label: 'Review settings',
+      status: 'warn',
+      detail: settingsProblem,
+      remedy: 'Correct .pulld.yaml. Every setting is in https://github.com/harlan-zw/pulld/blob/main/docs/guides/workflows.md',
     })
   }
 
