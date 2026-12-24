@@ -6,15 +6,18 @@ import { delimiter, dirname, join } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { startFakeRelay } from './fixtures/fake-relay.ts'
 
 /*
  * A person installs Pulldemon, sets up the background service, updates Pulldemon and restarts. The package
  * managers and systemd are real. It writes the real service of this user, so it runs only on a throwaway
- * machine. .github/workflows/sandbox-help.yml builds Pulldemon first.
+ * machine: .github/workflows/service.yml. A stand-in answers for the relay.
  */
-const enabled = process.env.PULLD_TEST_SANDBOX_HELP === 'throwaway-machine' && process.env.GITHUB_ACTIONS === 'true' && process.platform === 'linux'
+const enabled = process.env.PULLD_TEST_SERVICE === 'throwaway-machine' && process.env.GITHUB_ACTIONS === 'true' && process.platform === 'linux'
 const run = promisify(execFile)
-const unit = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'systemd/user/pulld-daemon.service')
+const settings = process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config')
+const unit = join(settings, 'systemd/user/pulld-daemon.service')
+const managers = process.env.PACKAGE_MANAGER === 'pnpm' ? ['pnpm@10', 'pnpm@11', 'pnpm@12'] : ['npm']
 const cleanups: (() => Promise<unknown>)[] = []
 
 afterEach(async () => {
@@ -40,10 +43,14 @@ async function packVersions(root: string, log: string) {
 }
 
 describe.runIf(enabled)('a background service after an update of Pulldemon', () => {
-  it.each(['npm', 'pnpm@10', 'pnpm@11', 'pnpm@12'])('starts the new version with %s', async (manager) => {
+  it.each(managers)('starts the new version with %s', async (manager) => {
     const root = await mkdtemp(join(tmpdir(), 'pulld-update-'))
     cleanups.push(() => rm(root, { recursive: true, force: true }))
     const log = join(root, 'started.log')
+    const relay = await startFakeRelay()
+    cleanups.push(async () => relay.close())
+    await mkdir(join(settings, 'pulld'), { recursive: true })
+    await writeFile(join(settings, 'pulld/daemon.env'), `PULLD_RELAY_URL=${relay.url}\nPULLD_DAEMON_TOKEN=made-up-token-0123456789-0123456789\nOPENAI_API_KEY=sk-made-up\n`, { mode: 0o600 })
     const [first, second] = await packVersions(root, log)
     const home = join(root, 'packages')
     await mkdir(join(home, 'bin'), { recursive: true })
@@ -71,7 +78,7 @@ describe.runIf(enabled)('a background service after an update of Pulldemon', () 
     if (pnpm)
       await run(process.execPath, [pnpm, 'store', 'prune'], { env })
     await writeFile(log, '')
-    expect((await pulldemon('service', 'restart')).text).toBe('Restarted: systemctl --user restart pulld-daemon.service\n')
+    expect((await pulldemon('service', 'restart')).text).toBe('Restarted: systemctl --user restart --no-block pulld-daemon.service\nThe service is running.\n')
     await vi.waitFor(async () => expect((await started()).at(-1)).toBe('1.0.2'), 20_000)
     expect((await pulldemon('service', 'status')).text).not.toContain('The background service starts')
 
