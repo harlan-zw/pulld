@@ -61,6 +61,7 @@ import {
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { requestControl } from './control.ts'
+import { findSecretHolder, hideStartSecrets, ignoreDebuggerSignal } from './daemon-start.ts'
 import { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { formatToolSignature } from './drivers/proposals.ts'
@@ -74,10 +75,11 @@ import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
-import { defaultLocalExec, formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
+import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
+import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
-import { findNextStep, formatNextStep, startScreen } from './next-step.ts'
+import { findNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
@@ -85,8 +87,10 @@ import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDesc
 import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
-import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
+import { createProgressPrinter } from './review-progress.ts'
+import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
+  explainOldServiceFile,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
@@ -139,6 +143,8 @@ export interface CliDeps {
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  /** The daemon stopped, and no job of it is left. */
+  onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
   now?: () => number
 }
@@ -203,9 +209,8 @@ function formatDaemonStatusCard(
       ? local.drivers.map((d) => {
           if (!d.ready)
             return `${d.id} (unavailable)`
-          if (d.cooldownRemainingSec > 0)
-            return `${d.id} (cooldown ${d.cooldownRemainingSec}s)`
-          return `${d.id} (ready)`
+          const limit = d.reviews === false ? ', not for reviews' : ''
+          return `${d.id} (${d.cooldownRemainingSec > 0 ? `cooldown ${d.cooldownRemainingSec}s` : 'ready'}${limit})`
         }).join(', ')
       : 'none'
     lines.push(`Providers: ${providers}`)
@@ -448,6 +453,8 @@ function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
     const detail = driver.detail ?? ''
     lines.push(`${driver.kind.padEnd(9)}  ${status.padEnd(7)}  ${detail}`)
   }
+  if (statuses.some(({ kind, ready }) => ready && alwaysHasShell(kind)))
+    lines.push('', 'The background service uses Codex for repairs, not for reviews.')
   return lines.join('\n')
 }
 
@@ -1028,8 +1035,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Review': {
+      const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY, columns: process.stderr.columns })
       const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
+        onNotice: line => stderr(`${line}\n`),
+        ...(progress ? { onProgress: progress.print } : {}),
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
@@ -1040,12 +1050,15 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(command.driver ? { driver: command.driver } : {}),
         ...(command.model ? { model: command.model } : {}),
         ...(command.unsafeNoSandbox ? { unsafeNoSandbox: true } : {}),
-        ...(command.json ? {} : { onStart: (line: string) => stderr(`${line}\n`) }),
         cwd,
         env,
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.exec ? { exec: deps.exec } : {}),
-      }), () => stderr('Stopping the review.\n'))
+      }), () => {
+        progress?.clear()
+        stderr('Stopping the review.\n')
+      })
+      progress?.clear()
       if (reviewRes._tag === 'Err' && stoppedBy) {
         stderr('Stopped.\n')
         return stopExitCode(stoppedBy)
@@ -1060,16 +1073,20 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const nextStep = reviewRes.value.status === 'no_changes' && reviewRes.value.prNumber === undefined && command.baseRef !== 'HEAD~1'
         ? await findNextStep({ exec: deps.exec ?? defaultLocalExec, cwd })
         : undefined
+      const { reading: _reading, ...result } = reviewRes.value
       if (command.json)
-        stdout(`${plainJson({ ...reviewRes.value, ...(nextStep ? { nextStep } : {}) })}\n`)
+        stdout(`${plainJson({ ...result, ...(nextStep ? { nextStep } : {}) })}\n`)
+      else if (nextStep)
+        // The next step names the new files itself, so the result does not.
+        stdout(`${formatLocalReviewTerminalOutput(result)}\n${formatNextStep(nextStep)}\n`)
       else
-        stdout(`${formatLocalReviewTerminalOutput(reviewRes.value, terminalWindow(env))}${nextStep ? `\n${formatNextStep(nextStep)}` : ''}`)
+        stdout(formatLocalReviewTerminalOutput(reviewRes.value, terminalWindow(env)))
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.
       if (stoppedBy)
         return stopExitCode(stoppedBy)
-      if (reviewRes.value.postError)
+      if (reviewRes.value.postError || reviewRes.value.keepsBlocker)
         return 1
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' || reviewRes.value.partial ? 1 : 0
     }
@@ -1215,7 +1232,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
       // The profile also drives the background service, which cannot use a login yet.
       const planLogin: AccessDecision = { _tag: 'Refused', reason: 'In its default sandbox, the background service cannot use a login. It needs an API key or a local model.' }
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin } })
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin, chatGptLogin: planLogin } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()
@@ -1356,8 +1373,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
-      if (sandboxRes._tag === 'Err')
-        return emitError(sandboxRes.error, command.json)
+      if (sandboxRes._tag === 'Err') {
+        const oldFile = await explainOldServiceFile({ env, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
+        return emitError(oldFile ? { _tag: 'Configuration', message: `The daemon did not start. ${oldFile}` } : sandboxRes.error, command.json)
+      }
 
       const sandboxBackend = sandboxRes.value
       const drivers = createDefaultDrivers({
@@ -1371,6 +1390,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')
         : sandboxBackend
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
+      const holder = sandboxBackend === 'none' && outerSandbox && (deps.platform ?? process.platform) === 'linux' ? findSecretHolder(token) : undefined
+      if (holder)
+        stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --secrets-file, as docs/guides/sandbox.md shows.\n`)
 
       const daemonStateDir = resolveDefaultStateDir(env)
       const controlSocketPath = command.noControlSocket
@@ -1422,6 +1444,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         process.on('SIGINT', onSigInt)
         process.on('SIGTERM', onSigTerm)
       })
+      if (daemon.activeJobIds().length === 0)
+        deps.onDaemonStopped?.()
       return 0
     }
 
@@ -2071,9 +2095,52 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   }
 }
 
-export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+function currentFolder(): string | undefined {
   try {
-    process.exitCode = await runCli(argv)
+    return process.cwd()
+  }
+  catch {
+    // The folder was removed. The command itself reports that.
+    return undefined
+  }
+}
+
+const RELAY_CLOSE_WAIT_MS = 2000
+
+export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  // First, so that everything below uses the machine's own programs.
+  const onlyInProject = keepMachineFolders(process.env, currentFolder())
+  ignoreDebuggerSignal()
+  const command = argv[0] ?? ''
+  const explainPrograms = () => {
+    if (onlyInProject.length > 0)
+      process.stderr.write(`${explainProjectPrograms(onlyInProject)}\n`)
+  }
+  // These commands look for every program. A review says it only when it has no result to show.
+  if (['doctor', 'init', 'start'].includes(command))
+    explainPrograms()
+  let answered = false
+  try {
+    const start = command === 'start' ? hideStartSecrets(argv) : ok({ args: [...argv], env: process.env })
+    if (start._tag === 'Err')
+      throw new Error(start.error.message)
+    if (command === 'review') {
+      const notice = await explainNpxOnOtherBranch(process.env, currentFolder())
+      if (notice)
+        process.stderr.write(`${notice}\n`)
+    }
+    process.exitCode = await runCli(start.value.args, {
+      env: start.value.env,
+      stdout: (text) => {
+        answered = true
+        process.stdout.write(text)
+      },
+      // A relay that is gone, or that never answers the close, keeps the connection open, and with it this process.
+      // The WebSocket of Node.js cannot drop it. The timer does not hold a process that ends by itself.
+      onDaemonStopped: () => void setTimeout(() => process.exit(), RELAY_CLOSE_WAIT_MS).unref(),
+    })
+    if (command === 'review' && process.exitCode === 1 && !answered)
+      explainPrograms()
     await endByStopSignal(process.exitCode)
   }
   catch (error: unknown) {

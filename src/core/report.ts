@@ -2,7 +2,9 @@ import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { ReviewReport } from './render.ts'
 import type { StoredProblem } from './result.ts'
 import type { OpenFinding } from './settle.ts'
+import { LEFT_OUT_SENTENCE } from '../drivers/claude-code-review.ts'
 import { indexDiffLines } from '../finding-scope.ts'
+import { isResultUnconfirmed } from '../partial-review.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { splitDiffFiles } from '../review-diff.ts'
 import { isListedFollowUpFinding } from '../review-format.ts'
@@ -22,7 +24,10 @@ export interface FinishedReview {
   diffText: string
   built?: readonly string[]
   partial?: ReviewReport['partial']
-  lostAnswer?: string
+  /** Why the answer of the reviewer is not whole. One entry for each reason. */
+  lostAnswer?: readonly string[]
+  leftOut?: string
+  notCleared?: boolean
   linesOnly?: boolean
   checks?: ReviewReport['checks']
   /** The title of the pull request. A person has read it already. */
@@ -42,9 +47,11 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
   const doubt = doubtAbout(review, open.some(isBlockingFinding))
-  const said = review.body.trim()
+  const isUnconfirmed = isResultUnconfirmed(input.lostAnswer)
+  const leftOutSmaller = review.body.trim() === LEFT_OUT_SENTENCE
+  const said = leftOutSmaller ? '' : review.body.trim()
   const listsNothing = !open.some(finding => isBlockingFinding(finding) || serious(finding))
-  const words = SAYS_OTHERWISE.test(said) || (listsNothing && NAMES_RESULT.test(said) && !IS_CLEAN.test(said)) ? said : undefined
+  const words = (isUnconfirmed && said !== '') || SAYS_OTHERWISE.test(said) || (listsNothing && NAMES_RESULT.test(said) && !IS_CLEAN.test(said)) ? said : undefined
   const change = said && !words && !NAMES_RESULT.test(said) && !repeatsTitle(said, input.title ?? '') ? said : undefined
   const read = fileToRead(diffText)
   return {
@@ -63,7 +70,14 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.built?.length ? { built: input.built } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
-    ...(input.lostAnswer ? { lostAnswer: input.lostAnswer } : {}),
+    ...(input.lostAnswer?.length
+      ? isUnconfirmed
+        ? { unconfirmed: input.lostAnswer[0]! }
+        : { lostAnswer: input.lostAnswer.join(' ') }
+      : {}),
+    ...(leftOutSmaller ? { leftOutSmaller } : {}),
+    ...(input.leftOut ? { leftOut: input.leftOut } : {}),
+    ...(input.notCleared ? { notCleared: true } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),

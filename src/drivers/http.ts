@@ -2,7 +2,7 @@ import type { DaemonDriverStatus, SafeOutputType } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { randomUUID } from 'node:crypto'
-import { redactSecrets, scrubProposal } from '../scrubber.ts'
+import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt } from './proposals.ts'
@@ -151,13 +151,12 @@ function collectHttpSecretVariants(apiKey: string | undefined, baseUrl?: string)
   return [...variants].sort((a, b) => b.length - a.length)
 }
 
+function hideVariants(text: string, secretVariants: readonly string[]): string {
+  return secretVariants.reduce((out, variant) => variant ? out.replaceAll(variant, '[REDACTED_SECRET]') : out, text)
+}
+
 function redactHttpText(text: string, secretVariants: readonly string[]): string {
-  let out = redactSecrets(text, secretVariants.length > 0 ? { privateDetails: secretVariants } : {})
-  for (const variant of secretVariants) {
-    if (variant.length > 0 && out.includes(variant))
-      out = out.split(variant).join('[REDACTED_SECRET]')
-  }
-  return out
+  return hideVariants(redactSecrets(text, secretVariants.length > 0 ? { privateDetails: secretVariants } : {}), secretVariants)
 }
 
 function truncateSummary(text: string, secretVariants: readonly string[]): string {
@@ -375,7 +374,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         if (ctx.signal.aborted)
           return err<TaskFailure>({ _tag: 'Permanent', message: 'HTTP turn was cancelled.' })
         if (timeoutSignal.aborted)
-          return err<TaskFailure>({ _tag: 'Transient', message: 'HTTP turn timed out.' })
+          return err<TaskFailure>({ _tag: 'Transient', outOfTime: true, message: 'HTTP turn timed out.' })
         const message = error instanceof Error ? error.message : String(error)
         return err<TaskFailure>({ _tag: 'Transient', message: `HTTP provider request failed: ${redactHttpText(message, secretVariants)}` })
       })
@@ -410,7 +409,8 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     const messageObj = isPlainObject(firstChoice.message) ? firstChoice.message : null
     const rawFinalText = (messageObj ? extractMessageContent(messageObj) : '').trim()
-    const finalText = redactHttpText(rawFinalText, secretVariants)
+    // Only the key of this driver goes here. The daemon and the local review clean each text of the review later.
+    const finalText = hideVariants(rawFinalText, secretVariants)
 
     if (finalText.length > 0) {
       ctx.onEvent({
@@ -422,10 +422,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     rememberSession(sessionId, [...messages, { role: 'assistant', content: finalText }])
 
-    const extractedProposals = await extractDriverTurnProposals(ctx, finalText)
-    const proposals = secretVariants.length > 0
-      ? extractedProposals.map(proposal => scrubProposal(proposal, { privateDetails: secretVariants }))
-      : extractedProposals
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
       sessionId,

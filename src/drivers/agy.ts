@@ -604,7 +604,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       return wrongAgent
     if (outcome._tag === 'Stopped') {
       return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'Antigravity turn timed out.' })
+        ? err({ _tag: 'Transient', outOfTime: true, message: 'Antigravity turn timed out.' })
         : err({ _tag: 'Permanent', message: 'Antigravity turn was cancelled.' })
     }
 

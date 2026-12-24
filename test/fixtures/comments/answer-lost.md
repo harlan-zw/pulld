@@ -1,4 +1,4 @@
-🟡 **Please run the review again. Part of its answer was lost.**
+🟡 **Please run the review again. A part of it is missing.**
 
 One finding could not be read: "The key is printed in the log".
 

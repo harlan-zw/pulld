@@ -70,6 +70,9 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'one-problem': [{ ...heading, problems: [deploy] }],
   'own-account': [{ ...heading, problems: [deploy] }, { runUrl: undefined }, { labelFirst: true }],
   'answer-lost': [{ ...gate, lostAnswer: 'One finding could not be read: "The key is printed in the log".' }],
+  'out-of-time': [{ ...gate, checks: { state: 'passed' }, notCleared: true, lostAnswer: 'The security review did not finish. Time ran out.', earlier: [old(key, 'not checked')] }],
+  'unconfirmed': [{ ...gate, unconfirmed: 'Claude finished, but we could not confirm the result. This was Claude Code 2.1.400.', words: 'I read every file.' }],
+  'smaller-left-out': [{ ...gate, checks: { state: 'passed' }, leftOutSmaller: true }],
   'several': [{ ...app, problems: [key], notes }, { agent: 'Codex', runUrl: run(49583191747) }],
   'three-problems': [{ ...app, problems: [
     key,
@@ -118,6 +121,8 @@ export const terminalStates: Record<string, TerminalReview> = {
   'check-failed': { report: { ...gate, checks: { state: 'failed', name: 'check / test', url: `${run(50933044036)}/job/1` } }, target: { kind: 'pull request', number: 214 } },
   'checks-running': { report: { ...gate, checks: { state: 'running' } }, target: { kind: 'pull request', number: 214 } },
   'answer-lost': { report: { ...edits, lostAnswer: 'One finding could not be read: "The key is printed in the log".', problems: [key] }, target: { kind: 'branch', base: 'main' } },
+  'new-files': { report: { ...edits, leftOutSmaller: true, leftOut: 'Not reviewed: 2 new files. Run git add to include them.' }, target: { kind: 'edits' }, ownReview: true },
+  'unconfirmed': { report: { ...edits, unconfirmed: 'Claude finished, but we could not confirm the result. This was Claude Code 2.1.400.', words: 'I read every file and found nothing else.' }, target: { kind: 'branch', base: 'main' }, updateHint: 'To update Pulldemon, run: npm install -g pulldemon@latest' },
   'clean-branch': { report: { ...edits, files: 4, headSha: gate.headSha }, target: { kind: 'branch', base: 'main' } },
   'look': { report: release, target: { kind: 'pull request', number: 267 } },
   'three-problems': { report: { ...app, problems: [key, rows, { summary: 'Two exports can write the same file', proof: 'Both use one fixed name.', severity: 'high', confidence: 90 }] }, target: { kind: 'pull request', number: 175 }, posted: { url: 'https://github.com/harlan-zw/pulld/pull/175#issuecomment-1', updated: true } },

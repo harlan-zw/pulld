@@ -9,6 +9,10 @@ export interface TerminalReview {
   target: { kind: 'edits' } | { kind: 'branch', base: string } | { kind: 'pull request', number: number }
   /** A code file changed, and no test file did. */
   noTest?: boolean
+  /** How to get a version that knows the last words of the reviewer. A command after "run:" gets a line of its own. */
+  updateHint?: string
+  /** The agent ran its own review command, not our prompt. */
+  ownReview?: boolean
   posted?: { url: string, updated: boolean }
   /** The words of a key holder. */
   footer?: string
@@ -74,7 +78,7 @@ function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, widt
   ].join('\n')
 }
 
-export function renderTerminalReview({ report, target, noTest, posted, footer, color, width: columns = MAX_WIDTH }: TerminalReview): string {
+export function renderTerminalReview({ report, target, noTest, updateHint, ownReview, posted, footer, color, width: columns = MAX_WIDTH }: TerminalReview): string {
   const width = Math.max(30, Math.min(columns, MAX_WIDTH))
   const wrap = wrapAt(width)
   const outcome = reviewOutcome(report)
@@ -92,13 +96,15 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     'pull request': () => pullRequest ? ` in pull request #${target.number}${commit}` : '',
   }[target.kind]()
 
+  const [update, command] = updateHint?.split(/(?<=run:) /) ?? []
   const text = plainText([
+    report.leftOut && wrap(report.leftOut),
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
-    report.lostAnswer && wrap(describeLostAnswer(report)),
+    (report.lostAnswer || report.unconfirmed) && [wrap(describeLostAnswer(report)), ...updateHint ? [wrap(update!), ...command ? [`  ${command}`] : []] : []].join('\n'),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     report.words && wrap(`The reviewer wrote: ${sentence(report.words)}`),
     ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
-    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.lostAnswer && !report.doubt && !report.words && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
+    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.lostAnswer && !report.unconfirmed && !report.doubt && !report.words && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
     report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
     report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
@@ -106,6 +112,7 @@ export function renderTerminalReview({ report, target, noTest, posted, footer, c
     [
       noTest && 'You changed code but no test file.',
       wrap(describeCoverage(report, where)),
+      ownReview && wrap('Reviewed with Claude Code\'s own /code-review.'),
       outcome === 'problems' && `Next: fix ${report.problems.length === 1 ? 'it' : 'them'}, then review again:\n  ${again}`,
       posted && `${posted.updated ? 'Your comment on GitHub is up to date' : 'Posted to GitHub'}:\n  ${posted.url}`,
     ].filter(Boolean).join('\n'),

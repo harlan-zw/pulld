@@ -206,8 +206,10 @@ describe('the diff of review --pr', () => {
   })
 
   it('shows no part of a private key when the limit cuts it', async () => {
-    const { patch } = await reviewPullRequest({ 'notes.txt': `+start\n+-----BEGIN PRIVATE KEY-----\n${'+MIIEvAIBADANBgkqhkiG9w0BAQ\n'.repeat(20_000)}+-----END PRIVATE KEY-----\n` })
+    const { patch } = await reviewPullRequest({ 'notes.txt': `+start\n${'+text\n'.repeat(87_000)}+-----BEGIN PRIVATE KEY-----\n${'+MIIEvAIBADANBgkqhkiG9w0BAQ\n'.repeat(400)}+-----END PRIVATE KEY-----\n` })
     expect(patch).toContain('+start')
+    expect(patch).toContain('[REDACTED_PRIVATE_KEY]')
     expect(patch).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQ')
+    expect(patch).not.toContain('END PRIVATE KEY')
   })
 })
