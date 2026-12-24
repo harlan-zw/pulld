@@ -123,10 +123,12 @@ describe.runIf(enabled)(`the background service with ${manager}`, () => {
     await waitForEvent('job.claimed')
     expect((await run('pulldemon service uninstall')).text).toContain('A job is still running. The service finishes it first')
     expect((await run('systemctl --user show pulld-daemon.service -p KillMode -p TimeoutStopUSec')).text).toBe('TimeoutStopUSec=10min 30s\nKillMode=mixed\n')
+    // The person changes their mind at once.
+    const beforeInstall = relay.connections()
+    expect(await run('pulldemon service install')).toMatchObject({ code: 0, text: expect.stringContaining('A job is still running. The service finishes it first') })
     await waitForEvent('job.completed')
     expect(lastEvent('job.completed')).toMatchObject({ status: 'succeeded' })
-    await vi.waitFor(() => expect(readRunningVersion()).toBeUndefined(), 10_000)
-    expect((await run('pulldemon service install')).code).toBe(0)
+    await relay.waitForConnection(beforeInstall)
 
     // A relay that is gone must not hold the service.
     relay.onClose = 'stay silent'

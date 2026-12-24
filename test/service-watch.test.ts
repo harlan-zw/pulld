@@ -64,12 +64,12 @@ describe('a service command says what became of the service', () => {
   })
 
   it('a job is still running', async () => {
-    for (const args of [['install', '--force'], ['restart'], ['uninstall']]) {
+    for (const args of [['install'], ['install', '--force'], ['restart'], ['uninstall']]) {
       const { code, stdout, calls } = await run(args, [[10, 'active'], [10, 'deactivating']])
       expect(code).toBe(0)
       expect(stdout).toContain('A job is still running. The service finishes it first, for 10 minutes at the longest.')
       // systemctl waits for the job, and our own limit for a command is shorter.
-      expect(calls.filter(call => / (?:restart|disable) .*pulld-daemon/.test(call)).every(call => call.includes(' --no-block '))).toBe(true)
+      expect(calls.filter(call => / (?:enable|restart|disable) .*pulld-daemon/.test(call)).every(call => call.includes(' --no-block '))).toBe(true)
       // After a reload without the file, systemd would end the job by its own shorter limit.
       if (args[0] === 'uninstall')
         expect(calls).not.toContain('systemctl --user daemon-reload')

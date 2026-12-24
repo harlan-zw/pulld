@@ -1078,11 +1078,11 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     plannedFiles.push({ path: paths.systemdServicePath, mode: 0o644, content: unitRes.value })
     commandsToRun.push(
       { command: 'systemctl', args: ['--user', 'daemon-reload'] },
-      { command: 'systemctl', args: ['--user', 'enable', '--now', SERVICE_SYSTEMD_UNIT] },
+      // Do not block: systemctl waits for a job that runs, for longer than we wait for a command.
+      { command: 'systemctl', args: ['--user', 'enable', '--now', '--no-block', SERVICE_SYSTEMD_UNIT] },
     )
     if (force) {
       commandsToRun.push(
-        // Do not block: systemctl waits for a job that runs, for longer than we wait for a command.
         { command: 'systemctl', args: ['--user', 'restart', '--no-block', SERVICE_SYSTEMD_UNIT] },
       )
     }
