@@ -649,7 +649,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     if (!loaded.value) {
       return err({
         _tag: 'Authorization',
-        message: `Snapshot is end-to-end encrypted, but no daemon E2EE key was found at "${keyPath}". Run "pulld login" or configure e2eeKeyPath.`,
+        message: `Snapshot is end-to-end encrypted, but no daemon E2EE key was found at "${keyPath}". Run "npx pulldemon login" or configure e2eeKeyPath.`,
       })
     }
     registerDaemonPrivateDetail(loaded.value.privateKey)
@@ -1574,7 +1574,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }))
     if (!isNew)
       return
-    log('All ready providers reached their usage limit. To start before the time below, run "pulld resume all".')
+    log('All ready providers reached their usage limit. To start before the time below, run "npx pulldemon resume all".')
     logPauses()
     watchLimitPause()
     publishLanePauseState()

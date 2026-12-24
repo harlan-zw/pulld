@@ -1,3 +1,4 @@
+import type { OwnCommands } from './installed-copy.ts'
 import type { ServiceExecFn, ServiceFs } from './service.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { randomBytes } from 'node:crypto'
@@ -419,7 +420,7 @@ export async function deploySelfHostedRelay(
   })
 }
 
-export function formatRelayDeployTextOutput(result: RelayDeployResult): string {
+export function formatRelayDeployTextOutput(result: RelayDeployResult, commands: OwnCommands): string {
   const lines: string[] = [
     result.action === 'dry_run'
       ? `Dry run for self-hosted relay "${result.workerName}" (no secrets generated, no changes applied)`
@@ -446,8 +447,8 @@ export function formatRelayDeployTextOutput(result: RelayDeployResult): string {
   if (result.action === 'deployed' && result.relayUrl) {
     lines.push('')
     lines.push('Next steps:')
-    lines.push(`  pulld init --relay ${result.relayUrl}`)
-    lines.push(`  pulld service install --relay ${result.relayUrl} --dry-run`)
+    lines.push(`  ${commands.pulldemon} init --relay ${result.relayUrl}`)
+    lines.push(...commands.installService(` --relay ${result.relayUrl} --dry-run`).map(line => `  ${line}`))
   }
   return `${lines.join('\n')}\n`
 }
