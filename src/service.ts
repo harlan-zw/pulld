@@ -1076,6 +1076,13 @@ export async function findServiceProblem(options: ServiceCommonOptions & { cwd?:
   return problems.find(({ kind }) => kind === 'project' || kind === 'gone') ?? problems[0]
 }
 
+/** The command that installs this service again. Nothing when our service did not start this process. */
+export async function findReinstallCommand(options: ServiceCommonOptions = {}): Promise<string | undefined> {
+  const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
+  const paths = resolveDefaultPaths(env, options.homeDir)
+  return await isServiceProcess(platform, env, paths, fs) ? installCommand(await readInstalledChoices(platform, paths, fs)) : undefined
+}
+
 /**
  * Says what to do when an older version wrote our service file with PrivateTmp=yes. No sandbox can start in such a
  * service. The next step replaces the file, so this looks only at a file that we wrote.

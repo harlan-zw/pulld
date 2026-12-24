@@ -78,7 +78,7 @@ import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { describeOwnCommands, describePlace } from './installed-copy.ts'
 import { describePause } from './lane-pauses.ts'
-import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
+import { createLocalReviewDrivers, explainSandboxToDaemon, ownEditsAccess } from './local-readiness.ts'
 import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
@@ -93,11 +93,13 @@ import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } f
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createProgressPrinter } from './review-progress.ts'
+import { explainMissingSandbox } from './sandbox-help.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   checkServiceCopy,
   describeOutcome,
   explainOldServiceFile,
+  findReinstallCommand,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
@@ -147,6 +149,7 @@ export interface CliDeps {
   platform?: NodeJS.Platform
   checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
   probeSandbox?: (command: string, args: string[]) => boolean
+  explainSandbox?: typeof explainMissingSandbox
   openUrl?: (url: string) => void
   onAppCreateReady?: (info: AppCreateReadyInfo) => void
   onLoginReady?: (info: PulldLoginReadyInfo) => void
@@ -1418,8 +1421,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           : profile.driverOrder
       ).filter(kind => kind !== 'http')
 
-      const sandboxRes = detectSandboxBackend({
-        requested: requestedSandbox,
+      const detectSandbox = (requested: SandboxBackend | 'auto') => detectSandboxBackend({
+        requested,
         ...(deps.platform ? { platform: deps.platform } : {}),
         ...(deps.probeSandbox ? { probeExec: deps.probeSandbox } : {}),
         unsafeNoSandbox,
@@ -1427,9 +1430,18 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
+      const requestedRes = detectSandbox(requestedSandbox)
+      const system = deps.platform ?? process.platform
+      // Doctor runs in a terminal, and a service can fail for another reason, so find out right here.
+      const problem = requestedRes._tag === 'Err' && system === 'linux' && ['auto', 'bwrap'].includes(requestedSandbox)
+        ? (deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH)
+        : undefined
+      // Our service file names Bubblewrap. Only in a container can the setting of its owner take that back.
+      const sandboxRes = problem?.inContainer && outerSandbox ? detectSandbox('auto') : requestedRes
       if (sandboxRes._tag === 'Err') {
         const oldFile = await explainOldServiceFile(serviceDeps)
-        return emitError(oldFile ? { _tag: 'Configuration', message: `The daemon did not start. ${oldFile}` } : sandboxRes.error, command.json)
+        const cause = oldFile ?? (problem && explainSandboxToDaemon(problem, await findReinstallCommand(serviceDeps)))
+        return emitError(cause ? { _tag: 'Configuration', message: `The daemon did not start. ${cause}` } : sandboxRes.error, command.json)
       }
 
       const sandboxBackend = sandboxRes.value
