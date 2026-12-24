@@ -35,6 +35,8 @@ export interface ReviewReport {
   doubt?: string
   /** Text by outside people that the reviewer did not get. */
   textLeftOut?: string
+  /** Why this review ran, although the author asked for none. */
+  skipRefused?: string
   /** Why a person should look, when nobody has the diff. */
   caution?: string
   /** The caution is about the notes, so the first line points there. */
@@ -552,7 +554,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       describeFailedCheck(report.checks),
       report.checks?.optional?.length && `${describeOptionalChecks(report.checks)}${OPTIONAL_CHECKS_SPOT}`,
       report.autoMerge && 'Auto-merge is on. GitHub merges this when every required check passes.',
-      [change && `**This change:** ${change}`, coverage, report.textLeftOut && sentence(report.textLeftOut)].filter(Boolean).join('  \n'),
+      [change && `**This change:** ${change}`, coverage, report.skipRefused, report.textLeftOut && sentence(report.textLeftOut)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [
         `<details><summary>${listed.length > 0 ? plural(listed.length, 'optional note') : 'Earlier notes'}</summary>`,
         noteLines.join('\n'),
@@ -577,7 +579,9 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
 }
 
 export interface NotReviewed {
-  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'failed'
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'declined' | 'failed'
+  /** Why the author wants no review, in their own words. */
+  reason?: string
   /** What went wrong, in one sentence. */
   cause?: string
   /** What a person must change first, in whole sentences. A new run alone would end the same way. */
@@ -623,7 +627,7 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
   const effect = [
     input.effect ?? (input.blocks
       ? `The review check fails until a review finishes.${found && ` The last review found ${found} to fix.`}`
-      : `This review will not block your merge${found && `, but the last one found ${found} to fix`}.`),
+      : `This${state === 'declined' ? '' : ' review'} will not block your merge${found && `, but the last one found ${found} to fix`}.`),
     input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
   ].filter(Boolean).join(' ')
   const lines = {
@@ -646,6 +650,11 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
       `${forCommit}${again('run it again')} after the reset.`,
     ],
     skipped: ['Not reviewed. Nobody needs this review any more.', [input.cause && sentence(input.cause), effect].filter(Boolean).join(' ')],
+    declined: [
+      'Not reviewed. The author asked for no review.',
+      [`Nobody reviewed ${commit || 'this commit'}.`, input.reason && `The author wrote: "${sentence(input.reason)}"`, effect].filter(Boolean).join(' '),
+      `To get a review, remove the \`[skip review]\` line from the description${runUrl ? ` and [run it again](${runUrl})` : ''}.`,
+    ],
     failed: input.remedy
       ? [
           'Not reviewed. The review could not start.',

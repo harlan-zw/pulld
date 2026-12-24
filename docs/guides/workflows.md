@@ -142,6 +142,7 @@ Supported `.pulld.yaml` fields:
 | `protectedPaths` | Glob patterns that block agent patch proposals. |
 | `optionalChecks` | Exact names of checks that you do not wait for, such as a preview. See [Checks that do not count](#checks-that-do-not-count). |
 | `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
+| `allowSkipReview` | Set `false` to review every pull request, also when its author writes [`[skip review]`](../review-a-pull-request.md#skip-the-review-of-one-pull-request). In a subfolder, `false` counts for the files in it. Defaults to `true`. |
 | `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
 
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.

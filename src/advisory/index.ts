@@ -15,6 +15,7 @@ import { detectRevertTarget } from '../finding-scope.ts'
 import { parseGitHubCommand } from '../github-commands.ts'
 import { detectCheckedControls } from '../interactive-controls.ts'
 import { applyMergedPrOutcome, DEFAULT_CIRCUIT_BREAKER_POLICY, evaluateOutcomeCircuitBreaker } from '../outcomes.ts'
+import { readSkipLine } from '../skip-review.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 
 export { applyMergedPrOutcome, DEFAULT_CIRCUIT_BREAKER_POLICY, evaluateOutcomeCircuitBreaker }
@@ -192,6 +193,8 @@ export type ClassifiedWebhookEvent
       actor?: string
       /** The pull request as GitHub sent it. Set when a push or a new pull request starts the review. */
       authored?: Authored
+      /** The author took the `[skip review]` line away. */
+      wantsReviewAgain?: true
       installationId?: number
     }
     | {
@@ -413,7 +416,8 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
         }
       }
 
-      if (!['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(action))
+      const wantsReviewAgain = action === 'edited' && readSkipLine(asObj(asObj(payload.changes)?.body)?.from) !== undefined && readSkipLine(pr.body) === undefined
+      if (!wantsReviewAgain && !['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(action))
         return { _tag: 'Ignore', reason: `Ignored pull_request action "${action}".` }
 
       if (pr.draft === true)
@@ -448,9 +452,10 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
         isFork: forkTrust.isFork,
         trustTier: forkTrust.trustTier,
         allowedOutputs: forkTrust.allowedOutputs,
-        fullReview: action === 'opened' || action === 'reopened' || action === 'ready_for_review',
+        fullReview: action !== 'synchronize',
         ...(actor !== undefined ? { actor } : {}),
         authored: authored(pr),
+        ...(wantsReviewAgain ? { wantsReviewAgain } : {}),
       }
     }
 

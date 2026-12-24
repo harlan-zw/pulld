@@ -77,6 +77,8 @@ export interface RepoPulldConfig {
   breakGlassLabels?: string[]
   /** When true, carries forward human approval / auto-merge across `same_intent` follow-up pushes. */
   reuseApprovalOnSameIntent?: boolean
+  /** False takes away the `[skip review]` line, so every pull request gets a review. */
+  allowSkipReview?: boolean
   /** Authors outside the repository whose text may reach the agent. Only the root file sets this. Nobody by default. */
   outsideAuthors?: OutsideAuthors
   /** Exact names of checks that a person does not wait for. Only the root file sets this, because checks belong to the whole commit. */
@@ -372,6 +374,9 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     reuseApprovalOnSameIntent = raw.reuseApprovalOnSameIntent
   }
 
+  if (raw.allowSkipReview !== undefined && typeof raw.allowSkipReview !== 'boolean')
+    return err(configError('allowSkipReview must be a boolean.'))
+
   const outsideAuthors = parseOutsideAuthors(raw.outsideAuthors)
   if (raw.outsideAuthors !== undefined && outsideAuthors === undefined)
     return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins. An app account ends with [bot].'))
@@ -411,6 +416,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(nested !== undefined ? { nested } : {}),
     ...(breakGlassLabels !== undefined ? { breakGlassLabels } : {}),
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
+    ...(raw.allowSkipReview !== undefined ? { allowSkipReview: raw.allowSkipReview } : {}),
     ...(outsideAuthors !== undefined ? { outsideAuthors } : {}),
     ...(optionalChecks !== undefined ? { optionalChecks } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
@@ -654,6 +660,7 @@ export function mergeNestedRepoPulldConfig(
     ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
     ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
     ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
+    ...(inherit && parent.allowSkipReview === false ? { allowSkipReview: false } : {}),
     sourcePolicyFiles: sources,
   }
 }
@@ -772,6 +779,7 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
       ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
       ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
+      ...(next.allowSkipReview === false ? { allowSkipReview: false } : {}),
       sourcePolicyFiles: [...new Set([...(acc.sourcePolicyFiles ?? []), ...(next.sourcePolicyFiles ?? [])])],
     }
   }

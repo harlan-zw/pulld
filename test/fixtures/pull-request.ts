@@ -63,10 +63,20 @@ export interface Scenario {
   claim?: { checksEarlier?: true, asksEarlier?: true }
   /** The agent also asks for auto-merge, and the policy and the label allow it. */
   wantsAutoMerge?: boolean
+  /** The description as it is on GitHub now. */
+  description?: string
+  /** The description when the event started, if somebody changed it since. */
+  descriptionBefore?: string
+  /** Who opened the pull request, and what GitHub says about them. `appOwner` is for an App. */
+  author?: { login: string, type: string, association?: string, permission?: string, appOwner?: { login: string, type: string } }
+  /** How a person asks for a review. Without it, a push starts the run. */
+  askedBy?: 'command' | 'label' | 'button'
+  /** The patch of the one file. */
+  patch?: string
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b' }: Scenario) {
   const hasCi = largeDiff !== undefined || checks !== undefined
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
@@ -84,18 +94,21 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     checkText: '',
     labels: new Set([...(earlier?.blocks ? ['pulld:blocked'] : label ? [label] : []), ...(wantsAutoMerge ? ['pulld:auto-merge'] : [])]),
     autoMerge: autoMergeBy !== undefined,
+    newComments: 0,
   }
   let jobId = ''
   let job: JobSpec | undefined
   let started = 0
   let readsPartialReview = true
   const repository = { full_name: 'acme/app' }
-  const pull = (): JsonObject => ({
+  const pull = (body = description): JsonObject => ({
     number: 7,
+    ...(body === undefined ? {} : { body }),
     state: 'open',
     draft: false,
     node_id: 'PR_7',
-    user: { login: 'dev', type: 'User' },
+    user: { login: opener.login, type: opener.type },
+    ...(opener.association ? { author_association: opener.association } : {}),
     labels: [...seen.labels].map(name => ({ name })),
     head: { sha: HEAD, ref: 'change', repo: { full_name: 'acme/app' } },
     base: { sha: baseSha, ref: 'main', repo: { full_name: 'acme/app' } },
@@ -114,9 +127,13 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     baseRef: 'main',
     workspaceDir,
     // A person who asks again gets a new review of a commit that already has one.
-    ...(earlier?.commit === HEAD
-      ? { eventName: 'check_run', eventPayload: { action: 'rerequested', check_run: { name: 'pulld / review', head_sha: HEAD, pull_requests: [pull()] }, repository } }
-      : { eventName: 'pull_request', eventPayload: { action: 'synchronize', number: 7, pull_request: pull(), repository } }),
+    ...(askedBy === 'command'
+      ? { eventName: 'issue_comment', eventPayload: { action: 'created', issue: { ...pull(), pull_request: {} }, comment: { id: 3, body: '@pulld review', user: { login: 'lead', type: 'User' }, author_association: 'MEMBER' }, sender: { login: 'lead', type: 'User' }, repository } }
+      : askedBy === 'label'
+        ? { eventName: 'pull_request', eventPayload: { action: 'labeled', label: { name: 'pulld:review' }, number: 7, pull_request: pull(), repository } }
+        : askedBy === 'button' || (earlier?.commit === HEAD && description === undefined)
+          ? { eventName: 'check_run', eventPayload: { action: 'rerequested', check_run: { name: 'pulld / review', head_sha: HEAD, pull_requests: [pull()] }, repository } }
+          : { eventName: 'pull_request', eventPayload: { action: 'synchronize', number: 7, pull_request: pull(descriptionBefore), repository } }),
     relayToken: 'static-client-token',
     skipSnapshot: largeDiff === undefined,
     reportReview: true,
@@ -172,12 +189,18 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         const runs = checks ?? [{ name: 'test', status: 'completed', conclusion: 'success' }]
         return Response.json({ total_count: runs.length, check_runs: runs.map((run, index) => ({ id: 8 + index, ...run, app: { id: 15368, slug: 'github-actions' } })) })
       }
+      if (path === `/collaborators/${opener.login}/permission` && opener.permission)
+        return Response.json({ permission: opener.permission })
+      if (path === `/apps/${opener.login.replace('[bot]', '')}` && opener.appOwner)
+        return Response.json({ owner: opener.appOwner })
       if (path === '/pulls/7')
         return Response.json(pull())
       if (path === '/pulls/7/files')
-        return Response.json([{ filename: file, status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' }])
+        return Response.json([{ filename: file, status: 'modified', additions: 1, deletions: 1, patch }])
       if ((path === '/issues/7/comments' && method === 'POST') || (path === '/issues/comments/91' && method === 'PATCH'))
         seen.comment = body.body
+      if (path === '/issues/7/comments' && method === 'POST')
+        seen.newComments++
       if (path === '/issues/7/comments' && method === 'GET' && commentsFail)
         return Response.json({}, { status: 403 })
       if (path === '/issues/7/comments' && method === 'GET')
@@ -217,5 +240,5 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   if (result._tag === 'Err')
     throw new Error(result.error.message)
   const value: ActionRunResult = result.value
-  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, readsPartialReview }
+  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, job, readsPartialReview }
 }

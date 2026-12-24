@@ -12,9 +12,8 @@ export type ParsedGitHubCommand
     | { _tag: 'Unknown', text: string }
     | { _tag: 'Command', command: GitHubCommand }
 
-/** Commands must occupy a line. Quoted prose and Markdown examples carry no authority. */
-export function parseGitHubCommand(body: string, handle: string): ParsedGitHubCommand {
-  const mention = `@${handle.replace(/^@/, '').toLowerCase()}`
+/** The lines that a person wrote as their own words. Quoted prose, Markdown examples and hidden comments carry no authority. */
+export function* instructionLines(body: string): Generator<string> {
   let fence: string | null = null
   let htmlComment = false
   for (const line of body.replace(/\r\n/g, '\n').split('\n')) {
@@ -38,8 +37,15 @@ export function parseGitHubCommand(body: string, handle: string): ParsedGitHubCo
         fence = null
       continue
     }
-    if (fence !== null || /^\s*>/.test(line) || /^(?: {4}|\t)/.test(line))
-      continue
+    if (fence === null && !/^\s*>/.test(line) && !/^(?: {4}|\t)/.test(line))
+      yield line
+  }
+}
+
+/** Commands must occupy a line. */
+export function parseGitHubCommand(body: string, handle: string): ParsedGitHubCommand {
+  const mention = `@${handle.replace(/^@/, '').toLowerCase()}`
+  for (const line of instructionLines(body)) {
     const trimmed = line.trim()
     if (trimmed.slice(0, mention.length).toLowerCase() !== mention || !/^(?:\s|$)/.test(trimmed.slice(mention.length)))
       continue
