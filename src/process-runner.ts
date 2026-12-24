@@ -5,7 +5,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { machineProgram } from './machine-program.ts'
+import { checkCommandPath, machineProgram } from './machine-program.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export const DEFAULT_MAX_PROCESS_OUTPUT_BYTES = 256 * 1024
@@ -205,7 +205,8 @@ export function buildReadOnlyBwrapCommand(
   bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
 
   return {
-    command: machineProgram('bwrap', process.env.PATH, workspaceDir),
+    // The command can get the PATH of the person, so look on that one.
+    command: machineProgram('bwrap', checkCommandPath(), workspaceDir),
     args: bwrapArgs,
   }
 }

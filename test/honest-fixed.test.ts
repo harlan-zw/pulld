@@ -10,7 +10,7 @@ import { parseSafeOutputProposal } from '../src/protocol.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
 import { readRenames, recallProblems } from '../src/publisher/earlier.ts'
 import { readReviewAnswer } from '../src/review-answer.ts'
-import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment, renderInlineFindingComment } from '../src/review-format.ts'
+import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
 
 const repository = 'acme/app'
@@ -497,10 +497,21 @@ describe('an earlier problem after a new push', () => {
 
     it('knows each problem by its id, also when the other one is closer to the thread', () => {
       const [plain, numbered] = [findingFingerprint(first), 'b'.repeat(64)]
-      const review = { result: 'blocked' as const, problems: [{ ...first, id: plain, line: 300, state: 'open' as const }, { ...first, id: numbered, line: 44, state: 'open' as const }] }
+      const review = { result: 'blocked' as const, problems: [{ ...first, id: plain, line: 300, state: 'open' as const, exact: true as const, threads: [1] }, { ...first, id: numbered, line: 44, state: 'open' as const, exact: true as const }] }
       const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${plain} -->\n🟠 **${first.summary}** · \`high · 95%\``, path: first.path, line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
       const { problems } = recallProblems({ review, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
       expect(problems.map(({ id: known, line }) => [known, line])).toEqual([[plain, 42], [numbered, 44]])
+    })
+
+    it('cannot tell a second place from one that moved when the reviewer sends no answers', async () => {
+      const pr = pullRequest()
+      await pr.review([first])
+      const { result, comment } = await pr.review([second])
+      expect(result).toBe('blocked')
+      expect(readReviewResult(comment)?.problems).toMatchObject([{ line: 300, state: 'open', unsure: true }, { line: 42, state: 'not checked', unsure: true }])
+      // Line 300 is repaired and line 42 is not.
+      const later = ids(comment).find(([line]) => line === 300)![1]
+      expect((await pr.review([], [{ id: later, answer: 'gone' }, { id: findingFingerprint(first), answer: 'still there' }])).comment).not.toMatch(/Ready|Fixed ·/)
     })
 
     it('follows one problem that moved when an older reviewer raises it again', async () => {
@@ -591,6 +602,30 @@ describe('an earlier problem after a new push', () => {
       expect(readReviewResult(comment)?.problems).toMatchObject([{ line: 200, state: 'open' }, { line: 42, state: 'fixed' }])
     })
 
+    it('is asked about again when a person closed its thread before the repair, and opens it after', async () => {
+      const pr = pullRequest()
+      await pr.review([blocker])
+      pr.threads[0]!.isResolved = true
+      expect((await pr.review([], answer('gone'))).result).toBe('ready')
+      pr.threads[0]!.isResolved = false
+      const { result, threads } = await pr.review([], answer('still there'))
+      expect(result).toBe('blocked')
+      expect(threads[0]!.isResolved).toBe(false)
+    })
+
+    it('is asked about again when GitHub refused to close its thread, and a person closed it and opened it later', async () => {
+      const pr = pullRequest()
+      await pr.review([blocker])
+      pr.refuses.closing = true
+      await pr.review([], answer('gone'))
+      // GitHub left it open. Nobody has to look at it again.
+      expect((await pr.review([])).result).toBe('ready')
+      pr.threads[0]!.isResolved = true
+      expect((await pr.review([])).result).toBe('ready')
+      pr.threads[0]!.isResolved = false
+      expect((await pr.review([], answer('still there'))).result).toBe('blocked')
+    })
+
     it('is asked about at the line where the reviewer saw it last, also when GitHub lost the line of its thread', async () => {
       const pr = pullRequest()
       await pr.review([{ ...blocker, line: 42 }])
@@ -618,10 +653,11 @@ describe('an earlier problem after a new push', () => {
       await pr.review([blocker])
       pr.refuses.edits = true
       await pr.review([], answer('gone'))
-      // Without its mark, nobody could tell later who opened it. So it closes with the next review.
+      // Without its mark, nobody could tell later who opened it. So the next review asks again.
       expect(pr.threads[0]!.isResolved).toBe(false)
       pr.refuses.edits = false
-      expect((await pr.review([])).threads[0]!.isResolved).toBe(true)
+      expect(await pr.review([])).toMatchObject({ result: 'review', threads: [{ isResolved: false }] })
+      expect((await pr.review([], answer('gone'))).threads[0]!.isResolved).toBe(true)
       pr.threads[0]!.isResolved = false
       const { result, threads } = await pr.review([])
       expect(threads[0]!.isResolved).toBe(false)
@@ -631,8 +667,8 @@ describe('an earlier problem after a new push', () => {
   })
 
   describe('a comment that an older release wrote', () => {
-    const marked = (line: number | null, from: number) => ({ id: `T${from}`, isResolved: false, comments: { nodes: [{ databaseId: from, body: renderInlineFindingComment({ ...blocker, id, line: from }, { headSha: '1'.repeat(40) }), path: blocker.path, line, author: { __typename: 'Bot', login: 'pulld-bot' } }] } })
     const stored = (line: number): StoredProblem => ({ id, summary: blocker.summary, path: 'src/login.ts', line, severity: 'high', confidence: 95, state: 'open' })
+    const marked = (line: number | null, from: number) => ({ id: `T${from}`, isResolved: false, comments: { nodes: [{ databaseId: from, body: `<!-- pulld:finding:${id} -->\n${formatProblemMarker(stored(from))}\n🟠 **${blocker.summary}** · \`high · 95%\``, path: blocker.path, line, author: { __typename: 'Bot', login: 'pulld-bot' } }] } })
     const recall = (problems: StoredProblem[], threads: unknown[]) => recallProblems({ review: { result: 'blocked', problems }, threads, trustOptions: { actorLogin: 'pulld-bot[bot]' } })
 
     it.each([
@@ -645,6 +681,53 @@ describe('an earlier problem after a new push', () => {
       expect(recalled.problems.map(({ line }) => line)).toEqual(lines)
       expect(new Set(recalled.problems.map(problem => problem.id)).size).toBe(2)
       expect(recalled.threads.at(-1)?.problem.line).toBe(lines[threads.length === 2 && lines[0] === 320 ? 0 : 1])
+    })
+
+    /** The line where GitHub shows the thread now, and the one where it began. */
+    const thread = (line: number | null, originalLine: number) => {
+      const node = marked(line, originalLine)
+      return { ...node, comments: { nodes: [{ ...node.comments.nodes[0]!, originalLine }] } }
+    }
+
+    describe('when its comment and its thread name two places', () => {
+      // The old release found line 300 first. Later it listed only line 800, and used the thread of line 300 for that too.
+      const before = () => recall([stored(800)], [thread(300, 300)]).problems
+      const answers = (at300: PriorCheck['answer'], at800: PriorCheck['answer']) => before().map(problem => ({ id: problem.id, answer: problem.line === 300 ? at300 : at800 }))
+      const settle = (checks: PriorCheck[] | undefined) => settleProblems({ before: before(), raised: [], checks, headSha: '2'.repeat(40) })
+
+      it('asks about both, and the thread keeps its id', () => {
+        expect(before()).toMatchObject([{ line: 800, unsure: true }, { id, line: 300, unsure: true }])
+        expect(new Set(before().map(problem => problem.id)).size).toBe(2)
+      })
+
+      it.each([['gone', 'still there'], ['still there', 'gone'], ['gone', 'cannot tell']] as const)('keeps both open on "%s" and "%s"', (at300, at800) => {
+        const { open, closed } = settle(answers(at300, at800))
+        expect(open).toHaveLength(2)
+        expect(closed).toEqual([])
+        const body = renderCanonicalReviewComment({ prNumber: 5, findings: open })
+        expect(body.match(/We cannot tell if this is repaired\./g)).toHaveLength(1)
+        expect(body).not.toContain('Fixed ·')
+        // The next review reads this comment, and it still cannot tell them apart.
+        expect(readFinishedReview(body)?.problems).toMatchObject([{ unsure: true }, { unsure: true }])
+      })
+
+      it('says fixed when both are gone', () => {
+        const { open, closed } = settle(answers('gone', 'gone'))
+        expect(open).toEqual([])
+        expect(closed).toMatchObject([{ state: 'fixed' }, { state: 'fixed' }])
+        expect(renderCanonicalReviewComment({ prNumber: 5, findings: [], closedProblems: closed })).not.toContain('We cannot tell')
+      })
+    })
+
+    it.each<[string, StoredProblem[], unknown[], number[]]>([
+      ['its code moved in the last push', [stored(42)], [thread(150, 42)], [150]],
+      ['its code moved before the last review', [stored(150)], [thread(152, 42)], [152]],
+      ['GitHub lost the line of its thread', [stored(42)], [thread(null, 42)], [42]],
+      ['each place has a thread', [stored(300)], [thread(300, 300), thread(800, 800)], [300, 800]],
+    ])('is sure when %s', (_, problems, threads, lines) => {
+      const recalled = recall(problems, threads).problems
+      expect(recalled.map(({ line }) => line)).toEqual(lines)
+      expect(recalled.some(problem => problem.unsure)).toBe(false)
     })
 
     it('counts its remarks when it asked for changes in plain words', () => {

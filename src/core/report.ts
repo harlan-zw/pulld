@@ -29,6 +29,7 @@ export interface FinishedReview {
   lostAnswer?: readonly string[]
   leftOut?: string
   notCleared?: boolean
+  securityCheckSkipped?: boolean
   linesOnly?: boolean
   checks?: ReviewReport['checks']
   /** The reviewer rates an older bug and a small remark apart, as Claude Code's own review does. */
@@ -93,6 +94,8 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(leftOutSmaller ? { leftOutSmaller } : {}),
     ...(input.leftOut ? { leftOut: input.leftOut } : {}),
     ...(input.notCleared ? { notCleared: true } : {}),
+    ...(input.securityCheckSkipped ? { securityCheckSkipped: true } : {}),
+    ...([...open, ...closed].some(problem => problem.unsure) ? { mixedUp: true } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),

@@ -103,6 +103,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   renames?: ReadonlyMap<string, string>
   /** Those files. Nothing in them can be called fixed. */
   unreadFiles?: readonly string[]
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch

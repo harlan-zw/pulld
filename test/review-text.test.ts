@@ -33,7 +33,8 @@ describe('the review comment', () => {
   it('never says that a problem is fixed without a check', () => {
     for (const [name, text] of Object.entries(commentStates)) {
       if (!name.startsWith('fixed'))
-        expect(text).not.toMatch(/\bfixed\b/i)
+        // This one is about the future.
+        expect(text.replace('It runs when these problems are fixed.', '')).not.toMatch(/\bfixed\b/i)
     }
   })
 

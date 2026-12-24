@@ -1,0 +1,17 @@
+Fix 1 problem before you merge.
+
+  .github/workflows/pulld-review.yml:39
+
+  Anyone who can push a branch here can use the App's signing key.
+  A pull request can change the workflow that receives the key. The key also
+  signs in to the App's other installations.
+
+  Fix: Keep the key in a trusted publisher. Give pull requests a short-lived
+  key for this repository only.
+
+The separate security check did not run. It runs when these problems are
+fixed.
+
+Read all 27 changed files in pull request #175 at 96dd35d. Tests not run.
+Next: fix it, then review again:
+  npx pulldemon review --pr 175

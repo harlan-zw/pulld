@@ -1,0 +1,5 @@
+Please read this large change yourself. No problems found, but some of it
+may not have been read.
+
+Large change: we could not confirm that the reviewer read all of it. Not
+read in full: src/fees.ts. Tests not run.

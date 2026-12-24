@@ -23,6 +23,16 @@ const deploy: ReviewFindingProposal = {
   path: 'website/app/pages/_RawSpecView.vue',
   line: 26,
 }
+const rows: ReportedFinding = {
+  summary: 'exportRows returns before the rows are written',
+  proof: 'forEach ignores the promises. A caller that closes the file next loses rows.',
+  fix: 'Keep the for...of loop with await, or return Promise.all(rows.map(write)).',
+  quote: '  rows.forEach(async row => write(row))',
+  severity: 'high',
+  confidence: 96,
+  path: 'src/export.ts',
+  line: 2,
+}
 const key: ReviewFindingProposal = {
   summary: 'Anyone who can push a branch here can use the App\'s signing key',
   proof: 'A pull request can change the workflow that receives the key. The key also signs in to the App\'s other installations.',
@@ -82,6 +92,9 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'answer-lost': [{ ...gate, lostAnswer: 'One finding could not be read: "The key is printed in the log".' }],
   'out-of-time': [{ ...gate, checks: { state: 'passed' }, notCleared: true, lostAnswer: 'The security review did not finish. Time ran out.', earlier: [old(key, 'not checked')] }],
   'unconfirmed': [{ ...gate, unconfirmed: 'Claude finished, but we could not confirm the result. This was Claude Code 2.1.400.', words: 'I read every file.' }],
+  'large-change': [{ ...gate, checks: { state: 'passed' }, partial: { reason: 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/fees.ts`.', isUnproven: true } }],
+  'mixed-up': [{ ...app, mixedUp: true, problems: [{ ...rows, unsure: true, unconfirmed: true }, { ...rows, line: 212, unsure: true, unconfirmed: true }] }, { agent: 'Codex' }],
+  'security-waits': [{ ...app, securityCheckSkipped: true, problems: [key] }, { agent: 'Codex' }],
   'smaller-left-out': [{ ...gate, checks: { state: 'passed' }, leftOutSmaller: true }],
   'several': [{ ...app, problems: [key], notes }, { agent: 'Codex', runUrl: run(49583191747) }],
   'three-problems': [{ ...app, problems: [
@@ -116,16 +129,6 @@ const pending: Record<string, NotReviewed> = {
 }
 
 const edits: ReviewReport = { problems: [], possible: [], notes: [], files: 1 }
-const rows: ReportedFinding = {
-  summary: 'exportRows returns before the rows are written',
-  proof: 'forEach ignores the promises. A caller that closes the file next loses rows.',
-  fix: 'Keep the for...of loop with await, or return Promise.all(rows.map(write)).',
-  quote: '  rows.forEach(async row => write(row))',
-  severity: 'high',
-  confidence: 96,
-  path: 'src/export.ts',
-  line: 2,
-}
 
 export const terminalStates: Record<string, TerminalReview> = {
   'one-problem': { report: { ...edits, problems: [rows] }, target: { kind: 'edits' } },
@@ -133,6 +136,8 @@ export const terminalStates: Record<string, TerminalReview> = {
   'check-failed': { report: { ...gate, checks: { state: 'failed', name: 'check / test', url: `${run(50933044036)}/job/1` } }, target: { kind: 'pull request', number: 214 } },
   'checks-running': { report: { ...gate, checks: { state: 'running' } }, target: { kind: 'pull request', number: 214 } },
   'answer-lost': { report: { ...edits, lostAnswer: 'One finding could not be read: "The key is printed in the log".', problems: [key] }, target: { kind: 'branch', base: 'main' } },
+  'large-change': { report: { ...edits, partial: { reason: 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/fees.ts`.', isUnproven: true } }, target: { kind: 'branch', base: 'main' } },
+  'security-waits': { report: { ...app, securityCheckSkipped: true, problems: [key] }, target: { kind: 'pull request', number: 175 } },
   'new-files': { report: { ...edits, leftOutSmaller: true, leftOut: 'Not reviewed: 2 new files. Run git add to include them.' }, target: { kind: 'edits' }, ownReview: true },
   'unconfirmed': { report: { ...edits, unconfirmed: 'Claude finished, but we could not confirm the result. This was Claude Code 2.1.400.', words: 'I read every file and found nothing else.' }, target: { kind: 'branch', base: 'main' }, updateHint: 'To update Pulldemon, run: npm install -g pulldemon@latest' },
   'clean-branch': { report: { ...edits, files: 4, headSha: gate.headSha }, target: { kind: 'branch', base: 'main' } },

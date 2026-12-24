@@ -1,6 +1,7 @@
 import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,6 +15,7 @@ import {
   verifyTenantDaemonToken,
 } from '../relay/src/oidc.ts'
 import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitSecondParentPublic } from '../relay/src/webhook.ts'
+import { countIdleRecords, readRows } from '../scripts/count-idle-relay-records.ts'
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
@@ -221,6 +223,7 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
     waitUntils: Promise<unknown>[]
     getAlarm: () => number | null
     hibernate: () => void
+    wakeByAlarm: () => Promise<void>
   }>()
 
   const getOrCreateDo = (name: string) => {
@@ -265,6 +268,13 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
       getAlarm: () => alarmTs,
       hibernate() {
         record.relay = new relayModule.BridgeRelay(ctx, env)
+      },
+      /** As Cloudflare does it for a part that sleeps: a new object, and no alarm until the code sets one. */
+      async wakeByAlarm() {
+        record.hibernate()
+        alarmTs = null
+        await record.relay.alarm()
+        await Promise.all(waitUntils.splice(0))
       },
     }
     instances.set(name, record)
@@ -653,6 +663,172 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     await daemon.send({ _tag: 'DaemonPing', ts: 123456 })
     expect(daemon.frames()).toContainEqual({ _tag: 'RelayPong', ts: 123456 })
+  })
+
+  it('forgets a computer and an account 30 days after their last use, and lets both come back', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const { db, getAlarm } = h.getDo('default')
+    const kept = () => ({
+      computers: db.prepare('SELECT daemon_id FROM daemon_owners').all().map(row => row.daemon_id),
+      accounts: db.prepare('SELECT id FROM do_identity').all().length,
+    })
+    const pass = async (days: number) => {
+      now += days * DAY
+      await h.getDo('default').relay.alarm()
+    }
+    const connect = () => h.connectDaemon({ daemonId: 'anas-laptop', drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const register = (id: string) => h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id })),
+    })
+    const daemon = await connect()
+    expect((await register('job_first')).status).toBe(201)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
+    // Nothing else may wake this relay again.
+    expect(getAlarm()).toBeLessThanOrEqual(now + 30 * DAY)
+
+    // A connected computer is in use, however long ago it connected.
+    await pass(31)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 0 })
+    expect(getAlarm()).toBeGreaterThan(now)
+    expect(getAlarm()).toBeLessThanOrEqual(now + 30 * DAY)
+
+    await pass(5)
+    await daemon.close()
+    await pass(29)
+    expect(kept().computers).toEqual(['anas-laptop'])
+    await pass(2)
+    expect(kept()).toEqual({ computers: [], accounts: 0 })
+
+    const back = await connect()
+    expect((await register('job_after_a_break')).status).toBe(201)
+    expect(back.frames().some(frame => frame._tag === 'JobAssign' && frame.job.id === 'job_after_a_break')).toBe(true)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
+  })
+
+  it('forgets an order 90 days after its key was sent', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } })
+    const { db, relay, getAlarm } = h.getDo('default')
+    db.prepare('INSERT INTO license_deliveries VALUES (?, ?, ?, ?, ?)').run('stripe:cs_1', 'stripe', 'cs_1', 'pro', now)
+    db.prepare('INSERT INTO license_delivery_attempts VALUES (?, ?, ?)').run('stripe:cs_2', 'Email', now / 1000)
+    const orders = () => db.prepare('SELECT dedup_key FROM license_deliveries UNION SELECT dedup_key FROM license_delivery_attempts').all().length
+    now += 89 * DAY
+    await relay.alarm()
+    expect(orders()).toBe(2)
+    expect(getAlarm()).toBe(now + DAY)
+    now += DAY
+    await relay.alarm()
+    expect(orders()).toBe(0)
+  })
+
+  it('keeps its next alarm when the alarm itself wakes it', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const part = h.getDo('default')
+    const daemon = await h.connectDaemon({ daemonId: 'anas-laptop', drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const register = (id: string) => h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id })),
+    })
+    await register('job_missed')
+
+    // The laptop sleeps and never takes the job, so the relay must try again soon, and not after 30 days.
+    now += h.relayModule.JOB_CLAIM_DEADLINE_MS + 100
+    await part.wakeByAlarm()
+    expect(part.getAlarm()).toBeLessThan(now + 2_000)
+    now = part.getAlarm()! + 100
+    await part.wakeByAlarm()
+    expect(daemon.frames().filter(frame => frame._tag === 'JobAssign' && frame.job.id === 'job_missed')).toHaveLength(2)
+
+    // The details of a finished job go after 24 hours.
+    await daemon.send({ _tag: 'DaemonEvent', jobId: 'job_missed', event: { type: 'job.claimed', daemonId: 'anas-laptop', backend: 'claude' } })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: 'job_missed', event: { type: 'job.completed', status: 'succeeded' } })
+    now += 60_000
+    await part.wakeByAlarm()
+    expect(part.getAlarm()).toBeLessThanOrEqual(now + DAY)
+    now += DAY
+    await part.wakeByAlarm()
+    expect(part.db.prepare('SELECT id FROM jobs').all()).toEqual([])
+    expect(part.getAlarm()).toBeGreaterThan(now + 20 * DAY)
+  })
+
+  it('forgets the account number in a request counter one day after the counter ends', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const { db, relay, getAlarm } = h.getDo('quota:123')
+    const count = (body: object) => relay.fetch(new Request('https://internal.pulld/internal/quota', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }))
+    await count({ bucket: 'tenant:123', limit: 60, windowMs: 60_000 })
+    await count({ githubOwnerId: '123' })
+    const rows = () => db.prepare('SELECT bucket FROM tenant_rate_limits').all().length
+    expect(rows()).toBe(2)
+    expect(getAlarm()).toBeLessThanOrEqual(now + DAY + 60_000)
+    now = getAlarm()! + 60_000
+    await relay.alarm()
+    expect(rows()).toBe(0)
+  })
+
+  it('counts beforehand exactly what the relay then forgets, and changes nothing', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } })
+    const { db, relay } = h.getDo('default')
+    db.exec(`INSERT INTO daemon_owners (daemon_id, updated_at) VALUES ('old', ${now - 31 * DAY}), ('older', ${now - 99 * DAY}), ('new', ${now - 29 * DAY})`)
+    db.exec(`INSERT INTO do_identity (id, tenant_owner_id, pool, updated_at) VALUES (1, '123', 'default', ${now - 40 * DAY})`)
+    db.exec(`INSERT INTO license_deliveries VALUES ('a', 'stripe', 'a', 'pro', ${now - 91 * DAY}), ('b', 'stripe', 'b', 'pro', ${now - 80 * DAY})`)
+    db.exec(`INSERT INTO license_delivery_attempts VALUES ('c', 'Email', ${(now - 95 * DAY) / 1000})`)
+    db.exec(`INSERT INTO tenant_rate_limits VALUES ('tenant:123', 4, ${now - 2 * DAY}), ('tenant:124', 1, ${now + 1000})`)
+    // These parts are from before this rule, so their accounts have no time. Only the second one has a computer that was there lately.
+    const beforeRule = async (name: string, lastSeen: number) => {
+      const part = h.getDo(name)
+      part.db.exec(`CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL); INSERT INTO do_identity VALUES (1, '456', 'default')`)
+      part.db.exec(`CREATE TABLE daemon_owners (daemon_id TEXT PRIMARY KEY, instance_id TEXT, draining INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); INSERT INTO daemon_owners VALUES ('laptop', NULL, 0, ${lastSeen})`)
+      return part
+    }
+    const left = await beforeRule('left', now - 200 * DAY)
+    const active = await beforeRule('active', now - 3 * DAY)
+    // Somebody only uploaded files here, so nothing says when. Its time starts at the next visit.
+    const unknown = h.getDo('unknown')
+    unknown.db.exec(`CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL); INSERT INTO do_identity VALUES (1, '789', 'default')`)
+    const parts = { default: db, left: left.db, active: active.db, unknown: unknown.db, empty: new DatabaseSync(':memory:') }
+    const count = () => countIdleRecords(Object.keys(parts), async (id, sql) => parts[id as keyof typeof parts].prepare(sql).all() as Record<string, unknown>[], now)
+
+    const changes = db.prepare('SELECT total_changes() AS n')
+    const untouched = changes.get()
+    expect(await count()).toEqual({ 'Names of computers': { old: 3, kept: 2 }, 'Account numbers': { old: 3, kept: 3 }, 'Order numbers': { old: 2, kept: 1 } })
+    expect(changes.get()).toEqual(untouched)
+
+    await relay.alarm()
+    // Any visit wakes an old part, also one that only reads. Then the part plans its own clean-up.
+    for (const part of [left, active, unknown]) {
+      expect(part.getAlarm()).toBeNull()
+      await part.relay.fetch(new Request(`${RELAY_ORIGIN}/v1/ps`, { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } }))
+      await Promise.all(part.waitUntils.splice(0))
+    }
+    expect(left.getAlarm()).toBeLessThan(now + 60_000)
+    expect(active.getAlarm()).toBe(now + 27 * DAY)
+    expect(unknown.getAlarm()).toBe(now + 30 * DAY)
+    for (const part of [left, active, unknown])
+      await part.wakeByAlarm()
+    expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 2 }, 'Account numbers': { old: 0, kept: 3 }, 'Order numbers': { old: 0, kept: 1 } })
+    // The answer of Cloudflare to one query.
+    expect(readRows({ results: [{ columns: ['old', 'all'], rows: [[2, 3]], meta: { rows_read: 3, rows_written: 0 } }] })).toEqual([{ old: 2, all: 3 }])
+    expect(() => readRows({ results: [] })).toThrow('cannot read')
+    expect(readFileSync('scripts/count-idle-relay-records.ts', 'utf8')).not.toMatch(/\b(?:DELETE|DROP|UPDATE|INSERT|REPLACE|ALTER|CREATE|PRAGMA)\b/)
   })
 
   it('persists daemon_backoffs across DO hibernation and enforces claim_deadline_at and job_deadline_at in alarm()', async () => {
@@ -1169,7 +1345,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         model: 'claude-sonnet-4-5',
       },
     })
-    expect(directOverlayRes._tag).toBe('Ok')
+    expect(directOverlayRes).toMatchObject({ _tag: 'Ok', value: { ruleFiles: ['AGENTS.md'] } })
     expect(lastUserPrompt).toContain('<trusted_repo_rules>')
     expect(lastUserPrompt).toContain('# Base trusted rules')
 
@@ -2995,10 +3171,12 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         proposal: { type: 'enable_auto_merge', prNumber: 66, mergeMethod: 'SQUASH' },
       },
     })
+    // The relay reads the size of the diff from the job that it kept.
+    h.getDo('default').db.prepare('UPDATE jobs SET spec_json = json_set(spec_json, \'$.metadata.prDiff\', ?) WHERE id = ?').run('+x\n'.repeat(50_000), assigned.job.id)
     await daemon.send({
       _tag: 'DaemonEvent',
       jobId: assigned.job.id,
-      event: { type: 'job.completed', status: 'succeeded' },
+      event: { type: 'job.completed', status: 'succeeded', ruleFiles: ['REVIEW.md'] },
     })
     await h.flushWaitUntil('default')
 
@@ -3008,6 +3186,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     // and gated status label MUST be `pulld:needs-review` (never `pulld:ready`).
     expect(overviewBodyPosted).not.toContain('🟢 **Ready**')
     expect(overviewBodyPosted).toContain('security pass pending')
+    // The base has other rule files too. Only the daemon knows which ones the prompt held.
+    expect(overviewBodyPosted).toContain('`Rule files · REVIEW.md`')
+    expect(overviewBodyPosted).toContain('Large change: we could not confirm that the reviewer read all of it.')
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
       conclusion: 'action_required',

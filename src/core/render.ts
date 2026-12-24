@@ -2,7 +2,7 @@ import type { ReviewFindingProposal } from '../protocol.ts'
 import type { FollowedProblem } from './follow.ts'
 import type { StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
-import { commitLink, describeLostBlockers, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, NOT_CLEARED_LINE, plural, UPDATE_HINT } from '../review-format.ts'
+import { commitLink, describeLostBlockers, describeSkippedSecurityCheck, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, MIXED_UP_LINE, NOT_CLEARED_LINE, plural, UPDATE_HINT } from '../review-format.ts'
 
 /** What a person needs to know. No score, no setting and no inside word goes in here. */
 export interface ReviewReport {
@@ -42,7 +42,12 @@ export interface ReviewReport {
   /** The reviewer saw the changed lines and not the files around them. */
   linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
-  partial?: { reason: string, omittedFiles?: readonly string[] }
+  partial?: {
+    reason: string
+    omittedFiles?: readonly string[]
+    /** The reviewer got the whole change, and nothing proves that it read all of it. */
+    isUnproven?: boolean
+  }
   /** What is missing from the answer of the reviewer, for example because time ran out. */
   lostAnswer?: string
   /** The reviewer finished, but its last words are new to this version. This says so. */
@@ -53,6 +58,10 @@ export interface ReviewReport {
   leftOut?: string
   /** An earlier review blocked the merge, and this one did not cover enough to clear it. */
   notCleared?: boolean
+  /** The change needs a separate security check. It did not run, because there are problems to fix first. */
+  securityCheckSkipped?: boolean
+  /** One earlier problem can be two, and nobody can tell which place is repaired. */
+  mixedUp?: boolean
   /** The checks on this commit, as GitHub reported them. Missing when nobody read a result. */
   checks?: ReportedChecks
   /** What changed on GitHub during the review. It belongs in every result. */
@@ -69,6 +78,8 @@ export interface ReportedChecks {
 export type ReportedFinding = ReviewFindingProposal & {
   /** The reviewer could not tell if an earlier problem is gone. */
   unconfirmed?: boolean
+  /** One line for all of them says why nobody can tell. */
+  unsure?: boolean
   /** The changed line itself. */
   quote?: string
 }
@@ -168,6 +179,8 @@ export function reviewHeadline(report: ReviewReport): string {
   const outcome = reviewOutcome(report)
   if (outcome === 'problems')
     return `Fix ${plural(report.problems.length, 'problem')} before you merge.`
+  if (outcome === 'partial' && report.partial?.isUnproven)
+    return `Please read this large change yourself. ${foundNothing(report)}, but some of it may not have been read.`
   if (outcome === 'partial')
     return `Please read the rest yourself. ${foundNothing(report, ' in the part reviewed')}.`
   if (report.lostAnswer)
@@ -289,15 +302,17 @@ function describeReading(report: ReviewReport, at?: string): string {
   const { files, partial, linesOnly, newLines, built = [] } = report
   const unreadable = [...report.unreadable ?? [], ...built]
   const commit = (sha: string | undefined) => commitLink(report.repository, sha)
-  const read = partial
-    ? `Read part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
-    : newLines
-      ? `Read the new lines from ${commit(newLines.since)} to ${commit(report.headSha)}. The rest was read at ${commit(newLines.fullAt)}.`
-      : linesOnly
-        ? `Read only the changed lines of ${plural(files, 'file')}${at ?? ''}.`
-        : unreadable.length > 0
-          ? `Read ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
-          : at === undefined ? 'Read your uncommitted changes.' : `${report.words ? 'The reviewer got' : 'Read'} ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
+  const read = partial?.isUnproven
+    ? sentence(partial.reason)
+    : partial
+      ? `Read part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
+      : newLines
+        ? `Read the new lines from ${commit(newLines.since)} to ${commit(report.headSha)}. The rest was read at ${commit(newLines.fullAt)}.`
+        : linesOnly
+          ? `Read only the changed lines of ${plural(files, 'file')}${at ?? ''}.`
+          : unreadable.length > 0
+            ? `Read ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
+            : at === undefined ? 'Read your uncommitted changes.' : `${report.words ? 'The reviewer got' : 'Read'} ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
   const left = [...partial?.omittedFiles ?? [], ...unreadable]
   const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
   return [
@@ -327,7 +342,7 @@ function problemBlock(report: ReviewReport, finding: ReportedFinding, index: num
     `${numbered ? `${index + 1}. ` : ''}**${sentence(finding.summary)}**`,
     `${indent}${escapeBlockStart(brief(finding.proof))}${location(report, finding)}`,
     finding.fix && `${indent}**Fix:** ${brief(finding.fix)}`,
-    finding.unconfirmed && `${indent}The reviewer could not tell if this is gone.`,
+    finding.unconfirmed && !finding.unsure && `${indent}The reviewer could not tell if this is gone.`,
   ].filter(Boolean).join('  \n')
 }
 
@@ -370,6 +385,8 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       `${DOTS[outcome]} **${reviewHeadline(report)}**${outcome === 'running' ? checksHeadlineSpot(cleanResult(report)) : ''}`,
       ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
+      report.mixedUp && MIXED_UP_LINE,
+      report.securityCheckSkipped && describeSkippedSecurityCheck(outcome === 'problems' ? 'blocked' : 'review'),
       describeLostAnswer(report),
       report.notCleared && uncheckedProblems(report).length === 0 && NOT_CLEARED_LINE,
       report.doubt && outcome === 'look' && sentence(brief(report.doubt)),

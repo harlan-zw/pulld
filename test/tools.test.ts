@@ -281,7 +281,7 @@ describe('createBuiltinReadTools', () => {
       },
     })
     expect(bwrapRes.ok).toBe(true)
-    expect(bwrapCalls[0]?.command).toBe('bwrap')
+    expect(bwrapCalls[0]?.command).toMatch(/(?:^|\/)bwrap$/)
     expect(bwrapCalls[0]?.args).toContain('--unshare-pid')
     expect(bwrapCalls[0]?.args).toContain('--ro-bind')
     expect(bwrapCalls[0]?.args).toContain('pnpm')

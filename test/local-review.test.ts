@@ -1123,9 +1123,11 @@ describe('local-first pulld review execution and security hardening', () => {
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1 +1,2 @@',
+      '@@ -1 +1,4 @@',
       ' export const ok = true',
       '+export const leaked = "ghp_1234567890abcdefghijklmnop"',
+      '+export const proxy = "http://ana:password@proxy.local" // the password of ana',
+      '+export const database = "postgres://postgres:postgres@localhost/app"',
       '',
     ].join('\n')
 
@@ -1171,7 +1173,7 @@ describe('local-first pulld review execution and security hardening', () => {
     const res = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
-      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, https_proxy: 'http://ana:password@proxy.local' },
       bwrapAvailable: false,
       unsafeNoSandbox: true,
       drivers: [driver],
@@ -1201,7 +1203,11 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(text).not.toContain('DATABASE_PASSWORD')
       expect(text).not.toContain('BEGIN PRIVATE KEY')
       expect(text).not.toContain('ghp_1234567890abcdefghijklmnop')
+      expect(text).not.toContain('ana:password')
     }
+    // Only the login of this machine's own proxy is private. Ordinary code stays readable.
+    expect(capturedPatchFile).toContain('// the password of ana')
+    expect(capturedPatchFile).toContain('postgres://postgres:postgres@localhost/app')
     expect(capturedContextFile).toContain('omittedCredentialFiles')
   })
 
@@ -1822,7 +1828,7 @@ describe('local-first pulld review execution and security hardening', () => {
       }
       if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
         const diff = mode === 'truncated_diff'
-          ? `diff --git a/README.md b/README.md\n+${'x'.repeat(130_000)}\n`
+          ? `diff --git a/README.md b/README.md\n+${'x'.repeat(600_000)}\n`
           : 'diff --git a/docs/page-0.md b/docs/page-0.md\n+hello\n'
         return { exitCode: 0, stdout: diff, stderr: '' }
       }

@@ -929,6 +929,12 @@ describe('parseJobSpec', () => {
       expect(parseJobEventPayload({ ...event, retryAt, limitConfirmed: 'yes' })).toEqual({ _tag: 'Ok', value: event })
   })
 
+  it('takes only names of rule files, because a public comment shows them', () => {
+    const event = { type: 'job.completed', status: 'succeeded' }
+    expect(parseJobEventPayload({ ...event, ruleFiles: ['REVIEW.md', 'AGENTS.md (first part)', '[x](https://example.com).md', '../x.md', 7] })).toEqual({ _tag: 'Ok', value: { ...event, ruleFiles: ['REVIEW.md', 'AGENTS.md (first part)'] } })
+    expect(parseJobEventPayload({ ...event, ruleFiles: 'REVIEW.md' })).toEqual({ _tag: 'Ok', value: event })
+  })
+
   it('validates job.round_ready event payloads, ToolDescriptor.timeoutMs, and http backend', () => {
     const validRoundReady = parseJobEventPayload({ type: 'job.round_ready', round: 1, proposalCount: 2 })
     expect(validRoundReady).toEqual({

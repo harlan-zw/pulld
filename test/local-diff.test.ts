@@ -197,7 +197,7 @@ describe('the diff of review --pr', () => {
       'src/money.ts': money,
     })
     expect(patch).toContain('src/cut.ts')
-    expect(result.renderedMarkdown).toContain('The change is over 512 KB. Not read: `src/cut.ts`, `src/money.ts` and 1 more.')
+    expect(result.renderedMarkdown).toContain('The change is over 512 KB. Left out: `src/cut.ts`, `src/money.ts`, `a.txt`.')
   })
 
   it('redacts each file on its own', async () => {
