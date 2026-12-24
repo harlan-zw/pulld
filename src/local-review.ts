@@ -273,6 +273,8 @@ export interface LocalReviewOptions {
   dedicatedSecurityPass?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
+  /** Receives a line that the person must see before their code is sent. */
+  onNotice?: (line: string) => void
   /** Receives a line for a person when the review starts, and then every few seconds. */
   onProgress?: (line: string) => void
 }
@@ -2177,7 +2179,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     options.driver && `--driver ${options.driver}`,
     options.model && `--model ${quoteForShell(options.model)}`,
   ].filter(Boolean).join(' ')
-  const { selection } = await probeLocalReview({
+  const { selection, notice } = await probeLocalReview({
     env,
     profile,
     access,
@@ -2397,7 +2399,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
-      // The tracker starts here, so that a stopped review prints no line about a turn that never ran.
+      // Both lines come here, so that a stopped review prints nothing about a turn that never ran.
+      if (!tracker && round === 1 && notice)
+        options.onNotice?.(notice)
       tracker ??= trackReview({ provider, changedFiles: files.length, limitSec: job.limits.timeoutSec, isSecurityTurn: round > 1, onProgress: options.onProgress })
       effectiveSignal.addEventListener('abort', tracker.stop, { once: true })
       const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
