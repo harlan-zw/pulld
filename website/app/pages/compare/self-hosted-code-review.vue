@@ -74,7 +74,7 @@ const COLUMNS = [
           When to stay with Greptile or CodeRabbit
         </h2>
         <p>
-          Stay when you want somebody else to run it. With every tool on this page, you own the setup, the updates and the strange failures.
+          Stay when you want somebody else to run it. With most tools on this page, you own the setup, the updates and the strange failures.
         </p>
         <ul>
           <li>
@@ -82,7 +82,7 @@ const COLUMNS = [
             <a href="https://www.coderabbit.ai/pricing">CodeRabbit prices</a>
           </li>
           <li>
-            <strong>Greptile</strong> gives a new account 100 free credits. Then a base review costs one credit, which is US$1. It is free for open source projects that qualify.
+            <strong>Greptile</strong> gives a new account 100 free credits for two weeks. After that, a credit costs US$1. A base review costs one credit, and a small one can cost less. Sign in with ChatGPT, and eligible reviews cost 80% less. It is free for open source projects that qualify.
             <a href="https://www.greptile.com/pricing">Greptile prices</a>
           </li>
           <li>Both let large companies host the product themselves, on their Enterprise plans.</li>
