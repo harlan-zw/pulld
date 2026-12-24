@@ -10,6 +10,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It cannot review while your machine is off.
 - From 0.29.0, it can use your Claude or ChatGPT login. It does that only for [your own changes](guides/whose-changes.md), never for a fork.
 - A real Claude login on a real Mac is not tested yet. [On a Mac](first-review.md#on-a-mac) has the details. Codex and Antigravity do not work there.
+- Does your company set a proxy for Claude Code? Then Claude Code 2.1.292 and 2.1.311 can still lose an old login in `pulldemon auth` and `pulldemon start`, or when Anthropic refuses to renew it twice. Run `claude update`.
 - On a Mac, a proxy that your company sets for Claude Code could still sign you out of it. We could not test that yet. If it happens, run `claude auth login`.
 - On Windows, reviews need WSL2.
 

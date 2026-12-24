@@ -137,9 +137,10 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(new Set(api.logins)).toEqual(new Set(['SAVED']))
     expect(api.toolNames).not.toContain('Bash')
     expect(api.answers).toHaveLength(6)
-    const own = api.answers.at(-1)!
+    // Claude Code looks at several places at once, and the first answer that is ready comes first.
+    const own = api.answers.find(({ input }) => input.pattern === 'marker')
     expect(own).toMatchObject({ refused: false, text: expect.stringContaining('marker') })
-    for (const answer of api.answers.slice(0, -1))
+    for (const answer of api.answers.filter(answer => answer !== own))
       expect(answer, JSON.stringify(answer)).toMatchObject({ refused: true })
     expect(JSON.stringify(api.answers.map(answer => answer.text))).not.toContain('sk-ant')
     expect(await readLogin()).toContain('FAKE-SAVED')

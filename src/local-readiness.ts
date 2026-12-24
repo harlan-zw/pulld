@@ -390,6 +390,9 @@ async function askClaude(options: ProbeOptions): Promise<Result<void, SetupProbl
   const login = sandboxed ? findClaudeLogin(env, platform) : undefined
   if (login?._tag !== 'Err')
     await renewClaudeLogin(options)
+  // The renewal goes on after a stop. A question beside it could renew the same old login, and lose it.
+  if (options.signal?.aborted)
+    return err({ detail: 'The review was stopped.', command: 'claude auth status' })
   return checkClaude(env, login, undefined, needsOwnReview)
 }
 

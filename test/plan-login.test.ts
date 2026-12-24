@@ -43,6 +43,7 @@ if [ "$1" = --help ]; then echo '--forward-subagent-text --include-hook-events';
 read -r request
 # This one renews an old login before the review. It asks no model.
 if [ "$request" = /cost ]; then
+  : > "$HOME/renewing"
   [ -e "$HOME/slow" ] && sleep 2.5
   [ -e "$HOME/locked" ] || case "$(cat "$login")" in *expired*) echo renewed > "$login" ;; esac
   exit 0
@@ -160,6 +161,20 @@ describe('a review on your own Claude login', () => {
     expect(await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
     // The review itself saves its own new login.
     expect(await readFile(login, 'utf8')).toBe('refreshed\n')
+  })
+
+  it.skipIf(!canRunBwrap)('asks nothing more after a stop during the renewal', async () => {
+    const { cwd, env, login, home } = await signedIn({ login: 'expired' })
+    await writeFile(join(home, 'slow'), '')
+    const stop = new AbortController()
+    const review = runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, signal: stop.signal })
+    while (!existsSync(join(home, 'renewing')))
+      await setTimeout(20)
+    stop.abort()
+    expect(await review).toMatchObject({ _tag: 'Err' })
+    // Behind a proxy of a company, a second Claude Code would use the same old login now.
+    expect(existsSync(join(home, 'locked'))).toBe(false)
+    await vi.waitFor(async () => expect(await readFile(login, 'utf8')).toBe('renewed\n'), { timeout: 5000 })
   })
 
   it('renews an old login in doctor too, and says so when it takes long', async () => {
