@@ -1107,7 +1107,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // The result can already say how to update. One line about it is enough.
-      const isWatched = !command.json && (deps.isTerminal ?? process.stdout.isTTY === true) && !readReviewMachine(env, 'none').ci
+      const isWatched = !command.json && (deps.isTerminal ?? process.stdout.isTTY === true) && !readReviewMachine(env, 'none', deps.platform ?? process.platform).ci
       const hint = isWatched && !stoppedBy && !reviewRes.value.updateHint
         ? explainInstalledCopy(await ownRelease(), describePlace(ownProgram, env), env, (deps.now ?? Date.now)())
         : undefined
