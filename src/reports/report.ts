@@ -131,6 +131,9 @@ const CUT_REASON_CHARS = 235
 
 const TONES: Record<string, Tone> = { '🟢': 'clear', '🟡': 'look', '🔴': 'problems' }
 
+/** What needs a person comes first. */
+const TONE_ORDER: readonly Tone[] = ['problems', 'look', 'clear', 'none']
+
 /** GitHub names the App that wrote a comment, and who owns it. Nobody else can write as that App. */
 function isAppOfOwner(comment: Record<string, unknown>, repository: string): boolean {
   const user = githubObject(comment.user)
@@ -458,7 +461,10 @@ export function buildRepositoryReport(facts: RepositoryFacts, trust: ReportTrust
     complete,
     since,
     readAt,
-    pulls,
+    pulls: [
+      ...pulls.filter(({ state }) => state === 'open').toSorted((a, b) => TONE_ORDER.indexOf(a.tone) - TONE_ORDER.indexOf(b.tone)),
+      ...pulls.filter(({ state }) => state === 'merged'),
+    ],
     withoutReview: alone.filter(item => item.otherApps.length === 0).length,
     otherApps: [...otherApps].map(([login, count]) => ({ login, pulls: count })),
     stats: buildStats(facts, all),

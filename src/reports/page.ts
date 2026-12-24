@@ -22,7 +22,7 @@ a:focus-visible,summary:focus-visible{outline:2px solid var(--fc);outline-offset
 .r-tags{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center}
 .r-tag{display:inline-flex;align-items:center;min-height:26px;padding:2px 10px;border-radius:999px;border:1px solid var(--bd2);font-size:14px;font-weight:600;color:var(--tx)}
 .r-tag.er{border-color:transparent;background:var(--er-bg);color:var(--er)}.r-tag.wn{border-color:transparent;background:var(--wn-bg);color:var(--wn)}
-.rp .r-link{display:inline-flex;align-items:center;min-height:44px}.r-links ul{gap:0}
+.rp .r-link{display:inline-flex;align-items:center;min-height:44px}.r-links ul{display:flex;flex-wrap:wrap;gap:0 20px}
 .r-dot{flex:0 0 12px;width:12px;height:12px;margin-top:7px;border-radius:999px;background:var(--mu)}.r-dot.clear{background:var(--ok)}.r-dot.look{background:var(--wn)}.r-dot.problems{background:var(--er)}
 .rp a.r-row{display:grid;gap:8px;padding:14px 16px;border:1px solid var(--bd);border-radius:12px;background:var(--sf);color:var(--tx);text-decoration:none}.rp a.r-row:hover{border-color:var(--ac)}
 .r-name,.r-more{color:var(--mu);font-size:15px}.r-more .wn{color:var(--wn);font-weight:700}.r-ans{display:flex;gap:10px;font-weight:700}

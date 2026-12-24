@@ -248,6 +248,20 @@ describe('the list of pull requests', () => {
     expect(list.withoutReview).toBe(1)
   })
 
+  it('starts with the open pull requests that need a person, and keeps the order of the merged ones', () => {
+    const clean = { result: 'ready' as const, problems: [] }
+    const open = (number: number, body: string) => pull({ number, comments: [comment({ body })] })
+    const list = buildRepositoryReport(facts([
+      open(1, `${formatOverviewMarker(1)}\n⚪ **Not reviewed. The review stopped before it finished.**`),
+      open(2, reviewBody(clean, { number: 2, text: words('notes-only') })),
+      open(3, reviewBody({}, { number: 3 })),
+      merged(8),
+      open(4, reviewBody(clean, { number: 4, text: words('no-diff') })),
+      merged(6),
+    ]), TRUST)
+    expect(list.pulls.map(({ number }) => number)).toEqual([3, 4, 2, 1, 8, 6])
+  })
+
   it('counts the problems that a comment names only as a number', () => {
     const older = `${formatOverviewMarker(7)}\n${formatReviewedShaMarker(HEAD)}\n🟠 **Blocked** · 2 issues to fix before merge · V40`
     const count = (body: string) => buildRepositoryReport(facts([pull({ comments: [comment({ body })] })]), TRUST).pulls[0]
