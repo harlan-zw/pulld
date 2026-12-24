@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { refuseOpenCode } from '../job-refusal.ts'
+import { hasOwnLogins } from '../service-logins.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
@@ -116,15 +117,15 @@ function mapOpenCodeMcps(mcps: Record<string, McpServerConfig>): Record<string, 
 }
 
 /** OpenCode finds the settings of the person only in a trusted job that no sandbox surrounds. */
-function seesOwnSettings(ctx: DriverRunContext): boolean {
-  return ctx.trustTier === 'trusted' && !ctx.sandbox.wrapCommand
+function seesOwnSettings(ctx: DriverRunContext, env: NodeJS.ProcessEnv): boolean {
+  return ctx.trustTier === 'trusted' && !ctx.sandbox.wrapCommand && !hasOwnLogins(env)
 }
 
-function buildOpenCodeConfigContent(ctx: DriverRunContext, model: string | undefined): string {
+function buildOpenCodeConfigContent(ctx: DriverRunContext, model: string | undefined, seesOwn: boolean): string {
   const trusted = ctx.trustTier === 'trusted'
   const config = {
     // Only a person can choose this hosted service, by naming one of its models.
-    ...(seesOwnSettings(ctx) || model?.startsWith('opencode/') ? {} : { disabled_providers: ['opencode'] }),
+    ...(seesOwn || model?.startsWith('opencode/') ? {} : { disabled_providers: ['opencode'] }),
     instructions: trusted ? [join(ctx.sandbox.agentConfigDir, 'rules', '**', '*.md')] : [],
     skills: trusted ? [join(ctx.sandbox.agentConfigDir, 'skills')] : [],
     mcp: trusted ? mapOpenCodeMcps(ctx.sandbox.mcps) : {},
@@ -291,7 +292,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       return err({ _tag: 'Permanent', message: 'OpenCode turn was cancelled before starting.' })
 
     const model = (ctx.model ?? ctx.job.model ?? baseEnv.PULLD_OPENCODE_MODEL)?.trim()
-    const refusal = refuseOpenCode(model, seesOwnSettings(ctx))
+    const refusal = refuseOpenCode(model, seesOwnSettings(ctx, baseEnv))
     if (refusal)
       return err({ _tag: 'Configuration', message: refusal })
     const args: string[] = ['run', '--standalone', '--format', 'json']
@@ -301,20 +302,21 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       args.push('--model', model)
 
     const inheritedEnv = sanitizeOpenCodeEnv(baseEnv)
-    if (ctx.trustTier !== 'trusted')
+    const isSeparate = hasOwnLogins(baseEnv) && !ctx.sandbox.wrapCommand
+    if (ctx.trustTier !== 'trusted' || isSeparate)
       delete inheritedEnv.OPENCODE_CONFIG_DIR
     const env = withExplicitGitFolders({
       ...inheritedEnv,
-      ...separateHome(ctx, inheritedEnv),
+      ...separateHome(ctx, inheritedEnv, isSeparate),
       ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
-      OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx, model),
+      OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx, model, seesOwnSettings(ctx, baseEnv)),
       // An untrusted job uses only our settings.
       ...(ctx.trustTier === 'trusted' ? {} : { OPENCODE_CONFIG_PROJECT_DISABLE: 'true' }),
     })
 
     // OpenCode keeps its login in the first folder. A job that may not use one has that folder in its own home.
-    const start = await prepareStart(ctx, binary, args, env, {}, [env.XDG_DATA_HOME, env.XDG_STATE_HOME, env.XDG_CACHE_HOME].filter(folder => folder !== undefined).map(folder => join(folder, 'opencode')), inheritedEnv)
+    const start = await prepareStart(ctx, binary, args, env, {}, [env.XDG_DATA_HOME, env.XDG_STATE_HOME, env.XDG_CACHE_HOME].filter(folder => folder !== undefined).map(folder => join(folder, 'opencode')), { isSeparate, outsideEnv: inheritedEnv })
     if (start._tag === 'Err')
       return start
     const wrapped = start.value
@@ -530,7 +532,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed, seesOwnSettings(ctx))
+      return classifyOpenCodeFailure(diagnostic, usage, limitConfirmed, seesOwnSettings(ctx, baseEnv))
     }
 
     const finalText = relativeToProject(ctx, textChunks.join('\n').trim())

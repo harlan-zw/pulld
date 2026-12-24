@@ -9,12 +9,10 @@
 # Prerequisites:
 #   1. Install bubblewrap (`sudo apt-get install -y bubblewrap`).
 #   2. Sign in for the daemon. It has its own login, in folders of its own:
-#        install -d -m 700 ~/.local/share/pulld ~/.local/share/pulld/agents/claude ~/.local/share/pulld/agents/codex
-#        CLAUDE_CONFIG_DIR=~/.local/share/pulld/agents/claude claude auth login
-#        CODEX_HOME=~/.local/share/pulld/agents/codex codex login
-#      Skip the line of a program that you do not use.
-#      Use these folders only for the sign-in. Do not start Claude Code or Codex with them.
-#      To sign in again, stop the unit and delete the folder first. See "Sign in again" in docs/guides/sandbox.md.
+#        pulldemon service login claude
+#        pulldemon service login codex
+#      Skip the line of a program that you do not use. To sign in again, run it again.
+#      This command needs Pulldemon 0.29.1 or later. Without any login, see "Sign in for the daemon" in docs/guides/sandbox.md.
 #   3. Run `pulld init --relay <relay-url>` to create ~/.config/pulld/profile.yaml.
 #   4. Create ~/.config/pulld/daemon.env with PULLD_RELAY_URL and PULLD_DAEMON_TOKEN.
 #
@@ -43,6 +41,8 @@ Environment=XDG_STATE_HOME=%h/.local/state
 Environment=CLAUDE_CONFIG_DIR=%h/.claude
 # Outer bwrap provides host isolation; disable Codex's nested sandbox for trusted jobs.
 Environment=PULLD_OUTER_SANDBOX=1
+# The two login folders below belong to the daemon alone, so each job gets a home folder of its own, also a repair.
+Environment=PULLD_OWN_LOGINS=1
 # pnpm 11 and later keep their commands in the folder bin.
 Environment=PATH=%h/.local/share/pnpm/bin:%h/.local/share/pnpm:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 

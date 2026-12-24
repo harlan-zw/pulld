@@ -2506,7 +2506,7 @@ export async function prepareJobSandbox(
       ...(options.macLogin ? { macLogin: options.macLogin } : {}),
       mcpConfigPath,
       mcps,
-      ...(options.closesFiles && !wrapCommand && resolveAgentTrustTier(options.job) === 'untrusted' ? { closesFiles: true } : {}),
+      ...(options.closesFiles && !wrapCommand ? { closesFiles: true } : {}),
       ...(wrapCommand ? { wrapCommand } : {}),
     }
 

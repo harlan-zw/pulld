@@ -5,16 +5,18 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { CodexCommand, CodexLock } from './codex-login.ts'
 import type { AgentDriver, DriverRunContext, DriverSandboxPaths, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
+import { codexLoginFolder, hasOwnLogins, isInOuterSandbox } from '../service-logins.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODEX_TOO_OLD, endWithParent, holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
 import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
+import { closeOtherFiles, findStartCommand, homeFolders, jobHome, startFolder } from './start-folder.ts'
 
 export type WrapProbe = (folder: string, ...command: Parameters<NonNullable<DriverSandboxPaths['wrapCommand']>>) => ReturnType<NonNullable<DriverSandboxPaths['wrapCommand']>>
 
@@ -292,6 +294,26 @@ function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' |
   return null
 }
 
+/**
+ * Gives a job a Codex folder and a home folder of its own, with only a link to the login of the service.
+ * Codex saves a renewed login through that link, so the login folder stays open. No job reads another file in it.
+ */
+async function startSeparately(ctx: DriverRunContext, command: string, args: string[], env: Record<string, string>, loginFolder: string): Promise<{ command: string, args: string[], env: Record<string, string> }> {
+  const hasShell = ctx.trustTier === 'trusted'
+  const home = jobHome(ctx)
+  const tmp = join(startFolder(ctx), 'tmp')
+  const codexHome = env.CODEX_HOME!
+  await Promise.all([home, tmp, codexHome].map(folder => mkdir(folder, { recursive: true, mode: 0o700 })))
+  await symlink(join(loginFolder, 'auth.json'), join(codexHome, 'auth.json')).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST')
+      throw error
+  })
+  const own = { ...env, ...homeFolders(home), TMPDIR: tmp }
+  return ctx.sandbox.closesFiles
+    ? { ...await closeOtherFiles(ctx, command, args, own, { write: [codexHome, loginFolder], work: hasShell ? [ctx.sandbox.workspaceDir, home, tmp] : [], outsideEnv: env }), env: own }
+    : { command: await findStartCommand(command, env), args, env: own }
+}
+
 const COMMAND_TEST = ['sandbox', '-P', ':read-only', '--', 'true']
 
 /**
@@ -332,10 +354,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     // Explicit operator opt-in for daemons already running inside an outer bwrap/container
     // where Codex's nested sandbox cannot start. Scoped strictly to trusted jobs (matching
     // Claude's trusted Bash access); untrusted jobs always stay read-only.
-    const outerSandbox = baseEnv.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
-    const inOuterSandbox = outerSandbox === '1' || outerSandbox === 'true'
     const sandboxMode = ctx.trustTier === 'trusted'
-      ? (inOuterSandbox ? 'danger-full-access' : 'workspace-write')
+      ? (isInOuterSandbox(baseEnv) ? 'danger-full-access' : 'workspace-write')
       : 'read-only'
 
     // Codex keeps the login on the host, so our own sandbox does not wrap it.
@@ -396,7 +416,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     // Write per-job MCP servers once with O_CREAT | O_EXCL | O_NOFOLLOW inside daemon-owned
     // read-only agentConfigDir so no MCP URLs, args, or env secrets appear on CLI argv and
     // resume turns never overwrite or follow symlinks planted by earlier turns.
-    let codexHomeDir: string | undefined = useSandboxedSessionDir ? ctx.sandbox.sessionDir : undefined
+    const isSeparate = !login && !wrapCommand && hasOwnLogins(baseEnv)
+    let codexHomeDir: string | undefined = useSandboxedSessionDir || isSeparate ? ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home') : undefined
     if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
       const codexConfigPath = join(ctx.sandbox.agentConfigDir, 'codex-config.toml')
       const configToml = renderCodexMcpConfigToml(ctx.sandbox.mcps)
@@ -442,9 +463,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       ...toolBrokerEnv(ctx),
       ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
     })
-    const wrapped = wrapCommand
-      ? wrapCommand(binary, args, env)
-      : { ...(login ? endWithParent(binary, args, env.PATH) : { command: binary, args }), env }
+    const wrapped = isSeparate
+      ? await startSeparately(ctx, binary, args, env, codexLoginFolder(baseEnv))
+      : wrapCommand
+        ? wrapCommand(binary, args, env)
+        : { ...(login ? endWithParent(binary, args, env.PATH) : { command: binary, args }), env }
 
     if (wrapCommand && sandboxMode !== 'danger-full-access') {
       const test = wrapCommand(binary, COMMAND_TEST, env)

@@ -73,46 +73,58 @@ export function privateFolders(ctx: DriverRunContext, home: string | undefined):
   return isInside ? [] : homes
 }
 
-function startFolder(ctx: DriverRunContext): string {
+/** The folders where a program and its shell keep settings, inside one home folder. */
+export function homeFolders(home: string): Record<string, string> {
+  return {
+    HOME: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    XDG_DATA_HOME: join(home, '.local/share'),
+    XDG_STATE_HOME: join(home, '.local/state'),
+    XDG_CACHE_HOME: join(home, '.cache'),
+  }
+}
+
+export function startFolder(ctx: DriverRunContext): string {
   return join(ctx.sandbox.agentConfigDir, 'start')
 }
 
+/** Where a job with a shell has its home folder, when no job may read the settings of another one. */
+export function jobHome(ctx: DriverRunContext): string {
+  return join(startFolder(ctx), 'home')
+}
+
 /**
- * Without a sandbox around it, an untrusted job gets a home folder that has no settings.
+ * Without a sandbox around it, a job that only reads gets a home folder that has no settings.
  * The folders of the program stay where they are, or move too when this job may not use a login.
+ * With `isSeparate`, each job has only folders of its own, also one with a shell.
  */
-export function separateHome(ctx: DriverRunContext, env: Record<string, string>): Record<string, string> {
-  const home = env.HOME?.trim() || homedir()
-  if (ctx.trustTier === 'trusted' || ctx.sandbox.wrapCommand)
+export function separateHome(ctx: DriverRunContext, env: Record<string, string>, isSeparate = false): Record<string, string> {
+  if (ctx.sandbox.wrapCommand || (ctx.trustTier === 'trusted' && !isSeparate))
     return {}
+  if (isSeparate)
+    return homeFolders(ctx.trustTier === 'trusted' ? jobHome(ctx) : startFolder(ctx))
+  const own = homeFolders(startFolder(ctx))
   // OpenCode starts programs from its cache, so a job without a login also leaves nothing there for the next one.
-  const folders = (parent: string) => ({
-    XDG_DATA_HOME: join(parent, '.local/share'),
-    XDG_STATE_HOME: join(parent, '.local/state'),
-    XDG_CACHE_HOME: join(parent, '.cache'),
-  })
-  return {
-    ...folders(home),
-    ...env,
-    ...(ctx.withoutLogin ? folders(startFolder(ctx)) : {}),
-    HOME: startFolder(ctx),
-    XDG_CONFIG_HOME: join(startFolder(ctx), '.config'),
-  }
+  return ctx.withoutLogin
+    ? own
+    : { ...homeFolders(env.HOME?.trim() || homedir()), ...env, HOME: own.HOME!, XDG_CONFIG_HOME: own.XDG_CONFIG_HOME! }
 }
 
 /**
  * Starts a program with all other files closed. It keeps what it needs to start: the program folders of this person,
  * its own files, and the certificates that the settings name. `login` is the only login that it may see.
+ * Only a job with a shell has `work` folders.
  */
 export async function closeOtherFiles(
   ctx: DriverRunContext,
   command: string,
   args: string[],
   env: Record<string, string>,
-  { login, guardNodePath, write, outsideEnv = env }: {
+  { login, guardNodePath, write, work = [], outsideEnv = env }: {
     login?: string
     guardNodePath?: string
     write: readonly string[]
+    work?: readonly string[]
     /** The settings before this job got a home folder of its own. */
     outsideEnv?: Record<string, string>
   },
@@ -123,15 +135,23 @@ export async function closeOtherFiles(
   return closeFiles({
     run: [
       // A program folder that surrounds the project or a login stays closed.
-      ...collectPermittedToolRoBinds(env, [], [workspaceDir, agentConfigDir, ...write, ...(login ? [login] : [])]),
+      ...collectPermittedToolRoBinds(env, [], [workspaceDir, agentConfigDir, ...write, ...work, ...(login ? [login] : [])]),
       ...(program ? [resolveLinkedProgram(program)?.files ?? program] : []),
       ...(real ? [packageFolder(real.file) ?? real.file] : []),
       ...(guardNodePath ? [guardNodePath] : []),
     ],
     read: [workspaceDir, agentConfigDir, ...[login, env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE].filter(path => path !== undefined), ...listCertificates(env.SSL_CERT_DIR)],
     write,
+    work,
     // Keep a start script when it works, because a person can set something in it.
   }, real?.needsHome ? real.file : command, args)
+}
+
+/** A start script of a manager looks for its settings in the home folder, and a job has another one. So start the program itself. */
+export async function findStartCommand(command: string, outsideEnv: Record<string, string>): Promise<string> {
+  const program = findProgram(command, outsideEnv.PATH)
+  const real = program ? await findRealProgram(program, outsideEnv) : undefined
+  return real?.needsHome ? real.file : command
 }
 
 /** A folder with certificates often holds only links to files in another folder. */
@@ -155,10 +175,11 @@ export async function prepareStart(
   ownFiles: Record<string, string> = {},
   /** Folders that the program writes to, also when all other files are closed. */
   ownFolders: string[] = [],
-  outsideEnv = env,
+  { isSeparate = false, outsideEnv = env }: { isSeparate?: boolean, outsideEnv?: Record<string, string> } = {},
 ): Promise<Result<StartCommand, TaskFailure>> {
   const { workspaceDir, wrapCommand } = ctx.sandbox
-  if (ctx.trustTier === 'trusted')
+  const hasShell = ctx.trustTier === 'trusted'
+  if (hasShell && (wrapCommand || !isSeparate))
     return ok({ ...(wrapCommand?.(command, args, env) ?? { command, args, env }), cwd: workspaceDir })
 
   // The agent cannot write to its config folder in a sandbox, so this folder keeps only our files.
@@ -176,10 +197,13 @@ export async function prepareStart(
   }))
   if (made._tag === 'Err')
     return made
-  if (ctx.sandbox.closesFiles) {
+  if (ctx.sandbox.closesFiles || isSeparate) {
     const tmp = join(startDir, 'tmp')
-    await Promise.all([tmp, ...ownFolders].map(folder => mkdir(folder, { recursive: true, mode: 0o700 })))
-    return ok({ ...await closeOtherFiles(ctx, command, args, env, { write: [startDir, ...ownFolders], outsideEnv }), env: { ...env, TMPDIR: tmp }, cwd: startDir })
+    await Promise.all([tmp, ...(hasShell ? [jobHome(ctx)] : []), ...ownFolders].map(folder => mkdir(folder, { recursive: true, mode: 0o700 })))
+    const start = ctx.sandbox.closesFiles
+      ? await closeOtherFiles(ctx, command, args, env, { write: hasShell ? ownFolders : [startDir, ...ownFolders], work: hasShell ? [workspaceDir, jobHome(ctx), tmp] : [], outsideEnv })
+      : { command: await findStartCommand(command, outsideEnv), args }
+    return ok({ ...start, env: { ...env, TMPDIR: tmp }, cwd: hasShell ? workspaceDir : startDir })
   }
   if (!wrapCommand)
     return ok({ command, args, env, cwd: startDir })

@@ -90,6 +90,7 @@ import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-depl
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
+import { findSharedLogins, isLoginProgram, signInForService, useServiceLogin } from './service-logins.ts'
 import {
   explainOldServiceFile,
   formatServiceInstallText,
@@ -612,6 +613,16 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   }
 
   if (args[0] === 'service') {
+    if (args[1] === 'login') {
+      const program = args[2]
+      if (!isLoginProgram(program) || args.length > 3)
+        return emitError({ _tag: 'Configuration', message: 'Use: pulldemon service login claude, or: pulldemon service login codex' }, false)
+      const signedIn = await signInForService(program, { env, ...(deps.platform ? { platform: deps.platform } : {}) })
+      if (signedIn._tag === 'Err')
+        return emitError(signedIn.error, false)
+      stdout(`The service now has its own ${signedIn.value.name} login.\nStart it again, so that it uses this login: pulldemon service restart\n`)
+      return 0
+    }
     const parsedService = parseServiceCliArgs(args.slice(1))
     if (parsedService._tag === 'Err')
       return emitError(parsedService.error, args.includes('--json'))
@@ -1370,8 +1381,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }
 
       const sandboxBackend = sandboxRes.value
+      const daemonEnv = useServiceLogin(env)
       const drivers = createDefaultDrivers({
-        env,
+        env: daemonEnv,
         profile,
         sandboxed: sandboxBackend !== 'none',
         ...(sandboxBackend === 'docker' && dockerImage ? { dockerImage } : {}),
@@ -1384,6 +1396,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const closesFiles = sandboxBackend === 'none' && canCloseFiles(deps.platform)
       if (sandboxBackend === 'none')
         stdout(`[pulld] ${describeClosedFiles(closesFiles)}\n`)
+      if (daemonEnv !== env)
+        stdout('[pulld] Claude login: the one of this service\n')
+      const sharedLogins = findSharedLogins(env)
+      if (sharedLogins.length > 0)
+        stdout(`[pulld] Warning: this service shares ${sharedLogins.join(' and ')} with you. Give it a login of its own, as docs/guides/sandbox.md shows.\n`)
       const holder = sandboxBackend === 'none' && outerSandbox && (deps.platform ?? process.platform) === 'linux' ? findSecretHolder(token) : undefined
       if (holder)
         stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --secrets-file, as docs/guides/sandbox.md shows.\n`)
@@ -1407,7 +1424,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         closesFiles,
         stateDir: daemonStateDir,
         ...(controlSocketPath ? { controlSocketPath } : {}),
-        env,
+        env: daemonEnv,
         fetch: fetchFn,
         onLog: (line) => {
           stdout(`${line}\n`)

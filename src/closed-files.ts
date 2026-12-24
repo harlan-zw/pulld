@@ -15,6 +15,8 @@ export interface OpenFiles {
   /** Read and start. */
   run?: readonly string[]
   write?: readonly string[]
+  /** Read, start and write. Only for a program with a shell. */
+  work?: readonly string[]
 }
 
 const SYSTEM_PROGRAMS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/nix/store']
@@ -25,12 +27,14 @@ const SYSTEM_PROGRAMS = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/nix/store'
 const SYSTEM_FILES = ['/etc', '/etc/resolv.conf', '/var/lib/ca-certificates', '/proc', '/sys', '/run/systemd/resolve']
 const DEVICES = ['/dev/null', '/dev/zero', '/dev/full', '/dev/random', '/dev/urandom', '/dev/tty']
 
+const WRITE_ACCESS = 'write-file,truncate,refer,make-reg,make-dir,make-sym,make-sock,make-fifo,remove-file,remove-dir'
 const FOLDER_ACCESS = {
   read: 'read-file,read-dir',
   run: 'read-file,read-dir,execute',
-  write: 'read-file,read-dir,write-file,truncate,refer,make-reg,make-dir,make-sym,make-sock,remove-file,remove-dir',
+  write: `read-file,read-dir,${WRITE_ACCESS}`,
+  work: `read-file,read-dir,execute,${WRITE_ACCESS}`,
 } as const
-const FILE_ACCESS = { read: 'read-file', run: 'read-file,execute', write: 'read-file,write-file,truncate' } as const
+const FILE_ACCESS = { read: 'read-file', run: 'read-file,execute', write: 'read-file,write-file,truncate', work: 'read-file,execute,write-file,truncate' } as const
 
 function allow(kind: keyof typeof FOLDER_ACCESS, paths: readonly string[]): string[] {
   return paths.flatMap((path) => {
@@ -45,7 +49,7 @@ function allow(kind: keyof typeof FOLDER_ACCESS, paths: readonly string[]): stri
   })
 }
 
-export function closeFiles({ read = [], run = [], write = [] }: OpenFiles, command: string, args: readonly string[]): { command: string, args: string[] } {
+export function closeFiles({ read = [], run = [], write = [], work = [] }: OpenFiles, command: string, args: readonly string[]): { command: string, args: string[] } {
   return {
     command: 'setpriv',
     args: [
@@ -53,6 +57,7 @@ export function closeFiles({ read = [], run = [], write = [] }: OpenFiles, comma
       ...allow('run', [...SYSTEM_PROGRAMS, ...run]),
       ...allow('read', [...SYSTEM_FILES, ...read]),
       ...allow('write', [...DEVICES, ...write]),
+      ...allow('work', work),
       command,
       ...args,
     ],
