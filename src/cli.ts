@@ -33,6 +33,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseToolSecretsInput, runActionFromEnv } from './action.ts'
@@ -166,6 +167,8 @@ export interface CliDeps {
   /** The daemon stopped, and no job of it is left. */
   onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
+  /** Asks a person at the terminal. Undefined means that the person stopped the program. */
+  ask?: (question: string) => Promise<string | undefined>
   now?: () => number
 }
 
@@ -616,6 +619,16 @@ function terminalWindow(env: NodeJS.ProcessEnv): { color?: boolean, width?: numb
   return isTTY ? { color: !env.NO_COLOR && env.TERM !== 'dumb', ...(columns ? { width: columns } : {}) } : {}
 }
 
+/** Asks one question. The end of the input, such as Ctrl+D, is an empty answer, and Ctrl+C is none. */
+function askAtTerminal(question: string): Promise<string | undefined> {
+  const terminal = createInterface({ input: process.stdin, output: process.stdout })
+  return new Promise<string | undefined>((resolveAnswer) => {
+    terminal.once('SIGINT', () => resolveAnswer(undefined))
+    terminal.once('close', () => resolveAnswer(''))
+    terminal.question(question, resolveAnswer)
+  }).finally(() => terminal.close())
+}
+
 export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? process.env
   const cwd = deps.cwd ?? process.cwd()
@@ -829,6 +842,17 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     if (!relayUrl)
       return emitError({ _tag: 'Configuration', message: '--relay-url is required (or set PULLD_RELAY_URL).' }, parsedOnboard.value.json)
 
+    const canAsk = !parsedOnboard.value.json && (deps.isTerminal ?? (process.stdin.isTTY === true && process.stdout.isTTY === true))
+      && !readReviewMachine(env, 'none', deps.platform ?? process.platform).ci
+    let stopped = false
+    const confirm = async (screen: string) => {
+      stdout(`${screen}\n`)
+      const answer = await (deps.ask ?? askAtTerminal)('Mark them as sensitive? [y/N] ')
+      stopped = answer === undefined
+      stdout('\n')
+      return answer === undefined ? undefined : /^y(?:es)?$/i.test(answer.trim())
+    }
+
     const outcome = await runOnboardRepo({
       repo,
       relayUrl,
@@ -844,6 +868,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(parsedOnboard.value.monitors !== undefined ? { monitors: parsedOnboard.value.monitors } : {}),
       prConformance: parsedOnboard.value.prConformance,
       forkCommands: parsedOnboard.value.forkCommands,
+      markSensitive: parsedOnboard.value.markSensitive,
+      ...(canAsk ? { confirm } : {}),
       varsOnly: parsedOnboard.value.varsOnly,
       ...(parsedOnboard.value.dir !== undefined ? { dir: parsedOnboard.value.dir } : {}),
       force: parsedOnboard.value.force,
@@ -852,11 +878,13 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(deps.exec ? { exec: deps.exec } : {}),
       ...(deps.readFile ? { readFile: deps.readFile } : {}),
     })
-    if (outcome._tag === 'Err')
-      return emitError(outcome.error, parsedOnboard.value.json)
+    if (outcome._tag === 'Err') {
+      const code = emitError(outcome.error, parsedOnboard.value.json)
+      return stopped ? stopExitCode('SIGINT') : code
+    }
 
     if (parsedOnboard.value.json) {
-      stdout(`${JSON.stringify(outcome.value)}\n`)
+      stdout(`${plainJson(outcome.value)}\n`)
     }
     else {
       stdout(formatOnboardTextOutput(outcome.value, {

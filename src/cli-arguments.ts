@@ -1126,6 +1126,7 @@ export interface ParsedOnboardArgs {
   monitors?: string[]
   prConformance: boolean
   forkCommands: boolean
+  markSensitive: boolean
   varsOnly: boolean
   dir?: string
   force: boolean
@@ -1149,7 +1150,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
       '--monitors',
       '--dir',
     ]),
-    new Set(['--review-only', '--pr-conformance', '--fork-commands', '--vars-only', '--force', '--dry-run', '--json']),
+    new Set(['--review-only', '--pr-conformance', '--fork-commands', '--mark-sensitive', '--vars-only', '--force', '--dry-run', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -1196,6 +1197,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
     ...(monitors !== undefined ? { monitors } : {}),
     prConformance: tokens.value.booleans.has('--pr-conformance'),
     forkCommands: tokens.value.booleans.has('--fork-commands'),
+    markSensitive: tokens.value.booleans.has('--mark-sensitive'),
     varsOnly: tokens.value.booleans.has('--vars-only'),
     ...(dir !== undefined ? { dir } : {}),
     force: tokens.value.booleans.has('--force'),
@@ -1583,6 +1585,7 @@ Options:
   --monitors <csv>                Generate pulld-monitors.yml for built-in monitors (ci-review,dependency-updates,eval-review,security-audit)
   --pr-conformance                Enable prConformance: true in .pulld.yaml
   --fork-commands                 Also generate pulld-commands.yml (requires pull_request_target enabled)
+  --mark-sensitive                Mark the costly files that setup finds as sensitive in a new .pulld.yaml, without a question
   --vars-only                     Only configure GitHub variables/secrets (skip workflow files)
   --dir <path>                    Local workspace directory to write workflows and .pulld.yaml
   --force                         Overwrite existing files when --dir is provided
@@ -1603,7 +1606,7 @@ Usage:
   pulld doctor [--relay URL] [--json]
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode review-only|laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]
   pulld onboard <owner/repo> --review-only --dir . [--public-key KEY] [--relay-url URL] [--dry-run] [--json]
-  pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
+  pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--mark-sensitive] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--secrets-file PATH] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
   pulld status [--review-budget STARTS] [--socket PATH] [--relay URL] [--token TOKEN] [--json]
