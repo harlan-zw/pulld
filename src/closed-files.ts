@@ -34,9 +34,14 @@ const FILE_ACCESS = { read: 'read-file', run: 'read-file,execute', write: 'read-
 
 function allow(kind: keyof typeof FOLDER_ACCESS, paths: readonly string[]): string[] {
   return paths.flatMap((path) => {
-    const info = statSync(path, { throwIfNoEntry: false })
-    // The rule belongs to the file itself, so follow the links first.
-    return info ? ['--landlock-rule', `path-beneath:${(info.isDirectory() ? FOLDER_ACCESS : FILE_ACCESS)[kind]}:${realpathSync(path)}`] : []
+    try {
+      // The rule belongs to the file itself, so follow the links first.
+      return ['--landlock-rule', `path-beneath:${(statSync(path).isDirectory() ? FOLDER_ACCESS : FILE_ACCESS)[kind]}:${realpathSync(path)}`]
+    }
+    catch {
+      // A file that is gone or belongs to somebody else stays closed. The program says what it misses.
+      return []
+    }
   })
 }
 
@@ -57,7 +62,7 @@ export function closeFiles({ read = [], run = [], write = [] }: OpenFiles, comma
 export function describeClosedFiles(closesFiles: boolean): string {
   return closesFiles
     ? 'In a review, the agent program can open only the project and its own files.'
-    : 'In a review, the agent program can also open other files here. To close them, Pulldemon needs Linux with util-linux 2.40 or later.'
+    : 'In a review, the agent program can also open other files here. To close them, Pulldemon needs util-linux 2.40 or later, and a Linux kernel with Landlock.'
 }
 
 /** Proves on this machine that a closed file stays closed, and that an open one does not. */

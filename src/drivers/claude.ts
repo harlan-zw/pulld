@@ -359,7 +359,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
       : own
-        ? { ...closeOtherFiles(ctx, binary, args, env, { login, write: own.write, ...(ctx.sandbox.guardNodePath ? { guardNodePath: ctx.sandbox.guardNodePath } : {}) }), env }
+        ? { ...await closeOtherFiles(ctx, binary, args, env, { login, write: own.write, outsideEnv: toStringEnv(claudeEnvironment(baseEnv)), ...(ctx.sandbox.guardNodePath ? { guardNodePath: ctx.sandbox.guardNodePath } : {}) }), env }
         : { command: binary, args, env }
 
     let sessionId: string | undefined = resumeSessionId

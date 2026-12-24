@@ -1,12 +1,13 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { canCloseFiles, closeFiles } from '../src/closed-files.ts'
+import { canCloseFiles, closeFiles, describeClosedFiles } from '../src/closed-files.ts'
 import { createAgyDriver, createClaudeDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
+import { closeOtherFiles } from '../src/drivers/start-folder.ts'
 import { ok } from '../src/types.ts'
 
 let folder: string
@@ -19,6 +20,8 @@ afterEach(() => rm(folder, { recursive: true, force: true }))
 
 it('says no on a system that cannot do it', () => {
   expect(canCloseFiles('darwin')).toBe(false)
+  // Some kernels have no Landlock, and a new util-linux does not help there.
+  expect(describeClosedFiles(false)).toMatch(/util-linux 2\.40.*Landlock/)
 })
 
 describe.runIf(canCloseFiles())('closeFiles', () => {
@@ -39,8 +42,49 @@ describe.runIf(canCloseFiles())('closeFiles', () => {
     expect(spawnSync(command, args, { encoding: 'utf8' }).stdout).toBe('other')
   })
 
+  it('starts also when the settings name a file that nobody can open', () => {
+    // /proc/1/root belongs to another person, so even its details are closed.
+    const { command, args } = closeFiles({ read: ['/proc/1/root/ca.pem', join(folder, 'gone'), join(folder, 'read')] }, 'cat', [join(folder, 'read', 'file')])
+    expect(spawnSync(command, args, { encoding: 'utf8' }).stdout).toBe('read')
+  })
+
   it('cannot look into a process outside', () => {
     expect(run(`cat /proc/${process.pid}/environ || echo no; cat /proc/${process.pid}/fd/1 || echo no; cat /proc/self/environ | grep -c OWN`, { OWN: '1' })).toBe('no\nno\n1\n')
+  })
+})
+
+describe.runIf(canCloseFiles())('how a closed program starts', () => {
+  const context = () => ({ sandbox: { workspaceDir: join(folder, 'read'), agentConfigDir: join(folder, 'write') } }) as never
+
+  it.each([
+    ['a script that starts the program in another folder', async (real: string, shims: string) => writeFile(join(shims, 'agent'), `#!/bin/sh\nexec "${real}" "$@"\n`, { mode: 0o755 })],
+    ['a link to a tool that starts the program', async (real: string, shims: string) => {
+      await writeFile(join(folder, 'manager'), `#!/bin/sh\n[ -f "$HOME/.manager" ] && exec "${real}" "$@"; echo "no such tool"; exit 1\n`, { mode: 0o755 })
+      await writeFile(join(folder, '.manager'), '')
+      await symlink(join(folder, 'manager'), join(shims, 'agent'))
+    }],
+  ])('starts the program itself, behind %s', async (_name, install) => {
+    const shims = join(folder, 'shims')
+    await Promise.all([shims, join(folder, 'versions/2')].map(path => mkdir(path, { recursive: true })))
+    // A native program, because a script would be only one more step.
+    const real = join(folder, 'versions/2/agent')
+    await copyFile('/bin/bash', real)
+    await chmod(real, 0o755)
+    await install(real, shims)
+    const env = { PATH: `${shims}:/usr/bin:/bin`, HOME: folder }
+    const { command, args } = await closeOtherFiles(context(), 'agent', ['-c', 'echo "$(<read/file)"'], { ...env, HOME: join(folder, 'write') }, { write: [], outsideEnv: env })
+    // The home folder of a job is another one, so a tool finds none of its settings there.
+    const run = spawnSync(command, args, { cwd: folder, env: { ...env, HOME: join(folder, 'write') }, encoding: 'utf8' })
+    expect(run).toMatchObject({ stdout: 'read\n', stderr: '' })
+  })
+
+  it('opens the certificates that a folder only links to', async () => {
+    const certificates = join(folder, 'hashed')
+    await mkdir(certificates)
+    await symlink(join(folder, 'other', 'file'), join(certificates, 'ab12.0'))
+    const env = { PATH: '/usr/bin:/bin', SSL_CERT_DIR: certificates }
+    const { command, args } = await closeOtherFiles(context(), 'cat', [join(certificates, 'ab12.0')], env, { write: [] })
+    expect(spawnSync(command, args, { env, encoding: 'utf8' }).stdout).toBe('other')
   })
 })
 
