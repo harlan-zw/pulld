@@ -23,6 +23,19 @@ describe('redactSecrets', () => {
     expect(out).not.toContain('supersecretvalue123')
   })
 
+  it('reads a long text that looks like many Codex tokens in a moment', () => {
+    const start = Date.now()
+    redactSecrets('rt_-'.repeat(100_000))
+    expect(Date.now() - start).toBeLessThan(1_000)
+  })
+
+  it('redacts a refresh token of Codex, and keeps names in code', () => {
+    const token = ['rt', 'Ab3dEf6hIj9kLmN2pQrS5tUv.WxY-z8'].join('_')
+    expect(redactSecrets(`"refresh_token":"${token}"`)).toBe('"refresh_token":"rt_***"')
+    for (const name of ['rt_mutex_slowlock_block_on_pi', 'rt_sigtimedwait_time64_v2', 'RT_CORE_DISPATCH_TABLE_V2'])
+      expect(redactSecrets(`call ${name}()`)).toBe(`call ${name}()`)
+  })
+
   it('redacts Anthropic, OpenAI, Bearer, JWT, PEM keys, and structured secret fields', () => {
     const pemKey = [
       '-----BEGIN RSA PRIVATE KEY-----',
@@ -57,6 +70,12 @@ describe('redactSecrets', () => {
     expect(out).not.toContain('SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c')
     expect(out).not.toContain('MIIEowIBAAKCAQEA')
     expect(out).not.toContain('my_super_secret_client_value_123')
+  })
+
+  it('finds a token inside a longer word', () => {
+    const token = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpM'
+    expect(redactSecrets(`www.eyJ-key-${token}-.x`)).toBe('www.[REDACTED_JWT]-.x')
+    expect(redactSecrets('x-access-token:a x-access-token:b:x-access-token:c@github.com')).toBe('x-access-token:a x-access-token:***@github.com')
   })
 
   it('redacts host-specific privateDetails case-insensitively and ignores very short entries', () => {

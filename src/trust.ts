@@ -53,6 +53,9 @@ export interface ReviewMachine {
   sandbox: SandboxBackend
   ci: boolean
   root: boolean
+  /** True when a program started the review, such as `pulldemon watch`. */
+  unattended?: boolean
+  mac?: boolean
 }
 
 export type AccessDecision
@@ -62,7 +65,8 @@ export type AccessDecision
      * this on in their own profile.
      */
     | { _tag: 'Refused', reason: string, next?: string, setting?: string }
-export type ProviderCredential = 'planLogin' | 'apiKey' | 'localModel'
+/** `chatGptLogin` is a plan login with one more rule: a person must start the review. */
+export type ProviderCredential = 'planLogin' | 'chatGptLogin' | 'apiKey' | 'localModel'
 export type ProviderAccess = Record<ProviderCredential, AccessDecision>
 
 type Owner = { _tag: 'You' } | {
@@ -136,8 +140,19 @@ function decidePlanLogin(change: ReviewedChange, machine: ReviewMachine, owner: 
       ? ALLOWED
       : refuse('Pulldemon does not use your own login for a pull request without the sandbox. Run the review again without --unsafe-no-sandbox.')
   }
-  // Bubblewrap can mount the login file alone. The other sandboxes cannot yet.
-  return machine.sandbox === 'bwrap' ? ALLOWED : refuse('Pulldemon can use your own login only on Linux for now.')
+  // Bubblewrap holds the login file alone. Seatbelt opens the Keychain to Apple's `security` program alone.
+  return machine.sandbox === 'docker'
+    ? refuse('Pulldemon cannot use your own login in Docker. Run the review without --sandbox docker.')
+    : ALLOWED
+}
+
+/** The extra rules for a ChatGPT login, when a plan login may review the change. */
+function decideChatGptLogin(machine: ReviewMachine): AccessDecision {
+  if (machine.mac)
+    return refuse('Pulldemon cannot use your ChatGPT login on a Mac yet. Use Claude Code or a local model.')
+  return machine.unattended
+    ? refuse('Automatic reviews use Claude, an API key or a model on this machine. OpenAI asks for a key when nobody starts the review.')
+    : ALLOWED
 }
 
 export function decideProviderAccess({ change, person, machine }: {
@@ -153,10 +168,12 @@ export function decideProviderAccess({ change, person, machine }: {
     const never = isPullRequest
       ? refuse(`Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason} ${again}`)
       : refuseFor({ ...owner, reason: `Without the sandbox, Pulldemon reviews only your own changes. ${owner.reason}`, next: again })
-    return { planLogin: never, apiKey: never, localModel: isPullRequest && change.fork ? never : ALLOWED }
+    return { planLogin: never, chatGptLogin: never, apiKey: never, localModel: isPullRequest && change.fork ? never : ALLOWED }
   }
+  const planLogin = decidePlanLogin(change, machine, owner)
   return {
-    planLogin: decidePlanLogin(change, machine, owner),
+    planLogin,
+    chatGptLogin: planLogin._tag === 'Allowed' ? decideChatGptLogin(machine) : planLogin,
     apiKey: owner._tag === 'You' || person.allowKeyFor.includes(owner.scope)
       ? ALLOWED
       : { ...refuseFor(owner), setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
