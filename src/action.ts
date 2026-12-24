@@ -5201,10 +5201,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       finalStatus = 'failed'
       terminalMessage = 'Review incomplete. The daemon did not return a structured review for this pull request.'
     }
-    else if (repoConfig.classifierMode === 'enforce' && reviews.some(review => review.classification === undefined)) {
-      finalStatus = 'failed'
-      terminalMessage = 'Review incomplete. Classifier enforce mode requires a structured classification for each review.'
-    }
   }
 
   if (finalStatus === 'cancelled') {
@@ -5333,6 +5329,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && repoConfig.classifierMode === 'enforce'
     && allowedOutputs.includes('post_review')
   let enforceIncompleteReason: string | undefined
+  let lacksOnlyClassification = false
   let enforceFailureCheckCompleted = false
   let enforceFailureStatusUpdated = false
   if (finalStatus === 'succeeded' && !options.dryRun && securityPassRequired && finalProposals.length === 0) {
@@ -5412,11 +5409,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     // In enforce mode, require structured classification and findings from the primary review
     // before running or merging the dedicated security pass so the secondary pass cannot backfill it.
-    const primaryMissingEnforceEvidence = enforceReviewEvidenceRequired
+    // With only the view of the risk missing, the findings are still worth reading. The review is partial, so it is never Ready.
+    lacksOnlyClassification = enforceReviewEvidenceRequired && mergeRiskFloor !== undefined
+      && postReviewProposal?.findings !== undefined && samePrReviews.some(review => review.classification === undefined)
+    if (lacksOnlyClassification && unreadParts.length === 0)
+      unreadParts.push('The reviewer did not say how risky this change is, and this repository requires that.')
+    const primaryMissingEnforceEvidence = enforceReviewEvidenceRequired && !lacksOnlyClassification
       && (
         mergeRiskFloor === undefined
         || postReviewProposal === undefined
-        || postReviewProposal.classification === undefined
         || postReviewProposal.findings === undefined
       )
     if (primaryMissingEnforceEvidence && !securityPassIncompleteReason) {
@@ -5424,9 +5425,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ? 'Classifier enforce mode requires a verified merge risk floor.'
         : postReviewProposal === undefined
           ? 'Classifier enforce mode requires a structured post_review proposal.'
-          : postReviewProposal.classification === undefined
-            ? 'Classifier enforce mode requires structured post_review classification from the primary review.'
-            : 'Classifier enforce mode requires structured post_review findings from the primary review.'
+          : 'Classifier enforce mode requires structured post_review findings from the primary review.'
     }
 
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
@@ -5434,7 +5433,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
     securityCheckSkipped = securityPassRequired && primaryAlreadyBlocked
-    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
+    // A person must run this review again, so a second pass now would only cost.
+    if (securityPassRequired && !primaryAlreadyBlocked && lacksOnlyClassification)
+      unreadParts.push('The separate security check did not run. It runs with the next review.')
+    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason && !lacksOnlyClassification) {
       if (securityDiffIncompleteReason) {
         securityPassIncompleteReason = securityDiffIncompleteReason
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -5677,7 +5679,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       trustTier,
       isExternalFork,
       dismissedFingerprints,
-      repoConfig,
+      repoConfig: lacksOnlyClassification ? { ...repoConfig, classifierMode: 'observe' } : repoConfig,
       ciStatus: effectiveCiStatus,
       requiredChecksEnforced: effectiveRequiredChecksEnforced,
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
@@ -6484,10 +6486,6 @@ function mergeReviewClassifications(
   const archWinner = ARCHITECTURE_STATUS_STRICTNESS[next.architecture.status] > ARCHITECTURE_STATUS_STRICTNESS[current.architecture.status]
     ? next.architecture
     : current.architecture
-  const invariantsChecked = [...new Set([
-    ...(current.architecture.invariantsChecked ?? []),
-    ...(next.architecture.invariantsChecked ?? []),
-  ])]
   const needsHuman = current.decisions.needsHuman || next.decisions.needsHuman
   const hasUnverifiedAssumptions = current.decisions.hasUnverifiedAssumptions === true || next.decisions.hasUnverifiedAssumptions === true
     ? true
@@ -6507,7 +6505,6 @@ function mergeReviewClassifications(
     architecture: {
       status: archWinner.status,
       reason: archWinner.reason,
-      ...(invariantsChecked.length > 0 ? { invariantsChecked } : {}),
     },
     decisions: {
       needsHuman,

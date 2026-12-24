@@ -1063,8 +1063,6 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
 }
 
 export const MAX_CLASSIFICATION_TEXT_CHARS = 500
-export const MAX_CLASSIFICATION_INVARIANT_CHARS = 280
-export const MAX_CLASSIFICATION_INVARIANTS = 32
 
 export function parseReviewClassification(raw: unknown): Result<ReviewClassification, TaskFailure> {
   if (!isPlainObject(raw))
@@ -1083,22 +1081,6 @@ export function parseReviewClassification(raw: unknown): Result<ReviewClassifica
     return err({ _tag: 'Configuration', message: 'post_review classification.architecture.status must be preserved, concern, or violated.' })
   if (!isNonEmptyString(raw.architecture.reason, MAX_CLASSIFICATION_TEXT_CHARS))
     return err({ _tag: 'Configuration', message: `post_review classification.architecture.reason must be a non-empty string up to ${MAX_CLASSIFICATION_TEXT_CHARS} chars.` })
-
-  let invariantsChecked: string[] | undefined
-  if (raw.architecture.invariantsChecked !== undefined && raw.architecture.invariantsChecked !== null) {
-    if (!Array.isArray(raw.architecture.invariantsChecked) || raw.architecture.invariantsChecked.length > MAX_CLASSIFICATION_INVARIANTS)
-      return err({ _tag: 'Configuration', message: `post_review classification.architecture.invariantsChecked must be an array of at most ${MAX_CLASSIFICATION_INVARIANTS} strings.` })
-    const checked: string[] = []
-    for (const item of raw.architecture.invariantsChecked) {
-      if (!isNonEmptyString(item, MAX_CLASSIFICATION_INVARIANT_CHARS))
-        return err({ _tag: 'Configuration', message: `post_review classification.architecture.invariantsChecked entries must be non-empty strings up to ${MAX_CLASSIFICATION_INVARIANT_CHARS} chars.` })
-      const trimmed = item.trim()
-      if (!checked.includes(trimmed))
-        checked.push(trimmed)
-    }
-    if (checked.length > 0)
-      invariantsChecked = checked
-  }
 
   if (!isPlainObject(raw.decisions))
     return err({ _tag: 'Configuration', message: 'post_review classification.decisions must be an object with boolean needsHuman.' })
@@ -1155,7 +1137,6 @@ export function parseReviewClassification(raw: unknown): Result<ReviewClassifica
     },
     architecture: {
       status: raw.architecture.status as ArchitectureStatus,
-      ...(invariantsChecked !== undefined ? { invariantsChecked } : {}),
       reason: raw.architecture.reason.trim(),
     },
     decisions: {

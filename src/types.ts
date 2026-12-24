@@ -37,7 +37,6 @@ export interface FourAxisClassification {
   }
   architecture: {
     status: ArchitectureStatus
-    invariantsChecked?: string[]
     reason: string
   }
   decisions: {

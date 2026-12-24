@@ -1,6 +1,6 @@
 import type { SafeOutputProposal } from './protocol.ts'
 import { hidePrivateKeys } from './private-key.ts'
-import { MAX_CLASSIFICATION_INVARIANT_CHARS, MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
+import { MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
 
 export { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle } from './markdown-neutralize.ts'
 export type { MarkdownNeutralizeMode, NeutralizeGitHubMarkdownOptions } from './markdown-neutralize.ts'
@@ -139,12 +139,6 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
       let scrubbedClassification: Extract<SafeOutputProposal, { type: 'post_review' }>['classification']
       if (proposal.classification !== undefined) {
         const c = proposal.classification
-        const scrubbedInvariants = c.architecture.invariantsChecked
-          ?.map(item => cleanOptionalClassificationText(item, MAX_CLASSIFICATION_INVARIANT_CHARS))
-          .filter((item): item is string => item !== undefined)
-        const dedupedInvariants = scrubbedInvariants && scrubbedInvariants.length > 0
-          ? [...new Set(scrubbedInvariants)]
-          : undefined
         const scrubbedQuestion = c.decisions.question !== undefined
           ? cleanOptionalClassificationText(c.decisions.question, MAX_CLASSIFICATION_TEXT_CHARS)
           : undefined
@@ -159,7 +153,6 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
           architecture: {
             status: c.architecture.status,
             reason: cleanRequiredClassificationText(c.architecture.reason, MAX_CLASSIFICATION_TEXT_CHARS),
-            ...(dedupedInvariants !== undefined ? { invariantsChecked: dedupedInvariants } : {}),
           },
           decisions: {
             needsHuman: c.decisions.needsHuman,
