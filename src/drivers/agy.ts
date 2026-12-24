@@ -4,6 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { redactSecrets } from '../scrubber.ts'
@@ -356,7 +357,8 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       ...sanitizeAgyEnv(baseEnv),
       ...toolBrokerEnv(ctx),
     })
-    const start = await prepareStart(ctx, binary, args, env, REVIEW_AGENT)
+    // Antigravity keeps its login, its settings and its lock files in one folder. Without it, it does not start.
+    const start = await prepareStart(ctx, binary, args, env, REVIEW_AGENT, [join(env.HOME?.trim() || homedir(), '.gemini')])
     if (start._tag === 'Err')
       return start
     const wrapped = start.value

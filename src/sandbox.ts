@@ -723,7 +723,7 @@ function isCoveredByPathPrefix(candidate: string, prefix: string): boolean {
   return normCandidate === normPrefix || normCandidate.startsWith(`${normPrefix}/`)
 }
 
-function collectPermittedToolRoBinds(
+export function collectPermittedToolRoBinds(
   env: Record<string, string>,
   coveredPrefixes: readonly string[],
   protectedRoots: readonly string[],
@@ -797,15 +797,20 @@ export function findProgram(command: string, pathVar: string | undefined): strin
   return candidates.find(candidate => existsSync(candidate))
 }
 
+/** The whole folder of the npm package that a program belongs to. */
+export function packageFolder(program: string): string | undefined {
+  return /^.*\/node_modules\/(?:@[^/]+\/)?[^/]+(?=\/)/.exec(program)?.[0]
+}
+
 /**
  * The real file behind a program link, and the files that it needs: its whole npm package folder, or
  * the one file that a native installer links to. Undefined when the program is not a link.
  */
-function resolveLinkedProgram(program: string): { target: string, files: string } | undefined {
+export function resolveLinkedProgram(program: string): { target: string, files: string } | undefined {
   const target = realpathSync(program)
   if (target === program || !isPermittedHostPath(target))
     return undefined
-  return { target, files: /^.*\/node_modules\/(?:@[^/]+\/)?[^/]+(?=\/)/.exec(target)?.[0] ?? target }
+  return { target, files: packageFolder(target) ?? target }
 }
 
 export function buildBwrapCommand(
@@ -1897,6 +1902,8 @@ export interface PrepareSandboxOptions {
   sandboxBackend?: SandboxBackend
   dockerImage?: string
   requireSandbox?: boolean
+  /** The result of `canCloseFiles`, for a job without a sandbox of its own. */
+  closesFiles?: boolean
   /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
   loginFile?: string
   /** The person's own Claude login on macOS. The same rule applies. */
@@ -2040,11 +2047,18 @@ export function alwaysHasShell(id: AgentBackend): boolean {
 
 /**
  * How far to trust the agent, which is not the same as the change. A review only reads, so its agent gets no shell,
- * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.
+ * no network tool and no MCP server, even in a trusted job. An answer to a comment, and work on a change from outside, only read too.
  */
 export function resolveAgentTrustTier(job: JobSpec): TrustTier {
-  const isReview = job.trigger === 'pr_review' || (job.allowedOutputs.includes('post_review') && !job.allowedOutputs.includes('propose_patch'))
-  return !isReview && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
+  // A maintainer can ask for a repair of a change from outside, but its files are still those of a stranger.
+  if (job.trustTier !== 'trusted' || job.trigger === 'pr_review' || job.metadata?.changeFromInside === false)
+    return 'untrusted'
+  if (job.allowedOutputs.includes('propose_patch'))
+    return 'trusted'
+  // Without a patch, only a repair, a scheduled run or a brokered tool needs a shell. `pulld tool` runs in one.
+  const isAnswer = job.allowedOutputs.some(output => output === 'post_review' || output === 'reply_review_comment')
+  const needsShell = job.trigger === 'repair' || job.trigger === 'schedule' || (job.allowedTools?.length ?? 0) > 0
+  return !isAnswer && needsShell && resolveJobLane(job) === 'patch' ? 'trusted' : 'untrusted'
 }
 
 /** A run that reads the change of somebody else. A trusted repair is not one: its author already has write access. */
@@ -2482,6 +2496,7 @@ export async function prepareJobSandbox(
       ...(options.macLogin ? { macLogin: options.macLogin } : {}),
       mcpConfigPath,
       mcps,
+      ...(options.closesFiles && !wrapCommand && resolveAgentTrustTier(options.job) === 'untrusted' ? { closesFiles: true } : {}),
       ...(wrapCommand ? { wrapCommand } : {}),
     }
 

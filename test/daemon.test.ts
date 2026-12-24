@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { describeClosedFiles } from '../src/closed-files.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { createRefusals, readRefusal, refuseOpenCode } from '../src/job-refusal.ts'
@@ -2553,6 +2554,9 @@ describe('startPulldDaemon', () => {
     ['a repair', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a fix that a comment asks for', { trigger: 'issue_comment', allowedOutputs: ['comment', 'propose_patch'] }, 'trusted'],
     ['a scheduled run', { trigger: 'schedule', allowedOutputs: ['upsert_issue'] }, 'trusted'],
+    ['a manual run with a brokered tool', { trigger: 'manual', allowedOutputs: ['upsert_issue'] }, 'trusted'],
+    ['a comment on a failed CI run', { trigger: 'ci_failure', allowedOutputs: ['comment'], allowedTools: [] }, 'untrusted'],
+    ['a comment after a release', { trigger: 'post_release', allowedOutputs: ['comment'], allowedTools: [] }, 'untrusted'],
   ] as const)('gives write tools to work that writes, never to a review: %s', async (_name, job, tools) => {
     const ws = new MockWebSocket('ws://localhost')
     const rules = await mkdtemp(join(tmpdir(), 'pulld-review-tools-'))
@@ -2586,7 +2590,7 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       ws.receiveFromRelay({
         _tag: 'JobAssign',
-        job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], backend: 'auto', trustTier: 'trusted', allowedTools: ['pr-list'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+        job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], allowedTools: 'allowedTools' in job ? [] : ['pr-list'], backend: 'auto', trustTier: 'trusted', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       const isTrusted = tools === 'trusted'
@@ -2617,6 +2621,7 @@ describe('startPulldDaemon', () => {
     ['a change from inside, in an untrusted workflow', { trustTier: 'untrusted', metadata: { changeFromInside: true, changeAuthors: ['ana'] } }, {}, 'claude', false, undefined],
     ['a scheduled run', { trigger: 'schedule', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, metadata: {} }, { CODEX_API_KEY: 'key' }, 'claude', false, undefined],
     ['a change from outside, with a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true, undefined],
+    ['a repair of a change from outside, by a program that can do it without a shell', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'], metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { CODEX_API_KEY: 'key', OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true, undefined],
     ['a change from outside, without a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, {}, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
     ['a change from outside, in a workflow that names Claude', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model. Set "agent: auto" in the workflow and in .pulld.yaml.'],
     ['a change from outside, in a workflow that names Claude, with a key only for Codex, which has a shell', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { CODEX_API_KEY: 'key' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
@@ -2640,7 +2645,7 @@ describe('startPulldDaemon', () => {
         probe: async () => ({ kind: id, id, ready: true }),
         run: async (ctx) => {
           runs.push({ program: id, withoutLogin: ctx.withoutLogin === true })
-          return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+          return ok({ finalText: '', proposals: [ctx.job.allowedOutputs.includes('post_review') ? { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] } : { type: 'comment', target: 'pr', number: 7, body: 'Done.' }] })
         },
         resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
       })),
@@ -2671,6 +2676,42 @@ describe('startPulldDaemon', () => {
     const refusals = createRefusals(job, 'untrusted')
     for (const sentence of [refusals.codex(), refusals.program('codex', false), refusals.model('codex')])
       expect(sentence).toContain(step)
+  })
+
+  it('ends only after a program saved its new login, also when the job is cancelled', async () => {
+    const ws = new MockWebSocket('ws://localhost')
+    let saveLogin = () => {}
+    const saved = new Promise<void>((resolve) => {
+      saveLogin = resolve
+    })
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-saves-login',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: ({ signal }) => new Promise(resolve => signal.addEventListener('abort', () => resolve(err({ _tag: 'Permanent', message: 'cancelled' })))),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        finish: () => saved,
+      }],
+      env: {},
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    ws.open()
+    await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+    ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ backend: 'auto', allowedOutputs: ['post_review'] }) })
+    await waitFor(() => handle.activeJobIds().length === 1)
+    let isStopped = false
+    const stopping = handle.stop('test', { force: true }).then(() => {
+      isStopped = true
+    })
+    await waitFor(() => handle.activeJobIds().length === 0)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(isStopped).toBe(false)
+    saveLogin()
+    await stopping
   })
 
   it('shows only a whole sentence of its own in a public comment', () => {
@@ -2753,6 +2794,7 @@ describe('startPulldDaemon', () => {
       profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4, planLoginNotFor: ['renovate[bot]'] },
       drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
       controlSocketPath: socket,
+      closesFiles: outerSandbox === '1',
       env: { ...process.env, PULLD_OUTER_SANDBOX: outerSandbox },
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
@@ -2831,6 +2873,7 @@ describe('startPulldDaemon', () => {
       let status = ''
       expect(await runCli(['status', '--socket', socket], { env: { HOME: dir }, stdout: text => status += text })).toBe(0)
       expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready, not for changes from outside)\nPlan login: not for changes from renovate[bot]\n`)
+      expect(status).toContain(describeClosedFiles(outerSandbox === '1'))
 
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })

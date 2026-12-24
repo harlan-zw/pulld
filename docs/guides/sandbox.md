@@ -134,13 +134,19 @@ Jobs in this setup share one home folder, and what a job leaves in the two login
 **Use repairs only for repositories that you trust equally.**
 
 - **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
-- **An answer to a comment only reads too.**
-- **Other trusted jobs keep a shell.** Examples are a repair, a scheduled run and work on a failed CI run.
+- **An answer to a comment only reads too.** So does each job for a change from outside the repository, also a repair that you ask for.
+- **Other trusted jobs keep a shell** when they may change files, run on a schedule, or use a brokered tool. A repair is one.
 
 Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
 For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
 With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
 With `pulldemon service install`, `pulldemon status` shows which programs are not for reviews.
+
+With `PULLD_OUTER_SANDBOX=1`, all jobs share one home folder and one temporary folder. A review then starts with all other files closed.
+The agent program can open the project, the system folders and its own login. It cannot open the login of another program, the profile, or the files of another job.
+Claude Code also cannot open your earlier sessions. OpenCode and Antigravity can, because they keep them beside the login.
+The program can still see the command lines of other processes.
+This needs util-linux 2.40 or later, such as in Ubuntu 26.04 or Debian 13, and a Linux kernel with Landlock. `pulldemon status` says if it works on your machine.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 

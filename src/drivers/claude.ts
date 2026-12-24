@@ -4,9 +4,10 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { mkdir, symlink } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
-import { checkClaudeAuthentication } from '../claude-readiness.ts'
+import { checkClaudeAuthentication, renewClaudeLogin } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
@@ -15,12 +16,14 @@ import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUn
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
+import { closeOtherFiles, startFolder } from './start-folder.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
   env?: NodeJS.ProcessEnv
   spawn?: typeof spawn
   checkAuth?: typeof checkClaudeAuthentication
+  renewLogin?: typeof renewClaudeLogin
   checkGuard?: typeof checkPathGuard
 }
 
@@ -130,10 +133,27 @@ async function findGuardCommand(
   return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
 }
 
-function buildSettingsJson(loginFile: string, guardCommand: string | undefined): string {
+/** The folders where Claude writes. The folder around them stays closed, so Claude cannot replace the login. */
+const CLAUDE_FOLDERS = ['projects', 'sessions', 'plugins', 'backups', 'debug', 'plans', 'todos', 'shell-snapshots']
+
+/** Gives Claude a config folder of its own, with a link to the login. Claude on this machine renews the login, never the review. */
+async function prepareConfigFolder(ctx: DriverRunContext, login: string): Promise<{ folder: string, link: string, write: string[] }> {
+  const folder = join(startFolder(ctx), 'claude')
+  const link = join(folder, '.credentials.json')
+  const write = [...CLAUDE_FOLDERS.map(name => join(folder, name)), join(startFolder(ctx), 'tmp')]
+  await Promise.all(write.map(path => mkdir(path, { recursive: true, mode: 0o700 })))
+  // The next turn of the same job finds the link.
+  await symlink(login, link).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST')
+      throw error
+  })
+  return { folder, link, write }
+}
+
+function buildSettingsJson(loginFiles: readonly string[], guardCommand: string | undefined): string {
   return JSON.stringify({
     // A second lock on the login, inside Claude itself. The path is a pattern there, so "?" stands for its special characters.
-    permissions: { deny: [`Read(/${loginFile.replace(/[\\[\]]/g, '?')})`] },
+    permissions: { deny: loginFiles.map(file => `Read(/${file.replace(/[\\[\]]/g, '?')})`) },
     ...(guardCommand
       ? {
           hooks: {
@@ -263,6 +283,17 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
   const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawn ?? spawn
   const checkAuth = options.checkAuth ?? checkClaudeAuthentication
+  const renewLogin = options.renewLogin ?? renewClaudeLogin
+  let renewal: Promise<void> | undefined
+  /** All jobs wait for the same renewal, because the server takes the old login only once. */
+  const renewOnce = (): Promise<void> => renewal ??= renewLogin({ command: binary, env: baseEnv }).finally(() => {
+    renewal = undefined
+  })
+  /** A cancelled job waits no longer, but the renewal goes on, and `finish` waits for its end. */
+  const renewBeforeJob = (signal: AbortSignal): Promise<void> => Promise.race([
+    renewOnce(),
+    new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+  ])
   const checkGuard = options.checkGuard ?? checkPathGuard
 
   const executeTurn = async (
@@ -319,8 +350,22 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     if (!resumeSessionId && !ownReview && ctx.systemPrompt.trim().length > 0)
       args.push('--append-system-prompt', ctx.systemPrompt)
 
+    const login = ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv)
+    let own: Awaited<ReturnType<typeof prepareConfigFolder>> | undefined
+    if (ctx.sandbox.closesFiles) {
+      // The review can only read the login, so renew one that is too old before it starts.
+      await renewBeforeJob(ctx.signal)
+      if (ctx.signal.aborted)
+        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
+      const auth = await checkAuth({ command: binary, env: baseEnv })
+      if (auth._tag === 'Err' && auth.error._tag === 'Authorization')
+        return err({ _tag: 'Authorization', message: 'Claude authentication failed. Run claude auth login, then retry.' })
+      own = await prepareConfigFolder(ctx, login)
+    }
+
     const env = withExplicitGitFolders({
       ...toStringEnv(claudeEnvironment(baseEnv)),
+      ...(own ? { HOME: startFolder(ctx), CLAUDE_CONFIG_DIR: own.folder, TMPDIR: join(startFolder(ctx), 'tmp') } : {}),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -338,11 +383,13 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       return guard
     if (ctx.signal.aborted)
       return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
-    args.push('--settings', buildSettingsJson(ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv), guard?.value))
+    args.push('--settings', buildSettingsJson([login, ...(own ? [own.link] : [])], guard?.value))
 
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
-      : { command: binary, args, env }
+      : own
+        ? { ...await closeOtherFiles(ctx, binary, args, env, { login, write: own.write, outsideEnv: toStringEnv(claudeEnvironment(baseEnv)), ...(ctx.sandbox.guardNodePath ? { guardNodePath: ctx.sandbox.guardNodePath } : {}) }), env }
+        : { command: binary, args, env }
 
     let sessionId: string | undefined = resumeSessionId
     let resultText: string | undefined
@@ -692,6 +739,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
   return {
     id: 'claude',
+    finish: async () => renewal,
     async probe(signal?: AbortSignal): Promise<DaemonDriverStatus> {
       if (signal?.aborted)
         return { kind: 'claude', id: 'claude', ready: false, detail: 'Probe cancelled.' }

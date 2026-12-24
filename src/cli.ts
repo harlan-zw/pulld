@@ -60,6 +60,7 @@ import {
   RELAY_HELP_TEXT,
   SERVICE_HELP_TEXT,
 } from './cli-arguments.ts'
+import { canCloseFiles, describeClosedFiles } from './closed-files.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { requestControl } from './control.ts'
 import { findSecretHolder, hideStartSecrets, ignoreDebuggerSignal } from './daemon-start.ts'
@@ -205,6 +206,8 @@ function formatDaemonStatusCard(
     const modePart = local.mode ? ` · mode=${local.mode}` : ''
     lines.push(`Pulld Daemon: ${local.daemonId} (${connState} · pool=${local.pool}${modePart})`)
     lines.push(`Sandbox: ${local.sandboxBackend} · Uptime: ${formatDurationShort(local.uptimeSec)} · Active: ${local.activeJobs}/${local.maxConcurrency}`)
+    if (local.closesFiles !== undefined)
+      lines.push(describeClosedFiles(local.closesFiles))
     const providers = local.drivers.length > 0
       ? local.drivers.map((d) => {
           if (!d.ready)
@@ -1376,6 +1379,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')
         : sandboxBackend
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
+      const closesFiles = sandboxBackend === 'none' && canCloseFiles(deps.platform)
+      if (sandboxBackend === 'none')
+        stdout(`[pulld] ${describeClosedFiles(closesFiles)}\n`)
       const holder = sandboxBackend === 'none' && outerSandbox && (deps.platform ?? process.platform) === 'linux' ? findSecretHolder(token) : undefined
       if (holder)
         stdout(`[pulld] Warning: ${holder} in your outer sandbox also holds the daemon token. Start the daemon with --secrets-file, as docs/guides/sandbox.md shows.\n`)
@@ -1396,6 +1402,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         sandboxBackend,
         ...(dockerImage ? { dockerImage } : {}),
         requireSandbox: sandboxBackend !== 'none',
+        closesFiles,
         stateDir: daemonStateDir,
         ...(controlSocketPath ? { controlSocketPath } : {}),
         env,

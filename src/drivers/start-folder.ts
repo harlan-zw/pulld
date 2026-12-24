@@ -1,10 +1,12 @@
 import type { Result, TaskFailure } from '../types.ts'
 import type { DriverRunContext } from './types.ts'
-import { realpathSync } from 'node:fs'
+import { readdirSync, realpathSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { DOCKER_GUEST_WORKSPACE_DIR } from '../sandbox.ts'
+import { closeFiles } from '../closed-files.ts'
+import { findRealProgram } from '../real-program.ts'
+import { collectPermittedToolRoBinds, DOCKER_GUEST_WORKSPACE_DIR, findProgram, packageFolder, resolveLinkedProgram } from '../sandbox.ts'
 import { err, ok } from '../types.ts'
 
 /*
@@ -71,26 +73,77 @@ export function privateFolders(ctx: DriverRunContext, home: string | undefined):
   return isInside ? [] : homes
 }
 
-function startFolder(ctx: DriverRunContext): string {
+export function startFolder(ctx: DriverRunContext): string {
   return join(ctx.sandbox.agentConfigDir, 'start')
 }
 
 /**
  * Without a sandbox around it, an untrusted job gets a home folder that has no settings.
- * The folder with the login stays where it is, or moves too when this job may not use a login.
+ * The folders of the program stay where they are, or move too when this job may not use a login.
  */
 export function separateHome(ctx: DriverRunContext, env: Record<string, string>): Record<string, string> {
   const home = env.HOME?.trim() || homedir()
   if (ctx.trustTier === 'trusted' || ctx.sandbox.wrapCommand)
     return {}
+  // OpenCode starts programs from its cache, so a job without a login also leaves nothing there for the next one.
+  const folders = (parent: string) => ({
+    XDG_DATA_HOME: join(parent, '.local/share'),
+    XDG_STATE_HOME: join(parent, '.local/state'),
+    XDG_CACHE_HOME: join(parent, '.cache'),
+  })
   return {
-    XDG_DATA_HOME: join(home, '.local/share'),
-    XDG_STATE_HOME: join(home, '.local/state'),
-    XDG_CACHE_HOME: join(home, '.cache'),
+    ...folders(home),
     ...env,
-    ...(ctx.withoutLogin ? { XDG_DATA_HOME: join(startFolder(ctx), '.local/share') } : {}),
+    ...(ctx.withoutLogin ? folders(startFolder(ctx)) : {}),
     HOME: startFolder(ctx),
     XDG_CONFIG_HOME: join(startFolder(ctx), '.config'),
+  }
+}
+
+/**
+ * Starts a program with all other files closed. It keeps what it needs to start: the program folders of this person,
+ * its own files, and the certificates that the settings name. `login` is the only login that it may see.
+ */
+export async function closeOtherFiles(
+  ctx: DriverRunContext,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+  { login, guardNodePath, write, outsideEnv = env }: {
+    login?: string
+    guardNodePath?: string
+    write: readonly string[]
+    /** The settings before this job got a home folder of its own. */
+    outsideEnv?: Record<string, string>
+  },
+): Promise<{ command: string, args: string[] }> {
+  const { workspaceDir, agentConfigDir } = ctx.sandbox
+  const program = findProgram(command, env.PATH)
+  const real = program ? await findRealProgram(program, outsideEnv) : undefined
+  return closeFiles({
+    run: [
+      // A program folder that surrounds the project or a login stays closed.
+      ...collectPermittedToolRoBinds(env, [], [workspaceDir, agentConfigDir, ...write, ...(login ? [login] : [])]),
+      ...(program ? [resolveLinkedProgram(program)?.files ?? program] : []),
+      ...(real ? [packageFolder(real.file) ?? real.file] : []),
+      ...(guardNodePath ? [guardNodePath] : []),
+    ],
+    read: [workspaceDir, agentConfigDir, ...[login, env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE].filter(path => path !== undefined), ...listCertificates(env.SSL_CERT_DIR)],
+    write,
+    // Keep a start script when it works, because a person can set something in it.
+  }, real?.needsHome ? real.file : command, args)
+}
+
+/** A folder with certificates often holds only links to files in another folder. */
+function listCertificates(folder: string | undefined): string[] {
+  if (!folder)
+    return []
+  try {
+    return [folder, ...readdirSync(folder, { withFileTypes: true }).filter(entry => entry.isSymbolicLink()).map(entry => join(folder, entry.name))]
+  }
+  catch {
+    // Nobody can read this folder, so the program cannot use it either.
+    return []
   }
 }
 
@@ -100,6 +153,9 @@ export async function prepareStart(
   args: string[],
   env: Record<string, string>,
   ownFiles: Record<string, string> = {},
+  /** Folders that the program writes to, also when all other files are closed. */
+  ownFolders: string[] = [],
+  outsideEnv = env,
 ): Promise<Result<StartCommand, TaskFailure>> {
   const { workspaceDir, wrapCommand } = ctx.sandbox
   if (ctx.trustTier === 'trusted')
@@ -120,6 +176,11 @@ export async function prepareStart(
   }))
   if (made._tag === 'Err')
     return made
+  if (ctx.sandbox.closesFiles) {
+    const tmp = join(startDir, 'tmp')
+    await Promise.all([tmp, ...ownFolders].map(folder => mkdir(folder, { recursive: true, mode: 0o700 })))
+    return ok({ ...await closeOtherFiles(ctx, command, args, env, { write: [startDir, ...ownFolders], outsideEnv }), env: { ...env, TMPDIR: tmp }, cwd: startDir })
+  }
   if (!wrapCommand)
     return ok({ command, args, env, cwd: startDir })
   // Each sandbox enters the project before it starts a command, so leave it again.

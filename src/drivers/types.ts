@@ -43,6 +43,8 @@ export interface DriverSandboxPaths {
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */
   mcps: Record<string, McpServerConfig>
+  /** True when a program that only reads can start with all files closed, except the ones that it needs. */
+  closesFiles?: boolean
   /** Optional wrapper function that wraps [binary, ...args] inside an OS sandbox (bwrap, seatbelt, or docker). */
   wrapCommand?: (command: string, args: string[], env: Record<string, string>) => {
     command: string
@@ -102,6 +104,8 @@ export interface AgentDriver {
   readonly id: ConcreteAgentBackend
   probe: (signal?: AbortSignal) => Promise<DaemonDriverStatus>
   run: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
+  /** Ends when no work is left that a stop would break, such as the renewal of a login. The daemon waits for it. */
+  finish?: () => Promise<void>
   /** The provider's own code review, when it has one. It ignores our prompts and returns one `post_review`. */
   review?: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
   resume: (
