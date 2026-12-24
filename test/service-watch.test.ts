@@ -14,7 +14,7 @@ async function run(args: string[], readings: [pid: number, state: string][], log
     const line = `${command} ${rest.join(' ')}`
     if (rest.includes('show')) {
       const [pid, state] = readings[Math.min(next++, readings.length - 1)]!
-      return { exitCode: 0, stdout: `MainPID=${pid}\nActiveState=${state}\n`, stderr: '' }
+      return { exitCode: 0, stdout: rest.includes('--property=ExecMainPID') ? 'ExecMainPID=21\n' : `MainPID=${pid}\nActiveState=${state}\n`, stderr: '' }
     }
     calls.push(line)
     return { exitCode: 0, stdout: command === 'journalctl' ? log : '', stderr: '' }
@@ -59,7 +59,8 @@ describe('a service command says what became of the service', () => {
     expect({ code, stdout }).toEqual({ code: 1, stdout: '' })
     expect(stderr).toMatch(/^The service did not stay up\. Its last words were:\n\n {2}Bubblewrap is not there\.\n {2}token \S+\n\nSee the whole log:\n {2}pulldemon service logs\n$/)
     expect(stderr).not.toContain('ghp_0123456789')
-    expect(calls.at(-1)).toMatch(/^journalctl /)
+    // Only the program that ended, not the one before it.
+    expect(calls.at(-1)).toMatch(/^journalctl .* _PID=21 /)
   })
 
   it('a job is still running', async () => {

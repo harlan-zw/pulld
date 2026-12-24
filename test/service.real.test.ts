@@ -108,10 +108,13 @@ describe.runIf(enabled)(`the background service with ${manager}`, () => {
     const before = relay.connections()
     const restarted = await run('pulldemon service restart')
     expect(restarted).toMatchObject({ code: 0, text: expect.stringContaining('A job is still running. The service finishes it first') })
+    const start = Date.now()
     await waitForEvent('job.completed')
     expect(relay.frames.map(frame => frame.event?.proposal?.body)).toContain('ran in a sandbox: yes')
     expect(lastEvent('job.completed')).toMatchObject({ status: 'succeeded' })
     await relay.waitForConnection(before)
+    // The job needs 12 seconds in all. The service must not wait much longer.
+    expect(Date.now() - start).toBeLessThan(15_000)
     expect((await run('find /tmp -maxdepth 1 -name "pulld-job-*" | wc -l')).text.trim()).toBe('0')
 
     // The person removes the service, and the job that runs still gets its time.
@@ -138,7 +141,7 @@ describe.runIf(enabled)(`the background service with ${manager}`, () => {
     await run(`pulldemon init --mode laptop --force --relay ${relay.url}`)
     const installed = await run('pulldemon service install')
     expect(installed).toMatchObject({ code: 1, text: expect.stringMatching(/The service did not stay up\. Its last words were:\n\n[\s\S]*token[\s\S]*pulldemon service logs\n/i) })
-    expect(installed.text).not.toContain('Installed')
+    expect(installed.text).not.toMatch(/Installed|SIGTERM/)
   }, 120_000)
 
   it('follows an update from the published version with one command', async () => {

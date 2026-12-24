@@ -55,9 +55,11 @@ export async function watchUnit(exec: ServiceExecFn, unit: string, before: numbe
   return 'down'
 }
 
-/** The last different lines that the program itself wrote. systemd adds its own lines to the same log. */
+/** The last different lines of the program that ended. The same log has lines of systemd and of earlier programs. */
 export async function readLastWords(exec: ServiceExecFn, unit: string): Promise<string[]> {
-  const answer = await exec('journalctl', ['--user', `_SYSTEMD_USER_UNIT=${unit}`, '-n', '20', '-o', 'cat', '--no-pager']).catch(() => undefined)
+  const ended = await exec('systemctl', ['--user', 'show', unit, '--property=ExecMainPID']).catch(() => undefined)
+  const pid = /^ExecMainPID=([1-9]\d*)$/m.exec(ended?.stdout ?? '')?.[1]
+  const answer = await exec('journalctl', ['--user', `_SYSTEMD_USER_UNIT=${unit}`, ...(pid ? [`_PID=${pid}`] : []), '-n', '20', '-o', 'cat', '--no-pager']).catch(() => undefined)
   const lines = redactSecrets(answer?.stdout ?? '').split('\n').map(line => line.trimEnd()).filter(Boolean)
   return [...new Set(lines)].slice(-6)
 }
