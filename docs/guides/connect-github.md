@@ -160,6 +160,8 @@ npm install --global pulldemon@latest
 pulldemon service restart
 ```
 
+If you set up the service with a version before 0.29.0, update Pulldemon, and then run `pulldemon service install --force` once.
+
 If you set up the service with `npx` or pnpm, it does not start the new copy. After every update of the package, run this command. It also restarts the service:
 
 ```bash

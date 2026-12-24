@@ -531,18 +531,20 @@ interface LocalExecResult {
   stderrTruncated?: boolean
 }
 
-async function defaultLocalExec(
+export async function defaultLocalExec(
   command: string,
   args: readonly string[],
   options: OnboardExecOptions & { signal?: AbortSignal, env?: NodeJS.ProcessEnv } = {},
 ): Promise<LocalExecResult> {
   const maxOutputChars = options.maxOutputChars ?? MAX_EXEC_OUTPUT_CHARS
+  const timeoutMs = options.timeoutMs ?? LOCAL_EXEC_TIMEOUT_MS
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.env ? { env: options.env } : {}),
-      ...(command === 'git' ? { env: withExplicitGitFolders(gitDiffEnvironment(process.env)) } : {}),
+      // `resolveGitRepoRoot` reads what Git says, so Git must say it in English.
+      ...(command === 'git' ? { env: { ...withExplicitGitFolders(gitDiffEnvironment(process.env)), LANGUAGE: 'C' } } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -556,8 +558,11 @@ async function defaultLocalExec(
         return
       settled = true
       child.kill('SIGTERM')
-      rejectExec(new Error(`Command "${command}" timed out after ${LOCAL_EXEC_TIMEOUT_MS}ms.`))
-    }, LOCAL_EXEC_TIMEOUT_MS)
+      // A program that it started can live on. Without this, its output would keep us open too.
+      child.stdout.destroy()
+      child.stderr.destroy()
+      rejectExec(new Error(`Command "${command}" timed out after ${timeoutMs}ms.`))
+    }, timeoutMs)
 
     const finishResolve = (result: LocalExecResult) => {
       if (settled)
@@ -624,7 +629,21 @@ function isOutputTruncated(res: LocalExecResult, maxOutputChars = MAX_EXEC_OUTPU
   return res.stdoutTruncated === true || res.stdout.length >= maxOutputChars
 }
 
-async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{ root?: string, isBare: boolean }> {
+/** The one thing to do next, with one command to copy. */
+export interface NextStep {
+  text: string
+  command: string
+}
+
+export function formatNextStep({ text, command }: NextStep): string {
+  return `${text}\n  ${command}`
+}
+
+export const NO_COMMIT_STEP: NextStep = { text: 'This project has no commit yet. Commit your work first. Then change a file, and review it:', command: 'npx pulldemon review' }
+const NO_MAIN_BRANCH_STEP: NextStep = { text: 'Cannot find a main or master branch. Name the branch to compare with, for example --base develop. Or review what you changed since your last commit:', command: 'npx pulldemon review --base HEAD' }
+
+/** Finds the project around a folder. `problem` says what to do when Git does not open one. */
+export async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{ root?: string, isBare: boolean, problem?: NextStep }> {
   const res = await safeExec(execFn, 'git', ['rev-parse', '--show-toplevel'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const top = res.value.stdout.trim()
@@ -632,11 +651,34 @@ async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{
       return { root: resolve(top), isBare: false }
   }
   // Git names its setting when it refuses a bare repository. See `withExplicitGitFolders`.
-  return { isBare: res._tag === 'Ok' && res.value.stderr.includes('safe.bareRepository') }
+  const isBare = res._tag === 'Ok' && res.value.stderr.includes('safe.bareRepository')
+  if (res._tag === 'Err' && res.error.message.includes('ENOENT'))
+    return { isBare, problem: { text: 'Pulldemon needs Git. Install it from https://git-scm.com, then run:', command: 'npx pulldemon review' } }
+  // Git also refuses a project that another user owns, for example in a container.
+  return { isBare, problem: res._tag === 'Ok' && res.value.stderr.includes('not a git repository')
+    ? { text: 'This folder is not a Git project. Go to your project folder, then run:', command: 'npx pulldemon review' }
+    : { text: 'Git does not open this folder. This command says why:', command: 'git status' } }
+}
+
+export async function hasCommit(execFn: OnboardExecFn, cwd: string): Promise<boolean> {
+  const head = await safeExec(execFn, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd })
+  return head._tag === 'Ok' && head.value.exitCode === 0
 }
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+/** Turns a failure of GitHub CLI into one next step. */
+function explainPullRequestReadFailure(failure: TaskFailure, repository: string, prNumber: number): TaskFailure {
+  const detail = failure.message
+  if (detail.includes('ENOENT'))
+    return { _tag: 'Configuration', message: 'Can\'t review yet. A pull request review needs the GitHub CLI.\n\nInstall it from https://cli.github.com, then run:\n  gh auth login' }
+  if (/gh auth login|HTTP 401/.test(detail))
+    return { _tag: 'Authorization', message: 'Can\'t review yet. The GitHub CLI is not signed in.\n\nRun this, then try again:\n  gh auth login' }
+  if (/HTTP 404/.test(detail))
+    return { _tag: 'Permanent', message: `GitHub did not find pull request #${prNumber} in ${repository}. Check the number. If the repository is private, check that your GitHub login can read it.` }
+  return { ...failure, message: `Could not read pull request #${prNumber} from GitHub: ${detail}` }
 }
 
 /**
@@ -652,10 +694,13 @@ async function readPatchViaGh(execFn: OnboardExecFn, cwd: string, path: string, 
     : first
 }
 
-async function detectOriginRepository(
-  execFn: OnboardExecFn,
-  cwd: string,
-): Promise<{ repository: string, hostname?: string } | undefined> {
+interface OriginRepository {
+  repository: string
+  hostname?: string
+}
+
+/** Reads the address of `origin`. It asks only Git. */
+export async function readOriginRepository(execFn: OnboardExecFn, cwd: string): Promise<OriginRepository | undefined> {
   const res = await safeExec(execFn, 'git', ['remote', 'get-url', 'origin'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const remoteUrl = res.value.stdout.trim()
@@ -669,6 +714,13 @@ async function detectOriginRepository(
     if (fallbackMatch?.[1])
       return { repository: fallbackMatch[1] }
   }
+  return undefined
+}
+
+async function detectOriginRepository(execFn: OnboardExecFn, cwd: string): Promise<OriginRepository | undefined> {
+  const origin = await readOriginRepository(execFn, cwd)
+  if (origin)
+    return origin
   const ghRepo = await safeExec(execFn, 'gh', ['repo', 'view', '--json', 'nameWithOwner,url'], { cwd })
   if (ghRepo._tag === 'Ok' && ghRepo.value.exitCode === 0) {
     try {
@@ -693,7 +745,7 @@ async function detectOriginRepository(
   return undefined
 }
 
-async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+export async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const symRef = await safeExec(execFn, 'git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd })
   if (symRef._tag === 'Ok' && symRef.value.exitCode === 0 && symRef.value.stdout.trim())
     return symRef.value.stdout.trim()
@@ -972,7 +1024,7 @@ async function fetchRequiredContextsViaGh(
 }
 
 /** Names work in this folder that a review does not see. A review of commits leaves out every later edit. */
-async function describeLeftOutWork(execFn: OnboardExecFn, cwd: string, readsEdits: boolean): Promise<string | undefined> {
+export async function describeLeftOutWork(execFn: OnboardExecFn, cwd: string, readsEdits: boolean): Promise<string | undefined> {
   if (!readsEdits) {
     const edits = await safeExec(execFn, 'git', [...GIT_DIFF_NAMES, '--quiet', 'HEAD'], { cwd })
     if (edits._tag === 'Ok' && edits.value.exitCode === 1)
@@ -1491,10 +1543,10 @@ function describeCleanReview(result: LocalReviewResult): string[] {
 
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
-    const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
-      ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
-      : ''
-    return `No changes to review (${result.targetLabel}).\n${result.reading?.leftOut ? `${result.reading.leftOut}\n` : ''}${hint}`
+    const line = result.targetLabel === `${result.baseRef}..HEAD`
+      ? `No changes to review. This branch adds nothing to ${result.baseRef}, and you have no uncommitted edits.`
+      : `No changes to review (${result.targetLabel}).`
+    return `${line}\n${result.reading?.leftOut ? `${result.reading.leftOut}\n` : ''}`
   }
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
@@ -1630,14 +1682,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
     defaultLocalExec(command, args, { ...execOptions, ...(command === 'gh' ? { env: githubLogin.env } : {}), ...(signal ? { signal } : {}) }))
   const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
-  const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
+  const { root, isBare, problem } = await resolveGitRepoRoot(execFn, initialCwd)
   const cwd = root ?? initialCwd
 
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   if (options.post && prNumber === undefined) {
     return err({
       _tag: 'Configuration',
-      message: '--post needs a pull request. Run npx pulldemon review --pr <number> --post.',
+      message: '--post needs a pull request, for example: npx pulldemon review --pr 12 --post',
     })
   }
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
@@ -1751,7 +1803,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
     const prMetaRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     if (prMetaRes._tag === 'Err')
-      return prMetaRes
+      return err(explainPullRequestReadFailure(prMetaRes.error, repository, prNumber))
     if (prMetaRes.value.exitCode !== 0) {
       const detail = (prMetaRes.value.stderr || prMetaRes.value.stdout).trim() || `exit code ${prMetaRes.value.exitCode}`
       if (githubLogin.unusedToken && /gh auth login|HTTP 401/.test(detail)) {
@@ -1760,7 +1812,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           message: `${githubLogin.unusedToken} does not say which server it is for. Only if ${githubHostname} is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=${githubHostname}`,
         })
       }
-      return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })
+      return err(explainPullRequestReadFailure({ _tag: 'Permanent', message: detail }, repository, prNumber))
     }
     let parsedMeta: unknown
     try {
@@ -1866,12 +1918,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     repository = detected?.repository
     githubHostname ??= detected?.hostname
     const resolvedBase = baseRef ?? await detectDefaultBaseRef(execFn, cwd)
-    if (!resolvedBase) {
-      return err({
-        _tag: 'Configuration',
-        message: 'Cannot detect a default base branch (origin/HEAD, main, or master). Pass --base <ref> so policy and diff load from a trusted base commit.',
-      })
-    }
+    if (!resolvedBase)
+      return err({ _tag: 'Configuration', message: formatNextStep(problem ?? (await hasCommit(execFn, cwd) ? NO_MAIN_BRANCH_STEP : NO_COMMIT_STEP)) })
     baseRef = resolvedBase
 
     const [left, operator, right, extra] = resolvedBase.split(/(\.{2,3})/)
@@ -1885,7 +1933,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return headRes
     headSha = headRes.value.stdout.trim()
     if (headRes.value.exitCode !== 0 || !COMMIT_SHA_40_PATTERN.test(headSha))
-      return err({ _tag: 'Configuration', message: `Cannot resolve review commit "${headSpec}".` })
+      return err({ _tag: 'Configuration', message: problem ? formatNextStep(problem) : `Cannot resolve review commit "${headSpec}".` })
     workspaceCommit = headSha
     change = await readLocalChange(readCommand, headSpec)
     const resolvedBaseShaRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${baseSpec}^{commit}`], { cwd })
