@@ -1,6 +1,8 @@
 import type { JobEventPayload, SafeOutputProposal } from '../src/protocol.ts'
 import type { Scenario } from './fixtures/pull-request.ts'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { runAction } from '../src/action.ts'
+import { lintReviewText } from './fixtures/comment-lint.ts'
 import { firstLine } from './fixtures/one-answer.ts'
 import { finding, HEAD, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 
@@ -86,9 +88,19 @@ const before: [string, Partial<Scenario>][] = [
   ['Pulldemon turned on auto-merge for the last commit', { earlier: { commit: '1'.repeat(40), blocks: false }, label: 'pulld:ready', autoMergeBy: { login: 'pulld-bot[bot]', type: 'Bot' } }],
 ]
 
+/** Every fault in the words of all these comments. */
+const faults: string[] = []
+
 /** Everything that a person or GitHub sees of one run, in one row. */
 async function row(name: string, scenario: Scenario): Promise<string> {
   const seen = await reviewPullRequest({ checks: passed, ...scenario })
+  if (!seen.comment.includes('<!-- pulld:newest-stopped -->'))
+    faults.push(...lintReviewText(seen.comment, 'comment').map(fault => `${name}: ${fault}`))
+  // Only the check and the job can hold a merge, so the comment must say the same as they do.
+  if (seen.comment.includes('will not block') && (seen.jobFails || seen.check === 'failure'))
+    faults.push(`${name}: the comment denies a red job`)
+  if (seen.comment.includes('check fails until a review finishes') && !seen.jobFails)
+    faults.push(`${name}: the comment denies a green job`)
   const { 'review-status': status, 'review-reason': reason, 'review-verdict': verdict, 'review-retryable': retry } = seen.outputs
   return `| ${[
     name,
@@ -100,6 +112,75 @@ async function row(name: string, scenario: Scenario): Promise<string> {
     [status, reason || verdict, retry === 'true' ? 'try again' : ''].filter(Boolean).join(', '),
   ].join(' | ')} |`
 }
+
+/** These finished on 24 December 2026, and nobody saw their result. */
+describe('a review that finished', () => {
+  it.each<[string, Scenario, string]>([
+    ['#243: the service refused the security check', { policy: TWO_PASSES, jobs: [reviewed([slow])], service: ((calls = 0) => () => calls++ === 0 ? undefined : refuses(403, 'authorization_error')())() }, 'Please run the review again. The security check did not finish.'],
+    ['#276 and unhead#1092: the change was too large', { policy: TWO_PASSES, diff: tooLarge, jobs: [reviewed([slow])] }, 'Please read the rest yourself. No new problems found in the part reviewed.'],
+    ['#359: the security check found no free machine', { policy: TWO_PASSES, jobs: [reviewed([slow]), 'busy'] }, 'Please run the review again. The security check did not finish.'],
+    ['#377: its view of the risk could not be read', { policy: ENFORCE, jobs: [reviewed([slow], { unread: 'A part of the review could not be read: classification.' })] }, 'Please run the review again. A part of it is missing.'],
+  ])('shows what it found: %s', async (_name, scenario, line) => {
+    const seen = await reviewPullRequest({ checks: passed, ...scenario })
+    expect(firstLine(seen.comment)).toBe(`🟡 ${line}`)
+    expect(seen.comment).toContain('Slow query')
+    expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'], autoMerge: false })
+  })
+
+  it('pays for no security check that cannot see the whole change', async () => {
+    const seen = await reviewPullRequest({ checks: passed, policy: TWO_PASSES, diff: tooLarge, jobs: [reviewed([slow])] })
+    expect(seen.started).toBe(1)
+    expect(seen.comment).toContain('The diff is too large to review in full. Not read: `src/a.ts`.')
+  })
+
+  it('shows all of a text without a list of problems, and pays for no security check then', async () => {
+    const text = 'The fee is added twice in `src/a.ts`.\n\nThe total is wrong, @octocat.'
+    const seen = await reviewPullRequest({ checks: passed, policy: TWO_PASSES, jobs: [wroteText(text)] })
+    expect(seen.started).toBe(1)
+    expect(seen.comment).toContain('- The reviewer gave no list of problems.\n- The separate security check did not run. It runs with the next review.')
+    expect(seen.comment).toContain('The fee is added twice in `src/a.ts`.\n\nThe total is wrong, @\u200Boctocat.')
+  })
+
+  it('shows the text of a security check without a list, and pings nobody', async () => {
+    const seen = await reviewPullRequest({ checks: passed, policy: TWO_PASSES, jobs: [reviewed([slow]), wroteText('The token is in the log, @octocat.')] })
+    expect(seen.comment).toContain('The security check gave no list of problems. It wrote: The token is in the log, @\u200Boctocat.')
+    expect(seen.comment).toContain('Slow query')
+  })
+
+  it('changes nothing beside a review with a missing part', async () => {
+    const seen = await reviewPullRequest({ checks: passed, wantsAutoMerge: true, policy: 'preset: rapid\nautoMerge: true\n', path: 'docs/a.md', jobs: [[{ type: 'job.proposal', round: 1, proposal: { type: 'set_labels', number: 7, add: ['safe'], remove: [] } }, ...reviewed([], { autoMerge: true }).slice(0, -1), ...stops({ status: 'failed' })]] })
+    expect(seen).toMatchObject({ check: 'failure', autoMerge: false })
+    expect(seen.labels).not.toContain('safe')
+    expect(seen.comment).toContain('The run stopped after this answer.')
+  })
+
+  it('is in the log and in the check when GitHub takes no comment', async () => {
+    const seen = await reviewPullRequest({ checks: passed, jobs: [reviewed([finding('Fees are wrong')])], refusesReview: true })
+    expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'], error: 'GitHub returned HTTP 422.' })
+    for (const text of [seen.checkText, seen.logged.join('\n')])
+      expect(text).toContain('🔴 **Fix 1 problem before you merge.**\n\n**Fees are wrong.**')
+    expect(seen.checkText).not.toContain('<!-- pulld:')
+  })
+})
+
+describe('a job without a GitHub App', () => {
+  it('says beside a green result that a plan limit stopped the review', async () => {
+    vi.stubEnv('GITHUB_ACTIONS', 'true')
+    onTestFinished(() => void vi.unstubAllEnvs())
+    const warned = async (scenario: Scenario) => (await reviewPullRequest(scenario)).logged.filter(line => line.startsWith('::'))
+    expect(await warned({ withoutApp: true, jobs: [limit(true)] })).toEqual(['::warning title=Not reviewed::Not reviewed. The plan that runs reviews here reached its limit.'])
+    // A red job and a grey check say it already.
+    expect(await warned({ withoutApp: true, jobs: ['busy'] })).toEqual([])
+    expect(await warned({ jobs: [limit(true)] })).toEqual([])
+  })
+})
+
+it('starts no reviewer for a review that nobody could publish', async () => {
+  const fetch = vi.fn(async () => Response.json({}))
+  expect(await runAction({ repository: 'acme/app', headSha: HEAD, trigger: 'pr_review', prompt: 'Review it.', relayUrl: 'https://relay.example.com', relayToken: 'token', skipSnapshot: true, fetch, onLog: () => {} }))
+    .toMatchObject({ _tag: 'Err', error: { message: 'A review needs a pull request. Start the workflow from one, or set pr-number.' } })
+  expect(fetch).not.toHaveBeenCalled()
+})
 
 describe('how a review ends', () => {
   // One file holds every ending, so a change of one shows up as one line.
@@ -115,6 +196,7 @@ describe('how a review ends', () => {
       ].join('\n')
     }))
     await expect(`${tables.join('\n\n')}\n`).toMatchFileSnapshot('./fixtures/endings.md')
+    expect([...new Set(faults)]).toEqual([])
   }, 60_000)
 
   it('reuses the review of the same commit', async () => {

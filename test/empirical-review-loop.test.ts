@@ -1591,10 +1591,10 @@ describe('structured post_review classification in observe mode', () => {
     expect(legacyApproveNoFindings.res._tag).toBe('Ok')
     if (legacyApproveNoFindings.res._tag === 'Ok')
       expect(legacyApproveNoFindings.res.value.shouldFail).toBe(true)
-    expect(legacyApproveNoFindings.postedComments).toHaveLength(0)
+    expect(legacyApproveNoFindings.postedComments.map(resultOf)).toMatchObject([{ result: 'review', partial: true }])
     expect(legacyApproveNoFindings.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Not reviewed. The review stopped before it finished.',
+      title: 'Please run the review again. A part of it is missing.',
     })
 
     // 6. Missing PR file list (undefined mergeRiskFloor) or empty proposals list fails enforce check closed.
@@ -1620,10 +1620,10 @@ describe('structured post_review classification in observe mode', () => {
     expect(missingFloor.res._tag).toBe('Ok')
     if (missingFloor.res._tag === 'Ok')
       expect(missingFloor.res.value.shouldFail).toBe(true)
-    expect(missingFloor.postedComments).toHaveLength(0)
+    expect(missingFloor.postedComments.map(resultOf)).toMatchObject([{ result: 'review' }])
     expect(missingFloor.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Not reviewed. The review stopped before it finished.',
+      title: 'The review rules of this repository could not be read.',
     })
 
     const noProposals = await runEnforceCase({
@@ -3100,7 +3100,7 @@ describe('structured post_review classification in observe mode', () => {
 })
 
 describe('incomplete required security pass fails closed', () => {
-  it('fails check run and withholds post_review/auto-merge when primary review emits a legacy post_review (even with a duplicate clean review)', async () => {
+  it('fails the check and withholds auto-merge when primary review emits a legacy post_review (even with a duplicate clean review)', async () => {
     const repoDir = await makeStrictPulldRepo()
     let lastJobId = ''
     const postedComments: string[] = []
@@ -3228,15 +3228,14 @@ describe('incomplete required security pass fails closed', () => {
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
       expect(res.value.shouldFail).toBe(true)
-      expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
+      expect(res.value.published.some(item => item.type === 'post_review')).toBe(true)
     }
     expect(autoMergeAttempted).toBe(false)
     expect(threadResolveAttempted).toBe(false)
-    expect(postedComments).toHaveLength(0)
-    expect(completedCheckRuns.length).toBeGreaterThan(0)
-    const finalCheck = completedCheckRuns.at(-1)
-    expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Not reviewed. The review stopped before it finished.')
+    expect(postedComments).toHaveLength(1)
+    expect(postedComments[0]).toContain('A part of the answer has no list of problems. It wrote: Looks good to me.')
+    expect(completedCheckRuns).toHaveLength(1)
+    expect(completedCheckRuns[0]).toMatchObject({ conclusion: 'failure', title: 'The security check did not finish.' })
   })
 
   it.each([
@@ -3916,12 +3915,12 @@ describe('incomplete required security pass fails closed', () => {
     expect(resA).toMatchObject({ value: { shouldFail: true } })
   })
 
-  it('fails closed when the dedicated pass emits multiple reviews', async () => {
+  it('counts every finding when the dedicated pass emits multiple reviews', async () => {
     const repoDir = await makeStrictPulldRepo()
     const repoDirBaseSha10 = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let jobIdB = ''
     let jobCountB = 0
-    const checksB: Array<{ conclusion?: string, title?: string }> = []
+    const checksB: Array<{ conclusion?: string, title?: string, text?: string }> = []
     const mockFetchB: typeof globalThis.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = (init?.method ?? 'GET').toUpperCase()
@@ -3951,8 +3950,8 @@ describe('incomplete required security pass fails closed', () => {
       if (method === 'POST' && url.includes('/check-runs'))
         return new Response(JSON.stringify({ id: 911 }), { status: 201, headers: { 'content-type': 'application/json' } })
       if (method === 'PATCH' && url.includes('/check-runs/911')) {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string } }
-        checksB.push({ ...(body.conclusion ? { conclusion: body.conclusion } : {}), ...(body.output?.title ? { title: body.output.title } : {}) })
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, text?: string } }
+        checksB.push({ ...(body.conclusion ? { conclusion: body.conclusion } : {}), ...body.output })
         return new Response(JSON.stringify({ id: 911 }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
@@ -4013,7 +4012,9 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCountB).toBe(2)
     expect(checksB).toHaveLength(1)
     expect(checksB[0]?.conclusion).toBe('failure')
-    expect(checksB[0]?.title).toBe('The security check did not finish.')
+    // GitHub takes no comment here, so the check shows what both answers found.
+    expect(checksB[0]?.title).toBe('Please read this review below.')
+    expect(checksB[0]?.text).toContain('Token leak in logs')
 
     // Case C: combining a worth: 5 (human sign-off required) primary review with a worth: 3 review preserves worth: 5
     let jobIdC = ''

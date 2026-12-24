@@ -27,9 +27,10 @@ import {
 } from '../../src/advisory/index.ts'
 import { leaveOutOptional, reportChecks } from '../../src/core/checks.ts'
 import { closedBlockers } from '../../src/core/closing.ts'
+import { canMergeAlone } from '../../src/core/ending.ts'
 import { replyQuestion } from '../../src/core/reply.ts'
 import { blocksMerge } from '../../src/core/result.ts'
-import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, openProblems, priorFindingContext } from '../../src/core/settle.ts'
+import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, openProblems, priorFindingContext } from '../../src/core/settle.ts'
 import { updateChecks, waitsForChecks } from '../../src/core/update-checks.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper, packagePatchVersion } from '../../src/github.ts'
@@ -1550,10 +1551,10 @@ export async function preparePlane1WebhookJob(options: {
       : undefined
     // Without an author, a person asked for this review with a button.
     const skip = options.event.authored && await decideSkip(verifiedPr.pull, { owner: options.event.owner, repoPath, github }, rules)
-    const isBlocked = blocksMerge(previousReview) || earlier.lostBlockers > 0 || earlier.problems.some(isBlockingFinding)
+    const openBlocker = hasOpenBlocker({ review: previousReview, problems: earlier.problems, lostBlockers: earlier.lostBlockers, dismissed: new Set(earlier.closed.map(({ id }) => id)) })
     // Who takes the skip line away asks for a review. An open problem needs one too.
     const onlyDocs = skip?._tag !== 'Skip' && options.event.authored !== undefined && !options.event.wantsReviewAgain
-      && effectivePolicy.skipProseOnly && rules !== undefined && earlier.problems.length === 0 && !isBlocked && changesOnlyDocs(compare.files, rules.floor)
+      && effectivePolicy.skipProseOnly && rules !== undefined && earlier.problems.length === 0 && !openBlocker && changesOnlyDocs(compare.files, rules.floor)
     const skipsReview = skip?._tag === 'Skip' || onlyDocs
     if (earlier.comment && (options.event.wantsReviewAgain ? skippedCommit !== verifiedPr.headSha : skipsReview && lastReviewedSha === verifiedPr.headSha.toLowerCase()))
       return ok({ _tag: 'NothingToDo', reason: `Nobody skipped the newest commit of #${options.event.prNumber}, or it has a review already.` })
@@ -1573,9 +1574,11 @@ export async function preparePlane1WebhookJob(options: {
         repoPath,
         prNumber: options.event.prNumber,
         overviewId: earlier.comment?.id,
-        ownLogin: (await appTrust(options.appAuth)).actorLogin,
-        ...(skip?._tag === 'Skip' ? { reason: skip.reason } : { skippedFor: 'docs' }),
-        isBlocked,
+        readOwnLogin: async () => (await appTrust(options.appAuth)).actorLogin,
+        because: onlyDocs ? 'only docs' : 'the author asked',
+        ...(skip?._tag === 'Skip' ? { reason: skip.reason } : {}),
+        openBlocker,
+        hasCheck: true,
         repository: options.event.repo,
         headSha: verifiedPr.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -1583,10 +1586,10 @@ export async function preparePlane1WebhookJob(options: {
       })
       if (posted._tag === 'Err')
         return posted
-      const { blocks, title, summary } = posted.value
+      const { ending, title, summary } = posted.value
       const check = { repo: options.event.repo, appAuth: options.appAuth, apiUrl, fetchFn }
       const checkRunId = await createReviewCheckRun({ ...check, headSha: verifiedPr.headSha })
-      const completed = checkRunId === undefined ? ok(undefined) : await completeReviewCheckRun({ ...check, checkRunId, conclusion: blocks ? 'failure' : 'neutral', title, summary })
+      const completed = checkRunId === undefined ? ok(undefined) : await completeReviewCheckRun({ ...check, checkRunId, conclusion: ending.check === 'red' ? 'failure' : 'neutral', title, summary })
       const cleared = completed._tag === 'Err' ? completed : await removeLabelIfPresent(repoPath, options.event.prNumber, 'pulld:working', github)
       if (cleared._tag === 'Err')
         return cleared
@@ -2630,7 +2633,7 @@ export async function publishWebhookJobOutputs(options: {
         ])
         closed = earlier ? readClosed({ threads, comments: earlier.own, trustOptions }) : []
         // A person can stop a problem from blocking. That never merges anything by itself.
-        mayMergeAlone = closedBlockers(closed).length > 0 && !await stopOwnAutoMerge({ github, repoPath, prNumber, ownLogin: trustOptions.actorLogin })
+        mayMergeAlone = closedBlockers(closed).length > 0 && canMergeAlone(await stopOwnAutoMerge({ github, repoPath, prNumber, readOwnLogin: async () => trustOptions.actorLogin }))
       }
       if (prNumber !== undefined && validReviewProposals.some(({ findings }) => findings?.some(({ memory }) => memory))) {
         const memories = await readMemories({ github, graphql: askWith(github), repoPath, owner: ctx.owner, name: ctx.name, prNumber, trustOptions: await resolveTrustOptions() })

@@ -83,7 +83,7 @@ export interface Scenario {
   /** The repository has no GitHub App, so the job is all that GitHub shows beside the comment. */
   withoutApp?: boolean
   /** The review service answers a new job with this. */
-  service?: () => Response
+  service?: () => Response | undefined
   /** GitHub does not list the changed files. */
   unlistedFiles?: boolean
   /** GitHub does not show `.pulld.yaml`. */
@@ -229,7 +229,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         return Response.json({}, { status: 500 })
       if (path === '/pulls/7/files')
         return Response.json([{ filename: file, status: 'modified', additions: 1, deletions: 1, patch }])
-      if (refusesReview && body.body?.includes('Automated review') && !/\*\*(?:Reviewing now|Not reviewed)/.test(body.body))
+      if (refusesReview && body.body?.includes('Automated review') && !/\*\*(?:Reviewing now|Not reviewed|Please read this review in the logs)/.test(body.body))
         return Response.json({}, { status: 422 })
       if ((path === '/issues/7/comments' && method === 'POST') || (path === '/issues/comments/91' && method === 'PATCH'))
         seen.comment = body.body
@@ -247,7 +247,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         seen.labels.delete(decodeURIComponent(path.split('/').at(-1)!))
       if (path.startsWith('/check-runs')) {
         seen.check = body.conclusion ?? seen.check
-        seen.checkText = [body.output?.title, body.output?.summary].filter(Boolean).join('\n')
+        seen.checkText = [body.output?.title, body.output?.summary, body.output?.text].filter(Boolean).join('\n')
         return Response.json({ id: 5 }, { status: 201 })
       }
       if (hasCi && path.startsWith('/rules/') && required.length > 0)

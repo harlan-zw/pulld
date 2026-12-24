@@ -592,7 +592,8 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
 }
 
 export interface NotReviewed {
-  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'declined' | 'failed'
+  /** `unposted`: the review finished, and GitHub did not take our comment. */
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'declined' | 'failed' | 'unposted'
   /** Why the author wants no review, in their own words. */
   reason?: string
   /** Another reason than the author. */
@@ -621,6 +622,8 @@ export interface NotReviewed {
   autoMergeMayBeOn?: boolean
 }
 
+export const MAY_MERGE = 'Auto-merge may still be on. Turn it off before you merge.'
+
 /** What the last finished review still asks for. */
 function lastFound(last: ReviewResult | undefined): string {
   const open = (last?.problems ?? []).filter(problem => problem.state !== 'fixed' && isBlockingFinding(problem)).length
@@ -643,7 +646,7 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
     input.effect ?? (input.blocks
       ? `The review check fails until a review finishes.${found && ` The last review found ${found} to fix.`}`
       : `This${state === 'declined' ? '' : ' review'} will not block your merge${found && `, but the last one found ${found} to fix`}.`),
-    input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
+    input.autoMergeMayBeOn && MAY_MERGE,
   ].filter(Boolean).join(' ')
   const lines = {
     reviewing: [
@@ -664,6 +667,7 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
       `${resets ? `The limit resets on ${resets}.` : 'The time of the reset is not known.'} ${effect}`,
       `${forCommit}${again('run it again')} after the reset.`,
     ],
+    unposted: ['Please read this review in the logs. GitHub did not take its comment.', effect, `${runUrl ? `The [logs](${runUrl}) have` : 'The logs have'} all of it.`],
     skipped: ['Not reviewed. Nobody needs this review any more.', [input.cause && sentence(input.cause), effect].filter(Boolean).join(' ')],
     declined: input.skippedFor === 'docs'
       ? [
@@ -688,7 +692,7 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
           `${again('Run it again')}${resets ? ` after ${resets}` : ''}.${runUrl ? ` If it stops again, the [logs](${runUrl}) show the cause.` : ''}`,
         ],
   }[state]
-  return [`⚪ **${lines[0]}**`, ...lines.slice(1), label].filter(Boolean).join('\n\n')
+  return [`${state === 'unposted' ? DOTS.yellow : '⚪'} **${lines[0]}**`, ...lines.slice(1), label].filter(Boolean).join('\n\n')
 }
 
 const AGENTS: Record<string, string> = { agy: 'Antigravity', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' }

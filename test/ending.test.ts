@@ -2,6 +2,9 @@ import type { AutoMergeOwner, Missing, PullRequestFacts, ReviewEnding, ReviewerF
 import type { ReviewVerdict } from '../src/review-format.ts'
 import { describe, expect, it } from 'vitest'
 import { endReview } from '../src/core/ending.ts'
+import { hasOpenBlocker } from '../src/core/settle.ts'
+import { findingFingerprint, storedProblem } from '../src/review-format.ts'
+import { finding } from './fixtures/pull-request.ts'
 
 const both = [true, false]
 const cause = 'Words.'
@@ -107,4 +110,14 @@ it('does not stop another bot that merges a reviewed change, unless a person mus
   const review = { reviewer: 'answered', missing: [], verdict: 'review' } as const
   expect(endReview(review, pull)).toMatchObject({ check: 'green', job: 'green' })
   expect(endReview({ ...review, needsPerson: true }, pull)).toMatchObject({ check: 'red', job: 'red', hold: 'auto_merge', label: 'pulld:needs-review' })
+})
+
+it('lets a person clear a blocker, and not a request for changes that names none', () => {
+  const problem = storedProblem({ ...finding('Login check is skipped'), id: findingFingerprint(finding('Login check is skipped')) })
+  const earlier = { review: { result: 'blocked' as const, problems: [problem] }, problems: [problem], lostBlockers: 0 }
+  const closed = new Set([problem.id])
+  expect(hasOpenBlocker({ ...earlier, dismissed: new Set() })).toBe(true)
+  expect(hasOpenBlocker({ ...earlier, dismissed: closed })).toBe(false)
+  expect(hasOpenBlocker({ ...earlier, dismissed: closed, lostBlockers: 1 })).toBe(true)
+  expect(hasOpenBlocker({ review: { result: 'blocked', problems: [] }, problems: [], lostBlockers: 0, dismissed: closed })).toBe(true)
 })

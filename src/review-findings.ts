@@ -1,4 +1,4 @@
-import type { ReviewFindingProposal } from './protocol.ts'
+import type { ReviewFindingProposal, SafeOutputProposal } from './protocol.ts'
 import { markPartialReview, renameCopiedNotice } from './partial-review.ts'
 import { containsVerdict, droppedReviewFields } from './proposal-payload.ts'
 import { parsePriorChecks, parseSafeOutputProposal, parseThreadChecks } from './protocol.ts'
@@ -35,10 +35,16 @@ function cutText(text: string, limit: number): string | undefined {
 }
 
 /** A field as the reader of a partial review sees it, on one line. The cut never leaves half a secret. */
-export function fieldText(key: string, value: unknown): string {
-  const text = cutText((typeof value === 'string' ? value : JSON.stringify(value)).replace(/\s+/g, ' ').trim(), 160)
+export function fieldText(key: string, value: unknown, limit = 160): string {
+  const text = cutText((typeof value === 'string' ? value : JSON.stringify(value)).replace(/\s+/g, ' ').trim(), limit)
   // The caller ends the sentence.
   return `${cutText(key, 40) ?? 'a long name'}: ${text?.replace(/[.\s]+$/, '') ?? 'a long text'}`
+}
+
+/** What a reviewer wrote in place of a list, as one sentence. */
+export function quoteAnswer({ body, comments }: Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'body' | 'comments'>): string {
+  const texts = [body, ...comments.map(note => `${note.path}:${note.line} ${note.body}`)]
+  return `${fieldText('It wrote', texts.filter(text => text.trim()).join(' '), 1_000)}.`
 }
 
 function shortTitle(title: string): string {
