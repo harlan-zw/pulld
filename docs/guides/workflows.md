@@ -74,8 +74,12 @@ Your own agent needs no entry for its pull requests. A review reads the title an
 - A person who can push to the repository.
 
 A private App, or an App of a company such as Renovate, needs an entry in `outsideAuthors`.
-If your own App copies words by strangers into its pull requests, the review reads those too. A job that can write, such as an automatic repair, does not get them.
-An issue by an App always counts as an issue from outside.
+An App can copy words by strangers into its pull requests. So these words, and the words that a maintainer asks for, reach only a job that can comment and nothing else:
+
+- A review that can end in a merge does not get them. That is so with `autoMerge: true`, with the label for auto-merge, and when auto-merge is on already.
+- A job that can write does not get them, such as an automatic repair.
+
+When you list an author in `outsideAuthors`, every job gets the title and description of that author. An issue by an App always counts as an issue from outside.
 
 If you use the GitHub App route of a relay instead of a workflow, the same rules apply, with two additions:
 
