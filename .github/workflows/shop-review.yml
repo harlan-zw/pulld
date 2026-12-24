@@ -45,6 +45,3 @@ jobs:
       relay-url: https://pulld-relay.harlanzw.workers.dev
       pool: pilot
       inline-follow-ups: true
-    secrets:
-      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
-      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
