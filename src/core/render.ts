@@ -190,7 +190,7 @@ function sentence(text: string): string {
 }
 
 /** Keeps the first sentences whole. A person reads two, and the rest is in the log. */
-function brief(text: string, words = 45, sentences = 3): string {
+export function brief(text: string, words = 45, sentences = 3): string {
   let kept = ''
   for (const part of sentence(text).split(/(?<=[.!?])\s+(?=[\p{Lu}`[(])/u).slice(0, sentences)) {
     if (kept && `${kept} ${part}`.split(' ').length > words)

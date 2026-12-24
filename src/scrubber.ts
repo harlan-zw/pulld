@@ -95,7 +95,7 @@ export function proxyLogins(env: NodeJS.ProcessEnv): string[] {
   }))]
 }
 
-const PULLD_MARKER_START = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):/i
+const PULLD_MARKER_START = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem|decision):/i
 const MAX_NESTED_MARKERS = 20
 
 /** A marker ends at the first `>`. So each part between two of them is read once, however many markers it starts. */

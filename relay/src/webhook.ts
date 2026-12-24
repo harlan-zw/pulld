@@ -23,8 +23,9 @@ import {
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
 import { reportChecks } from '../../src/core/checks.ts'
+import { replyQuestion } from '../../src/core/reply.ts'
 import { blocksMerge } from '../../src/core/result.ts'
-import { EARLIER_PROBLEMS_PROMPT, openProblems, priorFindingContext } from '../../src/core/settle.ts'
+import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, openProblems, priorFindingContext } from '../../src/core/settle.ts'
 import { updateChecks, waitsForChecks } from '../../src/core/update-checks.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
@@ -37,7 +38,7 @@ import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, resolvePu
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
-import { readEarlierComment, readRenames, readReviewThreads, recallProblems } from '../../src/publisher/earlier.ts'
+import { closedContext, readClosedByReply, readEarlierComment, readRenames, readReviewThreads, recallProblems } from '../../src/publisher/earlier.ts'
 import {
   publishComment,
   publishCreateIssue,
@@ -45,10 +46,10 @@ import {
   publishTriageIssue,
   publishUpsertIssue,
 } from '../../src/publisher/issue.ts'
+import { publishReplyReviewComment, readReplyThread } from '../../src/publisher/reply.ts'
 import {
   publishEnableAutoMerge,
   publishPostReview,
-  publishReplyReviewComment,
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
 import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
@@ -121,6 +122,8 @@ export interface WebhookJobRecord {
   policyCoverageComplete?: boolean
   securityPassCompleted?: boolean
   checkRunId?: number
+  /** The comment of a person that this job answers. */
+  replyTo?: SafePublisherOptions['replyTo']
   isFork: boolean
   allowedOutputs: SafeOutputType[]
 }
@@ -391,17 +394,23 @@ async function readEarlierProblems({ github, repoPath, owner, name, prNumber, ap
   prNumber: number
   appAuth: GitHubAppAuth
   renames: ReadonlyMap<string, string>
-}): Promise<{ problems: StoredProblem[], dismissed: string[] }> {
+}): Promise<{ problems: StoredProblem[], dismissed: string[], closed: StoredProblem[] }> {
   const trustOptions = await appTrust(appAuth)
-  const earlier = await readEarlierComment(github, repoPath, prNumber, trustOptions)
+  const [earlier, replies] = await Promise.all([
+    readEarlierComment(github, repoPath, prNumber, trustOptions),
+    readClosedByReply(github, repoPath, prNumber, trustOptions),
+  ])
+  // Without an answer from GitHub, nothing counts as closed, and the review raises it again.
+  const closed = replies._tag === 'Ok' ? replies.value : []
   if (!earlier)
-    return { problems: [], dismissed: [] }
+    return { problems: [], dismissed: [], closed }
+  closed.forEach(({ id }) => earlier.dismissed.add(id))
   const threads = await readReviewThreads(async (query, variables) => {
     const read = await github.request('review', '/graphql', { method: 'POST', body: { query, variables } })
     return read._tag === 'Ok' ? unwrapGraphqlResponse(read.value.data) : read
   }, { owner, name, number: prNumber })
   const { problems } = recallProblems({ review: readFinishedReview(earlier.body ?? ''), threads, trustOptions, renames })
-  return { problems: openProblems(problems, earlier.dismissed), dismissed: [...earlier.dismissed] }
+  return { problems: openProblems(problems, earlier.dismissed), dismissed: [...earlier.dismissed], closed }
 }
 
 function buildReviewPrompt(options: {
@@ -413,6 +422,7 @@ function buildReviewPrompt(options: {
   fullReview: boolean
   overlayFiles: Record<string, string>
   hasEarlierProblems: boolean
+  hasClosedRemarks: boolean
 }): string {
   const ruleNames = Object.keys(options.overlayFiles)
   return [
@@ -421,6 +431,7 @@ function buildReviewPrompt(options: {
     options.fullReview ? 'Run a full review against repository rules and diff context.' : 'Review incremental changes since the previous push.',
     ruleNames.length > 0 ? `Trusted default-branch overlay files loaded: ${ruleNames.join(', ')}.` : '',
     options.hasEarlierProblems ? EARLIER_PROBLEMS_PROMPT : '',
+    options.hasClosedRemarks ? CLOSED_REMARKS_PROMPT : '',
   ].filter(Boolean).join('\n')
 }
 
@@ -1536,6 +1547,7 @@ export async function preparePlane1WebhookJob(options: {
     const earlier = await readEarlierProblems({ github, repoPath, owner: options.event.owner, name: options.event.name, prNumber: options.event.prNumber, appAuth: options.appAuth, renames: readRenames(compare.files, compare.diff) })
     const prContext: JsonObject = {
       ...(earlier.dismissed.length > 0 ? { closedFindings: earlier.dismissed } : {}),
+      ...(earlier.closed.length > 0 ? { closedRemarks: closedContext(earlier.closed) } : {}),
       ...(earlier.problems.length > 0 ? { priorFindings: earlier.problems.map(priorFindingContext) } : {}),
       eventName: 'pull_request',
       prNumber: options.event.prNumber,
@@ -1567,6 +1579,7 @@ export async function preparePlane1WebhookJob(options: {
         fullReview: options.event.fullReview,
         overlayFiles,
         hasEarlierProblems: earlier.problems.length > 0,
+        hasClosedRemarks: earlier.closed.length > 0,
       }),
       snapshotUrl,
       backend: 'auto',
@@ -1688,6 +1701,12 @@ export async function preparePlane1WebhookJob(options: {
       ? prRes.value.headSha
       : (options.event.headSha || (overlayRes._tag === 'Ok' && overlayRes.value.commitSha ? overlayRes.value.commitSha : '0'.repeat(40)))
     const baseRef = prRes._tag === 'Ok' ? prRes.value.baseRef : defaultBranch
+    // Without the thread, the agent still answers, and that answer closes nothing.
+    const thread = await readReplyThread({ github, repoPath, prNumber: options.event.prNumber, commentId: options.event.commentId, trustOptions: await appTrust(options.appAuth) })
+    // The agent must read the newest code before it agrees that something is fixed.
+    const lazySnapshot = prRes._tag === 'Ok'
+      ? { snapshotId: `snap_wh_${fragment}`, jobId, repo: options.event.repo, refSha: headSha, ...(options.event.installationId !== undefined ? { installationId: options.event.installationId } : {}), expiresAt: now + SNAPSHOT_TTL_MS }
+      : undefined
 
     const spec: JobSpec = {
       id: jobId,
@@ -1700,17 +1719,20 @@ export async function preparePlane1WebhookJob(options: {
       },
       trigger: 'review_comment',
       trustTier,
-      prompt: buildReviewReplyPrompt({
-        repo: options.event.repo,
-        prNumber: options.event.prNumber,
-        commentId: options.event.commentId,
-        commentBody: options.event.commentBody,
-        ...(options.event.path !== undefined ? { path: options.event.path } : {}),
-        ...(options.event.line !== undefined ? { line: options.event.line } : {}),
-      }),
+      prompt: thread._tag === 'Ok' && thread.value
+        ? replyQuestion({ repository: options.event.repo, prNumber: options.event.prNumber, thread: thread.value })
+        : buildReviewReplyPrompt({
+            repo: options.event.repo,
+            prNumber: options.event.prNumber,
+            commentId: options.event.commentId,
+            commentBody: options.event.commentBody,
+            ...(options.event.path !== undefined ? { path: options.event.path } : {}),
+            ...(options.event.line !== undefined ? { line: options.event.line } : {}),
+          }),
+      ...(lazySnapshot ? { snapshotUrl: `${options.origin}/v1/snapshots/${encodeURIComponent(lazySnapshot.snapshotId)}?${new URLSearchParams({ jobId, ...(options.pool !== 'default' ? { pool: options.pool } : {}) })}` } : {}),
       backend: 'auto',
       allowedOutputs,
-      limits: { timeoutSec: 180 },
+      limits: { timeoutSec: 300 },
       idempotencyKey: `webhook:${options.deliveryId}`,
       metadata: {
         webhookOrigin: true,
@@ -1721,7 +1743,7 @@ export async function preparePlane1WebhookJob(options: {
         ...(isFork ? { isFork: true } : {}),
       },
     }
-    return ok({ spec, allowedOutputs, isFork })
+    return ok({ spec, allowedOutputs, isFork, ...(lazySnapshot ? { lazySnapshot } : {}) })
   }
 
   // CommentCommand (plane1)
@@ -2251,6 +2273,7 @@ export async function publishWebhookJobOutputs(options: {
     ...(options.record.baseRef ? { baseRef: options.record.baseRef, baseRefIsLiteralBranch: true } : {}),
     ...(options.record.baseSha ? { baseSha: options.record.baseSha, reviewedBaseSha: options.record.baseSha } : {}),
     ...(options.record.headSha ? { headSha: options.record.headSha } : {}),
+    ...(options.record.replyTo ? { replyTo: options.record.replyTo } : {}),
     reviewContext: reviewContext({
       source: 'GitHub App',
       head: options.record.headSha,
@@ -2523,7 +2546,12 @@ export async function publishWebhookJobOutputs(options: {
     // Combine ALL valid `post_review` proposals into ONE canonical review before publishing so
     // a later clean proposal can never clear or overwrite an earlier blocking review.
     if (validReviewProposals.length > 0) {
-      const dismissed = options.record.prNumber === undefined ? undefined : (await readEarlierComment(github, repoPath, options.record.prNumber, await resolveTrustOptions()))?.dismissed
+      const { prNumber } = options.record
+      const dismissed = prNumber === undefined ? undefined : (await readEarlierComment(github, repoPath, prNumber, await resolveTrustOptions()))?.dismissed
+      // A person can reply while the review runs.
+      const closed = dismissed ? await readClosedByReply(github, repoPath, prNumber!, await resolveTrustOptions()) : undefined
+      if (closed?._tag === 'Ok')
+        closed.value.forEach(({ id }) => dismissed!.add(id))
       if (dismissed?.size)
         publisherOptions.dismissedFingerprints = dismissed
       const combinedReview = combineReviewProposals(validReviewProposals.map(review => dismissed?.size && review.findings

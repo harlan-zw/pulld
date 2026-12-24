@@ -239,6 +239,9 @@ export const PRIOR_CHECK_INSTRUCTION = [
 /** Goes into the prompt when the context holds `priorFindings`. Every release of the daemon understands it. */
 export const EARLIER_PROBLEMS_PROMPT = 'Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.'
 
+/** Goes into the prompt when the context holds `closedRemarks`. */
+export const CLOSED_REMARKS_PROMPT = 'A person who owns this code replied to each entry in closedRemarks and closed it on this pull request. Do not raise the same problem at the same place again, in any words. A different problem still counts.'
+
 /** The prompt for the agent. Whoever runs the agent adds the question, because only that program knows if it can read the answer. */
 export function promptWithQuestion(job: Pick<JobSpec, 'prompt' | 'hasEarlierProblems'>): string {
   return job.hasEarlierProblems ? `${job.prompt.trimEnd()}\n${PRIOR_CHECK_INSTRUCTION}` : job.prompt

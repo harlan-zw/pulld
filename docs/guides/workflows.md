@@ -44,8 +44,25 @@ This single caller handles four event groups:
 | --- | --- | --- |
 | `pull_request` | `pr_review` | Reviews same-repo non-draft pull requests and posts a live `Reviewing` placeholder. |
 | `issue_comment` | `issue_comment` | Responds to commands that mention your GitHub App, and to checkbox edits, from authorized users. |
-| `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
+| `pull_request_review_comment` | `review_comment` | Answers a reply in a review thread, and does what it says. See [Reply to a finding](#reply-to-a-finding). |
 | `issues` | `issue_opened` | Triages a new issue when its author is an owner, member or collaborator. Other issues wait for the `pulld:triage` label. `ready` or `pulld:implement` from a maintainer starts an implementation. |
+
+### Reply to a finding
+
+Reply in the thread in your own words. Pulldemon answers in one or two short sentences and says what it did.
+
+| You reply | Pulldemon does this |
+| --- | --- |
+| "We do this on purpose" | Closes the finding on this pull request, and does not raise it again. |
+| "Not now" | The same. |
+| "Fixed in abc123" | Reads the newest commit. It says "Fixed" and links the line, or it says what is still there. |
+| "Why is this a problem?" | Explains it. Nothing closes. |
+| "I don't agree, because ..." | Checks again. It drops the finding, or says once why it keeps it. |
+
+Only a person who can push to the repository can close a finding. GitHub must confirm that at that moment.
+On a pull request from a fork, Pulldemon answers and closes nothing.
+Its own reply holds the decision. Delete that reply, and the finding counts again. An edited reply counts for nothing.
+The review check and the label change with the next review. A push starts one, and so does a comment that asks your GitHub App for a review.
 
 ### Issues and text by people outside the repository
 

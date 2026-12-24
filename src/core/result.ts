@@ -208,6 +208,26 @@ export function formatProblemMarker(problem: StoredProblem): string {
   return encode('problem', problem)
 }
 
+/** What a person decided about one finding. It stands in our own reply to them, so GitHub is the only place that keeps it. */
+export interface StoredDecision {
+  /** The id of the finding. */
+  id: string
+  /** Our comment that started the thread. A copy in another thread counts for nothing. */
+  thread: number
+  decision: 'on purpose' | 'not a problem' | 'not now'
+}
+
+export function formatDecisionMarker(decision: StoredDecision): string {
+  return encode('decision', decision)
+}
+
+export function readDecisionMarker(body: string): StoredDecision | undefined {
+  const { id, thread, decision } = decode('decision', body) ?? {}
+  return typeof id === 'string' && /^[a-f\d]{64}$/.test(id) && Number.isSafeInteger(thread) && (decision === 'on purpose' || decision === 'not a problem' || decision === 'not now')
+    ? { id, thread: thread as number, decision }
+    : undefined
+}
+
 /** What a later review misses least goes first: a fixed problem, then an optional note. A blocker goes last. */
 function weight(problem: StoredProblem): number {
   return problem.state === 'fixed' ? 0 : isBlockingFinding(problem) ? 2 : 1

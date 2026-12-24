@@ -107,8 +107,9 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { notReviewedHeadline } from './core/render.ts'
+import { replyQuestion } from './core/reply.ts'
 import { blocksMerge } from './core/result.ts'
-import { EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
+import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -179,7 +180,8 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
-import { followRenames, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { closedContext, followRenames, readClosedByReply, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { readReplyThread } from './publisher/reply.ts'
 import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
@@ -1890,7 +1892,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(commentAuthor ? { author: commentAuthor } : {}),
       },
     }
-    if (!/\breply_review_comment\b/i.test(effectivePrompt)) {
+    const thread = commentId !== undefined && effectivePrNumber !== undefined && hasGitHubAuth
+      ? await readReplyThread({ github: githubHelper, repoPath, prNumber: effectivePrNumber, commentId, trustOptions }, options.signal)
+      : ok(undefined)
+    if (thread._tag === 'Err')
+      log(`[pulld] system: Warning: failed to read the thread, so this reply can close nothing: ${thread.error.message}`)
+    if (thread._tag === 'Ok' && thread.value) {
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${replyQuestion({ repository: options.repository, prNumber: effectivePrNumber!, thread: thread.value })}`
+    }
+    else if (!/\breply_review_comment\b/i.test(effectivePrompt)) {
       const targetDetail = replyTargetId !== undefined ? ` using \`commentId: ${replyTargetId}\`` : ''
       effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReply directly to the inline pull request review comment via \`reply_review_comment\`${targetDetail}.`
     }
@@ -3004,6 +3014,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let workingRunMarker: string | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
+  /** Adds the findings that a person closed with a reply. When GitHub does not answer, the review raises them again. */
+  const addClosedByReply = async (): Promise<StoredProblem[]> => {
+    const closed = effectivePrNumber !== undefined && hasGitHubAuth ? await readClosedByReply(githubHelper, repoPath, effectivePrNumber, trustOptions) : ok([])
+    if (closed._tag === 'Err')
+      log(`[pulld] system: Warning: failed to read the replies in review threads: ${closed.error.message}`)
+    const problems = closed._tag === 'Ok' ? closed.value : []
+    dismissedFingerprints = new Set([...dismissedFingerprints, ...problems.map(({ id }) => id)])
+    return problems
+  }
   let incrementalDiffText: string | undefined
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
@@ -3089,6 +3108,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       log(`[pulld] system: Warning: failed to inspect prior review comments: ${inspectedRes.error.message}`)
     }
 
+    const closedRemarks = closedContext(await addClosedByReply())
+    if (closedRemarks.length > 0) {
+      effectiveContextJson = { ...effectiveContextJson, closedRemarks }
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${CLOSED_REMARKS_PROMPT}`
+    }
     const priorFindingsRes = await fetchOpenBotPriorFindings(
       repoPath,
       effectivePrNumber,
@@ -3802,6 +3826,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           : {}),
         // A review without a snapshot has no context file, as for a fork. The question needs its list.
         ...(Array.isArray(effectiveContextJson?.priorFindings) ? { priorFindings: effectiveContextJson.priorFindings.slice(0, 100) } : {}),
+        ...(Array.isArray(effectiveContextJson?.closedRemarks) ? { closedRemarks: effectiveContextJson.closedRemarks } : {}),
         ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
     : undefined
@@ -5253,6 +5278,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
   }
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
+    // A person can reply while the review runs.
+    if (trigger === 'pr_review' && finalProposals.some(proposal => proposal.type === 'post_review'))
+      await addClosedByReply()
     // Take each mark before two reviews become one. A mark also sets the event, and nothing may read that as a request for changes.
     finalProposals = finalProposals.map(proposal => proposal.type === 'post_review' ? takeUnreadParts(proposal) : proposal)
     const postReviewProposals = finalProposals.filter(
@@ -5826,6 +5854,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
+        ...(normalizedEventName === 'pull_request_review_comment' && githubId(payloadComment?.id) ? { replyTo: { commentId: payloadComment.id, isTrusted: trustTier === 'trusted' } } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(allowImplicitOwnedPatchPrConformance ? { allowImplicitOwnedPatchPrConformance: true } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
@@ -5923,6 +5952,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         return terminalUsage ? err({ ...publishRes.error, usage: terminalUsage }) : publishRes
       }
       published.push(...publishRes.value)
+      for (const { warning } of publishRes.value.filter(item => item.type === 'reply_review_comment')) {
+        if (warning)
+          log(`[pulld] system: Warning: ${warning}`)
+      }
     }
 
     // Publish owner-only PR conformance metadata updates separately after main proposals so a failed

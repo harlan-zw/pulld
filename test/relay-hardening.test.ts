@@ -24,6 +24,7 @@ import { markPartialReview } from '../src/partial-review.ts'
 import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { resultOf } from './fixtures/comment-result.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
+import { finding, threadGitHub } from './fixtures/thread-github.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -2810,6 +2811,50 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(started('deliv-issue-unreachable')).toBe(false)
     expect(stored('deliv-issue-unreachable')).toEqual({ state: 'failed', reason: expect.stringContaining('502') })
     expect(warn).toHaveBeenLastCalledWith('[pulld] Delivery deliv-issue-unreachable: failed after 3 tries.')
+  })
+
+  it('closes a finding when a maintainer replies to it, and not for a reader', async () => {
+    const secret = 'whsec_reply_decision_001'
+    const github = threadGitHub('GitHub App')
+    const { threads: [first, second] } = await github.review({ findings: [finding('Raw token is printed'), finding('Loop never stops')] })
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const { pathname } = new URL(String(input instanceof Request ? input.url : input))
+      if (pathname === '/app')
+        return Response.json({ id: 42, slug: 'pulld-bot' })
+      if (pathname.endsWith('/installation'))
+        return Response.json({ id: 999 })
+      return pathname.endsWith('/access_tokens')
+        ? Response.json({ token: 'ghs_reply', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' }, repositories: [{ full_name: 'acme/app' }] }, { status: 201 })
+        : github.fetch(input, init)
+    })
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: secret,
+      PULLD_APP_ID: '42',
+      PULLD_APP_PRIVATE_KEY: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    })
+    const daemon = await h.connectDaemon({ daemonId: 'daemon-reply', maxConcurrency: 4, drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    for (const [login, thread] of [['reader', first], ['owner', second]] as const) {
+      const comment = github.add({ body: 'We do this on purpose.', user: { login, type: 'User' }, author_association: 'COLLABORATOR', in_reply_to_id: thread!.id })
+      const body = JSON.stringify({ action: 'created', installation: { id: 999 }, repository: { full_name: 'acme/app' }, sender: comment.user, pull_request: { number: 7, head: { sha: github.state.head } }, comment })
+      const sent = await h.fetch('/webhooks/github', { method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request_review_comment', 'x-github-delivery': `reply-${login}`, 'x-hub-signature-256': await signGitHubWebhookPayload(body, secret) }, body })
+      expect(sent.status).toBe(202)
+      await h.flushWaitUntil('default')
+      const { job } = daemon.frames().find((frame): frame is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => frame._tag === 'JobAssign' && frame.job.id === `wh_reply-${login}`)!
+      // The agent reads the newest code before it agrees that something is fixed.
+      expect(job.snapshotUrl).toContain(`/v1/snapshots/snap_wh_reply-${login}`)
+      for (const event of [
+        { type: 'job.claimed', daemonId: 'daemon-reply', backend: 'claude' },
+        { type: 'job.proposal', round: 1, proposal: { type: 'reply_review_comment', prNumber: 7, commentId: thread!.id, body: 'The CLI needs it.', decision: 'on purpose' } },
+        { type: 'job.completed', status: 'succeeded' },
+      ])
+        await daemon.send({ _tag: 'DaemonEvent', jobId: job.id, event })
+      await h.flushWaitUntil('default')
+    }
+    expect(github.state.comments.filter(({ user }) => user.login === 'pulld-bot[bot]').slice(2).map(({ body }) => body.split('\n').find(line => /^\w/.test(line)))).toEqual([
+      'The CLI needs it.',
+      'Got it, this is on purpose. I will not raise it again on this pull request.',
+    ])
+    expect(github.state.resolved).toEqual(new Set([second!.id]))
   })
 
   it('persists webhook publish_state, retries failed GitHub writes via alarm(), and finalizes check run on terminal failure', async () => {

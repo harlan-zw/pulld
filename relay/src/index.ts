@@ -5082,10 +5082,9 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
-    const diffSize = this.ctx.storage.sql
-      .exec<{ size: number | null }>('SELECT length(json_extract(spec_json, \'$.metadata.prDiff\')) AS size FROM jobs WHERE id = ?', row.job_id)
+    const job = this.ctx.storage.sql
+      .exec<{ size: number | null, comment_id: number | null, trust_tier: string }>('SELECT length(json_extract(spec_json, \'$.metadata.prDiff\')) AS size, json_extract(spec_json, \'$.metadata.commentId\') AS comment_id, trust_tier FROM jobs WHERE id = ?', row.job_id)
       .toArray()[0]
-      ?.size
     const record: WebhookJobRecord = {
       ...(ruleFiles ? { ruleFiles } : {}),
       jobId: row.job_id,
@@ -5099,9 +5098,10 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(nestedPolicies !== undefined ? { nestedPolicies } : {}),
       ...(changedFiles !== undefined ? { changedFiles } : {}),
       compareComplete: row.compare_complete !== 0,
-      isLargeChange: (diffSize ?? 0) > LARGE_DIFF_CHARS,
+      isLargeChange: (job?.size ?? 0) > LARGE_DIFF_CHARS,
       policyCoverageComplete: row.policy_coverage_complete !== 0,
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
+      ...(row.job_trigger === 'review_comment' && job?.comment_id ? { replyTo: { commentId: job.comment_id, isTrusted: job.trust_tier === 'trusted' } } : {}),
       isFork: row.is_fork === 1,
       allowedOutputs,
     }
@@ -5127,6 +5127,9 @@ export class BridgeRelay extends DurableObject<Env> {
           'UPDATE webhook_jobs SET published = 1, publish_state = \'published\', next_publish_at = NULL WHERE job_id = ?',
           row.job_id,
         )
+        // The warning can name a person, and a shared relay serves many people.
+        if (pubRes.value.some(item => item.type === 'reply_review_comment' && item.warning))
+          console.warn(`[pulld] Job ${row.job_id}: the reply is out, but its thread or the comment was not updated.`)
         return
       }
       failedReason = pubRes.error.message

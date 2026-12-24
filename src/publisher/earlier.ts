@@ -1,12 +1,13 @@
-import type { ReviewResult, StoredProblem } from '../core/result.ts'
+import type { ReviewResult, StoredDecision, StoredProblem } from '../core/result.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { PullRequestFile } from '../presets/merge-risk.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
-import { blocksMerge, readProblemMarker } from '../core/result.ts'
+import { blocksMerge, readDecisionMarker, readProblemMarker } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { cleanFindingSummary, extractDismissedFingerprints, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, readVisibleFindingStatus } from '../review-format.ts'
+import { ok } from '../types.ts'
 import { isReviewAuthor, isTrustedBotAuthor, MAX_STATE_ISSUE_PAGES } from './types.ts'
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
@@ -68,9 +69,10 @@ export async function readEarlierComment(
   repoPath: string,
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
-): Promise<{ body: string | undefined, dismissed: Set<string> } | undefined> {
+): Promise<{ id: unknown, body: string | undefined, dismissed: Set<string> } | undefined> {
   const marker = formatOverviewMarker(prNumber)
   const bodies: string[] = []
+  let id: unknown
   let body: string | undefined
   const listed = await github.paginate('comment', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
     maxPages: MAX_STATE_ISSUE_PAGES,
@@ -80,11 +82,11 @@ export async function readEarlierComment(
           continue
         bodies.push(item.body)
         if (body === undefined && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(marker))
-          body = item.body
+          ({ id, body } = { id: item.id, body: item.body })
       }
     },
   })
-  return listed._tag === 'Ok' ? { body, dismissed: extractDismissedFingerprints(bodies) } : undefined
+  return listed._tag === 'Ok' ? { id, body, dismissed: extractDismissedFingerprints(bodies) } : undefined
 }
 
 /** A thread that we opened and that is still open, with the problem in it. `isRemarkBlocker` is for a review that asked for changes and rated nothing. */
@@ -120,6 +122,54 @@ export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAutho
       ...(typeof comment.line === 'number' ? { line: comment.line } : {}),
     },
   }
+}
+
+/** A person can run us with their own login. Then nobody can tell our words from theirs, so only a bot counts. */
+function isOwnBot(comment: Record<string, unknown>, trustOptions: TrustedStateAuthorOptions): boolean {
+  return /\[bot\]$/i.test(String(githubObject(comment.user)?.login)) && isReviewAuthor(comment, trustOptions)
+}
+
+/** The finding that a comment of our own bot shows, from the REST answer about that comment. */
+export function readOwnFinding(comment: Record<string, unknown>, trustOptions: TrustedStateAuthorOptions): StoredProblem | undefined {
+  const { id, body, path, line, original_line: originalLine, user: author } = comment
+  return isOwnBot(comment, trustOptions) ? readOwnOpenThread({ id: String(id), comments: { nodes: [{ databaseId: id, body, path, line, originalLine, author }] } }, trustOptions)?.problem : undefined
+}
+
+/** GitHub can need a moment between the two times of a new comment. */
+const SAME_MOMENT_MS = 5_000
+
+/**
+ * The decision in a reply of our own bot. Anybody who can push can edit that reply later, so an edited one counts for
+ * nothing. Neither does the same text in another thread, or anywhere below the first lines.
+ */
+export function readOwnDecision(reply: Record<string, unknown>, trustOptions: TrustedStateAuthorOptions): StoredDecision | undefined {
+  const decision = typeof reply.body === 'string' && isOwnBot(reply, trustOptions) ? readDecisionMarker(reply.body) : undefined
+  const isUntouched = Date.parse(String(reply.updated_at)) - Date.parse(String(reply.created_at)) <= SAME_MOMENT_MS
+  return isUntouched && reply.in_reply_to_id === decision?.thread ? decision : undefined
+}
+
+/** The findings on this pull request that a person closed with a reply. When our reply is gone, the finding is open again. */
+export async function readClosedByReply(
+  github: EarlierSource,
+  repoPath: string,
+  prNumber: number,
+  trustOptions: TrustedStateAuthorOptions,
+): Promise<Result<StoredProblem[], TaskFailure>> {
+  const read = await github.paginate('review', `${repoPath}/pulls/${prNumber}/comments?per_page=100`, { maxPages: MAX_STATE_ISSUE_PAGES })
+  if (read._tag === 'Err')
+    return read
+  const comments = read.value.items.map(githubObject).filter(comment => comment !== null)
+  return ok(comments.flatMap((reply) => {
+    const decision = readOwnDecision(reply, trustOptions)
+    const root = decision && comments.find(({ id }) => id === decision.thread)
+    const problem = root && readOwnFinding(root, trustOptions)
+    return problem?.id === decision?.id && problem ? [problem] : []
+  }))
+}
+
+/** What the reviewer gets to know about them. The id alone says nothing to it. */
+export function closedContext(problems: readonly StoredProblem[]): { path?: string, line?: number, summary: string }[] {
+  return problems.slice(0, 100).map(({ path, line, summary }) => ({ ...(path ? { path } : {}), ...(line !== undefined ? { line } : {}), summary }))
 }
 
 /** GraphQL leaves `[bot]` out of the login of an app. */
