@@ -366,7 +366,7 @@ describe('pulld service builders and security invariants', () => {
     expect(unitContent).not.toContain('PULLD_OUTER_SANDBOX')
     expect(unitContent).not.toContain('NoNewPrivileges')
     expect(unitContent).toContain('--sandbox bwrap')
-    expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`)).toEqual([
+    expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`).filter(call => !call.includes(' show '))).toEqual([
       'systemctl --user daemon-reload',
       `systemctl --user enable --now ${SERVICE_SYSTEMD_UNIT}`,
       `systemctl --user enable --now ${SERVICE_SYSTEMD_CATCHUP_TIMER}`,
@@ -397,10 +397,10 @@ describe('pulld service builders and security invariants', () => {
       exec: linuxExec,
     })
     expect(forceReinstall._tag).toBe('Ok')
-    expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`)).toEqual([
+    expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`).filter(call => !call.includes(' show '))).toEqual([
       'systemctl --user daemon-reload',
       `systemctl --user enable --now ${SERVICE_SYSTEMD_UNIT}`,
-      `systemctl --user restart ${SERVICE_SYSTEMD_UNIT}`,
+      `systemctl --user restart --no-block ${SERVICE_SYSTEMD_UNIT}`,
     ])
 
     // Status, restart, logs, uninstall

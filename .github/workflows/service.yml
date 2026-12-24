@@ -1,0 +1,69 @@
+name: Service
+# The background service under a real systemd: set it up, restart it during a job, and update it.
+# The key is made up, and stand-ins answer for the relay, the model and Codex. No model runs.
+on:
+  workflow_dispatch:
+  # A release waits for this test: see publish.yml.
+  workflow_call:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/service.yml
+      - src/cli.ts
+      - src/daemon.ts
+      - src/daemon-start.ts
+      - src/sandbox.ts
+      - src/service.ts
+      - src/service-watch.ts
+      - test/fixtures/fake-relay.ts
+      - test/service.real.test.ts
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  # A push to main must not cancel the test of a release.
+  group: service-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  service:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+        manager: [npm, pnpm]
+    name: ${{ matrix.os }}, ${{ matrix.manager }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - name: Install Bubblewrap
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --no-install-recommends bubblewrap
+      - name: Build the package
+        run: |
+          npm version --no-git-tag-version 99.0.0-test
+          pnpm build
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install the pnpm that people have
+        if: matrix.manager == 'pnpm'
+        run: |
+          npm install --silent --prefix "$RUNNER_TEMP/pnpm" pnpm@11
+          mkdir -p "$HOME/.local/share/pnpm/bin"
+          echo "$HOME/.local/share/pnpm/bin" >> "$GITHUB_PATH"
+          echo "PNPM_HOME=$HOME/.local/share/pnpm" >> "$GITHUB_ENV"
+          echo "PNPM_PROGRAM=$RUNNER_TEMP/pnpm/node_modules/pnpm/bin/pnpm.mjs" >> "$GITHUB_ENV"
+      - name: Set up, restart and update the service
+        run: pnpm test:run test/service.real.test.ts --reporter=verbose
+        env:
+          PACKAGE_MANAGER: ${{ matrix.manager }}
+          PULLD_TEST_SERVICE: throwaway-machine
