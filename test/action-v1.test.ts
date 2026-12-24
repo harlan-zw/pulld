@@ -4527,6 +4527,43 @@ describe('pulld action v1', () => {
       expect(botThreadRc.value.neutralReason).toBe('daemon_offline')
   })
 
+  // With a personal token, our comment belongs to a person, so GitHub starts a run for it.
+  it.each([
+    ['our own answer in a thread', 'pull_request_review_comment', 'Yes, it is.\n\n<!-- pulld:idempotency:job-1_1 -->', undefined, 0],
+    ['our own answer in a thread, with a prompt in the workflow', 'pull_request_review_comment', 'Yes, it is.\n\n<!-- pulld:idempotency:job-1_1 -->', 'Answer.', 0],
+    ['our own comment on the pull request, with a prompt in the workflow', 'issue_comment', '<!-- pulld:overview:pr-15 -->\nReady', 'Answer.', 0],
+    ['a person who answers in the same thread', 'pull_request_review_comment', 'Why?', undefined, 1],
+    ['a person who quotes us', 'pull_request_review_comment', '> Yes, it is.\n> <!-- pulld:idempotency:job-1_1 -->\n\nWhy?', undefined, 1],
+  ])('starts no run for its own comment: %s', async (_, eventName, body, prompt, starts) => {
+    let jobs = 0
+    await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName,
+      eventPayload: {
+        action: 'created',
+        ...(eventName === 'issue_comment' ? { issue: { number: 15, pull_request: { url: 'https://api.github.com/repos/harlan-zw/pulld/pulls/15' } } } : { pull_request: { number: 15 } }),
+        sender: { login: 'harlan-zw', type: 'User' },
+        comment: { id: 604, in_reply_to_id: 500, body, user: { login: 'harlan-zw', type: 'User' }, author_association: 'OWNER' },
+      },
+      ...(prompt ? { prompt } : {}),
+      skipSnapshot: true,
+      githubToken: 'ghp_test_token',
+      relayToken: 'static-client-token',
+      fetch: async (input) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/v1/jobs'))
+          jobs++
+        if (url.pathname.endsWith('/pulls/comments/500'))
+          return Response.json({ id: 500, user: { login: 'github-actions[bot]', type: 'Bot' }, body: 'A finding.' })
+        return Response.json({}, { status: 503 })
+      },
+      onLog: () => {},
+    })
+    expect(jobs).toBe(starts)
+  })
+
   it('fails closed on deleted forks and workflow_run forks, and applies relay trustTier/allowedOutputs downgrades locally', async () => {
     const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-fork-'))
     tempDirs.push(wsDir)
