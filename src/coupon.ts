@@ -8,3 +8,8 @@ export function totalWithCoupon(lines: readonly Line[], coupon: Coupon): number 
   const total = cartTotal(lines)
   return total - Math.round(total * coupon.percentOff / 100)
 }
+
+/** The code that a person types, without spaces around it. */
+export function cleanCode(code: string): string {
+  return code.trim()
+}
