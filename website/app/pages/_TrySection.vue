@@ -23,7 +23,7 @@ const ways = [
     needs: ['A model on your machine, such as one in Ollama', 'Node.js 24 or later', 'Linux with Bubblewrap, a Mac, or Windows with WSL2 and Bubblewrap'],
     guide: { label: 'Set up your model', to: '/docs/first-review/#use-a-model-on-your-machine' },
   },
-  { id: 'pull-request', label: 'Review a pull request', text: 'Sign in to the GitHub CLI first. It works on your own pull requests, on public and private repos. Add --post to leave the result as a comment.', ...plan },
+  { id: 'pull-request', label: 'Review a pull request', text: 'Sign in to the GitHub CLI first. It works on pull requests that you opened from a branch of the same repository, public or private. Add --post to leave the result as a comment.', ...plan },
   { id: 'agent', label: 'Ask my coding agent', text: 'Install the skill in your project. Then paste this into a new chat.', ...plan },
 ] as const
 const selected = ref<(typeof ways)[number]>(ways[0])
