@@ -31,10 +31,15 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-const start: NonNullable<CliDeps['exec']> = (command, args, options) => execFileAsync(command, [...args], { cwd: options?.cwd }).then(
-  ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
-  (error: { code: number, stdout: string, stderr: string }) => ({ exitCode: error.code, stdout: error.stdout, stderr: error.stderr }),
-)
+const start: NonNullable<CliDeps['exec']> = (command, args, options) => {
+  const running = execFileAsync(command, [...args], { cwd: options?.cwd })
+  // A program that reads nothing can end before this.
+  running.child.stdin?.on('error', () => {}).end(options?.input ?? '')
+  return running.then(
+    ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
+    (error: { code: number, stdout: string, stderr: string }) => ({ exitCode: error.code, stdout: error.stdout, stderr: error.stderr }),
+  )
+}
 
 const agent: AgentDriver = {
   id: 'claude',

@@ -1,7 +1,8 @@
+import type { FollowedProblem } from './follow.ts'
 import type { ReportedFinding, ReviewReport } from './render.ts'
-import { describeSkippedSecurityCheck, MIXED_UP_LINE, plural } from '../review-format.ts'
+import { describeLostBlockers, describeSkippedSecurityCheck, MIXED_UP_LINE, plural } from '../review-format.ts'
 import { plainText } from '../terminal-text.ts'
-import { describeCoverage, describeFailedCheck, describeLostAnswer, noteText, reviewHeadline, reviewOutcome } from './render.ts'
+import { describeCoverage, describeFailedCheck, describeLostAnswer, FOLLOW_FAILED, noteText, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -78,6 +79,17 @@ function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, widt
   ].join('\n')
 }
 
+const FOLLOWED = { 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
+
+/** The same order as our own problems: the place, what is wrong, and then who said so. */
+function followedLines(problem: FollowedProblem, wrap: Wrap): string {
+  return [
+    `  ${place(problem)}`,
+    wrap(`${FOLLOWED[problem.state]}: ${sentence(problem.problem)}`, '  '),
+    wrap(`Raised by ${problem.author}.`, '  '),
+  ].join('\n')
+}
+
 export function renderTerminalReview({ report, target, noTest, updateHint, ownReview, posted, footer, color, width: columns = MAX_WIDTH }: TerminalReview): string {
   const width = Math.max(30, Math.min(columns, MAX_WIDTH))
   const wrap = wrapAt(width)
@@ -105,11 +117,14 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
     (report.lostAnswer || report.unconfirmed) && [wrap(describeLostAnswer(report)), ...updateHint ? [wrap(update!), ...command ? [`  ${command}`] : []] : []].join('\n'),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     report.words && wrap(`The reviewer wrote: ${sentence(report.words)}`),
-    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  The reviewer could not confirm this.`)),
-    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.lostAnswer && !report.unconfirmed && !report.doubt && !report.words && report.possible.length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
-    report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
+    report.lostBlockers && wrap(describeLostBlockers(report.lostBlockers)),
+    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  ${whyPossible(finding)}`)),
+    outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.lostAnswer && !report.unconfirmed && !report.doubt && !report.words && report.possible.length === 0 && stillThere(report).length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
+    ...[...stillThere(report), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')].map(problem => followedLines(problem, wrap)),
+    report.followFailed && FOLLOW_FAILED,
+    report.checks?.state === 'failed' && `${wrap(describeFailedCheck(report.checks))}${report.checks.url ? `\n  ${report.checks.url}` : ''}`,
     report.moved && wrap(sentence(report.moved)),
-    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}`, '  ', '')).join('\n'),
+    earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}${problem.state === 'fixed' && problem.path && problem.proofLine ? ` See ${place({ ...problem, line: problem.proofLine })}.` : ''}`, '  ', '')).join('\n'),
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${noteText(finding)}`, '    ', '  '))].join('\n'),
     [
       noTest && 'You changed code but no test file.',

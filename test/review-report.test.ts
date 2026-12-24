@@ -38,6 +38,13 @@ describe('the report of a finished review', () => {
     expect(report.problems[0]!.quote).toBe('log(token)')
   })
 
+  it('asks a person to check an older bug, but only when the reviewer rates bugs and remarks apart', () => {
+    const older = { ...problem, id: '1', severity: 'medium' as const, confidence: 60, scope: 'existing' as const }
+    const remark = { ...problem, id: '2', severity: 'medium' as const, confidence: 60 }
+    expect(buildReviewReport({ ...base, open: [older, remark], ownReview: true })).toMatchObject({ possible: [{ id: '1' }], notes: [{ id: '2' }] })
+    expect(buildReviewReport({ ...base, open: [older, remark] })).toMatchObject({ possible: [], notes: [{ id: '1' }, { id: '2' }] })
+  })
+
   it.each([
     'The new query is open to SQL injection in a.ts line 3. Fix it before you merge.',
     'I could not open a.ts, so I did not review it.',
@@ -103,6 +110,13 @@ describe('the report of a finished review', () => {
     ['This change adds a retry to the upload.', 'feat: add retry to upload'],
   ])('drops "%s" when it only repeats the title', (body, title) => {
     expect(buildReviewReport({ ...base, review: { ...review, body }, title }).change).toBeUndefined()
+  })
+
+  it('keeps the old description when it read only new lines', () => {
+    const newLines = { since: 'a'.repeat(40), fullAt: 'b'.repeat(40) }
+    const small = { ...base, newLines, review: { ...review, body: 'Renames one helper.' } }
+    expect(buildReviewReport({ ...small, about: 'The export runs in the background.' }).change).toBe('The export runs in the background.')
+    expect(buildReviewReport(small).change).toBeUndefined()
   })
 
   it('keeps a change line that says more than the title', () => {

@@ -2,6 +2,9 @@ import { Buffer } from 'node:buffer'
 import { isLockfilePath } from './presets/merge-risk.ts'
 import { matchesGlob } from './profile.ts'
 
+/** Over this size, nobody can assume that the reviewer read all of the diff. */
+export const LARGE_DIFF_CHARS = 120_000
+
 export interface ReviewDiff {
   diff: string
   /** True when part of the change is missing from `diff`. */

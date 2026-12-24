@@ -1,3 +1,4 @@
+import type { FollowedProblem } from './core/follow.ts'
 import type { ReviewResult, ReviewResultName, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
@@ -319,6 +320,10 @@ export interface CanonicalReviewInput extends ReviewBranding {
   commands?: readonly string[]
   /** Earlier problems that are no longer open, with the reason. */
   closedProblems?: readonly StoredProblem[]
+  /** Problems of other reviewers. The marker keeps those that are gone. */
+  followed?: readonly FollowedProblem[]
+  /** What the next review needs to know. Nobody sees it. */
+  memory?: Pick<ReviewResult, 'about' | 'checks' | 'full' | 'settings'>
   /** Blocking problems of an earlier review that our comment lost, and that nobody found again. */
   lostBlockers?: number
   /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
@@ -1545,6 +1550,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
       problems,
+      ...(input.followed?.length ? { followed: [...input.followed] } : {}),
+      ...input.memory,
       ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}),
       ...unclearedReview(input.partial, verdict),
     }),

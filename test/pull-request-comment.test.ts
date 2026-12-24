@@ -1,14 +1,18 @@
+import type { OpenThread } from '../src/core/follow.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
-import type { ReviewFindingProposal } from '../src/protocol.ts'
+import type { PriorCheck, ReviewFindingProposal, ThreadCheck } from '../src/protocol.ts'
+import type { PullThreads } from '../src/pull-request-threads.ts'
 import type { FakeComment, FakeGitHub } from './fixtures/fake-github.ts'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
+import { formatResultMarker } from '../src/core/result.ts'
+import { updateChecks } from '../src/core/update-checks.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
-import { readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
@@ -57,14 +61,24 @@ type Reads = 'whole' | 'half'
 const onOneLine = (text: string) => text.replaceAll(/\s+/g, ' ')
 
 /** Runs the real command with a stand-in agent that reports `findings`. */
-async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, partial?: true, failsAfter?: number, reads?: Reads, securityReads?: Reads } = {}) {
+async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, priorChecks?: readonly PriorCheck[] | undefined, hideCommentsUntilPost?: boolean, partial?: true, failsAfter?: number, reads?: Reads, securityReads?: Reads } = {}) {
   let runs = 0
+  const prompts: string[] = []
+  if (options.hideCommentsUntilPost) {
+    github.state.refuseReads = 'Bad Gateway (HTTP 502)'
+    await github.save()
+  }
   const driver: AgentDriver = {
     id: 'claude',
     probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
-    run: async ({ job, sandbox }) => {
+    run: async ({ job, userPrompt, sandbox }) => {
       runs++
+      prompts.push(userPrompt)
       await options.during?.()
+      if (options.hideCommentsUntilPost) {
+        delete github.state.refuseReads
+        await github.save()
+      }
       if (options.failsAfter !== undefined && runs > options.failsAfter)
         return err({ _tag: 'Permanent', message: 'The agent stopped.' })
       const review = {
@@ -78,12 +92,13 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
         visionFit: 'Aligned' as const,
         scopeFit: 'Focused' as const,
         findings,
+        ...(options.priorChecks ? { priorChecks: [...options.priorChecks] } : {}),
       }
       const reads = runs > 1 ? options.securityReads ?? options.reads : options.reads
       const patch = (await readFile(join(sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8')).split('\n').map((line, index) => `${index + 1}\t${line}`)
       return ok({
         finalText: '',
-        proposals: [options.partial ? markPartialReview(review, 'The answer was cut off.') : review],
+        proposals: [options.partial ? markPartialReview(review, 'One finding could not be read.') : review],
         ...(reads ? { patchReads: [patch.slice(0, reads === 'half' ? patch.length / 2 : undefined).join('\n')] } : {}),
       })
     },
@@ -100,7 +115,7 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
     stdout: (text) => { out += text },
     stderr: (text) => { errOut += text },
   })
-  return { code, out, errOut, runs, comments: await github.comments() }
+  return { code, out, errOut, runs, prompts, comments: await github.comments() }
 }
 
 describe('review --pr --post', () => {
@@ -164,6 +179,16 @@ describe('review --pr --post', () => {
       expect(readReviewResult(posted!.body)?.result).toBe('blocked')
     })
 
+    it('takes the result of the checks later, without another review', async () => {
+      const { body } = await withChecks([{ name: 'CI / test', status: 'in_progress', conclusion: null }])
+      const passed = updateChecks(body, { state: 'passed' })!
+      expect(passed).toContain('🟢 **No problems found.**')
+      expect(passed).toContain('Checks passed.')
+      expect(passed).not.toContain('still running')
+      expect(readReviewResult(passed)).toMatchObject({ result: 'review', checks: 'passed', full: { commit: github.headSha, since: 0 } })
+      expect(updateChecks(body, { state: 'failed', name: 'CI / test' })).toContain('`CI / test` failed on this commit.')
+    })
+
     it('does not wait for checks that do not exist', async () => {
       const { body, outcome, stored } = await withChecks([])
       expect(body).toContain('🟢 **No problems found.**')
@@ -212,19 +237,203 @@ describe('review --pr --post', () => {
     expect(writes).toEqual([])
   })
 
+  describe('an earlier problem', () => {
+    const id = findingFingerprint(BUG)
+    const push = async () => {
+      // Saving writes the whole state, so take over what the first review posted.
+      github.state.comments = await github.comments()
+      const sha = await github.commit({ 'src/other.ts': 'export const more = true\n' }, 'feat: more')
+      await github.openPullRequest(sha)
+      return sha
+    }
+
+    it.each([
+      ['is silent', undefined],
+      ['cannot tell', [{ id, answer: 'cannot tell' }]],
+      ['says that it is still there', [{ id, answer: 'still there' }]],
+    ] as const)('stays open when the reviewer %s', async (_, priorChecks) => {
+      await post([BUG])
+      await push()
+      const result = await post([], { priorChecks })
+      const { body } = result.comments[0]!
+      expect(result.comments).toHaveLength(1)
+      expect(body).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(body).toContain('counts bytes')
+      expect(`${body}${result.out}`).not.toMatch(/fixed/i)
+      expect(readReviewResult(body)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
+      expect(result.code).toBe(1)
+      expect(result.prompts.join('\n')).toContain('priorChecks')
+    })
+
+    it('is fixed only after a check on the new commit', async () => {
+      await post([BUG])
+      const sha = await push()
+      const result = await post([], { priorChecks: [{ id, answer: 'gone' }] })
+      expect(result.comments[0]!.body).toContain('🟢 **Fixed. No problems left.**')
+      expect(result.comments[0]!.body).toContain(`Fixed at [\`${sha.slice(0, 7)}\`]`)
+      expect(result.out).toMatch(/^Fixed\. No problems left\.\n/)
+      expect(result.code).toBe(0)
+    })
+
+    it('stays open on a "gone" from an answer that we could not read in full', async () => {
+      await post([BUG])
+      await push()
+      const { findings } = markPartialReview({ event: 'COMMENT', findings: [] }, 'One finding could not be read: "The limit is still wrong".')
+      const { code, comments: [posted] } = await post(findings!, { priorChecks: [{ id, answer: 'gone' }] })
+      expect(posted!.body).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(posted!.body).toContain('A part of this review is missing, so run it again. One finding could not be read: "The limit is still wrong".')
+      expect(posted!.body).not.toMatch(/\bfixed\b/i)
+      expect(readReviewResult(posted!.body)?.problems).toMatchObject([{ id, state: 'open' }])
+      // A later review of only the new lines must not build on this one.
+      expect(readReviewResult(posted!.body)?.full).toBeUndefined()
+      expect(code).toBe(1)
+    })
+
+    it('stays open through two answers with a gap, and closes after a complete one', async () => {
+      await post([BUG])
+      await push()
+      const { findings } = markPartialReview({ event: 'COMMENT', findings: [] }, 'The answer was cut off.')
+      // The second one reads the problem from the first one.
+      for (let run = 0; run < 2; run++) {
+        const { code, comments: [partial] } = await post(findings!)
+        expect(code).toBe(1)
+        expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
+        github.state.comments = await github.comments()
+        await github.save()
+      }
+      expect((await post([], { priorChecks: [{ id, answer: 'gone' }] })).comments[0]!.body).toContain('🟢 **Fixed. No problems left.**')
+    })
+
+    it('keeps its id for ever, so a finding in other words beside it is a second problem', async () => {
+      await post([BUG])
+      await push()
+      const reworded = { ...BUG, summary: 'Another way to say it' }
+      const result = await post([reworded], { priorChecks: [{ id, answer: 'gone' }] })
+      const { problems } = readReviewResult(result.comments[0]!.body)!
+      expect(problems.map(problem => [problem.id, problem.state]).sort()).toEqual([[id, 'open'], [findingFingerprint(reworded), 'open']].sort())
+      expect(result.comments[0]!.body).toContain('🔴 **Fix 2 problems before you merge.**')
+      expect(result.comments[0]!.body).not.toMatch(/\bfixed\b/i)
+    })
+
+    it('is never ready while nobody checked it', async () => {
+      await post([BUG])
+      await push()
+      const first = (await github.comments())[0]!
+      github.state.comments = [{ ...first, body: first.body.replace(/pulld:result:v1:\S+/, () => {
+        const stored = readReviewResult(first.body)!
+        return formatResultMarker({ ...stored, problems: [], lostBlockers: 2 }).slice('<!-- '.length, -' -->'.length)
+      }) }]
+      await github.save()
+      const { comments: [posted], out } = await post()
+      expect(readReviewResult(posted!.body)?.result).toBe('review')
+      expect(posted!.body).toContain('🟡 **Please check the earlier problems.**')
+      expect(out.replaceAll(/\s+/g, ' ')).toContain('We lost some problems of an earlier review and cannot tell if they were checked again.')
+    })
+
+    it('is not lost when nobody could read the comment before the review', async () => {
+      await post([BUG])
+      await push()
+      const result = await post([], { hideCommentsUntilPost: true })
+      expect(result.comments[0]!.body).toContain('🟡 **Please check 1 earlier problem.**')
+      expect(result.comments[0]!.body).toContain('Not checked on this commit:')
+      expect(result.comments[0]!.body).not.toMatch(/fixed/i)
+    })
+
+    it('asks nothing on a first review', async () => {
+      expect((await post([BUG])).prompts.join('\n')).not.toContain('priorChecks')
+    })
+  })
+
+  describe('problems of other reviewers', () => {
+    const thread = (id: string, author: string, text: string): OpenThread => ({ id, author, text, url: `https://github.com/acme/app/pull/7#discussion_r${id}`, path: 'src/upload.ts', line: 1, replies: [] })
+    const threads = [thread('1', 'review-bot', 'The limit is never checked.'), thread('2', 'octocat', 'This retries for ever.'), thread('3', 'octocat', 'Nice!')]
+    const review = async (threadChecks: ThreadCheck[] | undefined, collect: () => Promise<PullThreads> = async () => ({ author: 'someone', threads })) => {
+      const prompts: string[] = []
+      const context: string[] = []
+      const result = await runLocalReview({
+        prNumber: 7,
+        post: true,
+        followProblems: true,
+        collectThreads: collect,
+        cwd: github.checkout,
+        env: github.env,
+        bwrapAvailable: true,
+        drivers: [{
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+          run: async ({ userPrompt, sandbox }) => {
+            prompts.push(userPrompt)
+            context.push(await readFile(join(sandbox.workspaceDir, '.pulld-context.json'), 'utf8'))
+            return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [], ...(threadChecks ? { threadChecks } : {}) }] })
+          },
+          resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        }],
+      })
+      if (result._tag === 'Err')
+        throw new Error(result.error.message)
+      github.state.comments = await github.comments()
+      return { body: github.state.comments.at(-1)!.body, prompt: prompts.join('\n'), context: context.join('\n'), result: result.value }
+    }
+
+    it('says for each one if it is gone, still there two commits later, and writes only our own comment', async () => {
+      const theirs = comment('I maintain this.', { viewerDidAuthor: false })
+      github.state.comments.push(theirs)
+      await github.save()
+      const first = await review([{ id: '1', answer: 'gone', problem: 'The limit is never checked' }, { id: '2', answer: 'still there', problem: 'The retry never stops' }, { id: '3', answer: 'not a problem' }])
+      expect(first.context).toContain('This retries for ever.')
+      expect(first.prompt).toContain('threadChecks')
+      for (const name of ['one', 'two'])
+        await github.openPullRequest(await github.commit({ [`src/${name}.ts`]: 'export {}\n' }, `feat: ${name}`))
+      const later = await review([{ id: '2', answer: 'still there', problem: 'The retry never stops' }])
+      expect(later.context).not.toContain('The limit is never checked.')
+      expect(later.body).toContain('🟡 **Please check 1 problem from another reviewer.**')
+      expect(later.body).toContain('**Still there:** The retry never stops. See [octocat](https://github.com/acme/app/pull/7#discussion_r2).')
+      expect(later.body).toContain('- **Gone:** The limit is never checked.')
+      expect(later.body).toContain('- **Cannot tell:** A comment without text.')
+      expect(later.result.verdict).not.toBe('blocked')
+      expect(github.state.comments[0]).toEqual(theirs)
+      expect(github.state.comments).toHaveLength(2)
+      const calls = await github.calls()
+      expect(calls.filter(call => /-X|--method|-f |-F |resolve|\/replies|^pr /.test(call))).toEqual([])
+    })
+
+    it('reviews anyway, and says so, when nobody can read their comments', async () => {
+      const { body, result } = await review(undefined, () => Promise.reject(new Error('HTTP 502')))
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(body).toContain('The comments of other reviewers were not checked.')
+      expect(result.warnings?.join(' ')).toContain('HTTP 502')
+    })
+
+    // The newest comment goes first, so the start of the key comes before its end.
+    it('survives comments that together look like one secret', async () => {
+      const split = [thread('1', 'stranger', '-----END PRIVATE KEY-----'), thread('2', 'stranger', '-----BEGIN PRIVATE KEY-----')]
+      const { context, result } = await review([{ id: '1', answer: 'not a problem' }, { id: '2', answer: 'not a problem' }], async () => ({ author: 'someone', threads: split }))
+      expect(result.status).toBe('reviewed')
+      expect((JSON.parse(context) as { otherReviewers: unknown[] }).otherReviewers).toHaveLength(2)
+    })
+
+    it('needs a pull request', async () => {
+      expect(await runLocalReview({ followProblems: true, cwd: github.checkout, env: github.env })).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('--follow needs a pull request') } })
+    })
+
+    it('stays out of the way without the option', async () => {
+      expect((await post()).prompts.join('\n')).not.toContain('threadChecks')
+    })
+  })
+
   it('never clears a blocker with a partial review, and lets a complete one decide', async () => {
     await post([BUG])
     // The second partial review reads the blocker from the first partial one.
     for (let run = 0; run < 2; run++) {
       const { comments: [partial], ...result } = await post([], { partial: true })
       expect(result.code).toBe(1)
-      expect(partial!.body).toContain('**Please run the review again. A part of it is missing.**')
-      expect(partial!.body).toMatch(/Not checked on this commit: .*counts bytes/)
-      expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes'), state: 'not checked' }] })
+      expect(partial!.body).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(partial!.body).toContain('A part of this review is missing, so run it again.')
+      expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes'), state: 'open' }] })
     }
-    const { comments } = await post()
+    const { comments } = await post([], { priorChecks: [{ id: findingFingerprint(BUG), answer: 'gone' }] })
     expect(comments).toHaveLength(1)
-    expect(comments[0]!.body).not.toMatch(/it is missing|not checked/i)
+    expect(comments[0]!.body).toContain('🟢 **Fixed. No problems left.**')
   })
 
   it('keeps an earlier blocker when the next review could not read the file with the problem', async () => {
@@ -234,12 +443,11 @@ describe('review --pr --post', () => {
     await github.openPullRequest(grown)
     // The second review reads the blocker from the first incomplete one.
     for (let run = 0; run < 2; run++) {
-      const { code, errOut, comments } = await post()
+      const { code, comments } = await post([], { priorChecks: [{ id: findingFingerprint(BUG), answer: 'gone' }] })
       expect(comments).toHaveLength(1)
       expect(comments[0]!.body).toContain('Left out: `src/upload.ts`')
-      expect(comments[0]!.body).toContain('This still blocks the merge. Not checked on this commit: The limit counts bytes')
+      expect(comments[0]!.body).toContain('🔴 **Fix 1 problem before you merge.**')
       expect(readFinishedReview(comments[0]!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes') }] })
-      expect(errOut).toContain('An earlier review blocked this pull request. This review does not clear it.')
       expect(code).toBe(1)
     }
   })
@@ -315,8 +523,8 @@ describe('review --pr --post', () => {
     github.state.comments = (await post([BUG], { args })).comments
     const { code, runs, comments } = await post([], { args, failsAfter: 1 })
     expect(runs).toBe(2)
-    expect(comments[0]!.body).toContain('A part of it is missing.**\n\nThe security review did not finish.')
-    expect(comments[0]!.body).toContain('This still blocks the merge. Not checked on this commit: ')
+    expect(comments[0]!.body).toContain('🔴 **Fix 1 problem before you merge.**')
+    expect(comments[0]!.body).toContain('A part of this review is missing, so run it again. The security review did not finish.')
     expect(code).toBe(1)
   })
 

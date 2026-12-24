@@ -3171,6 +3171,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         proposal: { type: 'enable_auto_merge', prNumber: 66, mergeMethod: 'SQUASH' },
       },
     })
+    // The relay reads the size of the diff from the job that it kept.
+    h.getDo('default').db.prepare('UPDATE jobs SET spec_json = json_set(spec_json, \'$.metadata.prDiff\', ?) WHERE id = ?').run('+x\n'.repeat(50_000), assigned.job.id)
     await daemon.send({
       _tag: 'DaemonEvent',
       jobId: assigned.job.id,
@@ -3186,6 +3188,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(overviewBodyPosted).toContain('security pass pending')
     // The base has other rule files too. Only the daemon knows which ones the prompt held.
     expect(overviewBodyPosted).toContain('`Rule files · REVIEW.md`')
+    expect(overviewBodyPosted).toContain('Large change: we could not confirm that the reviewer read all of it.')
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
       conclusion: 'action_required',

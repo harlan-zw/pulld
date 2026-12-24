@@ -80,7 +80,6 @@ import {
   gitHubPolicyReader,
   inspectBotPrComments,
   isWorkspaceCheckedOutAtSha,
-  LARGE_PR_DIFF_CHARS,
   loadStateIssue,
   toStateIssueJson,
   verifyPendingCiBlockedByGitHub,
@@ -188,7 +187,7 @@ import {
   TRIAGE_TRIGGER_LABEL,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
+import { fitReviewDiff, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder } from './review-diff.ts'
 import {
   commitLink,
   describePartialReview,
@@ -3472,7 +3471,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
   ], isGenerated)
   const unreadFiles = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
-  const isLargeChange = (diffText ?? baseMetadata?.prDiff?.toString() ?? '').length > LARGE_PR_DIFF_CHARS
+  const isLargeChange = (diffText ?? baseMetadata?.prDiff?.toString() ?? '').length > LARGE_DIFF_CHARS
   const notRead = [unreadFiles, isLargeChange ? describeUnprovenRead('reviewer', []) : undefined].filter(Boolean).join(' ') || undefined
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff

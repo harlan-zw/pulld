@@ -287,8 +287,6 @@ export function formatStatePromptInstructions(stateKey: string, stateIssue: Stat
   ].join('\n')
 }
 
-/** Over this size, nobody can assume that the reviewer read all of the diff. A local review uses the same one. */
-export const LARGE_PR_DIFF_CHARS = 120_000
 /** The reviewer reads the diff as a file, so this is a file limit and not a prompt limit. A local review uses the same one. */
 export const MAX_CAPTURED_PR_DIFF_CHARS = 512 * 1024
 /** A caller can cut the diff again at 64,000 characters, so the marks are read well before that. */

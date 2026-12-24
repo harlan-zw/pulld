@@ -1,4 +1,5 @@
 import type { ReviewFindingSeverity } from '../protocol.ts'
+import type { FollowedProblem } from './follow.ts'
 import { Buffer } from 'node:buffer'
 import { isBlockingFinding } from '../presets/scoring.ts'
 
@@ -17,9 +18,19 @@ export interface ReviewResult {
   value?: number
   risk?: 'Contained' | 'Reviewable' | 'Sensitive'
   riskReasons?: string[]
+  /** What GitHub had said about the checks when this was written. */
+  checks?: 'passed' | 'failed' | 'running'
+  /** What the pull request does. A review that reads only new lines cannot know that, so it keeps this. */
+  about?: string
+  /** The last review that read the whole change, and how many smaller ones came after it. */
+  full?: { commit: string, since: number }
+  /** A hash of the rules, settings and model that reviewed. Another hash asks for a full review. */
+  settings?: string
   /** The run that writes this comment now. */
   runUrl?: string
   problems: StoredProblem[]
+  /** Problems of other reviewers that a check found gone. Nobody pays to check them again. */
+  followed?: FollowedProblem[]
   /** Problems left out to fit GitHub's size limit. */
   omitted?: number
   /** How many of those must be fixed before a merge. Until somebody checks them, no later review is ready. */
@@ -40,6 +51,8 @@ export interface StoredProblem {
   why?: string
   fix?: string
   /** `not raised`: the reviewer could not tell. `not checked`: nobody looked. */
+  /** The line in the same file that stops the fault now. */
+  proofLine?: number
   state: 'open' | 'fixed' | 'not raised' | 'not checked'
   /** The commit on which a check found that it was gone. */
   commit?: string
@@ -127,6 +140,7 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     summary: value.summary,
     ...(typeof value.path === 'string' ? { path: value.path } : {}),
     ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
+    ...(Number.isSafeInteger(value.proofLine) ? { proofLine: value.proofLine as number } : {}),
     ...(typeof value.why === 'string' ? { why: value.why } : {}),
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
     state: STATES.has(value.state) ? value.state as StoredProblem['state'] : 'open',
@@ -135,6 +149,19 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     ...(value.unsure === true ? { unsure: true } : {}),
     ...(Array.isArray(value.threads) ? { threads: value.threads.filter(id => Number.isSafeInteger(id)) } : {}),
   }
+}
+
+function parseFollowed(value: unknown): FollowedProblem | undefined {
+  if (!isRecord(value) || value.state !== 'gone' || typeof value.id !== 'string' || !/^\d{1,20}$/.test(value.id))
+    return
+  const { id, author, url, path, problem, line, commit } = value
+  if (typeof author !== 'string' || typeof url !== 'string' || !url.startsWith('https://') || typeof path !== 'string' || typeof problem !== 'string')
+    return
+  return { id, author, url, path, problem, state: 'gone', ...(typeof line === 'number' ? { line } : {}), ...(typeof commit === 'string' ? { commit } : {}) }
+}
+
+function isFullReview(value: unknown): value is { commit: string, since: number } {
+  return isRecord(value) && typeof value.commit === 'string' && /^[a-f\d]{40}$/i.test(value.commit) && Number.isSafeInteger(value.since) && Number(value.since) >= 0
 }
 
 function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
@@ -149,8 +176,13 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(Number.isSafeInteger(value.value) ? { value: value.value as number } : {}),
     ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),
     ...(Array.isArray(value.riskReasons) ? { riskReasons: value.riskReasons.filter(reason => typeof reason === 'string') } : {}),
+    ...(value.checks === 'passed' || value.checks === 'failed' || value.checks === 'running' ? { checks: value.checks } : {}),
+    ...(typeof value.about === 'string' ? { about: value.about } : {}),
+    ...(isFullReview(value.full) ? { full: { commit: value.full.commit, since: value.full.since } } : {}),
+    ...(typeof value.settings === 'string' && /^[a-f\d]{64}$/.test(value.settings) ? { settings: value.settings } : {}),
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
     problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
+    ...(Array.isArray(value.followed) ? { followed: value.followed.map(parseFollowed).filter(problem => problem !== undefined) } : {}),
     ...(Number.isSafeInteger(value.omitted) ? { omitted: value.omitted as number } : {}),
     ...(Number.isSafeInteger(value.lostBlockers) ? { lostBlockers: value.lostBlockers as number } : {}),
     ...(previous ? { previous } : {}),
@@ -198,8 +230,15 @@ function withoutLongText(review: ReviewResult): ReviewResult {
 
 /** Drops the longer text first, then one problem after the other, until the marker fits. It counts what it drops. */
 export function formatResultMarker(review: ReviewResult): string {
-  let fitted = review
+  const { followed = [], ...rest } = review
+  const gone = followed.filter(problem => problem.state === 'gone')
+  let fitted: ReviewResult = gone.length > 0 ? { ...rest, followed: gone } : rest
   let marker = encode('result', fitted)
+  // Without this list, the next review only checks those threads once more.
+  if (marker.length > MAX_MARKER_CHARS && gone.length > 0) {
+    fitted = rest
+    marker = encode('result', fitted)
+  }
   if (marker.length > MAX_MARKER_CHARS) {
     fitted = withoutLongText(fitted)
     marker = encode('result', fitted)

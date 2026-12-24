@@ -180,8 +180,20 @@ export interface ReviewCommentItem {
 
 /** What the reviewer saw when it looked for one earlier problem in the newest commit. */
 export interface PriorCheck {
+  /** The id of the problem, or its first characters. */
   id: string
   answer: 'gone' | 'still there' | 'cannot tell'
+  line?: number
+  /** The new finding that says the same in other words, when the reviewer saw both. */
+  sameAs?: string
+}
+
+/** The same question about a thread that another reviewer or a person opened. */
+export interface ThreadCheck {
+  id: string
+  answer: PriorCheck['answer'] | 'not a problem'
+  /** The problem in one short sentence. */
+  problem?: string
   line?: number
 }
 
@@ -244,6 +256,8 @@ export type SafeOutputProposal
     classification?: ReviewClassification
     /** One answer for each earlier problem that the reviewer was asked about. */
     priorChecks?: PriorCheck[]
+    /** One answer for each thread of another reviewer. */
+    threadChecks?: ThreadCheck[]
   }
   | {
     type: 'set_labels'
@@ -614,17 +628,40 @@ function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
 }
 
+function parseThreadCheck(raw: unknown): ThreadCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^\d{1,20}$/.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell' && raw.answer !== 'not a problem')
+    return
+  return {
+    id: raw.id,
+    answer: raw.answer,
+    ...(isNonEmptyString(raw.problem, 300) ? { problem: raw.problem.trim() } : {}),
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+  }
+}
+
+/** An odd answer counts as no answer. It must not cost the review. */
+export function parseThreadChecks(raw: unknown): ThreadCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parseThreadCheck).filter(check => check !== undefined).slice(0, 100) : undefined
+}
+
 /** An odd answer counts as no answer, and no answer never says "fixed". It must not cost the review. */
 export function parsePriorChecks(raw: unknown): PriorCheck[] | undefined {
   return Array.isArray(raw) ? raw.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) : undefined
 }
 
 function parsePriorCheck(raw: unknown): PriorCheck | undefined {
-  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{64}$/i.test(raw.id))
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{8,64}$/i.test(raw.id))
     return
   if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
     return
-  return { id: raw.id.toLowerCase(), answer: raw.answer, ...(isPositiveInt(raw.line) ? { line: raw.line } : {}) }
+  return {
+    id: raw.id.toLowerCase(),
+    answer: raw.answer,
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+    ...(typeof raw.sameAs === 'string' && /^[a-f\d]{8,64}$/i.test(raw.sameAs) ? { sameAs: raw.sameAs.toLowerCase() } : {}),
+  }
 }
 
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
@@ -1247,6 +1284,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
       }
 
       const priorChecks = parsePriorChecks(raw.priorChecks)
+      const threadChecks = parseThreadChecks(raw.threadChecks)
       return ok({
         type: 'post_review',
         prNumber: raw.prNumber,
@@ -1261,6 +1299,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
         ...(priorChecks !== undefined ? { priorChecks } : {}),
+        ...(threadChecks !== undefined ? { threadChecks } : {}),
       })
     }
     case 'set_labels': {

@@ -30,18 +30,18 @@ export interface ReviewTracker {
 }
 
 /** Tells a person what runs, and then every few seconds that it is still working. */
-export function trackReview({ provider, changedFiles, limitSec, isSecurityTurn = false, onProgress }: {
+export function trackReview({ provider, changedFiles, limitSec, turn = 'review', onProgress }: {
   provider: string
   changedFiles: number
   limitSec: number
-  isSecurityTurn?: boolean
+  turn?: 'review' | 'security' | 'earlier problems'
   onProgress?: ((line: string) => void) | undefined
 }): ReviewTracker {
   const startedAt = Date.now()
   let looks = 0
   const progress = (): string => looks > 0 ? `Looked at the code ${count(looks, 'time')}` : ''
-  onProgress?.(isSecurityTurn
-    ? `Looking once more for security problems. This can take up to ${limitSec / 60} more minutes.`
+  onProgress?.(turn !== 'review'
+    ? `${turn === 'security' ? 'Looking once more for security problems' : 'Checking the earlier problems'}. This can take up to ${limitSec / 60} more minutes.`
     : `Reviewing ${count(changedFiles, 'changed file')} with ${provider}. This can take up to ${limitSec / 60} minutes.`)
   const timer = onProgress && setInterval(() => {
     onProgress(`Still reviewing: ${formatDuration(Date.now() - startedAt)} of up to ${limitSec / 60} min.${progress() && ` ${progress()}.`}`)

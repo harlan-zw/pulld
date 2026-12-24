@@ -1,3 +1,4 @@
+import type { FollowedProblem } from '../../src/core/follow.ts'
 import type { NotReviewed, ReportedFinding, ReviewLabel, ReviewReport } from '../../src/core/render.ts'
 import type { StoredProblem } from '../../src/core/result.ts'
 import type { TerminalReview } from '../../src/core/terminal.ts'
@@ -65,6 +66,15 @@ const release = {
   read: { path: '.github/workflows/release.yml', line: 77, reason: 'It publishes from CI.' },
 }
 
+// Samples. Another reviewer and a person raised these.
+const other = (id: number, author: string, problem: string, state: FollowedProblem['state']): FollowedProblem => ({ id: String(id), author, url: `https://github.com/${repository}/pull/175#discussion_r${id}`, path: 'src/export.ts', line: 70, problem, state })
+const others = [
+  other(1, 'review-bot', 'Two exports can write the same file', 'still there'),
+  other(2, 'review-bot', 'A write can erase an edit made while the request arrives', 'gone'),
+  other(3, 'octocat', 'The export stays broken after the file is renamed', 'gone'),
+  other(4, 'octocat', 'An old timer can clear a new preview', 'cannot tell'),
+]
+
 const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst: true }?]> = {
   'clean': [{ ...none, files: 10, headSha: 'bcba0f8352e52ef1e259e0d98357973255eca457', change: 'A clean patch release now gets a lighter label than a script change. The merge rules stay the same.' }, { runUrl: run(49688425968) }],
   'clean-workflow': [gate, { agent: 'Antigravity', runUrl: run(50933044036) }],
@@ -93,11 +103,13 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
     { ...key, summary: 'Reviews can stop on open pull requests after you switch Apps', proof: 'The new App edits the old App\'s comment. If GitHub refuses, no review is posted.', fix: 'Move the review state to a new comment and retire the old one.', line: 37 },
   ] }, { agent: 'Codex' }],
   'fixed': [{ ...after, earlier: [old(deploy, 'fixed', after.headSha)] }],
-  'fixed-one-of-two': [{ ...after, problems: [key], earlier: [old(deploy, 'fixed', after.headSha)] }],
+  'fixed-one-of-two': [{ ...after, problems: [key], earlier: [{ ...old(deploy, 'fixed', after.headSha), path: deploy.path!, proofLine: 121 }] }],
   'still-open': [{ ...after, problems: [{ ...deploy, unconfirmed: true }] }],
   'lost-problems': [{ ...after, lostBlockers: 2 }],
   'not-checked': [{ ...after, earlier: [old(deploy, 'not checked')], suggestUpdate: true }],
   'notes-only': [{ ...app, notes, earlier: [old(note('The retry has no test', 'src/retry.ts', 4), 'not raised')] }, { agent: 'Codex' }],
+  'others-open': [{ ...app, followed: others }, { agent: 'Codex' }],
+  'others-gone': [{ ...app, followed: others.map(problem => ({ ...problem, state: 'gone' as const })) }, { agent: 'Codex' }],
   // Samples. No real review showed these yet.
   'possible': [{ ...gate, possible: [{ ...note('The check may pass when a job is cancelled', '.github/workflows/check.yml', 31), proof: 'A cancelled job is neither a success nor a failure, and the check looks only for failures.', severity: 'high', confidence: 65 }] }],
   'doubt': [{ ...gate, doubt: 'The repository already has this check in `ci.yml`.' }],
@@ -131,7 +143,8 @@ export const terminalStates: Record<string, TerminalReview> = {
   'clean-branch': { report: { ...edits, files: 4, headSha: gate.headSha }, target: { kind: 'branch', base: 'main' } },
   'look': { report: release, target: { kind: 'pull request', number: 267 } },
   'three-problems': { report: { ...app, problems: [key, rows, { summary: 'Two exports can write the same file', proof: 'Both use one fixed name.', severity: 'high', confidence: 90 }] }, target: { kind: 'pull request', number: 175 }, posted: { url: 'https://github.com/harlan-zw/pulld/pull/175#issuecomment-1', updated: true } },
-  'still-open': { report: { ...after, problems: [{ ...deploy, unconfirmed: true }], earlier: [old(key, 'fixed', after.headSha)] }, target: { kind: 'pull request', number: 193 } },
+  'still-open': { report: { ...after, problems: [{ ...deploy, unconfirmed: true }], earlier: [{ ...old(key, 'fixed', after.headSha), path: key.path!, proofLine: 160 }] }, target: { kind: 'pull request', number: 193 } },
+  'others-open': { report: { ...app, followed: others }, target: { kind: 'pull request', number: 175 } },
   'possible': { report: { ...edits, possible: [{ ...rows, confidence: 65 }], notes: [notes[0]!] }, target: { kind: 'edits' } },
   'partial': { report: { ...edits, files: 214, partial: { reason: 'It was too large to read in full', omittedFiles: ['pnpm-lock.yaml'] } }, target: { kind: 'branch', base: 'main' } },
 }

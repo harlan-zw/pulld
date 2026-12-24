@@ -19,6 +19,7 @@ export interface FinishedReview {
   open: readonly OpenFinding[]
   closed: readonly StoredProblem[]
   suggestUpdate?: boolean
+  lostBlockers?: number
   files: number
   /** The whole change, before any limit cut it. */
   diffText: string
@@ -31,9 +32,18 @@ export interface FinishedReview {
   securityCheckSkipped?: boolean
   linesOnly?: boolean
   checks?: ReviewReport['checks']
+  /** The reviewer rates an older bug and a small remark apart, as Claude Code's own review does. */
+  ownReview?: boolean
+  /** Set when the reviewer read only the lines that came after `since`. */
+  newLines?: ReviewReport['newLines']
+  /** What an earlier full review said about the change. */
+  about?: string
   /** The title of the pull request. A person has read it already. */
   title?: string
   moved?: string
+  followed?: ReviewReport['followed']
+  followedLeft?: number
+  followFailed?: boolean
 }
 
 /** Turns a finished review into the few facts that a person needs. */
@@ -45,7 +55,9 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     return quote ? { ...finding, quote } : finding
   }
   const listed = open.filter(finding => !isBlockingFinding(finding)).toSorted((a, b) => Number(isListedFollowUpFinding(b)) - Number(isListedFollowUpFinding(a)))
+  // Other reviewers call many small findings "existing", so there the word proves nothing.
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
+    || (input.ownReview === true && finding.scope === 'existing')
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
   const doubt = doubtAbout(review, open.some(isBlockingFinding))
   const isUnconfirmed = isResultUnconfirmed(input.lostAnswer)
@@ -53,7 +65,8 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
   const said = leftOutSmaller ? '' : review.body.trim()
   const listsNothing = !open.some(finding => isBlockingFinding(finding) || serious(finding))
   const words = (isUnconfirmed && said !== '') || SAYS_OTHERWISE.test(said) || (listsNothing && NAMES_RESULT.test(said) && !IS_CLEAN.test(said)) ? said : undefined
-  const change = said && !words && !NAMES_RESULT.test(said) && !repeatsTitle(said, input.title ?? '') ? said : undefined
+  // A reviewer who saw only new lines can describe only those.
+  const change = input.newLines ? input.about : said && !words && !NAMES_RESULT.test(said) && !repeatsTitle(said, input.title ?? '') ? said : undefined
   const read = fileToRead(diffText)
   return {
     ...(input.repository ? { repository: input.repository } : {}),
@@ -63,11 +76,13 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     notes: listed.filter(finding => !serious(finding)),
     earlier: closed,
     ...(input.suggestUpdate ? { suggestUpdate: true } : {}),
+    ...(input.lostBlockers ? { lostBlockers: input.lostBlockers } : {}),
     ...(read ? { read } : {}),
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
     ...(words ? { words } : {}),
     files: input.files,
+    ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.built?.length ? { built: input.built } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
@@ -84,6 +99,9 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),
+    ...(input.followed?.length ? { followed: input.followed } : {}),
+    ...(input.followedLeft ? { followedLeft: input.followedLeft } : {}),
+    ...(input.followFailed ? { followFailed: true } : {}),
   }
 }
 

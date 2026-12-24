@@ -1090,6 +1090,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
         ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
         post: command.post,
+        ...(command.follow ? { followProblems: true } : {}),
         ...(deps.platform ? { platform: deps.platform } : {}),
         ...(deps.probeSandbox ? { probeSandbox: deps.probeSandbox } : {}),
         ...(command.preset ? { preset: command.preset } : {}),

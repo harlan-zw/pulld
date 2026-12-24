@@ -167,6 +167,7 @@ export type CliCommand
     baseRef?: string
     prNumber?: number
     post: boolean
+    follow?: boolean
     preset?: string
     driver?: AgentBackend
     model?: string
@@ -910,7 +911,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const tokens = tokenizeArgs(
         rest,
         new Set(['--base', '--pr', '--preset', '--driver', '--model']),
-        new Set(['--post', '--unsafe-no-sandbox', '--json']),
+        new Set(['--post', '--follow', '--unsafe-no-sandbox', '--json']),
       )
       if (tokens._tag === 'Err')
         return tokens
@@ -938,6 +939,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         ...(baseRef ? { baseRef } : {}),
         ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
         post: tokens.value.booleans.has('--post'),
+        ...(tokens.value.booleans.has('--follow') ? { follow: true } : {}),
         ...(preset ? { preset } : {}),
         ...(rawDriver ? { driver: rawDriver as AgentBackend } : {}),
         ...(model ? { model } : {}),
@@ -1591,7 +1593,7 @@ Options:
 export const CLI_HELP_TEXT = `pulld: Self-hosted, zero-API-key pull request daemon for GitHub
 
 Usage:
-  pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
+  pulld review [target] [--base REF] [--pr NUMBER] [--post] [--follow] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
   pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
   pulld login [--relay URL] [--pool NAME] [--no-open] [--timeout SEC] [--json]
   pulld ui [--port N] [--socket PATH] [--allowed-origin HTTPS_ORIGIN]... [--no-open] [--json]

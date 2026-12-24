@@ -193,6 +193,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
               })),
             }
           : {}),
+        ...(proposal.threadChecks ? { threadChecks: proposal.threadChecks.map(check => ({ ...check, ...(check.problem ? { problem: cleanBody(check.problem) } : {}) })) } : {}),
         ...(scrubbedClassification !== undefined ? { classification: scrubbedClassification } : {}),
       }
     }

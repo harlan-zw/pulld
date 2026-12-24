@@ -52,6 +52,7 @@ import {
   resolveJobLane,
   SNAPSHOT_TTL_MS,
 } from '../../src/protocol.ts'
+import { LARGE_DIFF_CHARS } from '../../src/review-diff.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
 import { checkoutResponse, createLicenseCheckout } from './license-checkout.ts'
@@ -5080,6 +5081,10 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
+    const diffSize = this.ctx.storage.sql
+      .exec<{ size: number | null }>('SELECT length(json_extract(spec_json, \'$.metadata.prDiff\')) AS size FROM jobs WHERE id = ?', row.job_id)
+      .toArray()[0]
+      ?.size
     const record: WebhookJobRecord = {
       ...(ruleFiles ? { ruleFiles } : {}),
       jobId: row.job_id,
@@ -5093,6 +5098,7 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(nestedPolicies !== undefined ? { nestedPolicies } : {}),
       ...(changedFiles !== undefined ? { changedFiles } : {}),
       compareComplete: row.compare_complete !== 0,
+      isLargeChange: (diffSize ?? 0) > LARGE_DIFF_CHARS,
       policyCoverageComplete: row.policy_coverage_complete !== 0,
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
       isFork: row.is_fork === 1,

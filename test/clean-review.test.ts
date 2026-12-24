@@ -62,11 +62,11 @@ describe('a local review that found nothing to fix', () => {
   })
 
   it.each([
-    ['notes', [note, note], /^No problems found\.\n[\s\S]*2 optional notes:/],
+    ['notes', [note, note], /^No problems found\. 2 optional notes\.\n[\s\S]*2 optional notes:/],
     ['a possible problem', [possible, note], /^Please check 1 possible problem\.\n[\s\S]*1 optional note:/],
     ['a grave problem that the reviewer doubts', [{ ...possible, severity: 'critical' as const, confidence: 55, summary: 'Anyone can delete all data' }], /^Please check 1 possible problem\.\n[\s\S]*Anyone can delete all data/],
-    ['a small one', [{ ...note, severity: 'low' as const, confidence: 99 }], /^No problems found\.\n[\s\S]*1 optional note:\n {2}The helper has no test\./],
-    ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No problems found\.\n[\s\S]*3 optional notes:[\s\S]*The reviewer is not sure\./],
+    ['a small one', [{ ...note, severity: 'low' as const, confidence: 99 }], /^No problems found\. 1 optional note\.\n[\s\S]*1 optional note:\n {2}The helper has no test\./],
+    ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No problems found\. 3 optional notes\.\n[\s\S]*3 optional notes:[\s\S]*The reviewer is not sure\./],
   ])('shows and counts %s, because a real problem can hide there', async (_, findings, first) => {
     expect((await reviewEdit(findings)).out).toMatch(first)
   })
@@ -91,8 +91,8 @@ describe('a local review that found nothing to fix', () => {
   })
 
   it('calls only a new problem new', async () => {
-    expect((await reviewEdit([{ ...note, scope: 'existing' }])).out).toMatch(/^No new problems found\.\n[\s\S]*1 optional note:/)
-    expect((await reviewEdit([{ ...note, scope: 'existing' }, note])).out).toMatch(/^No problems found\.\n/)
+    expect((await reviewEdit([{ ...note, scope: 'existing' }])).out).toMatch(/^No new problems found\. 1 optional note\.\n/)
+    expect((await reviewEdit([{ ...note, scope: 'existing' }, note])).out).toMatch(/^No problems found\. 2 optional notes\.\n/)
   })
 
   it('never tells a person to add a secret or another checkout to Git', async () => {
@@ -168,7 +168,7 @@ describe('the first line of a clean review', () => {
     ['the checks passed', { checks: { state: 'passed' } }, 'No problems found.'],
     ['nobody could read the checks', {}, 'No problems found.'],
     ['a check failed', { checks: { state: 'failed' } }, 'No problems found, but a check failed.'],
-    ['a check failed, and Claude left out smaller ones', { checks: { state: 'failed' }, leftOutSmaller: true }, 'No important problems found, but a check failed.'],
+    ['a check failed, and Claude left out smaller ones', { checks: { state: 'failed' }, leftOutSmaller: true }, 'No important problems found, but a check failed. Claude left out smaller ones.'],
     ['a part was not read', { partial: { reason: 'The change is over 512 KB' }, leftOutSmaller: true }, 'Please read the rest yourself. No important problems found in the part reviewed.'],
     ['a part of the answer is missing', { lostAnswer: 'One finding could not be read' }, 'Please run the review again. A part of it is missing.'],
     ['its last words are new to us', { unconfirmed: 'Claude finished, but we could not confirm the result.', words: 'The list is above.' }, 'Please read what the reviewer wrote.'],

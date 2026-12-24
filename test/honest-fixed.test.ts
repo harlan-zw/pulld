@@ -6,6 +6,7 @@ import { runAction } from '../src/action.ts'
 import { formatProblemMarker } from '../src/core/result.ts'
 import { settleProblems, withOpenProblems } from '../src/core/settle.ts'
 import { markPartialReview } from '../src/partial-review.ts'
+import { parseSafeOutputProposal } from '../src/protocol.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
 import { readRenames, recallProblems } from '../src/publisher/earlier.ts'
 import { readReviewAnswer } from '../src/review-answer.ts'
@@ -256,6 +257,18 @@ describe('an earlier problem after a new push', () => {
     expect(fixed.comment).toContain('- Fixed · The retry has no test\n- Fixed · The token is written to the log\n')
   })
 
+  it('takes a short id, and no answer at all when it fits two problems', () => {
+    const twin = { id: `${id.slice(0, 8)}${'0'.repeat(56)}`, ...note, state: 'open' as const }
+    const problem = { id, ...blocker, state: 'open' as const }
+    const parsed = parseSafeOutputProposal({ type: 'post_review', prNumber: 5, event: 'COMMENT', findings: [], priorChecks: [{ id: id.slice(0, 8), answer: 'gone' }, { id: id.slice(0, 7), answer: 'gone' }] })
+    if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
+      throw new Error('No review.')
+    const checks = parsed.value.priorChecks!
+    expect(checks).toHaveLength(1)
+    expect(settleProblems({ before: [problem], raised: [], checks }).closed).toMatchObject([{ id, state: 'fixed' }])
+    expect(settleProblems({ before: [problem, twin], raised: [], checks }).closed).toMatchObject([{ id: twin.id, state: 'not raised' }])
+  })
+
   it('believes no "gone" from an answer that we could not read in full', async () => {
     const pr = pullRequest()
     await pr.review([blocker])
@@ -385,6 +398,11 @@ describe('an earlier problem after a new push', () => {
     const answer = readReviewAnswer(`\`\`\`json pulld-proposals\n${JSON.stringify({ proposals: [{ ...review, priorChecks }] })}\n\`\`\``)
     expect(answer?.reviews).toMatchObject([{ findings: [{ summary: note.summary }] }])
     expect(answer!.reviews[0]!.priorChecks).toEqual(kept)
+  })
+
+  it('keeps the review when an answer about the comment of another reviewer is odd', () => {
+    const review = { type: 'post_review', prNumber: 5, event: 'COMMENT', body: '', comments: [], findings: [note], threadChecks: [{ id: '41', answer: 'gone', why: 'x' }, { id: '42', answer: 'maybe' }] }
+    expect(readReviewAnswer(`\`\`\`json pulld-proposals\n${JSON.stringify({ proposals: [review] })}\n\`\`\``)?.reviews).toMatchObject([{ findings: [{ summary: note.summary }], threadChecks: [{ id: '41', answer: 'gone' }] }])
   })
 
   it.each([

@@ -46,6 +46,28 @@ describe('the review comment', () => {
     expect(renderReview({ ...empty, earlier: [fixed], checks: { state: 'failed' } }, '')).toMatch(/^🟡 \*\*No problems left, but a check failed\.\*\*/u)
   })
 
+  it('counts the notes in the first line, because a person may read only that', () => {
+    const note = { ...problem, summary: 'The helper has no test', severity: 'medium' as const, confidence: 80 }
+    const first = (extra: object) => renderReview({ ...empty, ...extra }, '').split('\n')[0]
+    expect(first({ notes: [note, note] })).toBe('🟢 **No problems found. 2 optional notes.**')
+    expect(first({ notes: [note] })).toBe('🟢 **No problems found. 1 optional note.**')
+    expect(first({})).toBe('🟢 **No problems found.**')
+    const fixed = { id: 'a'.repeat(64), severity: 'high' as const, confidence: 90, summary: 'It crashed', state: 'fixed' as const, commit: empty.headSha }
+    expect(first({ earlier: [fixed], notes: [note] })).toBe('🟢 **Fixed. No problems left. 1 optional note.**')
+    // Yellow asks a person to look anyway, so the line stays short.
+    expect(first({ notes: [note], checks: { state: 'failed' } })).toBe('🟡 **No problems found, but a check failed.**')
+    expect(renderTerminalReview({ report: { ...empty, notes: [note] }, target: { kind: 'edits' } })).toMatch(/^No problems found\. 1 optional note\.\n/)
+  })
+
+  it('does not call an older bug unconfirmed', () => {
+    const older = { ...problem, summary: 'The export loses the last row', severity: 'medium' as const, confidence: 60, scope: 'existing' as const }
+    for (const text of [renderReview({ ...empty, possible: [older] }, ''), renderTerminalReview({ report: { ...empty, possible: [older] }, target: { kind: 'edits' } })]) {
+      expect(text).toContain('Please check 1 possible problem.')
+      expect(text).toContain('It was there before this change.')
+      expect(text).not.toContain('could not confirm')
+    }
+  })
+
   it('names a failed check also when something else comes first', () => {
     const checks = { state: 'failed' as const, name: 'CI / test' }
     expect(renderReview({ ...empty, problems: [problem], checks }, '')).toContain('`CI / test` failed on this commit.')

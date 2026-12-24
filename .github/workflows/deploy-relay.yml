@@ -47,6 +47,7 @@ on:
       - src/repo-policy.ts
       - src/review-answer.ts
       - src/review-context.ts
+      - src/review-diff.ts
       - src/review-findings.ts
       - src/review-format.ts
       - src/scrubber.ts
@@ -96,6 +97,7 @@ on:
       - src/repo-policy.ts
       - src/review-answer.ts
       - src/review-context.ts
+      - src/review-diff.ts
       - src/review-findings.ts
       - src/review-format.ts
       - src/scrubber.ts

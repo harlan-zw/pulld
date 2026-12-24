@@ -53,7 +53,7 @@ function matchProblems(raised: readonly ReviewFindingProposal[], before: readonl
   const pairs = raised.flatMap(finding => before.flatMap((problem) => {
     if (finding.id !== undefined ? finding.id !== problem.id : !sameWords(problem, finding))
       return []
-    const { line } = readAnswer(problem, checks) ?? {}
+    const { line } = readAnswer(problem, checks, before) ?? {}
     const far = Math.min(distance(problem, finding), distance({ line }, finding))
     const fits = finding.id !== undefined || problem.line === undefined || finding.line === undefined || far <= NEARBY_LINES || once(finding)
     return fits ? [{ finding, problem, far, fixed: problem.state === 'fixed' ? 1 : 0 }] : []
@@ -79,10 +79,11 @@ function castsDoubt(problem: StoredProblem, finding: ReviewFindingProposal): boo
 const CARE = ['still there', 'cannot tell', 'gone'] as const
 
 /** Several passes can answer about one problem, or one pass twice. The most careful answer wins. */
-function readAnswer(problem: StoredProblem, checks: readonly PriorCheck[] | undefined): Omit<PriorCheck, 'id'> | undefined {
+function readAnswer(problem: StoredProblem, checks: readonly PriorCheck[] | undefined, before: readonly StoredProblem[]): Omit<PriorCheck, 'id'> | undefined {
   if (!checks)
     return
-  const answers = checks.filter(({ id }) => id === problem.id)
+  // An id can be short. One that fits two problems is no answer.
+  const answers = checks.filter(({ id }) => problem.id.startsWith(id) && before.filter(other => other.id.startsWith(id)).length === 1)
   return CARE.flatMap(answer => answers.find(check => check.answer === answer) ?? [])[0] ?? { answer: 'cannot tell' }
 }
 
@@ -127,9 +128,19 @@ export function settleProblems(input: {
       left.delete(problem)
     return { ...withFirstRating(finding, problem), id: problem?.id ?? numberId(findingFingerprint(finding), used), ...(problem ? rememberedOf(problem) : input.before.some(other => left.has(other) && isMoved(other, finding)) ? { unsure: true } : {}) }
   })
+  // Only the reviewer can say that a new finding is an old problem in other words. Then it shows once, with its first id.
+  for (const problem of left) {
+    const { answer, sameAs } = readAnswer(problem, input.checks, input.before) ?? {}
+    const twin = answer === 'still there' && sameAs ? open.findIndex((finding, index) => unknown.includes(input.raised[index]!) && finding.path === problem.path && finding.id.startsWith(sameAs)) : -1
+    if (twin < 0)
+      continue
+    unknown.splice(unknown.indexOf(input.raised[twin]!), 1)
+    open[twin] = { ...withFirstRating(open[twin]!, problem), id: problem.id, ...rememberedOf(problem) }
+    left.delete(problem)
+  }
   const isDoubtful = (problem: StoredProblem) => input.partial || (problem.path !== undefined && input.unread?.includes(problem.path)) || unknown.some(finding => castsDoubt(problem, finding))
   const isGone = (problem: StoredProblem) => problem.state === 'fixed' || input.dismissed?.has(problem.id)
-    || (left.has(problem) && readAnswer(problem, input.checks)?.answer === 'gone' && !isDoubtful(problem))
+    || (left.has(problem) && readAnswer(problem, input.checks, input.before)?.answer === 'gone' && !isDoubtful(problem))
   // Nobody can tell which of these places the reviewer means, so one that is left keeps all of them open.
   const isMixedUp = (problem: StoredProblem) => problem.unsure && input.before.some(other => other.unsure && findingFingerprint(other) === findingFingerprint(problem) && !isGone(other))
   const closed: StoredProblem[] = []
@@ -138,7 +149,7 @@ export function settleProblems(input: {
       closed.push(problem)
       continue
     }
-    const { answer, line } = readAnswer(problem, input.checks) ?? {}
+    const { answer, line } = readAnswer(problem, input.checks, input.before) ?? {}
     if (answer === 'gone' && !isDoubtful(problem) && !isMixedUp(problem)) {
       const { unsure: _unsure, ...gone } = problem
       closed.push({ ...gone, state: 'fixed', ...(input.headSha ? { commit: input.headSha } : {}) })
@@ -203,13 +214,19 @@ export function withOpenProblems(review: Review, before: readonly StoredProblem[
   return { ...review, findings: open.map((finding, index) => index < raised ? finding : { ...finding, carried: true as const }) }
 }
 
+/** What the three answers mean. The same for our own problems and for those of others. */
+export const CHECK_RULES = [
+  '"gone" only when you read the lines that now stop the fault, or searched for the faulty code and found nothing. Follow the original failure through the new code, then try the next closest case.',
+  '"still there" when the fault can still happen, or when only part of it was fixed.',
+  '"cannot tell" for everything else. It needs a run, a live service or a setting that you cannot see.',
+  'A new test, a commit title, a resolved thread or a reply that says fixed proves nothing. One wrong "gone" does more harm than ten "cannot tell".',
+]
+
 /** Asks the reviewer about each earlier problem. The answers come back in `priorChecks`. */
 export const PRIOR_CHECK_INSTRUCTION = [
   'Then check every entry in priorFindings against the newest commit and answer each one in `priorChecks` on your post_review: `"priorChecks":[{"id":"<fingerprint>","answer":"gone"|"still there"|"cannot tell","line":<int>}]`.',
-  '"gone" only when you read the lines that now stop the fault, or searched for the faulty code and found nothing. Follow the original failure through the new code, then try the next closest case.',
-  '"still there" when the fault can still happen, or when only part of it was fixed. Report it in findings too, with the same summary.',
-  '"cannot tell" for everything else. It needs a run, a live service or a setting that you cannot see.',
-  'A new test, a commit title, a resolved thread or a reply that says fixed proves nothing. One wrong "gone" does more harm than ten "cannot tell".',
+  // This exact text was tried on 47 problems with known answers. Try it again after a change.
+  ...CHECK_RULES.map(rule => rule.startsWith('"still there"') ? `${rule} Report it in findings too, with the same summary.` : rule),
 ].join('\n')
 
 /** Goes to the end of the prompt when the context holds `priorFindings`. */

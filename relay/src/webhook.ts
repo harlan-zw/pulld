@@ -53,6 +53,7 @@ import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/typ
 import { loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import { reviewContext } from '../../src/review-context.ts'
 import {
+  describeUnprovenRead,
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
@@ -112,6 +113,8 @@ export interface WebhookJobRecord {
   trustedPolicyYaml?: string
   nestedPolicies?: Record<string, string>
   changedFiles?: PullRequestFile[]
+  /** The diff is so long that nobody can assume that the reviewer read all of it. */
+  isLargeChange?: boolean
   compareComplete?: boolean
   policyCoverageComplete?: boolean
   securityPassCompleted?: boolean
@@ -2102,6 +2105,7 @@ export async function publishWebhookJobOutputs(options: {
   const compareComplete = options.record.compareComplete !== false
   const policyCoverageComplete = options.record.policyCoverageComplete !== false
   const fullCoverageComplete = compareComplete && policyCoverageComplete
+  const isLargeChange = options.record.isLargeChange === true
   const floor = evaluateMergeRiskFloor(changedFiles, effectivePolicy.policy.mergeRisk, {
     extraProtectedPaths: effectivePolicy.protectedPaths,
   })
@@ -2109,7 +2113,7 @@ export async function publishWebhookJobOutputs(options: {
     reviewers: effectivePolicy.policy.reviewers,
     files: changedFiles,
     floor,
-    isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && fullCoverageComplete && !options.record.isFork && !options.autoMergePaused,
+    isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && fullCoverageComplete && !isLargeChange && !options.record.isFork && !options.autoMergePaused,
     isExternalFork: options.record.isFork,
   })
   const securityPassPending = securityDecision._tag === 'Run' && options.record.securityPassCompleted !== true
@@ -2204,6 +2208,7 @@ export async function publishWebhookJobOutputs(options: {
     options.record.isFork
     || options.autoMergePaused
     || !coverageAndRevisionVerified
+    || isLargeChange
     || !effectivePolicy.valid
     || !effectivePolicy.autoMergeEnabled
     || securityPassPending
@@ -2230,6 +2235,7 @@ export async function publishWebhookJobOutputs(options: {
 
   const publisherOptions: SafePublisherOptions = {
     ...(options.checksEarlier ? {} : { outdatedReviewer: true }),
+    ...(isLargeChange ? { notRead: describeUnprovenRead('reviewer', []) } : {}),
     renames: readRenames(options.record.changedFiles, undefined),
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],
@@ -2381,7 +2387,7 @@ export async function publishWebhookJobOutputs(options: {
       coverage: coverageAndRevisionVerified ? 'complete' : 'incomplete',
       isProseOnly: floor.isProseOnly,
       ...(proposal.findings !== undefined ? { findings: proposal.findings } : {}),
-      mergeProofEligible: !securityPassPending && coverageAndRevisionVerified,
+      mergeProofEligible: !securityPassPending && coverageAndRevisionVerified && !isLargeChange,
       isFork: options.record.isFork,
       isUntrustedAuthor: options.record.isFork,
       policy: effectivePolicy.policy,
@@ -2428,6 +2434,9 @@ export async function publishWebhookJobOutputs(options: {
         reason: 'Could not verify the live pull request head and base revision. Re-run the review check.',
       }
     }
+    // The comment names this in a line of its own.
+    if (isLargeChange)
+      return { kind: 'review', label: 'large change' }
     if (hasMalformedReview) {
       return {
         kind: 'review',
@@ -2675,6 +2684,7 @@ export async function publishWebhookJobOutputs(options: {
     let ciFailing = preCiChecked && preCiStatus === 'failing'
     let ciNotPassing = preCiChecked && preCiStatus !== 'passing'
     let needsHumanReview = securityPassPending
+      || isLargeChange
       || uncheckedBlocker
       || !coverageAndRevisionVerified
       || ciNotPassing
@@ -2840,6 +2850,7 @@ export async function publishWebhookJobOutputs(options: {
       }
       else if (
         securityPassPending
+        || isLargeChange
         || uncheckedBlocker
         || !coverageAndRevisionVerified
         || !readComplete
@@ -2910,6 +2921,7 @@ export async function publishWebhookJobOutputs(options: {
       && !hasBlockingFindings
       && unreadParts.length === 0
       && !securityPassPending
+      && !isLargeChange
       && !uncheckedBlocker
       && coverageAndRevisionVerified
       && !options.autoMergePaused
