@@ -6,7 +6,7 @@ import { cleanFindingSummary } from '../review-format.ts'
  * A second layer. A memory changes no result, so a word that is missing here hides nothing serious: it only folds a
  * small remark into a list that names it.
  */
-const SECURITY = /secur|vulnerab|exploit|attack|inject|xss|csrf|ssrf|sql|auth(?!or(?:s|ed|ing)?\b)|permission|privileg|credential|secret|password|token|\bapi.?key|encrypt|decrypt|crypto|saniti|escap|travers|trust|leak|expos|bypass|sandbox|signature|certificate|cors|cookie|session|login|admin|eval\b|innerhtml|\btls\b|redirect|\bcve/i
+const SECURITY = /secur|vulnerab|exploit|attack|inject|xss|csrf|ssrf|sql|auth(?!or(?:s|ed|ing)?\b)|permission|privileg|credential|secret|password|token|\bapi.?key|encrypt|decrypt|crypto|saniti|escap|travers|untrust|leak|expos|bypass|sandbox|signature|certificate|cors|cookie|session|login|admin|eval\b|innerhtml|\btls\b|redirect|\bcve/i
 
 /** Only a small remark can stay away from other pull requests. A serious problem and a security problem never do. */
 export function isSmallRemark({ severity, summary, proof, why, fix }: Pick<ReviewFindingProposal, 'severity' | 'summary'> & { proof?: string | undefined, why?: string | undefined, fix?: string | undefined }): boolean {

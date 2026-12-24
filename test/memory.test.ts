@@ -296,7 +296,8 @@ describe('a reply in the thread of a small remark', () => {
     const said = 'validating the shape of JSON files their own programs write'
     const { text, next } = await start(cast, { ...teach, remember: said })
     expect(text).toContain(`I will leave out small remarks about ${said}.`)
-    const { job, comment } = await next({ ...cast, summary: 'Parsed prices are cast to number without validation' })
+    // "Trusts the file" is no security problem.
+    const { job, comment } = await next({ ...cast, summary: 'Parsed orders are cast to Order[] without validation', proof: '`JSON.parse(...) as Order[]` trusts the file shape.' })
     expect(remembered(job)).toMatchObject([{ said }])
     expect(folded(comment)).toHaveLength(1)
   })
