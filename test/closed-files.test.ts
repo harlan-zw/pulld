@@ -4,7 +4,7 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } fro
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { canCloseFiles, closeFiles, describeClosedFiles } from '../src/closed-files.ts'
 import { createAgyDriver, createClaudeDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
 import { closeOtherFiles } from '../src/drivers/start-folder.ts'
@@ -176,7 +176,8 @@ if (process.argv.includes('auth')) console.log('{"loggedIn":true}')
 else process.stdin.on('data', text => String(text) === '/cost' && setTimeout(() => writeFileSync(${JSON.stringify(join(home, '.claude/.credentials.json'))}, 'new'), 400))
 `, { mode: 0o755 })
     const controller = new AbortController()
-    const running = createClaudeDriver({ binary: program, env: { PATH: '/usr/bin:/bin', HOME: home } }).run({
+    const driver = createClaudeDriver({ binary: program, env: { PATH: '/usr/bin:/bin', HOME: home } })
+    const running = driver.run({
       job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, trigger: 'pr_review', trustTier: 'trusted', backend: 'claude', prompt: 'x', allowedOutputs: ['post_review'], limits: { timeoutSec: 20 } },
       trustTier: 'untrusted',
       round: 1,
@@ -190,7 +191,9 @@ else process.stdin.on('data', text => String(text) === '/cost' && setTimeout(() 
     expect(await running).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('cancelled') } })
     const login = () => readFile(join(home, '.claude/.credentials.json'), 'utf8')
     expect(await login()).toBe('old')
-    await vi.waitFor(async () => expect(await login()).toBe('new'), 5000)
+    // The daemon waits for this before it ends, because systemd then kills what is left.
+    await driver.finish!()
+    expect(await login()).toBe('new')
     expect(await readFile(join(folder, 'calls'), 'utf8')).toBe('start ')
   })
 

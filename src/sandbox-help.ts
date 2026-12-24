@@ -60,6 +60,11 @@ const THIS_SYSTEM: LinuxSystem = { find: findProgram, read: readText, run: runPr
 
 const readSetting = (system: LinuxSystem, name: string): string | undefined => system.read(`/proc/sys/${name}`)
 
+/** Ubuntu lets Bubblewrap start a sandbox, but nothing inside that sandbox can start another one. */
+export function blocksNestedSandbox(system = THIS_SYSTEM): boolean {
+  return readSetting(system, 'kernel/apparmor_restrict_unprivileged_userns') === '1'
+}
+
 function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
   // The rule names one path, so it cannot help a copy somewhere else.
   if (!['/usr/bin/bwrap', '/bin/bwrap'].includes(program)) {
@@ -128,6 +133,10 @@ function explainLinux(path: string | undefined, system: LinuxSystem): SandboxPro
 /** Finds out why the sandbox does not start, from what really fails on this machine. */
 export function explainMissingSandbox(platform: NodeJS.Platform, path: string | undefined, system: LinuxSystem = THIS_SYSTEM): SandboxProblem {
   return platform === 'darwin'
-    ? { detail: 'The macOS sandbox does not start.', command: 'sandbox-exec -p "(version 1)(allow default)" /usr/bin/true' }
+    ? {
+        detail: 'macOS did not start a program in our sandbox.',
+        command: '/usr/bin/sandbox-exec -p "(version 1)(allow default)" /usr/bin/true',
+        note: 'If that command prints nothing, the fault is in our rules. Please tell us: https://github.com/harlan-zw/pulld/issues',
+      }
     : explainLinux(path, system)
 }

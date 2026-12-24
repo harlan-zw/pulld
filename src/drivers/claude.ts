@@ -170,6 +170,17 @@ function buildSettingsJson(loginFiles: readonly string[], guardCommand: string |
   })
 }
 
+/**
+ * Hands Claude the token that the person set, and a settings folder of its own.
+ * With that folder it never looks in the Keychain or in the home folder.
+ */
+export function macTokenEnv(source: NodeJS.ProcessEnv, sandbox: Pick<DriverRunContext['sandbox'], 'agentConfigDir' | 'sessionDir'>): Record<string, string> {
+  return {
+    CLAUDE_CODE_OAUTH_TOKEN: source.CLAUDE_CODE_OAUTH_TOKEN?.trim() ?? '',
+    CLAUDE_CONFIG_DIR: join(sandbox.sessionDir ?? sandbox.agentConfigDir, 'claude'),
+  }
+}
+
 function resolveMcpConfigArg(ctx: DriverRunContext): string {
   if (ctx.trustTier !== 'trusted')
     return '{"mcpServers":{}}'
@@ -239,6 +250,13 @@ function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retr
   return err({ _tag: 'Permanent', message: diagnostic.trim() || 'Claude failed to complete the turn.', ...withUsage })
 }
 
+/**
+ * macOS cannot end a program together with the one that started it. After a crash of Pulldemon, Claude
+ * would go on, on the person's plan. Pulldemon holds the other end of descriptor 3. When that closes,
+ * this ends Claude and everything that it started. `exec` keeps one process for Claude and its group.
+ */
+const END_WITH_PULLDEMON = '(read -r _ <&3; kill -s KILL -- "-$$") </dev/null >/dev/null 2>&1 & exec 3<&-; exec "$@"'
+
 function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals, fallbackToChild = true): void {
   if (!child.pid) {
     if (fallbackToChild && typeof child.kill === 'function')
@@ -266,6 +284,13 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
   const spawnProcess = options.spawn ?? spawn
   const checkAuth = options.checkAuth ?? checkClaudeAuthentication
   const renewLogin = options.renewLogin ?? renewClaudeLogin
+  const renewals = new Set<Promise<void>>()
+  /** A cancelled job waits no longer, but the renewal goes on, and `finish` waits for its end. */
+  const renewBeforeJob = (signal: AbortSignal): Promise<void> => {
+    const renewal = renewLogin({ command: binary, env: baseEnv }).finally(() => renewals.delete(renewal))
+    renewals.add(renewal)
+    return Promise.race([renewal, new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))])
+  }
   const checkGuard = options.checkGuard ?? checkPathGuard
 
   const executeTurn = async (
@@ -326,7 +351,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let own: Awaited<ReturnType<typeof prepareConfigFolder>> | undefined
     if (ctx.sandbox.closesFiles) {
       // The review can only read the login, so renew one that is too old before it starts.
-      await renewLogin({ command: binary, env: baseEnv, signal: ctx.signal })
+      await renewBeforeJob(ctx.signal)
       if (ctx.signal.aborted)
         return err({ _tag: 'Permanent', message: 'Claude turn was cancelled before starting.' })
       const auth = await checkAuth({ command: binary, env: baseEnv })
@@ -344,10 +369,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
       CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
       CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+      ...(ctx.sandbox.macLogin === 'token' ? macTokenEnv(baseEnv, ctx.sandbox) : {}),
     })
 
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
-    if (ctx.sandbox.loginFile && !guardScriptPath)
+    if ((ctx.sandbox.loginFile || ctx.sandbox.macLogin) && !guardScriptPath)
       return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
     const guard = guardScriptPath ? await findGuardCommand(guardScriptPath, ctx, env, checkGuard) : undefined
     if (guard?._tag === 'Err')
@@ -499,12 +525,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const outcome = await new Promise<StreamOutcome>((resolveOutcome) => {
       let child: ChildProcess
       try {
-        child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
-          env: wrapped.env,
-          detached: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        })
+        const options = { cwd: ctx.sandbox.workspaceDir, env: wrapped.env, detached: true }
+        child = ctx.sandbox.macLogin
+          ? spawnProcess('/bin/sh', ['-c', END_WITH_PULLDEMON, 'sh', wrapped.command, ...wrapped.args], { ...options, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] })
+          : spawnProcess(wrapped.command, wrapped.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
       }
       catch {
         resolveOutcome({ _tag: 'Unavailable', message: `Cannot start Claude binary "${wrapped.command}".` })
@@ -513,6 +537,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
       if (typeof child.pid === 'number')
         ctx.onProcess?.(child.pid)
+      const lifeline = child.stdio?.[3]
+      lifeline?.on('error', () => {
+        // The helper of `END_WITH_PULLDEMON` can end first, together with Claude.
+      })
+      // Lets that helper go. Without this, the output never closes.
+      child.once('exit', () => lifeline?.destroy())
 
       const decoder = new TextDecoder('utf-8')
       let lineBuffer = ''
@@ -706,6 +736,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
   return {
     id: 'claude',
+    finish: async () => {
+      await Promise.all(renewals)
+    },
     async probe(signal?: AbortSignal): Promise<DaemonDriverStatus> {
       if (signal?.aborted)
         return { kind: 'claude', id: 'claude', ready: false, detail: 'Probe cancelled.' }

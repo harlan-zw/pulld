@@ -64,6 +64,8 @@ describe('local-first pulld review helpers', () => {
       repository: 'acme/app',
       hostname: 'github.com',
     })
+    for (const user of ['github.com', 'github.com:80', ':secret'])
+      expect(parseReviewTarget(`https://${user}@git.example.org/acme/app/pull/77`)).toMatchObject({ _tag: 'GitRef' })
     expect(parseReviewTarget('origin/main..HEAD')).toEqual({ _tag: 'GitRef', ref: 'origin/main..HEAD' })
   })
 
@@ -2784,7 +2786,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(res._tag).toBe('Err')
     if (res._tag === 'Err') {
       expect(res.error._tag).toBe('Configuration')
-      expect(res.error.message).toContain('OPENAI_API_KEY')
+      expect(res.error.message).toContain('The Codex command sandbox did not start')
     }
   })
 
