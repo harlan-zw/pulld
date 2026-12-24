@@ -46,7 +46,7 @@ import { confirmLines, EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt, NEW_FIND
 import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
 import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
 import { buildReviewReport } from './core/report.ts'
-import { blocksMerge } from './core/result.ts'
+import { blocksMerge, rememberChecks } from './core/result.ts'
 import { isUncheckedBlocker, openProblems, PRIOR_CHECK_INSTRUCTION, priorFindingContext, settleProblems } from './core/settle.ts'
 import { renderTerminalReview } from './core/terminal.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
@@ -2898,14 +2898,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   })
   // The line about a missing part of the answer names a security check that ended early.
   const gap = changeDataIncompleteReason
-    ?? (securityPassIncompleteReason && !partial ? 'The security check did not run' : undefined)
     ?? (enforceIncompleteReason ? 'The reviewer left out an answer that this repository requires' : undefined)
   const unread: ReviewReport['partial'] = gap === undefined ? undefined : { reason: gap, ...(gap === unprovenRead ? { isUnproven: true } : {}) }
+  const security: ReviewReport['security'] = securityPassIncompleteReason && !partial && !unread ? { state: 'not run' } : undefined
   const agent = agentName(selectedDriver.id, effectiveModel)
   const branding = reviewBranding(resolvedLicense)
   const label = renderReviewLabel({ ...(agent ? { agent } : {}), brand: labelBrand(branding), footer: labelFooter(branding) })
-  const incomplete: PartialReview | undefined = partial ?? unread
-  const isCutShort = partial !== undefined || (unread !== undefined && !unread.isUnproven)
+  const incomplete: PartialReview | undefined = partial ?? unread ?? (security && { reason: 'The security check did not run' })
+  const isCutShort = partial !== undefined || security !== undefined || (unread !== undefined && !unread.isUnproven)
   /** `comment` is what our comment says now. Another run may have changed it since this review began. */
   const compose = (comment: string | undefined) => {
     const settled = settle(comment)
@@ -2926,6 +2926,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(ownReview ? { ownReview: true } : {}),
       ...(reviewDiff.skippedFiles.length > 0 ? { built: reviewDiff.skippedFiles } : {}),
       ...(unread ? { partial: unread } : {}),
+      ...(security ? { security } : {}),
       ...(partial ? { lostAnswer: [...new Set(unreadReasons)] } : {}),
       ...(leftOut ? { leftOut } : {}),
       ...(notCleared ? { notCleared } : {}),
@@ -2947,7 +2948,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       closedProblems: settled.closed,
       followed: followed ?? goneBefore,
       memory: {
-        ...(report.checks ? { checks: report.checks.state } : {}),
+        ...rememberChecks(report.checks?.state),
         ...(report.change ? { about: report.change } : {}),
         ...(headSha && !incomplete ? { full: { commit: headSha, since: 0 } } : {}),
       },

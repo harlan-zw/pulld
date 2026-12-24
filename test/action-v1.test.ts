@@ -7451,7 +7451,7 @@ describe('pulld action v1', () => {
       status: 'completed',
       conclusion: 'success',
       output: {
-        title: 'Please read this change yourself. No problems found.',
+        title: 'Please read pulld.yml yourself. No problems found.',
       },
     })
     const delicateSummary = String((delicateCheckPatches[0]?.output as { summary?: string })?.summary ?? '')

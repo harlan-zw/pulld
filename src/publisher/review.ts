@@ -2,7 +2,8 @@ import type { StoredProblem } from '../core/result.ts'
 import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
-import { readProblemMarker } from '../core/result.ts'
+import { asksPerson } from '../core/render.ts'
+import { readProblemMarker, rememberChecks } from '../core/result.ts'
 import { isUncheckedBlocker, settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
@@ -34,7 +35,7 @@ import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitl
 import { err, ok } from '../types.ts'
 import { readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
-import { renderReviewComment } from './review-comment.ts'
+import { renderReviewComment, reportReview } from './review-comment.ts'
 import {
   decorateBody,
   isReviewAuthor,
@@ -234,6 +235,12 @@ export async function publishPostReview(
     ? options.baseRef.trim()
     : baseBranch
 
+  const commentOptions = { ...options, ...(partial ? { partial } : {}) }
+  // The words come first. The hidden result, the label and the check follow them.
+  const report = reportReview(commentOptions, proposal, { open: settled.open, closed: closedProblems, lostBlockers }, {
+    suggestUpdate: options.outdatedReviewer === true && closedProblems.some(isUncheckedBlocker),
+  })
+
   const structured = scopedFindings !== undefined
     ? canonicalReview({
         repository: options.repository,
@@ -245,13 +252,14 @@ export async function publishPostReview(
         findings: settled.open,
         closedProblems,
         ...(lostBlockers > 0 ? { lostBlockers } : {}),
-        ...(options.facts?.checks ? { memory: { checks: options.facts.checks.state } } : {}),
+        memory: rememberChecks(options.facts?.checks?.state),
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
         ...(proposal.value !== undefined ? { value: proposal.value } : {}),
         ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),
         ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
         ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
         ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+        ...(asksPerson(report) ? { asksPerson: true } : {}),
         ...(proposal.event === 'REQUEST_CHANGES' ? { changesRequested: true } : {}),
         ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
         ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
@@ -294,6 +302,7 @@ export async function publishPostReview(
     ...(options.backend ? { backend: options.backend } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+    ...(asksPerson(report) ? { asksPerson: true } : {}),
     ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
     ...(partial ? { partial } : {}),
     ...(options.notRead ? { notRead: options.notRead } : {}),
@@ -307,12 +316,7 @@ export async function publishPostReview(
     ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
     ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
   })
-  const { body: overviewBody, title } = renderReviewComment({ ...options, ...(partial ? { partial } : {}) }, proposal, { open: settled.open, closed: closedProblems, lostBlockers }, {
-    header,
-    suggestUpdate: options.outdatedReviewer === true
-      && closedProblems.some(problem => problem.state === 'not checked')
-      && !before.some(problem => problem.state === 'not checked'),
-  })
+  const { body: overviewBody, title } = renderReviewComment(commentOptions, report, header)
 
   let overviewId = 0
   let overviewUrl: string | undefined
@@ -590,7 +594,7 @@ export async function publishPostReview(
     || hasZeroSignals
     || proposal.visionFit === 'Misaligned'
     || proposal.scopeFit === 'WrongPremise'
-  if (options.allowApprove === true && !options.partial && !options.notRead && !uncheckedBlocker && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
+  if (options.allowApprove === true && !options.partial && !asksPerson(report) && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
     const approveRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
       method: 'POST',
       body: {

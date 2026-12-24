@@ -40,7 +40,7 @@ describe('the review comment', () => {
 
   it('never starts green when a check failed or still runs', () => {
     const failed = renderReview({ ...empty, checks: { state: 'failed', name: 'CI / test', url: 'https://github.com/acme/app/runs/1' } }, '')
-    expect(failed).toMatch(/^🟡 \*\*No problems found, but a check failed\.\*\*\n\n\[`CI \/ test`\]\(https:\/\/github\.com\/acme\/app\/runs\/1\) failed on this commit\./u)
+    expect(failed).toMatch(/^🟡 \*\*No problems found, but a check failed\.\*\*<!--.*-->\n\n\[`CI \/ test`\]\(https:\/\/github\.com\/acme\/app\/runs\/1\) failed on this commit\./u)
     expect(renderReview({ ...empty, checks: { state: 'running' } }, '')).toMatch(/^🟡 \*\*No problems found so far\. Checks are still running\.\*\*/u)
     const fixed = { id: 'a'.repeat(64), severity: 'high' as const, confidence: 90, summary: 'It crashed', state: 'fixed' as const, commit: empty.headSha }
     expect(renderReview({ ...empty, earlier: [fixed], checks: { state: 'failed' } }, '')).toMatch(/^🟡 \*\*No problems left, but a check failed\.\*\*/u)
@@ -55,7 +55,7 @@ describe('the review comment', () => {
     const fixed = { id: 'a'.repeat(64), severity: 'high' as const, confidence: 90, summary: 'It crashed', state: 'fixed' as const, commit: empty.headSha }
     expect(first({ earlier: [fixed], notes: [note] })).toBe('🟢 **Fixed. No problems left. 1 optional note.**')
     // Yellow asks a person to look anyway, so the line stays short.
-    expect(first({ notes: [note], checks: { state: 'failed' } })).toBe('🟡 **No problems found, but a check failed.**')
+    expect(first({ notes: [note], checks: { state: 'failed' } })).toContain('🟡 **No problems found, but a check failed.**')
     expect(renderTerminalReview({ report: { ...empty, notes: [note] }, target: { kind: 'edits' } })).toMatch(/^No problems found\. 1 optional note\.\n/)
   })
 
