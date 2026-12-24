@@ -1,11 +1,12 @@
 import type { Result, TaskFailure } from '../types.ts'
 import type { DriverRunContext } from './types.ts'
-import { realpathSync } from 'node:fs'
+import { readdirSync, realpathSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { closeFiles } from '../closed-files.ts'
-import { collectPermittedToolRoBinds, DOCKER_GUEST_WORKSPACE_DIR, findProgram, resolveLinkedProgram } from '../sandbox.ts'
+import { findRealProgram } from '../real-program.ts'
+import { collectPermittedToolRoBinds, DOCKER_GUEST_WORKSPACE_DIR, findProgram, packageFolder, resolveLinkedProgram } from '../sandbox.ts'
 import { err, ok } from '../types.ts'
 
 /*
@@ -103,19 +104,46 @@ export function separateHome(ctx: DriverRunContext, env: Record<string, string>)
  * Starts a program with all other files closed. It keeps what it needs to start: the program folders of this person,
  * its own files, and the certificates that the settings name. `login` is the only login that it may see.
  */
-export function closeOtherFiles(ctx: DriverRunContext, command: string, args: string[], env: Record<string, string>, { login, guardNodePath, write }: { login?: string, guardNodePath?: string, write: readonly string[] }): { command: string, args: string[] } {
+export async function closeOtherFiles(
+  ctx: DriverRunContext,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+  { login, guardNodePath, write, outsideEnv = env }: {
+    login?: string
+    guardNodePath?: string
+    write: readonly string[]
+    /** The settings before this job got a home folder of its own. */
+    outsideEnv?: Record<string, string>
+  },
+): Promise<{ command: string, args: string[] }> {
   const { workspaceDir, agentConfigDir } = ctx.sandbox
   const program = findProgram(command, env.PATH)
+  const real = program && await findRealProgram(program, outsideEnv)
   return closeFiles({
     run: [
       // A program folder that surrounds the project or a login stays closed.
       ...collectPermittedToolRoBinds(env, [], [workspaceDir, agentConfigDir, ...write, ...(login ? [login] : [])]),
       ...(program ? [resolveLinkedProgram(program)?.files ?? program] : []),
+      ...(real ? [packageFolder(real) ?? real] : []),
       ...(guardNodePath ? [guardNodePath] : []),
     ],
-    read: [workspaceDir, agentConfigDir, ...[login, env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE, env.SSL_CERT_DIR].filter(path => path !== undefined)],
+    read: [workspaceDir, agentConfigDir, ...[login, env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE].filter(path => path !== undefined), ...listCertificates(env.SSL_CERT_DIR)],
     write,
-  }, command, args)
+  }, real || command, args)
+}
+
+/** A folder with certificates often holds only links to files in another folder. */
+function listCertificates(folder: string | undefined): string[] {
+  if (!folder)
+    return []
+  try {
+    return [folder, ...readdirSync(folder, { withFileTypes: true }).filter(entry => entry.isSymbolicLink()).map(entry => join(folder, entry.name))]
+  }
+  catch {
+    // Nobody can read this folder, so the program cannot use it either.
+    return []
+  }
 }
 
 export async function prepareStart(
@@ -126,6 +154,7 @@ export async function prepareStart(
   ownFiles: Record<string, string> = {},
   /** Folders that the program writes to, also when all other files are closed. */
   ownFolders: string[] = [],
+  outsideEnv = env,
 ): Promise<Result<StartCommand, TaskFailure>> {
   const { workspaceDir, wrapCommand } = ctx.sandbox
   if (ctx.trustTier === 'trusted')
@@ -149,7 +178,7 @@ export async function prepareStart(
   if (ctx.sandbox.closesFiles) {
     const tmp = join(startDir, 'tmp')
     await Promise.all([tmp, ...ownFolders].map(folder => mkdir(folder, { recursive: true, mode: 0o700 })))
-    return ok({ ...closeOtherFiles(ctx, command, args, env, { write: [startDir, ...ownFolders] }), env: { ...env, TMPDIR: tmp }, cwd: startDir })
+    return ok({ ...await closeOtherFiles(ctx, command, args, env, { write: [startDir, ...ownFolders], outsideEnv }), env: { ...env, TMPDIR: tmp }, cwd: startDir })
   }
   if (!wrapCommand)
     return ok({ command, args, env, cwd: startDir })

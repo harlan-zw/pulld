@@ -2778,6 +2778,58 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each([
+    ['tells the relay', true],
+    ['takes the next job', false],
+  ])('sees a Claude login that a person makes after the start, and %s', async (_name, isIdle) => {
+    const ws = new MockWebSocket('ws://localhost')
+    let signedIn = false
+    let probes = 0
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-late-login',
+      profile: DEFAULT_DAEMON_PROFILE,
+      recheckIntervalMs: isIdle ? 20 : 60_000,
+      drivers: [{
+        id: 'claude',
+        probe: async () => {
+          probes++
+          return { kind: 'claude', id: 'claude', ready: signedIn }
+        },
+        run: async () => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env: {},
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    const hellos = () => ws.sentFrames.flatMap(f => f._tag === 'DaemonHello' ? [f] : [])
+    try {
+      ws.open()
+      await waitFor(() => hellos().length === 1)
+      expect(hellos()[0]).toMatchObject({ drivers: [{ ready: false }], priority: -1 })
+      signedIn = true
+      if (isIdle) {
+        // Without this, the relay never sends a job, because it knows no program that is ready.
+        await waitFor(() => hellos().length === 2)
+        expect(hellos()[1]).toMatchObject({ drivers: [{ ready: true }], priority: 0 })
+        // The relay fails each running job that a list leaves out, so this one has no list.
+        expect(hellos()[1]).not.toHaveProperty('activeJobIds')
+        const before = probes
+        await new Promise(resolve => setTimeout(resolve, 100))
+        expect(probes).toBe(before)
+      }
+      else {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ backend: 'auto', allowedOutputs: ['post_review'] }) })
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+        expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject({ status: 'succeeded' })
+      }
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('shows only a whole sentence of its own in a public comment', () => {
     const job = makeJob({ backend: 'codex', model: 'gpt-5.5', allowedOutputs: ['post_review'] })
     const refusals = createRefusals(job, 'untrusted')

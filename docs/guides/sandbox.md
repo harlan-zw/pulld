@@ -78,7 +78,7 @@ With `PULLD_OUTER_SANDBOX=1`, all jobs share one home folder and one temporary f
 The agent program can open the project, the system folders and its own login. It cannot open the login of another program, the profile, or the files of another job.
 Claude Code also cannot open your earlier sessions. OpenCode and Antigravity can, because they keep them beside the login.
 The program can still see the command lines of other processes.
-This needs Linux with util-linux 2.40 or later, such as Ubuntu 26.04 or Debian 13. `pulldemon status` says if it works on your machine.
+This needs util-linux 2.40 or later, such as in Ubuntu 26.04 or Debian 13, and a Linux kernel with Landlock. `pulldemon status` says if it works on your machine.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 
