@@ -77,6 +77,7 @@ import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { describeOwnCommands, describePlace } from './installed-copy.ts'
+import { describePause } from './lane-pauses.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
 import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
@@ -259,7 +260,7 @@ function formatDaemonStatusCard(
       const allowed = local.allowedLanes.includes(laneName)
       const budget = lane.maxJobsPerDay !== null ? `${lane.todayCount}/${lane.maxJobsPerDay}` : `${lane.todayCount}/unlimited`
       const state = !allowed ? 'disallowed' : (lane.paused ? 'paused' : 'running')
-      lines.push(`  ${laneName.padEnd(7)} active=${lane.active}/${lane.maxConcurrency}  today=${budget.padEnd(11)}  state=${state}`)
+      lines.push(`  ${laneName.padEnd(7)} active=${lane.active}/${lane.maxConcurrency}  today=${budget.padEnd(11)}  state=${state}${allowed && lane.pause ? `  ${describePause(laneName, lane.pause)}` : ''}`)
     }
     if (local.recentJobs.length > 0) {
       lines.push('Recent jobs:')
