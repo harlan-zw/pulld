@@ -76,10 +76,11 @@ import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { describePause } from './lane-pauses.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
-import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
+import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
+import { findNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
@@ -90,6 +91,7 @@ import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
+  describeOutcome,
   explainOldServiceFile,
   formatServiceInstallText,
   getDaemonServiceStatus,
@@ -143,6 +145,7 @@ export interface CliDeps {
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  wait?: (ms: number) => Promise<unknown>
   /** The daemon stopped, and no job of it is left. */
   onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
@@ -605,6 +608,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return 1
   }
 
+  if (args.length === 0) {
+    stdout(await startScreen({ exec: deps.exec ?? defaultLocalExec, cwd }))
+    return 0
+  }
+
   if (args[0] === 'service') {
     const parsedService = parseServiceCliArgs(args.slice(1))
     if (parsedService._tag === 'Err')
@@ -619,6 +627,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(deps.platform ? { platform: deps.platform } : {}),
       ...(deps.exec ? { exec: deps.exec } : {}),
       ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+      ...(deps.wait ? { wait: deps.wait } : {}),
     }
 
     switch (parsedService.value.action) {
@@ -655,6 +664,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           stdout(`${res.value.action === 'dry_run' ? 'Dry run for pulld service uninstall' : 'Uninstalled pulld daemon service'} (${res.value.manager})\n`)
           for (const filePath of res.value.removedFiles)
             stdout(`  ${res.value.action === 'dry_run' ? 'would remove' : 'removed'} ${filePath}\n`)
+          for (const line of describeOutcome(res.value.outcome))
+            stdout(`${line}\n`)
         }
         return 0
       }
@@ -682,7 +693,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         if (parsedService.value.json)
           stdout(`${JSON.stringify(res.value)}\n`)
         else
-          stdout(`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}\n`)
+          stdout(`${[`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}`, ...describeOutcome(res.value.outcome)].join('\n')}\n`)
         return 0
       }
 
@@ -1059,12 +1070,17 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       for (const warning of reviewRes.value.warnings ?? [])
         stderr(`${plainText(warning)}\n`)
 
-      if (command.json) {
-        stdout(`${plainJson({ ...reviewRes.value, reading: undefined })}\n`)
-      }
-      else {
+      const nextStep = reviewRes.value.status === 'no_changes' && reviewRes.value.prNumber === undefined && command.baseRef !== 'HEAD~1'
+        ? await findNextStep({ exec: deps.exec ?? defaultLocalExec, cwd })
+        : undefined
+      const { reading: _reading, ...result } = reviewRes.value
+      if (command.json)
+        stdout(`${plainJson({ ...result, ...(nextStep ? { nextStep } : {}) })}\n`)
+      else if (nextStep)
+        // The next step names the new files itself, so the result does not.
+        stdout(`${formatLocalReviewTerminalOutput(result)}\n${formatNextStep(nextStep)}\n`)
+      else
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
-      }
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.

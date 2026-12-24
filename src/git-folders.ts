@@ -11,12 +11,10 @@ import { comparableName } from './agent-files.ts'
  */
 export function withExplicitGitFolders(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
   const next = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined))
-  const count = Number.parseInt(next.GIT_CONFIG_COUNT ?? '', 10) || 0
   return {
     ...next,
-    GIT_CONFIG_COUNT: String(count + 1),
-    [`GIT_CONFIG_KEY_${count}`]: 'safe.bareRepository',
-    [`GIT_CONFIG_VALUE_${count}`]: 'explicit',
+    // One variable, so nothing can drop half of it. Git before 2.31 reads only this spelling.
+    GIT_CONFIG_PARAMETERS: [next.GIT_CONFIG_PARAMETERS, `'safe.bareRepository=explicit'`].filter(Boolean).join(' '),
   }
 }
 

@@ -49,9 +49,13 @@ Run `npx pulldemon doctor` first. It checks most of these.
 | `opened this pull request` | It is not yours, so Pulldemon does not use your Claude or ChatGPT login. [Use a model on your machine](first-review.md#use-a-model-on-your-machine), or [turn on your API key](guides/whose-changes.md#your-settings) |
 | `that you may not have written` | Read that code. If you trust it, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
 | `Set PULLD_OPENCODE_MODEL to a provider and model` | OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
-| `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
-| `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
-| `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
+| `This folder is not a Git project` | Go to the folder of your project, then run it again |
+| `Git does not open this folder` | Run `git status`. Git says why, for example because another user owns the folder |
+| `This project has no commit yet` | Commit your work first |
+| `Cannot find a main or master branch` | Name the branch to compare with: `npx pulldemon review --base develop` |
+| `No changes to review` | Run the command on the next line. It names your newest open pull request, or your last commit |
+| `The GitHub CLI is not signed in` | Run `gh auth login`, then try again |
+| `GitHub did not find pull request` | Check the number, and that you can open the pull request |
 | `does not say which server it is for` | Your token is for a company server. Name the server, for example: `export GH_HOST=github.example.com` |
 | `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
 | `The review was not posted` | The same line says why. If someone pushed during the review, run it again. The review itself is in your terminal |

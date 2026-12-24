@@ -67,7 +67,7 @@ import {
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
 import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
-import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { proxyLogins, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
@@ -622,6 +622,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   }
   registerDaemonPrivateDetail(options.e2eePrivateKey)
   registerDaemonPrivateDetail(env.PULLD_E2EE_PRIVATE_KEY)
+  for (const login of proxyLogins(env))
+    registerDaemonPrivateDetail(login)
   const scrubberOpts: ScrubberOptions = { privateDetails: daemonPrivateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
