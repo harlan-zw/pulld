@@ -52,7 +52,8 @@ const { execFileSync } = require('node:child_process')
 const { dirname, join } = require('node:path')
 const tryTo = action => { try { return action() } catch { return undefined } }
 const seen = []
-// The service itself also starts Claude Code, to renew the login.
+// The service itself also starts the program outside of a job, to find it, and Claude Code to renew the login.
+if (process.argv.includes('--version')) process.exit(0)
 if (${JSON.stringify(name)} === 'claude' && !process.argv.includes('stream-json')) { console.log('{"loggedIn":true}'); process.exit(0) }
 for (const [variable, files] of Object.entries(${JSON.stringify(STARTUP_FILES)})) {
   for (const file of files) {
