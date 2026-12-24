@@ -203,7 +203,9 @@ describe('earlier problems after Claude Code\'s own review', () => {
     const { comment, problems } = await review([], { check: async turn => answerWith({ priorChecks: (await questions(turn)).priorFindings!.map(({ fingerprint }) => ({ id: fingerprint, answer: 'gone' as const, line: 161 })) }) })
     expect(problems).toMatchObject([{ state: 'fixed' }])
     expect(comment).toMatch(/Fixed as of \[[^\n]+\)\.\n/)
-    expect(comment).not.toContain('161')
+    // A commit number can hold these digits by chance, so look only where a line stands.
+    expect(comment).not.toMatch(/#L161|:161\b/)
+    expect(problems[0]?.proofLine).toBeUndefined()
   })
 
   it('does not believe an empty answer', async () => {
