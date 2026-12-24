@@ -34,6 +34,7 @@ import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, extractEffectivePreviousHeadline, hasBlockingReviewOutcome } from './action/router.ts'
 import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
+import { renewClaudeLogin } from './claude-readiness.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { blocksMerge } from './core/result.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
@@ -43,10 +44,11 @@ import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
 import { withExplicitGitFolders } from './git-folders.ts'
 import { githubObject } from './github-auth.ts'
+import { readGitHubCliLogin } from './github-server.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
-import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
-import { findMacLogin, refreshMacLogin } from './mac-login.ts'
+import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
+import { findMacLogin } from './mac-login.ts'
 import { takePartialMark, UNCONFIRMED } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -263,12 +265,16 @@ export interface LocalReviewOptions {
   probeSandbox?: (command: string, args: string[]) => boolean
   /** Optional Bubblewrap availability override (probed automatically when omitted). */
   bwrapAvailable?: boolean
+  /** Set by a program that starts reviews on its own, such as a watcher. */
+  unattended?: boolean
   /** Explicitly opt out of required OS filesystem isolation when unavailable. */
   unsafeNoSandbox?: boolean
   /** Set false to skip running an isolated second security turn (withholds Ready when security pass is required). */
   dedicatedSecurityPass?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
+  /** Receives a line that the person must see before their code is sent. */
+  onNotice?: (line: string) => void
   /** Receives a line for a person when the review starts, and then every few seconds. */
   onProgress?: (line: string) => void
 }
@@ -297,6 +303,17 @@ export interface LocalReviewResult extends ReviewBranding {
   riskFlag?: ReviewRiskFlag
   /** Set when part of the answer could not be read. The verdict is never `ready` then. */
   partial?: PartialReview
+  /** What the first lines need to stay true. `--json` leaves it out. */
+  reading?: {
+    /** The reviewer did not see the whole change, or a part of the review did not finish. */
+    inPart?: true
+    /** The reviewer named only the important problems. */
+    leftOutSmaller?: true
+    /** No check failed, and none really ran. */
+    noCheckSucceeded?: true
+    /** One sentence about work in this folder that no review saw. */
+    leftOut?: string
+  }
   summary: string
   worth?: number
   value?: number
@@ -332,7 +349,8 @@ export function parseReviewTarget(target: string | undefined): ParsedReviewTarge
     try {
       const parsedUrl = new URL(trimmed)
       const pathMatch = PR_PATH_PATTERN.exec(parsedUrl.pathname)
-      if (parsedUrl.protocol === 'https:' && parsedUrl.hostname && pathMatch?.[1] && pathMatch[2]) {
+      // The address of a pull request has no user part.
+      if (parsedUrl.protocol === 'https:' && parsedUrl.hostname && !parsedUrl.username && !parsedUrl.password && pathMatch?.[1] && pathMatch[2]) {
         const prNumber = Number.parseInt(pathMatch[2], 10)
         if (Number.isSafeInteger(prNumber) && prNumber > 0) {
           return {
@@ -516,13 +534,14 @@ interface LocalExecResult {
 async function defaultLocalExec(
   command: string,
   args: readonly string[],
-  options: OnboardExecOptions & { signal?: AbortSignal } = {},
+  options: OnboardExecOptions & { signal?: AbortSignal, env?: NodeJS.ProcessEnv } = {},
 ): Promise<LocalExecResult> {
   const maxOutputChars = options.maxOutputChars ?? MAX_EXEC_OUTPUT_CHARS
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.env ? { env: options.env } : {}),
       ...(command === 'git' ? { env: withExplicitGitFolders(gitDiffEnvironment(process.env)) } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -952,6 +971,25 @@ async function fetchRequiredContextsViaGh(
   return { _tag: 'Known', contexts, checks }
 }
 
+/** Names work in this folder that a review does not see. A review of commits leaves out every later edit. */
+async function describeLeftOutWork(execFn: OnboardExecFn, cwd: string, readsEdits: boolean): Promise<string | undefined> {
+  if (!readsEdits) {
+    const edits = await safeExec(execFn, 'git', [...GIT_DIFF_NAMES, '--quiet', 'HEAD'], { cwd })
+    if (edits._tag === 'Ok' && edits.value.exitCode === 1)
+      return 'Not reviewed: your uncommitted edits. Commit them to include them.'
+  }
+  const listed = await safeExec(execFn, 'git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd })
+  // Git lists another checkout inside this folder with a slash at the end. A secret does not belong in Git.
+  const files = listed._tag === 'Ok' && listed.value.exitCode === 0
+    ? listed.value.stdout.split('\0').filter(path => path && !path.endsWith('/') && !isSensitiveCredentialPath(path)).length
+    : 0
+  if (files === 0)
+    return
+  const them = files === 1 ? 'it' : 'them'
+  const count = listed._tag === 'Ok' && isOutputTruncated(listed.value) ? 'many new files' : plural(files, 'new file')
+  return `Not reviewed: ${count}. ${readsEdits ? `Run git add to include ${them}` : `Commit ${them} first`}.`
+}
+
 async function fetchPrCiStatusViaGh(
   execFn: OnboardExecFn,
   cwd: string,
@@ -960,7 +998,7 @@ async function fetchPrCiStatusViaGh(
   headSha: string,
   mergeCommitSha?: string,
   hostname?: string,
-): Promise<CiEvidenceStatus> {
+): Promise<{ status: CiEvidenceStatus, succeeded: boolean }> {
   const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
     const checkRuns: HeadCheckRunInput[] = []
@@ -1117,14 +1155,13 @@ async function fetchPrCiStatusViaGh(
     requiredContexts,
     excludePulld: false,
   })
+  const succeeded = chosenEvidence.checkRuns.some(run => run.conclusion === 'success') || chosenEvidence.commitStatuses.some(item => item.state === 'success')
   if (assessment.status === 'failed')
-    return 'failing'
+    return { status: 'failing', succeeded }
   // Without a valid GitHub test-merge commit, Ready cannot be proven even if head.sha passed.
   if (!validMergeSha || !readComplete || requiredContexts._tag === 'Unknown')
-    return 'missing'
-  if (assessment.status === 'passed')
-    return 'passing'
-  return 'pending'
+    return { status: 'missing', succeeded }
+  return { status: assessment.status === 'passed' ? 'passing' : 'pending', succeeded }
 }
 
 function isRepoPulldConfigPath(relPath: string): boolean {
@@ -1241,11 +1278,12 @@ async function stagePullRequestCommit(input: {
   sha: string
   gitDir: string
   stagingDir: string
+  env: NodeJS.ProcessEnv
   signal: AbortSignal | undefined
 }): Promise<Result<void, TaskFailure>> {
-  const { cwd, url, sha, gitDir, stagingDir, signal } = input
+  const { cwd, url, sha, gitDir, stagingDir, env, signal } = input
   const local = await findCommitInCheckout(cwd, sha)
-  const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, ...(signal ? { signal } : {}) })
+  const source = local ? ok(local) : await downloadCommit({ url, sha, gitDir, env, ...(signal ? { signal } : {}) })
   if (source._tag === 'Err')
     return source
   return stageCommit(source.value, stagingDir, sha, signal)
@@ -1404,12 +1442,59 @@ function buildLocalReviewPrompt(input: {
 }
 
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
+const isGrave = ({ severity }: ReviewFindingProposal): boolean => severity === 'critical' || severity === 'high'
+
+/** A grave problem shows on the screen, also when the reviewer doubts it. */
+const isShown = (finding: ReviewFindingProposal): boolean => !isBlockingFinding(finding) && (isListedFollowUpFinding(finding) || isGrave(finding))
+
+function describeChecks({ prNumber, ciStatus, reading }: LocalReviewResult): string | undefined {
+  // A local change has no checks yet.
+  if (prNumber === undefined)
+    return
+  if (ciStatus === 'failing')
+    return 'A check failed.'
+  return ciStatus === 'passing' && !reading?.noCheckSucceeded ? 'Checks passed.' : 'Checks are not confirmed.'
+}
+
+/**
+ * The first lines of a review that lists nothing to fix. Without them, a person reads only why nobody can call it Ready.
+ * They claim a clean result only when nothing was found, nothing was left out and the reviewer said nothing else.
+ */
+function describeCleanReview(result: LocalReviewResult): string[] {
+  const { findings, reading = {} } = result
+  if (result.verdict === 'blocked' || result.verdict === 'dismiss' || result.partial)
+    return []
+  const possible = findings.filter(isGrave).length
+  const listed = findings.filter(finding => isShown(finding) && !isGrave(finding))
+  const notes = listed.length
+  const hidden = findings.length - possible - notes
+  const checks = describeChecks(result)
+  const leftOut = reading.leftOutSmaller && hidden === 0
+  const claims = possible === 0 && (leftOut || !result.summary)
+  const failed = claims && checks === 'A check failed.'
+  const isOld = notes > 0 && listed.every(finding => finding.scope === 'existing')
+  const found = hidden > 0 ? 'No problems to fix' : `No ${leftOut ? 'important ' : isOld ? 'new ' : ''}problems found`
+  return [
+    [
+      possible > 0
+        ? `Please check ${plural(possible, 'possible problem')}.`
+        : claims
+          ? `${found}${reading.inPart ? ' in the part reviewed' : ''}${failed ? ', but a check failed' : ''}.`
+          : findings.length > 0 ? 'No problems to fix. Please read the reviewer\'s words below.' : 'The reviewer listed no problems. Please read its words below.',
+      claims && leftOut && 'Claude left out smaller ones.',
+      possible === 0 && notes > 0 && `${plural(notes, 'optional note')}.`,
+      hidden > 0 && `${hidden} small or unsure ${hidden === 1 ? 'one is' : 'ones are'} in --json.`,
+    ].filter(Boolean).join(' '),
+    ...(checks && !failed ? [checks] : []),
+  ]
+}
+
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
     const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
       ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
       : ''
-    return `No changes to review (${result.targetLabel}).\n${hint}`
+    return `No changes to review (${result.targetLabel}).\n${result.reading?.leftOut ? `${result.reading.leftOut}\n` : ''}${hint}`
   }
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
@@ -1433,10 +1518,14 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     metrics.push(`E=${result.easeFloor}/5`)
   if (result.risk)
     metrics.push(`risk=${result.risk}`)
-  if (result.ciStatus)
+  if (result.ciStatus && result.prNumber !== undefined)
     metrics.push(`ci=${result.ciStatus}`)
 
+  const clean = describeCleanReview(result)
+  const first = [...clean, ...(result.reading?.leftOut ? [result.reading.leftOut] : [])]
   const lines: string[] = [
+    ...first,
+    ...(first.length > 0 ? [''] : []),
     `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
     `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
     ...(result.ownReview ? ['Reviewed with Claude Code\'s own /code-review.'] : []),
@@ -1451,7 +1540,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   else if (result.context === 'diff_only')
     lines.push('Diff and rules only. No repository files included.')
 
-  if (result.riskFlag?.reason && result.verdict === 'review')
+  // The second line says it already, or a local change has no checks at all.
+  const isAboutChecks = clean.length > 0 && result.riskFlag?.label.startsWith('CI ')
+  if (result.riskFlag?.reason && result.verdict === 'review' && !isAboutChecks)
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
   if (result.partial)
@@ -1459,7 +1550,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   if (result.updateHint)
     lines.push(result.updateHint)
 
-  if (result.summary)
+  // The first line says it already.
+  const isSaid = clean.length > 0 && result.reading?.leftOutSmaller
+  if (result.summary && !isSaid)
     lines.push('', result.summary)
 
   const label = (finding: ReviewFindingProposal): string => result.ownReview ? '' : `[${finding.severity} ${sanitizeConfidence(finding.confidence)}%] `
@@ -1474,7 +1567,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   ).map(entry => entry.finding)
 
   const followUps = sortReviewFindings(
-    result.findings.filter(isListedFollowUpFinding).map(f => ({
+    result.findings.filter(isShown).map(f => ({
       finding: f,
       severity: f.severity,
       confidence: f.confidence,
@@ -1494,9 +1587,6 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
       else if (f.proof)
         lines.push(`     Proof: ${f.proof.trim()}`)
     }
-  }
-  else if (result.verdict === 'ready') {
-    lines.push('', 'No blocking findings.')
   }
 
   if (followUps.length > 0) {
@@ -1534,13 +1624,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
   const { signal } = options
+  const parsedTarget = parseReviewTarget(options.target)
+  const typedHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
+  let githubLogin = readGitHubCliLogin(typedHostname, true)
   const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
-    defaultLocalExec(command, args, { ...execOptions, ...(signal ? { signal } : {}) }))
+    defaultLocalExec(command, args, { ...execOptions, ...(command === 'gh' ? { env: githubLogin.env } : {}), ...(signal ? { signal } : {}) }))
   const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
   const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
   const cwd = root ?? initialCwd
 
-  const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   if (options.post && prNumber === undefined) {
     return err({
@@ -1556,7 +1648,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       message: 'This is a bare Git repository, so it has no files to review. Create a worktree of your branch, then start the review in that folder.',
     })
   }
-  let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
+  let githubHostname = typedHostname
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
   let baseSha: string | undefined
   let policyBaseSha: string | undefined
@@ -1574,6 +1666,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
+  let checkSucceeded = false
+  let leftOut: string | undefined
   let readBaseFile: BaseFileReader
   let pullRequestUrl: string | undefined
   let change: ReviewedChange
@@ -1646,6 +1740,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       const detected = await detectOriginRepository(execFn, cwd)
       repository = detected?.repository
       githubHostname ??= detected?.hostname
+      githubLogin = readGitHubCliLogin(githubHostname, false)
     }
     if (!repository) {
       return err({
@@ -1659,6 +1754,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return prMetaRes
     if (prMetaRes.value.exitCode !== 0) {
       const detail = (prMetaRes.value.stderr || prMetaRes.value.stdout).trim() || `exit code ${prMetaRes.value.exitCode}`
+      if (githubLogin.unusedToken && /gh auth login|HTTP 401/.test(detail)) {
+        return err({
+          _tag: 'Authorization',
+          message: `${githubLogin.unusedToken} does not say which server it is for. Only if ${githubHostname} is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=${githubHostname}`,
+        })
+      }
       return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })
     }
     let parsedMeta: unknown
@@ -1754,7 +1855,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
     pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
-    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
+    const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
+    ciStatus = ci.status
+    checkSucceeded = ci.succeeded
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
   }
@@ -1862,6 +1965,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
 
+    if (!isExplicitRange)
+      leftOut = await describeLeftOutWork(execFn, cwd, targetLabel === 'working tree' || diffText.trim().length === 0)
     if (!targetLabel)
       targetLabel = isExplicitRange ? resolvedBase : `${resolvedBase}..HEAD`
     hasBinaryFiles = hasBinaryFiles || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
@@ -1918,6 +2023,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       preset: repoConfig.policy.name,
       ciStatus,
       verdict: 'no_changes',
+      ...(leftOut ? { reading: { leftOut } } : {}),
       summary: 'No changes to review.',
       findings: [],
       blockingCount: 0,
@@ -2054,11 +2160,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     profilePath,
     change,
   )
-  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value) })
+  const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
+  const access = decideProviderAccess({ change, person, machine: readReviewMachine(env, sandbox.value, platform, options.unattended) })
   if (access.localModel._tag === 'Refused')
     return err({ _tag: 'Configuration', message: access.localModel.reason })
 
-  const platform = sandbox.value === 'bwrap' ? 'linux' : options.platform ?? process.platform
   const model = options.model ?? repoConfig.model
   const reviewCommand = [
     'npx pulldemon review',
@@ -2067,7 +2173,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     options.preset && `--preset ${quoteForShell(options.preset)}`,
     options.post && '--post',
   ].filter(Boolean).join(' ')
-  const { selection } = await probeLocalReview({
+  // For the same review once more. Without the agent that the person chose, the code could go to another company.
+  const sameReviewCommand = [
+    reviewCommand,
+    options.driver && `--driver ${options.driver}`,
+    options.model && `--model ${quoteForShell(options.model)}`,
+  ].filter(Boolean).join(' ')
+  const { selection, notice } = await probeLocalReview({
     env,
     profile,
     access,
@@ -2088,6 +2200,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const macLogin = usesClaudeLogin && platform === 'darwin' ? findMacLogin(env) : undefined
   const login = usesClaudeLogin && !macLogin ? findClaudeLogin(env, platform) : undefined
   const loginFile = login?._tag === 'Ok' ? login.value : undefined
+  // On a Mac, Claude Code cannot renew a login inside the sandbox, so a refused login leads to a second try below.
+  const renewsLogin = !options.drivers && selectedDriver.id === 'claude' && access.planLogin._tag === 'Allowed' && (platform !== 'darwin' || sandbox.value === 'none')
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
@@ -2152,7 +2266,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     try {
       await mkdir(trackedStagingDir, { recursive: true })
       const staged = pullRequestUrl && headSha
-        ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, signal: options.signal })
+        ? await stagePullRequestCommit({ cwd, url: pullRequestUrl, sha: headSha, gitDir: join(trackedTempRoot, 'commit.git'), stagingDir: trackedStagingDir, env: githubLogin.env, signal: options.signal })
         : workspaceCommit
           ? await stageCommit({ cwd, env: process.env }, trackedStagingDir, workspaceCommit, options.signal)
           : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
@@ -2267,17 +2381,27 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             return
           if (event.stream === 'tool')
             tracker?.onLook()
-          options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+          options.onLog?.(redactSecrets(`[pulld] ${event.stream}: ${event.summary}`, { privateDetails }))
         },
       })
     }
     const provider = PROVIDER_LABELS[selectedDriver.id]
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
+    const renewLogin = async (): Promise<void> => {
+      const slow = setTimeout(() => options.onProgress?.('Renewing your Claude login. This can take up to a minute.'), 2000)
+      await renewClaudeLogin({ env, signal: effectiveSignal })
+      clearTimeout(slow)
+    }
     const attempt = async (): Promise<Result<ReviewTurn>> => {
+      // A stop during a renewal would sign the person out, so do it before the review and not inside it.
+      if (renewsLogin)
+        await renewLogin()
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
-      // The tracker starts here, so that a stopped review prints no line about a turn that never ran.
+      // Both lines come here, so that a stopped review prints nothing about a turn that never ran.
+      if (!tracker && round === 1 && notice)
+        options.onNotice?.(notice)
       tracker ??= trackReview({ provider, changedFiles: files.length, limitSec: job.limits.timeoutSec, isSecurityTurn: round > 1, onProgress: options.onProgress })
       effectiveSignal.addEventListener('abort', tracker.stop, { once: true })
       const findClash = loginFile ? watchClaudeLogin(loginFile) : undefined
@@ -2293,7 +2417,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     let result = first
     if (canHaveNewLogin && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted) {
       if (macLogin === 'keychain')
-        await refreshMacLogin(env)
+        await renewLogin()
       // Claude on the host can replace the login during a review. A second sandbox picks up the new one.
       result = await attempt()
     }
@@ -2308,7 +2432,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const progress = tracker?.progress()
     return err({ ...result.error, message: [
       `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${progress ? ` It ${progress.toLowerCase()}.` : ''}`,
-      `Try again, or review a smaller change:\n  ${reviewCommand}`,
+      `Try again, or review a smaller change:\n  ${sameReviewCommand}`,
       'No files changed.',
       notes,
     ].filter(Boolean).join('\n\n') })
@@ -2334,12 +2458,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Authorization' && (loginFile || macLogin)) {
+      const refused = macLogin === 'token'
+        ? { cause: 'Claude did not accept the token in CLAUDE_CODE_OAUTH_TOKEN.', step: 'Make a new one and set it, then try again:\n  claude setup-token' }
+        : loginFile || macLogin
+          ? { cause: 'Claude did not accept your login.', step: 'Run this, then try again:\n  claude auth login' }
+          : selectedDriver.id === 'codex' && providerCredential('codex', env, sandbox.value !== 'none') === 'chatGptLogin'
+            ? { cause: 'Codex did not accept your login.', step: 'Run this, then try again:\n  codex login' }
+            : undefined
+      if (turnResult.error._tag === 'Authorization' && refused) {
         return err({
           _tag: 'Authorization',
-          message: macLogin === 'token'
-            ? 'The review stopped. Claude did not accept the token in CLAUDE_CODE_OAUTH_TOKEN.\n\nMake a new one and set it, then try again:\n  claude setup-token\n\nNo files changed.'
-            : 'The review stopped. Claude did not accept your login.\n\nRun this, then try again:\n  claude auth login\n\nNo files changed.',
+          message: `The review stopped. ${refused.cause}\n\n${refused.step}\n\nNo files changed.`,
         })
       }
       if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
@@ -2565,8 +2694,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             stalePrReason = `PR #${prNumber} is still a draft.`
           else if (liveHasMergeConflicts || prHasMergeConflicts)
             stalePrReason = `PR #${prNumber} has merge conflicts.`
-          if (!hasNonCiBlocker)
-            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+          if (!hasNonCiBlocker) {
+            const live = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+            ciStatus = live.status
+            checkSucceeded = live.succeeded
+          }
         }
       }
     }
@@ -2827,6 +2959,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     verdict,
     ...(riskFlag ? { riskFlag } : {}),
     ...(partial ? { partial } : {}),
+    reading: {
+      ...(changeDataIncompleteReason || builtFilesLine || securityPassIncompleteReason || enforceIncompleteReason || hasBinaryFiles || leftOut ? { inPart: true } : {}),
+      ...(leftOutSmaller ? { leftOutSmaller } : {}),
+      ...(checkSucceeded ? {} : { noCheckSucceeded: true }),
+      ...(leftOut ? { leftOut } : {}),
+    },
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
