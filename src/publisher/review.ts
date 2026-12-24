@@ -271,6 +271,7 @@ export async function publishPostReview(
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
         ...(partial ? { partial } : {}),
         ...(options.notRead ? { notRead: options.notRead } : {}),
+        ...(options.securityCheckSkipped ? { securityCheckSkipped: true } : {}),
       })
     : undefined
   const overviewBody = structured?.body ?? renderLegacyReviewComment({
@@ -295,6 +296,7 @@ export async function publishPostReview(
     ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
     ...(partial ? { partial } : {}),
     ...(options.notRead ? { notRead: options.notRead } : {}),
+    ...(options.securityCheckSkipped ? { securityCheckSkipped: true } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
     ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),

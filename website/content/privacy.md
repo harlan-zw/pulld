@@ -20,8 +20,10 @@ Our relay at `relay.pulld.dev` hands each review to your machine.
 | The repository name, the pull request title and the names of changed files | 24 hours after the review ends |
 | The instructions, log lines and findings of the review. They can quote your code | 24 hours after the review ends |
 | With the full setup: test output and proposed fixes, which are code | 24 hours after the job ends |
-| The name of your computer | We do not delete it yet |
-| Your GitHub account number | We do not delete it yet |
+| The name of your computer | 30 days after you last use the relay |
+| Your GitHub account number | 30 days after you last use the relay |
+
+We started the 30 days at the end of 2026. If you stopped using the relay before that, we still have both.
 
 [Connect GitHub](https://github.com/harlan-zw/pulld/blob/main/docs/guides/connect-github.md) sets your public key for you, in the variable `PULLD_PUBLIC_KEY`. Without it, the relay can read your files.
 
@@ -45,11 +47,11 @@ See the [Cloudflare privacy policy](https://www.cloudflare.com/privacypolicy/).
 Stripe runs the checkout and takes the payment. We never see your card number.
 We can see your order in Stripe. It holds what you typed at checkout, such as your name, email address, country, phone number or business details.
 
-We use your email address to send the key. Our relay keeps the order number for good, and not your address or your key.
+We use your email address to send the key. Our relay keeps the order number for 90 days after it sent the key. It does not keep your address or your key.
 See the [Link privacy policy](https://link.com/privacy).
 
 ## Delete your data
 
 - Remove Pulldemon from your machine and from GitHub with [these steps](/docs/remove/).
-- Review data deletes itself at the times above. Your computer name, account number and order number stay.
+- The relay deletes its records by itself at the times above.
 - To ask about anything else, write on [Discord](https://discord.gg/275MBUBvgP). Say only that you have a privacy question, and we will continue in a private message.

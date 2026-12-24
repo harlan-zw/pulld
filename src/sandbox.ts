@@ -40,6 +40,7 @@ import { isGitFolder, isGitHeadFile, removeNestedRepositories, withExplicitGitFo
 import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
 import { machineEnv, machineProgram } from './machine-program.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
+import { projectGitEnv } from './project-git.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -513,7 +514,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
-      message: 'Bubblewrap (bwrap) is not available on this host. Install bubblewrap, or set PULLD_OUTER_SANDBOX=1 inside a container.',
+      message: 'Bubblewrap did not start a sandbox. Run "pulldemon doctor" to see why, and how to fix it.',
     })
   }
 
@@ -1612,7 +1613,7 @@ export function buildDockerCommand(
 
 function buildIsolatedGitEnv(): Record<string, string> {
   const clean: Record<string, string> = {}
-  for (const [key, value] of Object.entries(machineEnv(process.env))) {
+  for (const [key, value] of Object.entries(machineEnv(projectGitEnv(process.env)))) {
     if (value === undefined)
       continue
     if (

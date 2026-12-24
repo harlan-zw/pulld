@@ -1,7 +1,7 @@
 import type { Dirent } from 'node:fs'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { chmod, lstat, readdir, rename, rm } from 'node:fs/promises'
+import { chmod, lstat, readdir, readFile, rename, rm } from 'node:fs/promises'
 import process from 'node:process'
 import { comparableName } from './agent-files.ts'
 
@@ -65,11 +65,25 @@ async function listFolder(folder: Buffer): Promise<Dirent<Buffer>[]> {
   return await readdir(folder, { withFileTypes: true, encoding: 'buffer' }).catch(ignore('ENOENT', ...(isOurs ? [] : ['EACCES']))) ?? []
 }
 
+/** Git keeps a submodule in one small file, so its text is part of the id. */
+async function identify(path: Buffer): Promise<string | undefined> {
+  const info = await lstat(path, { bigint: true }).catch(ignore('ENOENT', 'EACCES'))
+  if (!info)
+    return undefined
+  const text = info.isFile() && info.size < 4096n ? await readFile(path, 'base64').catch(ignore('ENOENT', 'EACCES')) : undefined
+  return `${info.dev}:${info.ino}${text === undefined ? '' : `:${text}`}`
+}
+
+interface Search {
+  found: FoundRepository[]
+  problem?: unknown
+}
+
 /** Leaves out the project itself, and never follows a link. Goes on after a folder that it cannot read. */
-async function searchRepositories(project: string): Promise<{ found: FoundRepository[], problem?: unknown }> {
+async function searchRepositories(project: string, start: readonly Buffer[] = [Buffer.from(project)]): Promise<Search> {
   const found: FoundRepository[] = []
   const root = Buffer.from(project)
-  const folders = [root]
+  const folders: Buffer[] = [...start]
   let problem: unknown
   for (let folder = folders.pop(); folder !== undefined; folder = folders.pop()) {
     const entries = await listFolder(folder).catch((error: unknown) => {
@@ -82,10 +96,10 @@ async function searchRepositories(project: string): Promise<{ found: FoundReposi
         if (entry.isDirectory())
           folders.push(path)
       }
-      else if (folder !== root) {
-        const info = await lstat(path, { bigint: true }).catch(ignore('ENOENT', 'EACCES'))
-        if (info)
-          found.push({ path, id: `${info.dev}:${info.ino}` })
+      else if (!folder.equals(root)) {
+        const id = await identify(path)
+        if (id)
+          found.push({ path, id })
       }
     }
   }
@@ -105,13 +119,10 @@ async function removeAll(path: Buffer): Promise<void> {
   await rm(path, { recursive: true, force: true })
 }
 
-/** Turns every repository inside a project into an ordinary folder, except the known ones. */
-export async function removeNestedRepositories(project: string, known: readonly NestedRepository[] = []): Promise<void> {
-  const ids = new Set(known.map(({ id }) => id))
-  const search = await searchRepositories(project)
-  let { problem } = search
-  for (const { path, id } of search.found) {
-    if (ids.has(id))
+async function removeFound({ found, problem: unread }: Search, known: ReadonlySet<string> = new Set()): Promise<void> {
+  let problem = unread
+  for (const { path, id } of found) {
+    if (known.has(id))
       continue
     // With another name it is an ordinary folder at once, also when the removal stops halfway.
     const parent = path.subarray(0, path.lastIndexOf('/'))
@@ -125,21 +136,54 @@ export async function removeNestedRepositories(project: string, known: readonly 
     throw problem
 }
 
+/** Turns every repository inside a project into an ordinary folder. */
+export async function removeNestedRepositories(project: string): Promise<void> {
+  await removeFound(await searchRepositories(project))
+}
+
 /** The clean-up after a command did not finish. */
 export function isCleanupProblem(error: unknown): error is Error {
   return error instanceof Error && error.name === 'CleanupProblem'
 }
 
-/** Runs a command in a project, and keeps the repositories in it as they were. */
-export async function withKnownRepositories<T>(project: string, run: (known: readonly NestedRepository[]) => Promise<T>): Promise<T> {
-  const { found } = await searchRepositories(project)
+/** Goes to a folder of the project step by step, and opens each step that we own. Behind a link there is no submodule, for Git too. */
+async function openFolder(project: Buffer, path: Buffer): Promise<Buffer | undefined> {
+  let folder = project
+  for (const name of path.toString('latin1').split('/')) {
+    folder = inFolder(folder, Buffer.from(name, 'latin1'))
+    const info = await lstat(folder).catch(ignore('ENOENT', 'ENOTDIR', 'EACCES'))
+    if (!info?.isDirectory())
+      return undefined
+    if ((info.mode & 0o700) !== 0o700)
+      await chmod(folder, 0o700).catch(ignore('ENOENT', 'EPERM'))
+  }
+  return folder
+}
+
+/** Searches only in submodules. Everything else belongs to the person, for example the repositories that their tests make. */
+async function searchSubmodules(project: string, submodules: readonly Buffer[]): Promise<Search> {
+  const root = Buffer.from(project)
+  const folders: Buffer[] = []
+  for (const submodule of submodules) {
+    const folder = await openFolder(root, submodule)
+    if (folder)
+      folders.push(folder)
+  }
+  const { found, ...rest } = await searchRepositories(project, folders)
+  // One submodule can lie inside another one.
+  return { found: [...new Map(found.map(repository => [repository.path.toString('hex'), repository])).values()], ...rest }
+}
+
+/** Runs a command in a project, and keeps its submodules as they were. */
+export async function withSubmodules<T>(project: string, submodules: readonly Buffer[], run: (known: readonly NestedRepository[]) => Promise<T>): Promise<T> {
+  const { found } = await searchSubmodules(project, submodules)
   // Only a path that is text can be an argument of a command.
-  const known = found.map(({ path, id }) => ({ path: path.toString(), id, isText: Buffer.from(path.toString()).equals(path) })).filter(({ isText }) => isText)
+  const known = found.filter(({ path }) => Buffer.from(path.toString()).equals(path)).map(({ path, id }) => ({ path: path.toString(), id }))
   try {
     return await run(known)
   }
   finally {
-    await removeNestedRepositories(project, known).catch((error: unknown) => {
+    await searchSubmodules(project, submodules).then(search => removeFound(search, new Set(found.map(({ id }) => id)))).catch((error: unknown) => {
       throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { name: 'CleanupProblem' })
     })
   }
