@@ -69,7 +69,7 @@ export const REVIEWERS: Reviewer[] = [
     href: 'https://github.com/BridgLabs/opencodereview',
     bestFor: 'You want pull request reviews from your own machine, on an AI plan you already have.',
     about: 'A web app that you run with Docker, or with Podman on Linux. It watches the repos you pick, reviews each pull request in an isolated container, and posts what it finds. When one account reaches its limit, it moves to the next. It is a different project from Alibaba’s Open Code Review.',
-    ranHere: 'Nothing. It needs Docker or Podman and an AI plan, and our test account had none of them.',
+    ranHere: 'Nothing. It needs Docker or Podman and an AI plan, and our test account can use none of them.',
     lookElsewhere: 'You need an open source licence, or a model on your own machine. It supports neither.',
     runsOn: { text: 'Your machine, in Docker or Podman', href: 'https://github.com/BridgLabs/opencodereview#requirements' },
     model: { text: 'Claude, ChatGPT, OpenCode or Cursor plan', href: 'https://github.com/BridgLabs/opencodereview#requirements' },
