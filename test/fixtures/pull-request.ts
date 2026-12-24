@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { runAction } from '../../src/action.ts'
+import { runAction, runActionFromEnv } from '../../src/action.ts'
 import { reviewOutputs } from '../../src/action/review-outputs.ts'
 import { markPartialReview } from '../../src/partial-review.ts'
 import { renderCanonicalReviewComment } from '../../src/review-format.ts'
@@ -70,7 +70,7 @@ export interface Scenario {
   /** Who opened the pull request, and what GitHub says about them. `appOwner` is for an App. */
   author?: { login: string, type: string, association?: string, permission?: string, appOwner?: { login: string, type: string } }
   /** How a person asks for a review. Without it, a push starts the run. */
-  askedBy?: 'command' | 'label' | 'button'
+  askedBy?: 'command' | 'label' | 'button' | 'restart'
   /** The patch of the one file. */
   patch?: string
 }
@@ -120,7 +120,9 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     execFileSync('git', ['init', '--quiet', '-b', 'main'], { cwd: workspaceDir })
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'base'], { cwd: workspaceDir })
   }
-  const result = await runAction({
+  // GitHub counts how often a person started the same run.
+  const start: typeof runAction = askedBy === 'restart' ? options => runActionFromEnv({ GITHUB_RUN_ATTEMPT: '2' }, options) : runAction
+  const result = await start({
     relayUrl: 'https://relay.example.com',
     repository: 'acme/app',
     headSha: HEAD,
@@ -131,7 +133,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       ? { eventName: 'issue_comment', eventPayload: { action: 'created', issue: { ...pull(), pull_request: {} }, comment: { id: 3, body: '@pulld review', user: { login: 'lead', type: 'User' }, author_association: 'MEMBER' }, sender: { login: 'lead', type: 'User' }, repository } }
       : askedBy === 'label'
         ? { eventName: 'pull_request', eventPayload: { action: 'labeled', label: { name: 'pulld:review' }, number: 7, pull_request: pull(), repository } }
-        : askedBy === 'button' || (earlier?.commit === HEAD && description === undefined)
+        : askedBy === 'button' || (earlier?.commit === HEAD && description === undefined && !policy?.includes('skipProseOnly'))
           ? { eventName: 'check_run', eventPayload: { action: 'rerequested', check_run: { name: 'pulld / review', head_sha: HEAD, pull_requests: [pull()] }, repository } }
           : { eventName: 'pull_request', eventPayload: { action: 'synchronize', number: 7, pull_request: pull(descriptionBefore), repository } }),
     relayToken: 'static-client-token',

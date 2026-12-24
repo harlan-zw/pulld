@@ -219,7 +219,7 @@ import {
   UNCHECKED_PROBLEM_LABEL,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
-import { decideSkip, publishSkip } from './skip-review.ts'
+import { changesOnlyDocs, decideSkip, publishSkip } from './skip-review.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import {
   createBuiltinReadTools,
@@ -271,6 +271,8 @@ export interface RunActionOptions {
   pool?: string
   repository: string
   headSha: string
+  /** A person started this run of GitHub Actions again, so they want its result. */
+  isRestarted?: boolean
   prompt?: string
   promptFile?: string
   trigger?: JobTrigger
@@ -3239,16 +3241,22 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ? { allowed: repoConfig.allowSkipReview !== false, floor: mergeRiskFloor }
           : undefined)
       : { _tag: 'NotAsked' }
-    if (lastReviewedSha && isAutomaticPrEvent && sameHead && (canReuse || skip._tag === 'Skip')) {
+    // A second start of the same run is a person who asks for a review now too. An open problem needs one.
+    const onlyDocs = skip._tag !== 'Skip' && repoConfig.skipProseOnly === true && isAutomaticPrEvent && eventAction !== 'labeled' && !options.isRestarted
+      && allowedOutputs.includes('post_review') && !isDedicatedSecurityPass && verifiedReviewInputs
+      && !priorOverviewLookupFailed && priorFindingsRes._tag === 'Ok' && priorFindings.size === 0 && !hasEarlierBlocker()
+      && reviewFiles !== undefined && mergeRiskFloor !== undefined && changesOnlyDocs(reviewFiles, mergeRiskFloor)
+    const skipsReview = skip._tag === 'Skip' || onlyDocs
+    if (lastReviewedSha && isAutomaticPrEvent && sameHead && (canReuse || skipsReview)) {
       if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
         await reviewLabels?.settle(existingOverview.id)
       else
         await reviewLabels?.set(null)
       return reusePreviousReview(lastReviewedSha, 'same_head', `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
     }
-    if (skip._tag === 'Skip') {
+    if (skipsReview) {
       if (options.dryRun)
-        return returnNeutralNoOp('The author asked for no review.')
+        return returnNeutralNoOp(onlyDocs ? 'Only documentation changed.' : 'The author asked for no review.')
       const isBlocked = hasEarlierBlocker()
       await reviewLabels?.set(isBlocked ? 'pulld:blocked' : null)
       const posted = await publishSkip({
@@ -3258,7 +3266,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         prNumber: effectivePrNumber,
         overviewId: existingOverview?.id,
         ownLogin: await readOwnLogin(),
-        reason: skip.reason,
+        ...(skip._tag === 'Skip' ? { reason: skip.reason } : { skippedFor: 'docs' }),
         isBlocked,
         repository: options.repository,
         headSha: options.headSha,
@@ -3271,7 +3279,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       })
       if (posted._tag === 'Err')
         return posted
-      return endWithoutReview(posted.value.blocks, posted.value.title, posted.value.summary, { status: 'incomplete', sha: options.headSha, reason: 'author_asked' })
+      return endWithoutReview(posted.value.blocks, posted.value.title, posted.value.summary, { status: 'incomplete', sha: options.headSha, reason: onlyDocs ? 'only_docs' : 'author_asked' })
     }
     if (skip._tag === 'Refused') {
       skipRefused = skip.why
@@ -7219,6 +7227,7 @@ async function runActionWithEnv(
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),
     ...(runUrl ? { runUrl } : {}),
+    ...(Number(env.GITHUB_RUN_ATTEMPT) > 1 ? { isRestarted: true } : {}),
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
     ...(licenseKey ? { licenseKey } : {}),
     ...(licensePublicKeyPem ? { licensePublicKeyPem } : {}),

@@ -79,6 +79,8 @@ export interface RepoPulldConfig {
   reuseApprovalOnSameIntent?: boolean
   /** False takes away the `[skip review]` line, so every pull request gets a review. */
   allowSkipReview?: boolean
+  /** `gate.skipProseOnly`: a pull request that changes only documentation gets no review. */
+  skipProseOnly?: boolean
   /** Authors outside the repository whose text may reach the agent. Only the root file sets this. Nobody by default. */
   outsideAuthors?: OutsideAuthors
   /** Exact names of checks that a person does not wait for. Only the root file sets this, because checks belong to the whole commit. */
@@ -377,6 +379,16 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
   if (raw.allowSkipReview !== undefined && typeof raw.allowSkipReview !== 'boolean')
     return err(configError('allowSkipReview must be a boolean.'))
 
+  let skipProseOnly: boolean | undefined
+  if (raw.gate !== undefined) {
+    if (!isPlainObject(raw.gate))
+      return err(configError('gate must be an object.'))
+    const { enabled, skipProseOnly: skips } = raw.gate
+    if ((enabled !== undefined && typeof enabled !== 'boolean') || (skips !== undefined && typeof skips !== 'boolean'))
+      return err(configError('gate.enabled and gate.skipProseOnly must be booleans.'))
+    skipProseOnly = enabled === false ? false : skips
+  }
+
   const outsideAuthors = parseOutsideAuthors(raw.outsideAuthors)
   if (raw.outsideAuthors !== undefined && outsideAuthors === undefined)
     return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins. An app account ends with [bot].'))
@@ -417,6 +429,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(breakGlassLabels !== undefined ? { breakGlassLabels } : {}),
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
     ...(raw.allowSkipReview !== undefined ? { allowSkipReview: raw.allowSkipReview } : {}),
+    ...(skipProseOnly !== undefined ? { skipProseOnly } : {}),
     ...(outsideAuthors !== undefined ? { outsideAuthors } : {}),
     ...(optionalChecks !== undefined ? { optionalChecks } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
@@ -661,6 +674,7 @@ export function mergeNestedRepoPulldConfig(
     ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
     ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
     ...(inherit && parent.allowSkipReview === false ? { allowSkipReview: false } : {}),
+    ...(inherit && parent.skipProseOnly === false ? { skipProseOnly: false } : {}),
     sourcePolicyFiles: sources,
   }
 }
@@ -780,6 +794,8 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
       ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
       ...(next.allowSkipReview === false ? { allowSkipReview: false } : {}),
+      // One folder that wants a review is enough.
+      skipProseOnly: acc.skipProseOnly === true && next.skipProseOnly === true,
       sourcePolicyFiles: [...new Set([...(acc.sourcePolicyFiles ?? []), ...(next.sourcePolicyFiles ?? [])])],
     }
   }

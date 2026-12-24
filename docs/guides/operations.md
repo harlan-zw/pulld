@@ -12,7 +12,7 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `reviewed-sha` | Commit targeted by this review. A reused review reports its original commit. |
 | `review-verdict` | Only completed reviews report `ready`, `review`, `delicate`, `blocked` or `dismiss`. |
 | `blocking-count` | Active blocking findings after dismissals. Empty unless completed. Explicit change requests can block with zero findings. |
-| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed`, `author_asked` or `partial_review`. |
+| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed`, `author_asked`, `only_docs` or `partial_review`. |
 | `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.

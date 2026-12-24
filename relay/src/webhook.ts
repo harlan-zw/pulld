@@ -70,7 +70,7 @@ import {
   readReviewResult,
 } from '../../src/review-format.ts'
 import { scrubProposal } from '../../src/scrubber.ts'
-import { decideSkip, publishSkip } from '../../src/skip-review.ts'
+import { changesOnlyDocs, decideSkip, publishSkip } from '../../src/skip-review.ts'
 import { err, ok } from '../../src/types.ts'
 
 export interface WebhookEnvLike {
@@ -750,6 +750,7 @@ interface EffectiveWebhookPolicy {
   protectedPaths: string[]
   optionalChecks?: string[]
   allowSkipReview: boolean
+  skipProseOnly: boolean
   licenseKey?: string
 }
 
@@ -776,6 +777,7 @@ async function resolveEffectiveWebhookPolicy(
       policy: BUILTIN_REVIEW_POLICIES.strict,
       protectedPaths: [],
       allowSkipReview: false,
+      skipProseOnly: false,
     }
   }
 
@@ -787,6 +789,7 @@ async function resolveEffectiveWebhookPolicy(
     protectedPaths: [...(resolved.value.protectedPaths ?? [])],
     ...(resolved.value.optionalChecks ? { optionalChecks: resolved.value.optionalChecks } : {}),
     allowSkipReview: resolved.value.allowSkipReview !== false,
+    skipProseOnly: resolved.value.skipProseOnly === true,
     ...(resolved.value.licenseKey ? { licenseKey: resolved.value.licenseKey } : {}),
   }
 }
@@ -1421,7 +1424,7 @@ export async function preparePlane1WebhookJob(options: {
   apiUrl?: string
   fetch?: typeof globalThis.fetch
   nowMs?: number
-}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string } | { _tag: 'OutsideAuthor' | 'SkippedByAuthor' | 'NothingToDo', reason: string }, TaskFailure>> {
+}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string } | { _tag: 'OutsideAuthor' | 'SkippedByAuthor' | 'OnlyDocs' | 'NothingToDo', reason: string }, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
   const now = options.nowMs ?? Date.now()
@@ -1533,12 +1536,19 @@ export async function preparePlane1WebhookJob(options: {
     const earlier = await readEarlierProblems({ github, repoPath, owner: options.event.owner, name: options.event.name, prNumber: options.event.prNumber, appAuth: options.appAuth, renames: readRenames(compare.files, compare.diff) })
     const skippedCommit = earlier.comment && readReviewResult(earlier.comment.body)?.skippedCommit
     const lastReviewedSha = earlier.comment && extractReviewedSha(earlier.comment.body)
+    const previousReview = readFinishedReview(earlier.comment?.body ?? '')
     const listsEveryFile = compare.files.length > 0 && compare.files.length >= (verifiedPr.expectedChangedFiles ?? Number.POSITIVE_INFINITY)
-    // Without an author, a person asked for this review with a button.
-    const skip = options.event.authored && await decideSkip(verifiedPr.pull, { owner: options.event.owner, repoPath, github }, readsEveryPolicy && effectivePolicy.valid && listsEveryFile && earlier.comment
+    const rules = readsEveryPolicy && effectivePolicy.valid && listsEveryFile && earlier.comment
       ? { allowed: effectivePolicy.allowSkipReview, floor: evaluateMergeRiskFloor(compare.files, effectivePolicy.policy.mergeRisk, { extraProtectedPaths: effectivePolicy.protectedPaths }) }
-      : undefined)
-    if (earlier.comment && (options.event.wantsReviewAgain ? skippedCommit !== verifiedPr.headSha : skip?._tag === 'Skip' && lastReviewedSha === verifiedPr.headSha.toLowerCase()))
+      : undefined
+    // Without an author, a person asked for this review with a button.
+    const skip = options.event.authored && await decideSkip(verifiedPr.pull, { owner: options.event.owner, repoPath, github }, rules)
+    const isBlocked = blocksMerge(previousReview) || earlier.lostBlockers > 0 || earlier.problems.some(isBlockingFinding)
+    // Who takes the skip line away asks for a review. An open problem needs one too.
+    const onlyDocs = skip?._tag !== 'Skip' && options.event.authored !== undefined && !options.event.wantsReviewAgain
+      && effectivePolicy.skipProseOnly && rules !== undefined && earlier.problems.length === 0 && !isBlocked && changesOnlyDocs(compare.files, rules.floor)
+    const skipsReview = skip?._tag === 'Skip' || onlyDocs
+    if (earlier.comment && (options.event.wantsReviewAgain ? skippedCommit !== verifiedPr.headSha : skipsReview && lastReviewedSha === verifiedPr.headSha.toLowerCase()))
       return ok({ _tag: 'NothingToDo', reason: `Nobody skipped the newest commit of #${options.event.prNumber}, or it has a review already.` })
 
     // Clear stale `pulld:ready` immediately when a new review starts on a PR revision.
@@ -1549,8 +1559,7 @@ export async function preparePlane1WebhookJob(options: {
         return clearReadyRes
     }
 
-    if (skip?._tag === 'Skip') {
-      const previousReview = readFinishedReview(earlier.comment?.body ?? '')
+    if (skipsReview) {
       const posted = await publishSkip({
         ...resolveBranding(options, effectivePolicy),
         github,
@@ -1558,8 +1567,8 @@ export async function preparePlane1WebhookJob(options: {
         prNumber: options.event.prNumber,
         overviewId: earlier.comment?.id,
         ownLogin: (await appTrust(options.appAuth)).actorLogin,
-        reason: skip.reason,
-        isBlocked: blocksMerge(previousReview) || earlier.lostBlockers > 0 || earlier.problems.some(isBlockingFinding),
+        ...(skip?._tag === 'Skip' ? { reason: skip.reason } : { skippedFor: 'docs' }),
+        isBlocked,
         repository: options.event.repo,
         headSha: verifiedPr.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -1572,7 +1581,11 @@ export async function preparePlane1WebhookJob(options: {
       const checkRunId = await createReviewCheckRun({ ...check, headSha: verifiedPr.headSha })
       const completed = checkRunId === undefined ? ok(undefined) : await completeReviewCheckRun({ ...check, checkRunId, conclusion: blocks ? 'failure' : 'neutral', title, summary })
       const cleared = completed._tag === 'Err' ? completed : await removeLabelIfPresent(repoPath, options.event.prNumber, 'pulld:working', github)
-      return cleared._tag === 'Err' ? cleared : ok({ _tag: 'SkippedByAuthor', reason: `The author of #${options.event.prNumber} asked for no review.` })
+      if (cleared._tag === 'Err')
+        return cleared
+      return ok(onlyDocs
+        ? { _tag: 'OnlyDocs', reason: `Only documentation changed in #${options.event.prNumber}.` }
+        : { _tag: 'SkippedByAuthor', reason: `The author of #${options.event.prNumber} asked for no review.` })
     }
 
     const checkRunId = await createReviewCheckRun({

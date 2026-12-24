@@ -140,7 +140,7 @@ async function readVerdict(source: StatusRequest, revision: Revision, body: stri
 
 export function reviewForRevision(body: string, revision: Pick<Revision, 'headSha' | 'base' | 'baseSha'>) {
   if (revision.headSha && readReviewResult(body)?.skippedCommit === revision.headSha)
-    return 'skipped by the author'
+    return readReviewResult(body)?.skippedFor === 'docs' ? 'skipped, because only documentation changed' : 'skipped by the author'
   const headSha = extractReviewedSha(body)
   const baseSha = extractReviewedBaseSha(body)
   const base = extractReviewedBaseRef(body)

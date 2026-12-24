@@ -587,6 +587,8 @@ export interface NotReviewed {
   state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'declined' | 'failed'
   /** Why the author wants no review, in their own words. */
   reason?: string
+  /** Another reason than the author. */
+  skippedFor?: ReviewResult['skippedFor']
   /** What went wrong, in one sentence. */
   cause?: string
   /** What a person must change first, in whole sentences. A new run alone would end the same way. */
@@ -655,11 +657,17 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
       `${forCommit}${again('run it again')} after the reset.`,
     ],
     skipped: ['Not reviewed. Nobody needs this review any more.', [input.cause && sentence(input.cause), effect].filter(Boolean).join(' ')],
-    declined: [
-      'Not reviewed. The author asked for no review.',
-      [`Nobody reviewed ${commit || 'this commit'}.`, input.reason && `The author wrote: "${sentence(input.reason)}"`, effect].filter(Boolean).join(' '),
-      `To get a review, remove the \`[skip review]\` line from the description${runUrl ? ` and [run it again](${runUrl})` : ''}.`,
-    ],
+    declined: input.skippedFor === 'docs'
+      ? [
+          'Not reviewed. Only documentation changed.',
+          `Nobody reviewed ${commit || 'this commit'}. ${effect}`,
+          `To get a review, ${runUrl ? again('run it again') : 'run the check `pulld / review` again'}.`,
+        ]
+      : [
+          'Not reviewed. The author asked for no review.',
+          [`Nobody reviewed ${commit || 'this commit'}.`, input.reason && `The author wrote: "${sentence(input.reason)}"`, effect].filter(Boolean).join(' '),
+          `To get a review, remove the \`[skip review]\` line from the description${runUrl ? ` and [run it again](${runUrl})` : ''}.`,
+        ],
     failed: input.remedy
       ? [
           'Not reviewed. The review could not start.',

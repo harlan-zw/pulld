@@ -1,5 +1,5 @@
 import type { GitHubRestHelper } from './github.ts'
-import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
+import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { WorkingReviewComment, WorkingStatus } from './review-format.ts'
 import type { Result } from './types.ts'
 import { stopOwnAutoMerge } from './action/plan-limit.ts'
@@ -7,10 +7,13 @@ import { notReviewedHeadline, renderNotReviewed } from './core/render.ts'
 import { instructionLines } from './github-commands.ts'
 import { neutralizeGitHubMarkdown } from './markdown-neutralize.ts'
 import { isKnownInsideAuthor, isOwnApp } from './outside-authors.ts'
+import { isProsePath } from './presets/merge-risk.ts'
 import { renderWorkingStatusComment } from './review-format.ts'
 import { ok } from './types.ts'
 
 const MAX_REASON_CHARS = 120
+/** Programs read many `.txt` files, such as `robots.txt`, and an agent follows the files of a skill and of a prompt. */
+const READ_BY_PROGRAMS = /\.txt$|(?:^|\/)(?:skills|prompts)\//i
 
 /** The words after `[skip review]`, when the description has that line as an instruction. */
 export function readSkipLine(description: unknown): { reason: string } | undefined {
@@ -59,14 +62,22 @@ export async function decideSkip(
   return { _tag: 'Skip', reason: cleanSkipReason(line.reason) }
 }
 
+/**
+ * True when people are the only readers of every changed file. A rule file is always a protected path, so it never counts.
+ * Files that the settings ignore count here too, because nobody looks at this change.
+ */
+export function changesOnlyDocs(files: readonly PullRequestFile[], floor: Pick<MergeRiskFloorResult, 'hasProtectedPaths' | 'hasSensitivePaths'>): boolean {
+  return files.length > 0 && !floor.hasProtectedPaths && !floor.hasSensitivePaths
+    && files.every(file => [file.path, file.previousFilename ?? file.path].every(path => isProsePath(path) && !READ_BY_PROGRAMS.test(path)))
+}
+
 /** Says on the pull request that nobody reviewed this commit. `blocks` tells if the check must hold the merge. */
-export async function publishSkip({ github, repoPath, overviewId, ownLogin, reason, isBlocked, ...comment }: WorkingReviewComment & {
+export async function publishSkip({ github, repoPath, overviewId, ownLogin, reason, skippedFor, isBlocked, ...comment }: WorkingReviewComment & Pick<WorkingStatus, 'reason' | 'skippedFor'> & {
   github: Pick<GitHubRestHelper, 'request'>
   repoPath: string
   /** Our comment, when there is one. */
   overviewId: number | undefined
   ownLogin: string | undefined
-  reason: string
   /** An earlier review found a problem that is still open. */
   isBlocked: boolean
 }): Promise<Result<{ blocks: boolean, title: string, summary: string }>> {
@@ -74,7 +85,7 @@ export async function publishSkip({ github, repoPath, overviewId, ownLogin, reas
   // A grey check lets GitHub merge, so an auto-merge that we turned on for an earlier commit must end here.
   const isStopped = await stopOwnAutoMerge({ github, repoPath, prNumber, ownLogin })
   const blocks = isBlocked || !isStopped
-  const status: WorkingStatus = { result: 'skipped', state: 'declined', reason, blocks, autoMergeMayBeOn: !isStopped }
+  const status: WorkingStatus = { result: 'skipped', state: 'declined', ...(reason ? { reason } : {}), ...(skippedFor ? { skippedFor } : {}), blocks, autoMergeMayBeOn: !isStopped }
   const written = await github.request('comment', overviewId === undefined ? `${repoPath}/issues/${prNumber}/comments` : `${repoPath}/issues/comments/${overviewId}`, {
     method: overviewId === undefined ? 'POST' : 'PATCH',
     body: { body: renderWorkingStatusComment({ ...comment, status }) },

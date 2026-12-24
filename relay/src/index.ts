@@ -5540,7 +5540,7 @@ export class BridgeRelay extends DurableObject<Env> {
           log('started nothing, because it comes from outside the repository.')
         markProcessed('reason' in preparedValue ? preparedValue.reason : null)
         // A review of an older commit would only cost, because nobody sees its result.
-        const older = preparedValue._tag === 'SkippedByAuthor' && classified._tag === 'ReviewPr'
+        const older = (preparedValue._tag === 'SkippedByAuthor' || preparedValue._tag === 'OnlyDocs') && classified._tag === 'ReviewPr'
           ? this.ctx.storage.sql.exec<{ job_id: string }>(
               `SELECT job_id FROM webhook_jobs
              WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND delivery_seq < ? AND published = 0`,
@@ -5550,7 +5550,7 @@ export class BridgeRelay extends DurableObject<Env> {
             ).toArray()
           : []
         for (const { job_id } of older)
-          await this.cancelJob(job_id, 'The author asked for no review of the newest commit.')
+          await this.cancelJob(job_id, preparedValue._tag === 'OnlyDocs' ? 'Only documentation changed.' : 'The author asked for no review of the newest commit.')
         return
       }
 
