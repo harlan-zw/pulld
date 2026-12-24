@@ -278,13 +278,16 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
   const spawnProcess = options.spawn ?? spawn
   const checkAuth = options.checkAuth ?? checkClaudeAuthentication
   const renewLogin = options.renewLogin ?? renewClaudeLogin
-  const renewals = new Set<Promise<void>>()
+  let renewal: Promise<void> | undefined
+  /** All jobs wait for the same renewal, because the server takes the old login only once. */
+  const renewOnce = (): Promise<void> => renewal ??= renewLogin({ command: binary, env: baseEnv }).finally(() => {
+    renewal = undefined
+  })
   /** A cancelled job waits no longer, but the renewal goes on, and `finish` waits for its end. */
-  const renewBeforeJob = (signal: AbortSignal): Promise<void> => {
-    const renewal = renewLogin({ command: binary, env: baseEnv }).finally(() => renewals.delete(renewal))
-    renewals.add(renewal)
-    return Promise.race([renewal, new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))])
-  }
+  const renewBeforeJob = (signal: AbortSignal): Promise<void> => Promise.race([
+    renewOnce(),
+    new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+  ])
   const checkGuard = options.checkGuard ?? checkPathGuard
 
   const executeTurn = async (
@@ -730,9 +733,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
   return {
     id: 'claude',
-    finish: async () => {
-      await Promise.all(renewals)
-    },
+    finish: async () => renewal,
     async probe(signal?: AbortSignal): Promise<DaemonDriverStatus> {
       if (signal?.aborted)
         return { kind: 'claude', id: 'claude', ready: false, detail: 'Probe cancelled.' }
