@@ -23,7 +23,7 @@ const ways = [
     needs: ['A model on your machine, such as one in Ollama', 'Node.js 24 or later', 'Linux with Bubblewrap, a Mac, or Windows with WSL2 and Bubblewrap'],
     guide: { label: 'Set up your model', to: '/docs/first-review/#use-a-model-on-your-machine' },
   },
-  { id: 'pull-request', label: 'Review a pull request', text: 'Sign in to the GitHub CLI first. It works on pull requests that you opened from a branch of the same repository, public or private. Add --post to leave the result as a comment.', ...plan },
+  { id: 'pull-request', label: 'Review a pull request', text: 'Sign in to the GitHub CLI first. It works on pull requests that you opened from a branch of the same repository, public or private. Add --post to leave the result as a comment.', needs: [...plan.needs, 'The GitHub CLI, signed in with gh auth login'], guide: { label: 'Review a pull request', to: '/docs/review-a-pull-request/' } },
   { id: 'agent', label: 'Ask my coding agent', text: 'Install the skill in your project. Then paste this into a new chat.', ...plan },
 ] as const
 const selected = ref<(typeof ways)[number]>(ways[0])
@@ -65,17 +65,16 @@ const selected = ref<(typeof ways)[number]>(ways[0])
               Claude Code sends the comments and the code to Anthropic, under your account. We receive nothing.
             </p>
           </template>
-          <template v-else-if="selected.id === 'change'">
-            <CommandLine :text="reviewCommand" />
+          <CommandLine v-else-if="selected.id === 'model'" :text="localModelCommands" />
+          <template v-else>
+            <template v-if="selected.id === 'agent'">
+              <CommandLine :text="skillCommand" />
+              <CommandLine :text="skillPrompt" prompt />
+            </template>
+            <CommandLine v-else :text="selected.id === 'change' ? reviewCommand : pullRequestCommand" />
             <p class="text-chalk/80">
               Claude Code sends the change and the files it opens to Anthropic, under your account. We receive nothing.
             </p>
-          </template>
-          <CommandLine v-else-if="selected.id === 'model'" :text="localModelCommands" />
-          <CommandLine v-else-if="selected.id === 'pull-request'" :text="pullRequestCommand" />
-          <template v-else>
-            <CommandLine :text="skillCommand" />
-            <CommandLine :text="skillPrompt" prompt />
           </template>
           <TryNeeds v-if="selected.id === 'left'" :needs="selected.needs" :guide="selected.guide" class="pt-3" />
         </div>
