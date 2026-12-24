@@ -3188,7 +3188,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(resultOf(overviewBodyPosted).result).not.toBe('ready')
     expect(overviewBodyPosted).toContain('Dedicated security review required')
     expect(resultOf(overviewBodyPosted).green).toBe(false)
-    expect(overviewBodyPosted).toContain('Large change: we could not confirm that the reviewer read all of it.')
+    expect(overviewBodyPosted).toContain('We could not confirm that all of it was read.')
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
       conclusion: 'action_required',
@@ -6258,7 +6258,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     it('shows the rest of a review that it cannot read in full, and never approves it', async () => {
       const broken = { summary: 'Auth is bypassed', proof: 'Empty token passes.', severity: 'urgent', confidence: 95 }
-      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, '1 finding could not be read: "Auth is bypassed".')
+      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, '1 problem could not be read in full: "Auth is bypassed".')
       const content = fence([{ ...review, event: 'APPROVE', findings: [finding, broken] }])
       expect(await answer(content, { readsPartialReview: true })).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
       // An older Action calls an open problem fixed when a review leaves it out.

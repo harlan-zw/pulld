@@ -82,7 +82,7 @@ describe('an answer that we cannot read in full', () => {
     ['text that we cannot cut safely', { proof: 'x'.repeat(2_100) }],
   ])('leaves out a finding with %s, and names it', async (_name, fault) => {
     expect(await readLocal({ findings: [finding, { ...other, ...fault }] }))
-      .toEqual({ event: 'COMMENT', findings: [finding], reason: '1 finding could not be read: "Auth is bypassed".' })
+      .toEqual({ event: 'COMMENT', findings: [finding], reason: '1 problem could not be read in full: "Auth is bypassed".' })
   })
 
   // An unknown field can hold a verdict or a second problem. The finding stays, and the reader sees the text.
@@ -124,27 +124,27 @@ describe('an answer that we cannot read in full', () => {
     ['no title at all', { proof: 'Empty token passes.', severity: 'high' }, '"{"proof":"Empty token passes.", "severity":"high"}"'],
     ['a title that we cannot cut safely', { summary: 'x'.repeat(130), severity: 'high' }, 'a long title'],
   ])('names a finding with %s', async (_name, broken, title) => {
-    expect((await readLocal({ findings: [finding, broken] })).reason).toBe(`1 finding could not be read: ${title}.`)
+    expect((await readLocal({ findings: [finding, broken] })).reason).toBe(`1 problem could not be read in full: ${title}.`)
   })
 
   it('names ten findings at most, and starts with the most severe one', async () => {
     const broken = Array.from({ length: 11 }, (_, i) => ({ ...other, summary: `Problem ${i}`, severity: 'minor' }))
     const { reason } = await readLocal({ findings: [...broken, { ...other, severity: 'CRITICAL' }] })
-    expect(reason).toBe(`12 findings could not be read: "Auth is bypassed", ${broken.slice(0, 9).map(({ summary }) => `"${summary}"`).join(', ')} and 2 more.`)
+    expect(reason).toBe(`12 problems could not be read in full: "Auth is bypassed", ${broken.slice(0, 9).map(({ summary }) => `"${summary}"`).join(', ')} and 2 more.`)
   })
 
   it('starts with the unknown field that can block', async () => {
     const many = Array.from({ length: 20 }, (_, i) => ({ ...finding, summary: `Problem ${i}`, category: 'bug' }))
     const { reason } = await readLocal({ findings: [...many, { ...other, mustFix: true }] })
     expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\.\nIn "Problem 0"/)
-    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\.\n11 more findings have a field that could not be read\.$/)
+    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\.\n11 more problems have a field that could not be read\.$/)
   })
 
   // The protocol allows 100 findings, and the notice is one of them.
   it('shows the most severe findings when there are more than 100', async () => {
     const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
     expect(await readLocal({ findings: [{ ...finding, summary: 'Small one', severity: 'low' }, ...many, { ...other, severity: 'urgent' }, finding] }))
-      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed".\n2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
+      .toEqual({ event: 'COMMENT', findings: many, reason: '1 problem could not be read in full: "Auth is bypassed".\n2 problems are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
   })
 
   // The text can hold a warning that the review does not.
@@ -174,7 +174,7 @@ describe('an answer that we cannot read in full', () => {
     const result = await read(beside({ type: 'comment', body: 'Do not merge' }, [{ ...finding, summary: 'Small one', severity: 'low' }, ...many]), true)
     const review = result._tag === 'Ok' ? result.value.review : undefined
     expect(review?.findings).toHaveLength(100)
-    expect(review && takePartialMark(review)).toMatchObject({ review: { findings: many }, reason: '1 finding is not shown, because the limit is 99: "Small one".\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' })
+    expect(review && takePartialMark(review)).toMatchObject({ review: { findings: many }, reason: '1 problem is not shown, because the limit is 99: "Small one".\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' })
   })
 
   it('keeps a request for changes when the agent copies our notice', async () => {

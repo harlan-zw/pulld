@@ -2,7 +2,7 @@ import type { FollowedProblem } from './follow.ts'
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { describeLostBlockers, describeSkippedSecurityCheck, MIXED_UP_LINE, plural } from '../review-format.ts'
 import { plainText } from '../terminal-text.ts'
-import { describeCoverage, describeFailedCheck, describeLostAnswer, FOLLOW_FAILED, noteText, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
+import { describeCoverage, describeEarlier, describeFailedCheck, describeLostAnswer, FOLLOW_FAILED, noteText, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -66,8 +66,9 @@ function sentence(text: string): string {
   return /[.!?]$/.test(text.trim()) ? text : `${text.trim()}.`
 }
 
-function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, width: number): string {
+function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, width: number, headSha: string | undefined): string {
   const at = place(finding)
+  const earlier = describeEarlier(finding, headSha?.slice(0, 7) ?? '')
   return [
     ...(at ? [`  ${number}${at}`] : []),
     ...(finding.quote ? [`    ${clip(finding.quote.replaceAll(/\p{Cc}+/gu, ' ').trim(), width - 4)}`] : []),
@@ -75,11 +76,11 @@ function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, widt
     wrap(sentence(finding.summary), '  ', at ? '  ' : `  ${number}`),
     wrap(sentence(finding.proof), '  '),
     ...(finding.fix ? ['', wrap(`Fix: ${sentence(finding.fix)}`, '  ')] : []),
-    ...(finding.unconfirmed && !finding.unsure ? ['', wrap('The reviewer could not tell if this is gone.', '  ')] : []),
+    ...(earlier ? ['', wrap(earlier, '  ')] : []),
   ].join('\n')
 }
 
-const FOLLOWED = { 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
+const FOLLOWED = { 'gone': 'Fixed', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
 
 /** The same order as our own problems: the place, what is wrong, and then who said so. */
 function followedLines(problem: FollowedProblem, wrap: Wrap): string {
@@ -109,14 +110,14 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
   const [update, command] = updateHint?.split(/(?<=run:) /) ?? []
   const text = plainText([
     report.leftOut && wrap(report.leftOut),
-    ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
+    ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width, report.headSha)),
     report.mixedUp && wrap(MIXED_UP_LINE),
     report.securityCheckSkipped && wrap(describeSkippedSecurityCheck(outcome === 'problems' ? 'blocked' : 'review')),
     (report.lostAnswer || report.unconfirmed) && [...describeLostAnswer(report).split('\n').map(line => wrap(line)), ...updateHint ? [wrap(update!), ...command ? [`  ${command}`] : []] : []].join('\n'),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     report.words && wrap(`The reviewer wrote: ${sentence(report.words)}`),
     report.lostBlockers && wrap(describeLostBlockers(report.lostBlockers)),
-    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width)}\n\n  ${whyPossible(finding)}`)),
+    ...(outcome === 'problems' ? [] : report.possible.map(finding => `${problemLines(finding, '', wrap, width, report.headSha)}\n\n  ${whyPossible(finding)}`)),
     outcome !== 'problems' && report.read && wrap(outcome === 'look' && !report.lostAnswer && !report.unconfirmed && !report.doubt && !report.words && report.possible.length === 0 && stillThere(report).length === 0 ? report.read.reason : `Please also read ${place(report.read)}. ${report.read.reason}`),
     ...[...stillThere(report), ...(report.followed ?? []).filter(problem => problem.state !== 'still there')].map(problem => followedLines(problem, wrap)),
     report.followFailed && FOLLOW_FAILED,

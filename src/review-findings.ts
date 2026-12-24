@@ -188,7 +188,7 @@ export function leaveRoomForNotice<T extends { summary?: unknown, severity?: unk
   const titles = titleList([...surplus].map(finding => unreadText(shortTitle(String(finding.summary)), finding.severity, finding.severity)))
   return {
     shown: findings.filter(finding => !surplus.has(finding)),
-    reason: `${surplus.size === 1 ? '1 finding is' : `${surplus.size} findings are`} not shown, because the limit is ${MAX_FINDINGS - 1}: ${titles}.`,
+    reason: `${surplus.size === 1 ? '1 problem is' : `${surplus.size} problems are`} not shown, because the limit is ${MAX_FINDINGS - 1}: ${titles}.`,
   }
 }
 
@@ -242,11 +242,11 @@ export function repairReview(proposal: unknown, allowPartial = false): unknown {
   const { shown, reason: notShown } = leaveRoomForNotice(findings)
   const { texts, more } = nameFirst(unread)
   const reasons = [
-    ...(leftOut.length > 0 ? [`${leftOut.length === 1 ? '1 finding' : `${leftOut.length} findings`} could not be read: ${titleList(leftOut)}.`] : []),
+    ...(leftOut.length > 0 ? [`${leftOut.length === 1 ? '1 problem' : `${leftOut.length} problems`} could not be read in full: ${titleList(leftOut)}.`] : []),
     ...(notShown ? [notShown] : []),
     ...(fields.length > 0 ? [`${fields.length === 1 ? 'A part' : 'Some parts'} of the review could not be read: ${fields.join(', ')}.`] : []),
     ...texts,
-    ...(more > 0 ? [`${more} more ${more === 1 ? 'finding has' : 'findings have'} a field that could not be read.`] : []),
+    ...(more > 0 ? [`${more} more ${more === 1 ? 'problem has' : 'problems have'} a field that could not be read.`] : []),
   ]
   return markPartialReview({ ...review, event, findings: shown as unknown as ReviewFindingProposal[] }, cutText(reasons.join('\n'), REASON_LIMIT)!)
 }

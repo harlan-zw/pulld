@@ -1,6 +1,6 @@
 🟡 **Please run the review again. A part of it is missing.**
 
-- One finding could not be read: "The key is printed in the log".
+- 1 problem could not be read in full: "The log shows the key".
 - One fix could not be read.
 
 **This change:** The required check now fails when the `changes` job fails. Before, GitHub counted the skipped job as a pass.  

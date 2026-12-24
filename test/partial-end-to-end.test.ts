@@ -20,7 +20,7 @@ async function publish(review: Record<string, unknown>) {
 }
 
 it.each<[string, Record<string, unknown>, string]>([
-  ['a broken finding', { findings: [slow, { ...finding('Auth is bypassed'), severity: 'urgent' }] }, '1 finding could not be read: "Auth is bypassed".'],
+  ['a broken finding', { findings: [slow, { ...finding('Auth is bypassed'), severity: 'urgent' }] }, '1 problem could not be read in full: "Auth is bypassed".'],
   ['an unknown field', { findings: [{ ...slow, blocking: true }] }, 'In "Slow query", this could not be read: blocking: true.'],
   ['a classification that we cannot read', { classification: { risk: 'low' } }, 'could not be read: classification: {"risk":"low"}.'],
 ])('shows the good findings beside %s, and is never Ready', async (_name, review, reason) => {

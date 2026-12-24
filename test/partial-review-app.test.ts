@@ -68,10 +68,10 @@ async function publish(proposals: SafeOutputProposal[], earlier = true, { notes 
 }
 
 it('keeps an open problem open when a review could only be read in part', async () => {
-  const seen = await publish([markPartialReview(review([slow]), '1 finding could not be read: "Auth is bypassed".\nPing @acme/admins and @octocat.')])
+  const seen = await publish([markPartialReview(review([slow]), '1 problem could not be read in full: "Auth is bypassed".\nPing @acme/admins and @octocat.')])
   expect(seen).toMatchObject({ threadChanged: false, threadClosed: false, labels: ['pulld:blocked'] })
   expect(seen.comment).toContain('Slow query')
-  expect(seen.comment).toContain('- 1 finding could not be read: "Auth is bypassed".\n')
+  expect(seen.comment).toContain('- 1 problem could not be read in full: "Auth is bypassed".\n')
   expect(seen.comment).toContain('This still blocks the merge. Not checked on this commit: Auth is bypassed.')
   expect(seen.comment).not.toMatch(/Fixed|Part of this review could not be read|@acme\/admins|@octocat/)
   // The commit was not reviewed in full, so the next run reviews it again.
@@ -85,6 +85,14 @@ it('never calls a partly read review Ready, and never merges after it', async ()
   expect(await publish([review(), merge], false)).toMatchObject({ merged: true, labels: ['pulld:ready'], check: { conclusion: 'success' } })
   expect(await publish([markPartialReview(review(), 'A part of the review could not be read: value: 74/100.'), merge], false))
     .toMatchObject({ merged: false, labels: ['pulld:needs-review'], check: { conclusion: 'action_required' } })
+})
+
+it.each([
+  ['still there', 'Still there as of [`aaaaaaa`]'],
+  ['cannot tell', 'We could not tell if this is fixed.'],
+] as const)('says what it learned about an earlier problem that is open: %s', async (answer, text) => {
+  const { comment } = await publish([{ ...review([slow]), priorChecks: [{ id: findingFingerprint(auth), answer }] }])
+  expect(comment.match(/Still there as of \[`aaaaaaa`\]|We could not tell if this is fixed\./g)).toEqual([text])
 })
 
 it('closes the thread after a check, and not on silence', async () => {
@@ -145,11 +153,11 @@ it('never calls a large change Ready, and never merges it', async () => {
   const seen = await publish(clean, false, { isLargeChange: true })
   expect(seen).toMatchObject({ merged: false, labels: ['pulld:needs-review'], check: { conclusion: 'neutral' } })
   expect(readReviewResult(seen.comment)?.result).toBe('review')
-  expect(seen.comment.match(/Large change: we could not confirm that the reviewer read all of it\./g)).toHaveLength(1)
+  expect(seen.comment.match(/We could not confirm that all of it was read\./g)).toHaveLength(1)
   // A problem to fix still comes first.
   const blocked = await publish([review([auth])], false, { isLargeChange: true })
   expect(blocked).toMatchObject({ labels: ['pulld:blocked'], check: { conclusion: 'action_required' } })
-  expect(blocked.comment).toContain('Large change: we could not confirm')
+  expect(blocked.comment).toContain('We could not confirm that all of it was read')
 })
 
 it.each([
@@ -160,5 +168,5 @@ it.each([
   expect(seen).toMatchObject({ merged: false, labels: [label] })
   expect(readReviewResult(seen.comment)).toMatchObject({ result: 'review', flag })
   expect(seen.comment).toContain(text)
-  expect(seen.comment).toContain('Large change: we could not confirm that the reviewer read all of it.')
+  expect(seen.comment).toContain('We could not confirm that all of it was read.')
 })
