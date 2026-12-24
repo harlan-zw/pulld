@@ -89,7 +89,7 @@ describe('fitting a pull request diff into the review limit', () => {
 })
 
 describe('capturing the diff of a pull request', () => {
-  const big = `${'  /pkg@1.0.0: { resolution: { integrity: sha512-xxxxxxxxxxxxxxxx } }\n'.repeat(4000)}`
+  const big = `${'  /pkg@1.0.0: { resolution: { integrity: sha512-xxxxxxxxxxxxxxxx } }\n'.repeat(8000)}`
 
   async function pullRequest(base: Record<string, string>, head: Record<string, string>, change?: (repo: string, git: (...args: string[]) => string) => Promise<void>) {
     const repo = await mkdtemp(join(tmpdir(), 'pulld-fit-diff-'))
@@ -186,7 +186,7 @@ describe('capturing the diff of a pull request', () => {
     expect(await mixed.sinceBase(['dist/**'])).toMatchObject({ _tag: 'Diff', builtFiles: ['dist/action.mjs'], diff: expect.not.stringContaining('CHANGED') })
   })
 
-  it('gives the reviewer a small change beside a 270 KB lockfile, and names the lockfile', async () => {
+  it('gives the reviewer a small change beside a 540 KB lockfile, and names the lockfile', async () => {
     const capture = await pullRequest({ 'pnpm-lock.yaml': 'lockfileVersion: 9\n' }, { 'pnpm-lock.yaml': big, 'src/app.ts': 'export const a = BUG\n' })
     const captured = await capture()
     expect(captured).toMatchObject({ truncated: true, omittedFiles: ['pnpm-lock.yaml'] })
@@ -194,7 +194,7 @@ describe('capturing the diff of a pull request', () => {
   })
 
   it('moves a file back when the repository ignores it, or marks it as generated on the base', async () => {
-    const large = `// ${'z'.repeat(150_000)}\n`
+    const large = `// ${'z'.repeat(300_000)}\n`
     const files = { 'api/schema.ts': large, 'src/z.ts': large }
     const marked = await pullRequest({ '.gitattributes': 'api/schema.ts linguist-generated\n' }, files)
     // A caller can cut the diff again, so it needs the marks too.
@@ -205,7 +205,7 @@ describe('capturing the diff of a pull request', () => {
   })
 
   it('does not trust a generated mark that the pull request adds', async () => {
-    const large = `// ${'z'.repeat(150_000)}\n`
+    const large = `// ${'z'.repeat(300_000)}\n`
     const capture = await pullRequest({}, { '.gitattributes': 'src/a.ts linguist-generated\n', 'src/a.ts': large, 'src/b.ts': large })
     expect((await capture())?.omittedFiles).toEqual(['src/b.ts'])
   })

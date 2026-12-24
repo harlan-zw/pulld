@@ -98,9 +98,9 @@ describe('what a comment remembers', () => {
   it('says which lines it read, and where the rest was read', () => {
     const newLines = { since: 'a'.repeat(40), fullAt: 'b'.repeat(40) }
     const text = renderReview({ ...report, newLines, checks: { state: 'passed' } }, '')
-    expect(text).toContain(`Read the new lines from [\`aaaaaaa\`](https://github.com/acme/app/commit/${newLines.since}) to [\`ccccccc\`]`)
-    expect(text).toContain(`The rest was read at [\`bbbbbbb\`](https://github.com/acme/app/commit/${newLines.fullAt}). Checks passed.`)
+    expect(text).toContain(`Reviewed the new lines from [\`aaaaaaa\`](https://github.com/acme/app/commit/${newLines.since}) to [\`ccccccc\`]`)
+    expect(text).toContain(`The rest was reviewed at [\`bbbbbbb\`](https://github.com/acme/app/commit/${newLines.fullAt}). Checks passed.`)
     expect(text).not.toContain('all 3 changed files')
-    expect(describeCoverage({ ...report, newLines, partial: { reason: 'Too large' } }, ' at x')).toContain('Read part of this change')
+    expect(describeCoverage({ ...report, newLines, partial: { reason: 'Too large' } }, 'x')).toContain('Reviewed x, but only a part of it.')
   })
 })

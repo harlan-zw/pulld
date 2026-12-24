@@ -269,3 +269,20 @@ it('gives Codex only our instructions and settings on an untrusted job', async (
   const trusted = (await run(driver, 'trusted')).start.args
   expect(trusted.filter(arg => switches.includes(arg) || arg === '--ignore-rules')).toEqual([])
 })
+
+it.each([
+  ['untrusted', undefined, true],
+  ['untrusted', '1', true],
+  ['trusted', undefined, true],
+  // These commands may use the network, so they need the proxy of the machine.
+  ['trusted', '1', false],
+] as const)('keeps secrets out of the commands that Codex runs on a job that is %s, with PULLD_OUTER_SANDBOX=%s', async (trustTier, outerSandbox, hidesProxy) => {
+  await install('codex', 'Fine.')
+  const driver = createCodexDriver({ binary: join(root, 'bin/codex'), env: { PATH: process.env.PATH, PULLD_OUTER_SANDBOX: outerSandbox } })
+  const setting = `shell_environment_policy.exclude=${JSON.stringify(['CODEX_API_KEY', 'OPENAI_API_KEY', ...(hidesProxy ? ['*_PROXY'] : [])])}`
+  const first = (await run(driver, trustTier)).start.args
+  expect(first[first.indexOf(setting) - 1]).toBe('-c')
+  const resumed = (await run({ ...driver, run: ctx => driver.resume(ctx, 'c', { round: 1, passed: false, outputTail: 'Failed.' }) }, trustTier)).start.args
+  expect(resumed.slice(0, 2)).toEqual(['exec', 'resume'])
+  expect(resumed[resumed.indexOf(setting) - 1]).toBe('-c')
+})

@@ -19,6 +19,8 @@ export interface ReviewFacts {
   linesOnly?: boolean
   /** Why the review itself has a gap. It is not an opinion about the change, so the text must never hide it. */
   gap?: string | undefined
+  /** Said about a large change, when nothing proves that the reviewer read all of it. */
+  unproven?: string | undefined
   /** The checks on this commit when the review ended. */
   checks?: ReportedChecks | undefined
 }
@@ -54,7 +56,10 @@ export function renderReviewComment(options: SafePublisherOptions, proposal: Rev
     ...(options.unreadFiles?.length ? { built: options.unreadFiles } : {}),
     ...(facts.linesOnly ? { linesOnly: true } : {}),
     ...(facts.checks ? { checks: facts.checks } : {}),
-    ...(gap ? { partial: { reason: gap, ...(partial?.omittedFiles ? { omittedFiles: partial.omittedFiles } : {}) } } : {}),
+    ...(gap
+      ? { partial: { reason: [gap, facts.unproven].filter(Boolean).join('. ').replace('..', '.'), ...(partial?.omittedFiles ? { omittedFiles: partial.omittedFiles } : {}) } }
+      : facts.unproven ? { partial: { reason: facts.unproven, isUnproven: true } } : {}),
+    ...(options.securityCheckSkipped ? { securityCheckSkipped: true } : {}),
     ...(lost.length > 0 ? { lostAnswer: lost } : {}),
     // Without the diff, only the paths can tell that a person must look.
     ...(diffText === undefined && riskFlag?.kind === 'delicate' ? { caution: describeCaution(riskFlag.reason) } : {}),

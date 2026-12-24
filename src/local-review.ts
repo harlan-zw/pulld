@@ -81,10 +81,11 @@ import { publishReviewComment, readReviewComment } from './pull-request-comment.
 import { collectPullThreads } from './pull-request-threads.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
+import { checkPatchReads, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
   canonicalReview,
   describePartialReview,
+  describeUnprovenRead,
   describeUnreadFiles,
   GITHUB_BODY_LIMIT,
   isListedFollowUpFinding,
@@ -99,7 +100,7 @@ import {
 } from './review-format.ts'
 import { PROVIDER_LABELS, reviewTimeLimit, trackReview } from './review-progress.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
-import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
+import { neutralizeGitHubMarkdown, proxyLogins, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
@@ -107,13 +108,13 @@ import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
 
-const MAX_DIFF_CHARS = 120_000
 const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 /** A change is read whole first, so that the files which do not fit can be chosen and named. */
 const MAX_CHANGE_CHARS = 32 * 1024 * 1024
 const MAX_PATCH_CHARS = 512 * 1024
+const TOO_LONG_TO_READ = 'The change is too long to read in full.'
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
 const MAX_CI_API_PAGES = 10
 const CI_API_PAGE_SIZE = 100
@@ -122,8 +123,6 @@ const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const DIFF_ONLY_REASON = 'Pulldemon read only the diff, not the whole files.'
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
-const TOO_LARGE = 'It was too large to read in full'
-const HOLDS_SECRETS = 'Files that can hold secrets were left out'
 
 export { isSensitiveCredentialPath } from './credential-path.ts'
 
@@ -329,6 +328,8 @@ export interface LocalReviewResult extends ReviewBranding {
   riskFlag?: ReviewRiskFlag
   /** Set when part of the answer could not be read. The verdict is never `ready` then. */
   partial?: PartialReview
+  /** The change needs a separate security check. It did not run, because the first turn found problems to fix. */
+  securityCheckSkipped?: true
   /** One sentence about work in this folder that no review saw. The report of a finished review has it too. */
   reading?: { leftOut?: string }
   summary: string
@@ -1590,16 +1591,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let diffText = ''
   let files: PullRequestFile[] = []
   let hasBinaryFiles = false
-  let changeDataIncompleteReason: string | undefined
-  let unread: ReviewReport['partial']
-  /** `cause` is for a person. `detail` is for the merge rules and the log. */
-  const markIncomplete = (cause: string, detail: string, omittedFiles?: readonly string[]) => {
-    changeDataIncompleteReason ??= detail
-    // A reason with the names of files says more than one without them.
-    const reason = unread?.omittedFiles || !omittedFiles ? unread?.reason ?? cause : cause
-    const left = [...new Set([...unread?.omittedFiles ?? [], ...omittedFiles ?? []])]
-    unread = { reason, ...(left.length > 0 ? { omittedFiles: left } : {}) }
-  }
+  /** What the reviewer does not get, and why. One plain sentence for each reason. */
+  const coverageGaps: string[] = []
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
@@ -1673,6 +1666,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   if (prNumber !== undefined) {
+    options.onProgress?.(`Reading pull request #${prNumber} from GitHub.`)
     if (!repository) {
       const detected = await detectOriginRepository(execFn, cwd)
       repository = detected?.repository
@@ -1760,8 +1754,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return err({ _tag: 'Permanent', message: `Failed to fetch pinned PR #${prNumber} diff: ${detail}` })
     }
 
-    if (isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS) || isOutputTruncated(compareDiffRes.value, MAX_CHANGE_CHARS))
-      markIncomplete(TOO_LARGE, `PR #${prNumber} diff or metadata output was truncated before review.`)
+    if (isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS))
+      coverageGaps.push('GitHub\'s list of changed files was too long to read in full.')
+    if (isOutputTruncated(compareDiffRes.value, MAX_CHANGE_CHARS))
+      coverageGaps.push(TOO_LONG_TO_READ)
 
     let compareObj: Record<string, unknown> | null = null
     if (!isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS)) {
@@ -1783,7 +1779,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       if (paged.rawFiles.length > rawFiles.length)
         rawFiles = paged.rawFiles
       if (!paged.complete)
-        markIncomplete('GitHub did not send every changed file', paged.reason ?? `PR #${prNumber} file list is incomplete.`)
+        coverageGaps.push(paged.reason ?? `PR #${prNumber} file list is incomplete.`)
     }
 
     files = mapGitHubPullRequestFiles(rawFiles)
@@ -1878,7 +1874,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     files = collected.value.files
     hasBinaryFiles = collected.value.hasBinaryFiles
     if (collected.value.truncated)
-      markIncomplete(TOO_LARGE, 'Local git diff output was truncated before review.')
+      coverageGaps.push(TOO_LONG_TO_READ)
 
     // If committed branch diff is empty, inspect unstaged + staged working tree diff against HEAD.
     if (diffText.trim().length === 0 && !isExplicitRange) {
@@ -1891,7 +1887,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         files = wtCollected.value.files
         hasBinaryFiles = wtCollected.value.hasBinaryFiles
         if (wtCollected.value.truncated)
-          markIncomplete(TOO_LARGE, 'Working tree git diff output was truncated before review.')
+          coverageGaps.push(TOO_LONG_TO_READ)
         if (headSha && COMMIT_SHA_40_PATTERN.test(headSha))
           baseSha = headSha
         targetLabel = 'working tree'
@@ -1993,6 +1989,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
     ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
     ...(profile.licenseKey ? [profile.licenseKey] : []),
+    ...proxyLogins(env),
   ]
 
   // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
@@ -2016,10 +2013,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
   }
-  if (credentialTouchedPaths.size > 0) {
-    const omittedList = [...credentialTouchedPaths]
-    markIncomplete(HOLDS_SECRETS, `Credential filtering omitted ${omittedList.length} changed ${omittedList.length === 1 ? 'file' : 'files'} from review (${omittedList.slice(0, 3).join(', ')}).`, omittedList)
-  }
+  const secretFilesLine = describeUnreadFiles([...credentialTouchedPaths], 'may hold a secret')
+  if (secretFilesLine)
+    coverageGaps.push(secretFilesLine)
 
   const wholeDiffText = unstrippedCredentialDetected && sanitizedDiff.trim().length > 0
     ? '# Diff omitted because credential hunk filtering could not isolate all changed credential files.\n'
@@ -2063,9 +2059,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ? describePartialReview({ reason: 'The diff does not contain every changed file', omittedFiles })
       : undefined
   if (leftOutLine)
-    markIncomplete(reviewDiff.truncated || isCut ? `The change is over ${MAX_PATCH_CHARS / 1024} KB` : 'The diff does not contain every changed file', leftOutLine, omittedFiles)
-  if (safeDiffText.length > MAX_DIFF_CHARS)
-    markIncomplete(TOO_LARGE, `Diff exceeds the ${MAX_DIFF_CHARS}-character review limit.`)
+    coverageGaps.push(leftOutLine)
 
   const effectiveClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
     ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
@@ -2126,6 +2120,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
+    onProgress: options.onProgress,
   })
   if (selection._tag === 'Err')
     return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
@@ -2243,12 +2238,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         const refused = builtSnapshot._tag === 'Ok' && await isArchiveRefused(trackedTempRoot, builtSnapshot.value.archive)
         if (builtSnapshot._tag === 'Ok' && !refused) {
           const touchedSet = new Set(touchedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
-          const strippedChangedCreds = builtSnapshot.value.strippedFiles.filter(
-            p => touchedSet.has(p) && isSensitiveCredentialPath(p),
-          )
-          if (strippedChangedCreds.length > 0) {
-            markIncomplete(HOLDS_SECRETS, `Credential filtering omitted ${strippedChangedCreds.length} changed ${strippedChangedCreds.length === 1 ? 'file' : 'files'} from review (${strippedChangedCreds.slice(0, 3).join(', ')}).`, strippedChangedCreds)
-          }
+          const strippedSecrets = describeUnreadFiles(builtSnapshot.value.strippedFiles.filter(path =>
+            touchedSet.has(path) && isSensitiveCredentialPath(path) && !credentialTouchedPaths.has(path)), 'may hold a secret')
+          if (strippedSecrets)
+            coverageGaps.push(strippedSecrets)
           strippedEntries = builtSnapshot.value.strippedFiles.length
           snapshotArchive = builtSnapshot.value.archive
           context = workspaceCommit || !isLocalBranchReview ? 'commit' : 'working_tree'
@@ -2349,15 +2342,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const provider = PROVIDER_LABELS[selectedDriver.id]
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
-    const renewLogin = async (): Promise<void> => {
-      const slow = setTimeout(() => options.onProgress?.('Renewing your Claude login. This can take up to a minute.'), 2000)
-      await renewClaudeLogin({ env, signal: effectiveSignal })
-      clearTimeout(slow)
-    }
+    const renewLogin = (): Promise<void> => renewClaudeLogin({ env, signal: effectiveSignal, onProgress: options.onProgress })
+    // The question for the login renewed it just before the first turn.
+    let isRenewed = round === 1
     const attempt = async (): Promise<Result<ReviewTurn>> => {
       // A stop during a renewal would sign the person out, so do it before the review and not inside it.
-      if (renewsLogin)
+      if (renewsLogin && !isRenewed)
         await renewLogin()
+      isRenewed = false
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
@@ -2418,6 +2410,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassIncompleteReason: string | undefined
   /** What a reviewer said about earlier problems. Missing when nobody answered, which is not the same as "cannot tell". */
   let answers: { priorChecks: PriorCheck[], threadChecks: ThreadCheck[] } | undefined
+  let securityCheckSkipped = false
+  let firstReads: readonly string[] | undefined
 
   try {
     const turnResult = await runPass(jobSpec, 1)
@@ -2444,16 +2438,21 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return turnResult
     }
     scrubbedProposal = readReview(turnResult.value.review)
+    firstReads = turnResult.value.patchReads
     usage = turnResult.value.usage
-    if (!hasBlockingReviewOutcome([scrubbedProposal])) {
-      securityPassDecision = shouldRunDedicatedSecurityPass({
-        reviewers: repoConfig.policy.reviewers,
-        files,
-        floor,
-        isAutoMergeCandidate: false,
-        ...(isFork ? { isExternalFork: true } : {}),
-        ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
-      })
+    const securityCheck = shouldRunDedicatedSecurityPass({
+      reviewers: repoConfig.policy.reviewers,
+      files,
+      floor,
+      isAutoMergeCandidate: false,
+      ...(isFork ? { isExternalFork: true } : {}),
+      ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
+    })
+    if (hasBlockingReviewOutcome([scrubbedProposal])) {
+      securityCheckSkipped = securityCheck._tag === 'Run'
+    }
+    else {
+      securityPassDecision = securityCheck
       if (securityPassDecision._tag === 'Run') {
         // A first turn that ended too early is partial already. A second one would meet the same limit.
         const endedEarly = unreadReasons.some(isEarlyEnd)
@@ -2482,7 +2481,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const found = sanitizeFindings(scrubbedProposal.findings ?? [])
     const questions = { prNumber: driverPrNumber, own: toCheck.length > 0, others: Boolean(others?.threads.length), found: found.length > 0 }
     // "Gone" needs the whole files and a whole review, so do not pay for a question that nobody can answer.
-    if (ownReview && (questions.own || questions.others) && !unread && unreadReasons.length === 0 && context !== 'diff_only' && !signal?.aborted
+    if (ownReview && (questions.own || questions.others) && coverageGaps.length === 0 && unreadReasons.length === 0 && context !== 'diff_only' && !signal?.aborted
       && !securityPassIncompleteReason && securityPassResult?._tag !== 'Err') {
       const model = effectiveModel ?? PROVIDER_TIER_MODELS[selectedDriver.id].standard
       const earlierCheck = await runPass(
@@ -2524,6 +2523,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   // A person who stopped the review does not want its comment.
   if (signal?.aborted)
     return stopped
+
+  let unprovenRead: string | undefined
+  if (safeDiffText.length > LARGE_DIFF_CHARS) {
+    const read = checkPatchReads(safeDiffText, firstReads)
+    const securityRead = securityPassResult?._tag === 'Ok' ? checkPatchReads(safeDiffText, securityPassResult.value.patchReads) : undefined
+    if (!read.isWhole)
+      unprovenRead = describeUnprovenRead('reviewer', read.unreadFiles)
+    else if (securityRead?.isWhole === false)
+      unprovenRead = describeUnprovenRead('security check', securityRead.unreadFiles)
+    if (unprovenRead)
+      coverageGaps.push(unprovenRead)
+  }
+  const changeDataIncompleteReason = coverageGaps.length > 0 ? coverageGaps.join(' ') : undefined
 
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
@@ -2567,7 +2579,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       // A question without an answer is not a yes. Without a question, nobody looked.
       checks: toCheck.length > 0 ? answers?.priorChecks : undefined,
       ...(headSha ? { headSha } : {}),
-      partial: Boolean(partial ?? unread) || Boolean(securityPassIncompleteReason),
+      // The reviewer names the lines that stop a fault, so an answer counts also when nothing proves that it read all of a large change.
+      partial: Boolean(partial) || Boolean(securityPassIncompleteReason) || coverageGaps.some(gap => gap !== unprovenRead),
       unread: [...reviewDiff.skippedFiles, ...omittedFiles],
     })
     return {
@@ -2778,7 +2791,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     else if (changeDataIncompleteReason) {
       riskFlag = {
         kind: 'review',
-        label: 'incomplete diff',
+        label: changeDataIncompleteReason === unprovenRead ? 'not read in full' : 'incomplete diff',
         reason: changeDataIncompleteReason,
       }
     }
@@ -2882,21 +2895,23 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ],
   })
   // The line about a missing part of the answer names a security check that ended early.
-  unread ??= securityPassIncompleteReason && !partial
-    ? { reason: 'The security check did not run' }
-    : enforceIncompleteReason ? { reason: 'The reviewer left out an answer that this repository requires' } : undefined
+  const gap = changeDataIncompleteReason
+    ?? (securityPassIncompleteReason && !partial ? 'The security check did not run' : undefined)
+    ?? (enforceIncompleteReason ? 'The reviewer left out an answer that this repository requires' : undefined)
+  const unread: ReviewReport['partial'] = gap === undefined ? undefined : { reason: gap, ...(gap === unprovenRead ? { isUnproven: true } : {}) }
   const agent = agentName(selectedDriver.id, effectiveModel)
   const branding = reviewBranding(resolvedLicense)
   const label = renderReviewLabel({ ...(agent ? { agent } : {}), brand: labelBrand(branding), footer: labelFooter(branding) })
   const incomplete: PartialReview | undefined = partial ?? unread
+  const isCutShort = partial !== undefined || (unread !== undefined && !unread.isUnproven)
   /** `comment` is what our comment says now. Another run may have changed it since this review began. */
   const compose = (comment: string | undefined) => {
     const settled = settle(comment)
     // A review that did not cover everything does not clear what blocked before.
-    const previous = incomplete && comment !== undefined ? readFinishedReview(comment) : undefined
+    const previous = isCutShort && comment !== undefined ? readFinishedReview(comment) : undefined
     const notCleared = verdict === 'review' && blocksMerge(previous)
     const followed = others
-      ? settleThreads(answers ? others : { ...others, threads: [] }, answers?.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: incomplete !== undefined })
+      ? settleThreads(answers ? others : { ...others, threads: [] }, answers?.threadChecks, { known: goneBefore, ...(headSha ? { headSha } : {}), partial: isCutShort })
           .map(problem => ({ ...problem, problem: neutralizeGitHubMarkdown(redactSecrets(problem.problem, { privateDetails }), { mode: 'pr-body' }) }))
       : undefined
     const report = buildReviewReport({
@@ -2912,6 +2927,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(partial ? { lostAnswer: [...new Set(unreadReasons)] } : {}),
       ...(leftOut ? { leftOut } : {}),
       ...(notCleared ? { notCleared } : {}),
+      ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
       ...(context === 'diff_only' ? { linesOnly: true } : {}),
       ...(checks ? { checks } : {}),
       ...(safePrTitle ? { title: safePrTitle } : {}),
@@ -3008,6 +3024,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     noTest: floor.testFiles === 0 && floor.prodFiles > 0,
     ...(riskFlag ? { riskFlag } : {}),
     ...(partial ? { partial } : {}),
+    ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),

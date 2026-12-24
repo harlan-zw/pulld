@@ -52,9 +52,29 @@ pulldemon service install
 pulldemon status
 ```
 
+If npm says `EACCES`, run these instead:
+
+```bash
+npm install --global --prefix ~/.local pulldemon
+~/.local/bin/pulldemon service install
+```
+
 Check that the daemon connects to the relay and your provider is ready.
 The service uses `systemd --user` on Linux.
 Keep this machine and your provider online for automatic reviews.
+
+### If you set up the service earlier
+
+An older service can start a copy from npx or from a project. Check yours:
+
+```bash
+npx pulldemon@latest doctor
+```
+
+If `doctor` names the background service, run the commands that it prints. They keep your settings in `~/.config/pulld`.
+
+- A service from npx keeps running, until npm cleans its cache.
+- A service from a project stops at its next start.
 
 ## 3. Preview and apply the workflow
 
@@ -153,20 +173,14 @@ Use `@your-app configuration` for repository settings. On an issue, `@your-app s
 
 ## Update your service copy
 
-The service keeps its copy until you update it.
+The service keeps its copy until you update it. Run both commands for each update:
 
 ```bash
 npm install --global pulldemon@latest
-pulldemon service restart
-```
-
-If you set up the service with `npx` or pnpm, it does not start the new copy. After every update of the package, run this command. It also restarts the service:
-
-```bash
 pulldemon service install --force
 ```
 
-Add the options that you used the first time, such as `--with-catchup`.
+The second command writes a new service file and restarts the service. Add the options that you used the first time, such as `--with-catchup`.
 
 For the first day after a release, pnpm 11 and newer can install an older version. To get the new one at once, name it: `pnpm add --global pulldemon@0.29.0`.
 

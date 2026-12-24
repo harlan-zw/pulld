@@ -6,6 +6,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { requestControl } from './control.ts'
 import { loadE2eeKeyPair, resolveDefaultE2eeKeyPath } from './crypto.ts'
+import { describeOwnCommands } from './installed-copy.ts'
+import { resolveDefaultPulldBin } from './service.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export const DEFAULT_LOCAL_UI_PORT = 4319
@@ -78,7 +80,14 @@ export interface LocalUiServerHandle {
   readonly emitEvent: (event: string, payload: JsonValue) => void
   readonly close: () => Promise<void>
 }
-export interface ControlSocketUiBackendOptions { socketPath?: string, env?: NodeJS.ProcessEnv, e2eeKeyPath?: string, timeoutMs?: number }
+export interface ControlSocketUiBackendOptions {
+  socketPath?: string
+  env?: NodeJS.ProcessEnv
+  e2eeKeyPath?: string
+  timeoutMs?: number
+  /** Our own file, to name a command that works. */
+  program?: string
+}
 
 export function escapeHtml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
@@ -423,7 +432,7 @@ function rProv(s){
 }
 function rKey(s){
   if(s&&s.publicKey){pk.className='kb';pk.textContent=s.publicKey;bck.hidden=false}
-  else{pk.className='em';pk.textContent='No E2EE key found. Run pulld login to generate one.';bck.hidden=true}
+  else{pk.className='em';pk.textContent='No E2EE key found. Run npx pulldemon login to generate one.';bck.hidden=true}
 }
 bck.addEventListener('click',function(){var k=st.s&&st.s.publicKey;if(k&&navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(k).then(function(){bck.textContent='Copied';setTimeout(function(){bck.textContent='Copy key'},1500)}).catch(function(){})});
 function fJobs(l,f){return f==='review'||f==='patch'?l.filter(function(j){return String(j.lane).toLowerCase()===f}):f==='running'?l.filter(function(j){return String(j.status).toLowerCase()==='running'}):l}
@@ -463,7 +472,7 @@ function openDr(j,t){st.sj=j.jobId;st.lf=t||document.activeElement;fillDr(j);bk.
 function closeDr(){if(!dr.classList.contains('open'))return;st.sj=null;bk.classList.remove('open');dr.classList.remove('open');dr.setAttribute('aria-hidden','true');if(st.lf&&st.lf.focus)st.lf.focus()}
 bcd.addEventListener('click',closeDr);bk.addEventListener('click',closeDr);
 document.addEventListener('keydown',function(ev){if(ev.key==='Escape')closeDr();else if((ev.key==='r'||ev.key==='R')&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&!/INPUT|TEXTAREA|SELECT/.test((ev.target&&ev.target.tagName)||''))refresh()});
-function render(s){st.s=s;st.at=Date.now();rHead(s);setBn(!s||!s.online?((s&&s.message)||'Daemon not running. Run pulld start or pulld service install.'):'',false);rLanes(s);rProv(s);rKey(s);rJobs(s);tick()}
+function render(s){st.s=s;st.at=Date.now();rHead(s);setBn(!s||!s.online?((s&&s.message)||'Daemon not running.'):'',false);rLanes(s);rProv(s);rKey(s);rJobs(s);tick()}
 function tick(){
   lr.textContent=st.at?('Updated '+fAgo(st.at)):'';var now=Date.now();
   document.querySelectorAll('[data-cd]').forEach(function(n){var u=Number(n.getAttribute('data-cd'));if(u>now)n.textContent='Cooldown '+fDur(u-now);else{n.textContent='Ready';n.className='ps ok';n.removeAttribute('data-cd')}});
@@ -519,6 +528,8 @@ export function createControlSocketUiBackend(options: ControlSocketUiBackendOpti
   const socketPath = options.socketPath?.trim() || resolveDefaultControlSocketPath(env)
   const e2eeKeyPath = options.e2eeKeyPath?.trim() || resolveDefaultE2eeKeyPath(env)
   const timeoutMs = options.timeoutMs ?? 5000
+  const own = describeOwnCommands(options.program ?? resolveDefaultPulldBin(), env)
+  const notRunning = `Daemon not running. Run \`${own.pulldemon} start\`. To keep it in the background, run ${own.installService().map(line => `\`${line}\``).join(', then ')}.`
   const readPubKey = async (): Promise<string | undefined> => {
     const loaded = await loadE2eeKeyPair(e2eeKeyPath)
     return loaded._tag === 'Ok' && loaded.value ? loaded.value.publicKey : undefined
@@ -530,7 +541,7 @@ export function createControlSocketUiBackend(options: ControlSocketUiBackendOpti
       const publicKey = await readPubKey()
       return {
         online: false,
-        message: res === null ? 'Daemon not running. Run `pulld start` or `pulld service install`.' : res.error.message,
+        message: res === null ? notRunning : res.error.message,
         ...(publicKey !== undefined ? { publicKey } : {}),
       }
     }
@@ -546,7 +557,7 @@ export function createControlSocketUiBackend(options: ControlSocketUiBackendOpti
   const runAction = async (command: 'pause' | 'resume', lane: LocalUiLane): Promise<Result<LocalUiStatusSnapshot, TaskFailure>> => {
     const res = await requestControl({ path: socketPath, command, args: { lane }, timeoutMs })
     if (res === null)
-      return err({ _tag: 'Transient', message: 'Daemon not running. Run `pulld start` or `pulld service install`.' })
+      return err({ _tag: 'Transient', message: notRunning })
     return res._tag === 'Err' ? res : ok(await getStatus())
   }
 

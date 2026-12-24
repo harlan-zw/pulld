@@ -47,7 +47,7 @@ it.each<[string, Partial<Scenario>]>([
 it('posts the finished first pass as partial and ends grey when only the security pass reaches the limit', async () => {
   const seen = await reviewAtLimit({ jobs: [reviewed([]), limit()], policy: TWO_PASSES })
   expect(seen).toMatchObject({ check: 'neutral', jobFails: false, labels: ['pulld:needs-review'] })
-  expect(seen.comment).toMatch(/Read part of this change at \S+\. The security check did not finish\. The plan that runs reviews here reached its limit\./)
+  expect(seen.comment).toMatch(/Reviewed \S+, but only a part of it\. The security check did not finish\. The plan that runs reviews here reached its limit\./)
   expect(seen.comment).toContain('This review will not block your merge.')
   expect(resultOf(seen.comment).result).not.toBe('ready')
 })

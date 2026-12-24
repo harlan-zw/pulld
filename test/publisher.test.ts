@@ -1040,12 +1040,13 @@ describe('createSafeOutputsPublisher', () => {
           scope: 'change',
         },
       ],
+      priorChecks: [{ id: fpAction, answer: 'still there', line: 305 }],
     })
     expect(second._tag).toBe('Ok')
     if (second._tag === 'Ok')
       expect(second.value).toMatchObject({ type: 'post_review', id: 9100, updated: true })
 
-    expect(store.trustedOverview?.body).toContain('Not checked on this commit: Out-of-diff issue still shown in overview.')
+    expect(store.trustedOverview?.body).toContain('Out-of-diff issue still shown in overview')
     expect(store.trustedOverview?.body).not.toMatch(/\bfixed\b/i)
     expect(store.trustedOverview?.body).not.toContain('~~ fixed')
 
@@ -1536,7 +1537,7 @@ describe('createSafeOutputsPublisher', () => {
       body: '',
       comments: [],
       findings: [],
-      priorChecks: [{ id: fixedFp, answer: 'gone' }],
+      priorChecks: [{ id: fixedFp, answer: 'gone' }, { id: alreadyMarkedFp, answer: 'gone' }],
     })
 
     expect(res._tag).toBe('Ok')
@@ -1596,7 +1597,7 @@ describe('createSafeOutputsPublisher', () => {
       body: '',
       comments: [],
       findings: [],
-      priorChecks: [{ id: fixedFp, answer: 'gone' }],
+      priorChecks: [{ id: fixedFp, answer: 'gone' }, { id: alreadyMarkedFp, answer: 'gone' }],
     })
     expect(fallbackRes._tag).toBe('Ok')
     if (fallbackRes._tag === 'Ok')

@@ -2,4 +2,4 @@ Please read .github/workflows/release.yml:77 yourself. No problems found.
 
 It publishes from CI.
 
-Read all 3 changed files in pull request #267 at 300dad5. Tests not run.
+Reviewed pull request #267 at 300dad5: all 3 changed files. Tests not run.

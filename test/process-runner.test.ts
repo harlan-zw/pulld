@@ -118,7 +118,7 @@ describe('process-runner', () => {
       expect(res.value).toEqual({ yaml: { current: '2.8.0', latest: '2.9.1' } })
 
     expect(captured).toHaveLength(1)
-    expect(captured[0]?.command).toBe('bwrap')
+    expect(captured[0]?.command).toMatch(/(?:^|\/)bwrap$/)
     expect(captured[0]?.args).toContain('--ro-bind')
     expect(captured[0]?.args).toContain('pnpm')
     expect(captured[0]?.args).toContain('outdated')
@@ -134,7 +134,7 @@ describe('process-runner', () => {
     // Narrow bwrap mounts NEVER bind '/' or host $HOME
     const hostHome = resolve(homedir())
     const narrowed = buildReadOnlyBwrapCommand('node', ['-v'], '/tmp/workspace', true, ['/tmp/pinned-script', hostHome, '/'])
-    expect(narrowed.command).toBe('bwrap')
+    expect(narrowed.command).toMatch(/(?:^|\/)bwrap$/)
     for (let i = 0; i < narrowed.args.length; i++) {
       if (narrowed.args[i] === '--ro-bind') {
         expect(narrowed.args[i + 1]).not.toBe('/')

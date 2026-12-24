@@ -79,6 +79,8 @@ export interface DriverTurnResult {
   proposals: SafeOutputProposal[]
   finalText: string
   usage?: Usage
+  /** What the reviewer got each time that it opened the patch, with line numbers. Missing when the agent does not show that. */
+  patchReads?: readonly string[]
 }
 
 export interface PriorVerifyFailure {

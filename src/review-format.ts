@@ -162,10 +162,18 @@ export const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. Th
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
-  const files = [...new Set(partial.omittedFiles ?? [])].map(file => `\`${cleanLine(file).replaceAll('`', '')}\``)
-  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
-  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
-  return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+  const files = [...new Set(partial.omittedFiles ?? [])]
+  return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listFiles(files)}.` : ''}`
+}
+
+function listFiles(files: readonly string[]): string {
+  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).map(file => `\`${cleanLine(file).replaceAll('`', '')}\``).join(', ')
+  return files.length > MAX_LISTED_OMITTED_FILES ? `${listed} and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : listed
+}
+
+/** Says that nothing proves a full look at a large change. `files` are the ones with a line that we did not see. */
+export function describeUnprovenRead(reader: 'reviewer' | 'security check', files: readonly string[]): string {
+  return `Large change: we could not confirm that the ${reader} read all of it.${files.length > 0 ? ` Not read in full: ${listFiles(files)}.` : ''}`
 }
 
 const MAX_LISTED_UNREAD_PARTS = 10
@@ -191,12 +199,15 @@ const UNREAD_FILE_LABEL = 'file not read'
 export const UNCHECKED_PROBLEM_LABEL = 'earlier problem not checked'
 
 /** Names files that a rule left out, in one line. */
-export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository'): string | undefined {
+export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository' | 'may hold a secret'): string | undefined {
   if (files.length === 0)
     return undefined
-  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).map(file => `\`${cleanLine(file).replaceAll('`', '')}\``).join(', ')
-  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
-  return `Not read: ${listed}${more} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`
+  return `Not read: ${listFiles(files)} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`
+}
+
+/** The security check reads a change that has no known problem left. A person must know that it still has to run. */
+export function describeSkippedSecurityCheck(verdict: string): string {
+  return `The separate security check did not run.${verdict === 'blocked' ? ' It runs when these problems are fixed.' : ''}`
 }
 
 /** A review that missed a file always asks for a person, so no renderer can call it Ready. */
@@ -280,7 +291,7 @@ export interface RepairLineageState {
   priorBlockingFingerprints: string[]
 }
 
-type IdentifiedFinding = ReviewFindingProposal & { id?: string }
+type IdentifiedFinding = ReviewFindingProposal & { id?: string } & Pick<StoredProblem, 'threads' | 'unsure'>
 
 export interface CanonicalReviewInput extends ReviewBranding {
   reviewContext?: string[]
@@ -330,6 +341,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
@@ -358,6 +371,8 @@ export interface LegacyReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
 }
 
 export interface InlineFindingRenderOptions {
@@ -960,7 +975,8 @@ export function labelBrand(options: ReviewBranding): string {
   const brand = options.reviewBrand && isReviewBrand(options.reviewBrand) ? options.reviewBrand : undefined
   if (options.hideBranding && !brand)
     return ''
-  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14"').replaceAll(/<\/?strong>/g, '')
+  // A space in the link would show its underline beside the mark.
+  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14" hspace="3"').replace('> <strong>', '>').replace('</strong>', '')
 }
 
 /** What to call the program in a sentence. Nothing means our own name, which a paid key can hide. */
@@ -1531,6 +1547,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
                 ),
               )
 
+  // The mark of a partly read review is about the review, not about the code.
+  const problems = [...[...blocking, ...listedFollowUps].filter(finding => !isPartialReview([finding])).map(storedProblem), ...(input.closedProblems ?? [])]
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...reviewedCommitMarkers(input),
@@ -1545,8 +1563,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
-      // The mark of a partly read review is about the review, not about the code.
-      problems: [...[...blocking, ...listedFollowUps].filter(finding => !isPartialReview([finding])).map(storedProblem), ...(input.closedProblems ?? [])],
+      problems,
       ...(input.followed?.length ? { followed: [...input.followed] } : {}),
       ...input.memory,
       ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}),
@@ -1554,7 +1571,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     }),
   ]
 
-  const previousLines = earlierLines(input)
+  const previousLines = earlierLines(input, problems)
 
   const commitRef = commitLink(input.repository, input.headSha)
   const place = commitRef ? ` in ${commitRef}` : ''
@@ -1593,6 +1610,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
     ...(input.notRead ? [input.notRead, ''] : []),
+    ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(verdict), ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1651,8 +1669,11 @@ function unclearedReview(partial: PartialReview | undefined, result: ReviewResul
   return partial?.previousReview && !blocksMerge({ result, problems: [] }) ? { previous: partial.previousReview } : {}
 }
 
+/** Shown once, however many problems there are. */
+export const MIXED_UP_LINE = 'We cannot tell if this is repaired. It can be one problem that moved, or two. Both stay open until both are gone.'
+
 /** One line for each problem of an earlier review, and what nobody can check any more. */
-function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<LegacyReviewInput, 'closedProblems' | 'headSha' | 'lostBlockers'>): string[] {
+function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<LegacyReviewInput, 'closedProblems' | 'headSha' | 'lostBlockers'>, stored: readonly StoredProblem[] = closedProblems): string[] {
   // A problem that was fixed on an earlier commit has had its line already.
   const shown = closedProblems.filter(problem => problem.state !== 'fixed' || problem.commit === headSha)
   const lines = shown.slice(0, MAX_CLOSED_LINES).map(problem => `- ${CLOSED_LABELS[problem.state]} · ${cleanFindingSummary(problem.summary)}`)
@@ -1660,6 +1681,7 @@ function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<Legac
     lines.push(`- ${shown.length - MAX_CLOSED_LINES} more from earlier reviews`)
   return [
     ...(lines.length > 0 ? [...lines, ''] : []),
+    ...(stored.some(problem => problem.unsure) ? [MIXED_UP_LINE, ''] : []),
     ...(lostBlockers ? [describeLostBlockers(lostBlockers), ''] : []),
   ]
 }
@@ -1678,6 +1700,9 @@ export function storedProblem(finding: IdentifiedFinding): StoredProblem {
     ...(why ? { why } : {}),
     ...(fix ? { fix } : {}),
     state: 'open',
+    exact: true,
+    ...(finding.unsure ? { unsure: true } : {}),
+    ...(finding.threads?.length ? { threads: finding.threads } : {}),
   }
 }
 
@@ -1728,7 +1753,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : [])]
+  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : []), ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(input.event === 'REQUEST_CHANGES' ? 'blocked' : 'review'), ''] : [])]
   const headerLines = [...markers, status, '', ...earlierLines(input), ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0

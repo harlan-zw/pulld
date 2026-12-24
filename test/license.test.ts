@@ -237,7 +237,7 @@ describe('review summary attribution footer', () => {
     for (const status of [undefined, { result: 'waiting' as const, state: 'waiting' as const }]) {
       const body = renderWorkingStatusComment({ prNumber: 12, headSha: 'b'.repeat(40), ...(status ? { status } : {}) })
       expect(body.match(/href="https:\/\/pulld\.dev"/g)).toHaveLength(1)
-      expect(body.split('\n').at(-1)).toMatch(/^<sub>Automated review by .*mark-color\.svg.* Pulldemon<\/a><\/sub>$/)
+      expect(body.split('\n').at(-1)).toMatch(/^<sub>Automated review by .*mark-color\.svg.*>Pulldemon<\/a><\/sub>$/)
     }
     const reviews = [
       renderCanonicalReviewComment({ prNumber: 12, findings: [] }),
@@ -367,35 +367,26 @@ describe('review summary attribution footer', () => {
         return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
       }
 
-      const res = await publishWebhookJobOutputs({
-        record: {
-          jobId: 'job_wh_lic_1',
-          ruleFiles: ['AGENTS.md', 'COPY.md'],
-          changedFiles: [{ path: 'docs/api.md', previousFilename: 'src/api.ts', additions: 0, deletions: 0, status: 'renamed' }],
-          repo: 'acme/repo',
-          prNumber: 12,
-          headSha,
-          baseRef: 'main',
-          baseSha,
-          ...(opts.trustedPolicyYaml !== undefined ? { trustedPolicyYaml: opts.trustedPolicyYaml } : {}),
-          isFork: false,
-          allowedOutputs: ['post_review', 'comment'],
-        },
-        proposals: [{
-          type: 'post_review',
-          prNumber: 12,
-          event: 'COMMENT',
-          body: 'Looks good.',
-          comments: [],
-          findings: [],
-        }],
-        status: 'succeeded',
-        appAuth,
-        autoMergePaused: false,
-        ...(opts.licenseKey !== undefined ? { licenseKey: opts.licenseKey } : {}),
-        ...(opts.licensePublicKeyPem !== undefined ? { licensePublicKeyPem: opts.licensePublicKeyPem } : {}),
-        fetch: mockFetch,
-      })
+      const res = await publishWebhookJobOutputs({ checksEarlier: true, record: {
+        jobId: 'job_wh_lic_1',
+        ruleFiles: ['AGENTS.md', 'COPY.md'],
+        changedFiles: [{ path: 'docs/api.md', previousFilename: 'src/api.ts', additions: 0, deletions: 0, status: 'renamed' }],
+        repo: 'acme/repo',
+        prNumber: 12,
+        headSha,
+        baseRef: 'main',
+        baseSha,
+        ...(opts.trustedPolicyYaml !== undefined ? { trustedPolicyYaml: opts.trustedPolicyYaml } : {}),
+        isFork: false,
+        allowedOutputs: ['post_review', 'comment'],
+      }, proposals: [{
+        type: 'post_review',
+        prNumber: 12,
+        event: 'COMMENT',
+        body: 'Looks good.',
+        comments: [],
+        findings: [],
+      }], status: 'succeeded', appAuth, autoMergePaused: false, ...(opts.licenseKey !== undefined ? { licenseKey: opts.licenseKey } : {}), ...(opts.licensePublicKeyPem !== undefined ? { licensePublicKeyPem: opts.licensePublicKeyPem } : {}), fetch: mockFetch })
       expect(res._tag).toBe('Ok')
       return postedComments.join('\n')
     }
@@ -412,7 +403,7 @@ describe('review summary attribution footer', () => {
     expect(custom._tag).toBe('Ok')
     if (custom._tag === 'Ok') {
       const summary = await runPlane1Publish({ licenseKey: custom.value, licensePublicKeyPem: keys.publicKeyPem })
-      expect(summary).toContain('> Acme &amp; Co</a>')
+      expect(summary).toContain('>Acme &amp; Co</a>')
       expect(summary).not.toContain('pulld.dev')
     }
 

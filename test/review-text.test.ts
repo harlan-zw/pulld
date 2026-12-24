@@ -33,7 +33,8 @@ describe('the review comment', () => {
   it('never says that a problem is fixed without a check', () => {
     for (const [name, text] of Object.entries(commentStates)) {
       if (!name.startsWith('fixed'))
-        expect(text).not.toMatch(/\bfixed\b/i)
+        // This one is about the future.
+        expect(text.replace('It runs when these problems are fixed.', '')).not.toMatch(/\bfixed\b/i)
     }
   })
 
@@ -74,11 +75,11 @@ describe('the review comment', () => {
   })
 
   it('says what ran in two words, and claims a pass only when it read one', () => {
-    expect(describeCoverage(empty, ' at x')).toBe('Read all 3 changed files at x. Tests not run.')
-    expect(describeCoverage({ ...empty, checks: { state: 'passed' } }, ' at x')).toBe('Read all 3 changed files at x. Checks passed.')
-    expect(describeCoverage({ ...empty, checks: { state: 'failed' } }, ' at x')).toBe('Read all 3 changed files at x.')
-    expect(describeCoverage({ ...empty, linesOnly: true }, ' at x')).toBe('Read only the changed lines of 3 files at x. Tests not run.')
-    expect(describeCoverage({ ...empty, files: 1 })).toBe('Read your uncommitted changes. Tests not run.')
+    expect(describeCoverage(empty, 'x')).toBe('Reviewed x: all 3 changed files. Tests not run.')
+    expect(describeCoverage({ ...empty, checks: { state: 'passed' } }, 'x')).toBe('Reviewed x: all 3 changed files. Checks passed.')
+    expect(describeCoverage({ ...empty, checks: { state: 'failed' } }, 'x')).toBe('Reviewed x: all 3 changed files.')
+    expect(describeCoverage({ ...empty, linesOnly: true }, 'x')).toBe('Reviewed x: only the changed lines of 3 files. Tests not run.')
+    expect(describeCoverage({ problems: [], possible: [], notes: [], files: 1 }, 'your uncommitted changes')).toBe('Reviewed your uncommitted changes. Tests not run.')
   })
 
   it('gives our own check a title that stays true, without marks or a score', () => {

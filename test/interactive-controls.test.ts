@@ -149,7 +149,7 @@ describe('renderWorkingStatusComment', () => {
       '',
       `Reading the change at [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}). This comment updates when the review ends.`,
       '',
-      `<sub>Automated review by <a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="14" height="14" alt="" align="absmiddle"> Pulldemon</a> · [logs](${runUrl})</sub>`,
+      `<sub>Automated review by <a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="14" height="14" hspace="3" alt="" align="absmiddle">Pulldemon</a> · [logs](${runUrl})</sub>`,
     ].join('\n'))
     expect(readReviewResult(rendered)).toEqual({ result: 'reviewing', problems: [], runUrl })
     expect(extractReviewedSha(rendered)).toBeUndefined()

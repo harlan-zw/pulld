@@ -3429,7 +3429,7 @@ describe('incomplete required security pass fails closed', () => {
     else {
       expect(finalStatusComment).toContain('🟡 **Please check 1 earlier problem. This review did not read everything.**')
       expect(finalStatusComment).toContain('Not checked on this commit: Auth check bypassed on refresh token.')
-      expect(finalStatusComment).toMatch(/Read part of this change at \S+\. The security check did not finish/)
+      expect(finalStatusComment).toMatch(/Reviewed \S+, but only a part of it\. The security check did not finish/)
     }
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(resultOf(finalStatusComment).result).not.toBe('ready')

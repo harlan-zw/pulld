@@ -207,7 +207,7 @@ describe('local-first pulld review execution and security hardening', () => {
 
     const text = stdout.join('')
     expect(text).toMatch(/^Fix 1 problem before you push\.\n/)
-    expect(text).toMatch(/files? since main at [a-f\d]{7}\./)
+    expect(text.replaceAll(/\s+/g, ' ')).toMatch(/Reviewed your changes since main at [a-f\d]{7}: /)
     expect(text).toContain('Token expiry is not checked')
   })
 
@@ -424,7 +424,7 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(localUnverified.value.usage).toEqual({ inputTokens: 22, outputTokens: 12, costUsd: 0.03 })
       expect(localUnverified.value.ciStatus).toBe('missing')
       expect(localUnverified.value.context).toBe('diff_only')
-      expect(formatLocalReviewTerminalOutput(localUnverified.value).replaceAll(/\s+/g, ' ')).toContain('Read only the changed lines of ')
+      expect(formatLocalReviewTerminalOutput(localUnverified.value).replaceAll(/\s+/g, ' ')).toMatch(/Reviewed [^:]+: only the changed lines of /)
       expect(localUnverified.value.verdict).toBe('review')
       expect(readReviewResult(localUnverified.value.renderedMarkdown)?.result).toBe('review')
       expect(readReviewResult(localUnverified.value.renderedMarkdown)).toBeDefined()
@@ -1123,9 +1123,11 @@ describe('local-first pulld review execution and security hardening', () => {
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1 +1,2 @@',
+      '@@ -1 +1,4 @@',
       ' export const ok = true',
       '+export const leaked = "ghp_1234567890abcdefghijklmnop"',
+      '+export const proxy = "http://ana:password@proxy.local" // the password of ana',
+      '+export const database = "postgres://postgres:postgres@localhost/app"',
       '',
     ].join('\n')
 
@@ -1171,7 +1173,7 @@ describe('local-first pulld review execution and security hardening', () => {
     const res = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
-      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, https_proxy: 'http://ana:password@proxy.local' },
       bwrapAvailable: false,
       unsafeNoSandbox: true,
       drivers: [driver],
@@ -1201,7 +1203,11 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(text).not.toContain('DATABASE_PASSWORD')
       expect(text).not.toContain('BEGIN PRIVATE KEY')
       expect(text).not.toContain('ghp_1234567890abcdefghijklmnop')
+      expect(text).not.toContain('ana:password')
     }
+    // Only the login of this machine's own proxy is private. Ordinary code stays readable.
+    expect(capturedPatchFile).toContain('// the password of ana')
+    expect(capturedPatchFile).toContain('postgres://postgres:postgres@localhost/app')
     expect(capturedContextFile).toContain('omittedCredentialFiles')
   })
 
@@ -1822,7 +1828,7 @@ describe('local-first pulld review execution and security hardening', () => {
       }
       if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
         const diff = mode === 'truncated_diff'
-          ? `diff --git a/README.md b/README.md\n+${'x'.repeat(130_000)}\n`
+          ? `diff --git a/README.md b/README.md\n+${'x'.repeat(600_000)}\n`
           : 'diff --git a/docs/page-0.md b/docs/page-0.md\n+hello\n'
         return { exitCode: 0, stdout: diff, stderr: '' }
       }
@@ -2117,7 +2123,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(cliCode).toBe(0)
     const outText = stdout.join('')
     expect(outText).toMatch(/^No problems found\.\n/)
-    expect(outText).toContain('in pull request #93 at ')
+    expect(outText).toContain('Reviewed pull request #93 at ')
     expect(outText).toContain('Acme Custom Footer')
     expect(outText).not.toContain('Reviewed locally via Pulld')
   })

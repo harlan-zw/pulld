@@ -189,9 +189,10 @@ import {
   TRIAGE_TRIGGER_LABEL,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
+import { fitReviewDiff, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder } from './review-diff.ts'
 import {
   describePartialReview,
+  describeUnprovenRead,
   describeUnreadFiles,
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
@@ -1317,6 +1318,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let leftOutNote: string | undefined
   const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
+  // With a personal token, our comment belongs to a person, so GitHub starts a run for it. That run would answer itself.
+  if (eventAction === 'created' && typeof payloadComment?.body === 'string' && /^<!-- pulld:[^>]+-->\s*$/m.test(payloadComment.body))
+    return returnNeutralNoOp('Ignoring a comment by Pulldemon itself. Exiting neutrally.')
+
   // Zero-LLM `@pulld` command router & 1-click checkbox router on `issue_comment` when prompt is empty.
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
     const commentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
@@ -1889,9 +1894,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   ) {
     const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson
     effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
-    const login = String(githubObject(payloadPr.user)?.login ?? 'the author').replace(/[^\w[\]-]/g, '').slice(0, 64)
-    leftOutNote = `The title and description were left out, because ${login.replaceAll('`', '')} is not in \`outsideAuthors\``
-    textLeftOut = `Title and description left out · ${login} is not in outsideAuthors`
+    // A deleted account has no login.
+    const login = String(githubObject(payloadPr.user)?.login ?? '').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    leftOutNote = `The title and description were left out, because ${login ? `${login} is not in \`outsideAuthors\`` : 'the author is outside the repository'}`
+    textLeftOut = `Title and description left out · ${login ? `${login} is not in outsideAuthors` : 'the author is outside the repository'}`
     log(`[pulld] system: ${textLeftOut}.`)
     if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
       log(`[pulld] system: Warning: outsideAuthors lists this account without [bot]. Write ${login}.`)
@@ -2876,6 +2882,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             currentBody: resolvedPrBody,
           },
         }
+        // The policy lists this author for title and description fixes, so the agent gets the text after all.
+        textLeftOut = undefined
+        leftOutNote = undefined
         const identityConformanceDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
           ? resolvedIdentity.disclosure.trim()
           : undefined
@@ -2962,6 +2971,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
   let terminalUsage: Usage | undefined
+  let ruleFiles: string[] | undefined
   let failureReason: ActionRunResult['failureReason']
   let limit: Pick<ActionRunResult, 'limitConfirmed' | 'retryAt'> = {}
   let earlierBlockedReview: string | undefined
@@ -3478,7 +3488,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(metadataFit?.omittedFiles ?? []),
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
   ], isGenerated)
-  const notRead = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
+  const unreadFiles = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
+  const isLargeChange = (diffText ?? baseMetadata?.prDiff?.toString() ?? '').length > LARGE_DIFF_CHARS
+  const notRead = [unreadFiles, isLargeChange ? describeUnprovenRead('reviewer', []) : undefined].filter(Boolean).join(' ') || undefined
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff
     : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
@@ -3562,7 +3574,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   addActionPrivateDetail(relayAuthToken)
 
   // 2. Build and upload stripped snapshot unless skipped.
-  let snapshotRules: string[] = []
   let strippedEntries = 0
   let snapshotUrl: string | undefined
   let snapshotHeadVerified: boolean | undefined
@@ -3594,7 +3605,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       return built
     }
 
-    snapshotRules = built.value.ruleFiles
     strippedEntries = built.value.strippedFiles.length
     let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
     let uploadContentType = 'application/gzip'
@@ -4696,6 +4706,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         limit = { ...(event.limitConfirmed ? { limitConfirmed: true } : {}), ...(event.retryAt ? { retryAt: event.retryAt } : {}) }
         terminalMessage = event.message
         terminalUsage = event.usage
+        ruleFiles = event.ruleFiles
         log(`[pulld] system: Job completed with status "${event.status}"${event.message ? `: ${event.message}` : ''}.`)
         break
     }
@@ -5134,6 +5145,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && options.dedicatedSecurityPass !== false
     && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   let securityPassIncompleteReason: string | undefined
+  let securityCheckSkipped = false
   let securityCapacityReason: ReviewCapacityReason | undefined
   let partialReview: PartialReview | undefined
   // What is missing from an agent's answer. The daemon sends it in the mark of a partial review.
@@ -5155,9 +5167,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
     return typeof login === 'string' ? login : 'github-actions[bot]'
   }
+  /** False when auto-merge may still be on without a person behind it. */
+  const stopAutoMerge = async (): Promise<boolean> => options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
+    || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
   const readPlanLimit = async (reported: typeof limit): Promise<PlanLimit> => {
-    const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
-      || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
+    const merges = await stopAutoMerge()
     // The label was set by the last finished review, so it still counts when the comments cannot be read.
     const blocked = blocksMerge(previousReview) || lostBlockers > 0 || openProblems(earlierProblems, dismissedFingerprints).some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
@@ -5239,7 +5253,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
     const renames = readRenames(reviewFiles, capturedDiff?.diff)
     const currentProblems = followRenames(earlierProblems, renames)
-    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
+    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
     const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
       const scrubbedPrimary = addOpenProblems(primaryReview)
@@ -5272,6 +5286,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
+    securityCheckSkipped = securityPassRequired && primaryAlreadyBlocked
     if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
       if (securityDiffIncompleteReason) {
         securityPassIncompleteReason = securityDiffIncompleteReason
@@ -5529,10 +5544,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
     uncheckedBlocker = lostBlockers > 0
-      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
+      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, isOutdated: !checksEarlier, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
     // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
     const hold = notRead
-      ? { reason: notRead, label: 'file not read' }
+      ? { reason: notRead, label: unreadFiles ? 'file not read' : 'large change' }
       : uncheckedBlocker ? { reason: 'An earlier problem was not checked on this commit.', label: UNCHECKED_PROBLEM_LABEL } : undefined
     const governance: typeof decided = hold && postReviewProposal
       ? {
@@ -5543,6 +5558,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
       : decided
     postReviewGovernance = governance
+    // Pulldemon can have turned on auto-merge for an earlier and smaller commit.
+    if (isLargeChange && postReviewProposal && !await stopAutoMerge())
+      autoMergeUnsafeStateReason = 'Could not confirm that auto-merge is off. Turn it off before you merge.'
 
     // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
     // fail the check run and withhold post_review (no Ready verdict or reviewed-SHA marker) and auto-merge.
@@ -5736,6 +5754,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(snapshotUrl === undefined || snapshotHeadVerified === false ? { linesOnly: true } : {}),
       ...(leftOutNote ? { leftOut: leftOutNote } : {}),
       gap: basePolicyUnverifiedReason ?? (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
+      ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
         ? (await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository }, explicitPolicyBaseBranch, undefined, checkRunId)).checks
         : undefined,
@@ -5773,7 +5792,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           base: effectiveDiffBaseSha,
           files: reviewFiles,
           relatedWork,
-          rules: snapshotRules.filter(path => path !== '.pulld.yaml'),
+          rules: ruleFiles,
           policies: repoConfig.sourcePolicyFiles,
           limitations: [
             ...(textLeftOut ? [textLeftOut] : []),
@@ -5814,6 +5833,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         facts: reviewFacts,
         ...(capturedDiff?.skippedFiles?.length ? { unreadFiles: capturedDiff.skippedFiles } : {}),
         renames,
+        ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,
