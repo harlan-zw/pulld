@@ -5,6 +5,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { machineProgram } from './machine-program.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export const DEFAULT_MAX_PROCESS_OUTPUT_BYTES = 256 * 1024
@@ -99,7 +100,7 @@ export function buildSanitizedSubprocessEnv(
  */
 export async function probeBwrapAvailable(): Promise<boolean> {
   return execFileAsync(
-    'bwrap',
+    machineProgram('bwrap', process.env.PATH),
     ['--unshare-pid', '--ro-bind', '/', '/', 'true'],
     { timeout: 2_000 },
   ).then(() => true, () => false)
@@ -204,7 +205,7 @@ export function buildReadOnlyBwrapCommand(
   bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
 
   return {
-    command: 'bwrap',
+    command: machineProgram('bwrap', process.env.PATH, workspaceDir),
     args: bwrapArgs,
   }
 }

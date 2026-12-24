@@ -74,8 +74,9 @@ it('checks stored Claude login with the same isolated environment', async () => 
   const test = await setup()
   expect(await checkClaudeAuthentication({ command: process.execPath, args: [fixture, test.record], env: test.env })).toEqual({ _tag: 'Ok', value: { authenticated: true } })
   const boundary = JSON.parse(await readFile(test.record, 'utf8'))
-  expect(boundary.cwd).toBe(test.root)
-  expect(boundary.env).toMatchObject({ HOME: test.root, CLAUDE_CONFIG_DIR: test.env.CLAUDE_CONFIG_DIR, HTTPS_PROXY: test.env.HTTPS_PROXY })
+  expect(boundary.cwd).toBe(join(test.root, '.cache/pulldemon/start'))
+  // The question for the login has no network, so that it never starts to renew an old one.
+  expect(boundary.env).toMatchObject({ HOME: test.root, CLAUDE_CONFIG_DIR: test.env.CLAUDE_CONFIG_DIR, HTTPS_PROXY: 'http://127.0.0.1:9' })
   for (const key of controllerVariables)
     expect(boundary.env[key], key).toBeUndefined()
 })
