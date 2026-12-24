@@ -8,6 +8,7 @@ import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runDoctor, runLocalReview } from '../src/index.ts'
 import { startFakeAnthropic } from './fixtures/fake-anthropic.ts'
+import { hasPasswordWindow, useOwnKeychain } from './fixtures/own-keychain.ts'
 
 /*
  * The real Claude Code, the real sandbox and a fake login. No model runs and nothing leaves the machine.
@@ -37,27 +38,6 @@ function fakeLogin(name: string, secondsLeft: number): string {
     scopes: ['user:inference', 'user:profile'],
     subscriptionType: 'max',
   } })
-}
-
-const security = (...args: string[]) => spawnSync('security', args, { encoding: 'utf8' }).stdout
-
-/** Makes an empty Keychain the default one, because a test cannot know the password of the real one. */
-function useOwnKeychain() {
-  const name = 'pulldemon-test.keychain-db'
-  const password = 'test only'
-  const quoted = (text: string) => [...text.matchAll(/"([^"]+)"/g)].map(match => match[1]!)
-  const [before] = quoted(security('default-keychain'))
-  const listed = quoted(security('list-keychains'))
-  security('create-keychain', '-p', password, name)
-  security('set-keychain-settings', name)
-  security('list-keychains', '-s', name, ...listed)
-  security('default-keychain', '-s', name)
-  cleanups.push(() => {
-    security('default-keychain', '-s', before!)
-    security('list-keychains', '-s', ...listed)
-    security('delete-keychain', name)
-  })
-  return { lock: () => security('lock-keychain', name), unlock: () => security('unlock-keychain', '-p', password, name) }
 }
 
 /** Shows the message when a review stops, so a failed run on a far machine explains itself. */
@@ -151,6 +131,12 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(await readLogin()).toContain('FAKE-RENEWED')
   })
 
+  it('says that your login ended, and what to run', async () => {
+    const { api, start } = await setup({ login: { name: 'ENDED', secondsLeft: -3600 } })
+    expect(await start()).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringContaining('claude auth login') } })
+    expect(api.renewed).toEqual([])
+  })
+
   it.each<[string, NodeJS.Signals | undefined]>([
     ['Ctrl+C', 'SIGINT'],
     ['a request to end', 'SIGTERM'],
@@ -200,12 +186,12 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
 
   it.runIf(isMac)('waits for a locked Keychain without a password window, and works once it is open', async () => {
     const keychain = useOwnKeychain()
+    cleanups.push(keychain.remove)
     const { api, start } = await setup({ login: { name: 'SAVED', secondsLeft: 86_400 } })
-    const passwordWindow = () => spawnSync('pgrep', ['-x', 'SecurityAgent']).status === 0
 
     keychain.lock()
     expect(outcome(await start())).toContain('Your Keychain is locked')
-    expect(passwordWindow()).toBe(false)
+    expect(hasPasswordWindow()).toBe(false)
     expect(api.logins).toEqual([])
 
     keychain.unlock()
