@@ -89,6 +89,7 @@ import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
+  explainOldServiceFile,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
@@ -1353,8 +1354,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
-      if (sandboxRes._tag === 'Err')
-        return emitError(sandboxRes.error, command.json)
+      if (sandboxRes._tag === 'Err') {
+        const oldFile = await explainOldServiceFile({ env, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
+        return emitError(oldFile ? { _tag: 'Configuration', message: `The daemon did not start. ${oldFile}` } : sandboxRes.error, command.json)
+      }
 
       const sandboxBackend = sandboxRes.value
       const drivers = createDefaultDrivers({
