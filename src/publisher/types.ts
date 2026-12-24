@@ -93,6 +93,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   omitReviewedShaMarker?: boolean
   /** The review did not cover the whole change. It never approves, and it never closes an earlier thread as fixed. */
   partial?: PartialReview
+  /** Set when the caller did not read the earlier review, so the publisher keeps a blocker that `partial` does not clear. */
+  keepEarlierBlocker?: boolean
   /** Names the files that a rule left out of the review. */
   notRead?: string
   /** Id of the reviewed change. A later push with the same id keeps this review. */

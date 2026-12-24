@@ -119,9 +119,11 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
+import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
+import { machineEnv, withMachinePrograms } from './machine-program.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
-import { takePartialMark } from './partial-review.ts'
+import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -204,8 +206,8 @@ import {
   readReviewResult,
   renderWorkingStatusComment,
 } from './review-format.ts'
-import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
-import { buildStrippedSnapshot, TRUSTED_REPO_RULE_FILES } from './snapshot.ts'
+import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { buildStrippedSnapshot, isReviewInstructionPath } from './snapshot.ts'
 import {
   createBuiltinReadTools,
   createPulldToolRegistry,
@@ -3099,7 +3101,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       && extractReviewedBaseSha(existingOverview.body) !== currentBaseSha
     const dismissalCanClearBlocker = dismissedFingerprints.size > 0 && blocksMerge(previousReview)
     if (options.workspaceDir && currentBaseSha && verifiedReviewInputs && !basePolicyUnverifiedReason && !isDedicatedSecurityPass) {
-      const id = await readChangeId(options.workspaceDir, { baseSha: currentBaseSha, headSha: options.headSha, ruleFiles: TRUSTED_REPO_RULE_FILES })
+      const id = await readChangeId(options.workspaceDir, { baseSha: currentBaseSha, headSha: options.headSha, isRuleFile: isReviewInstructionPath })
       // The policy in force and the required passes decide what a review means, so they are part of the id.
       changeId = id && createHash('sha256').update(JSON.stringify([
         id,
@@ -3804,6 +3806,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
+    ...(allowedOutputs.includes('post_review') ? { readsPartialReview: true } : {}),
   }
 
   const registrationBody = JSON.stringify(jobSpec)
@@ -4979,7 +4982,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         { privateDetails: actionPrivateDetails },
       )
       await cleanupPreFlightFailure(
-        '🟠 **Blocked** · no compatible worker for this trust tier',
+        [
+          '🟠 **Blocked** · No connected daemon can run this job.',
+          ...(effectiveAgent === 'auto' && !effectiveModel ? [] : [chooseAnotherProgram({ backend: effectiveAgent, ...(effectiveModel ? { model: effectiveModel } : {}) })]),
+          trustTier === 'untrusted' ? 'Enable Claude Code, OpenCode or a local model on a daemon.' : 'Run "pulldemon status" on the daemon.',
+        ].join(' '),
         'Incompatible worker',
         incompatibleMessage,
         'failure',
@@ -5139,9 +5146,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const unreadParts: string[] = []
   const takeUnreadParts = (marked: Extract<SafeOutputProposal, { type: 'post_review' }>): typeof marked => {
     const { review, reason } = takePartialMark(marked)
-    // The agent wrote these words, so they must not ping a person or close an issue.
-    const safe = redactSecrets(reason ?? '', { privateDetails: actionPrivateDetails })
-    unreadParts.push(...safe.split('\n').filter(line => line.trim()).map(line => neutralizeGitHubMarkdown(line, { mode: 'pr-body' })))
+    unreadParts.push(...readUnreadParts(reason, options.repository, { privateDetails: actionPrivateDetails }))
     return review
   }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
@@ -5409,7 +5414,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       partialReview = {
         reason: [
           securityDiffIncompleteReason ? partialDiffReason : undefined,
-          unreadParts.length > 0 ? 'Part of the answer could not be read. Run the review again.' : undefined,
+          unreadParts.length > 0 ? PARTIAL_ANSWER_REASON : undefined,
           securityPassIncompleteReason && !securityDiffIncompleteReason
             ? planLimit
               ? unreadParts.length > 0 ? 'The security review did not finish.' : planLimit.partialReason
@@ -6170,10 +6175,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
   else {
+    const refusal = readRefusal(terminalMessage, jobSpec)
     await cleanupPreFlightFailure(
       requiresReview && finalStatus === 'failed'
-        ? '🔴 **Review incomplete** · Check the job log. Re-run the workflow.'
-        : '⚪ **Error** · review job did not complete',
+        ? `🔴 **Review incomplete** · ${refusal ?? 'Check the job log. Re-run the workflow.'}`
+        : `⚪ **Error** · ${refusal ?? 'review job did not complete'}`,
       'Review incomplete',
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
       requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',
@@ -6667,6 +6673,14 @@ async function resolveTrustedModuleRef(
 export async function runActionFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<RunActionOptions> = {},
+): Promise<Result<ActionRunResult, TaskFailure>> {
+  const project = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
+  return withMachinePrograms(project, () => runActionWithEnv(machineEnv(env, project), overrides))
+}
+
+async function runActionWithEnv(
+  env: NodeJS.ProcessEnv,
+  overrides: Partial<RunActionOptions>,
 ): Promise<Result<ActionRunResult, TaskFailure>> {
   const log = overrides.onLog ?? ((line: string) => {
     process.stdout.write(`${line}\n`)

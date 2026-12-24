@@ -3,7 +3,7 @@ import type { JobEventPayload, ReviewFindingProposal, SafeOutputProposal } from 
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { reviewOutputs } from '../src/action/review-outputs.ts'
@@ -14,8 +14,10 @@ import { ok } from '../src/types.ts'
 let repo = ''
 const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
 async function commit(files: Record<string, string>, message: string) {
-  for (const [name, text] of Object.entries(files))
+  for (const [name, text] of Object.entries(files)) {
+    await mkdir(dirname(join(repo, name)), { recursive: true })
     await writeFile(join(repo, name), text)
+  }
   git('add', '-A')
   git('commit', '-m', message)
   return git('rev-parse', 'HEAD')
@@ -276,6 +278,9 @@ describe('a push that leaves the change the same', () => {
       git('commit', '-m', 'mode')
     }],
     ['the rules on main', () => rebaseOnto({ 'AGENTS.md': 'Be fast.\n' })],
+    ['the rules of one folder on main', () => rebaseOnto({ 'web/AGENTS.md': 'Be fast.\n' })],
+    ['a skill on main', () => rebaseOnto({ '.agents/skills/style/SKILL.md': 'Be fast.\n' })],
+    ['the project context on main', () => rebaseOnto({ 'CONTEXT.md': 'Be fast.\n' })],
     ['the policy on main', () => rebaseOnto({ '.pulld.yaml': 'preset: strict\n' })],
     ['another part of the same file on main', () => rebaseOnto({ 'app.ts': FILE.replace('one', 'ONE') })],
   ])('reviews again when the push changes %s', async (_name, change) => {

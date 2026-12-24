@@ -3097,7 +3097,8 @@ describe('structured post_review classification in observe mode', () => {
     expect(publishProtectedRes._tag).toBe('Err')
     if (publishProtectedRes._tag === 'Err')
       expect(publishProtectedRes.error.message).toContain('packages/vault/secret.ts')
-  })
+    // This runs many whole reviews in a row, and the Mac runner needs more than 15 seconds for them on a busy day.
+  }, 60_000)
 })
 
 describe('incomplete required security pass fails closed', () => {

@@ -86,8 +86,8 @@ export const verifyGitCommitRangeBinaryStatus: typeof checkCommitRangeBinaryStat
 export async function readChangeId(workspaceDir: string, options: {
   baseSha: string
   headSha: string
-  /** File names that hold review rules or policy, in any folder. */
-  ruleFiles: readonly string[]
+  /** True for a file that a review takes from the base as a rule or as its policy. */
+  isRuleFile: (path: string) => boolean
 }): Promise<string | undefined> {
   const { baseSha, headSha } = options
   if (!/^[a-f\d]{40}$/i.test(baseSha) || !/^[a-f\d]{40}$/i.test(headSha))
@@ -100,10 +100,9 @@ export async function readChangeId(workspaceDir: string, options: {
   if (!files || tree === undefined)
     return
 
-  const names = new Set(options.ruleFiles.map(name => name.toLowerCase()))
   const rules = tree.split('\0').flatMap((entry) => {
     const [meta, path] = entry.split('\t')
-    if (!meta || !path || !names.has(posix.basename(path).toLowerCase()))
+    if (!meta || !path || !options.isRuleFile(path))
       return []
     const [mode, , blob] = meta.split(' ')
     return [{ mode, blob, path }]

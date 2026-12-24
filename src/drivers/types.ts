@@ -16,6 +16,12 @@ export interface WorkspaceGitBaseline {
   readonly baseSha: string
 }
 
+/**
+ * - `keychain`: Claude Code asks Apple's `security` program for the login that it saved there.
+ * - `token`: the person made a token with `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN.
+ */
+export type MacLogin = 'keychain' | 'token'
+
 export interface DriverSandboxPaths {
   /** Writable workspace directory containing the unpacked stripped snapshot. */
   workspaceDir: string
@@ -31,6 +37,8 @@ export interface DriverSandboxPaths {
   guardNodePath?: string
   /** The person's own login file, when it is mounted. The agent's tools must never read it. */
   loginFile?: string
+  /** How Claude Code finds the person's own login on macOS. The agent's tools must never reach it. */
+  macLogin?: MacLogin
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */
@@ -92,6 +100,8 @@ export interface AgentDriver {
   readonly id: ConcreteAgentBackend
   probe: (signal?: AbortSignal) => Promise<DaemonDriverStatus>
   run: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
+  /** The provider's own code review, when it has one. It ignores our prompts and returns one `post_review`. */
+  review?: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
   resume: (
     ctx: DriverRunContext,
     sessionId: string,

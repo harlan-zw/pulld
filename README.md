@@ -26,6 +26,29 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 
 ## Try it
 
+### Review a change
+
+You need Node.js 24 and [Claude Code](https://claude.com/claude-code), signed in. You need no API key.
+It works on Linux and in WSL2, with Bubblewrap. On a Mac it is new: a real Claude login is not tested there yet.
+Run this in a Git repository with a change.
+
+```bash
+npx pulldemon review
+```
+
+The result stays in your terminal. Nothing is posted.
+From 0.29.0, Pulldemon runs the Claude Code that you installed, on your own Claude plan. The limits of your plan apply.
+Claude Code sends the change and the files it opens to Anthropic, under your account. We receive nothing.
+
+[Run your first review](https://pulld.dev/docs/first-review/) explains each step.
+A [ChatGPT login](https://pulld.dev/docs/first-review/#use-your-chatgpt-login) works too, on Linux. So does [a model on your own machine](https://pulld.dev/docs/first-review/#use-a-model-on-your-machine).
+
+To review your pull request, sign in to the GitHub CLI. Add `--post` to leave the result as a comment.
+
+```bash
+npx pulldemon review --pr 123
+```
+
 ### See what is left on a pull request
 
 Start with the comments you already have. This Claude Code plugin checks each problem against the newest commit.
@@ -41,32 +64,14 @@ Then open Claude Code in your repository. Type `/pulldemon:left 123`, with the n
 Claude Code sends the comments and the code to Anthropic, under your account. We receive nothing.
 [See a real answer](https://pulld.dev/docs/claude-code-plugin/#read-the-answer).
 
-### Review a change
-
-You need Node.js 24, Linux with Bubblewrap, and [Ollama](https://ollama.com) with a model that you have installed.
-Run this in a Git repository with a change. Use the name of your model.
-
-```bash
-export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
-export PULLD_HTTP_MODEL=qwen2.5-coder:32b
-npx pulldemon review
-```
-
-The result stays in your terminal. Nothing is posted.
-[Run your first review](https://pulld.dev/docs/first-review/) explains each step.
-
-To review a pull request, sign in to the GitHub CLI. Add `--post` to leave the result as a comment.
-
-```bash
-npx pulldemon review --pr 123
-```
-
 ## What it does not do
 
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
+- It uses your Claude or ChatGPT login only for your own changes, never for a fork.
 - It cannot review while your machine is off.
-- Reviews do not work on a Mac yet. The Claude Code plugin does. On Windows, reviews need WSL2.
+- A real Claude login on a real Mac is not tested yet. We have used a made-up one on hosted Macs.
+- On Windows, reviews need WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 

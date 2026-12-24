@@ -246,7 +246,7 @@ Provider and revision totals describe the same starts. Do not add the two sets o
 
 Pulldemon separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
 
-- **`lanes.review`**: Fast, read-only pull request reviews (`allowMcps: false`, `skills: []`).
+- **`lanes.review`**: Fast pull request reviews. The agent only reads. It gets no shell and no MCP server, and the daemon [does not use Codex here](sandbox.md#what-each-job-may-do).
 - **`lanes.patch`**: Verified fixes, repairs, and monitor pull requests with concurrency limits, daily job caps, degraded-priority gates, and optional opt-in craft skills.
 
 ```yaml
@@ -261,7 +261,6 @@ driverOrder:
 lanes:
   review:
     maxConcurrency: 2
-    allowMcps: false
     skills: []
   patch:
     maxConcurrency: 1
@@ -329,6 +328,8 @@ claude auth login
 codex login
 pulld auth
 ```
+
+If you run the daemon with the unit or the container of the [sandbox guide](sandbox.md#sign-in-again), it has its own login. Then use the commands there.
 
 Restart `pulld-bridge.service` after updating `~/.config/pulld/profile.yaml` or upgrading the installed `pulldemon` package.
 
