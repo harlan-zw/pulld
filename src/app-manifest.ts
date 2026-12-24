@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
 import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
 import { loadDaemonProfile } from './profile.ts'
+import { alwaysHasShell } from './sandbox.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_APP_NAME_CHARS = 34
@@ -863,6 +864,8 @@ export function filterVisibleDriverStatuses(
   return statuses.filter(driver => driver.kind !== 'agy' || driver.ready || showAgy)
 }
 
+const MAC_LOGIN_NOTE = 'On a Mac, we have tested this with a test login only. If a real review works, or fails, please tell us: https://github.com/harlan-zw/pulld/issues'
+
 function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Pick<DoctorCheck, 'status' | 'detail' | 'remedy'> {
   const sandbox = detectLocalSandbox({ platform, env })
   if (sandbox._tag === 'Err')
@@ -945,12 +948,14 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     })
   }
   else {
-    const { statuses, selection } = await probeLocalReview({
+    const { statuses, selection, notice } = await probeLocalReview({
       env,
       profile: profile.value,
       sandboxed: true,
+      needsOwnReview: true,
       access: ownEditsAccess(env, platform),
       platform,
+      probeAll: true,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
@@ -960,7 +965,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'drivers',
       label: 'Agent providers',
       ...(selection._tag === 'Ok'
-        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.` }
+        ? { status: 'pass', detail: `Local review will use ${selection.value.id}.${selection.value.id === 'claude' && platform === 'darwin' ? ` ${MAC_LOGIN_NOTE}` : ''}${notice ? ` ${notice}` : ''}` }
         : { status: 'fail', detail: selection.error.detail, remedy: selection.error.remedy }),
     })
   }
@@ -1069,7 +1074,7 @@ export function formatDoctorReport(report: DoctorReport): string {
   for (const check of report.checks) {
     lines.push(`[${badge[check.status]}] ${check.label}: ${check.detail}`)
     if (check.remedy && check.status !== 'pass')
-      lines.push(`       Fix: ${check.remedy}`)
+      lines.push(`       Fix: ${check.remedy}`.replaceAll(/\n(?=.)/g, '\n       '))
   }
   if (report.drivers.length > 0) {
     lines.push('')
@@ -1077,6 +1082,8 @@ export function formatDoctorReport(report: DoctorReport): string {
     for (const driver of report.drivers) {
       const state = driver.ready ? 'ready' : 'unavailable'
       lines.push(`  ${driver.kind.padEnd(9)}  ${state.padEnd(7)}  ${driver.detail ?? ''}`.trimEnd())
+      if (driver.ready && alwaysHasShell(driver.kind))
+        lines.push(`${' '.repeat(22)}The background service does not use it for reviews, because it always has a shell.`)
     }
   }
   return `${lines.join('\n')}\n`

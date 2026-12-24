@@ -28,7 +28,8 @@ This is a real comment from one of our own pull requests. [Read it on GitHub](ht
 
 ### Review a change
 
-You need Node.js 24 and [Claude Code](https://claude.com/claude-code), signed in with your own plan. Linux also needs Bubblewrap.
+You need Node.js 24 and [Claude Code](https://claude.com/claude-code), signed in. You need no API key.
+It works on Linux and in WSL2, with Bubblewrap. On a Mac it is new: a real Claude login is not tested there yet.
 Run this in a Git repository with a change.
 
 ```bash
@@ -36,12 +37,13 @@ npx pulldemon review
 ```
 
 The result stays in your terminal. Nothing is posted.
-Pulldemon runs Claude Code on the plan you already pay for. Your plan's limits still apply.
+From 0.29.0, Pulldemon runs the Claude Code that you installed, on your own Claude plan. The limits of your plan apply.
 Claude Code sends the change and the files it opens to Anthropic, under your account. We receive nothing.
 
-No Claude plan? [Use a model on your own machine](https://pulld.dev/docs/first-review/#use-a-model-on-your-machine).
+[Run your first review](https://pulld.dev/docs/first-review/) explains each step.
+A [ChatGPT login](https://pulld.dev/docs/first-review/#use-your-chatgpt-login) works too, on Linux. So does [a model on your own machine](https://pulld.dev/docs/first-review/#use-a-model-on-your-machine).
 
-To review a pull request, sign in to the GitHub CLI. Add `--post` to leave the result as a comment.
+To review your pull request, sign in to the GitHub CLI. Add `--post` to leave the result as a comment.
 
 ```bash
 npx pulldemon review --pr 123
@@ -66,9 +68,10 @@ Claude Code sends the comments and the code to Anthropic, under your account. We
 
 - It does not find every bug, and it does not run your tests.
 - It does not approve or merge, unless you turn that on.
-- It uses your Claude login only for your own changes, never for a fork.
+- It uses your Claude or ChatGPT login only for your own changes, never for a fork.
 - It cannot review while your machine is off.
-- Nobody has tried a real Claude login on a Mac yet. We tested it with a made-up one. On Windows, it needs WSL2.
+- A real Claude login on a real Mac is not tested yet. We have used a made-up one on hosted Macs.
+- On Windows, reviews need WSL2.
 
 See [all limits, and what to do when a review fails](https://pulld.dev/docs/limits-and-failures/).
 

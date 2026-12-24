@@ -12,8 +12,9 @@ Every line below has an automated test with the same words. If a line stops bein
 - A pull request cannot change the rules for its own review.
 - Files that usually hold secrets, such as .env and private keys, never reach the model.
 - Claude can read, search and list files. It gets no shell, no editing and no web access.
-- Your Claude login reviews only your own changes, and never a fork.
+- Your Claude or ChatGPT login reviews only your own changes, and never a fork.
 - If the guard that hides your login fails its check, Claude does not start.
+- If a test command in the Codex sandbox can see your login or use your network, Codex does not start.
 - Only your machine can open the files that GitHub Actions encrypts for it.
 
 [Read the tests](https://github.com/harlan-zw/pulld/blob/main/test/security-statement.test.ts).
@@ -23,7 +24,8 @@ These lines are about a review from your terminal. The last line is about [Conne
 ## What can still go wrong
 
 - A hostile pull request can mislead any AI reviewer. Do not merge only because a review found no problem.
-- Claude Code must hold your login to work. A flaw in that program could still expose it.
+- Claude Code and Codex must hold your login to work. A flaw in those programs could still expose it.
+- Codex reads files with commands. They run in the sandbox that Codex makes, and not in ours. Read [how we check it](https://github.com/harlan-zw/pulld/blob/main/COMPLIANCE.md#your-own-chatgpt-login-in-a-local-review).
 - Pulldemon cannot spot every secret in ordinary code. A key in a source file can reach your AI provider.
 - With `--unsafe-no-sandbox`, a review runs without the sandbox. Use it only on code that you trust.
 - A change that you apply and commit yourself counts as yours, also when someone else wrote it.

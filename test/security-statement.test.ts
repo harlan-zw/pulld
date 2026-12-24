@@ -1,105 +1,79 @@
 import type { DriverRunContext } from '../src/drivers/types.ts'
 import type { JobSpec } from '../src/protocol.ts'
+import type { FakeGitHub, Files } from './fixtures/fake-github.ts'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { readFileSync, readlinkSync } from 'node:fs'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { join, relative } from 'node:path'
+import { afterEach, expect, it } from 'vitest'
 import { generateE2eeKeyPair, openBytes, sealBytes } from '../src/crypto.ts'
+import { prepareCodexLogin } from '../src/drivers/codex-login.ts'
 import { createClaudeDriver } from '../src/drivers/index.ts'
 import { runLocalReview } from '../src/index.ts'
 import { decideProviderAccess } from '../src/trust.ts'
 import { err, ok } from '../src/types.ts'
+import { fakeGitHub } from './fixtures/fake-github.ts'
 
-const BASE = 'a'.repeat(40)
 const HEAD = 'b'.repeat(40)
 const SECRET = 'do-not-send-this-value'
-const homes: string[] = []
+const PATCH = '.pulld-diff.patch'
+const cleanups: (() => Promise<unknown>)[] = []
 
 afterEach(async () => {
-  vi.restoreAllMocks()
-  for (const home of homes.splice(0))
-    await rm(home, { recursive: true, force: true })
+  for (const cleanup of cleanups.splice(0))
+    await cleanup()
 })
 
-function patch(path: string, line: string): string {
-  return `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${line}\n`
+/** Reviews one pull request with a stand-in for the AI agent. GitHub is a stand-in too, and it keeps each comment. */
+async function reviewPullRequest(options: { post?: boolean, change?: Files, whileItRuns?: (github: FakeGitHub) => Promise<void> } = {}) {
+  const github = await fakeGitHub({ 'README.md': 'old\n', 'AGENTS.md': 'RULE FROM THE BASE BRANCH\n' }, options.change ?? { 'README.md': 'new\n' })
+  cleanups.push(github.remove)
+  /** Each file that the agent can open, by its path. */
+  const files: Files = {}
+  let prompt = ''
+  const review = await runLocalReview({
+    prNumber: 7,
+    preset: 'rapid',
+    cwd: github.checkout,
+    env: github.env,
+    bwrapAvailable: true,
+    ...(options.post ? { post: true } : {}),
+    drivers: [{
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async ({ sandbox, systemPrompt, userPrompt }) => {
+        prompt = `${systemPrompt}\n${userPrompt}`
+        for (const entry of await readdir(sandbox.workspaceDir, { recursive: true, withFileTypes: true })) {
+          const path = join(entry.parentPath, entry.name)
+          if (entry.isFile())
+            files[relative(sandbox.workspaceDir, path)] = await readFile(path, 'utf8')
+        }
+        await options.whileItRuns?.(github)
+        return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [], worth: 3, value: 80, visionFit: 'Aligned', scopeFit: 'Focused' }] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }],
+  })
+  if (review._tag === 'Err')
+    throw new Error(review.error.message)
+  return { review: review.value, posted: await github.comments(), files, prompt }
 }
 
-/** Reviews one pull request with a stub model. GitHub is a stub too, and it records each comment. */
-async function reviewPullRequest(options: { post?: boolean, movesTo?: string, files?: Record<string, string> } = {}) {
+/** A stand-in for Codex. `sees` is what a test command inside its sandbox finds. */
+async function checkCodexSandbox(sees: string[]) {
   const home = await mkdtemp(join(tmpdir(), 'pulld-statement-'))
-  homes.push(home)
-  const profilePath = join(home, 'profile.yaml')
-  await writeFile(profilePath, '')
-  const files = options.files ?? { 'src/a.ts': 'new' }
-  const prompts: string[] = []
-  const posted: string[] = []
-  let pullReads = 0
-
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
-    if (String(url).endsWith('/v1/models'))
-      return Response.json({ data: [{ id: 'local' }] })
-    prompts.push(String(init?.body))
-    const proposal = { type: 'post_review', prNumber: 12, event: 'APPROVE', body: '', comments: [], findings: [], worth: 3, value: 80, visionFit: 'Aligned', scopeFit: 'Focused' }
-    return Response.json({ choices: [{ message: { role: 'assistant', content: `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\`` } }] })
-  })
-
-  const reply = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: exitCode ? 'HTTP 404: Not Found' : '' })
-  const review = await runLocalReview({
-    prNumber: 12,
-    cwd: home,
-    profilePath,
-    bwrapAvailable: true,
-    preset: 'rapid',
-    ...(options.post ? { post: true } : {}),
-    env: { HOME: home, PATH: home, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:11434', PULLD_HTTP_MODEL: 'local' },
-    exec: async (command, args) => {
-      const path = args.find(arg => arg.startsWith('repos/') || arg.startsWith('user')) ?? ''
-      if (command === 'git')
-        return args[0] === 'remote' ? reply('https://github.com/acme/app.git\n') : reply('', 1)
-      if (args.includes('comment') || args.some(arg => /^(?:POST|PATCH|PUT)$/.test(arg))) {
-        posted.push(args.join(' '))
-        return reply('https://github.com/acme/app/pull/12#issuecomment-1\n')
-      }
-      if (path === 'user')
-        return reply('1\n')
-      if (path === 'repos/acme/app/pulls/12') {
-        const head = pullReads++ > 0 && options.movesTo ? options.movesTo : HEAD
-        return reply(JSON.stringify({
-          number: 12,
-          state: 'open',
-          merge_commit_sha: head,
-          title: 'Change',
-          changed_files: Object.keys(files).length,
-          user: { id: 1, login: 'ana', type: 'User' },
-          base: { ref: 'main', sha: BASE, repo: { full_name: 'acme/app', private: true } },
-          head: { ref: 'x', sha: head, repo: { full_name: 'acme/app' } },
-        }))
-      }
-      if (path.includes('/compare/')) {
-        return reply(args.some(arg => arg.includes('diff'))
-          ? Object.entries(files).map(([file, line]) => patch(file, line)).join('')
-          : JSON.stringify({ files: Object.keys(files).map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1 })) }))
-      }
-      if (path.includes('/rules/branches/main'))
-        return reply(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'test' }] } }]))
-      if (path.includes('/branches/main'))
-        return reply(JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }))
-      if (path.includes('/check-runs'))
-        return reply(JSON.stringify({ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }] }))
-      if (path.includes('/status?'))
-        return reply(JSON.stringify({ statuses: [] }))
-      if (path.includes('/contents/AGENTS.md')) {
-        const text = path.includes(BASE) ? 'RULE FROM THE BASE BRANCH' : 'RULE FROM THE PULL REQUEST'
-        return reply(JSON.stringify({ type: 'file', encoding: 'base64', content: Buffer.from(text).toString('base64') }))
-      }
-      return reply('', 1)
-    },
-  })
-  return { review, posted, sent: prompts.join('\n') }
+  cleanups.push(() => rm(home, { recursive: true, force: true }))
+  const binary = join(home, 'codex')
+  await writeFile(binary, `#!/bin/sh
+case "$*" in
+  --version) echo "codex-cli 0.180.0" ;;
+  *"echo started"*) echo started; read -r _ ;;
+  *) printf '%s\\n' ${sees.join(' ')} ;;
+esac
+`, { mode: 0o755 })
+  return prepareCodexLogin({ binary, env: { HOME: home, PATH: '/usr/bin:/bin' } }, home)
 }
 
 /** Runs one Claude turn in the read-only mode that every review uses, and records how Claude starts. */
@@ -142,44 +116,63 @@ const proofs: Record<string, () => Promise<void> | void> = {
     expect((await reviewPullRequest({ post: true })).posted).toHaveLength(1)
   },
   'A review does not post if someone pushes while it runs.': async () => {
-    const { review, posted } = await reviewPullRequest({ post: true, movesTo: 'c'.repeat(40) })
-    expect(review._tag).toBe('Err')
+    const { review, posted } = await reviewPullRequest({ post: true, whileItRuns: async (github) => {
+      const sha = await github.commit({ 'README.md': 'newer\n' }, 'docs: push again')
+      await github.openPullRequest(sha)
+    } })
+    expect(review.postError).toBeTruthy()
     expect(posted).toEqual([])
   },
   'An incomplete review never says Ready.': async () => {
-    const complete = await reviewPullRequest({ files: { 'README.md': 'new' } })
-    expect(complete.review).toMatchObject({ value: { verdict: 'ready' } })
-    const incomplete = await reviewPullRequest({ files: { 'README.md': 'new', 'docs/app.keystore': SECRET } })
-    expect(incomplete.review).toMatchObject({ value: { verdict: 'review', riskFlag: { label: 'incomplete diff' } } })
+    const complete = await reviewPullRequest()
+    expect(complete.review.verdict).toBe('ready')
+    const incomplete = await reviewPullRequest({ change: { 'README.md': 'new\n', 'docs/app.keystore': SECRET } })
+    expect(incomplete.review).toMatchObject({ verdict: 'review', riskFlag: { label: 'incomplete diff' } })
   },
   'A pull request cannot change the rules for its own review.': async () => {
-    const { sent } = await reviewPullRequest({ files: { 'AGENTS.md': 'new' } })
-    expect(sent).toContain('RULE FROM THE BASE BRANCH')
-    expect(sent).not.toContain('RULE FROM THE PULL REQUEST')
+    const { files, prompt } = await reviewPullRequest({ change: { 'AGENTS.md': 'RULE FROM THE PULL REQUEST\n', 'src/CLAUDE.md': 'RULE FROM THE PULL REQUEST\n' } })
+    expect(prompt).toContain('RULE FROM THE BASE BRANCH')
+    expect(files['AGENTS.md']).toContain('RULE FROM THE BASE BRANCH')
+    // The patch shows the change, so that a person hears about it. Nothing else may hold the new rule.
+    expect(files[PATCH]).toContain('RULE FROM THE PULL REQUEST')
+    expect([prompt, ...Object.entries(files).filter(([path]) => path !== PATCH).flat()].join('\n')).not.toContain('RULE FROM THE PULL REQUEST')
   },
   'Files that usually hold secrets, such as .env and private keys, never reach the model.': async () => {
-    const { sent } = await reviewPullRequest({ files: { 'src/a.ts': 'visible-change', '.env': SECRET, 'deploy/id_ed25519': SECRET, 'cert.pem': SECRET } })
-    expect(sent).toContain('visible-change')
-    expect(sent).not.toContain(SECRET)
+    const { files, prompt } = await reviewPullRequest({ change: { 'src/a.ts': 'visible-change\n', '.env': SECRET, 'deploy/id_ed25519': SECRET, 'cert.pem': SECRET } })
+    expect(files['src/a.ts']).toContain('visible-change')
+    expect(files[PATCH]).toContain('visible-change')
+    expect(`${prompt}${JSON.stringify(files)}`).not.toContain(SECRET)
   },
   'Claude can read, search and list files. It gets no shell, no editing and no web access.': async () => {
     const [args] = await startClaude('works')
     expect(args?.[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob')
     expect(args?.[args.indexOf('--disallowedTools') + 1]?.split(',')).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'WebFetch', 'WebSearch']))
   },
-  'Your Claude login reviews only your own changes, and never a fork.': () => {
-    const login = (authorId: number, fork: boolean) => decideProviderAccess({
-      change: { _tag: 'PullRequest', fork, publicRepo: false, author: { id: authorId, login: 'someone', bot: false } },
-      person: { id: 1, mineIds: [], mineOnPublicRepos: false, allowKeyFor: ['teammates', 'bots', 'forks'], profilePath: 'profile.yaml' },
-      machine: { sandbox: 'bwrap', ci: false, root: false },
-    }).planLogin._tag
-    expect(login(1, false)).toBe('Allowed')
-    expect(login(2, false)).toBe('Refused')
-    expect(login(1, true)).toBe('Refused')
+  'Your Claude or ChatGPT login reviews only your own changes, and never a fork.': () => {
+    const logins = (authorId: number, fork: boolean) => {
+      const { planLogin, chatGptLogin } = decideProviderAccess({
+        change: { _tag: 'PullRequest', fork, publicRepo: false, author: { id: authorId, login: 'someone', bot: false } },
+        person: { id: 1, mineIds: [], mineOnPublicRepos: false, allowKeyFor: ['teammates', 'bots', 'forks'], profilePath: 'profile.yaml' },
+        machine: { sandbox: 'bwrap', ci: false, root: false },
+      })
+      return [planLogin._tag, chatGptLogin._tag]
+    }
+    expect(logins(1, false)).toEqual(['Allowed', 'Allowed'])
+    expect(logins(2, false)).toEqual(['Refused', 'Refused'])
+    expect(logins(1, true)).toEqual(['Refused', 'Refused'])
   },
   'If the guard that hides your login fails its check, Claude does not start.': async () => {
     expect(await startClaude('works')).toHaveLength(1)
     expect(await startClaude('fails')).toEqual([])
+  },
+  'If a test command in the Codex sandbox can see your login or use your network, Codex does not start.': async () => {
+    // A ChatGPT login works only on Linux.
+    if (process.platform !== 'linux')
+      return
+    const yours = readlinkSync('/proc/self/ns/net')
+    expect((await checkCodexSandbox(['workspace', 'net:[1]']))._tag).toBe('Ok')
+    expect(await checkCodexSandbox(['workspace', 'private', 'net:[1]'])).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('could read your login') } })
+    expect(await checkCodexSandbox(['workspace', yours])).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('could use your network') } })
   },
   'Only your machine can open the files that GitHub Actions encrypts for it.': () => {
     const yours = generateE2eeKeyPair()
