@@ -5747,6 +5747,8 @@ describe('pulld action v1', () => {
           user: { login: 'harlan-github-agent[bot]' },
           base: { ref: 'main', sha: baseSha },
           head: { ref: 'pulld/d1-query-indexes', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+          auto_merge: null,
           html_url: 'https://github.com/harlan-zw/pulld/pull/659',
         }), { status: 200 })
       }

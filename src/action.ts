@@ -163,6 +163,7 @@ import {
   normalizeStateKey,
   parseRelayToClientFrame,
   requiresReviewVerdict,
+  UNTRUSTED_ALLOWED_OUTPUTS,
   VALID_BACKENDS,
   VALID_MODEL_TIERS,
   VALID_SAFE_OUTPUTS,
@@ -1895,29 +1896,29 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
+  // A comment on a pull request carries the same words under the names of an issue.
+  const textAuthor = payloadPr ?? (isPayloadPrComment ? payloadIssue : undefined)
+  const textKeys = ['prTitle', 'prBody', ...(isPayloadPrComment ? ['issueTitle', 'issueBody'] : [])]
   const leaveOutText = (): void => {
-    const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson ?? {}
+    const context = Object.fromEntries(Object.entries(effectiveContextJson ?? {}).filter(([key]) => !textKeys.includes(key)))
     effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
     // A deleted account has no login.
-    const login = String(githubObject(payloadPr?.user)?.login ?? '').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    const login = String(githubObject(textAuthor?.user)?.login ?? '').replace(/[^\w[\]-]/g, '').slice(0, 64)
     leftOutNote = `The title and description were left out, because ${login ? `${login} is not in \`outsideAuthors\`` : 'the author is outside the repository'}`
     textLeftOut = `Title and description left out · ${login ? `${login} is not in outsideAuthors` : 'the author is outside the repository'}`
     log(`[pulld] system: ${textLeftOut}.`)
     if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
       log(`[pulld] system: Warning: outsideAuthors lists this account without [bot]. Write ${login}.`)
   }
-  // An own App can copy words by strangers. A review reads its text, and a job that can write never does.
-  let isTextByOwnApp = false
-  if (
-    payloadPr && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target')
-    && (effectiveContextJson?.prTitle !== undefined || effectiveContextJson?.prBody !== undefined)
-    && !allowsOutsideAuthor(outsideAuthors, githubObject(payloadPr.user)?.login)
-    && !await isKnownInsideAuthor(payloadPr, authorSource)
-    // A label from a maintainer asks for this pull request, so its text comes with it.
-    && !(eventAction === 'labeled' && await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper))
-  ) {
-    isTextByOwnApp = await isOwnApp(payloadPr.user, authorSource)
-    if (!isTextByOwnApp)
+  const isOutsideAuthor = async (author: Record<string, unknown>): Promise<boolean> =>
+    !allowsOutsideAuthor(outsideAuthors, githubObject(author.user)?.login) && !await isKnownInsideAuthor(author, authorSource)
+  // Words from outside that this job can get, because a maintainer asked for them or an own App wrote them.
+  let hasOutsideText = false
+  if (textAuthor && textKeys.some(key => effectiveContextJson?.[key] !== undefined) && await isOutsideAuthor(textAuthor)) {
+    const isAskedFor = (normalizedEventName !== 'pull_request' && normalizedEventName !== 'pull_request_target')
+      || (eventAction === 'labeled' && await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper))
+    hasOutsideText = isAskedFor || await isOwnApp(textAuthor.user, authorSource)
+    if (!hasOutsideText)
       leaveOutText()
   }
 
@@ -2283,8 +2284,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   // Keep PR reviews strictly read-only even when the workflow allowlist includes propose_patch for Repair handoff.
   if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
     allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
-  if (isTextByOwnApp && (trigger !== 'pr_review' || !allowedOutputs.includes('post_review')))
-    leaveOutText()
   let effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
@@ -2792,8 +2791,22 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     return null
   }
 
+  /** True when this job has a right that a job for strangers never has, or when its review can end in a merge. */
+  const canActAlone = async (): Promise<boolean> => {
+    if (basePolicyUnverifiedReason || resolvedAllowedTools?.length || allowedOutputs.some(output => !UNTRUSTED_ALLOWED_OUTPUTS.includes(output)))
+      return true
+    if (!allowedOutputs.includes('post_review') || effectivePrNumber === undefined)
+      return false
+    // Somebody can add the label or turn on auto-merge after the event. No clear answer counts as yes.
+    const live = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+    const pr = live._tag === 'Ok' ? githubObject(live.value.data) : null
+    return pr?.auto_merge !== null || !Array.isArray(pr.labels) || hasAutoMergeOptInLabel(extractLabelNames(pr.labels), effectiveAutoMergeLabel)
+  }
+  if (hasOutsideText && await canActAlone())
+    leaveOutText()
+
   // Owner/bot PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
-  if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance && !breakGlassRelaxNonEssential) {
+  if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance && !breakGlassRelaxNonEssential && !isDedicatedSecurityPass) {
     await ensureBotIdentityResolved()
     const payloadPrUser = githubObject(payloadPr?.user)
     let prAuthor = typeof payloadPrUser?.login === 'string' && payloadPrUser.login.trim().length > 0
@@ -2872,7 +2885,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         repository: options.repository,
         branchName: prHeadRef,
       }, getTrustOptions())
-    if (!isForkPr && prTitle !== undefined && (authorAllowedByList || authorAllowedAsOwnedPatchPr)) {
+    if (
+      !isForkPr && prTitle !== undefined && (authorAllowedByList || authorAllowedAsOwnedPatchPr)
+      && !(await isOutsideAuthor(prRecordForOwnership ?? {}) && await canActAlone())
+    ) {
       const resolvedPrBody = prBody ?? ''
       const templateText = await resolveEffectivePrTemplateText()
       const conformance = checkPrConformance({
@@ -3718,6 +3734,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ? getDefaultMonitorAllowedTools(routineName)
     : undefined
   let allowedTools = clampAllowedToolsForTrustTier(resolvedAllowedTools ?? defaultRoutineTools, trustTier)
+    // These two could look up the words that were left out.
+    .filter(tool => leftOutNote === undefined || (tool !== 'issue-get' && tool !== 'pr-list'))
   let resolvedToolRegistry: PulldToolRegistry | null = options.toolRegistry ?? null
 
   if (trustTier === 'trusted' && (customLoadedTools.length > 0 || allowedTools.length > 0)) {
@@ -5998,8 +6016,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(verifyForAutoRepair ? { verifyCommand: verifyForAutoRepair } : {}),
       })
       const repairContextJson: JsonObject = {
-        ...(!isTextByOwnApp && typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
-        ...(!isTextByOwnApp && typeof effectiveContextJson?.prBody === 'string' ? { prBody: effectiveContextJson.prBody } : {}),
+        ...(!hasOutsideText && typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
+        ...(!hasOutsideText && typeof effectiveContextJson?.prBody === 'string' ? { prBody: effectiveContextJson.prBody } : {}),
         ...(typeof effectiveContextJson?.diffStat === 'string' ? { diffStat: effectiveContextJson.diffStat } : {}),
         ...(typeof effectiveContextJson?.diff === 'string' ? { diff: effectiveContextJson.diff } : {}),
         autoRepair: {
