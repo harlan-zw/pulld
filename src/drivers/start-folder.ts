@@ -131,25 +131,27 @@ export async function closeOtherFiles(
 ): Promise<{ command: string, args: string[] }> {
   const { workspaceDir, agentConfigDir } = ctx.sandbox
   const program = findProgram(command, env.PATH)
-  const real = program && await findRealProgram(program, outsideEnv)
+  const real = program ? await findRealProgram(program, outsideEnv) : undefined
   return closeFiles({
     run: [
       // A program folder that surrounds the project or a login stays closed.
       ...collectPermittedToolRoBinds(env, [], [workspaceDir, agentConfigDir, ...write, ...work, ...(login ? [login] : [])]),
       ...(program ? [resolveLinkedProgram(program)?.files ?? program] : []),
-      ...(real ? [packageFolder(real) ?? real] : []),
+      ...(real ? [packageFolder(real.file) ?? real.file] : []),
       ...(guardNodePath ? [guardNodePath] : []),
     ],
     read: [workspaceDir, agentConfigDir, ...[login, env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE].filter(path => path !== undefined), ...listCertificates(env.SSL_CERT_DIR)],
     write,
     work,
-  }, real || command, args)
+    // Keep a start script when it works, because a person can set something in it.
+  }, real?.needsHome ? real.file : command, args)
 }
 
 /** A start script of a manager looks for its settings in the home folder, and a job has another one. So start the program itself. */
 export async function findStartCommand(command: string, outsideEnv: Record<string, string>): Promise<string> {
   const program = findProgram(command, outsideEnv.PATH)
-  return (program && await findRealProgram(program, outsideEnv)) || command
+  const real = program ? await findRealProgram(program, outsideEnv) : undefined
+  return real?.needsHome ? real.file : command
 }
 
 /** A folder with certificates often holds only links to files in another folder. */
