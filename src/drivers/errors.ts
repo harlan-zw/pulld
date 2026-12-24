@@ -30,9 +30,9 @@ export function isContentPolicyRefusal(diagnostic: string): boolean {
 }
 
 /**
- * True when a provider says that one request is too large, or that too much was sent in one minute.
+ * True when a provider limits one request, the last minute or its own load, and not the plan.
  * A very large change can reach such a limit alone and fails again after any wait, so it is no proof of a used-up plan.
  */
-export function isMinuteLimit(text: string): boolean {
-  return /too large|per[ _-]?min|input_token_count/i.test(text)
+export function isRequestLimit(text: string): boolean {
+  return /too large|per[ _-]?min|input_token_count|token rate limit|long context|1M context|not your usage limit/i.test(text)
 }

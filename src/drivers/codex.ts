@@ -8,12 +8,13 @@ import { execFile, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { claudeStartFolder as startFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODEX_TOO_OLD, endWithParent, holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
 import { isOffline } from './codex-network.ts'
-import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
+import { isContentPolicyRefusal, isRequestLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -183,7 +184,7 @@ function readCodexError(event: Record<string, unknown>): CodexError {
 /** Reads only the error that Codex reports for the turn. A request that is too large fails again after any wait. */
 function isCodexLimit(message: string, code: unknown): boolean {
   return /^You(?:['’]ve)? (?:hit|reached) your\b/.test(message)
-    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !isMinuteLimit(message))
+    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !isRequestLimit(message))
 }
 
 function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
@@ -766,6 +767,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
         let child: ChildProcess
         try {
           child = spawnProcess(binary, sandboxed ? ['--version'] : ['login', 'status'], {
+            // Codex reads settings from the folder where it starts, so that is never the project.
+            cwd: startFolder(env),
             env,
             detached: true,
             stdio: ['ignore', 'pipe', 'pipe'],

@@ -128,5 +128,5 @@ it('says in the status how a pause ends', () => {
   expect(describePause('review', { by: 'limit', until: at(24, 14, 2), hasReset: true }, now)).toBe('Paused until 14:03. Plan limit.')
   expect(describePause('review', { by: 'limit', until: at(28, 9, 5), hasReset: true }, now)).toBe('Paused until 28 December 09:06. Plan limit.')
   expect(describePause('review', { by: 'limit', until: at(24, 11, 2), hasReset: false }, now)).toBe('Paused until 11:03, then it tries again. Plan limit without a known reset.')
-  expect(describePause('patch', { by: 'person' }, now)).toBe('Paused until you run "pulld resume patch".')
+  expect(describePause('patch', { by: 'person' }, now)).toBe('Paused until you run "npx pulldemon resume patch".')
 })

@@ -399,6 +399,7 @@ describe('pulld service builders and security invariants', () => {
     expect(forceReinstall._tag).toBe('Ok')
     expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`).filter(call => !call.includes(' show '))).toEqual([
       'systemctl --user daemon-reload',
+      `systemctl --user reset-failed ${SERVICE_SYSTEMD_UNIT}`,
       `systemctl --user enable --now --no-block ${SERVICE_SYSTEMD_UNIT}`,
       `systemctl --user restart --no-block ${SERVICE_SYSTEMD_UNIT}`,
     ])
@@ -482,7 +483,7 @@ describe('pulld service builders and security invariants', () => {
       env: { HOME: '/Users/alice', PATH: '/opt/homebrew/bin:/usr/bin:/bin' },
       uid: 501,
       nodeBin: '/opt/homebrew/bin/node',
-      pulldBin: '/opt/homebrew/bin/pulld',
+      pulldBin: '/opt/homebrew/lib/node_modules/pulldemon/bin/pulld.mjs',
       tokenFile: '/tmp/mac-token.txt',
       withCatchup: true,
       fs: macMem.fs,
