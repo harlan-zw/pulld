@@ -60,6 +60,39 @@ describe('repository reviews', () => {
     })])
   })
 
+  it('skips the review when main moved after the last push, without a red or green review check', async () => {
+    const { jobs } = parseYaml(await readFile(join(REPO_ROOT, '.github/workflows/pulld-commands.yml'), 'utf8'))
+    // A skipped job is grey, so nobody can take it for a finished review.
+    expect(jobs.pulld).toMatchObject({ needs: 'base', if: 'needs.base.outputs.current == \'true\'' })
+    expect(jobs.base.permissions).toEqual({ contents: 'read' })
+    expect(jobs.base.environment).toBeUndefined()
+    const [step, ...others] = jobs.base.steps
+    expect(others).toEqual([])
+
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-moved-main-'))
+    tempDirs.push(dir)
+    const [output, summary] = [join(dir, 'output'), join(dir, 'summary')]
+    const compare = async (gh: string, headRepo = 'acme/app') => {
+      await writeFile(join(dir, 'gh'), `#!/bin/sh\n${gh}\n`, { mode: 0o755 })
+      await Promise.all([writeFile(output, ''), writeFile(summary, '')])
+      const { status, stdout } = spawnSync('bash', ['-c', step.run], {
+        cwd: dir,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GITHUB_REPOSITORY: 'acme/app', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, BASE_SHA: 'a'.repeat(40), HEAD_REPO: headRepo },
+        encoding: 'utf8',
+      })
+      return { status, stdout, output: await readFile(output, 'utf8'), summary: await readFile(summary, 'utf8') }
+    }
+    const reviews = { status: 0, stdout: '', output: 'current=true\n', summary: '' }
+    expect(await compare(`echo ${'a'.repeat(40)}`)).toEqual(reviews)
+    const words = 'Not reviewed. Main moved after the last push. Push again to get a review.'
+    expect(await compare(`echo ${'b'.repeat(40)}`)).toEqual({ status: 0, stdout: `::notice title=Not reviewed::${words}\n`, output: '', summary: `### Not reviewed\n\n${words}\n` })
+    // The review of a fork reads no files of the base.
+    expect(await compare(`echo ${'b'.repeat(40)}`, 'someone/app')).toEqual(reviews)
+    const unread = await compare('exit 1')
+    expect(unread.status).not.toBe(0)
+    expect(unread.output).toBe('')
+  })
+
   it('ships base files with the pinned patch and refuses a changed checkout', async () => {
     const workflow = parseYaml(await readFile(join(REPO_ROOT, '.github/workflows/pulld-commands.yml'), 'utf8'))
     const context = workflow.jobs.pulld.steps.find((step: { id?: string }) => step.id === 'context')
@@ -101,7 +134,7 @@ describe('repository reviews', () => {
     await refuses(/checkout/i)
     git('checkout', '-q', '--detach', base)
     git('update-ref', 'refs/remotes/origin/main', head)
-    await refuses(/sync.*main/i)
+    await refuses(/push again/i)
     const message = await readFile(summary, 'utf8')
     expect(message).toContain(base)
     expect(message).toContain(head)
