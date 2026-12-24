@@ -10,7 +10,7 @@ defineOgImage('Page', { title: 'Why does Claude not review my pull request?' })
 
 const SYMPTOMS = [
   { id: 'no-review', see: 'The run is green, but there is no review', line: 'prompt' },
-  { id: 'no-start', see: 'Claude does not start, or the run is red', line: 'on and permissions' },
+  { id: 'no-start', see: 'No run starts, or the run is red', line: 'on and permissions' },
   { id: 'push', see: 'One review, then nothing after a push', line: 'types' },
   { id: 'draft', see: 'A draft never gets its review', line: 'ready_for_review' },
 ]
@@ -38,61 +38,78 @@ const SYMPTOMS = [
         <h2 id="no-review">
           The run is green, but there is no review
         </h2>
-        <p>The line <code>prompt</code> decides this. It needs <code class="whitespace-nowrap">--comment</code>.</p>
+        <p>Five things can cause this. Start with the first one.</p>
+
+        <h3>1. <code class="whitespace-nowrap">--comment</code> is missing</h3>
         <p>
           We looked at 126 public files that run Claude on pull requests. 32 use Anthropic’s review plugin, and <code class="whitespace-nowrap">--comment</code> is missing in 16 of those. Claude Code <a :href="SOURCES.quickSetup">did not write it before version 2.1.229</a>. Each push can then cost a full review that nobody sees.
         </p>
-        <p>Put these two lines in place of yours. The second one <a :href="SOURCES.lineComments">lets Claude comment on lines</a>.</p>
+        <p>
+          Put these two lines in place of yours. Paste them at the start of an empty line, because the copy has the right indent. The second line <a :href="SOURCES.lineComments">lets Claude comment on lines</a>. If your <code>claude_args</code> has other flags, keep them.
+        </p>
         <CopyBlock :code="LINES.plugin" label="With Anthropic’s review plugin" />
         <p>
-          Do you use a prompt of your own? The action <a :href="SOURCES.modes">posts only what your prompt asks for</a>. So tell Claude how to post, and allow the command.
+          <strong>Merge this change before you test it.</strong> The pull request that changes the file gets no review.
         </p>
+
+        <h3>2. The pull request changes the workflow file</h3>
+        <p>The action <a :href="SOURCES.changedFile">skips it</a>, and the log says “workflow validation”. The next pull request gets its review.</p>
+
+        <h3>3. The change is very small</h3>
+        <p>The review plugin <a :href="SOURCES.plugin">stops on a trivial change</a> or an automated pull request, and it says nothing. So do not test it with a typo.</p>
+
+        <h3 id="own-prompt">
+          4. Your own prompt does not say how to post
+        </h3>
+        <p>The action <a :href="SOURCES.modes">posts only what your prompt asks for</a>. So tell Claude how to post, and allow the command.</p>
         <CopyBlock :code="LINES.ownPrompt" label="With a prompt of your own" />
-        <p>In our sample, 63 files have a prompt of their own. 35 of those prompts name no command that posts. Some of them can still post in another way.</p>
+
+        <h3>5. There is no <code>prompt</code></h3>
+        <p>
+          Then <a :href="SOURCES.noPrompt">Claude does nothing</a> on a pull request. It waits until someone <a :href="SOURCES.mentions">mentions <code>@claude</code></a>. Leave that file alone, and add <a href="#whole">the whole file below</a> as a second one. If you add a prompt to it, <a :href="SOURCES.promptOnComment">every such comment runs that prompt</a>, and nobody gets an answer.
+        </p>
 
         <h2 id="no-start">
-          Claude does not start, or the run is red
+          No run starts, or the run is red
         </h2>
-        <h3>The file waits for something else</h3>
-        <p>
-          Under <code>on</code>, the file needs <code>pull_request</code>. Many files with Claude’s action do not have it. They wait until someone <a :href="SOURCES.mentions">mentions <code>@claude</code></a> in a comment.
-        </p>
-        <h3>There is no prompt</h3>
-        <p>Without <code>prompt</code>, the run is green and <a :href="SOURCES.noPrompt">Claude does nothing</a>.</p>
-        <h3>The log says “Could not fetch an OIDC token”</h3>
-        <p>Claude cannot log in to GitHub. The job needs <a :href="SOURCES.githubLogin"><code>id-token: write</code></a>.</p>
-        <h3>The log says “workflow validation”</h3>
-        <p>The pull request adds or changes this file, so the action <a :href="SOURCES.changedFile">skips it</a>. Merge it first. The next pull request gets its review.</p>
-        <CopyBlock :code="LINES.start" label="The lines that start Claude" />
+        <p>Compare your file with these lines. The word <code>pull_request</code> starts the run, and <code class="whitespace-nowrap">id-token: write</code> lets Claude log in to GitHub.</p>
+        <CopyBlock :code="LINES.start" label="How these lines must look" is-example />
+        <ul>
+          <li><strong>No run starts.</strong> Without <code>pull_request</code>, the file waits for something else, often a comment with <code>@claude</code>. Leave it alone, and add <a href="#whole">the whole file below</a>.</li>
+          <li><strong>The log says “Could not fetch an OIDC token”.</strong> The job has no <a :href="SOURCES.githubLogin"><code>id-token: write</code></a>.</li>
+          <li><strong>Claude cannot log in to GitHub for another reason.</strong> Check that the <a :href="SOURCES.manualSetup">Claude GitHub App is installed</a> on this repository.</li>
+          <li><strong>A bot or an outsider started the run.</strong> The action <a :href="SOURCES.whoCanStart">refuses both</a>, unless you allow them.</li>
+        </ul>
 
         <h2 id="push">
           One review, then nothing after a push
         </h2>
         <p>
-          The word <code>synchronize</code> decides this. It is <a :href="SOURCES.push">GitHub’s word</a> for a push to a pull request. 26 of the 126 files do not have it, so a push starts nothing.
+          The word <code>synchronize</code> decides this. It is <a :href="SOURCES.push">GitHub’s word</a> for a push to a pull request. 26 of the 126 files do not have it, so a push starts nothing. Change only the line <code>types</code>, under <code>pull_request</code>.
         </p>
-        <CopyBlock :code="LINES.types" label="Start on a push too" />
+        <CopyBlock :code="LINES.types" label="Start on a push, and when a draft is ready" />
         <p>
-          With Anthropic’s review plugin, that is not enough. The plugin <a :href="SOURCES.plugin">stops when Claude has already commented</a>. For a review after each push, use a prompt of your own.
+          With Anthropic’s review plugin, that is not enough. The plugin <a :href="SOURCES.plugin">stops when Claude has already commented</a>. For a review after each push, use <a href="#own-prompt">a prompt of your own</a>. Every push then uses your plan or your API key.
         </p>
-        <CopyBlock :code="LINES.everyPush" label="A review after each push" />
-        <p>With <code>track_progress</code>, the action <a :href="SOURCES.progress">writes a comment</a> and updates it while Claude works. Every push then uses your plan or your API key.</p>
 
         <h2 id="draft">
           A draft never gets its review
         </h2>
         <p>
-          The review plugin <a :href="SOURCES.plugin">skips drafts</a>, and many files skip them with an <code>if</code> line. That works when the file also has <code>ready_for_review</code>. Of the 45 files that skip drafts with <code>if</code>, 5 do not have it. Then nothing starts when the draft becomes ready.
+          The review plugin <a :href="SOURCES.plugin">skips drafts</a>, and many files skip them with an <code>if</code> line. That works when the line <code>types</code> has <code>ready_for_review</code>, as <a href="#push">the one above</a> does. Of the 46 files that skip drafts with <code>if</code>, 5 do not have it. Then nothing starts when the draft becomes ready.
         </p>
-        <CopyBlock :code="LINES.draft" label="Skip drafts, and start when they are ready" />
 
         <h2 id="whole">
           The whole file
         </h2>
-        <p>
-          This is <a :href="SOURCES.example">Anthropic’s example</a> with a login for a Claude plan. Save it as <code>.github/workflows/claude-review.yml</code>. Run <a :href="SOURCES.token"><code>claude setup-token</code></a>, and save the token as the secret <code>CLAUDE_CODE_OAUTH_TOKEN</code>.
-        </p>
-        <CopyBlock :code="LINES.whole" label="claude-review.yml" />
+        <p>This is <a :href="SOURCES.example">Anthropic’s example</a> with a login for a Claude plan.</p>
+        <ol>
+          <li>Install the <a :href="SOURCES.manualSetup">Claude GitHub App</a> on the repository.</li>
+          <li>Run <a :href="SOURCES.token"><code>claude setup-token</code></a>, and save the token as the secret <code>CLAUDE_CODE_OAUTH_TOKEN</code>.</li>
+          <li>Save this file as <code>.github/workflows/claude-code-review.yml</code>, in place of your old review file. With both, you get two reviews.</li>
+          <li>Merge it. Then open a pull request with a real change.</li>
+        </ol>
+        <CopyBlock :code="LINES.whole" label="claude-code-review.yml" />
         <p>To use an API key, replace the line with the token by <code v-text="'anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}'" />.</p>
 
         <h2 id="more">
@@ -100,7 +117,6 @@ const SYMPTOMS = [
         </h2>
         <ul>
           <li><strong>Forks.</strong> By default, the action <a :href="SOURCES.forks">skips their pull requests</a>.</li>
-          <li><strong>Bots.</strong> A run that a bot starts <a :href="SOURCES.bots">fails</a>, unless <code>allowed_bots</code> names that bot.</li>
           <li><strong>Two quick pushes.</strong> They start two runs. <a :href="SOURCES.concurrency"><code>concurrency</code></a> can stop the old one.</li>
           <li><strong><code>@beta</code>.</strong> That is an old version. Change it to <code>@v1</code>, and <a :href="SOURCES.migration">rename the old settings</a>.</li>
         </ul>

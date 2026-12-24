@@ -10,63 +10,31 @@ export const SOURCES = {
   plugin: 'https://github.com/anthropics/claude-plugins-official/blob/9780cf407f5593727b668bae95a0c4ae2e0de1ae/plugins/code-review/commands/code-review.md',
   hiddenLog: `${ACTION}/docs/security.md#%EF%B8%8F-full-output-security-warning`,
   quickSetup: `${DOCS}/github-actions#quick-setup`,
-  mentions: `${DOCS}/github-actions#respond-to-claude-mentions`,
+  manualSetup: `${DOCS}/github-actions#manual-setup`,
+  mentions: `${DOCS}/github-actions#respond-to-@claude-mentions`,
+  whoCanStart: `${DOCS}/github-actions#who-can-trigger-runs`,
   modes: `${DOCS}/github-actions#interactive-and-automation-modes`,
   example: `${DOCS}/github-actions#run-a-skill`,
   token: `${DOCS}/authentication#generate-a-long-lived-token`,
   lineComments: `${ACTION}/src/mcp/install-mcp-server.ts#L156-L166`,
+  promptOnComment: `${ACTION}/src/modes/detector.ts#L33-L48`,
   noPrompt: `${ACTION}/src/entrypoints/run.ts#L301-L314`,
   githubLogin: `${ACTION}/src/github/token.ts#L55-L66`,
   changedFile: `${ACTION}/src/github/token.ts#L128-L136`,
-  progress: `${ACTION}/src/modes/tag/index.ts#L58-L60`,
   forks: `${ACTION}/docs/security.md#pull-requests-from-forks`,
-  bots: `${ACTION}/src/github/validation/actor.ts#L78-L92`,
   migration: `${ACTION}/docs/migration-guide.md`,
   push: 'https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request',
   concurrency: 'https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency',
   parser: 'https://github.com/actions/languageservices/tree/main/workflow-parser',
 }
 
-const TYPES = `on:
-  pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]`
+const TYPES = '    types: [opened, synchronize, ready_for_review, reopened]'
 
 const PLUGIN = `          prompt: "/code-review:code-review --comment \${{ github.repository }}/pull/\${{ github.event.pull_request.number }}"
           claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'`
 
-/** Lines to copy, with the indent that they have in the file. */
-export const LINES = {
-  plugin: PLUGIN,
-
-  ownPrompt: `          prompt: |
-            Review pull request \${{ github.event.pull_request.number }} for bugs. The branch is already checked out.
-            Post what you find with \`gh pr comment\`.
-          claude_args: '--allowedTools "Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"'`,
-
-  start: `${TYPES}
-
-jobs:
-  review:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-      id-token: write`,
-
-  types: TYPES,
-
-  everyPush: `          track_progress: true
-          prompt: |
-            Review this pull request for bugs. Comment on the lines that have a problem.
-          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*)"'`,
-
-  draft: `${TYPES}
-
-jobs:
-  review:
-    if: github.event.pull_request.draft == false`,
-
-  whole: `name: Claude review
+const START = `on:
+  pull_request:
 ${TYPES}
 
 jobs:
@@ -74,8 +42,26 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
-      id-token: write
+      pull-requests: read
+      issues: read
+      id-token: write`
+
+/** Lines to copy, with the indent that they have in the file. */
+export const LINES = {
+  plugin: PLUGIN,
+
+  ownPrompt: `          prompt: |
+            Review pull request \${{ github.event.pull_request.number }} for bugs.
+            Read the change with \`gh pr diff\`, and post what you find with \`gh pr comment\`.
+          claude_args: '--allowedTools "Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"'`,
+
+  types: TYPES,
+
+  /** Only to compare with, because a file has these lines once. */
+  start: START,
+
+  whole: `name: Claude review
+${START}
     steps:
       - uses: actions/checkout@v6
         with:
