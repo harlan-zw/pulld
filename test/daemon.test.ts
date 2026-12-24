@@ -1,6 +1,7 @@
 import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
+import type { TaskFailure } from '../src/types.ts'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
@@ -1544,6 +1545,82 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it('starts both lanes again after a plan limit, but never the lane that a person paused', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-lanes-resume-'))
+    const controlSocketPath = join(stateDir, 'control.sock')
+    let currentTime = Date.UTC(2026, 11, 24, 10, 0)
+    const retryAt = new Date(currentTime + 60 * 60_000).toISOString()
+    let isLimited = true
+    const sockets: MockWebSocket[] = []
+    const run = vi.fn(async () => isLimited
+      ? err<TaskFailure>({ _tag: 'Capacity', message: 'Claude reached its usage limit.', limitConfirmed: true, retryAt })
+      : ok({ finalText: 'Done', proposals: [{ type: 'comment' as const, target: 'pr' as const, number: 7, body: 'Done' }] }))
+    const start = () => startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-lanes-resume',
+      now: () => currentTime,
+      pauseCheckMs: 5,
+      env: {},
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude'] },
+      stateDir,
+      controlSocketPath,
+      drivers: [{ id: 'claude', probe: async () => ({ kind: 'claude', id: 'claude', ready: true }), run, resume: async () => err({ _tag: 'Permanent', message: 'unused' }) }],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    const connect = async () => {
+      const handle = start()
+      await handle.controlReady
+      const ws = sockets.at(-1)!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(frame => frame._tag === 'DaemonHello'))
+      const lastPaused = () => ws.sentFrames.flatMap(frame => (frame._tag === 'DaemonHello' || frame._tag === 'DaemonLanes') && frame.pausedLanes ? [frame.pausedLanes] : []).at(-1)
+      const doJob = async (id: string) => {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id, trigger: 'pr_review', backend: 'auto', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+        const events = () => ws.sentFrames.flatMap(frame => frame._tag === 'DaemonEvent' && frame.jobId === id && frame.event.type === 'job.completed' ? [frame.event.status] : [])
+        await waitFor(() => events().length > 0)
+        return events()[0]
+      }
+      return { handle, lastPaused, doJob }
+    }
+    const status = async () => {
+      const answer = await requestControl({ path: controlSocketPath, command: 'status', args: {} })
+      return answer?._tag === 'Ok' ? (answer.value as { lanes: Record<string, unknown> }).lanes : undefined
+    }
+
+    let daemon = await connect()
+    try {
+      expect((await requestControl({ path: controlSocketPath, command: 'pause', args: { lane: 'patch' } }))?._tag).toBe('Ok')
+      expect(await daemon.doJob('job-limited')).toBe('failed')
+      expect(daemon.lastPaused()).toEqual(['review', 'patch'])
+      expect(await status()).toMatchObject({ review: { paused: true, pause: { by: 'limit', hasReset: true } }, patch: { paused: true, pause: { by: 'person' } } })
+
+      // The pause and its end survive a restart.
+      await daemon.handle.stop('restart')
+      daemon = await connect()
+      expect(daemon.lastPaused()).toEqual(['review', 'patch'])
+
+      isLimited = false
+      currentTime += 60 * 60_000 + 5 * 60_000
+      await waitFor(() => daemon.lastPaused()?.join() === 'patch')
+      expect(await daemon.doJob('job-after-reset')).toBe('succeeded')
+      expect(run).toHaveBeenCalledTimes(2)
+
+      currentTime += 100 * 60 * 60_000
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(daemon.lastPaused()).toEqual(['patch'])
+      expect(await status()).toMatchObject({ review: { paused: false }, patch: { paused: true, pause: { by: 'person' } } })
+    }
+    finally {
+      await daemon.handle.stop('done')
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
   it('persists auto-paused lanes across restarts until explicit resume', async () => {
     const stateDir = await mkdtemp(join(tmpdir(), 'pulld-auto-pause-persist-'))
     const socketPath = join(stateDir, 'control.sock')
@@ -1612,7 +1689,8 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(true)
       const persisted = JSON.parse(await readFile(join(stateDir, 'paused-lanes.json'), 'utf8')) as Record<string, unknown>
-      expect(persisted).toEqual({
+      // An older version reads these two.
+      expect(persisted).toMatchObject({
         paused: ['review', 'patch'],
         reason: 'All ready providers reached their usage limit.',
       })
