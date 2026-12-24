@@ -83,6 +83,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'checks-running': [{ ...gate, checks: { state: 'running' } }],
   'clean-image': [{ ...app, change: 'The App now has a logo.', files: 3, unreadable: ['website/public/logo.png'] }],
   'reviewer-wrote': [{ ...none, headSha: gate.headSha, files: 2, words: 'I could not open `src/big.ts`, so I did not review it.' }],
+  'reviewer-asks': [{ ...none, headSha: gate.headSha, files: 1, words: 'No security defects found. Before merging, confirm c3e6139e is the upstream v4.0.2 tag commit and not a commit from a fork.', asksForCheck: true }],
   'program': [{ ...app, change: 'The App now ships its own runner.', files: 3, unreadable: ['tools/run.exe'] }],
   'built-file': [{ ...app, change: 'The Action now waits for a busy machine.', files: 3, built: ['dist/action.mjs'] }],
   'look': [release, { agent: 'Codex', runUrl: 'https://github.com/harlan-zw/harlan-nuxt/actions/runs/48479500883' }],

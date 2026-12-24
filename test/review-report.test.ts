@@ -59,6 +59,27 @@ describe('the report of a finished review', () => {
     expect(text).toContain(`**The reviewer wrote:** ${body}`)
   })
 
+  it.each([
+    'No security defects found. Before merging, confirm c3e6139e is the upstream v4.0.2 tag commit and not a commit from a fork.',
+    'No security defect in the diff; confirm 536ab0cf is a tagged v4 commit in github/codeql-action itself, not a fork, before merging.',
+  ])('asks for one check when the reviewer found nothing and only asks for that: %s', (body) => {
+    const text = renderReview(buildReviewReport({ ...base, diffText: '', review: { ...review, body } }), '')
+    expect(text).toContain('🟡 **Please check one thing yourself. No problems found.**')
+    expect(text).toContain(`**The reviewer wrote:** ${body}`)
+  })
+
+  it.each([
+    'No defects found. Confirm that the key is rotated, because it leaks in a.ts.',
+    'No problems found. Check src/big.ts yourself, I could not read it.',
+    'No problems found. The retry loop never ends. Check it before merging.',
+    'No problems found. Confirm the tag. The new query is open to SQL injection.',
+    'No problems found, but confirm that the token is not logged.',
+  ])('keeps the careful first line when a request also reports something: %s', (body) => {
+    const text = renderReview(buildReviewReport({ ...base, diffText: '', review: { ...review, body } }), '')
+    expect(text).toContain('🟡 **Please read what the reviewer wrote. It listed no problem.**')
+    expect(text).toContain(`**The reviewer wrote:** ${body}`)
+  })
+
   it('keeps such words beside a problem too, and drops a result that the first line says already', () => {
     const open = [{ ...problem, id: '1' }]
     expect(buildReviewReport({ ...base, open, review: { ...review, body: 'I could not open a.ts.' } }).words).toBe('I could not open a.ts.')

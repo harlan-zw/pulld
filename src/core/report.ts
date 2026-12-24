@@ -91,6 +91,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
     ...(words ? { words } : {}),
+    ...(words && listsNothing && !isUnconfirmed && onlyAsksForCheck(words) ? { asksForCheck: true } : {}),
     files: input.files ?? 0,
     ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
@@ -141,6 +142,18 @@ const NAMES_RESULT = /^(?:no|one|two|three|several|\d+) (?:.+ )?(?:findings?|iss
 const IS_CLEAN = /^(?:no (?:\w+ ){0,2}(?:findings?|issues?|problems?|blockers?|defects?)\b|lgtm\b|looks (?:good|clean|fine)\b)(?!.+\b(?:but|except|however|not|cannot)\b)[^.!]*[.!]?$/i
 /** A part that nobody read, or a fault that is missing in the list. A person must see these words under every result. */
 const SAYS_OTHERWISE = /\b(?:I|we|it) (?:could not|couldn't|did not|didn't|cannot|can't|was not able|were not able|was unable|were unable)\b|\bnot (?:reviewed|checked|read|opened)\b|\bfix (?:it|this|them)\b|\bopen to\b.+\b(?:injection|attacks?)\b|\b(?:is|are) (?:vulnerable|unsafe|insecure)\b/i
+
+/** Nothing found, and then one request, such as "confirm that this tag is the official one". */
+const ASKS_FOR_CHECK = /^no (?:\w+ ){0,2}(?:findings?|issues?|problems?|blockers?|defects?)\b([^.;!?]*)[.;]\s+(?:before (?:(?:you|the) )?merg(?:e|ing),?\s+)?(?:please )?(?:confirm|check|verify|make sure)\b(.*)$/i
+
+/** A second sentence or a reason can hide a fault, so then a person must read the words first. */
+function onlyAsksForCheck(said: string): boolean {
+  const [, result, request] = ASKS_FOR_CHECK.exec(said) ?? []
+  return result !== undefined && request !== undefined
+    && !SAYS_OTHERWISE.test(said)
+    && !/\b(?:but|except|however|not|cannot)\b/i.test(result)
+    && !/[.;!?]\s|\b(?:because|since|as|but|except|however)\b/i.test(request)
+}
 
 /** Words that carry meaning, without endings, so that "runs exports" and "run export" are the same. */
 function stems(text: string): Set<string> {
