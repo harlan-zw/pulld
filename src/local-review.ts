@@ -34,6 +34,7 @@ import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment, extractEffectivePreviousHeadline, hasBlockingReviewOutcome } from './action/router.ts'
 import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
+import { renewClaudeLogin } from './claude-readiness.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
 import { blocksMerge } from './core/result.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
@@ -47,7 +48,7 @@ import { readGitHubCliLogin } from './github-server.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
-import { findMacLogin, refreshMacLogin } from './mac-login.ts'
+import { findMacLogin } from './mac-login.ts'
 import { takePartialMark, UNCONFIRMED } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -2170,6 +2171,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     options.preset && `--preset ${quoteForShell(options.preset)}`,
     options.post && '--post',
   ].filter(Boolean).join(' ')
+  // For the same review once more. Without the agent that the person chose, the code could go to another company.
+  const sameReviewCommand = [
+    reviewCommand,
+    options.driver && `--driver ${options.driver}`,
+    options.model && `--model ${quoteForShell(options.model)}`,
+  ].filter(Boolean).join(' ')
   const { selection } = await probeLocalReview({
     env,
     profile,
@@ -2191,6 +2198,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const macLogin = usesClaudeLogin && platform === 'darwin' ? findMacLogin(env) : undefined
   const login = usesClaudeLogin && !macLogin ? findClaudeLogin(env, platform) : undefined
   const loginFile = login?._tag === 'Ok' ? login.value : undefined
+  // On a Mac, Claude Code cannot renew a login inside the sandbox, so a refused login leads to a second try below.
+  const renewsLogin = !options.drivers && selectedDriver.id === 'claude' && access.planLogin._tag === 'Allowed' && (platform !== 'darwin' || sandbox.value === 'none')
   // CLI agents read the scrubbed workspace patch. The HTTP driver appends it to the request.
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel: safeTargetLabel,
@@ -2376,7 +2385,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const provider = PROVIDER_LABELS[selectedDriver.id]
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
+    const renewLogin = async (): Promise<void> => {
+      const slow = setTimeout(() => options.onProgress?.('Renewing your Claude login. This can take up to a minute.'), 2000)
+      await renewClaudeLogin({ env, signal: effectiveSignal })
+      clearTimeout(slow)
+    }
     const attempt = async (): Promise<Result<ReviewTurn>> => {
+      // A stop during a renewal would sign the person out, so do it before the review and not inside it.
+      if (renewsLogin)
+        await renewLogin()
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
@@ -2396,7 +2413,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     let result = first
     if (canHaveNewLogin && first._tag === 'Err' && first.error._tag === 'Authorization' && !effectiveSignal.aborted) {
       if (macLogin === 'keychain')
-        await refreshMacLogin(env)
+        await renewLogin()
       // Claude on the host can replace the login during a review. A second sandbox picks up the new one.
       result = await attempt()
     }
@@ -2411,7 +2428,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const progress = tracker?.progress()
     return err({ ...result.error, message: [
       `Time ran out after ${job.limits.timeoutSec / 60} minutes, before ${provider} listed any problem.${progress ? ` It ${progress.toLowerCase()}.` : ''}`,
-      `Try again, or review a smaller change:\n  ${reviewCommand}`,
+      `Try again, or review a smaller change:\n  ${sameReviewCommand}`,
       'No files changed.',
       notes,
     ].filter(Boolean).join('\n\n') })

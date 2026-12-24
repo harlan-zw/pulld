@@ -2,7 +2,7 @@ import type { Result } from './types.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { claudeEnvironment } from './claude-environment.ts'
-import { readClaudeLoginState } from './claude-readiness.ts'
+import { claudeStartFolder, readClaudeLoginState } from './claude-readiness.ts'
 import { err, ok } from './types.ts'
 
 /** One true sentence about what is wrong, and the one command that comes next. */
@@ -16,7 +16,7 @@ const OWN_REVIEW_OPTIONS = ['--forward-subagent-text', '--include-hook-events']
 
 /** Asks Claude Code about itself. Returns an empty text when it does not answer. */
 function ask(env: NodeJS.ProcessEnv, question: '--version' | '--help'): Promise<string> {
-  const answer = execute('claude', [question], { env: claudeEnvironment(env), timeout: 5000, killSignal: 'SIGKILL' })
+  const answer = execute('claude', [question], { env: claudeEnvironment(env), cwd: claudeStartFolder(env), timeout: 5000, killSignal: 'SIGKILL' })
   answer.child.stdin?.end()
   return answer.then(({ stdout }) => stdout, () => '')
 }
