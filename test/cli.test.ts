@@ -1226,17 +1226,25 @@ describe('cli onboard command', () => {
       expect(parsedUi.value.json).toBe(true)
     }
 
+    expect(parseCliArguments(['ui', '--repo', 'acme/app', '--bot-name', 'review-app[bot]'])).toMatchObject({ value: { repository: 'acme/app', botName: 'review-app[bot]' } })
+    for (const wrong of [['--repo', 'acme'], ['--repo', '../user'], ['--repo', 'acme/app/x'], ['--bot-name', 'ana']])
+      expect(parseCliArguments(['ui', ...wrong])).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
     const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-ui-login-'))
     try {
       let uiOut = ''
       let uiStatusCode = 0
       const exitCode = await runCli(['ui', '--port', '0', '--socket', join(dir, 'missing.sock'), '--no-open', '--json'], {
         env: { XDG_CONFIG_HOME: join(dir, 'config') },
+        cwd: dir,
         stdout: (chunk) => {
           uiOut += chunk
         },
         stderr: () => {},
         onUiReady: async (handle) => {
+          // This folder is no project, and the page says what to do next.
+          const reports = await fetch(`${handle.origin}/api/reports`, { headers: { authorization: `Bearer ${handle.token}` } })
+          expect(await reports.json()).toMatchObject({ error: expect.stringContaining('npx pulldemon ui --repo owner/name') })
           const res = await fetch(`${handle.origin}/api/status`, {
             headers: { authorization: `Bearer ${handle.token}` },
           })
