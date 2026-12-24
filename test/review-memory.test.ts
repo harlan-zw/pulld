@@ -1,7 +1,7 @@
 import type { ReportedChecks, ReviewReport } from '../src/core/render.ts'
 import { describe, expect, it } from 'vitest'
 import { describeCoverage, renderReview } from '../src/core/render.ts'
-import { formatResultMarker, readResultMarker } from '../src/core/result.ts'
+import { formatResultMarker, readResultMarker, rememberChecks } from '../src/core/result.ts'
 import { stopWaiting, updateChecks } from '../src/core/update-checks.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
 
@@ -15,7 +15,7 @@ const fixed = { id: 'a'.repeat(64), severity: 'high' as const, confidence: 90, s
 /** Our comment, as the review wrote it with these checks. */
 function comment(extra: { [Key in keyof ReviewReport]?: ReviewReport[Key] | undefined } = {}): string {
   const full = { ...report, ...extra } as ReviewReport
-  return `<!-- pulld:cli-review:pr-7 -->\n${formatResultMarker({ result: 'review', problems: [], ...(full.checks ? { checks: full.checks.state } : {}) })}\n${renderReview(full, '<sub>Automated review</sub>', { labelFirst: true })}`
+  return `<!-- pulld:cli-review:pr-7 -->\n${formatResultMarker({ result: 'review', problems: [], ...rememberChecks(full.checks?.state) })}\n${renderReview(full, '<sub>Automated review</sub>', { labelFirst: true })}`
 }
 
 /** The exact text, and the hidden result without its key order. */
@@ -55,6 +55,27 @@ describe('the checks after a review', () => {
     expect(stopWaiting(left)).toBeUndefined()
     for (const checks of [{ state: 'passed' } as const, failed])
       expect(parts(updateChecks(left, checks))).toEqual(parts(comment({ ...extra, checks })))
+  })
+
+  it('takes the good result when a failed check runs again, also beside another reason', () => {
+    const now = { checks: { state: 'passed' } } as const
+    for (const extra of [{}, { problems: [crash] }, { notes: [note] }, { caution: 'It comes from a fork, so a maintainer must look.' }]) {
+      const red = comment({ ...extra, checks: failed })
+      expect(updateChecks(red, { state: 'passed' })).toBe(updateChecks(comment({ ...extra, checks: { state: 'running' } }), { state: 'passed' }))
+      expect(parts(updateChecks(red, { state: 'passed' }))).toEqual(parts(comment({ ...extra, ...now })))
+      // Another check can fail in the next run, and the same one can fail again.
+      const other = { state: 'failed', name: 'CI / lint', url: 'https://github.com/acme/app/runs/3' } as const
+      expect(updateChecks(red, other)).toBe(comment({ ...extra, checks: other }))
+      expect(updateChecks(red, failed)).toBeUndefined()
+    }
+  })
+
+  it('takes the first result of a repository whose checks had not started, or could not be read', () => {
+    for (const state of ['none', 'unread'] as const) {
+      for (const checks of [{ state: 'passed' }, { state: 'skipped' }, failed] as const)
+        expect(parts(updateChecks(comment({ checks: { state } }), checks))).toEqual(parts(comment({ checks })))
+      expect(stopWaiting(comment({ checks: { state } }))).toBeUndefined()
+    }
   })
 
   it('never turns the stored result into ready', () => {

@@ -26,6 +26,7 @@ import { dirname, join } from 'node:path'
 import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
 import { readBaseRules } from './base-rules.ts'
 import { startControlServer } from './control.ts'
+import { promptWithQuestion } from './core/settle.ts'
 import {
   decodeSealedSnapshot,
   formatSnapshotAad,
@@ -1742,8 +1743,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
 
     startLanesAfterLimit()
-    if (lanePauses.read(lane)) {
-      const message = `[pulld:deferred:paused] Lane "${lane}" is paused on this daemon.`
+    const pause = lanePauses.read(lane)
+    if (pause) {
+      // The end of a limit starts the lane again. Only a person ends the pause of a person.
+      const message = pause.by === 'limit'
+        ? `[pulld:deferred:plan_limit] ${pause.hasReset ? `The plan limit resets at ${new Date(pause.until).toISOString()}.` : 'The plan reached its limit.'}`
+        : `[pulld:deferred:paused] Lane "${lane}" is paused on this daemon.`
       log(`Deferring job ${job.id}: ${message}`)
       recordRecentJob({ id: job.id, repo: repoFullName, lane, trigger: job.trigger, status: 'cancelled', finishedAt: now(), message })
       emitJobEvent(job.id, {
@@ -1968,6 +1973,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         backend: activeDriver.id,
         ...(activeModel ? { model: activeModel } : {}),
         checksEarlier: true,
+        asksEarlier: true,
       })
 
       let snapshotArchive: Buffer | undefined
@@ -2091,7 +2097,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         round,
         ...(model ? { model } : {}),
         systemPrompt,
-        userPrompt: job.prompt,
+        userPrompt: promptWithQuestion(job),
         sandbox: sandbox!.paths,
         allowPartialReview,
         ...(localToolBroker ? { toolBroker: localToolBroker.config } : {}),
@@ -2280,6 +2286,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   backend: activeDriver.id,
                   ...(activeModel ? { model: activeModel } : {}),
                   checksEarlier: true,
+                  asksEarlier: true,
                 })
                 turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
                 continue

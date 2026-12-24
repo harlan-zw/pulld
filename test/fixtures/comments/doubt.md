@@ -1,4 +1,4 @@
-🟡 **Please check that you want this change.**
+🔴 **Please check that you want this change.**
 
 The repository already has this check in `ci.yml`.
 

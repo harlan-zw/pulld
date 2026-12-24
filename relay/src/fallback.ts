@@ -1,6 +1,7 @@
 import type { ConcreteAgentBackend, JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
 import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
+import { promptWithQuestion } from '../../src/core/settle.ts'
 import { asksForClassification, outputFormat } from '../../src/output-format.ts'
 import { parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
@@ -385,7 +386,7 @@ export function buildFallbackUserPrompt(spec: JobSpec): Result<string, FallbackE
     }
   }
 
-  const sections: string[] = [spec.prompt]
+  const sections: string[] = [promptWithQuestion(spec)]
 
   const { blocks } = readFallbackRules(spec)
   if (blocks.length > 0)

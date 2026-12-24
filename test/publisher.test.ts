@@ -1228,7 +1228,8 @@ describe('createSafeOutputsPublisher', () => {
     })
 
     expect(res._tag).toBe('Ok')
-    expect(overviewBody).toContain('🟢 **No problems found. 3 optional notes.**')
+    expect(overviewBody).toContain('🟡 **Please look at the notes below. No problems found.**\n\nThe reviewer is sure about some of them.\n')
+    expect(readReviewResult(overviewBody)?.result).toBe('review')
     for (const note of ['Changed-line medium note.', 'Pre-existing untouched line note.', 'Unrelated file note.'])
       expect(overviewBody).toContain(`\n- ${note} See [`)
   })
@@ -3193,7 +3194,7 @@ describe('createSafeOutputsPublisher', () => {
     })
     await delicatePub.publish({ type: 'post_review', prNumber: 77, event: 'COMMENT', body: '', comments: [], findings: [], worth: 4 })
     expect(readReviewResult(postedBodies[0]!)).toMatchObject({ result: 'delicate', flag: 'sensitive path', value: 80 })
-    expect(postedBodies[0]).toContain('🟡 **Please read this change yourself. No problems found.**\n\nIt changes `src/auth/token.ts`. A mistake there can do real harm.\n')
+    expect(postedBodies[0]).toContain('/src/auth/token.ts) yourself. No problems found.**\n\nThe rules of this repository ask a person to read it.\n')
 
     const autoMergePub = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',

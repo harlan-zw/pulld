@@ -3427,9 +3427,10 @@ describe('incomplete required security pass fails closed', () => {
       expect(finalStatusComment).toContain('pulld:reviewed-sha:1111111')
     }
     else {
-      expect(finalStatusComment).toContain('🟡 **Please check 1 earlier problem. This review did not read everything.**')
+      expect(finalStatusComment).toContain('🟡 **Please check 1 earlier problem. The security check did not finish.**')
+      expect(finalStatusComment.match(/review check fails until a review finishes\./g)).toHaveLength(1)
       expect(finalStatusComment).toContain('Not checked on this commit: Auth check bypassed on refresh token.')
-      expect(finalStatusComment).toMatch(/Reviewed \S+, but only a part of it\. The security check did not finish/)
+      expect(finalStatusComment).not.toContain('only a part of it')
     }
     expect(finalStatusComment).not.toContain('Fixed since')
     expect(resultOf(finalStatusComment).result).not.toBe('ready')
@@ -3443,7 +3444,7 @@ describe('incomplete required security pass fails closed', () => {
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
     // The comment is for everyone, so it gives the reason in plain words. The check keeps the detail.
-    expect(finalStatusComment).toContain({ daemon_offline: 'because the machine that runs reviews here is offline', daemon_busy: 'because the machine that runs reviews here is busy', deferred: 'because the machine that runs reviews here put it off' }[reason as string] ?? (reason === 'provider_capacity' ? 'review check fails until a review finishes.' : 'The security check did not finish.'))
+    expect(finalStatusComment).toContain({ daemon_offline: 'The machine that runs reviews here is offline.', daemon_busy: 'The machine that runs reviews here is busy.', deferred: 'The machine that runs reviews here put it off.' }[reason as string] ?? (reason === 'provider_capacity' ? 'review check fails until a review finishes.' : 'The security check did not finish.'))
     if (reason === 'partial_review' || primary)
       expect(finalStatusComment).not.toContain('pulld:retry:')
     else

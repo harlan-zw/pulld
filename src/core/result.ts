@@ -7,6 +7,11 @@ import { isBlockingFinding } from '../presets/scoring.ts'
  * The result of a review, stored out of sight in our own comment.
  * People read the visible words. Code reads this, so the words can change.
  */
+/** Without a result, the next reader must look again, so nothing is stored. */
+export function rememberChecks(state: string | undefined): Pick<ReviewResult, 'checks'> {
+  return state === 'passed' || state === 'failed' || state === 'running' ? { checks: state } : {}
+}
+
 export interface ReviewResult {
   result: ReviewResultName
   /** The review did not read the whole change. It is never `ready`. */
