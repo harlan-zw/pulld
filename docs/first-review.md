@@ -2,31 +2,17 @@
 
 Review a change on your machine before anyone else sees it. Nothing is posted to GitHub.
 
+From 0.29.0, you can use the Claude Code login that you already have. You need no API key.
+
 ## What you need
 
 - Node.js 24 or later, and a Git repository.
-- Linux, or Windows with WSL2. Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does.
-- Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
+- Linux, [a Mac](#on-a-mac), or [Windows with WSL2](#on-windows).
+- On Linux and WSL2: Bubblewrap. Install it with `sudo apt install bubblewrap`, or use your own package manager.
   Ubuntu 24.04 needs [one more step](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
-- An AI model on your machine. The steps below use [Ollama](https://ollama.com).
+- [Claude Code](https://claude.com/claude-code), signed in. If you are not, run `claude auth login`.
 
-Start Ollama and name a model that you have installed.
-
-```bash
-export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
-export PULLD_HTTP_MODEL=qwen2.5-coder:32b
-```
-
-Your code stays on your machine. The model reads the change and your rule files, such as `AGENTS.md`. It cannot open other files.
-
-## Check your setup
-
-```bash
-npx pulldemon doctor
-```
-
-`doctor` checks Node.js, the sandbox and your AI model. It sends no code.
-A `[FAIL]` line names the problem and the fix. You can ignore a `[SKIP]` line.
+You do not use Claude Code? [Use your ChatGPT login](#use-your-chatgpt-login), or [a model on your machine](#use-a-model-on-your-machine).
 
 ## Review a change
 
@@ -35,6 +21,8 @@ Run this in your repository.
 ```bash
 npx pulldemon review
 ```
+
+If you installed Pulldemon before, `npx` starts that older copy. Update it first with `npm install --global pulldemon@latest`.
 
 The result stays in your terminal. Pulldemon picks the change like this:
 
@@ -52,14 +40,102 @@ To review the last commit, use `--base`.
 npx pulldemon review --base HEAD~1
 ```
 
-With Claude Code, Pulldemon starts Claude's own `/code-review`. The review can read your files, but it cannot run commands.
-Every other AI model gets Pulldemon's own instructions. Claude gets them too when your `.pulld.yaml` sets `reviewPrompt` or `classifierMode: enforce`.
-
 ## Read the result
 
-A finding that says **Blocking** is a problem to fix before you merge. A **Follow-up** can wait.
-A **Partial review** has a part that Pulldemon could not read. It names that part, shows the rest, and is never Ready. Run it again to get a complete review.
+| It says | It means |
+| --- | --- |
+| **No problems found.** | The reviewer listed nothing to fix |
+| **No problems found in the part reviewed.** | The same, but a part was not reviewed |
+| **No important problems found. Claude left out smaller ones.** | Nothing important to fix. Claude does not list the small problems |
+| **Review** | A person should read the change too, also when no problem was found |
+| **Blocking findings** | Problems to fix before you merge |
+| **Follow-ups** | Smaller problems, or serious ones that the reviewer is not sure about. Check the serious ones |
+| **Partial review** | A part of the review is missing, for example because time ran out. More problems may be there. Run it again |
+
+A partial review is never **Ready**.
 A review can miss a bug, and it does not run your tests.
+
+## How Pulldemon uses your Claude login
+
+- Pulldemon starts the Claude Code program that you installed. Each review counts toward the limits of your Claude plan.
+- Claude Code sends the change, and the files that it opens, to Anthropic under your account. We receive nothing.
+- Pulldemon uses your login only for your own changes. Read [whose changes count as yours](guides/whose-changes.md).
+- If you also set up a key or your own model, Pulldemon uses that. To choose Claude, add `--driver claude`.
+- If Claude Code is not ready and you are signed in to Codex, [Pulldemon uses Codex](#use-your-chatgpt-login).
+
+Read [what the sandbox can see of your login](../COMPLIANCE.md#your-own-claude-login-in-a-local-review).
+
+Pulldemon starts Claude's own `/code-review`. The review can read your files, but it cannot run commands.
+Every other AI model gets Pulldemon's own instructions. Claude gets them too when your `.pulld.yaml` sets `reviewPrompt` or `classifierMode: enforce`.
+
+## On a Mac
+
+Pulldemon uses the sandbox that macOS has, so you install nothing for it.
+We have tested this on hosted Macs with macOS 15 and 26, and with a made-up Claude login.
+**A real Claude login on a real Mac is not tested yet.**
+
+Run this first. It opens your login inside the sandbox, and it does not use your plan.
+
+```bash
+npx pulldemon doctor
+```
+
+Then [tell us what it says](https://github.com/harlan-zw/pulld/issues/new). The output holds no login.
+
+- Over SSH, macOS keeps your Keychain locked. Run `security unlock-keychain` first.
+- You can use a token instead of the saved login. Run `claude setup-token`, then set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints. The sandbox then never opens your Keychain.
+- Codex and Antigravity do not work on a Mac yet. The background service cannot use a Claude login there.
+
+## On Windows
+
+Install Node.js, Git, Bubblewrap and Claude Code inside WSL2, and keep your repository there.
+We have tested Ubuntu 24.04 in WSL2 with a made-up Claude login. We have not tested a real login there, a ChatGPT login, or a repository under `/mnt/c`.
+
+## Use your ChatGPT login
+
+From 0.29.0, this works on Linux. It does not work on a Mac yet. You need no API key.
+Install [Codex](https://learn.chatgpt.com/docs/codex/cli) 0.147.0 or newer, and sign in with `codex login`.
+
+```bash
+npx pulldemon review --driver codex
+```
+
+- Each review counts toward the limits of your ChatGPT plan.
+- If Codex is all that you set up, you can leave out `--driver codex`. If you also use Claude Code, Claude comes first.
+- If Claude Code is not ready, Pulldemon uses Codex. Your code then goes to OpenAI. To choose yourself, add `--driver`.
+- One review runs at a time. A second one waits for up to 10 minutes.
+- Your login stays with Codex. The commands that Codex runs cannot read it or use the network.
+- The same rules decide [which changes count as yours](guides/whose-changes.md).
+
+If you have set `OPENAI_API_KEY`, Pulldemon chooses the key. To use your ChatGPT login, leave the key out:
+
+```bash
+env -u OPENAI_API_KEY npx pulldemon review --driver codex
+```
+
+Read [how Pulldemon protects this login](../COMPLIANCE.md#your-own-chatgpt-login-in-a-local-review).
+
+## Use a model on your machine
+
+Your code then stays on your machine, and you need no account.
+Start [Ollama](https://ollama.com) and name a model that you have installed.
+
+```bash
+export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
+export PULLD_HTTP_MODEL=qwen2.5-coder:32b
+npx pulldemon review
+```
+
+The model reads the change and your rule files, such as `AGENTS.md`. It cannot open other files.
+
+## Check your setup
+
+```bash
+npx pulldemon doctor
+```
+
+`doctor` checks Node.js, the sandbox and your AI model. It sends no code.
+A `[FAIL]` line names the problem and the fix. You can ignore a `[SKIP]` line.
 
 ## Ask your coding agent
 
