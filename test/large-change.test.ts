@@ -6,7 +6,7 @@ import process from 'node:process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
 
-const UNPROVEN = 'Large change: we could not confirm that the reviewer read all of it.'
+const UNPROVEN = 'We could not confirm that all of it was read.'
 
 /** How the stand-in reads the patch. It prints each line as the real Claude Code does. */
 const READS = {
@@ -113,7 +113,7 @@ describe('a change over 120,000 characters', () => {
   ])('is complete when Claude read %s (%j)', async (reads, policy) => {
     const { out, errors, json } = await review(reads, { policy })
     for (const text of [out, errors, JSON.stringify(json)])
-      expect(text).not.toMatch(/Large change|part reviewed|Partial/)
+      expect(text).not.toMatch(/We could not confirm|part reviewed|Partial/)
     expect(out).toContain('The sum is wrong')
   })
 
@@ -138,6 +138,6 @@ describe('a change over 120,000 characters', () => {
 
   it('changes nothing for a smaller one', async () => {
     const { out, errors } = await review('the first half', { rows: 3000 })
-    expect(out + errors).not.toContain('Large change')
+    expect(out + errors).not.toContain('We could not confirm')
   })
 })

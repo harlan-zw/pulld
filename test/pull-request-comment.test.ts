@@ -14,7 +14,7 @@ import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
-import { lintReviewText } from './fixtures/comment-lint.ts'
+import { CLAIMS_FIXED, lintReviewText } from './fixtures/comment-lint.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
 const MARKER = '<!-- pulld:cli-review:pr-7 -->'
@@ -226,11 +226,11 @@ describe('review --pr --post', () => {
     expect(second.comments).toHaveLength(5)
     expect(second.comments[3]).toMatchObject({ id: first.comments[3]!.id, url: first.comments[3]!.url })
     expect(second.comments[3]!.body).not.toBe(first.comments[3]!.body)
-    expect(second.comments[3]!.body).not.toMatch(/fixed|previous blocker/i)
+    expect(second.comments[3]!.body).not.toMatch(CLAIMS_FIXED)
     expect(second.comments.slice(0, 3)).toEqual(others)
     expect(second.comments[4]!.body).toBe('Thanks, I see it.')
     expect(second.out).toContain(`Your comment on GitHub is up to date:\n  ${first.comments[3]!.url}`)
-    expect(second.out).not.toMatch(/fixed/i)
+    expect(second.out).not.toMatch(CLAIMS_FIXED)
 
     // One comment. No inline comments, no review, no closed threads.
     const writes = (await github.calls()).filter(call => /-X|--method|-f |-F /.test(call) || call.startsWith('pr '))
@@ -252,14 +252,19 @@ describe('review --pr --post', () => {
       ['cannot tell', [{ id, answer: 'cannot tell' }]],
       ['says that it is still there', [{ id, answer: 'still there' }]],
     ] as const)('stays open when the reviewer %s', async (_, priorChecks) => {
-      await post([BUG])
-      await push()
+      const first = await post([BUG])
+      const sha = await push()
       const result = await post([], { priorChecks })
       const { body } = result.comments[0]!
       expect(result.comments).toHaveLength(1)
+      // A person who just pushed must see that we looked again, and never read it on the first review.
+      const isThere = priorChecks?.[0]?.answer === 'still there'
+      expect(first.comments[0]!.body + first.out).not.toMatch(/Still there|could not tell/)
+      expect(body).toContain(isThere ? `Still there as of [\`${sha.slice(0, 7)}\`]` : 'We could not tell if this is fixed.')
+      expect(result.out).toContain(isThere ? `Still there as of ${sha.slice(0, 7)}.` : 'We could not tell if this is fixed.')
       expect(body).toContain('🔴 **Fix 1 problem before you merge.**')
       expect(body).toContain('counts bytes')
-      expect(`${body}${result.out}`).not.toMatch(/fixed/i)
+      expect(`${body}${result.out}`).not.toMatch(CLAIMS_FIXED)
       expect(readReviewResult(body)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
       expect(result.code).toBe(1)
       expect(result.prompts.join('\n')).toContain('priorChecks')
@@ -282,7 +287,7 @@ describe('review --pr --post', () => {
       const { code, comments: [posted] } = await post(findings!, { priorChecks: [{ id, answer: 'gone' }] })
       expect(posted!.body).toContain('🔴 **Fix 1 problem before you merge.**')
       expect(posted!.body).toContain('A part of this review is missing, so run it again. One finding could not be read: "The limit is still wrong".')
-      expect(posted!.body).not.toMatch(/\bfixed\b/i)
+      expect(posted!.body).not.toMatch(CLAIMS_FIXED)
       expect(readReviewResult(posted!.body)?.problems).toMatchObject([{ id, state: 'open' }])
       // A later review of only the new lines must not build on this one.
       expect(readReviewResult(posted!.body)?.full).toBeUndefined()
@@ -312,7 +317,7 @@ describe('review --pr --post', () => {
       const { problems } = readReviewResult(result.comments[0]!.body)!
       expect(problems.map(problem => [problem.id, problem.state]).sort()).toEqual([[id, 'open'], [findingFingerprint(reworded), 'open']].sort())
       expect(result.comments[0]!.body).toContain('🔴 **Fix 2 problems before you merge.**')
-      expect(result.comments[0]!.body).not.toMatch(/\bfixed\b/i)
+      expect(result.comments[0]!.body).not.toMatch(CLAIMS_FIXED)
     })
 
     it('is never ready while nobody checked it', async () => {
@@ -336,7 +341,7 @@ describe('review --pr --post', () => {
       const result = await post([], { hideCommentsUntilPost: true })
       expect(result.comments[0]!.body).toContain('🟡 **Please check 1 earlier problem.**')
       expect(result.comments[0]!.body).toContain('Not checked on this commit:')
-      expect(result.comments[0]!.body).not.toMatch(/fixed/i)
+      expect(result.comments[0]!.body).not.toMatch(CLAIMS_FIXED)
     })
 
     it('asks nothing on a first review', async () => {
@@ -388,7 +393,7 @@ describe('review --pr --post', () => {
       expect(later.context).not.toContain('The limit is never checked.')
       expect(later.body).toContain('🟡 **Please check 1 problem from another reviewer.**')
       expect(later.body).toContain('**Still there:** The retry never stops. See [octocat](https://github.com/acme/app/pull/7#discussion_r2).')
-      expect(later.body).toContain('- **Gone:** The limit is never checked.')
+      expect(later.body).toContain('- **Fixed:** The limit is never checked.')
       expect(later.body).toContain('- **Cannot tell:** A comment without text.')
       expect(later.result.verdict).not.toBe('blocked')
       expect(github.state.comments[0]).toEqual(theirs)
@@ -453,9 +458,9 @@ describe('review --pr --post', () => {
   })
 
   it.each([
-    ['half', 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/upload.ts`.'],
+    ['half', 'We could not confirm that all of it was read. Not read in full: `src/upload.ts`.'],
     // Codex and a stand-in like this one do not show what they read.
-    [undefined, 'Large change: we could not confirm that the reviewer read all of it. '],
+    [undefined, 'We could not confirm that all of it was read. '],
   ] as const)('never calls a large change Ready when we saw %s of the reading', async (reads, reason) => {
     await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
     const { out, comments } = await post([], reads ? { reads } : {})
@@ -469,7 +474,7 @@ describe('review --pr --post', () => {
     await change({ 'src/auth/upload.ts': '// filler\n'.repeat(20_000) })
     const { out, runs } = await post([], { args: ['--pr', '7', '--preset', 'strict'], reads: 'whole', securityReads: 'half' })
     expect(runs).toBe(2)
-    expect(onOneLine(out)).toContain('Large change: we could not confirm that the security check read all of it. Not read in full: src/auth/upload.ts, src/upload.ts.')
+    expect(onOneLine(out)).toContain('We could not confirm that the security check read all of it. Not read in full: src/auth/upload.ts, src/upload.ts.')
   })
 
   it('says that the security check did not run on a change that it advises to close', async () => {
@@ -498,7 +503,7 @@ describe('review --pr --post', () => {
     await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
     const { out, errOut, comments } = await post([], { reads: 'whole' })
     for (const text of [out, errOut, comments[0]!.body])
-      expect(text).not.toMatch(/part reviewed|partial|left out|not read|large change/i)
+      expect(text).not.toMatch(/part reviewed|partial|left out|not read|could not confirm/i)
     expect(readFinishedReview(comments[0]!.body)?.result).toBe('ready')
   })
 

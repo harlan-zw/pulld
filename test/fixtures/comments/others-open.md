@@ -2,10 +2,10 @@
 
 **Still there:** Two exports can write the same file. See [review-bot](https://github.com/harlan-zw/pulld/pull/175#discussion_r1).
 
-<details><summary>From other reviewers: 2 gone, 1 cannot tell</summary>
+<details><summary>From other reviewers: 2 fixed, 1 cannot tell</summary>
 
-- **Gone:** A write can erase an edit made while the request arrives. See [review-bot](https://github.com/harlan-zw/pulld/pull/175#discussion_r2).
-- **Gone:** The export stays broken after the file is renamed. See [octocat](https://github.com/harlan-zw/pulld/pull/175#discussion_r3).
+- **Fixed:** A write can erase an edit made while the request arrives. See [review-bot](https://github.com/harlan-zw/pulld/pull/175#discussion_r2).
+- **Fixed:** The export stays broken after the file is renamed. See [octocat](https://github.com/harlan-zw/pulld/pull/175#discussion_r3).
 - **Cannot tell:** An old timer can clear a new preview. See [octocat](https://github.com/harlan-zw/pulld/pull/175#discussion_r4).
 
 </details>

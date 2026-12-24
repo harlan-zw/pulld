@@ -1,6 +1,6 @@
 🟡 **Please run the review again. A part of it is missing.**
 
-One finding could not be read: "The key is printed in the log".
+1 problem could not be read in full: "The key is printed in the log".
 
 **This change:** The required check now fails when the `changes` job fails. Before, GitHub counted the skipped job as a pass.  
 Reviewed [`cd83b57`](https://github.com/harlan-zw/pulld/commit/cd83b57818cb599f8a92ddc7f9ca7f3e5f72c682): both changed files. Tests not run.

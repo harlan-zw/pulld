@@ -3360,7 +3360,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(attempts).toBe(1)
     // One finding has no proof and no severity. The finding beside it still blocks.
     if (format === 'malformed' || format === 'unbalanced preamble') {
-      expect(res).toMatchObject({ _tag: 'Ok', value: { verdict: 'blocked', findings: [{ summary: 'Real bug' }], partial: { reason: '1 finding could not be read: "Missing evidence".' } } })
+      expect(res).toMatchObject({ _tag: 'Ok', value: { verdict: 'blocked', findings: [{ summary: 'Real bug' }], partial: { reason: '1 problem could not be read in full: "Missing evidence".' } } })
       return
     }
     expect(res).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { agentName, checkTitle, describeCoverage, renderNotReviewed, renderReview, reviewOutcome } from '../src/core/render.ts'
 import { renderTerminalReview } from '../src/core/terminal.ts'
 import { GITHUB_BODY_LIMIT } from '../src/review-format.ts'
-import { lintReviewText } from './fixtures/comment-lint.ts'
+import { CLAIMS_FIXED, lintReviewText } from './fixtures/comment-lint.ts'
 import { commentStates, terminalStates } from './fixtures/comment-states.ts'
 
 const problem: ReviewFindingProposal = { summary: 'The token reaches the log', proof: 'login() passes it on.', severity: 'high', confidence: 95, path: 'src/login.ts', line: 4 }
@@ -32,9 +32,9 @@ describe('the review comment', () => {
 
   it('never says that a problem is fixed without a check', () => {
     for (const [name, text] of Object.entries(commentStates)) {
-      if (!name.startsWith('fixed'))
-        // This one is about the future.
-        expect(text.replace('It runs when these problems are fixed.', '')).not.toMatch(/\bfixed\b/i)
+      // A check found the others fixed, one by one.
+      if (!/^(?:fixed|others)/.test(name))
+        expect(text).not.toMatch(CLAIMS_FIXED)
     }
   })
 
@@ -186,7 +186,7 @@ describe('the terminal text', () => {
 
   it('keeps a fixed problem apart from an open one', () => {
     const text = renderTerminalReview(terminalStates['still-open']!)
-    expect(text).toContain('could not tell if this is gone.\n\nFixed: Anyone who can push')
+    expect(text).toContain('could not tell if this is fixed.\n\nFixed: Anyone who can push')
   })
 
   it.each([40, 60, 200])('fits a window of %i columns', (width) => {

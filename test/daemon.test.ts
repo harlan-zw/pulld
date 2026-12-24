@@ -3665,7 +3665,7 @@ describe('startPulldDaemon', () => {
     const review = { type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [{ ...readable, severity: 'urgent' }] }
     const comment = { type: 'comment', target: 'pr', number: 7, body: 'Thanks.' }
     const merge = { type: 'enable_auto_merge', prNumber: 7 }
-    const reason = 'Partial review: 1 finding could not be read: "Wrong greeting".'
+    const reason = 'Partial review: 1 problem could not be read in full: "Wrong greeting".'
 
     /** Runs one job. Each turn of the agent gives the next answer, and each check of a patch fails. */
     async function runJob(job: Partial<JobSpec>, answers: unknown[][]) {
