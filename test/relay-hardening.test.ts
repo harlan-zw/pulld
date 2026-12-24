@@ -3412,7 +3412,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job70.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
     expect(resultOf(pr70Overview).result).not.toBe('ready')
-    expect(pr70Overview).toContain('Pull request diff was truncated or incomplete.')
+    expect(pr70Overview).toContain('GitHub did not send the whole change.')
     expect(resultOf(pr70Overview).green).toBe(false)
 
     // Finding 2 (Round 4): Accepted webhook delivery persists payload & retries automatically via DO alarm()
@@ -3810,7 +3810,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
 
     expect(resultOf(truncatedOverview).result).not.toBe('ready')
-    expect(truncatedOverview).toContain('Pull request diff was truncated or incomplete.')
+    expect(truncatedOverview).toContain('GitHub did not send the whole change.')
     expect(resultOf(truncatedOverview).green).toBe(false)
     expect(truncatedCheckPatch).toMatchObject({
       conclusion: 'action_required',
@@ -4138,7 +4138,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     const pr103Comment = postedComments.find(c => c.path.endsWith('/issues/103/comments'))?.body ?? ''
     expect(resultOf(pr103Comment).result).not.toBe('ready')
-    expect(pr103Comment).toContain('Nested policy coverage was incomplete across touched directories.')
+    expect(pr103Comment).toContain('Some settings in `.pulld.yaml` could not be read.')
     expect(resultOf(pr103Comment).green).toBe(false)
     expect(checkPatches.find(p => p.id === pr103CheckId)?.body).toMatchObject({
       conclusion: 'action_required',
@@ -5120,7 +5120,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
 
     expect(resultOf(pr115Overview).result).not.toBe('ready')
-    expect(pr115Overview).toContain('Nested policy coverage was incomplete across touched directories.')
+    expect(pr115Overview).toContain('Some settings in `.pulld.yaml` could not be read.')
     expect(resultOf(pr115Overview).green).toBe(false)
     expect(pr115CheckPatch).toMatchObject({
       conclusion: 'action_required',

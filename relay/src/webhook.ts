@@ -2418,31 +2418,28 @@ export async function publishWebhookJobOutputs(options: {
       return {
         kind: 'review',
         label: 'incomplete diff coverage',
-        reason: 'Pull request diff was truncated or incomplete. Review remaining changes manually.',
+        reason: 'GitHub did not send the whole change.',
       }
     }
     if (!policyCoverageComplete) {
       return {
         kind: 'review',
         label: 'incomplete policy coverage',
-        reason: 'Nested policy coverage was incomplete across touched directories. Review changes manually.',
+        reason: 'Some settings in `.pulld.yaml` could not be read.',
       }
     }
     if (!liveRevisionVerified) {
       return {
         kind: 'review',
         label: 'unverified pull request revision',
-        reason: 'Could not verify the live pull request head and base revision. Re-run the review check.',
+        reason: 'We could not confirm that this is the newest commit. Run the review again.',
       }
     }
-    // The comment names this in a line of its own.
-    if (isLargeChange)
-      return { kind: 'review', label: 'large change' }
     if (hasMalformedReview) {
       return {
         kind: 'review',
         label: 'incomplete review output',
-        reason: 'One or more review proposals were malformed and omitted structured findings. Review changes manually.',
+        reason: 'A part of the answer could not be read.',
       }
     }
     return undefined
@@ -2473,6 +2470,9 @@ export async function publishWebhookJobOutputs(options: {
           : 'No passing external CI evidence was found for this commit.',
       }
     }
+    // The comment names this in a line of its own, so it hides none of the reasons above.
+    if (isLargeChange)
+      return { kind: 'review', label: 'large change' }
     if (assessment.verdict === 'Delicate') {
       return {
         kind: 'delicate',

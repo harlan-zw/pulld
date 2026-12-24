@@ -5753,7 +5753,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(typeof payloadPr?.title === 'string' ? { title: payloadPr.title } : {}),
       ...(snapshotUrl === undefined || snapshotHeadVerified === false ? { linesOnly: true } : {}),
       ...(leftOutNote ? { leftOut: leftOutNote } : {}),
-      gap: basePolicyUnverifiedReason ?? (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
+      gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
       ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
         ? (await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository }, explicitPolicyBaseBranch, undefined, checkRunId)).checks

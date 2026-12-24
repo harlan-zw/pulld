@@ -67,8 +67,8 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
     || (input.ownReview === true && finding.scope === 'existing')
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
-  const doubt = doubtAbout(review, open.some(isBlockingFinding))
   const isUnconfirmed = isResultUnconfirmed(input.lostAnswer)
+  const doubt = doubtAbout(review, open.some(isBlockingFinding), Boolean(input.lostAnswer?.length) && !isUnconfirmed)
   const leftOutSmaller = review.body.trim() === LEFT_OUT_SENTENCE
   const said = leftOutSmaller ? '' : review.body.trim()
   const listsNothing = !open.some(finding => isBlockingFinding(finding) || serious(finding))
@@ -118,14 +118,17 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
 }
 
 /** A person decides if a change is wanted. A tool must never tell a teammate that their work is worthless. */
-function doubtAbout(review: Review, hasProblems: boolean): string | undefined {
+function doubtAbout(review: Review, hasProblems: boolean, isAnswerLost: boolean): string | undefined {
   if (review.scopeFit === 'WrongPremise')
     return 'It may solve the wrong problem.'
   if (review.visionFit === 'Misaligned')
     return 'It may not fit what this project is for.'
   if (review.worth === 0 || review.value === 0)
     return 'The reviewer saw no clear use for it.'
-  return review.event === 'REQUEST_CHANGES' && !hasProblems ? 'The reviewer asked for changes and named no problem.' : undefined
+  if (review.event !== 'REQUEST_CHANGES' || hasProblems)
+    return undefined
+  // The problem can be in the part of the answer that we could not read.
+  return isAnswerLost ? 'The reviewer asked for changes.' : 'The reviewer asked for changes and named no problem.'
 }
 
 /** Some reviewers put their result here instead. The first line of the comment says that already. */

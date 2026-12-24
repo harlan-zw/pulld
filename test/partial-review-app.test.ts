@@ -151,3 +151,14 @@ it('never calls a large change Ready, and never merges it', async () => {
   expect(blocked).toMatchObject({ labels: ['pulld:blocked'], check: { conclusion: 'action_required' } })
   expect(blocked.comment).toContain('Large change: we could not confirm')
 })
+
+it.each([
+  ['a failed check', [review()], [{ name: 'ci', status: 'completed', conclusion: 'failure' }], 'pulld:blocked', 'checks failing', '`ci` failed on this commit'],
+  ['a review without its findings', [review(), { ...review(), findings: undefined }], undefined, 'pulld:needs-review', 'incomplete review output', 'A part of the answer could not be read.'],
+])('does not hide %s behind a large change', async (_name, proposals, checks, label, flag, text) => {
+  const seen = await publish(proposals as SafeOutputProposal[], false, { isLargeChange: true, ...(checks ? { checks } : {}) })
+  expect(seen).toMatchObject({ merged: false, labels: [label] })
+  expect(readReviewResult(seen.comment)).toMatchObject({ result: 'review', flag })
+  expect(seen.comment).toContain(text)
+  expect(seen.comment).toContain('Large change: we could not confirm that the reviewer read all of it.')
+})
