@@ -214,7 +214,7 @@ describe('a change of another person', () => {
     await writeProgram(join(github.checkout, 'node_modules/.bin/pulldemon'), pulldemonProgram)
     // It checks that it can read the change, and that nothing there can run or change a setting.
     await writeProgram(join(github.root, 'own/codex'), `#!/bin/sh
-case "$*" in "login status") echo "Logged in using an API key"; exit 0;; --version) echo "codex-cli 0.200.0"; exit 0;; esac
+case "$*" in "login status") echo "Logged in using an API key"; exit 0;; --version) echo "codex-cli 0.200.0"; exit 0;; "sandbox "*) exit 0;; esac
 [ -f git ] && [ ! -x git ] && [ ! -e node_modules ] && [ ! -e .npmrc ] && place="beside the change"
 [ -e "${github.root}/checkout" ] && where=machine || where=sandbox
 [ $where = machine ] && echo "own codex $place" >> ${log}
