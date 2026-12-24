@@ -13,7 +13,7 @@ import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
-import { closeOtherFiles, homeFolders, jobHome, startFolder } from './start-folder.ts'
+import { closeOtherFiles, findStartCommand, homeFolders, jobHome, startFolder } from './start-folder.ts'
 
 export interface CodexDriverOptions {
   binary?: string
@@ -279,8 +279,8 @@ async function startSeparately(ctx: DriverRunContext, command: string, args: str
   })
   const own = { ...env, ...homeFolders(home), TMPDIR: tmp }
   return ctx.sandbox.closesFiles
-    ? { ...closeOtherFiles(ctx, command, args, own, { write: [codexHome, loginFolder], work: hasShell ? [ctx.sandbox.workspaceDir, home, tmp] : [] }), env: own }
-    : { command, args, env: own }
+    ? { ...await closeOtherFiles(ctx, command, args, own, { write: [codexHome, loginFolder], work: hasShell ? [ctx.sandbox.workspaceDir, home, tmp] : [], outsideEnv: env }), env: own }
+    : { command: await findStartCommand(command, env), args, env: own }
 }
 
 export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver {

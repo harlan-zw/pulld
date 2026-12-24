@@ -797,6 +797,11 @@ export function findProgram(command: string, pathVar: string | undefined): strin
   return candidates.find(candidate => existsSync(candidate))
 }
 
+/** The whole folder of the npm package that a program belongs to. */
+export function packageFolder(program: string): string | undefined {
+  return /^.*\/node_modules\/(?:@[^/]+\/)?[^/]+(?=\/)/.exec(program)?.[0]
+}
+
 /**
  * The real file behind a program link, and the files that it needs: its whole npm package folder, or
  * the one file that a native installer links to. Undefined when the program is not a link.
@@ -805,7 +810,7 @@ export function resolveLinkedProgram(program: string): { target: string, files: 
   const target = realpathSync(program)
   if (target === program || !isPermittedHostPath(target))
     return undefined
-  return { target, files: /^.*\/node_modules\/(?:@[^/]+\/)?[^/]+(?=\/)/.exec(target)?.[0] ?? target }
+  return { target, files: packageFolder(target) ?? target }
 }
 
 export function buildBwrapCommand(
