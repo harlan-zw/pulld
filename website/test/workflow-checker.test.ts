@@ -109,7 +109,8 @@ describe('files without an answer', () => {
   })
 
   it('names the files that could run Claude', async () => {
-    expect(await checkWorkflow(file({ uses: './.github/actions/review' }))).toEqual({ status: 'no-claude', files: ['./.github/actions/review'] })
+    expect(await checkWorkflow('on: pull_request\njobs:\n  review:\n    uses: acme/ci/.github/workflows/claude.yml@v1\n')).toEqual({ status: 'no-claude', files: ['acme/ci/.github/workflows/claude.yml@v1'] })
+    expect(await checkWorkflow(file({ uses: './.github/actions/review' }))).toEqual({ status: 'no-claude', files: [] })
   })
 })
 

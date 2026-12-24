@@ -39,7 +39,7 @@ export function readAction(workflow: Workflow, claude: ClaudeStep): Inside {
   const { inputs } = claude
   const version = versionOf(workflow, claude)
   if (!/^v1(?:\.\d+)*$/.test(version))
-    return perhaps(version === 'commit' ? 'a commit (the file does not name its version)' : `the version \`${version}\` (we have not read it)`)
+    return perhaps(version === 'commit' ? 'the commit of Claude’s action (the file does not name its version)' : `the version \`${version}\` (we have not read it)`)
   const setting = Object.keys(inputs).find(name => !SETTINGS.includes(name))
   if (setting)
     return perhaps(`the setting \`${setting}\` (${ACTION_VERSION} does not have it)`)

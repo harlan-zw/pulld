@@ -85,7 +85,7 @@ export function findClaudeSteps({ jobs }: Workflow): ClaudeStep[] {
   }))
 }
 
-/** Other files that this one runs. Claude can be in one of them. */
+/** Other workflow files that this one calls. Claude can be in one of them. */
 export function filesCalledBy({ jobs }: Workflow): string[] {
-  return Object.values(jobs).flatMap(job => [job.uses, ...stepsOf(job).map(step => step.uses)]).map(String).filter(name => name.startsWith('./') || name.includes('/.github/workflows/'))
+  return Object.values(jobs).flatMap(job => job.uses ? [String(job.uses)] : [])
 }
