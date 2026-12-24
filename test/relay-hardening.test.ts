@@ -2816,7 +2816,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
   it('closes a finding when a maintainer replies to it, and not for a reader', async () => {
     const secret = 'whsec_reply_decision_001'
     const github = threadGitHub('GitHub App')
-    const { threads: [first, second] } = await github.review({ findings: [finding('Raw token is printed'), finding('Loop never stops')] })
+    const { threads: [first, second] } = await github.review({ findings: [finding('The getter has no "get" in its name'), finding('Loop never stops')] })
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
       const { pathname } = new URL(String(input instanceof Request ? input.url : input))
       if (pathname === '/app')
@@ -2844,15 +2844,15 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       expect(job.snapshotUrl).toContain(`/v1/snapshots/snap_wh_reply-${login}`)
       for (const event of [
         { type: 'job.claimed', daemonId: 'daemon-reply', backend: 'claude' },
-        { type: 'job.proposal', round: 1, proposal: { type: 'reply_review_comment', prNumber: 7, commentId: thread!.id, body: 'The CLI needs it.', decision: 'on purpose' } },
+        { type: 'job.proposal', round: 1, proposal: { type: 'reply_review_comment', prNumber: 7, commentId: thread!.id, body: 'That is your style.', decision: 'on purpose' } },
         { type: 'job.completed', status: 'succeeded' },
       ])
         await daemon.send({ _tag: 'DaemonEvent', jobId: job.id, event })
       await h.flushWaitUntil('default')
     }
     expect(github.state.comments.filter(({ user }) => user.login === 'pulld-bot[bot]').slice(2).map(({ body }) => body.split('\n').find(line => /^\w/.test(line)))).toEqual([
-      'The CLI needs it.',
-      'Got it, this is on purpose. I will not raise it again on this pull request.',
+      'That is your style. Only a person who can push here can close a finding, so it stays open.',
+      'Got it, this is on purpose. It no longer blocks this pull request, but a person must look before the merge.',
     ])
     expect(github.state.resolved).toEqual(new Set([second!.id]))
   })

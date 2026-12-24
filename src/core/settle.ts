@@ -121,7 +121,7 @@ export function settleProblems(input: {
 }): SettledReview {
   const matches = matchProblems(input.raised, input.before, input.checks, input.isOutdated === true)
   const left = new Set(input.before)
-  const used = new Set(input.before.map(problem => problem.id))
+  const used = new Set([...input.before, ...input.raised].flatMap(({ id }) => id ?? []))
   // A finding that is a known problem says nothing about its neighbour.
   const unknown = input.raised.filter(finding => !matches.has(finding))
   // Without an answer, the same title at another place can be the old problem that moved, or a second one.
@@ -133,7 +133,7 @@ export function settleProblems(input: {
     const problem = matches.get(finding)
     if (problem)
       left.delete(problem)
-    return { ...withFirstRating(finding, problem), id: problem?.id ?? numberId(findingFingerprint(finding), used), ...(problem ? { ...rememberedOf(problem), ...seenAgain(problem, !finding.carried) } : input.before.some(other => left.has(other) && isMoved(other, finding)) ? { unsure: true } : {}) }
+    return { ...withFirstRating(finding, problem), id: problem?.id ?? finding.id ?? numberId(findingFingerprint(finding), used), ...(problem ? { ...rememberedOf(problem), ...seenAgain(problem, !finding.carried) } : input.before.some(other => left.has(other) && isMoved(other, finding)) ? { unsure: true } : {}) }
   })
   // Only the reviewer can say that a new finding is an old problem in other words. Then it shows once, with its first id.
   for (const problem of left) {

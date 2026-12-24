@@ -195,7 +195,7 @@ export interface PriorCheck {
 
 /** What a person means with a reply to one of our findings. Missing means that nobody knows, and then nothing closes. */
 export type ReplyDecision = typeof REPLY_DECISIONS[number]
-const REPLY_DECISIONS = ['on purpose', 'not a problem', 'not now', 'claims fixed', 'question', 'keep'] as const
+const REPLY_DECISIONS = ['on purpose', 'not a problem', 'not now', 'open again', 'claims fixed', 'question', 'keep'] as const
 
 /** What the agent saw in the newest code when a person said that it is fixed. `quote` is the exact line that proves it. */
 export type ReplyCheck = Pick<PriorCheck, 'answer' | 'line'> & Pick<ReviewFindingProposal, 'path' | 'quote'>

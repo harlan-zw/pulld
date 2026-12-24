@@ -1,14 +1,17 @@
-import type { ReviewResult, StoredDecision, StoredProblem } from '../core/result.ts'
+import type { ClosedFinding, FindingState, FindingStep } from '../core/closing.ts'
+import type { ReviewResult, StoredProblem } from '../core/result.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { PullRequestFile } from '../presets/merge-risk.ts'
+import type { ReviewFindingProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
+import { Buffer } from 'node:buffer'
+import { findingState, isStillClosed, separateFromClosed } from '../core/closing.ts'
 import { blocksMerge, readDecisionMarker, readProblemMarker } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
-import { cleanFindingSummary, extractDismissedFingerprints, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, readVisibleFindingStatus } from '../review-format.ts'
-import { ok } from '../types.ts'
-import { isReviewAuthor, isTrustedBotAuthor, MAX_STATE_ISSUE_PAGES } from './types.ts'
+import { cleanFindingSummary, extractDismissedFingerprints, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, problemId, readVisibleFindingStatus } from '../review-format.ts'
+import { isReviewAuthor, isTrustedBotAuthor, isUnsafeRawDiffPath, MAX_STATE_ISSUE_PAGES } from './types.ts'
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -24,6 +27,23 @@ const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number:
               path
               line
               originalLine
+              url
+              diffHunk
+              author {
+                __typename
+                login
+              }
+            }
+          }
+          replies: comments(last: 20) {
+            nodes {
+              body
+              createdAt
+              lastEditedAt
+              url
+              replyTo {
+                databaseId
+              }
               author {
                 __typename
                 login
@@ -41,6 +61,7 @@ export const THREAD_CLOSED_MARKER = '<!-- pulld:thread-closed -->'
 
 export interface OwnThread {
   id: string
+  isResolved: boolean
   comment: { id: unknown, body: string }
   problem: StoredProblem
   /** GitHub still knows the line. An outdated thread has only the line of its first review. */
@@ -63,15 +84,15 @@ export async function readReviewThreads(
 
 type EarlierSource = Pick<GitHubRestHelper, 'paginate'>
 
-/** Our comment on a pull request, and the problems that a person dismissed. Undefined when GitHub does not show the comments. */
+/** Our comment on a pull request, and everything that our bot wrote there. Undefined when GitHub does not show the comments. */
 export async function readEarlierComment(
   github: EarlierSource,
   repoPath: string,
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
-): Promise<{ id: unknown, body: string | undefined, dismissed: Set<string> } | undefined> {
+): Promise<{ id: unknown, body: string | undefined, own: Record<string, unknown>[] } | undefined> {
   const marker = formatOverviewMarker(prNumber)
-  const bodies: string[] = []
+  const own: Record<string, unknown>[] = []
   let id: unknown
   let body: string | undefined
   const listed = await github.paginate('comment', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
@@ -80,21 +101,25 @@ export async function readEarlierComment(
       for (const item of items.map(githubObject)) {
         if (typeof item?.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
           continue
-        bodies.push(item.body)
+        own.push(item)
         if (body === undefined && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(marker))
           ({ id, body } = { id: item.id, body: item.body })
       }
     },
   })
-  return listed._tag === 'Ok' ? { id, body, dismissed: extractDismissedFingerprints(bodies) } : undefined
+  return listed._tag === 'Ok' ? { id, body, own } : undefined
 }
 
-/** A thread that we opened and that is still open, with the problem in it. `isRemarkBlocker` is for a review that asked for changes and rated nothing. */
-export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAuthorOptions, isRemarkBlocker = false): OwnThread | undefined {
+function nodesOf(connection: unknown): Record<string, unknown>[] {
+  const nodes = githubObject(connection)?.nodes
+  return Array.isArray(nodes) ? nodes.map(githubObject).filter(node => node !== null) : []
+}
+
+/** A thread that we opened, with the problem in it. `isRemarkBlocker` is for a review that asked for changes and rated nothing. */
+export function readOwnThread(node: unknown, trustOptions: TrustedStateAuthorOptions, isRemarkBlocker = false): OwnThread | undefined {
   const thread = githubObject(node)
-  const comments = githubObject(thread?.comments)
-  const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
-  if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || !thread.id.trim() || typeof comment?.body !== 'string')
+  const [comment] = nodesOf(thread?.comments)
+  if (!thread || typeof thread.id !== 'string' || !thread.id.trim() || typeof comment?.body !== 'string')
     return
   const { body } = comment
   const login = readAuthorLogin(githubObject(comment.author))
@@ -110,6 +135,7 @@ export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAutho
     return
   return {
     id: thread.id,
+    isResolved: thread.isResolved === true,
     comment: { id: comment.databaseId, body },
     isPlaced: typeof comment.line === 'number',
     lines: [comment.line, comment.originalLine, stored?.line].filter(line => typeof line === 'number'),
@@ -132,44 +158,92 @@ function isOwnBot(comment: Record<string, unknown>, trustOptions: TrustedStateAu
 /** The finding that a comment of our own bot shows, from the REST answer about that comment. */
 export function readOwnFinding(comment: Record<string, unknown>, trustOptions: TrustedStateAuthorOptions): StoredProblem | undefined {
   const { id, body, path, line, original_line: originalLine, user: author } = comment
-  return isOwnBot(comment, trustOptions) ? readOwnOpenThread({ id: String(id), comments: { nodes: [{ databaseId: id, body, path, line, originalLine, author }] } }, trustOptions)?.problem : undefined
+  return isOwnBot(comment, trustOptions) ? readOwnThread({ id: String(id), comments: { nodes: [{ databaseId: id, body, path, line, originalLine, author }] } }, trustOptions)?.problem : undefined
 }
 
 /** GitHub can need a moment between the two times of a new comment. */
 const SAME_MOMENT_MS = 5_000
+/** Later than every decision. GitHub does not say when a person opened a thread again. */
+const LATEST = '9999-12-31T00:00:00Z'
 
-/**
- * The decision in a reply of our own bot. Anybody who can push can edit that reply later, so an edited one counts for
- * nothing. Neither does the same text in another thread, or anywhere below the first lines.
- */
-export function readOwnDecision(reply: Record<string, unknown>, trustOptions: TrustedStateAuthorOptions): StoredDecision | undefined {
-  const decision = typeof reply.body === 'string' && isOwnBot(reply, trustOptions) ? readDecisionMarker(reply.body) : undefined
-  const isUntouched = Date.parse(String(reply.updated_at)) - Date.parse(String(reply.created_at)) <= SAME_MOMENT_MS
-  return isUntouched && reply.in_reply_to_id === decision?.thread ? decision : undefined
+/** The line of code that a review comment stands on, from the piece of the diff that GitHub shows above it. */
+export function codeOf(diffHunk: unknown): string | undefined {
+  return typeof diffHunk === 'string' ? diffHunk.split('\n').at(-1)?.slice(1).trim() : undefined
 }
 
-/** The findings on this pull request that a person closed with a reply. When our reply is gone, the finding is open again. */
-export async function readClosedByReply(
-  github: EarlierSource,
-  repoPath: string,
-  prNumber: number,
-  trustOptions: TrustedStateAuthorOptions,
-): Promise<Result<StoredProblem[], TaskFailure>> {
-  const read = await github.paginate('review', `${repoPath}/pulls/${prNumber}/comments?per_page=100`, { maxPages: MAX_STATE_ISSUE_PAGES })
-  if (read._tag === 'Err')
-    return read
-  const comments = read.value.items.map(githubObject).filter(comment => comment !== null)
-  return ok(comments.flatMap((reply) => {
-    const decision = readOwnDecision(reply, trustOptions)
-    const root = decision && comments.find(({ id }) => id === decision.thread)
-    const problem = root && readOwnFinding(root, trustOptions)
-    return problem?.id === decision?.id && problem ? [problem] : []
-  }))
+/**
+ * Everything that is closed on this pull request, from our threads and from our answers to a ticked box.
+ * A decision counts only in the first lines of a reply that our own bot wrote in that thread. Anybody who can push can
+ * edit it later, so an edited one counts for nothing.
+ */
+export function readClosed({ threads, comments, trustOptions }: {
+  threads: readonly unknown[] | undefined
+  /** What our bot wrote in the conversation. */
+  comments: readonly Record<string, unknown>[]
+  trustOptions: TrustedStateAuthorOptions
+}): ClosedFinding[] {
+  const found = new Map<string, Pick<ClosedFinding, 'problem' | 'code'> & { steps: FindingStep[] }>()
+  const entryOf = (id: string) => {
+    const entry = found.get(id) ?? { steps: [] }
+    found.set(id, entry)
+    return entry
+  }
+  const isBot = (author: unknown) => isOwnBot({ user: { login: readAuthorLogin(githubObject(author)) } }, trustOptions)
+  for (const node of threads ?? []) {
+    const own = readOwnThread(node, trustOptions)
+    const [root] = nodesOf(githubObject(node)?.comments)
+    if (!own)
+      continue
+    const entry = Object.assign(entryOf(own.problem.id), { problem: own.problem, code: codeOf(root?.diffHunk) })
+    for (const { body, createdAt, lastEditedAt, url, replyTo, author } of nodesOf(githubObject(node)?.replies)) {
+      const decision = lastEditedAt === null && isBot(author) ? readDecisionMarker(String(body)) : undefined
+      if (decision?.id === own.problem.id && decision.thread === own.comment.id && githubObject(replyTo)?.databaseId === own.comment.id)
+        entry.steps.push({ at: String(createdAt), decision: decision.decision, by: decision.by, url: String(url) })
+    }
+    // We mark a thread when we close it, so a person opened this one again.
+    if (!own.isResolved && own.comment.body.includes(THREAD_CLOSED_MARKER))
+      entry.steps.push({ at: LATEST, decision: 'open again' })
+  }
+  for (const comment of comments) {
+    const body = String(comment.body)
+    const isUntouched = Date.parse(String(comment.updated_at)) - Date.parse(String(comment.created_at)) <= SAME_MOMENT_MS
+    const decision = isUntouched && isOwnBot(comment, trustOptions) ? readDecisionMarker(body) : undefined
+    for (const id of extractDismissedFingerprints([body])) {
+      const entry = entryOf(id)
+      const known = decision?.id === id ? decision : undefined
+      entry.problem ??= known?.problem
+      entry.steps.push({ at: String(comment.created_at ?? ''), decision: 'dismissed', by: known?.by, url: typeof comment.html_url === 'string' ? comment.html_url : undefined })
+    }
+  }
+  return [...found].flatMap(([id, { steps, problem, code }]) => {
+    const { is, ...state } = findingState(steps) as Extract<FindingState, { is: 'closed' }>
+    return is === 'closed' ? [{ id, ...state, problem, code }] : []
+  })
+}
+
+/** The lines of a file at a commit. Undefined when GitHub does not show them. */
+export async function readFileLines(github: Pick<GitHubRestHelper, 'request'>, repoPath: string, path: string, commit: string, signal?: AbortSignal): Promise<string[] | undefined> {
+  if (isUnsafeRawDiffPath(path))
+    return
+  const file = await github.request('read', `${repoPath}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(commit)}`, { signal })
+  const content = file._tag === 'Ok' ? githubObject(file.value.data)?.content : undefined
+  return typeof content === 'string' ? Buffer.from(content, 'base64').toString('utf8').split('\n') : undefined
+}
+
+/** Keeps a different or a worse finding apart from a closed one with the same title. Reads a file only when its lines moved. */
+export async function keepApart(github: Pick<GitHubRestHelper, 'request'>, repoPath: string, headSha: string | undefined, findings: readonly ReviewFindingProposal[], closed: readonly ClosedFinding[]): Promise<ReviewFindingProposal[]> {
+  const files = new Map<string, string[] | undefined>()
+  for (const finding of headSha ? findings : []) {
+    const match = closed.find(({ id }) => id === problemId(finding))
+    if (match?.code && finding.path && !files.has(finding.path) && !isStillClosed(finding, match))
+      files.set(finding.path, await readFileLines(github, repoPath, finding.path, headSha!))
+  }
+  return separateFromClosed(findings, closed, ({ path, line }) => files.get(path ?? '')?.[(line ?? 0) - 1])
 }
 
 /** What the reviewer gets to know about them. The id alone says nothing to it. */
-export function closedContext(problems: readonly StoredProblem[]): { path?: string, line?: number, summary: string }[] {
-  return problems.slice(0, 100).map(({ path, line, summary }) => ({ ...(path ? { path } : {}), ...(line !== undefined ? { line } : {}), summary }))
+export function closedContext(closed: readonly ClosedFinding[]): { path?: string, line?: number, summary: string }[] {
+  return closed.flatMap(({ problem }) => problem ?? []).slice(0, 100).map(({ path, line, summary }) => ({ ...(path ? { path } : {}), ...(line !== undefined ? { line } : {}), summary }))
 }
 
 /** GraphQL leaves `[bot]` out of the login of an app. */
@@ -236,7 +310,7 @@ export function recallProblems(input: {
   const taken = new Set<StoredProblem>()
   const doubts: [OwnThread, StoredProblem, StoredProblem[]][] = []
   let found = 0
-  const open = (input.threads ?? []).flatMap(node => readOwnOpenThread(node, input.trustOptions, isRemarkBlocker) ?? []).toSorted((a, b) => Number(isFixedThread(a.comment.body)) - Number(isFixedThread(b.comment.body)))
+  const open = (input.threads ?? []).flatMap(node => readOwnThread(node, input.trustOptions, isRemarkBlocker) ?? []).filter(({ isResolved }) => !isResolved).toSorted((a, b) => Number(isFixedThread(a.comment.body)) - Number(isFixedThread(b.comment.body)))
   // Without the threads, GitHub did not answer, and the memory stays as it is.
   const isOpen = (threadId: number) => !input.threads || open.some(({ comment }) => comment.id === threadId)
   for (const thread of open) {

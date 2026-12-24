@@ -3,6 +3,7 @@ import type { SettledReview } from '../core/settle.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { ReviewRiskFlag } from '../review-format.ts'
 import type { SafePublisherOptions } from './types.ts'
+import { closedBlockers, describeClosed } from '../core/closing.ts'
 import { agentName, asksPerson, checkTitle, renderReview, renderReviewLabel } from '../core/render.ts'
 import { buildReviewReport } from '../core/report.ts'
 import { hasAdvisoryFindingRisk } from '../presets/scoring.ts'
@@ -103,6 +104,9 @@ export function reportReview(options: SafePublisherOptions, proposal: Review, se
     ...(partial?.previousBlocked ? { notCleared: true } : {}),
     ...(options.autoMergeEnabled ? { autoMerge: true } : {}),
   })
+  const closed = closedBlockers(options.closed ?? [])
+  if (closed.length > 0)
+    report.closed = closed.map(one => describeClosed({ ...one, problem: { ...one.problem, summary: clean(one.problem.summary) } }))
   const risk = riskFlag ?? (hasAdvisoryFindingRisk(settled.open) ? { kind: 'review' as const, label: 'advisory findings' } : undefined)
   // Its own words name a better reason, when they have one.
   if (!risk || asksPerson(report))

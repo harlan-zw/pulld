@@ -1,4 +1,4 @@
-import type { ActionWebSocket } from '../../src/action.ts'
+import type { ActionWebSocket, RunActionOptions } from '../../src/action.ts'
 import type { JobEventPayload, JobSpec, ReviewFindingProposal, SafeOutputProposal } from '../../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { preparePlane1WebhookJob, publishWebhookJobOutputs } from '../../relay/src/webhook.ts'
@@ -17,7 +17,9 @@ const repository = 'acme/app'
 const baseSha = 'b'.repeat(40)
 export const FIRST = '1'.repeat(40)
 export const SECOND = '2'.repeat(40)
-const OWN = { login: 'pulld-bot[bot]', type: 'Bot' }
+const APP = { login: 'pulld-bot[bot]', type: 'Bot' }
+/** Our name in a workflow that has only the token of its job. */
+export const JOB_TOKEN = { login: 'github-actions[bot]', type: 'Bot' }
 
 export interface ReviewComment {
   id: number
@@ -37,6 +39,17 @@ export interface ReviewComment {
   pull_request_url: string
 }
 
+/** A comment in the conversation of a pull request, other than our review. */
+export interface Note {
+  id: number
+  pull: number
+  body: string
+  user: { login: string, type: string }
+  created_at: string
+  edited_at: string | null
+  html_url: string
+}
+
 export function finding(summary: string, more: Partial<ReviewFindingProposal> = {}): ReviewFindingProposal {
   return { summary, proof: `${summary} when the list is empty.`, severity: 'high', confidence: 95, path: 'src/a.ts', line: 1, scope: 'change', ...more }
 }
@@ -45,19 +58,38 @@ export function finding(summary: string, more: Partial<ReviewFindingProposal> = 
  * A repository on GitHub with one bot of ours, reached through the Action or through the App. It keeps comments, replies
  * and threads between jobs, so a test sees what a person sees.
  */
-export function threadGitHub(route: Route) {
+export function threadGitHub(route: Route, bot = APP) {
   const state = {
     head: FIRST,
     /** The files at the newest commit. */
-    files: { 'src/a.ts': 'print(rawToken)\nexport {}\n' } as Record<string, string>,
+    files: { 'src/a.ts': 'export const user = read\nexport {}\n', 'src/b.ts': 'export {}\n' } as Record<string, string>,
+    /** `.pulld.yaml` on the base branch. */
+    policy: '',
+    /** What a push replaced, by commit. */
+    older: {} as Record<string, Record<string, string>>,
+    changed: ['src/a.ts'],
+    /** More proposals of the agent after its review. */
+    extra: [] as SafeOutputProposal[],
+    /** Runs before GitHub answers a call, and can answer instead. */
+    before: undefined as undefined | ((call: string) => Promise<Response | void> | Response | void),
+    after: undefined as undefined | ((call: string) => Promise<Response | void> | Response | void),
+    autoMerge: false,
+    check: undefined as string | undefined,
     headRepository: repository,
     permissions: { owner: 'admin', reader: 'read' } as Record<string, string>,
     comments: [] as ReviewComment[],
+    notes: [] as Note[],
+    labels: new Map<number, Set<string>>(),
     overviews: new Map<number, string>(),
     resolved: new Set<number>(),
     /** Paths that GitHub refuses, as one pattern. */
     refuses: undefined as RegExp | undefined,
     calls: [] as string[],
+    queries: [] as string[],
+    /** GitHub does not let us close a thread. */
+    refusesResolve: false,
+    /** Who wrote our main comment. */
+    overviewBy: bot,
     logs: [] as string[],
   }
   let clock = Date.parse('2026-12-25T00:00:00Z')
@@ -74,7 +106,7 @@ export function threadGitHub(route: Route) {
       line: 1,
       original_line: 1,
       original_commit_id: state.head,
-      diff_hunk: '@@ -0,0 +1,2 @@\n+print(rawToken)',
+      diff_hunk: '@@ -0,0 +1,2 @@\n+export const user = read',
       created_at: at,
       updated_at: at,
       html_url: `https://github.com/${repository}/pull/${pull}#discussion_r${id}`,
@@ -91,8 +123,12 @@ export function threadGitHub(route: Route) {
     draft: false,
     title: 'Change',
     body: '',
-    labels: [],
-    changed_files: 1,
+    node_id: 'PR_7',
+    mergeable: true,
+    mergeable_state: 'clean',
+    auto_merge: state.autoMerge ? { enabled_by: bot } : null,
+    labels: [...state.labels.get(number) ?? []].map(name => ({ name })),
+    changed_files: state.changed.length,
     user: { login: 'owner', type: 'User' },
     author_association: 'OWNER',
     head: { sha: state.head, ref: 'change', repo: { full_name: state.headRepository } },
@@ -100,6 +136,14 @@ export function threadGitHub(route: Route) {
   })
 
   const answer = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const call = `${init?.method ?? 'GET'} ${new URL(String(input instanceof Request ? input.url : input)).pathname.replace(`/repos/${repository}`, '')}`
+    const early = await state.before?.(call)
+    if (early)
+      return early
+    const real = await reallyAnswer(input, init)
+    return (await state.after?.(call)) ?? real
+  }
+  const reallyAnswer = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input instanceof Request ? input.url : input))
     const path = url.pathname.replace(`/repos/${repository}`, '')
     const method = init?.method ?? 'GET'
@@ -107,7 +151,7 @@ export function threadGitHub(route: Route) {
     state.calls.push(`${method} ${path}`)
     if (state.refuses?.test(`${method} ${path}`))
       return Response.json({ message: 'Not now' }, { status: 403 })
-    const own = { user: OWN, performed_via_github_app: null }
+    const own = { user: state.overviewBy, performed_via_github_app: null }
     const number = Number(/^\/(?:pulls|issues)\/(\d+)/.exec(path)?.[1])
     if (/^\/pulls\/\d+$/.test(path))
       return Response.json(pull(number))
@@ -115,23 +159,35 @@ export function threadGitHub(route: Route) {
       return Response.json(state.comments.filter(comment => comment.pull === number))
     const replied = /^\/pulls\/\d+\/comments\/(\d+)\/replies$/.exec(path)?.[1]
     if (replied)
-      return Response.json(add({ body: sent.body, user: OWN, in_reply_to_id: Number(replied), pull: number }), { status: 201 })
+      return Response.json(add({ body: sent.body, user: bot, in_reply_to_id: Number(replied), pull: number }), { status: 201 })
     if (path.startsWith('/pulls/comments/')) {
       const comment = state.comments.find(({ id }) => id === Number(path.split('/').at(-1)))
       if (comment && method === 'PATCH')
         Object.assign(comment, { body: sent.body, updated_at: new Date(clock += 60_000).toISOString() })
       return comment ? Response.json(comment) : Response.json({}, { status: 404 })
     }
-    if (path === '/pulls/comments')
-      return Response.json(state.comments.toReversed().slice(0, 100))
     if (/^\/pulls\/\d+\/reviews$/.test(path)) {
-      sent.comments?.forEach((comment: { path: string, line: number, body: string }) => add({ ...comment, original_line: comment.line, user: OWN, pull: number }))
+      sent.comments?.forEach((comment: { path: string, line: number, body: string }) => add({ ...comment, original_line: comment.line, user: bot, pull: number }))
       return Response.json({ id: 5 }, { status: 201 })
     }
     if (/^\/pulls\/\d+\/files$/.test(path))
-      return Response.json([{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' }])
+      return Response.json(state.changed.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' })))
     if (/^\/issues\/\d+\/comments$/.test(path) && method === 'GET')
-      return Response.json(state.overviews.has(number) ? [{ id: 9_000 + number, body: state.overviews.get(number), ...own }] : [])
+      return Response.json([...state.overviews.has(number) ? [{ id: 9_000 + number, body: state.overviews.get(number), ...own }] : [], ...state.notes.filter(note => note.pull === number).map(note => ({ ...note, updated_at: note.edited_at ?? note.created_at }))])
+    if (/^\/issues\/comments\/\d+$/.test(path) && method === 'GET') {
+      const id = Number(path.split('/').at(-1))
+      return Response.json({ id, body: state.overviews.get(id - 9_000), ...own })
+    }
+    if (/^\/issues\/\d+\/labels$/.test(path) && method === 'POST') {
+      state.labels.set(number, new Set([...state.labels.get(number) ?? [], ...sent.labels]))
+      return Response.json([])
+    }
+    if (/^\/issues\/\d+\/comments$/.test(path) && !sent.body.startsWith('<!-- pulld:overview:')) {
+      const at = new Date(clock += 60_000).toISOString()
+      const note = { id: ++lastId, pull: number, body: sent.body, user: bot, created_at: at, edited_at: null, html_url: `https://github.com/${repository}/pull/${number}#issuecomment-${lastId}` }
+      state.notes.push(note)
+      return Response.json(note, { status: 201 })
+    }
     if (/^\/issues\/(?:\d+\/comments|comments\/\d+)$/.test(path)) {
       state.overviews.set(Number.isNaN(number) ? Number(path.split('/').at(-1)) - 9_000 : number, sent.body)
       return Response.json({ id: 9_000 + number, body: sent.body, ...own }, { status: 201 })
@@ -140,28 +196,52 @@ export function threadGitHub(route: Route) {
     if (login)
       return Response.json({ permission: state.permissions[decodeURIComponent(login)] ?? 'none' })
     if (path.startsWith('/contents/')) {
-      const text = url.searchParams.get('ref') === state.head ? state.files[path.replace('/contents/', '')] : undefined
+      const ref = url.searchParams.get('ref')!
+      const text = (ref === state.head ? state.files : state.older[ref])?.[path.replace('/contents/', '')]
       return text === undefined ? Response.json({}, { status: 404 }) : Response.json({ type: 'file', encoding: 'base64', size: text.length, content: Buffer.from(text).toString('base64') })
     }
     if (path === '/graphql') {
+      state.queries.push(sent.query)
+      if (sent.query.includes('unresolveReviewThread')) {
+        state.resolved.delete(Number(sent.variables.threadId.slice(1)))
+        return Response.json({ data: { unresolveReviewThread: { thread: { id: sent.variables.threadId, isResolved: false } } } })
+      }
+      if (sent.query.includes('PullRequestAutoMerge')) {
+        state.autoMerge = sent.query.includes('enablePullRequestAutoMerge')
+        return Response.json({ data: { [state.autoMerge ? 'enablePullRequestAutoMerge' : 'disablePullRequestAutoMerge']: { pullRequest: { id: 'PR_7', autoMergeRequest: state.autoMerge ? { enabledAt: 'now' } : null } } } })
+      }
+      if (sent.query.includes('resolveReviewThread') && state.refusesResolve)
+        return Response.json({ message: 'Resource not accessible by integration' }, { status: 403 })
       if (sent.query.includes('resolveReviewThread')) {
         state.resolved.add(Number(sent.variables.threadId.slice(1)))
         return Response.json({ data: { resolveReviewThread: { thread: { id: sent.variables.threadId, isResolved: true } } } })
       }
-      const nodes = state.comments.filter(comment => comment.pull === sent.variables?.number && !comment.in_reply_to_id).map(({ id, body, path, line, original_line: originalLine, user }) => ({
-        id: `T${id}`,
-        isResolved: state.resolved.has(id),
-        comments: { nodes: [{ databaseId: id, body, path, line, originalLine, author: { __typename: user.type, login: user.login.replace('[bot]', '') } }] },
+      if (sent.variables?.e0) {
+        const rules = Object.entries(sent.variables as Record<string, string>).filter(([key, file]) => /^e\d/.test(key) && file.endsWith(':.pulld.yaml')).map(([key]) => [key.replace('e', 'f'), { text: state.policy, isBinary: false }])
+        return Response.json({ data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } }, ...state.policy ? Object.fromEntries(rules) : {} } } })
+      }
+      const author = ({ login, type }: ReviewComment['user']) => ({ __typename: type, login: login.replace('[bot]', '') })
+      const nodes = state.comments.filter(comment => comment.pull === sent.variables?.number && !comment.in_reply_to_id).map(root => ({
+        id: `T${root.id}`,
+        isResolved: state.resolved.has(root.id),
+        comments: { nodes: [{ databaseId: root.id, body: root.body, path: root.path, line: root.line, originalLine: root.original_line, url: root.html_url, diffHunk: root.diff_hunk, author: author(root.user) }] },
+        replies: { nodes: state.comments.filter(comment => comment.in_reply_to_id === root.id).slice(-20).map(comment => ({ body: comment.body, createdAt: comment.created_at, lastEditedAt: comment.updated_at === comment.created_at ? null : comment.updated_at, url: comment.html_url, replyTo: { databaseId: root.id }, author: author(comment.user) })) },
       }))
       return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } })
     }
     if (path.startsWith('/compare/')) {
       return String(new Headers(init?.headers).get('accept')).includes('diff')
-        ? new Response(diffOf('src/a.ts'))
-        : Response.json({ files: [{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' }] })
+        ? new Response(diffOf(...state.changed))
+        : Response.json({ files: state.changed.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' })) })
     }
     if (path === '/branches/main')
       return Response.json({ protected: false })
+    if (path.startsWith('/check-runs'))
+      state.check = sent.conclusion ?? state.check
+    if (/^\/issues\/\d+\/labels\/.+/.test(path) && method === 'DELETE') {
+      state.labels.get(number)?.delete(decodeURIComponent(path.split('/').at(-1)!))
+      return Response.json([])
+    }
     if (/\/check-runs$/.test(path))
       return method === 'GET' ? Response.json({ total_count: 1, check_runs: [{ id: 8, name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }) : Response.json({ id: 5 }, { status: 201 })
     if (path.endsWith('/status'))
@@ -177,7 +257,7 @@ export function threadGitHub(route: Route) {
   }
 
   /** Sends one event through the route, lets `agent` answer the job, and publishes the answer. Returns the job, if one started. */
-  async function send(eventName: string, payload: Record<string, unknown>, agent: (job: JobSpec) => SafeOutputProposal[]): Promise<JobSpec | undefined> {
+  async function send(eventName: string, payload: Record<string, unknown>, agent: (job: JobSpec) => SafeOutputProposal[], setup: Partial<RunActionOptions> = {}): Promise<JobSpec | undefined> {
     let job: JobSpec | undefined
     const eventPayload = { repository: { full_name: repository, default_branch: 'main' }, installation: { id: 1 }, ...payload }
     if (route === 'GitHub App') {
@@ -198,7 +278,7 @@ export function threadGitHub(route: Route) {
           jobId: spec.id,
           repo: repository,
           ...spec.repo,
-          ...(typeof commentId === 'number' ? { replyTo: { commentId, isTrusted: spec.trustTier === 'trusted' } } : {}),
+          ...(typeof commentId === 'number' ? { replyTo: { commentId, isTrusted: !isFork } } : {}),
           isFork,
           allowedOutputs,
         },
@@ -222,7 +302,8 @@ export function threadGitHub(route: Route) {
       eventPayload: eventPayload as never,
       relayToken: 'client-token',
       skipSnapshot: true,
-      appAuth,
+      ...setup,
+      ...(bot === JOB_TOKEN ? { githubToken: 'ghs_job_token' } : { appAuth }),
       onLog: line => state.logs.push(line),
       fetch: async (input, init) => {
         if (!String(input).endsWith('/v1/jobs'))
@@ -255,6 +336,11 @@ export function threadGitHub(route: Route) {
     fetch: answer,
     appAuth,
     add,
+    /** Our bot writes in the conversation of pull request 7. */
+    note(body: string) {
+      const at = new Date(clock += 60_000).toISOString()
+      state.notes.push({ id: ++lastId, pull: 7, body, user: bot, created_at: at, edited_at: null, html_url: `https://github.com/${repository}/pull/7#issuecomment-${lastId}` })
+    },
     /** The comment on the pull request, as a person sees it now. */
     overview: (number = 7) => state.overviews.get(number) ?? '',
     /** A person replies in a thread. The agent answers, and our bot publishes that. Returns our reply and the job. */
@@ -265,16 +351,29 @@ export function threadGitHub(route: Route) {
       return { said, job, own: own === said ? undefined : own, text: own.body.replaceAll(/<!--.*?-->/g, '').trim() }
     },
     /** Reviews the newest commit. Returns the job and our comment after it. */
-    async review(answer: Partial<Review> | ((job: JobSpec) => Partial<Review>) = {}, number = 7) {
-      const job = await send('pull_request', { action: 'synchronize', number, pull_request: pull(number), sender: { login: 'owner', type: 'User' } }, job => [{ type: 'post_review', prNumber: number, event: 'COMMENT', body: '', comments: [], findings: [], ...(typeof answer === 'function' ? answer(job) : answer) }])
+    async review(answer: Partial<Review> | ((job: JobSpec) => Partial<Review>) = {}, number = 7, setup: Partial<RunActionOptions> = {}) {
+      const job = await send('pull_request', { action: 'synchronize', number, pull_request: pull(number), sender: { login: 'owner', type: 'User' } }, job => [{ type: 'post_review', prNumber: number, event: 'COMMENT', body: '', comments: [], findings: [], ...(typeof answer === 'function' ? answer(job) : answer) }, ...state.extra], setup)
       return { job, comment: state.overviews.get(number) ?? '', threads: state.comments.filter(comment => comment.pull === number && !comment.in_reply_to_id) }
     },
+    /** A person ticks the last box under a remark. `edit` changes our comment before that. Returns what we said. */
+    async tick(summary: string, { login = 'owner', type = 'User', pull: number = 7, edit = (body: string) => body } = {}) {
+      const before = edit(state.overviews.get(number)!)
+      const lines = before.split('\n')
+      const at = lines.findIndex(line => line.includes(summary) && !line.startsWith('<!--'))
+      const box = lines.findIndex((line, index) => index > at && /pulld:action:dismiss:/.test(line))
+      const after = lines.with(box, lines[box]!.replace('[ ]', '[x]')).join('\n')
+      state.overviews.set(number, after)
+      await send('issue_comment', { action: 'edited', comment: { id: 9_000 + number, body: after, user: state.overviewBy, author_association: 'NONE' }, changes: { body: { from: before } }, issue: { number, pull_request: {} }, sender: { login, type } }, () => [])
+      return state.notes.filter(note => note.pull === number).at(-1)
+    },
     push(files: Record<string, string>, commit = SECOND) {
+      state.older[state.head] = { ...state.files }
       state.head = commit
       Object.assign(state.files, files)
     },
-    remove(comment: ReviewComment) {
-      state.comments.splice(state.comments.indexOf(comment), 1)
+    remove(comment: { id: number }) {
+      state.comments = state.comments.filter(({ id }) => id !== comment.id)
+      state.notes = state.notes.filter(({ id }) => id !== comment.id)
     },
   }
 }

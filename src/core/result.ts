@@ -212,19 +212,26 @@ export function formatProblemMarker(problem: StoredProblem): string {
 export interface StoredDecision {
   /** The id of the finding. */
   id: string
-  /** Our comment that started the thread. A copy in another thread counts for nothing. */
+  /** Our comment that started the thread, or the pull request of a ticked box. A copy in another place counts for nothing. */
   thread: number
-  decision: 'on purpose' | 'not a problem' | 'not now'
+  /** `dismissed` comes from the box. */
+  decision: typeof DECISIONS[number]
+  /** The login of the person. */
+  by?: string | undefined
+  /** What the box was about. A thread shows its own problem. */
+  problem?: StoredProblem | undefined
 }
+const DECISIONS = ['on purpose', 'not a problem', 'not now', 'dismissed', 'open again'] as const
 
 export function formatDecisionMarker(decision: StoredDecision): string {
   return encode('decision', decision)
 }
 
 export function readDecisionMarker(body: string): StoredDecision | undefined {
-  const { id, thread, decision } = decode('decision', body) ?? {}
-  return typeof id === 'string' && /^[a-f\d]{64}$/.test(id) && Number.isSafeInteger(thread) && (decision === 'on purpose' || decision === 'not a problem' || decision === 'not now')
-    ? { id, thread: thread as number, decision }
+  const { id, thread, decision: name, by, problem } = decode('decision', body) ?? {}
+  const decision = DECISIONS.find(known => known === name)
+  return typeof id === 'string' && /^[a-f\d]{64}$/.test(id) && Number.isSafeInteger(thread) && decision
+    ? { id, thread: thread as number, decision, ...(/^[\w-]{1,40}$/.test(String(by)) ? { by: String(by) } : {}), problem: parseProblem(problem) }
     : undefined
 }
 

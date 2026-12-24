@@ -36,7 +36,6 @@ import { isReviewAuthor } from '../publisher/types.ts'
 import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
 import { isGeneratedPath, isIgnoredDataChange, leaveOutBuiltFiles, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
 import {
-  extractDismissedFingerprints,
   extractFindingFingerprints,
   extractStatusHeadline,
   formatOverviewMarker,
@@ -605,10 +604,10 @@ export async function inspectBotPrComments(
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
   github: GitHubRestHelper,
-): Promise<Result<{ overview: { id: number, body: string } | null, dismissedFingerprints: Set<string>, truncated: boolean }, TaskFailure>> {
+): Promise<Result<{ overview: { id: number, body: string } | null, own: Record<string, unknown>[], truncated: boolean }, TaskFailure>> {
   const overviewMarker = formatOverviewMarker(prNumber)
   let overview: { id: number, body: string } | null = null
-  const botCommentBodies: string[] = []
+  const own: Record<string, unknown>[] = []
   const listedRes = await github.paginate(
     'comment',
     `${repoPath}/issues/${prNumber}/comments?per_page=100`,
@@ -619,7 +618,7 @@ export async function inspectBotPrComments(
           const item = githubObject(rawItem)
           if (!item || !githubId(item.id) || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
             continue
-          botCommentBodies.push(item.body)
+          own.push(item)
           if (overview === null && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(overviewMarker))
             overview = { id: item.id, body: item.body }
         }
@@ -630,7 +629,7 @@ export async function inspectBotPrComments(
     return listedRes
   return ok({
     overview,
-    dismissedFingerprints: extractDismissedFingerprints(botCommentBodies),
+    own,
     truncated: listedRes.value.truncated,
   })
 }

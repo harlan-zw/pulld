@@ -9,9 +9,11 @@ on:
   pull_request:
     paths:
       - 'relay/**'
+      - src/action/plan-limit.ts
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/checks.ts
+      - src/core/closing.ts
       - src/core/render.ts
       - src/core/reply.ts
       - src/core/report.ts
@@ -68,9 +70,11 @@ on:
     branches: [main]
     paths:
       - 'relay/**'
+      - src/action/plan-limit.ts
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/checks.ts
+      - src/core/closing.ts
       - src/core/render.ts
       - src/core/reply.ts
       - src/core/report.ts

@@ -5083,7 +5083,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     const job = this.ctx.storage.sql
-      .exec<{ size: number | null, comment_id: number | null, trust_tier: string }>('SELECT length(json_extract(spec_json, \'$.metadata.prDiff\')) AS size, json_extract(spec_json, \'$.metadata.commentId\') AS comment_id, trust_tier FROM jobs WHERE id = ?', row.job_id)
+      .exec<{ size: number | null, comment_id: number | null }>('SELECT length(json_extract(spec_json, \'$.metadata.prDiff\')) AS size, json_extract(spec_json, \'$.metadata.commentId\') AS comment_id FROM jobs WHERE id = ?', row.job_id)
       .toArray()[0]
     const record: WebhookJobRecord = {
       ...(ruleFiles ? { ruleFiles } : {}),
@@ -5101,7 +5101,7 @@ export class BridgeRelay extends DurableObject<Env> {
       isLargeChange: (job?.size ?? 0) > LARGE_DIFF_CHARS,
       policyCoverageComplete: row.policy_coverage_complete !== 0,
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
-      ...(row.job_trigger === 'review_comment' && job?.comment_id ? { replyTo: { commentId: job.comment_id, isTrusted: job.trust_tier === 'trusted' } } : {}),
+      ...(row.job_trigger === 'review_comment' && job?.comment_id ? { replyTo: { commentId: job.comment_id, isTrusted: row.is_fork !== 1 } } : {}),
       isFork: row.is_fork === 1,
       allowedOutputs,
     }

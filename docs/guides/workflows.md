@@ -53,15 +53,21 @@ Reply in the thread in your own words. Pulldemon answers in one or two short sen
 
 | You reply | Pulldemon does this |
 | --- | --- |
-| "We do this on purpose" | Closes the finding on this pull request, and does not raise it again. |
+| "We do this on purpose" | Closes the finding on this pull request. |
 | "Not now" | The same. |
-| "Fixed in abc123" | Reads the newest commit. It says "Fixed" and links the line, or it says what is still there. |
+| "Fixed in abc123" | Reads the newest commit. It says "Fixed" and links the changed line, or it says what is still there. |
 | "Why is this a problem?" | Explains it. Nothing closes. |
 | "I don't agree, because ..." | Checks again. It drops the finding, or says once why it keeps it. |
+| "I was wrong, this must be fixed" | Opens the finding again. To open the thread again in GitHub does the same. |
 
-Only a person who can push to the repository can close a finding. GitHub must confirm that at that moment.
-On a pull request from a fork, Pulldemon answers and closes nothing.
-Its own reply holds the decision. Delete that reply, and the finding counts again. An edited reply counts for nothing.
+The newest decision counts.
+
+- **A closed problem never merges by itself.** It stops blocking, and that is all. Auto-merge stays off, the label asks a person to look, and the comment keeps a line such as "Closed by octocat, not now: SQL injection in login."
+- **A worse one still counts.** The finding is raised again when it is rated higher, or when a serious one with the same title stands somewhere else in the file.
+- **Only a person who can push can close a finding.** GitHub must confirm that at that moment. On a pull request from a fork, Pulldemon answers and closes nothing. It always says why.
+- **Our reply holds the decision.** Delete it, and the finding counts again. An edited reply counts for nothing.
+- **"Fixed" needs a proof.** The file of the finding must hold a line that the last reviewed commit did not have. A repair that only deletes lines waits for the next review.
+
 The review check and the label change with the next review. A push starts one, and so does a comment that asks your GitHub App for a review.
 
 ### Issues and text by people outside the repository
