@@ -27,6 +27,7 @@ import {
 } from '../manifest-guard.ts'
 import { formatPrPatchDisclosure } from '../pr-conformance.ts'
 import { isProtectedPath } from '../profile.ts'
+import { gitHubLogin, projectGitArgs, withMachinePath } from '../project-git.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
@@ -329,16 +330,34 @@ export function resolvePatchBranchName(branchName: string | undefined, title: st
   return `pulld/patch-${fallback || 'change'}`
 }
 
-function createDefaultGitRunner(authToken?: string): (args: string[], cwd: string) => Promise<Result<string, TaskFailure>> {
+/** The web address of the GitHub server that the token belongs to. */
+function gitHubServer(apiUrl: string): string {
+  const api = new URL(apiUrl)
+  if (/^api\.(?:github\.com|[\w-]+\.ghe\.com)$/.test(api.hostname))
+    return api.origin.replace('://api.', '://')
+  // A proxy for the API says nothing about the server, but Actions does.
+  const server = process.env.GITHUB_SERVER_URL?.trim()
+  return /\/api\/v3\/?$/.test(api.pathname) ? api.origin : new URL(server ? (/^https?:\/\//.test(server) ? server : `https://${server}`) : api.origin).origin
+}
+
+function createDefaultGitRunner(apiUrl: string, authToken?: string): (args: string[], cwd: string) => Promise<Result<string, TaskFailure>> {
+  let login: Promise<Result<Record<string, string>, TaskFailure>> | undefined
+  const findLogin = async (token: string, cwd: string, env: NodeJS.ProcessEnv) => {
+    const server = gitHubServer(apiUrl)
+    const address = await execFileAsync('git', projectGitArgs(['remote', 'get-url', '--push', 'origin']), { cwd, env }).then(({ stdout }) => stdout.trim(), () => server)
+    return gitHubLogin({ server, token, address, cwd, env })
+  }
   return async (args, cwd) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    // A patch holds the pointer of a large file, so Git LFS has nothing to download.
+    const env: NodeJS.ProcessEnv = { ...withMachinePath(process.env), GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1' }
     if (authToken) {
-      const encoded = Buffer.from(`x-access-token:${authToken}`, 'utf8').toString('base64')
-      env.GIT_CONFIG_COUNT = '1'
-      env.GIT_CONFIG_KEY_0 = 'http.extraheader'
-      env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
+      login ??= findLogin(authToken, cwd, { ...env }).then(ok, () => err<TaskFailure>({ _tag: 'Configuration', message: `Pulldemon cannot read the address of the GitHub API or server: ${apiUrl}` }))
+      const found = await login
+      if (found._tag === 'Err')
+        return found
+      Object.assign(env, found.value)
     }
-    return execFileAsync('git', args, {
+    return execFileAsync('git', projectGitArgs(args), {
       cwd,
       env,
       maxBuffer: 4 * 1024 * 1024,
@@ -381,7 +400,7 @@ export async function publishProposePatch(
     })
   }
 
-  const runGit = options.runGit ?? createDefaultGitRunner(tokenResult.value)
+  const runGit = options.runGit ?? createDefaultGitRunner(options.apiUrl ?? 'https://api.github.com', tokenResult.value)
   const baseBranch = normalizeBaseBranch(options.baseRef)
   const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
   const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
@@ -419,8 +438,9 @@ export async function publishProposePatch(
     ): Promise<Result<string, TaskFailure>> => {
       if (options.runGit)
         return options.runGit(args, options.workspaceDir!)
-      return execFileAsync('git', args, {
+      return execFileAsync('git', projectGitArgs(args), {
         cwd: options.workspaceDir!,
+        env: withMachinePath(process.env),
         encoding: 'buffer',
         maxBuffer,
       }).then(({ stdout }) => ok(preserveRawUtf8 ? stdout.toString('utf8') : UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
