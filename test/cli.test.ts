@@ -1136,17 +1136,21 @@ describe('cli onboard command', () => {
     expect(errOut).not.toContain('unsafe')
 
     // A daemon in a container has no terminal outside of it, but the container itself can be the sandbox.
-    let containerText = ''
-    await runCli(['start', '--relay', 'https://relay.example.dev', '--token', 'secret'], {
-      env: {},
-      platform: 'linux',
-      probeSandbox: () => false,
-      explainSandbox: () => ({ detail: 'It cannot start here.', note: 'Open a terminal outside.', inContainer: true }),
-      stdout: () => {},
-      stderr: chunk => containerText += chunk,
-    })
-    expect(containerText).toContain('The daemon did not start. It cannot start here.\n\nIf you trust the container to keep each job inside, set PULLD_OUTER_SANDBOX=1.')
-    expect(containerText).not.toContain('Open a terminal')
+    const startInContainer = async (...args: string[]) => {
+      let text = ''
+      await runCli(['start', '--relay', 'https://relay.example.dev', '--token', 'secret', ...args], {
+        env: {},
+        platform: 'linux',
+        probeSandbox: () => false,
+        explainSandbox: () => ({ detail: 'It cannot start here.', note: 'Open a terminal outside.', inContainer: true }),
+        stdout: () => {},
+        stderr: chunk => text += chunk,
+      })
+      return text
+    }
+    expect(await startInContainer()).toBe('The daemon did not start. It cannot start here.\n\nIf you trust the container to keep each job inside, set PULLD_OUTER_SANDBOX=1.\n')
+    // This asks for Bubblewrap and nothing else, so the variable alone changes nothing.
+    expect(await startInContainer('--sandbox', 'bwrap')).toContain('set PULLD_OUTER_SANDBOX=1 and start it with "--sandbox auto".')
 
     // A service file of an older version stops the sandbox, so the text names the one command for it.
     const group = (unit: string) => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`

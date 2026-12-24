@@ -513,7 +513,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
-      message: 'Bubblewrap did not start a sandbox. Run "pulldemon doctor" to see why, and how to fix it. Inside a container, set PULLD_OUTER_SANDBOX=1.',
+      message: 'Bubblewrap did not start a sandbox. Run "pulldemon doctor" to see why, and how to fix it.',
     })
   }
 

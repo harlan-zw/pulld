@@ -1362,10 +1362,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         const oldFile = await explainOldServiceFile({ env, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
         const system = deps.platform ?? process.platform
         // Doctor runs in a terminal, and a service can fail for another reason, so say what went wrong right here.
+        const useContainer = `If you trust the container to keep each job inside, set PULLD_OUTER_SANDBOX=1${requestedSandbox === 'bwrap' ? ' and start it with "--sandbox auto"' : ''}.`
         const explain = (): string => {
           const problem = (deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH)
           const { detail, remedy, next = remedy } = describeSandbox(problem)
-          return `${detail}\n\n${problem.inContainer ? 'If you trust the container to keep each job inside, set PULLD_OUTER_SANDBOX=1.' : next}`
+          return `${detail}\n\n${problem.inContainer ? useContainer : next}`
         }
         const cause = oldFile ?? (system === 'linux' && ['auto', 'bwrap'].includes(requestedSandbox) ? explain() : undefined)
         return emitError(cause ? { _tag: 'Configuration', message: `The daemon did not start. ${cause}` } : sandboxRes.error, command.json)
