@@ -105,7 +105,6 @@ Rules for all three:
 
 ## Tests that can fail by chance
 
-- `test/earlier-check.test.ts` forbids the text `161` in a comment. A commit number can hold it.
 - `test/machine-folders.test.ts` needs up to 9 of its 15 seconds on a hosted Mac, and more on a slow one.
 - `test/daemon-start.test.ts` looks through all programs of the machine for a fixed, made-up token.
 

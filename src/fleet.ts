@@ -162,7 +162,7 @@ function fleetReview(body: string | undefined, revision: Parameters<typeof revie
   if (review?.result === 'reviewing')
     return 'Reviewing. Wait for the review run to finish.'
   if (review?.result === 'skipped')
-    return 'Skipped. Check the run and retry the review.'
+    return review.skippedCommit ? 'Not reviewed. The author asked for no review.' : 'Skipped. Check the run and retry the review.'
   if (review?.result === 'error')
     return 'Review failed. Check the run and retry the review.'
 
@@ -468,6 +468,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     else if (configRes.error.status !== 404) {
       warnings.push(`\`${repo}\`: failed to load .pulld.yaml (${configRes.error.message}); using balanced defaults`)
     }
+    const { optionalChecks } = repoConfig
     repoConfig = applyOrgPulldPolicy(orgPolicy, repoConfig)
 
     const requiredContextsByBase = new Map<string, RequiredContextsRead>()
@@ -570,6 +571,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         requiredContexts,
         trust: trustOptions,
         runUrl: undefined,
+        optionalChecks,
       }, base, mergeSha)
       if (ci !== 'passed') {
         if (ci === 'unverified' && requiredContexts._tag !== 'Unknown')

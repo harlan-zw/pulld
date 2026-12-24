@@ -86,7 +86,7 @@ async function checkout(...files: string[]): Promise<string> {
 const COSTLY = ['src/index.ts', 'src/utils/jwt/jwt.ts', 'src/stripe.ts', 'scripts/release.ts']
 const MARKS = ['src/utils/jwt/**', 'src/stripe.ts', 'scripts/release.ts']
 const TODAY = 'preset: balanced\n'
-const QUESTION = 'Mark them as sensitive? [y/N] '
+const QUESTION = 'Mark the costly files as sensitive? [Y/n] '
 
 /** Runs setup in a folder. `answer` stands for a person at a terminal. */
 async function setUp(dir: string, flags: string[] = [], { answer, ...deps }: CliDeps & { answer?: string | undefined | (() => never) } = {}) {
@@ -104,7 +104,8 @@ async function setUp(dir: string, flags: string[] = [], { answer, ...deps }: Cli
       return typeof answer === 'function' ? answer() : answer
     },
     exec: async (_, args) => {
-      calls.push(args[0]!)
+      if (['variable', 'secret'].includes(args[0]!))
+        calls.push(args[0]!)
       return { exitCode: 0, stdout: '', stderr: '' }
     },
     ...deps,
@@ -165,7 +166,11 @@ describe('setup and costly files', () => {
     expect(text).toContain('src/jwt/** (a.ts, b.ts and 2 more)')
   })
 
-  it.each(['n', '', 'maybe'])('leaves the file as it is today after the answer "%s"', async (answer) => {
+  it('takes Enter for the careful answer, which is yes', async () => {
+    expect(marksIn((await setUp(await checkout(...COSTLY), [], { answer: '' })).config!)).toEqual(MARKS)
+  })
+
+  it.each(['n', 'no', 'maybe'])('leaves the file as it is today after the answer "%s"', async (answer) => {
     const dir = await checkout(...COSTLY)
     const { code, questions, config } = await setUp(dir, [], { answer })
     expect([code, questions.length, config]).toEqual([0, 1, TODAY])

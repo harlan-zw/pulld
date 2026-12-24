@@ -18,6 +18,8 @@ export interface ReviewResult {
   partial?: true
   /** The commit of a partial review whose check failed. A plan limit must not turn that check grey. */
   failedCommit?: string
+  /** The commit that nobody reviewed, because its author asked for that. Any other `skipped` result is nobody's choice. */
+  skippedCommit?: string
   /** Why a person must look, when the result is `review` or `delicate`. */
   flag?: string
   value?: number
@@ -177,6 +179,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     result: value.result as ReviewResultName,
     ...(value.partial === true ? { partial: true } : {}),
     ...(/^[a-f\d]{40}$/i.test(String(value.failedCommit)) ? { failedCommit: String(value.failedCommit) } : {}),
+    ...(/^[a-f\d]{40}$/i.test(String(value.skippedCommit)) ? { skippedCommit: String(value.skippedCommit) } : {}),
     ...(typeof value.flag === 'string' ? { flag: value.flag } : {}),
     ...(Number.isSafeInteger(value.value) ? { value: value.value as number } : {}),
     ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),

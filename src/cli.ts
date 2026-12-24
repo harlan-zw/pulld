@@ -14,6 +14,7 @@ import type {
   OnboardReadFileFn,
   OnboardRepoOptions,
   OnboardRepoResult,
+  SetupQuestion,
 } from './onboard.ts'
 import type { OwnRelease } from './own-release.ts'
 import type { DaemonProfile } from './profile.ts'
@@ -80,9 +81,10 @@ import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { describeOwnCommands, describePlace } from './installed-copy.ts'
 import { describePause } from './lane-pauses.ts'
 import { createLocalReviewDrivers, explainSandboxToDaemon, ownEditsAccess } from './local-readiness.ts'
-import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
+import { defaultLocalExec, fetchRequiredContextsViaGh, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
+import { readMergeHabits } from './merge-habits.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { findNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
@@ -620,12 +622,12 @@ function terminalWindow(env: NodeJS.ProcessEnv): { color?: boolean, width?: numb
   return isTTY ? { color: !env.NO_COLOR && env.TERM !== 'dumb', ...(columns ? { width: columns } : {}) } : {}
 }
 
-/** Asks one question. The end of the input, such as Ctrl+D, is an empty answer, and Ctrl+C is none. */
+/** Asks one question. The end of the input, such as Ctrl+D, is a no, and Ctrl+C is no answer. */
 function askAtTerminal(question: string): Promise<string | undefined> {
   const terminal = createInterface({ input: process.stdin, output: process.stdout })
   return new Promise<string | undefined>((resolveAnswer) => {
     terminal.once('SIGINT', () => resolveAnswer(undefined))
-    terminal.once('close', () => resolveAnswer(''))
+    terminal.once('close', () => resolveAnswer('no'))
     terminal.question(question, resolveAnswer)
   }).finally(() => terminal.close())
 }
@@ -846,12 +848,28 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     const canAsk = !parsedOnboard.value.json && (deps.isTerminal ?? (process.stdin.isTTY === true && process.stdout.isTTY === true))
       && !readReviewMachine(env, 'none', deps.platform ?? process.platform).ci
     let stopped = false
-    const confirm = async (screen: string) => {
+    const confirm = async (screen: string, questions: readonly SetupQuestion[]) => {
       stdout(`${screen}\n`)
-      const answer = await (deps.ask ?? askAtTerminal)('Mark them as sensitive? [y/N] ')
-      stopped = answer === undefined
+      const answers: boolean[] = []
+      for (const { question, careful } of questions) {
+        const answer = await (deps.ask ?? askAtTerminal)(`${question} ${careful === 'yes' ? '[Y/n]' : '[y/N]'} `)
+        if (answer === undefined) {
+          stopped = true
+          stdout('\n')
+          return undefined
+        }
+        answers.push(/^y(?:es)?$/i.test(answer.trim() || careful))
+      }
       stdout('\n')
-      return answer === undefined ? undefined : /^y(?:es)?$/i.test(answer.trim())
+      return answers
+    }
+    const readHabits = async () => {
+      stdout(`Reading the last merges of ${repo}. This can take 20 seconds.`)
+      const dots = setInterval(stdout, 1000, '.')
+      const exec = deps.exec ?? defaultLocalExec
+      const habits = await readMergeHabits({ repo, cwd, exec, readRules: branch => fetchRequiredContextsViaGh(exec, cwd, repo, branch) }).finally(() => clearInterval(dots))
+      stdout('\n\n')
+      return habits
     }
 
     const outcome = await runOnboardRepo({
@@ -870,7 +888,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       prConformance: parsedOnboard.value.prConformance,
       forkCommands: parsedOnboard.value.forkCommands,
       markSensitive: parsedOnboard.value.markSensitive,
-      ...(canAsk ? { confirm } : {}),
+      ...(canAsk ? { confirm, readHabits } : {}),
       varsOnly: parsedOnboard.value.varsOnly,
       ...(parsedOnboard.value.dir !== undefined ? { dir: parsedOnboard.value.dir } : {}),
       force: parsedOnboard.value.force,

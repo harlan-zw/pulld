@@ -55,7 +55,7 @@ export function toSameOriginApiPath(linkUrl: string, apiBase: string): string | 
 
 // Require context from the opening brace. A "version" line alone could belong
 // to a nested object. Retain only the new version, never the source patch.
-function packagePatchVersion(file: Record<string, unknown>, filename: string): string | undefined {
+export function packagePatchVersion(file: Record<string, unknown>, filename: string): string | undefined {
   if (!/(?:^|\/)package\.json$/.test(filename) || /payment|billing|stripe/i.test(filename)
     || file.filename !== filename || file.status !== 'modified' || file.previous_filename != null
     || file.additions !== 1 || file.deletions !== 1 || (file.changes !== undefined && file.changes !== 2)

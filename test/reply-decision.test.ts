@@ -251,6 +251,14 @@ describe.each(ROUTES)('a reply to a finding (%s)', (route) => {
     expect(github.state.resolved.size).toBe(0)
   })
 
+  it('does not call a closed finding open when nothing proves a repair', async () => {
+    const { github, thread } = await start(route)
+    await github.reply(thread, 'on purpose', { decision: 'on purpose' })
+    expect((await github.reply(thread, 'Fixed', { decision: 'claims fixed', check: gone })).text).toBe(NO_NEW_COMMIT.replace('open', 'closed'))
+    github.push({ 'src/b.ts': 'export {}\n' })
+    expect((await github.reply(thread, 'Fixed', { decision: 'claims fixed' })).text).toBe(NOT_CONFIRMED.replace('open', 'closed'))
+  })
+
   it('counts from the last review, not from the first one', async () => {
     const { github, thread } = await start(route)
     github.push(renamed)

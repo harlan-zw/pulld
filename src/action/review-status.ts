@@ -1,8 +1,8 @@
-import type { ReportedChecks } from '../core/render.ts'
+import type { OptionalCheck, ReportedChecks } from '../core/render.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { RequiredContextsRead } from './router.ts'
-import { reportChecks } from '../core/checks.ts'
+import { leaveOutOptional, reportChecks } from '../core/checks.ts'
 import { blocksMerge } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
@@ -15,6 +15,8 @@ interface StatusSource {
   repoPath: string
   trust: TrustedStateAuthorOptions
   runUrl: string | undefined
+  /** Checks that the base branch calls optional. */
+  optionalChecks?: readonly string[] | undefined
 }
 
 type CiStatus = 'passed' | 'failed' | 'pending' | 'unverified' | 'missing'
@@ -31,7 +33,7 @@ export async function readReviewCi(
   mergeSha: string | undefined,
   reviewCheckId?: number,
   workingRunUrl?: string,
-): Promise<{ ci: CiStatus, running: boolean, head: Evidence, checks?: ReportedChecks | undefined }> {
+): Promise<{ ci: CiStatus, running: boolean, head: Evidence, checks?: ReportedChecks | undefined, optional?: OptionalCheck[] }> {
   const { github, repoPath, headSha, trust: { appId }, runUrl, repository } = source
   const [requiredContexts, head, merge] = await Promise.all([
     source.requiredContexts ?? fetchRequiredContexts(repoPath, base, github, repository),
@@ -53,10 +55,9 @@ export async function readReviewCi(
   const counts = (run: Run) => external(run)
     || (requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(run.name.trim()))
   const evidence = merge && (merge.checkRuns.some(counts) || merge.commitStatuses.length) ? merge : head
-  const checkRuns = evidence.checkRuns.filter(counts)
-  const { commitStatuses } = evidence
+  const { checkRuns, commitStatuses, optional } = leaveOutOptional({ checkRuns: evidence.checkRuns.filter(counts), commitStatuses: evidence.commitStatuses }, source.optionalChecks, requiredContexts)
   const { status: ci } = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts, excludePulld: false })
-  const answers = { checkRuns: checkRuns.map(({ name, status, conclusion, detailsUrl }) => ({ name, status, conclusion: conclusion ?? null, ...(detailsUrl ? { url: detailsUrl } : {}) })), commitStatuses }
+  const answers = { checkRuns: checkRuns.map(({ name, status, conclusion, detailsUrl }) => ({ name, status, conclusion: conclusion ?? null, ...(detailsUrl ? { url: detailsUrl } : {}) })), commitStatuses, optional }
   if (ci === 'failed')
     return { ci, running: false, head, checks: reportChecks('failing', answers) }
   if (!evidence.readComplete || merge?.readComplete === false || requiredContexts._tag === 'Unknown')
@@ -67,7 +68,7 @@ export async function readReviewCi(
   if (mergeSha && ci === 'passed' && hasCI)
     return { ci, running: false, head, checks }
   const running = checkRuns.some(run => run.status !== 'completed') || commitStatuses.some(s => s.state === 'pending')
-  return { ci: hasCI ? 'pending' : 'missing', running, head, checks }
+  return { ci: hasCI ? 'pending' : 'missing', running, head, checks, optional }
 }
 
 interface StatusRequest extends StatusSource {
@@ -138,6 +139,8 @@ async function readVerdict(source: StatusRequest, revision: Revision, body: stri
 }
 
 export function reviewForRevision(body: string, revision: Pick<Revision, 'headSha' | 'base' | 'baseSha'>) {
+  if (revision.headSha && readReviewResult(body)?.skippedCommit === revision.headSha)
+    return 'skipped by the author'
   const headSha = extractReviewedSha(body)
   const baseSha = extractReviewedBaseSha(body)
   const base = extractReviewedBaseRef(body)

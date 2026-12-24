@@ -7,7 +7,7 @@ import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext, TrustedStateAuthorOptions } from './types.ts'
 import { describeClosed } from '../core/closing.ts'
 import { sentence } from '../core/render.ts'
-import { changesState, closeInOverview, describeDecision, describeState, NO_NEW_COMMIT, NOT_CONFIRMED, openInOverview } from '../core/reply.ts'
+import { changesState, closeInOverview, describeDecision, describeState, describeUnproven, openInOverview } from '../core/reply.ts'
 import { formatDecisionMarker, readDecisionMarker } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { canPush } from '../outside-authors.ts'
@@ -107,7 +107,7 @@ async function settleReply(ctx: PublisherContext, { prNumber, body, decision, ch
   const reviewed = pull.comment?.body ? extractReviewedSha(pull.comment.body) : thread.commit
   const proof = decision === 'claims fixed' ? await findProof(ctx, prNumber, thread, reviewed, check, signal) : undefined
   if (decision === 'claims fixed' && typeof proof !== 'object')
-    return { text: proof ? NO_NEW_COMMIT : NOT_CONFIRMED }
+    return { text: state === 'fixed' ? describeState(state) : describeUnproven(state, !proof) }
   const fixed = typeof proof === 'object' ? { in: proof.commit, text: `Fixed as of ${commitLink(repository, proof.commit)}. See ${findingLocation(repository, proof.commit, thread.problem.path, proof.line)}.` } : undefined
   // Nobody needs to close what is fixed, or to open what is open.
   if (!fixed && (!changesState(decision) || state === (decision === 'open again' ? 'open' : 'fixed')))

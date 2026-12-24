@@ -90,10 +90,10 @@ export async function readEarlierComment(
   repoPath: string,
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
-): Promise<{ id: unknown, body: string | undefined, own: Record<string, unknown>[] } | undefined> {
+): Promise<{ id: number | undefined, body: string | undefined, own: Record<string, unknown>[] } | undefined> {
   const marker = formatOverviewMarker(prNumber)
   const own: Record<string, unknown>[] = []
-  let id: unknown
+  let id: number | undefined
   let body: string | undefined
   const listed = await github.paginate('comment', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
     maxPages: MAX_STATE_ISSUE_PAGES,
@@ -103,7 +103,7 @@ export async function readEarlierComment(
           continue
         own.push(item)
         if (body === undefined && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(marker))
-          ({ id, body } = { id: item.id, body: item.body })
+          ({ id, body } = { id: githubId(item.id) ? item.id : undefined, body: item.body })
       }
     },
   })

@@ -37,6 +37,8 @@ export interface ReviewReport {
   doubt?: string
   /** Text by outside people that the reviewer did not get. */
   textLeftOut?: string
+  /** Why this review ran, although the author asked for none. */
+  skipRefused?: string
   /** Why a person should look, when nobody has the diff. */
   caution?: string
   /** The caution is about the notes, so the first line points there. */
@@ -101,6 +103,14 @@ export interface ReportedChecks {
   state: 'passed' | 'failed' | 'running' | 'skipped' | 'none' | 'unread'
   /** The check that failed, and its page. */
   name?: string
+  url?: string
+  /** Checks that did not pass and that this repository does not wait for. */
+  optional?: readonly OptionalCheck[]
+}
+
+export interface OptionalCheck {
+  name: string
+  state: 'failed' | 'running'
   url?: string
 }
 
@@ -379,14 +389,29 @@ function isNote(problem: StoredProblem): boolean {
   return problem.severity === 'medium' || problem.severity === 'low'
 }
 
+/** Whoever writes the workflow chooses the name. In a code span it cannot mention or link anything. */
+function checkName({ name, url }: { name?: string, url?: string }): string {
+  const clean = name?.replaceAll(/[[\]()`<>@\p{Cc}]/gu, '').trim()
+  const shown = clean ? `\`${clean.slice(0, 80)}\`` : 'A check'
+  return url?.startsWith('https://') ? `[${shown}](${url})` : shown
+}
+
 /** Names the check that failed. A person opens it next. */
 export function describeFailedCheck(checks: ReportedChecks | undefined): string {
-  if (checks?.state !== 'failed')
+  return checks?.state === 'failed' ? `${checkName(checks)} failed on this commit.` : ''
+}
+
+/** A later result of the checks replaces this line. */
+export const OPTIONAL_CHECKS_SPOT = '<!-- pulld:checks:optional -->'
+const MAX_NAMED_CHECKS = 3
+/** Names the checks that did not pass and do not count, so that nobody misses them. */
+export function describeOptionalChecks(checks: ReportedChecks | undefined): string {
+  const optional = checks?.optional ?? []
+  if (optional.length === 0)
     return ''
-  // Whoever writes the workflow chooses the name. In a code span it cannot mention or link anything.
-  const clean = checks.name?.replaceAll(/[[\]()`<>@\p{Cc}]/gu, '').trim()
-  const name = clean ? `\`${clean.slice(0, 80)}\`` : 'A check'
-  return `${checks.url ? `[${name}](${checks.url})` : name} failed on this commit.`
+  const named = optional.slice(0, MAX_NAMED_CHECKS).map(check => `${checkName(check)} ${check.state === 'failed' ? 'failed' : 'had not finished'}`)
+  const left = optional.length - named.length
+  return `Optional, so not counted: ${named.join(', ')}${left > 0 ? ` and ${left} more` : ''}.`
 }
 
 /** Who looked at what. "Read" alone would sound like an order to the person. */
@@ -532,8 +557,9 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       report.followFailed && FOLLOW_FAILED,
       followedDetails(report),
       describeFailedCheck(report.checks),
+      report.checks?.optional?.length && `${describeOptionalChecks(report.checks)}${OPTIONAL_CHECKS_SPOT}`,
       report.autoMerge && 'Auto-merge is on. GitHub merges this when every required check passes.',
-      [change && `**This change:** ${change}`, coverage, report.textLeftOut && sentence(report.textLeftOut)].filter(Boolean).join('  \n'),
+      [change && `**This change:** ${change}`, coverage, report.skipRefused, report.textLeftOut && sentence(report.textLeftOut)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [
         `<details><summary>${listed.length > 0 ? plural(listed.length, 'optional note') : 'Earlier notes'}</summary>`,
         noteLines.join('\n'),
@@ -558,7 +584,9 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
 }
 
 export interface NotReviewed {
-  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'failed'
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'declined' | 'failed'
+  /** Why the author wants no review, in their own words. */
+  reason?: string
   /** What went wrong, in one sentence. */
   cause?: string
   /** What a person must change first, in whole sentences. A new run alone would end the same way. */
@@ -604,7 +632,7 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
   const effect = [
     input.effect ?? (input.blocks
       ? `The review check fails until a review finishes.${found && ` The last review found ${found} to fix.`}`
-      : `This review will not block your merge${found && `, but the last one found ${found} to fix`}.`),
+      : `This${state === 'declined' ? '' : ' review'} will not block your merge${found && `, but the last one found ${found} to fix`}.`),
     input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
   ].filter(Boolean).join(' ')
   const lines = {
@@ -627,6 +655,11 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
       `${forCommit}${again('run it again')} after the reset.`,
     ],
     skipped: ['Not reviewed. Nobody needs this review any more.', [input.cause && sentence(input.cause), effect].filter(Boolean).join(' ')],
+    declined: [
+      'Not reviewed. The author asked for no review.',
+      [`Nobody reviewed ${commit || 'this commit'}.`, input.reason && `The author wrote: "${sentence(input.reason)}"`, effect].filter(Boolean).join(' '),
+      `To get a review, remove the \`[skip review]\` line from the description${runUrl ? ` and [run it again](${runUrl})` : ''}.`,
+    ],
     failed: input.remedy
       ? [
           'Not reviewed. The review could not start.',

@@ -2857,6 +2857,49 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(github.state.resolved).toEqual(new Set([second!.id]))
   })
 
+  it('starts nothing for an author who asks for no review, and stops the review of an older commit', async () => {
+    const webhookSecret = 'whsec_skip_review_001'
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pull = { number: 61, state: 'open', changed_files: 1, body: 'Words.', user: { login: 'harlan-zw', type: 'User' }, author_association: 'OWNER', labels: [], auto_merge: null, base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } }, head: { sha: 'a'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } } }
+    const comments: string[] = []
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const { pathname } = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (pathname === '/app')
+        return Response.json({ id: 12345, slug: 'pulld-app' })
+      if (pathname.endsWith('/access_tokens'))
+        return Response.json({ token: 'ghs_skip_tok', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' }, repositories: [{ full_name: 'harlan-zw/pulld' }] }, { status: 201 })
+      if (pathname.endsWith('/pulls/61'))
+        return Response.json(pull)
+      if (pathname.includes('/compare/'))
+        return Response.json({ files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+hi' }] })
+      if (pathname === '/graphql')
+        return Response.json({ data: { repository: { defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } } } } })
+      if (pathname.endsWith('/issues/61/comments')) {
+        if (init?.method === 'POST')
+          comments.push(JSON.parse(String(init.body)).body)
+        return Response.json(init?.method === 'POST' ? { id: 91 } : [])
+      }
+      return Response.json({ id: 999 })
+    })
+    const h = await createDoHarness({ PULLD_WEBHOOK_SECRET: webhookSecret, PULLD_APP_ID: '12345', PULLD_APP_PRIVATE_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() })
+    const push = async (delivery: string, action: string) => {
+      const body = JSON.stringify({ action, repository: { full_name: 'harlan-zw/pulld' }, sender: { login: 'harlan-zw', type: 'User' }, pull_request: pull })
+      const headers = { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-github-delivery': delivery, 'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret) }
+      expect((await h.fetch('/webhooks/github', { method: 'POST', headers, body })).status).toBe(202)
+      await h.flushWaitUntil('default')
+    }
+    await push('skip-1', 'opened')
+    const { db } = h.getDo('default')
+    const jobs = () => db.prepare('SELECT id, state FROM jobs').all()
+    expect(jobs()).toEqual([{ id: 'wh_skip-1', state: 'queued' }])
+
+    Object.assign(pull, { body: 'Words.\n\n[skip review] Only docs.', head: { ...pull.head, sha: 'c'.repeat(40) } })
+    await push('skip-2', 'synchronize')
+    expect(jobs()).toEqual([{ id: 'wh_skip-1', state: 'cancelled' }])
+    expect(db.prepare('SELECT state, reason FROM webhook_deliveries WHERE delivery_id = ?').get('skip-2')).toEqual({ state: 'processed', reason: 'The author of #61 asked for no review.' })
+    expect(comments).toEqual([expect.stringContaining('The author wrote: "Only docs."')])
+  })
+
   it('persists webhook publish_state, retries failed GitHub writes via alarm(), and finalizes check run on terminal failure', async () => {
     const webhookSecret = 'whsec_retry_publish_001'
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })

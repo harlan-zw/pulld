@@ -5526,6 +5526,8 @@ export class BridgeRelay extends DurableObject<Env> {
         appAuth,
         autoMergePaused,
         ...(classified._tag === 'ReviewPr' ? { requirePayloadHeadMatch: true } : {}),
+        ...(this.env.PULLD_LICENSE_KEY ? { licenseKey: this.env.PULLD_LICENSE_KEY } : {}),
+        ...(this.env.PULLD_LICENSE_PUBLIC_KEY ? { licensePublicKeyPem: this.env.PULLD_LICENSE_PUBLIC_KEY } : {}),
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
       })
       if (prepared._tag === 'Err') {
@@ -5534,10 +5536,21 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       const preparedValue = prepared.value
       if ('_tag' in preparedValue) {
-        const reason = preparedValue._tag === 'OutsideAuthor' ? preparedValue.reason : null
-        if (reason)
+        if (preparedValue._tag === 'OutsideAuthor')
           log('started nothing, because it comes from outside the repository.')
-        markProcessed(reason)
+        markProcessed('reason' in preparedValue ? preparedValue.reason : null)
+        // A review of an older commit would only cost, because nobody sees its result.
+        const older = preparedValue._tag === 'SkippedByAuthor' && classified._tag === 'ReviewPr'
+          ? this.ctx.storage.sql.exec<{ job_id: string }>(
+              `SELECT job_id FROM webhook_jobs
+             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND delivery_seq < ? AND published = 0`,
+              classified.repo.toLowerCase(),
+              classified.prNumber,
+              options.deliverySeq,
+            ).toArray()
+          : []
+        for (const { job_id } of older)
+          await this.cancelJob(job_id, 'The author asked for no review of the newest commit.')
         return
       }
 

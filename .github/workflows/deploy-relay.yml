@@ -62,6 +62,7 @@ on:
       - src/review-findings.ts
       - src/review-format.ts
       - src/scrubber.ts
+      - src/skip-review.ts
       - src/trust.ts
       - src/types.ts
       - scripts/promote-public-relay.ts
@@ -123,6 +124,7 @@ on:
       - src/review-findings.ts
       - src/review-format.ts
       - src/scrubber.ts
+      - src/skip-review.ts
       - src/trust.ts
       - src/types.ts
       - .github/workflows/deploy-relay.yml

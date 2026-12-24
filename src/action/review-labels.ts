@@ -29,6 +29,8 @@ interface ReviewTarget {
   runUrl: string | undefined
   trust: TrustedStateAuthorOptions
   autoMergeLabel: string
+  /** Checks that the base branch calls optional. */
+  optionalChecks: readonly string[] | undefined
   refresh?: { previous: Label, mergeSha: string | undefined, body: string }
   log: (message: string) => void
   signal: AbortSignal | undefined

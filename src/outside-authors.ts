@@ -58,8 +58,8 @@ export async function isKnownInsideAuthor(...args: Parameters<typeof isInsideAut
 
 /**
  * True when GitHub says that this author is an App of the owner, or of a person who can push. Use it only to let a
- * review read the title and description of a pull request. An App can copy words by strangers, so for everything that
- * starts a job, or gives it more rights, `isInsideAuthor` keeps every App outside.
+ * review read the title and description of a pull request, or to let the App ask for no review. An App can copy words
+ * by strangers, so for everything that starts a job, or gives it more rights, `isInsideAuthor` keeps every App outside.
  */
 export async function isOwnApp(author: unknown, repository: { owner: string, repoPath: string, github?: Pick<GitHubRestHelper, 'request'> | undefined }): Promise<boolean> {
   const { owner, repoPath, github } = repository

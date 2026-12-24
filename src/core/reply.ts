@@ -103,8 +103,12 @@ export function describeState(state: 'open' | 'closed' | 'fixed', refusal?: Refu
   return refusal ? `GitHub did not tell me if you can push here, so ${stays}. Please reply again later.` : `This finding stays ${state}.`
 }
 
-export const NOT_CONFIRMED = 'I could not confirm that this is fixed, so it stays open. The next review checks it again.'
-export const NO_NEW_COMMIT = 'I see no new commit since the last review, so this stays open. Push the fix, and the next review checks it.'
+/** Somebody says that it is fixed, and nothing proves it. */
+export function describeUnproven(state: 'open' | 'closed', hasNewCommit: boolean): string {
+  return hasNewCommit
+    ? `I could not confirm that this is fixed, so it stays ${state}. The next review checks it again.`
+    : `I see no new commit since the last review, so this stays ${state}. Push the fix, and the next review checks it.`
+}
 
 /** How our comment lists a problem: with its proof, as one that nobody checked, or in the list of small notes. */
 const LISTED = /^(?:\d+\. )?(?:\*\*(?<problem>.+)\*\*|(?:This still blocks the merge\. )?Not checked on this commit: (?<unchecked>.+)|- (?<note>.+))$/
