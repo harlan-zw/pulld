@@ -4,7 +4,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { InteractiveAction } from '../interactive-controls.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
-import { isSmallRemark, readMemory, rememberProblem } from '../core/memory.ts'
+import { isMemoryPhrase, isSmallRemark, rememberProblem } from '../core/memory.ts'
 import { formatDecisionMarker, readDecisionMarker, readResultMarker } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { canPush } from '../outside-authors.ts'
@@ -73,7 +73,7 @@ export async function readMemories({ github, graphql, repoPath, owner, name, prN
     if (!id || thread !== place || seen.has(id))
       continue
     seen.add(id)
-    const isWhole = remember && by && (remember.said === undefined || readMemory(remember.said, remember.remark))
+    const isWhole = remember && by && (remember.said === undefined || isMemoryPhrase(remember.said))
     if (isWhole && memories.size < MAX_MEMORIES)
       memories.set(id, { memory: `m${id.slice(0, 8)}`, ...remember, url: String(comment.url), by })
   }

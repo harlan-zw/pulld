@@ -6,7 +6,7 @@ import { cleanFindingSummary } from '../review-format.ts'
  * A second layer. A memory changes no result, so a word that is missing here hides nothing serious: it only folds a
  * small remark into a list that names it.
  */
-const SECURITY = /secur|vulnerab|exploit|attack|inject|xss|csrf|ssrf|sql|auth(?!or(?:s|ed|ing)?\b)|permission|privileg|credential|secret|password|token|\bapi.?key|encrypt|decrypt|crypto|saniti|escap|travers|trust|leak|expos|bypass|sandbox|signature|certificate|cors|cookie|session|login|admin|eval\b|innerhtml|\btls\b|redirect|\bcve/i
+const SECURITY = /secur|vulnerab|exploit|attack|inject|xss|csrf|ssrf|sql|auth(?!or(?:s|ed|ing)?\b)|permission|privileg|credential|secret|password|token|\bapi.?key|encrypt|decrypt|crypto|saniti|escap|travers|untrust|leak|expos|bypass|sandbox|signature|certificate|cors|cookie|session|login|admin|eval\b|innerhtml|\btls\b|redirect|\bcve/i
 
 /** Only a small remark can stay away from other pull requests. A serious problem and a security problem never do. */
 export function isSmallRemark({ severity, summary, proof, why, fix }: Pick<ReviewFindingProposal, 'severity' | 'summary'> & { proof?: string | undefined, why?: string | undefined, fix?: string | undefined }): boolean {
@@ -34,16 +34,18 @@ export function shortRemark(summary: string): string {
   return summary.length <= MAX_MEMORY_CHARS ? summary : `${summary.slice(0, MAX_MEMORY_CHARS).replace(/\s+\S*$/, '')}…`
 }
 
+/** One short plain phrase that names at least two things. */
+export function isMemoryPhrase(said: string): boolean {
+  return said.length <= MAX_MEMORY_CHARS && !/[\n<>[\]{}]|[.!?:] /.test(said) && !ORDER.test(said) && topicWords(said).size >= 2
+}
+
 /**
- * Reads what the agent wants to remember about a finding. Undefined for more than one short plain phrase, and for a phrase
- * that is too general: it must name at least two things, and one of them must be in the finding itself.
+ * Reads what the agent wants to remember about a finding. Undefined when it is no such phrase, or when nothing in it is in
+ * the finding itself. After this we promise it, so a later review must not ask more than `isMemoryPhrase`.
  */
 export function readMemory(remember: string | undefined, about: string): string | undefined {
   const said = remember?.trim().replace(/\.$/, '') ?? ''
-  if (!said || said.length > MAX_MEMORY_CHARS || /[\n<>[\]{}]|[.!?:] /.test(said) || ORDER.test(said))
-    return
-  const words = topicWords(said)
-  return words.size >= 2 && countShared(words, topicWords(about)) >= 1 ? said : undefined
+  return isMemoryPhrase(said) && countShared(topicWords(said), topicWords(about)) >= 1 ? said : undefined
 }
 
 export interface Memory {

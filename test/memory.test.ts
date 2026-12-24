@@ -290,6 +290,18 @@ describe('a reply in the thread of a small remark', () => {
     expect(folded(comment)).toEqual([`- ${TITLE}. [Why](${own.html_url})`])
   })
 
+  it('keeps its promise when the words fit the reason of the remark and not its title', async () => {
+    // From a real review. The title says "validation" and the person says "validating".
+    const cast = small('Parsed stock values are cast to number without validation', { proof: 'JSON.parse output is cast to Record<string, number> without checks.' })
+    const said = 'validating the shape of JSON files their own programs write'
+    const { text, next } = await start(cast, { ...teach, remember: said })
+    expect(text).toContain(`I will leave out small remarks about ${said}.`)
+    // "Trusts the file" is no security problem.
+    const { job, comment } = await next({ ...cast, summary: 'Parsed orders are cast to Order[] without validation', proof: '`JSON.parse(...) as Order[]` trusts the file shape.' })
+    expect(remembered(job)).toMatchObject([{ said }])
+    expect(folded(comment)).toHaveLength(1)
+  })
+
   it('forgets when the person takes it back', async () => {
     const { github, thread, next } = await start()
     expect((await github.reply(thread, 'I was wrong, this must change.', { decision: 'open again' })).text).toBe('Okay, this is open again. The next review counts it.')

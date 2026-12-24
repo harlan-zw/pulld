@@ -615,7 +615,9 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
 
     expect(card).toContain(formatFindingMarker(fp))
     expect(card).toContain(formatReviewedShaMarker(SHA))
-    expect(card).toContain('🟠 **Restrict state comments to maintainers** · `critical · 90%` · blocks merge')
+    expect(card).toContain('🟠 **Restrict state comments to maintainers** · Fix before you merge\n')
+    // The rating is only for code. No person needs a score.
+    expect(card.replaceAll(/<!--.*?-->/g, '')).not.toMatch(/\d%/)
     expect(card).toContain('Untrusted bot comments are currently loaded into scheduled runs.')
     expect(card).toContain('**Fix:** Use `isTrustedMaintainerAuthor` when filtering comments.')
     expect(card).toContain('```suggestion\nif (!isTrustedMaintainerAuthor(commentObj))\n  continue\n```')
@@ -632,7 +634,7 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
       suggestion: 'unsafe ``` backticks',
     }
     const advisoryCard = renderInlineFindingComment(advisoryFinding)
-    expect(advisoryCard).toContain('⚪ **Simplify label merge** · `high · 70%` · does not block merge')
+    expect(advisoryCard).toContain('⚪ **Simplify label merge** · Optional\n')
     expect(advisoryCard).not.toContain('```suggestion')
     assertNoForbiddenDashes(advisoryCard)
   })
@@ -658,7 +660,7 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
     assertNoForbiddenDashes(legacy)
   })
 
-  it('renders resolved thread body with fixed header, struck-through summary, and no blocks merge', () => {
+  it('renders resolved thread body with fixed header, struck-through summary, and no request', () => {
     const fixSha = '999aaaa1234567890abcdef1234567890abcdef1'
     const blockingFinding: ReviewFindingProposal = {
       summary: 'Restrict state comments to maintainers.',
@@ -676,8 +678,8 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
     expect(resolved).toContain(formatFindingMarker(findingFingerprint(blockingFinding)))
     expect(resolved).toContain(formatReviewedShaMarker(SHA))
     expect(resolved).toContain(`🟢 **Fixed in [\`999aaaa\`](https://github.com/harlan-zw/pulld/commit/${fixSha})**`)
-    expect(resolved).toContain('~~Restrict state comments to maintainers~~ · `critical · 90%`')
-    expect(resolved).not.toContain('blocks merge')
+    expect(resolved).toContain('~~Restrict state comments to maintainers~~\n')
+    expect(resolved).not.toContain('before you merge')
     expect(resolved).toContain('Untrusted bot comments are loaded into scheduled runs.')
     assertNoForbiddenDashes(resolved)
 
