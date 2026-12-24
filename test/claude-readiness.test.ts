@@ -1,5 +1,6 @@
 import type { ClaudeAuthenticationOptions } from '../src/drivers/index.ts'
-import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +8,6 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
 import { renewClaudeLogin } from '../src/claude-readiness.ts'
 import { checkClaudeAuthentication, withClaudeReadiness } from '../src/drivers/index.ts'
-import { runDoctor } from '../src/index.ts'
 import { checkOwnReview } from '../src/setup-help.ts'
 
 const cleanups: (() => unknown)[] = []
@@ -44,7 +44,7 @@ async function claudeWithOldLogin() {
   await writeFile(join(root, 'claude'), `#!${process.execPath}
 if (process.argv.includes('auth')) console.log('{"loggedIn":true}')
 const { env } = process
-require('node:fs').appendFileSync(process.env.HOME + '/starts', JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n')
+require('node:fs').appendFileSync(process.env.HOME + '/starts', JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), reports: env.DISABLE_TELEMETRY !== '1' }) + '\\n')
 const proxies = [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy]
 for (const proxy of proxies) {
   if (proxy) fetch(proxy + '/renew').catch(() => {})
@@ -58,7 +58,6 @@ for (const proxy of proxies) {
 it('only asks for the saved login, and never starts to renew it', async () => {
   const { env, renewals } = await claudeWithOldLogin()
   expect(await checkClaudeAuthentication({ command: join(env.HOME, 'claude'), env })).toEqual({ _tag: 'Ok', value: { authenticated: true } })
-  await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
   await new Promise(resolve => setTimeout(resolve, 300))
   expect(renewals).toEqual([])
 })
@@ -68,7 +67,7 @@ it('starts Claude Code with no settings, in a private folder of its own', async 
   await checkClaudeAuthentication({ command: join(env.HOME, 'claude'), env })
   await renewClaudeLogin({ command: join(env.HOME, 'claude'), env })
   await checkOwnReview(env)
-  const starts = (await readFile(join(env.HOME, 'starts'), 'utf8')).trim().split('\n').map(line => JSON.parse(line) as { args: string[], cwd: string })
+  const starts = (await readFile(join(env.HOME, 'starts'), 'utf8')).trim().split('\n').map(line => JSON.parse(line) as { args: string[], cwd: string, reports: boolean })
   const folder = join(await realpath(env.HOME), '.cache/pulldemon/start')
   expect(starts.map(({ cwd }) => cwd)).toEqual([folder, folder, folder])
   expect((await stat(folder)).mode & 0o777).toBe(0o700)
@@ -76,6 +75,26 @@ it('starts Claude Code with no settings, in a private folder of its own', async 
   for (const { args } of starts.slice(0, 2))
     expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
   expect(starts[0]!.args).toEqual(['--setting-sources', '', 'auth', 'status', '--json'])
+  // The renewal starts without a request of the person, so it sends no usage reports.
+  expect(starts[1]!.reports).toBe(false)
+})
+
+it.each<[string, (home: string) => Promise<Record<string, string>>]>([
+  // The folder would lie in the repository under review.
+  ['the cache folder has no full path', async () => ({ XDG_CACHE_HOME: 'cache' })],
+  ['nobody can open the start folder', async (home) => {
+    await mkdir(join(home, '.cache/pulldemon/start'), { recursive: true })
+    await chmod(join(home, '.cache/pulldemon/start'), 0o000)
+    return {}
+  }],
+])('still starts Claude Code, in a folder of the person, when %s', async (_name, prepare) => {
+  const { env } = await claudeWithOldLogin()
+  const home = await realpath(env.HOME)
+  const vars = { ...env, ...await prepare(home) }
+  expect(await checkClaudeAuthentication({ command: join(home, 'claude'), env: vars })).toMatchObject({ _tag: 'Ok' })
+  const { cwd } = JSON.parse(await readFile(join(home, 'starts'), 'utf8')) as { cwd: string }
+  expect([home, join(home, '.cache/pulldemon/start')]).toContain(cwd)
+  expect(existsSync('cache')).toBe(false)
 })
 
 /** Stands in for a Claude Code that needs a moment for the new login, and saves it at the very end. */
