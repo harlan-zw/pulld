@@ -34,6 +34,8 @@ export interface FallbackExecutionResult {
   model: string
   proposals: SafeOutputProposal[]
   usage?: Usage
+  /** The rule files of the base branch that the prompt held. */
+  ruleFiles: string[]
 }
 
 export interface FallbackError {
@@ -337,6 +339,23 @@ async function callOpenAi(
   return ok({ text, ...(usage ? { usage } : {}) })
 }
 
+/** The rules of the base branch that fit, and the files that they come from. */
+function readFallbackRules(spec: JobSpec): { blocks: string[], files: string[] } {
+  const overlay = isPlainObject(spec.metadata) && isPlainObject(spec.metadata.trustedOverlay) ? spec.metadata.trustedOverlay : {}
+  const blocks: string[] = []
+  const files: string[] = []
+  let remaining = MAX_FALLBACK_RULES_CHARS
+  for (const [name, content] of Object.entries(overlay)) {
+    if (!TRUSTED_OVERLAY_ALLOWLIST.has(name) || typeof content !== 'string' || !content.trim() || remaining <= 0)
+      continue
+    const slice = content.slice(0, remaining)
+    remaining -= slice.length
+    blocks.push(`### ${name}\n${slice}`)
+    files.push(slice === content ? name : `${name} (first part)`)
+  }
+  return { blocks, files }
+}
+
 export function buildFallbackUserPrompt(spec: JobSpec): Result<string, FallbackError> {
   const metadata = isPlainObject(spec.metadata) ? spec.metadata : undefined
   const rawPrContext = metadata && isPlainObject(metadata.prContext) ? metadata.prContext : undefined
@@ -366,25 +385,9 @@ export function buildFallbackUserPrompt(spec: JobSpec): Result<string, FallbackE
 
   const sections: string[] = [spec.prompt]
 
-  const rawOverlay = metadata && isPlainObject(metadata.trustedOverlay) ? metadata.trustedOverlay : undefined
-  if (rawOverlay) {
-    const ruleBlocks: string[] = []
-    let remaining = MAX_FALLBACK_RULES_CHARS
-    for (const [name, content] of Object.entries(rawOverlay)) {
-      if (!TRUSTED_OVERLAY_ALLOWLIST.has(name) || typeof content !== 'string' || !content.trim())
-        continue
-      if (remaining <= 0)
-        break
-      const slice = content.slice(0, remaining)
-      remaining -= slice.length
-      ruleBlocks.push(`### ${name}\n${slice}`)
-    }
-    if (ruleBlocks.length > 0) {
-      sections.push(
-        `<trusted_repo_rules>\n${ruleBlocks.join('\n\n')}\n</trusted_repo_rules>`,
-      )
-    }
-  }
+  const { blocks } = readFallbackRules(spec)
+  if (blocks.length > 0)
+    sections.push(`<trusted_repo_rules>\n${blocks.join('\n\n')}\n</trusted_repo_rules>`)
 
   if (rawPrContext) {
     const contextCopy: Record<string, unknown> = {}
@@ -451,5 +454,6 @@ export async function executeFallbackJob(options: {
     model: options.config.model,
     proposals: proposalsRes.value,
     ...(providerRes.value.usage ? { usage: providerRes.value.usage } : {}),
+    ruleFiles: readFallbackRules(options.spec).files,
   })
 }

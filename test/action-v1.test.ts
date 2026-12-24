@@ -341,7 +341,7 @@ describe('pulld action v1', () => {
               proposal: { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: 75 },
             },
           })
-          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded', ...(isFork ? {} : { ruleFiles: ['REVIEW.md', 'AGENTS.md (first part)'] }) } })
         })
         return sock
       },
@@ -352,6 +352,8 @@ describe('pulld action v1', () => {
     else
       expect(reviewOutputs(result)).toMatchObject({ 'review-status': 'completed', 'reviewed-sha': headSha, 'review-verdict': 'review', 'blocking-count': '0' })
     expect(overview).toContain('Review context')
+    // An older daemon does not say which rules it used.
+    expect(overview).toContain(isFork ? '`Rule files · unknown`' : '`Rule files · REVIEW.md, AGENTS.md (first part)`')
     if (scenario === 'same repository') {
       expect(lookups).toEqual(['/repos/owner/repo/issues/81'])
       expect(context).toMatchObject({ relatedWork: [{ kind: 'pr', number: 81, state: 'closed' }] })

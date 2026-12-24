@@ -390,6 +390,7 @@ describe('startPulldDaemon', () => {
           outputTokens: 90,
           costUsd: 0.03,
         },
+        ruleFiles: [],
       })
       expect(handle.activeJobIds()).toEqual([])
       await handle.controlReady
@@ -947,6 +948,7 @@ describe('startPulldDaemon', () => {
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***. See @ /srv/notes.txt and @types/node.')
+      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject({ status: 'succeeded', ruleFiles: ['REVIEW.md'] })
     }
     finally {
       await handle.stop()
@@ -1351,6 +1353,7 @@ describe('startPulldDaemon', () => {
         type: 'job.completed',
         status: 'succeeded',
         usage: { inputTokens: 130, outputTokens: 60, costUsd: 0 },
+        ruleFiles: [],
       })
 
       // 2. Subsequent auto job within the cooldown window routes directly to http without re-hitting claude.
