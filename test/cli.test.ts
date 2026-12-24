@@ -1,5 +1,6 @@
 import type { OnboardExecFn, OnboardExecOptions, OnboardRepoResult } from '../src/cli.ts'
 import type { GitHubAppAuth } from '../src/github-auth.ts'
+import type { ServiceFs } from '../src/service.ts'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -1133,6 +1134,40 @@ describe('cli onboard command', () => {
     // Bubblewrap can be there and still not start, so the daemon says what really failed.
     expect(errOut).toContain('The daemon did not start. Bubblewrap is installed, but something blocks it.\n\nRun this, then try again:\n  fix it')
     expect(errOut).not.toContain('unsafe')
+
+    // A daemon in a container has no terminal outside of it, but the container itself can be the sandbox.
+    let containerText = ''
+    await runCli(['start', '--relay', 'https://relay.example.dev', '--token', 'secret'], {
+      env: {},
+      platform: 'linux',
+      probeSandbox: () => false,
+      explainSandbox: () => ({ detail: 'It cannot start here.', note: 'Open a terminal outside.', inContainer: true }),
+      stdout: () => {},
+      stderr: chunk => containerText += chunk,
+    })
+    expect(containerText).toContain('The daemon did not start. It cannot start here.\n\nIf you trust the container to keep each job inside, set PULLD_OUTER_SANDBOX=1.')
+    expect(containerText).not.toContain('Open a terminal')
+
+    // A service file of an older version stops the sandbox, so the text names the one command for it.
+    const group = (unit: string) => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`
+    const start = async (unit: string, file: string) => {
+      const files: Record<string, string> = { '/proc/self/cgroup': group(unit), '/home/ana/.config/systemd/user/pulld-daemon.service': file }
+      let text = ''
+      await runCli(['start', '--relay', 'https://relay.example.dev', '--token', 'secret', '--sandbox', 'bwrap'], {
+        env: { HOME: '/home/ana' },
+        platform: 'linux',
+        probeSandbox: () => false,
+        serviceFs: { exists: path => path in files, readFile: async path => files[path]! } as ServiceFs,
+        stdout: () => {},
+        stderr: chunk => void (text += chunk),
+      })
+      return text
+    }
+    const ours = '[Unit]\nDescription=Pulld local agent daemon (laptop)\n\n[Service]\n'
+    const told = 'The daemon did not start. An older Pulldemon wrote PrivateTmp=yes into the service file, and then no sandbox can start in this service.\n\nRun this:\n  pulldemon service install --force\n'
+    expect(await start('pulld-daemon.service', `${ours}PrivateTmp=yes\n`)).toBe(told)
+    for (const [unit, file] of [['pulld-daemon.service', ours], ['app-terminal.scope', `${ours}PrivateTmp=yes\n`], ['pulld-daemon.service', '[Service]\nPrivateTmp=yes\n']] as const)
+      expect(await start(unit, file)).not.toContain('PrivateTmp')
 
     let dockerErr = ''
     const dockerNoImageCode = await runCli(

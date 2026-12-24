@@ -91,13 +91,6 @@ describe('ubuntu blocks Bubblewrap', () => {
 })
 
 describe('another reason', () => {
-  it('names the old service file when systemd put the daemon in a place without a sandbox', () => {
-    const problem = explain({ says: { '/usr/bin/bwrap': NO_NAMESPACE }, settings: RESTRICTED, files: { '/proc/self/uid_map': '1000       1000          1' } })
-    expect(problem).toMatchObject({ detail: expect.stringContaining('is installed'), command: 'pulldemon service install --force', note: expect.stringContaining('PrivateTmp=yes') })
-    // The same words in a normal place have another cause.
-    expect(explain({ says: { '/usr/bin/bwrap': NO_NAMESPACE }, files: { '/proc/self/uid_map': '0          0 4294967295' } })).not.toHaveProperty('command')
-  })
-
   it.each([
     ['apt-get', 'sudo apt update; sudo apt install bubblewrap'],
     ['dnf', 'sudo dnf install bubblewrap'],
@@ -118,6 +111,7 @@ describe('another reason', () => {
     expect(explain(machine)).toEqual({
       detail: 'The sandbox for reviews can\'t start inside this container.',
       note: 'Open a terminal on the machine itself, outside the container, and try again there.',
+      inContainer: true,
     })
   })
 

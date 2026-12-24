@@ -9,6 +9,8 @@ export interface SandboxProblem {
   command?: string
   /** What the command does, or the way out without one. */
   note?: string
+  /** The machine is a container. Someone who runs a service there cannot go outside of it. */
+  inContainer?: true
 }
 
 /** What this check asks the machine. */
@@ -100,7 +102,7 @@ function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
 
 function explainLinux(path: string | undefined, system: LinuxSystem): SandboxProblem {
   const insideContainer: SandboxProblem | undefined = isContainer(system)
-    ? { detail: 'The sandbox for reviews can\'t start inside this container.', note: 'Open a terminal on the machine itself, outside the container, and try again there.' }
+    ? { detail: 'The sandbox for reviews can\'t start inside this container.', note: 'Open a terminal on the machine itself, outside the container, and try again there.', inContainer: true }
     : undefined
   const program = system.find('bwrap', path)
   if (!program) {
@@ -113,15 +115,6 @@ function explainLinux(path: string | undefined, system: LinuxSystem): SandboxPro
     return insideContainer
 
   const says = system.run(program, BWRAP_PROBE_ARGS) ?? ''
-  // On a normal machine, this file maps all users. systemd gives a service with PrivateTmp a namespace with one user.
-  const users = system.read('/proc/self/uid_map')
-  if (/new namespace/i.test(says) && users !== undefined && !/^0\s+0\s+4294967295$/.test(users)) {
-    return {
-      detail: `${SANDBOX} it cannot start from this service.`,
-      command: 'pulldemon service install --force',
-      note: 'An older Pulldemon wrote PrivateTmp=yes into the service file. systemd then starts the service in a place where Ubuntu allows no sandbox. This command writes the file again, without that line.',
-    }
-  }
   if (/uid map: permission denied/i.test(says) && readSetting(system, 'kernel/apparmor_restrict_unprivileged_userns') === '1')
     return explainAppArmor(program, system)
   const turnedOff = ['kernel/unprivileged_userns_clone', 'user/max_user_namespaces'].find(name => readSetting(system, name) === '0')

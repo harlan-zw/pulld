@@ -90,6 +90,7 @@ import { createProgressPrinter } from './review-progress.ts'
 import { explainMissingSandbox } from './sandbox-help.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
+  explainOldServiceFile,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
@@ -143,6 +144,8 @@ export interface CliDeps {
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  /** The daemon stopped, and no job of it is left. */
+  onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
   now?: () => number
 }
@@ -1025,6 +1028,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY, columns: process.stderr.columns })
       const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
+        onNotice: line => stderr(`${line}\n`),
         ...(progress ? { onProgress: progress.print } : {}),
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
@@ -1355,12 +1359,16 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
       if (sandboxRes._tag === 'Err') {
+        const oldFile = await explainOldServiceFile({ env, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
         const system = deps.platform ?? process.platform
-        if (system !== 'linux' || !['auto', 'bwrap'].includes(requestedSandbox))
-          return emitError(sandboxRes.error, command.json)
         // Doctor runs in a terminal, and a service can fail for another reason, so say what went wrong right here.
-        const { detail, remedy, next = remedy } = describeSandbox((deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH))
-        return emitError({ _tag: 'Configuration', message: `The daemon did not start. ${detail}\n\n${next}` }, command.json)
+        const explain = (): string => {
+          const problem = (deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH)
+          const { detail, remedy, next = remedy } = describeSandbox(problem)
+          return `${detail}\n\n${problem.inContainer ? 'If you trust the container to keep each job inside, set PULLD_OUTER_SANDBOX=1.' : next}`
+        }
+        const cause = oldFile ?? (system === 'linux' && ['auto', 'bwrap'].includes(requestedSandbox) ? explain() : undefined)
+        return emitError(cause ? { _tag: 'Configuration', message: `The daemon did not start. ${cause}` } : sandboxRes.error, command.json)
       }
 
       const sandboxBackend = sandboxRes.value
@@ -1429,6 +1437,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         process.on('SIGINT', onSigInt)
         process.on('SIGTERM', onSigTerm)
       })
+      if (daemon.activeJobIds().length === 0)
+        deps.onDaemonStopped?.()
       return 0
     }
 
@@ -2088,6 +2098,8 @@ function currentFolder(): string | undefined {
   }
 }
 
+const RELAY_CLOSE_WAIT_MS = 2000
+
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   // First, so that everything below uses the machine's own programs.
   const onlyInProject = keepMachineFolders(process.env, currentFolder())
@@ -2116,6 +2128,9 @@ export async function runCliMain(argv: readonly string[] = process.argv.slice(2)
         answered = true
         process.stdout.write(text)
       },
+      // A relay that is gone, or that never answers the close, keeps the connection open, and with it this process.
+      // The WebSocket of Node.js cannot drop it. The timer does not hold a process that ends by itself.
+      onDaemonStopped: () => void setTimeout(() => process.exit(), RELAY_CLOSE_WAIT_MS).unref(),
     })
     if (command === 'review' && process.exitCode === 1 && !answered)
       explainPrograms()

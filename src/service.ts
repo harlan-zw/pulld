@@ -753,7 +753,7 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     'Restart=always',
     'RestartSec=5',
     // No PrivateTmp: in a user unit it makes a user namespace, and Ubuntu 24.04 and later then block each sandbox that
-    // we start. It gave no private /tmp there. Each job has a private folder, and its own empty /tmp in the sandbox.
+    // we start. It gave no private /tmp there. Our folders in /tmp are closed, and each job has its own /tmp.
     '',
     '[Install]',
     'WantedBy=default.target',
@@ -921,6 +921,25 @@ async function detectBwrapPath(exec: ServiceExecFn, fs: ServiceFs): Promise<stri
       return resolved
   }
   return undefined
+}
+
+/**
+ * Says what to do when an older version wrote our service file with PrivateTmp=yes. No sandbox can start in such a
+ * service. The next step replaces the file, so this looks only at a file that we wrote.
+ */
+export async function explainOldServiceFile(options: ServiceCommonOptions = {}): Promise<string | undefined> {
+  const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
+  if (platform !== 'linux')
+    return undefined
+  // systemd names the group of a process after its unit.
+  const group = await fs.readFile('/proc/self/cgroup').catch(() => '')
+  const file = resolveDefaultPaths(env, options.homeDir).systemdServicePath
+  if (!group.split(/[/\n]/).includes(SERVICE_SYSTEMD_UNIT) || !fs.exists(file))
+    return undefined
+  const unit = await fs.readFile(file).catch(() => '')
+  return unit.includes('Description=Pulld local agent daemon (') && /^PrivateTmp=yes$/m.test(unit)
+    ? 'An older Pulldemon wrote PrivateTmp=yes into the service file, and then no sandbox can start in this service.\n\nRun this:\n  pulldemon service install --force'
+    : undefined
 }
 
 export async function installDaemonService(options: InstallDaemonServiceOptions = {}): Promise<Result<ServiceInstallResult, TaskFailure>> {
