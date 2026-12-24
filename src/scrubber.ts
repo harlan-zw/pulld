@@ -1,4 +1,5 @@
 import type { SafeOutputProposal } from './protocol.ts'
+import { hidePrivateKeys } from './private-key.ts'
 import { MAX_CLASSIFICATION_INVARIANT_CHARS, MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
 
 export { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle } from './markdown-neutralize.ts'
@@ -16,15 +17,16 @@ export interface ScrubberOptions {
 }
 
 const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
-  [/(x-access-token:)[^@\s]+(@)/gi, '$1***$2'],
   [/\b(gh[pousr]_)[A-Za-z0-9]{16,}\b/g, '$1***'],
   [/\b(github_pat_)\w{16,}\b/g, '$1***'],
   [/\b(sk-ant-[\w-]{8,})\b/g, 'sk-ant-***'],
   [/\b(sk-proj-[\w-]{8,})\b/g, 'sk-proj-***'],
   [/\b(sk-)[\w-]{16,}\b/g, '$1***'],
+  // Codex. A real one holds digits and capital letters. Names in code, such as rt_mutex_lock, do not hold both.
+  [/\brt_(?=[\w.-]{0,200}\d)(?=[\w.-]{0,200}[A-Z])[\w.-]{20,}/g, 'rt_***'],
   [/\b(Bearer\s+)[\w.-]{16,}\b/gi, '$1***'],
-  [/\b(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})\b/g, '[REDACTED_JWT]'],
+  // Looks for the second part first. Otherwise a long word with many `eyJ` takes minutes.
+  [/(?<![\w-])(?=[\w-]*\.eyJ[\w-]{10,}\.[\w-]{10,}\b)([\w-]*?)\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}\b/g, '$1[REDACTED_JWT]'],
   [/\b(sntrys_)[\w.-]{20,}/g, '$1***'],
   [/\b(sntryu_)[\w.-]{20,}/g, '$1***'],
   [/\bpulld_sk_v1\.[\w-]{20,}\b/g, 'pulld_sk_v1.***'],
@@ -47,9 +49,11 @@ const NON_NEWLINE_CONTROL_CHARS = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
 export function redactSecrets(input: string, options: ScrubberOptions = {}): string {
   // Strip ASCII control characters before secret/private-detail matching so control-char
   // normalization downstream cannot reconstruct redacted secrets or private paths.
-  let out = options.stripControlChars === false
+  let out = hidePrivateKeys(options.stripControlChars === false
     ? input
-    : input.replace(NON_NEWLINE_CONTROL_CHARS, '')
+    : input.replace(NON_NEWLINE_CONTROL_CHARS, ''))
+    // The `@` is optional here, so a text full of these is read only once.
+    .replace(/(x-access-token:)[^@\s]+(@?)/gi, (match, name: string, at: string) => at ? `${name}***@` : match)
   for (const [pattern, replacement] of SECRET_PATTERNS)
     out = out.replace(pattern, replacement)
 
@@ -64,16 +68,30 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
-const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):[^>]*-->/gi
+const PULLD_MARKER_START = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):/i
+const MAX_NESTED_MARKERS = 20
 
+/** A marker ends at the first `>`. So each part between two of them is read once, however many markers it starts. */
+function removeMarkers(input: string): string {
+  const parts = input.split('>')
+  const last = parts.pop()!
+  return parts.map((part) => {
+    const start = part.endsWith('--') ? PULLD_MARKER_START.exec(part) : null
+    return start ? part.slice(0, start.index) : `${part}>`
+  }).join('') + last
+}
+
+/** Nobody may write our own markers. What is left after one is gone can join into the next one. */
 function stripStateMarkers(input: string): string {
   let out = input
-  let next = out.replace(PULLD_MARKER_PATTERN, '')
-  while (next !== out) {
+  for (let depth = 0; depth < MAX_NESTED_MARKERS; depth++) {
+    const next = removeMarkers(out)
+    if (next === out)
+      return out
     out = next
-    next = out.replace(PULLD_MARKER_PATTERN, '')
   }
-  return out
+  // Only an attack nests them this deep.
+  return out.replaceAll('<', '')
 }
 
 export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOptions = {}): SafeOutputProposal {

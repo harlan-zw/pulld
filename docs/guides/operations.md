@@ -324,6 +324,8 @@ codex login
 pulld auth
 ```
 
+If you run the daemon with the unit or the container of the [sandbox guide](sandbox.md#sign-in-again), it has its own login. Then use the commands there.
+
 Restart `pulld-bridge.service` after updating `~/.config/pulld/profile.yaml` or upgrading the installed `pulldemon` package.
 
 ## Fleet digest and queue triage
