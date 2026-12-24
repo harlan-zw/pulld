@@ -2455,6 +2455,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       floor,
       isAutoMergeCandidate: false,
       ...(isFork ? { isExternalFork: true } : {}),
+      ...(repoConfig.protectedPaths ? { protectedPaths: repoConfig.protectedPaths } : {}),
       ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
     })
     if (hasBlockingReviewOutcome([scrubbedProposal])) {

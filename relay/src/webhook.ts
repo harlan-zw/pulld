@@ -2214,6 +2214,7 @@ export async function publishWebhookJobOutputs(options: {
     floor,
     isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && fullCoverageComplete && !isLargeChange && !options.record.isFork && !options.autoMergePaused,
     isExternalFork: options.record.isFork,
+    protectedPaths: effectivePolicy.protectedPaths,
   })
   const securityPassPending = securityDecision._tag === 'Run' && options.record.securityPassCompleted !== true
 

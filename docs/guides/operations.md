@@ -36,6 +36,12 @@ After a new push, Pulldemon keeps the earlier result only if every changed file 
 The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
 So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
 
+With the `security` reviewer, a second pass looks only for security problems. It costs about a third of a review, so it needs a reason:
+
+- The change comes from a fork, or from somebody whom GitHub does not name as one of you.
+- It touches a sensitive or protected path, or a file with a name such as `auth`, `session` or `webhook`. `COPY.md` alone is no reason.
+- It can merge by itself.
+
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
 An explicit change request can introduce a blocker without a finding. An advisory finding alone cannot.

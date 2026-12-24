@@ -2684,6 +2684,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
       const autoMergeOptIn = hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
       const repoAllowsAutoMerge = repoConfig.autoMerge !== false || autoMergeOptIn
+      // The tier says only how the job runs. A review of our own change can be `untrusted` too, so ask GitHub who wrote it.
+      const pull = liveReviewPr ?? payloadPr ?? resolvedCheckRunPr
+      // The payload of a comment names no head, so a fork shows only here. A deleted fork has no name.
+      const comesFromFork = isExternalFork || githubObject(pull?.head)?.repo === null
+        || extractEventMetadata({ pull_request: pull as JsonObject | null }, options.repository).isFork === true
+      const isOurs = async () => pull ? await isKnownInsideAuthor(pull, authorSource) || await isOwnApp(pull.user, authorSource) : trustTier === 'trusted'
       const securityDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files: collectedFiles.files,
@@ -2694,8 +2700,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           || autoMergeOptIn
         ),
         isCveFastTrack: cveFastTrack._tag === 'Eligible',
-        isExternalFork,
-        trustTier,
+        isExternalFork: comesFromFork,
+        isOutsideAuthor: !comesFromFork && repoConfig.policy.reviewers.includes('security') && !await isOurs(),
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
 

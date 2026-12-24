@@ -157,21 +157,46 @@ describe('pulld/presets policy resolution and model tier selection', () => {
     expect(resolveReviewPolicy({ preset: 'balanced', ignorePaths: ['**/dist/**'] })._tag).toBe('Ok')
   })
 
-  it('keeps untrusted reviews on the elevated tier and security pass even without a fork', () => {
-    const files = [prFile('src/math.ts')]
-    const { rapid } = BUILTIN_REVIEW_POLICIES
-    const trustTier = 'untrusted' as const
-    expect(selectEffectiveModelTier(rapid, { ease: 5, worth: 2, hasProtectedPaths: false, trustTier })).toBe('flagship')
+  it('keeps untrusted reviews on the elevated tier', () => {
+    expect(selectEffectiveModelTier(BUILTIN_REVIEW_POLICIES.rapid, { ease: 5, worth: 2, hasProtectedPaths: false, trustTier: 'untrusted' })).toBe('flagship')
+  })
+
+  const reasonsFor = (paths: string[], more: { isExternalFork?: boolean, isOutsideAuthor?: boolean, protectedPaths?: string[] } = {}) => {
+    const files = paths.map(path => prFile(path))
     const decision = shouldRunDedicatedSecurityPass({
       reviewers: ['security'],
       files,
-      floor: evaluateMergeRiskFloor(files, rapid.mergeRisk),
+      floor: evaluateMergeRiskFloor(files, BUILTIN_REVIEW_POLICIES.balanced.mergeRisk, { extraProtectedPaths: more.protectedPaths ?? [] }),
       isAutoMergeCandidate: false,
-      trustTier,
+      ...more,
     })
-    expect(decision._tag).toBe('Run')
-    if (decision._tag === 'Run')
-      expect(decision.reasons.join(' ')).not.toMatch(/fork/i)
+    return decision._tag === 'Run' ? decision.reasons.join('; ') : ''
+  }
+
+  it.each([
+    [['src/math.ts']],
+    // The rule for public words changes with most features, and no program reads it.
+    [['src/math.ts', 'COPY.md']],
+    [['src/math.ts', 'website/COPY.md']],
+    [['app/pages/tools/schema-validator.vue', 'app/components/schema-validator/Guide.vue', 'src/schema-org.ts']],
+  ])('starts no second pass for %j', (paths) => {
+    expect(reasonsFor(paths)).toBe('')
+  })
+
+  it.each<[string[], Parameters<typeof reasonsFor>[1], RegExp]>([
+    [['src/math.ts'], { isExternalFork: true }, /^external fork pull request$/],
+    [['src/math.ts'], { isOutsideAuthor: true }, /^author outside the repository$/],
+    [['src/math.ts', 'COPY.md'], { isOutsideAuthor: true }, /^author outside the repository$/],
+    [['COPY.md', 'AGENTS.md'], {}, /^touches protected paths$/],
+    [['COPY.md', '.github/workflows/ci.yml'], {}, /^touches protected paths$/],
+    [['src/math.ts', 'COPY.md'], { protectedPaths: ['src/**'] }, /^touches protected paths$/],
+    [['src/math.ts', 'COPY.md'], { protectedPaths: ['COPY.md'] }, /^touches protected paths$/],
+    [['server/schema.ts'], {}, /security boundary/],
+    [['src/db/schema/users.ts'], {}, /security boundary/],
+    [['src/schemas/user.ts'], {}, /security boundary/],
+    [['src/webhook-verify.ts'], {}, /security boundary/],
+  ])('starts a second pass for %j with %j', (paths, more, reasons) => {
+    expect(reasonsFor(paths, more)).toMatch(reasons)
   })
 
   it('selects effective model tier with risk elevation, trivial downgrade, and stage1 behavior', () => {
