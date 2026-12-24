@@ -160,24 +160,39 @@ optionalChecks:
 - A check that GitHub requires always counts, also when it is in the list.
 - A name must match exactly. Only the `.pulld.yaml` in the root folder can set the list.
 
-### Mark costly files
+### What setup asks
 
-Setup looks for files that are costly to get wrong and that Pulldemon does not mark already.
-It reads only the names of the files that Git tracks. It looks for login and secrets, payment, release scripts and database changes.
+Run setup from your checkout. In a terminal, it shows two things on one screen, and then asks at most three questions.
 
 ```bash
 npx pulldemon onboard owner/repo --relay-url <url> --dir .
 ```
 
-- **In a terminal**, it shows the files and asks once. After a yes, it writes them to `mergeRisk.sensitivePaths` in a new `.pulld.yaml`.
-- **Without a terminal, in CI or with `--dry-run`**, it never waits. It shows the files and marks nothing. For a yes without a question, add `--mark-sensitive`.
-- **If you have a `.pulld.yaml`**, it leaves the file alone and prints the paths for you to add. Only `--force` replaces the file, with all settings in it.
+**How the repository merges.** Setup reads the last 60 merges with your own `gh` login, in about six requests.
+It shows counts and dates, such as which checks were green and who approved. A habit needs 20 cases, and it must also hold in the newest merges.
 
-If a change touches a marked file, Pulldemon never says Ready and never turns on auto-merge.
+| Question | Default | What a yes writes |
+| --- | --- | --- |
+| Keep auto-merge off? | Yes | `autoMerge: false`. Auto-merge is off without it too. With it, no workflow can turn it on. The label for auto-merge still can. |
+| Stop waiting for a check? | No | [`optionalChecks`](#checks-that-do-not-count). Setup asks only about a check that is often red or unfinished at a merge, and that GitHub does not require. |
+| Mark the costly files as sensitive? | Yes | `mergeRisk.sensitivePaths`. See [Mark costly files](#mark-costly-files). |
+
+- Setup never offers to turn auto-merge on, or to make a rule weaker in another way.
+- **Without a terminal, in CI or with `--dry-run`**, it asks nothing, reads no merges and says so.
+- **If you have a `.pulld.yaml`**, it leaves the file alone and prints the lines for you to add. Only `--force` replaces the file, with all settings in it.
+- **With `--review-only`**, it shows the same facts and asks nothing, because that setup writes no `.pulld.yaml`.
+
+### Mark costly files
+
+Setup also looks for files that are costly to get wrong and that Pulldemon does not mark already.
+It reads only the names of the files that Git tracks. It looks for login and secrets, payment, release scripts and database changes.
+For a yes without a question, add `--mark-sensitive`.
+
+If a change touches a marked file, its review is never green and never turns on auto-merge.
 Auto-merge that is on already stays on.
 With `frugal` and `rapid`, a marked file also gets the `flagship` model. With the `security` reviewer, it also gets the security review.
 
-Review-only setup already never says Ready and never merges. There, a mark only names the file as a reason to look.
+With review-only setup, a review is never green and never merges. There, a mark only names the file as a reason to look.
 
 A name does not show everything. Remove a path that is not costly, and add your own.
 

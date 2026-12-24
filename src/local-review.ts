@@ -950,18 +950,20 @@ function parseRequiredAppId(raw: unknown): number | undefined {
   return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : undefined
 }
 
-async function fetchRequiredContextsViaGh(
+/** Also returns how many approvals a ruleset asks for. The number of a classic rule needs an admin. */
+export async function fetchRequiredContextsViaGh(
   execFn: OnboardExecFn,
   cwd: string,
   repository: string,
   baseRef: string | undefined,
   hostname?: string,
-): Promise<RequiredContextsRead> {
+): Promise<RequiredContextsRead & { approvals?: number }> {
   const branch = baseRef?.trim()
   if (!branch)
     return { _tag: 'Unknown', reason: 'base branch is unknown' }
   const encodedBranch = encodeURIComponent(branch)
 
+  let approvals = 0
   const checks: RequiredCheckSpec[] = []
   const seenChecks = new Set<string>()
   const pushCheck = (context: string, appId?: number): void => {
@@ -998,6 +1000,8 @@ async function fetchRequiredContextsViaGh(
           return { _tag: 'Unknown', reason: 'branch ruleset enforces required workflows that cannot be verified locally' }
         continue
       }
+      if (rule?.type === 'pull_request')
+        approvals = Math.max(approvals, Number(githubObject(rule.parameters)?.required_approving_review_count) || 0)
       if (rule?.type !== 'required_status_checks')
         continue
       const ruleChecks = githubObject(rule.parameters)?.required_status_checks
@@ -1039,7 +1043,7 @@ async function fetchRequiredContextsViaGh(
   }
 
   const contexts = [...new Set(checks.map(check => check.context))]
-  return { _tag: 'Known', contexts, checks }
+  return { _tag: 'Known', contexts, checks, ...(approvals > 0 ? { approvals } : {}) }
 }
 
 /** Names work in this folder that a review does not see. A review of commits leaves out every later edit. */

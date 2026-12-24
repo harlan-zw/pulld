@@ -89,8 +89,8 @@ Applying the plan sets the `PULLD_RELAY_URL` and `PULLD_PUBLIC_KEY` repository v
 It writes one local workflow. It stops if a different workflow already exists at that path.
 
 Both commands list files that look costly to get wrong, such as login or payment code.
-This setup writes no `.pulld.yaml`, so they only print the lines. You can add them now or later.
-Read [what a mark changes](workflows.md#mark-costly-files) first.
+In a terminal, the second command also reads your last 60 merges and shows how you merge.
+This setup writes no `.pulld.yaml`, so it only prints what it found. Read [what setup asks](workflows.md#what-setup-asks).
 
 ```bash
 npx pulldemon onboard owner/repo --review-only --dir .
