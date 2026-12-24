@@ -71,7 +71,7 @@ export interface ReviewReport {
   notCleared?: boolean
   /** The change needs a separate security check. It did not run, because there are problems to fix first. */
   securityCheckSkipped?: boolean
-  /** One earlier problem can be two, and nobody can tell which place is repaired. */
+  /** One earlier problem can be two, and nobody can tell which place is fixed. */
   mixedUp?: boolean
   /** The checks on this commit, as GitHub reported them. Missing when nobody read a result. */
   checks?: ReportedChecks
@@ -90,8 +90,10 @@ export interface ReportedChecks {
 type ListedFinding = ReviewFindingProposal & { id?: string }
 
 export type ReportedFinding = ReviewFindingProposal & {
-  /** The reviewer could not tell if an earlier problem is gone. */
+  /** The reviewer could not tell if an earlier problem is fixed. */
   unconfirmed?: boolean
+  /** An earlier commit had it, and this review saw it again. A person who just pushed must see that we looked. */
+  stillThere?: boolean
   /** One line for all of them says why nobody can tell. */
   unsure?: boolean
   /** The changed line itself. */
@@ -240,7 +242,7 @@ export function reviewHeadline(report: ReviewReport): string {
   return checksHeadline(cleanResult(report), report.checks?.state)
 }
 
-const STATE_LABELS = { 'gone': 'Gone', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
+const STATE_LABELS = { 'gone': 'Fixed', 'still there': 'Still there', 'cannot tell': 'Cannot tell' } as const
 
 /** Names the reviewer without an at sign, so nobody gets a notice for each review. */
 function followedLine(problem: FollowedProblem): string {
@@ -254,7 +256,7 @@ function followedDetails(report: ReviewReport): string {
     ...(report.followedLeft ? [`- ${plural(report.followedLeft, 'older comment')} ${report.followedLeft === 1 ? 'was' : 'were'} not checked.`] : []),
   ]
   const count = (state: FollowedProblem['state']) => (report.followed ?? []).filter(problem => problem.state === state).length
-  const summary = [['gone', count('gone')], ['cannot tell', count('cannot tell')]].filter(([, number]) => number).map(([state, number]) => `${number} ${state}`).join(', ')
+  const summary = [['fixed', count('gone')], ['cannot tell', count('cannot tell')]].filter(([, number]) => number).map(([state, number]) => `${number} ${state}`).join(', ')
   return lines.length > 0 ? `<details><summary>From other reviewers${summary ? `: ${summary}` : ''}</summary>\n\n${lines.join('\n')}\n\n</details>` : ''
 }
 
@@ -342,16 +344,16 @@ function describeReading(report: ReviewReport, what: string): string {
   const { files, partial, linesOnly, newLines, built = [] } = report
   const unreadable = [...report.unreadable ?? [], ...built]
   const commit = (sha: string | undefined) => commitLink(report.repository, sha)
-  // Its own words can say that it did not open something.
-  const reviewed = `${report.words ? 'The reviewer got' : 'Reviewed'} ${what}`
+  const reviewed = `Reviewed ${what}`
   const read = partial?.isUnproven
-    ? `The reviewer got ${what}. ${sentence(partial.reason)}`
+    ? `${reviewed}. ${sentence(partial.reason)}`
     : partial
       ? `${reviewed}, but only a part of it. ${sentence(partial.reason)}`
       : newLines
         ? `Reviewed the new lines from ${commit(newLines.since)} to ${commit(report.headSha)}. The rest was reviewed at ${commit(newLines.fullAt)}.`
         // Without a commit, these are a person's own edits, and they know which files.
-        : files === 0 || (!report.headSha && !linesOnly && unreadable.length === 0)
+        // The reviewer's own words can say that it did not open something, so "all files" would be a guess.
+        : files === 0 || ((!report.headSha || report.words) && !linesOnly && unreadable.length === 0)
           ? `${reviewed}.`
           : `${reviewed}: ${linesOnly
             ? `only the changed lines of ${plural(files, 'file')}`
@@ -381,13 +383,22 @@ export function describeCoverage(report: ReviewReport, what: string): string {
   return [describeReading(report, what), describeChecks(report)].filter(Boolean).join(' ')
 }
 
+/** What this review learned about an earlier problem that stays open. `at` names the commit. */
+export function describeEarlier({ stillThere, unconfirmed, unsure }: ReportedFinding, at: string): string {
+  // One line for all of them says why nobody can tell.
+  if (unsure)
+    return ''
+  return unconfirmed ? 'We could not tell if this is fixed.' : stillThere && at ? `Still there as of ${at}.` : ''
+}
+
 function problemBlock(report: ReviewReport, finding: ReportedFinding, index: number, numbered: boolean): string {
   const indent = numbered ? '   ' : ''
+  const earlier = describeEarlier(finding, commitLink(report.repository, report.headSha))
   return [
     `${numbered ? `${index + 1}. ` : ''}**${sentence(finding.summary)}**`,
     `${indent}${escapeBlockStart(brief(finding.proof))}${location(report, finding)}`,
     finding.fix && `${indent}**Fix:** ${brief(finding.fix)}`,
-    finding.unconfirmed && !finding.unsure && `${indent}The reviewer could not tell if this is gone.`,
+    earlier && `${indent}${earlier}`,
   ].filter(Boolean).join('  \n')
 }
 

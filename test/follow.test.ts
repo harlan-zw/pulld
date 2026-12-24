@@ -69,7 +69,7 @@ describe('problems that other reviewers raised', () => {
     expect(text).toMatch(/^🟡 \*\*Please check 1 problem from another reviewer\.\*\*/u)
     expect(text).toContain('**Still there:** A timeout sends the email twice. See [other-bot](https://github.com/acme/app/pull/5#discussion_r2)')
     expect(text).toContain('- **Cannot tell:** The token is written to the log.')
-    expect(text).toContain('- **Gone:** The token reaches the log.')
+    expect(text).toContain('- **Fixed:** The token reaches the log.')
     expect(text).toContain('2 older comments were not checked.')
     // A name with an at sign would notify that person on every review.
     expect(text).not.toContain('@')

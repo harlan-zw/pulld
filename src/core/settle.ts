@@ -11,6 +11,8 @@ export type OpenFinding = ReviewFindingProposal & Pick<StoredProblem, 'threads' 
   id: string
   /** It stays open because the reviewer could not tell. */
   unconfirmed?: boolean
+  /** An earlier commit had it, and this review saw it again. */
+  stillThere?: boolean
 }
 
 export interface SettledReview {
@@ -114,6 +116,8 @@ export function settleProblems(input: {
   /** Files that nobody read in this review. */
   unread?: readonly string[]
   headSha?: string
+  /** The commit of the last review. On the same commit nobody pushed, so "still there" is no news. */
+  reviewedSha?: string | undefined
 }): SettledReview {
   const matches = matchProblems(input.raised, input.before, input.checks, input.isOutdated === true)
   const left = new Set(input.before)
@@ -122,11 +126,14 @@ export function settleProblems(input: {
   const unknown = input.raised.filter(finding => !matches.has(finding))
   // Without an answer, the same title at another place can be the old problem that moved, or a second one.
   const isMoved = (problem: StoredProblem, finding: ReviewFindingProposal) => !input.checks && problem.state !== 'fixed' && sameWords(problem, finding)
+  const hasNewCommit = input.reviewedSha !== undefined && input.headSha !== undefined && input.reviewedSha !== input.headSha
+  // We add an open problem ourselves when the reviewer is silent about it, and that says nothing about the code.
+  const seenAgain = (problem: StoredProblem, isRaised: boolean) => hasNewCommit && problem.state !== 'fixed' && (isRaised || readAnswer(problem, input.checks, input.before)?.answer === 'still there') ? { stillThere: true } : {}
   const open = input.raised.map((finding): OpenFinding => {
     const problem = matches.get(finding)
     if (problem)
       left.delete(problem)
-    return { ...withFirstRating(finding, problem), id: problem?.id ?? numberId(findingFingerprint(finding), used), ...(problem ? rememberedOf(problem) : input.before.some(other => left.has(other) && isMoved(other, finding)) ? { unsure: true } : {}) }
+    return { ...withFirstRating(finding, problem), id: problem?.id ?? numberId(findingFingerprint(finding), used), ...(problem ? { ...rememberedOf(problem), ...seenAgain(problem, !finding.carried) } : input.before.some(other => left.has(other) && isMoved(other, finding)) ? { unsure: true } : {}) }
   })
   // Only the reviewer can say that a new finding is an old problem in other words. Then it shows once, with its first id.
   for (const problem of left) {
@@ -135,7 +142,7 @@ export function settleProblems(input: {
     if (twin < 0)
       continue
     unknown.splice(unknown.indexOf(input.raised[twin]!), 1)
-    open[twin] = { ...withFirstRating(open[twin]!, problem), id: problem.id, ...rememberedOf(problem) }
+    open[twin] = { ...withFirstRating(open[twin]!, problem), id: problem.id, ...rememberedOf(problem), ...seenAgain(problem, true) }
     left.delete(problem)
   }
   const isDoubtful = (problem: StoredProblem) => input.partial || (problem.path !== undefined && input.unread?.includes(problem.path)) || unknown.some(finding => castsDoubt(problem, finding))
@@ -156,7 +163,7 @@ export function settleProblems(input: {
     }
     // Doubt keeps a blocking problem open. An optional note may rest.
     else if (answer === 'still there' || (answer !== undefined && isBlockingFinding(problem))) {
-      open.push({ ...asFinding(problem, answer === 'gone' ? problem.line : line), ...(answer === 'still there' ? {} : { unconfirmed: true }) })
+      open.push({ ...asFinding(problem, answer === 'gone' ? problem.line : line), ...(answer === 'still there' ? seenAgain(problem, true) : { unconfirmed: true }) })
     }
     else {
       closed.push({ ...problem, state: answer === undefined ? 'not checked' : 'not raised', ...(unknown.some(finding => isMoved(problem, finding)) ? { unsure: true } : {}) })

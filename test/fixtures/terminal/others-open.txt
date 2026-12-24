@@ -5,11 +5,11 @@ Please check 1 problem from another reviewer.
   Raised by review-bot.
 
   src/export.ts:70
-  Gone: A write can erase an edit made while the request arrives.
+  Fixed: A write can erase an edit made while the request arrives.
   Raised by review-bot.
 
   src/export.ts:70
-  Gone: The export stays broken after the file is renamed.
+  Fixed: The export stays broken after the file is renamed.
   Raised by octocat.
 
   src/export.ts:70

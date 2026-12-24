@@ -87,6 +87,7 @@ import {
   describePartialReview,
   describeUnprovenRead,
   describeUnreadFiles,
+  extractReviewedSha,
   GITHUB_BODY_LIMIT,
   isListedFollowUpFinding,
   labelBrand,
@@ -2579,6 +2580,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       // A question without an answer is not a yes. Without a question, nobody looked.
       checks: toCheck.length > 0 ? answers?.priorChecks : undefined,
       ...(headSha ? { headSha } : {}),
+      reviewedSha: extractReviewedSha(comment ?? ''),
       // The reviewer names the lines that stop a fault, so an answer counts also when nothing proves that it read all of a large change.
       partial: Boolean(partial) || Boolean(securityPassIncompleteReason) || coverageGaps.some(gap => gap !== unprovenRead),
       unread: [...reviewDiff.skippedFiles, ...omittedFiles],
@@ -2594,7 +2596,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
   // Earlier problems that are still open count for the result, like new ones.
   const settledBefore = settle(commentBefore)
-  findings = settledBefore.open.map(({ id: _id, unconfirmed: _unconfirmed, ...finding }) => finding)
+  findings = settledBefore.open.map(({ id: _id, unconfirmed: _unconfirmed, stillThere: _stillThere, ...finding }) => finding)
   const uncheckedBlocker = settledBefore.lostBlockers > 0 || settledBefore.closed.some(isUncheckedBlocker)
 
   const blockingCount = findings.filter(isBlockingFinding).length

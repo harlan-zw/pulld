@@ -211,7 +211,7 @@ describe('earlier problems after Claude Code\'s own review', () => {
     await fixOneOfTwo()
     const { comment } = await review([], { check: async () => answerWith({}) })
     expect(comment).toContain('🔴 **Fix 1 problem before you merge.**')
-    expect(comment).toContain('The reviewer could not tell if this is gone.')
+    expect(comment).toContain('We could not tell if this is fixed.')
     expect(comment).not.toMatch(/Fixed as of /)
   })
 

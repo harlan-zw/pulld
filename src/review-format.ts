@@ -88,7 +88,7 @@ const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 /** Our comment lost them, and no thread holds them. */
 export function describeLostBlockers(count: number): string {
   const [problems, checked] = count === 1 ? ['1 problem', 'it was'] : ['some problems', 'they were']
-  return `We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is repaired, delete this comment and start a new review.`
+  return `We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is fixed, delete this comment and start a new review.`
 }
 
 /** Shown once, when the release that reviewed is too old to check earlier problems. */
@@ -173,7 +173,7 @@ function listFiles(files: readonly string[]): string {
 
 /** Says that nothing proves a full look at a large change. `files` are the ones with a line that we did not see. */
 export function describeUnprovenRead(reader: 'reviewer' | 'security check', files: readonly string[]): string {
-  return `Large change: we could not confirm that the ${reader} read all of it.${files.length > 0 ? ` Not read in full: ${listFiles(files)}.` : ''}`
+  return `We could not confirm that ${reader === 'reviewer' ? 'all of it was read' : `the ${reader} read all of it`}.${files.length > 0 ? ` Not read in full: ${listFiles(files)}.` : ''}`
 }
 
 const MAX_LISTED_UNREAD_PARTS = 10
@@ -1670,7 +1670,7 @@ function unclearedReview(partial: PartialReview | undefined, result: ReviewResul
 }
 
 /** Shown once, however many problems there are. */
-export const MIXED_UP_LINE = 'We cannot tell if this is repaired. It can be one problem that moved, or two. Both stay open until both are gone.'
+export const MIXED_UP_LINE = 'This may be one problem that moved, or two. Both stay open until both are fixed.'
 
 /** One line for each problem of an earlier review, and what nobody can check any more. */
 function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<LegacyReviewInput, 'closedProblems' | 'headSha' | 'lostBlockers'>, stored: readonly StoredProblem[] = closedProblems): string[] {

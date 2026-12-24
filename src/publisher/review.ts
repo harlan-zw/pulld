@@ -15,6 +15,7 @@ import {
   canonicalReview,
   extractFindingFingerprints,
   extractRepairLineage,
+  extractReviewedSha,
   findingFingerprint,
   formatFindingMarker,
   formatOverviewMarker,
@@ -212,6 +213,7 @@ export async function publishPostReview(
     dismissed,
     ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
     ...(options.headSha ? { headSha: options.headSha } : {}),
+    reviewedSha: extractReviewedSha(String(existingOverview?.body ?? '')),
   })
   const settled = settle(before, scopedFindings ?? [])
   const closedProblems = settled.closed

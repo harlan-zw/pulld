@@ -52,3 +52,6 @@ export function lintReviewText(raw: string, kind: 'comment' | 'terminal'): strin
     faults.push('does not say whether it blocks the merge')
   return faults
 }
+
+/** Says that a problem is fixed. "We could not tell if this is fixed" and what must happen first are no claims. */
+export const CLAIMS_FIXED = /\bfixed\b(?<!could not tell if this is fixed|when these problems are fixed|until both are fixed|every earlier problem is fixed)/i

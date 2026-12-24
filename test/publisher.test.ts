@@ -24,6 +24,7 @@ import {
 } from '../src/publisher.ts'
 import { findingFingerprint, formatFindingMarker, formatOverviewMarker, formatTriageMarker, readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
+import { CLAIMS_FIXED } from './fixtures/comment-lint.ts'
 
 const CLEAN_DIFF = `diff --git a/src/fix.ts b/src/fix.ts
 --- a/src/fix.ts
@@ -1047,7 +1048,7 @@ describe('createSafeOutputsPublisher', () => {
       expect(second.value).toMatchObject({ type: 'post_review', id: 9100, updated: true })
 
     expect(store.trustedOverview?.body).toContain('Out-of-diff issue still shown in overview')
-    expect(store.trustedOverview?.body).not.toMatch(/\bfixed\b/i)
+    expect(store.trustedOverview?.body).not.toMatch(CLAIMS_FIXED)
     expect(store.trustedOverview?.body).not.toContain('~~ fixed')
 
     const run2Requests = requests.slice(requestCountBeforeRun2)
@@ -2650,7 +2651,7 @@ describe('createSafeOutputsPublisher', () => {
     // Dismissed is not fixed, so its text stays as it was. Only a hidden line says that we closed it.
     expect(patchedCommentIds).toEqual(['1006'])
     expect(patchedBodies[0]).toMatch(/\n<!-- pulld:thread-closed -->$/)
-    expect(patchedBodies[0]).not.toMatch(/\bfixed\b/i)
+    expect(patchedBodies[0]).not.toMatch(CLAIMS_FIXED)
   })
 
   it('lazily resolves derivedAppAuth.identity as fallback actorLogin and degrades gracefully if identity fails', async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { diffOf } from './fixtures/diff.ts'
 import { finding, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 
-const NOTE = 'Large change: we could not confirm that the reviewer read all of it.'
+const NOTE = 'We could not confirm that all of it was read.'
 
 /** A change of one file and its test, with exactly this many characters. */
 function diffOfSize(size: number): string {
@@ -17,7 +17,7 @@ describe('a pull request with a large change', () => {
     expect(seen).toMatchObject({ check: 'success', jobFails: false, labels: ['pulld:ready'] })
     expect(seen.outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'ready' })
     expect(seen.comment).toContain('🟢 **No problems found.**')
-    expect(seen.comment).not.toContain('Large change')
+    expect(seen.comment).not.toContain('We could not confirm')
   })
 
   it.each([121_000, 250_000, 500_000])('gets a whole review of %i characters, but never Ready', async (size) => {
