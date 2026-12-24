@@ -180,7 +180,7 @@ npm install --global pulldemon@latest
 pulldemon service restart
 ```
 
-If you set up the service with `npx` or pnpm, it does not start the new copy. After every update of the package, run this command. It also restarts the service:
+If you set up the service with `npx`, or with pnpm and version 0.29.0 or older, it does not start the new copy. After an update of the package, run this command. It also restarts the service:
 
 ```bash
 pulldemon service install --force
