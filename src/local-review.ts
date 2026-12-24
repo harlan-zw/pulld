@@ -82,7 +82,7 @@ import {
 } from './review-format.ts'
 import { PROVIDER_LABELS, reviewTimeLimit, trackReview } from './review-progress.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
-import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
+import { neutralizeGitHubMarkdown, proxyLogins, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { plainText } from './terminal-text.ts'
 import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
@@ -2108,6 +2108,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
     ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
     ...(profile.licenseKey ? [profile.licenseKey] : []),
+    ...proxyLogins(env),
   ]
 
   // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
