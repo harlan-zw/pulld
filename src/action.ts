@@ -5280,7 +5280,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     if (jobStatus !== 'succeeded')
       missAnswer('The run stopped after this answer.')
     // Nothing beside a review with such a gap may merge, label or change the pull request.
-    if (missing.some(({ part }) => part === 'answer'))
+    if (missing.some(({ part }) => part === 'answer') || answers.some(({ findings }) => !findings))
       finalProposals = [...answers, ...reportedHarnessIssues]
   }
 

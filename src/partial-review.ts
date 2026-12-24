@@ -80,8 +80,11 @@ export function readUnreadParts(reason: string | undefined, repository: string, 
 
 const TEXT_ONLY = new Set<SafeOutputType>(['post_review', 'comment', 'reply_review_comment', 'report_harness_issue'])
 
-/** A partial review can miss a problem, so nothing beside it may merge, label or change the pull request. */
-export function withoutActions(proposals: SafeOutputProposal[]): SafeOutputProposal[] {
-  const isPartial = proposals.some(proposal => proposal.type === 'post_review' && isPartialReview(proposal.findings))
+/**
+ * A partial review can miss a problem, so nothing beside it may merge, label or change the pull request.
+ * Where the review is the work, a text without a list of problems is partial too.
+ */
+export function withoutActions(proposals: SafeOutputProposal[], needsList = false): SafeOutputProposal[] {
+  const isPartial = proposals.some(proposal => proposal.type === 'post_review' && (isPartialReview(proposal.findings) || (needsList && !proposal.findings)))
   return isPartial ? proposals.filter(({ type }) => TEXT_ONLY.has(type)) : proposals
 }

@@ -263,5 +263,8 @@ export function markLostText(review: Review, answer: ReviewAnswer, allowed: read
   const texts = lost.slice(0, 2).map(({ type, body, summary, ...rest }) => fieldText(String(type), body ?? summary ?? rest))
   const more = lost.length > 2 ? ` and ${lost.length - 2} more` : ''
   const reason = `The reviewer also wrote text that has no place in this review: ${texts.join(', ')}${more}.`
+  // A list with only our mark would claim that nothing was found.
+  if (!review.findings)
+    return { ...review, body: [review.body, reason].filter(text => text.trim()).join('\n\n') }
   return markPartialReview({ ...plain, findings: shown }, [earlier, notShown, reason].filter(Boolean).join('\n'))
 }

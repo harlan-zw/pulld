@@ -6448,6 +6448,16 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       expect(await answer(content)).toMatchObject({ _tag: 'Err' })
     })
 
+    it('passes on a text without a list of problems, when the publisher can show it', async () => {
+      const { findings: _findings, ...text } = review
+      expect(await answer(fence([text]), { readsPartialReview: true })).toMatchObject({ _tag: 'Ok', value: { proposals: [text] } })
+      expect(await answer(fence([text]))).toMatchObject({ _tag: 'Err' })
+      const comment = { type: 'comment', body: 'Do not merge.' }
+      const both = await answer(fence([text, comment]), { readsPartialReview: true })
+      expect(both).toMatchObject({ _tag: 'Ok', value: { proposals: [{ body: 'ok\n\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' }] } })
+      expect(both).not.toHaveProperty('value.proposals.0.findings')
+    })
+
     it('shows a text beside the review that has no place in it', async () => {
       const comment = { type: 'comment', target: 'pr', number: 42, body: 'Do not merge. Auth is bypassed.' }
       const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, 'The reviewer also wrote text that has no place in this review: comment: Do not merge. Auth is bypassed.')

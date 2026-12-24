@@ -3,6 +3,7 @@ import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
 import { promptWithQuestion } from '../../src/core/settle.ts'
 import { asksForClassification, outputFormat } from '../../src/output-format.ts'
+import { hasAnswer } from '../../src/partial-review.ts'
 import { parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
 import { markLostText, readReviewAnswer } from '../../src/review-answer.ts'
@@ -153,7 +154,7 @@ function parseFallbackReview(text: string, spec: JobSpec): Result<SafeOutputProp
   if (!allowPartial && answer.broken.length > 0)
     return err({ _tag: 'FallbackError', message: 'Fallback review contains an invalid proposal.' })
   const [review, second] = answer.reviews
-  if (!review?.findings)
+  if (!review || !(allowPartial ? hasAnswer(review) : review.findings))
     return err({ _tag: 'FallbackError', message: 'Fallback review response must include a structured post_review proposal with an explicit findings array.' })
   if (second || (spec.repo.prNumber !== undefined && review.prNumber !== spec.repo.prNumber))
     return err({ _tag: 'FallbackError', message: 'Fallback review must contain one verdict for this pull request.' })

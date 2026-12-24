@@ -3823,6 +3823,17 @@ describe('startPulldDaemon', () => {
       expect(logs).not.toContain('Partial review')
     })
 
+    it('passes on a text without a list of problems, and claims nothing about it', async () => {
+      const { findings: _findings, ...text } = { ...review, body: 'The fee is added twice.' }
+      const { sent, status } = await runJob({ readsPartialReview: true }, [[text, comment, merge]])
+      expect(sent.map(event => event.proposal.type)).toEqual(['post_review', 'comment'])
+      expect(sent[0]!.proposal).toMatchObject({ body: 'The fee is added twice.' })
+      expect(sent[0]!.proposal).not.toHaveProperty('findings')
+      expect(status).toMatchObject({ status: 'succeeded' })
+      // Without words, there is nothing to show.
+      expect((await runJob({ readsPartialReview: true }, [[{ ...text, body: '' }]])).status).toMatchObject({ status: 'failed' })
+    })
+
     // Here the merge is the work, and the review is only an extra.
     it('leaves another job as it was', async () => {
       const { sent } = await runJob({ trigger: 'issue_comment', readsPartialReview: true }, [[review, comment, merge]])
