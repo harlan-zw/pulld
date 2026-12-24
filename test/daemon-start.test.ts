@@ -34,11 +34,11 @@ function readFirstMessage(data: Buffer): string | undefined {
 }
 
 /** Starts the real command, and waits for its first message to the relay. */
-async function startDaemon(args: string[], env: Record<string, string>, prefix: string[] = []): Promise<{ pid: number, token: unknown, output: string }> {
+async function startDaemon(args: string[], env: Record<string, string>, prefix: string[] = [], nodeOptions: string[] = []): Promise<{ pid: number, token: unknown, output: string }> {
   const relay = createServer()
   await new Promise<void>(resolve => relay.listen(0, '127.0.0.1', resolve))
   const { port } = relay.address() as AddressInfo
-  const command = [process.execPath, join(import.meta.dirname, '../src/cli-entry.ts'), 'start', '--relay', `http://127.0.0.1:${port}`, '--no-control-socket', '--unsafe-no-sandbox', ...args]
+  const command = [process.execPath, ...nodeOptions, join(import.meta.dirname, '../src/cli-entry.ts'), 'start', '--relay', `http://127.0.0.1:${port}`, '--no-control-socket', '--unsafe-no-sandbox', ...args]
   const [program, ...rest] = [...prefix, ...command]
   const child = spawn(program!, rest, { cwd: folder, detached: true, env: { PATH: '/usr/bin:/bin', HOME: folder, TMPDIR: folder, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
   running.push(child)
@@ -85,8 +85,17 @@ describe.runIf(process.platform !== 'win32')('pulldemon start', () => {
     expect((await readdir(folder)).filter(name => name.startsWith('pulld-start-'))).toEqual([])
   })
 
+  it('keeps every option of Node after its restart', async () => {
+    const modules = await Promise.all(['one', 'two'].map(async (name) => {
+      await writeFile(join(folder, `${name}.mjs`), `process.stdout.write('loaded ${name}\\n')`)
+      return join(folder, `${name}.mjs`)
+    }))
+    const { output } = await startDaemon(['--token', TOKEN], {}, [], modules.flatMap(path => ['--import', path]))
+    expect(output.match(/loaded \w+/g)).toEqual(['loaded one', 'loaded two', 'loaded one', 'loaded two'])
+  })
+
   it('reads a token from a file', async () => {
-    await writeFile(join(folder, 'daemon.env'), `# Relay\nPULLD_DAEMON_TOKEN="${TOKEN}"\n`)
+    await writeFile(join(folder, 'daemon.env'), `# Relay\nPULLD_DAEMON_TOKEN="${TOKEN}"\n`, { mode: 0o600 })
     const { pid, token } = await startDaemon(['--secrets-file', join(folder, 'daemon.env')], {})
     expect(token).toBe(TOKEN)
     expect(await readProcess(pid)).not.toContain('canary')
@@ -96,7 +105,8 @@ describe.runIf(process.platform !== 'win32')('pulldemon start', () => {
     const file = join(folder, 'daemon.env')
     await writeFile(file, `PULLD_DAEMON_TOKEN=${TOKEN}\n`)
     await chmod(file, 0o666)
-    expect((await startDaemon(['--secrets-file', file], {})).output).toContain(`Run: chmod 600 ${file}`)
+    expect((await startDaemon(['--secrets-file', file], {})).output).toContain('Run chmod 600 on that file')
+    expect((await startDaemon(['--secrets-file', '/dev/fd/9'], {}, ['/bin/sh', '-c', `exec "$@" 9< "${file}"`, 'sh'])).output).toContain('Run chmod 600 on that file')
     await chmod(file, 0o600)
     expect((await startDaemon(['--secrets-file', file], {})).output).not.toContain('Warning')
   })
@@ -116,7 +126,7 @@ describe.runIf(process.platform !== 'win32')('pulldemon start', () => {
   })
 
   it('closes the file that a parent opened for it', async () => {
-    await writeFile(join(folder, 'daemon.env'), `PULLD_DAEMON_TOKEN=${TOKEN}\n`)
+    await writeFile(join(folder, 'daemon.env'), `PULLD_DAEMON_TOKEN=${TOKEN}\n`, { mode: 0o600 })
     const { pid, token } = await startDaemon(['--secrets-file', '/dev/fd/9'], {}, ['/bin/sh', '-c', `exec "$@" 9< "${join(folder, 'daemon.env')}"`, 'sh'])
     expect(token).toBe(TOKEN)
     if (!isLinux)
@@ -130,14 +140,14 @@ describe.runIf(process.platform === 'linux')('pulldemon start in an outer sandbo
   const parent = ['/bin/sh', '-c', '"$@" 9< daemon.env & wait', 'sh']
 
   it('names another process that holds the token', async () => {
-    await writeFile(join(folder, 'daemon.env'), '')
+    await writeFile(join(folder, 'daemon.env'), '', { mode: 0o600 })
     const { output } = await startDaemon(['--sandbox', 'none'], { PULLD_OUTER_SANDBOX: '1', PULLD_DAEMON_TOKEN: TOKEN }, parent)
     expect(output).toMatch(/Warning: process \d+ \(sh\) in your outer sandbox also holds the daemon token/)
     expect(output).not.toContain(TOKEN)
   })
 
   it('is quiet when only the daemon knows the token', async () => {
-    await writeFile(join(folder, 'daemon.env'), `PULLD_DAEMON_TOKEN=${TOKEN}\n`)
+    await writeFile(join(folder, 'daemon.env'), `PULLD_DAEMON_TOKEN=${TOKEN}\n`, { mode: 0o600 })
     const { token, output } = await startDaemon(['--sandbox', 'none', '--secrets-file', '/dev/fd/9'], { PULLD_OUTER_SANDBOX: '1' }, parent)
     expect(token).toBe(TOKEN)
     expect(output).toContain('outer sandbox')
@@ -161,10 +171,10 @@ describe('parseSecrets', () => {
     ].join('\n'))).toEqual({ _tag: 'Ok', value: { A: 'ab#cd', B: 'two words # and more', C: 'quoted "x" #1', D: 'single \\ $x', E: '', F: 'backslash', G: '1' } })
   })
 
-  it.each(['A="open', 'A=\'one\'two', 'no name here'])('names the line that it cannot read, and not what it says: %s', (line) => {
+  it.each(['A="open', 'A=\'one\'two', 'no name here', 'A=goes on\\', 'A=goes on\\\\\\'])('names the line that it cannot read, and not what it says: %s', (line) => {
     const read = parseSecrets(`B=1\n${line}`)
     expect(read).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Line 2') } })
-    expect(JSON.stringify(read)).not.toMatch(/open|two|name here/)
+    expect(JSON.stringify(read)).not.toMatch(/open|two|name here|goes on/)
   })
 })
 
@@ -194,7 +204,7 @@ describe('hideStartSecrets', () => {
   })
 
   it('does not restart when there is nothing to hide', async () => {
-    await writeFile(join(folder, 'daemon.env'), 'PULLD_DAEMON_TOKEN=from-file\nLANG=C\n')
+    await writeFile(join(folder, 'daemon.env'), 'PULLD_DAEMON_TOKEN=from-file\nLANG=C\n', { mode: 0o600 })
     const { first, next } = restartWith(['start', `--secrets-file=${join(folder, 'daemon.env')}`], { LANG: 'en' })
     expect(next).toBeUndefined()
     // A variable wins from the file, as with `node --env-file`.
@@ -202,7 +212,7 @@ describe('hideStartSecrets', () => {
   })
 
   it('starts again when the file has a setting for Node itself', async () => {
-    await writeFile(join(folder, 'daemon.env'), 'PULLD_DAEMON_TOKEN=a\nNODE_USE_ENV_PROXY=1\nHTTPS_PROXY=http://proxy:1\n')
+    await writeFile(join(folder, 'daemon.env'), 'PULLD_DAEMON_TOKEN=a\nNODE_USE_ENV_PROXY=1\nHTTPS_PROXY=http://proxy:1\n', { mode: 0o600 })
     const { next } = restartWith(['start', '--secrets-file', join(folder, 'daemon.env')], { PATH: '/bin' })
     expect(next?.env).toMatchObject({ PATH: '/bin', NODE_USE_ENV_PROXY: '1', HTTPS_PROXY: 'http://proxy:1' })
     expect(next?.env).not.toHaveProperty('PULLD_DAEMON_TOKEN')

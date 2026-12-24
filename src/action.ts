@@ -1304,6 +1304,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let textLeftOut: string | undefined
   const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
+  // With a personal token, our comment belongs to a person, so GitHub starts a run for it. That run would answer itself.
+  if (eventAction === 'created' && typeof payloadComment?.body === 'string' && /^<!-- pulld:[^>]+-->\s*$/m.test(payloadComment.body))
+    return returnNeutralNoOp('Ignoring a comment by Pulldemon itself. Exiting neutrally.')
+
   // Zero-LLM `@pulld` command router & 1-click checkbox router on `issue_comment` when prompt is empty.
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
     const commentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
@@ -5111,6 +5115,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && options.dedicatedSecurityPass !== false
     && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   let securityPassIncompleteReason: string | undefined
+  let securityCheckSkipped = false
   let securityCapacityReason: ReviewCapacityReason | undefined
   let partialReview: PartialReview | undefined
   // What is missing from an agent's answer. The daemon sends it in the mark of a partial review.
@@ -5244,6 +5249,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
+    securityCheckSkipped = securityPassRequired && primaryAlreadyBlocked
     if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
       if (securityDiffIncompleteReason) {
         securityPassIncompleteReason = securityDiffIncompleteReason
@@ -5768,6 +5774,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(basePolicyUnverifiedReason ? { omitReviewedShaMarker: true } : {}),
         ...(partialReview ? { partial: partialReview } : {}),
         ...(notRead ? { notRead } : {}),
+        ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,

@@ -30,7 +30,7 @@ const failure = (message: string): Result<never, TaskFailure> => err({ _tag: 'Co
 
 /** Runs this program again in the same process, so the first environment and command line are gone. Windows cannot do that. */
 function restartProcess(args: readonly string[], env: NodeJS.ProcessEnv): void {
-  const options = [...new Set([...process.execArgv, NO_DEBUGGER])]
+  const options = process.execArgv.includes(NO_DEBUGGER) ? process.execArgv : [...process.execArgv, NO_DEBUGGER]
   process.execve?.(process.execPath, [process.execPath, ...options, process.argv[1]!, ...args], env)
 }
 
@@ -63,7 +63,11 @@ export function parseSecrets(text: string): Result<NodeJS.ProcessEnv, TaskFailur
     if (line === '' || line.startsWith('#') || line.startsWith(';'))
       continue
     const setting = SETTING.exec(line)
+    // systemd adds the next line after a backslash. That is rare, so say no instead of a wrong value.
+    const goesOn = /(?:^|[^\\])(?:\\\\)*\\$/.test(line)
     // Never repeat the line, because it can hold a secret.
+    if (goesOn)
+      return failure(`Line ${index + 1} ends with a backslash. Write the whole value on one line, in single quotes.`)
     if (!setting)
       return failure(`Line ${index + 1} is not NAME=value. Put a value with quotes or spaces at its ends in single quotes.`)
     const [, name, single, double, plain = ''] = setting
@@ -81,8 +85,8 @@ function readSecretsFile(path: string): Result<NodeJS.ProcessEnv, TaskFailure> {
     const text = readFileSync(file, 'utf8')
     if (typeof file === 'number')
       closeSync(file)
-    else if ((mode & 0o077) !== 0)
-      process.stderr.write(`[pulld] Warning: other people on this machine can read or change ${path}. Run: chmod 600 ${path}\n`)
+    if ((mode & 0o077) !== 0)
+      process.stderr.write(`[pulld] Warning: other people on this machine can read or change the file with your secrets (${path}). Run chmod 600 on that file.\n`)
     const values = parseSecrets(text)
     return values._tag === 'Err' ? failure(`Cannot read --secrets-file ${path}. ${values.error.message}`) : values
   }

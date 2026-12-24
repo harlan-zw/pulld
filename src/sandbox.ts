@@ -514,7 +514,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
-      message: 'Bubblewrap (bwrap) is not available on this host. Install bubblewrap, or set PULLD_OUTER_SANDBOX=1 inside a container.',
+      message: 'Bubblewrap did not start a sandbox. Run "pulldemon doctor" to see why, and how to fix it.',
     })
   }
 

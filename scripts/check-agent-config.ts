@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
+import { CODEX_KEY_READS_NOTHING } from '../src/drivers/codex.ts'
 import { createAgyDriver, createClaudeDriver, createCodexDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { prepareJobSandbox } from '../src/sandbox.ts'
@@ -108,6 +109,18 @@ async function check(id: string, file: string, setup: Setup, links: boolean): Pr
       const settings = join(home, '.gemini/antigravity-cli/settings.json')
       mounts.push('--ro-bind', settings, settings)
     }
+    // Codex first tests its own sandbox inside ours, so each command there needs the program.
+    const { wrapCommand } = paths
+    const sandbox: typeof paths = wrapCommand
+      ? {
+          ...paths,
+          wrapCommand: (...command) => {
+            const wrapped = wrapCommand(...command)
+            const at = wrapped.args.indexOf('--')
+            return { ...wrapped, args: [...wrapped.args.slice(0, at), ...mounts, ...wrapped.args.slice(at)] }
+          },
+        }
+      : paths
     const listen = (command: string, args: readonly string[]): string[] => [`${TOOLS}/node`, `${TOOLS}/scripts/agent-config/listen.ts`, workspace, seenFile, LOGIN, command, ...args]
     const start = (command: string, args: readonly string[], options: SpawnOptions): ReturnType<typeof spawn> => {
       const env = { ...program.env(options.env ?? {}) }
@@ -115,7 +128,7 @@ async function check(id: string, file: string, setup: Setup, links: boolean): Pr
         const at = args.indexOf('--')
         const inner = args.slice(at + 1)
         inner.splice(inner.indexOf(id) + 2, 0, ...(program.args ?? []))
-        return spawn('bwrap', [...args.slice(0, at), ...mounts, '--', ...listen(inner[0]!, inner.slice(1))], { ...options, env })
+        return spawn('bwrap', [...args.slice(0, at), '--', ...listen(inner[0]!, inner.slice(1))], { ...options, env })
       }
       const control = setup === 'control' ? program.control(workspace) : undefined
       const kept = Object.fromEntries(Object.entries(env).filter(([key]) => !control?.unset?.test(key)))
@@ -138,11 +151,15 @@ async function check(id: string, file: string, setup: Setup, links: boolean): Pr
       ...(program.model ? { model: program.model } : {}),
       systemPrompt: 'You review code.',
       userPrompt: 'Review.',
-      sandbox: paths,
+      sandbox,
       signal: new AbortController().signal,
       onEvent: () => {},
     })
     const seen: Seen | undefined = existsSync(seenFile) ? JSON.parse(readFileSync(seenFile, 'utf8')) : undefined
+    if (!seen && result._tag === 'Err' && result.error.message.includes(CODEX_KEY_READS_NOTHING)) {
+      process.stdout.write(`ok   ${id}, ${setup}${links ? ', links' : ''}: does not start here, because its own sandbox does not start inside ours\n`)
+      return true
+    }
     const faults: string[] = []
     if (!seen || seen.models === 0)
       faults.push(`sent nothing to the model: ${JSON.stringify(result).slice(0, 300)}`)
