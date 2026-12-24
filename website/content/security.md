@@ -36,4 +36,4 @@ These lines are about a review from your terminal. The last line is about [Conne
 ## Report a problem
 
 [Report it in private on GitHub](https://github.com/harlan-zw/pulld/security/advisories/new). Do not open a public issue.
-Harlan reads every report himself and replies as soon as he can.
+GitHub sends your report in private to the people who maintain Pulldemon.
