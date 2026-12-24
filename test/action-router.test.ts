@@ -1196,7 +1196,7 @@ describe('report_harness_issue handling in runAction', () => {
     ])
     expect(resultOf(signalsZeroVeto)).toMatchObject({ result: 'dismiss', value: 0 })
     // A person sees a question, never a score.
-    expect(signalsZeroVeto).toContain('🟡 **Please check that you want this change.**\n\nThe reviewer saw no clear use for it.\n')
+    expect(signalsZeroVeto).toContain('🔴 **Please check that you want this change.**\n\nThe reviewer saw no clear use for it.\n')
 
     const lowerPreservesOwnSignals = await runConsolidation([
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 88, valueSignals: { impact: 90, craft: 88, proof: 84 } },

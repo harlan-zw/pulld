@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { buildFallbackUserPrompt } from '../relay/src/fallback.ts'
 import { preparePlane1WebhookJob } from '../relay/src/webhook.ts'
+import { promptWithQuestion } from '../src/core/settle.ts'
 import { findingFingerprint, formatDismissedMarker, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 
@@ -53,13 +54,17 @@ const overview = renderCanonicalReviewComment({ repository: repo, prNumber: 12, 
 it('asks the reviewer about earlier problems, so that a repair can count', async () => {
   const spec = await prepare([overview])
   expect(spec.metadata?.prContext).toMatchObject({ priorFindings: [{ fingerprint: findingFingerprint(auth), summary: 'Auth is bypassed', path: 'src/a.ts', line: 1 }, { fingerprint: findingFingerprint(fees) }] })
-  expect(spec.prompt).toContain('check every entry in priorFindings')
+  // An older daemon refuses the answers, so it must not see the question. A new one adds it.
+  expect(spec.prompt).not.toContain('priorChecks')
+  expect(promptWithQuestion(spec)).toContain('check every entry in priorFindings')
 })
 
 it('asks nothing about a problem that a person dismissed, and nothing on a first review', async () => {
   const spec = await prepare([overview, formatDismissedMarker(findingFingerprint(auth))])
   expect(spec.metadata?.prContext).toMatchObject({ priorFindings: [{ fingerprint: findingFingerprint(fees) }], closedFindings: [findingFingerprint(auth)] })
-  expect((await prepare([])).prompt).not.toContain('priorFindings')
+  const first = await prepare([])
+  expect(first.hasEarlierProblems).toBeUndefined()
+  expect(promptWithQuestion(first)).not.toContain('priorFindings')
 })
 
 it('still reviews when it cannot read the earlier comment', async () => {

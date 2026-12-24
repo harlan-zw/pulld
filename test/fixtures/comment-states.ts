@@ -75,7 +75,7 @@ const others = [
   other(4, 'octocat', 'An old timer can clear a new preview', 'cannot tell'),
 ]
 
-const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst?: true, controls?: true }?]> = {
+const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst?: true, controls?: true, canDismiss?: true }?]> = {
   'clean': [{ ...none, files: 10, headSha: 'bcba0f8352e52ef1e259e0d98357973255eca457', change: 'A clean patch release now gets a lighter label than a script change. The merge rules stay the same.' }, { runUrl: run(49688425968) }],
   'clean-workflow': [gate, { agent: 'Antigravity', runUrl: run(50933044036) }],
   'clean-passed': [{ ...gate, checks: { state: 'passed' } }],
@@ -100,6 +100,12 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'out-of-time': [{ ...gate, checks: { state: 'passed' }, notCleared: true, lostAnswer: ['The security review did not finish. Time ran out.'], earlier: [old(key, 'not checked')] }],
   'unconfirmed': [{ ...gate, unconfirmed: 'Claude finished, but we could not confirm the result. This was Claude Code 2.1.400.', words: 'I read every file.' }],
   'large-change': [{ ...none, headSha: gate.headSha, files: 40, checks: { state: 'passed' }, partial: { reason: 'We could not confirm that all of it was read. Not read in full: `src/fees.ts`.', isUnproven: true } }],
+  'security-stopped': [{ ...gate, change: 'The required check now fails when the `changes` job fails.', checks: { state: 'passed' }, security: { state: 'not finished', cause: 'The machine that runs reviews here is busy.' }, failsCheck: true }],
+  'security-not-run': [{ ...app, change: 'The App now signs in with a new key.', security: { state: 'not run', cause: 'A change to `src/auth.ts` needs one, and the App does not run it. So the review check does not pass.' } }],
+  'sensitive-path': [{ ...gate, checks: { state: 'passed' }, read: { path: 'src/publisher/review.ts', reason: 'The rules of this repository ask a person to read it.' } }],
+  'sure-notes': [{ ...app, notes, heedNotes: true, caution: 'The reviewer is sure about some of them.' }, { agent: 'Codex' }],
+  'no-test': [{ ...gate, checks: { state: 'none' } }],
+  'checks-unread': [{ ...gate, checks: { state: 'unread' } }],
   'mixed-up': [{ ...app, mixedUp: true, problems: [{ ...rows, unsure: true, unconfirmed: true }, { ...rows, line: 212, unsure: true, unconfirmed: true }] }, { agent: 'Codex' }],
   'security-waits': [{ ...app, securityCheckSkipped: true, problems: [key] }, { agent: 'Codex' }],
   'smaller-left-out': [{ ...gate, checks: { state: 'passed' }, leftOutSmaller: true }],
@@ -114,7 +120,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'still-open': [{ ...after, problems: [{ ...deploy, unconfirmed: true }] }],
   'still-there': [{ ...after, problems: [{ ...deploy, stillThere: true }] }],
   'lost-problems': [{ ...after, lostBlockers: 2 }],
-  'not-checked': [{ ...after, earlier: [old(deploy, 'not checked')], suggestUpdate: true }],
+  'not-checked': [{ ...after, earlier: [old(deploy, 'not checked')], suggestUpdate: true }, {}, { canDismiss: true }],
   'notes-only': [{ ...app, notes, earlier: [old(note('The retry has no test', 'src/retry.ts', 4), 'not raised')] }, { agent: 'Codex' }],
   'others-open': [{ ...app, followed: others }, { agent: 'Codex' }],
   'others-gone': [{ ...app, followed: others.map(problem => ({ ...problem, state: 'gone' as const })) }, { agent: 'Codex' }],

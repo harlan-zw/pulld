@@ -1,4 +1,4 @@
-import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
+import type { JobSpec, PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { StoredProblem } from './result.ts'
 import { isPartialReview } from '../partial-review.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
@@ -236,5 +236,10 @@ export const PRIOR_CHECK_INSTRUCTION = [
   ...CHECK_RULES.map(rule => rule.startsWith('"still there"') ? `${rule} Report it in findings too, with the same summary.` : rule),
 ].join('\n')
 
-/** Goes to the end of the prompt when the context holds `priorFindings`. */
-export const EARLIER_PROBLEMS_PROMPT = `Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.\n${PRIOR_CHECK_INSTRUCTION}`
+/** Goes into the prompt when the context holds `priorFindings`. Every release of the daemon understands it. */
+export const EARLIER_PROBLEMS_PROMPT = 'Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.'
+
+/** The prompt for the agent. Whoever runs the agent adds the question, because only that program knows if it can read the answer. */
+export function promptWithQuestion(job: Pick<JobSpec, 'prompt' | 'hasEarlierProblems'>): string {
+  return job.hasEarlierProblems ? `${job.prompt.trimEnd()}\n${PRIOR_CHECK_INSTRUCTION}` : job.prompt
+}

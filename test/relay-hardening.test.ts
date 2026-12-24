@@ -1704,7 +1704,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/issues/77/comments'))).toBe(true)
     const checkPatch = githubCalls.find(c => c.method === 'PATCH' && c.path.endsWith('/check-runs/55501'))
     expect(checkPatch).toBeDefined()
-    expect(checkPatch!.body).toMatchObject({ conclusion: 'success' })
+    expect(checkPatch!.body).toMatchObject({ conclusion: 'neutral', output: { title: 'Please read what the reviewer wrote. It listed no problem.' } })
 
     // 5. check_suite.completed reactively transitions pulld:working -> pulld:ready
     const suiteRes = await sendWebhook('check_suite', 'deliv-suite-88', {
@@ -3186,13 +3186,13 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     // Finding 2 (Round 3): Overview comment MUST NOT print `🟢 **Ready**` when security pass is pending,
     // and gated status label MUST be `pulld:needs-review` (never `pulld:ready`).
     expect(resultOf(overviewBodyPosted).result).not.toBe('ready')
-    expect(overviewBodyPosted).toContain('Dedicated security review required')
+    expect(overviewBodyPosted).toContain('🟡 **Please read this change yourself. The security check did not run.**')
     expect(resultOf(overviewBodyPosted).green).toBe(false)
     expect(overviewBodyPosted).toContain('We could not confirm that all of it was read.')
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
       conclusion: 'action_required',
-      output: expect.objectContaining({ title: '🟡 Human review required (security pass pending)' }),
+      output: expect.objectContaining({ title: 'Please read this change yourself. The security check did not run.' }),
     })
 
     // Finding 4: check_suite.completed MUST NOT apply pulld:ready when explicitly required `Pulld / Review` is still in_progress
@@ -3814,7 +3814,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(resultOf(truncatedOverview).green).toBe(false)
     expect(truncatedCheckPatch).toMatchObject({
       conclusion: 'action_required',
-      output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
+      output: expect.objectContaining({ title: 'Please read the rest yourself. No problems found in the part reviewed.' }),
     })
   })
 
@@ -4142,7 +4142,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(resultOf(pr103Comment).green).toBe(false)
     expect(checkPatches.find(p => p.id === pr103CheckId)?.body).toMatchObject({
       conclusion: 'action_required',
-      output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
+      output: expect.objectContaining({ title: 'Please read the rest yourself. No problems found in the part reviewed.' }),
     })
 
     // 3a. PR #104 retargets base.ref while head.sha stays unchanged -> stale outputs discarded & Check Run cancelled
@@ -4739,11 +4739,12 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job113.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(resultOf(pr113Overview).result).not.toBe('ready')
+    // The review found nothing. The label, the check and the first line say that a check failed, until it passes.
+    expect(resultOf(pr113Overview)).toMatchObject({ result: 'ready' })
     expect(pr113Overview).toContain('🟡 **No problems found, but a check failed.**')
     expect(pr113CheckPatch).toMatchObject({
       conclusion: 'action_required',
-      output: expect.objectContaining({ title: '🟠 Required checks failed' }),
+      output: expect.objectContaining({ title: 'No problems found, but a check failed.' }),
     })
   })
 
@@ -4804,7 +4805,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     expect(readReviewResult(overview)?.result).toBe(blockedBefore ? 'review' : 'ready')
     expect(labels.includes('pulld:ready')).toBe(!blockedBefore)
-    expect(check).toMatchObject({ conclusion: blockedBefore ? 'neutral' : 'success', output: expect.objectContaining({ title: blockedBefore ? '🟡 Human review required (earlier problem not checked)' : '🟢 Review complete' }) })
+    expect(check).toMatchObject({ conclusion: blockedBefore ? 'neutral' : 'success', output: expect.objectContaining({ title: blockedBefore ? 'Please check 1 earlier problem.' : 'No problems found.' }) })
   })
 
   it('round 6 (3): enforces tenant rate limits and fallback budgets across all pools via owner-scoped quota DO', async () => {
@@ -5124,7 +5125,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(resultOf(pr115Overview).green).toBe(false)
     expect(pr115CheckPatch).toMatchObject({
       conclusion: 'action_required',
-      output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
+      output: expect.objectContaining({ title: 'Please read the rest yourself. No problems found in the part reviewed.' }),
     })
   })
 
@@ -5345,7 +5346,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(commentPaths.some(p => p.includes('/999/'))).toBe(false)
     expect(checkPatches[check117Id]).toMatchObject({
       conclusion: 'success',
-      output: expect.objectContaining({ title: '🟢 Review complete' }),
+      output: expect.objectContaining({ title: 'No problems found.' }),
     })
   })
 
@@ -5834,11 +5835,11 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     expect(checkPatches['125001']).toMatchObject({
       conclusion: 'success',
-      output: expect.objectContaining({ title: '🟢 Review complete' }),
+      output: expect.objectContaining({ title: 'No problems found.' }),
     })
     expect(checkPatches['125002']).toMatchObject({
       conclusion: 'action_required',
-      output: expect.objectContaining({ title: '🟠 Required checks failed' }),
+      output: expect.objectContaining({ title: 'No problems found, but a check failed.' }),
     })
   })
 
@@ -9161,7 +9162,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(resultOf(commentsByPath['/repos/harlan-zw/pulld/issues/190/comments']?.at(-1)).result).not.toBe('ready')
     expect(checkPatches[check190Id]).toMatchObject({
       conclusion: 'action_required',
-      output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
+      output: expect.objectContaining({ title: 'Please read the rest yourself. No problems found in the part reviewed.' }),
     })
 
     // 2. Multiple `post_review` proposals: later clean APPROVE MUST NOT clear earlier blocking REQUEST_CHANGES!
@@ -9236,7 +9237,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job192.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
     const comments192 = commentsByPath['/repos/harlan-zw/pulld/issues/192/comments'] ?? []
-    expect(resultOf(comments192.at(-1)).result).not.toBe('ready')
+    expect(comments192.at(-1)).not.toContain('🟢')
     expect(checkPatches[check192Id]).not.toMatchObject({ conclusion: 'success' })
     expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/192/labels'] ?? [])).not.toContain('pulld:ready')
     expect(autoMergeCalled).toBe(false)

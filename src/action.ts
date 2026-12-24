@@ -3,6 +3,7 @@ import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
+import type { ReportedChecks } from './core/render.ts'
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
@@ -376,9 +377,19 @@ const CAPACITY_CAUSES: Partial<Record<ReviewCapacityReason, string>> = {
   daemon_busy: 'the machine that runs reviews here is busy',
   deferred: 'the machine that runs reviews here put it off',
 }
+/** What the first line of the comment does not say about a security check that stopped. */
+function describeStoppedSecurityCheck(limit: PlanLimit | undefined, reason: ReviewCapacityReason | undefined): { cause?: string } {
+  const cause = limit ? limit.partialReason.replace(/^The security check did not finish\. /, '') : reason && CAPACITY_CAUSES[reason]
+  return cause ? { cause: `${cause.charAt(0).toUpperCase()}${cause.slice(1).replace(/\.$/, '')}.` } : {}
+}
+
+/** The label asks a person to look when no check passed, so the text must not be green either. */
+function describeCi({ ci, checks }: Awaited<ReturnType<typeof readReviewCi>>): ReportedChecks {
+  return checks ?? { state: ci === 'passed' ? 'skipped' : ci === 'unverified' ? 'unread' : 'none' }
+}
 const UNREAD_PULL_REQUEST = 'The pull request could not be read again before the review.'
 /** Why a machine put a review off, in the words of the comment. */
-const DEFERRED_STATES: Record<string, WorkingStatus['state']> = { paused: 'paused', daily_budget: 'spent' }
+const DEFERRED_STATES: Record<string, WorkingStatus['state']> = { paused: 'paused', daily_budget: 'spent', plan_limit: 'limit' }
 const DEFERRED_COMPLETION_MESSAGE_RE = /^\[pulld:deferred:([\w-]+)\]\s*(\S[\s\S]*)$/i
 
 export function parseDeferredCompletionMessage(message: string | undefined): DeferredCompletionInfo | null {
@@ -2959,6 +2970,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let previousHeadline: string | undefined
   let previousReview: ReviewResult | undefined
   let checksEarlier = false
+  let hasEarlierProblems = false
   let earlierProblems: StoredProblem[] = []
   let lostBlockers = 0
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
@@ -3096,6 +3108,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     if (priorFindings.size > 0) {
       effectiveContextJson = { ...(effectiveContextJson ?? {}), priorFindings: [...priorFindings.values()] }
       effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${EARLIER_PROBLEMS_PROMPT}`
+      hasEarlierProblems = true
     }
     if (priorFindingsRes._tag === 'Err') {
       log(`[pulld] system: Warning: failed to inspect prior inline review findings: ${priorFindingsRes.error.message}`)
@@ -3825,6 +3838,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
     ...(allowedOutputs.includes('post_review') ? { readsPartialReview: true } : {}),
+    ...(hasEarlierProblems ? { hasEarlierProblems: true } : {}),
   }
 
   const registrationBody = JSON.stringify(jobSpec)
@@ -4608,7 +4622,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         claimed = true
         backend = event.backend
         model = event.model
-        checksEarlier = event.checksEarlier === true
+        checksEarlier = event.asksEarlier === true
         progressProjector?.ingestEvent(event)
         log(`[pulld] system: Claimed by daemon ${event.daemonId} using ${event.backend}${event.model ? ` (${event.model})` : ''}.`)
         break
@@ -5058,7 +5072,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (finalStatus === 'cancelled') {
     const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
     if (deferredInfo) {
-      await stopReview({ result: 'deferred', state: DEFERRED_STATES[deferredInfo.reason] ?? 'busy' }, deferredInfo.summary, 'neutral', 'deferred')
+      const resets = deferredInfo.reason === 'plan_limit' ? formatResetTime(/\d{4}-\S+Z/.exec(deferredInfo.summary)?.[0]) : undefined
+      await stopReview({ result: 'deferred', state: DEFERRED_STATES[deferredInfo.reason] ?? 'busy', ...(resets ? { resets } : {}) }, deferredInfo.summary, 'neutral', 'deferred')
       const neutral: ActionRunResult = {
         jobId: effectiveJobId,
         status: 'neutral',
@@ -5437,6 +5452,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(gap ? { gap } : {}),
         unreadParts,
         ...(planLimit?.conclusion !== 'neutral' || unreadParts.length > 0 ? { failedCommit: options.headSha } : {}),
+        // The reviewer read all of the change, so the text must not say that a part is missing.
+        ...(securityPassIncompleteReason && !securityDiffIncompleteReason && omittedDiffFiles.length === 0 ? { security: describeStoppedSecurityCheck(planLimit, securityCapacityReason) } : {}),
         omittedFiles: omittedDiffFiles,
         ...(previousReview && blocksMerge(previousReview) ? { previousBlocked: previousHeadline ?? 'Blocked', previousReview } : {}),
         ...reviewRetryFor(securityCapacityReason),
@@ -5756,7 +5773,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
       ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
-        ? (await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository }, explicitPolicyBaseBranch, undefined, checkRunId)).checks
+        ? describeCi(await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository }, explicitPolicyBaseBranch, undefined, checkRunId))
         : undefined,
     }
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
@@ -5905,6 +5922,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     if (autoMergeProposals.length > 0 && !enforceIncompleteReason) {
       if (!governance.autoMergeAllowed) {
         log(`[pulld] system: Dropping enable_auto_merge proposal(s): ${governance.autoMergeDenyReason ?? 'safety gate not satisfied'}.`)
+      }
+      else if (published.some(item => item.type === 'post_review' && item.verdict !== undefined && item.verdict !== 'ready')) {
+        log('[pulld] system: Dropping enable_auto_merge proposal(s): the comment asks a person to look first.')
       }
       else {
         const autoMergePublisher = buildPublisher({
@@ -6196,7 +6216,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     planLimit = await readPlanLimit(limit)
     if (planLimit.block === 'earlier_problem') {
       await updateWorkingCommentStatus(planLimit.status, failureReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, planLimit))
-      await completeCheckRun('failure', 'Fix the problems of the last review.', planLimit.summary)
+      await completeCheckRun('failure', earlierBlockedReview ? 'Fix the problems of the last review.' : notReviewedHeadline(planLimit.status), planLimit.summary)
       await reviewLabels?.set('pulld:blocked')
     }
     else if (planLimit.block === 'partial_review' && earlierPartialReview) {

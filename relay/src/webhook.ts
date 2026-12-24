@@ -25,7 +25,7 @@ import {
 import { reportChecks } from '../../src/core/checks.ts'
 import { blocksMerge } from '../../src/core/result.ts'
 import { EARLIER_PROBLEMS_PROMPT, openProblems, priorFindingContext } from '../../src/core/settle.ts'
-import { updateChecks } from '../../src/core/update-checks.ts'
+import { updateChecks, waitsForChecks } from '../../src/core/update-checks.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
@@ -33,7 +33,7 @@ import { allowsOutsideAuthor, canPush, isInsideAuthor } from '../../src/outside-
 import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from '../../src/partial-review.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
-import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
+import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
@@ -1574,6 +1574,7 @@ export async function preparePlane1WebhookJob(options: {
       limits: { timeoutSec: 300 },
       idempotencyKey: `webhook:${options.deliveryId}`,
       readsPartialReview: true,
+      ...(earlier.problems.length > 0 ? { hasEarlierProblems: true } : {}),
       metadata: {
         webhookOrigin: true,
         deliveryId: options.deliveryId,
@@ -2306,6 +2307,8 @@ export async function publishWebhookJobOutputs(options: {
   let publishedPostReview = false
   /** Nobody checked an earlier blocker on this commit, so nothing here may call it ready. */
   let uncheckedBlocker = false
+  /** The first line of the comment, and the result behind it. The check and the label say the same. */
+  let shown: { title?: string | undefined, isReady: boolean } | undefined
   let primaryReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   let prelimAssessment: PullRequestAssessment | undefined
   let preCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = 'pending'
@@ -2407,13 +2410,6 @@ export async function publishWebhookJobOutputs(options: {
 
   /** What this review could not see. The comment says so, and no other reason may hide it. */
   const findReviewGap = (hasMalformedReview: boolean): SafePublisherOptions['riskFlag'] => {
-    if (securityPassPending && securityDecision._tag === 'Run') {
-      return {
-        kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
-        label: 'security pass pending',
-        reason: `Dedicated security review required (${securityDecision.reasons.join('; ')}).`,
-      }
-    }
     if (!compareComplete) {
       return {
         kind: 'review',
@@ -2446,48 +2442,31 @@ export async function publishWebhookJobOutputs(options: {
   }
 
   const computeReviewRiskFlag = (
-    assessment: PullRequestAssessment,
-    ciChecked: boolean,
-    ciState: 'passing' | 'failing' | 'missing' | 'pending',
+    review: PostReviewProposal,
     hasMalformedReview: boolean,
   ): SafePublisherOptions['riskFlag'] => {
+    if (securityPassPending && securityDecision._tag === 'Run') {
+      return {
+        kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
+        label: 'security pass pending',
+        reason: `Dedicated security review required (${securityDecision.reasons.join('; ')}).`,
+      }
+    }
     const gap = findReviewGap(hasMalformedReview)
     if (gap)
       return gap
-    if (ciChecked && ciState === 'failing') {
-      return {
-        kind: 'review',
-        label: 'checks failing',
-        reason: 'Required CI checks failed on this commit. Fix failing checks before merge.',
-      }
-    }
-    if (ciChecked && (ciState === 'pending' || ciState === 'missing')) {
-      return {
-        kind: 'review',
-        label: ciState === 'pending' ? 'checks pending' : 'checks missing',
-        reason: ciState === 'pending'
-          ? 'Required CI checks are still running. Wait for all required checks to pass.'
-          : 'No passing external CI evidence was found for this commit.',
-      }
-    }
     // The comment names this in a line of its own, so it hides none of the reasons above.
     if (isLargeChange)
       return { kind: 'review', label: 'large change' }
-    if (assessment.verdict === 'Delicate') {
-      return {
-        kind: 'delicate',
-        label: 'delicate',
-        reason: assessment.reason,
-      }
-    }
-    if (assessment.verdict === 'Review' || assessment.verdict === 'Unproven' || assessment.verdict === 'Pending') {
-      return {
-        kind: 'review',
-        label: assessment.verdict.toLowerCase(),
-        reason: assessment.reason,
-      }
-    }
-    return undefined
+    if (review.findings && hasAdvisoryFindingRisk(review.findings))
+      return { kind: 'review', label: 'advisory findings' }
+    // The checks say nothing about the review, and they can run again. The comment and the label take their result.
+    const { verdict } = evaluateProposalAssessment(review, 'passing')
+    if (verdict !== 'Delicate' && verdict !== 'Review' && verdict !== 'Unproven')
+      return undefined
+    if (options.record.isFork && !floor.reasons[0])
+      return { kind: 'review', label: 'fork PR' }
+    return { kind: verdict === 'Delicate' ? 'delicate' : 'review', label: verdict.toLowerCase(), ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}) }
   }
 
   if (options.status === 'succeeded') {
@@ -2563,7 +2542,7 @@ export async function publishWebhookJobOutputs(options: {
       if (blocksByFinding || blocksByDecision)
         hasBlockingFindings = true
 
-      let reviewRiskFlag = computeReviewRiskFlag(assessment, effectiveCiChecked, effectiveCiStatus, sawMalformedReviewProposal)
+      let reviewRiskFlag = computeReviewRiskFlag(combinedReview, sawMalformedReviewProposal)
 
       // Before publishing a Ready (unflagged, non-blocking) review overview, revalidate BOTH the
       // live PR revision AND live required CI evidence so stale/regressed CI never renders Ready.
@@ -2601,7 +2580,7 @@ export async function publishWebhookJobOutputs(options: {
           preCiStatus = fresh.ciStatus
           checkEvidence = fresh.evidence
           assessment = evaluateProposalAssessment(combinedReview, effectiveCiStatus)
-          reviewRiskFlag = computeReviewRiskFlag(assessment, effectiveCiChecked, effectiveCiStatus, sawMalformedReviewProposal)
+          reviewRiskFlag = computeReviewRiskFlag(combinedReview, sawMalformedReviewProposal)
         }
       }
 
@@ -2632,8 +2611,10 @@ export async function publishWebhookJobOutputs(options: {
               facts: {
                 files: options.record.changedFiles?.length ?? 0,
                 gap: findReviewGap(sawMalformedReviewProposal)?.reason,
+                ...(securityPassPending ? { security: { state: 'not run' as const, cause: `${/`[^`]+`/.test(floor.reasons[0] ?? '') ? `A change to ${/`[^`]+`/.exec(floor.reasons[0]!)![0]}` : 'This change'} needs one, and the App does not run it. So the review check does not pass.` } } : {}),
                 ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
-                ...(checks ? { checks } : {}),
+                // The label asks a person to look, or waits, when no check passed. So the text is not green either.
+                ...(checkEvidence ? { checks: checks ?? { state: checkEvidence.readComplete ? 'none' as const : 'unread' as const } } : {}),
               },
               ...(partial ? { partial, keepEarlierBlocker: true } : {}),
             },
@@ -2644,6 +2625,7 @@ export async function publishWebhookJobOutputs(options: {
             publishedPostReview = true
             if (res.value.type === 'post_review') {
               uncheckedBlocker = res.value.uncheckedBlocker === true
+              shown = { title: res.value.title, isReady: res.value.verdict === 'ready' }
               // The comment can keep a blocker that this review did not raise. Nothing below may say less than the comment.
               hasBlockingFindings ||= (res.value.blockingCount ?? 0) > 0
             }
@@ -2707,6 +2689,7 @@ export async function publishWebhookJobOutputs(options: {
     let needsHumanReview = securityPassPending
       || isLargeChange
       || uncheckedBlocker
+      || shown?.isReady === false
       || !coverageAndRevisionVerified
       || ciNotPassing
       || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
@@ -2763,27 +2746,7 @@ export async function publishWebhookJobOutputs(options: {
           ? '🔴 Review failed'
           : missingRequiredReview
             ? '🔴 Review incomplete'
-            : hasBlockingFindings
-              ? '🟠 Blocking findings require fixes'
-              : unreadParts.length > 0
-                ? '🟡 Partial review'
-                : ciFailing
-                  ? '🟠 Required checks failed'
-                  : securityPassPending
-                    ? '🟡 Human review required (security pass pending)'
-                    : !compareComplete
-                        ? '🟡 Human review required (incomplete diff)'
-                        : !policyCoverageComplete
-                            ? '🟡 Human review required (incomplete policy coverage)'
-                            : !liveRevisionVerified
-                                ? '🟡 Human review required (unverified revision)'
-                                : uncheckedBlocker
-                                  ? '🟡 Human review required (earlier problem not checked)'
-                                  : ciNotPassing
-                                    ? '🟡 Waiting for required checks'
-                                    : needsHumanReview
-                                      ? '🟡 Human review required'
-                                      : '🟢 Review complete'
+            : shown?.title ?? '🟢 Review complete'
     const summary = revisionMovedDuringPublish
       ? `Pull request #${options.record.prNumber} changed before review finished. Stale review outputs were discarded.`
       : missingRequiredReview
@@ -2873,6 +2836,7 @@ export async function publishWebhookJobOutputs(options: {
         securityPassPending
         || isLargeChange
         || uncheckedBlocker
+        || shown?.isReady === false
         || !coverageAndRevisionVerified
         || !readComplete
         || requiredContexts._tag === 'Unknown'
@@ -2944,6 +2908,7 @@ export async function publishWebhookJobOutputs(options: {
       && !securityPassPending
       && !isLargeChange
       && !uncheckedBlocker
+      && shown?.isReady !== false
       && coverageAndRevisionVerified
       && !options.autoMergePaused
       && effectivePolicy.valid
@@ -3082,7 +3047,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
           && reviewedBaseSha.toLowerCase() === liveBaseSha.toLowerCase()
         if (headMatches && baseRefMatches && baseShaMatches) {
           review = readReviewResult(overviewBody)
-          if (review?.checks === 'running' && githubId(overview?.id))
+          if (githubId(overview?.id) && waitsForChecks(overviewBody))
             waiting = { id: overview!.id as number, body: overviewBody }
         }
       }
@@ -3102,7 +3067,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       const others = checkRuns.filter(run => run.appId !== options.appAuth.appId)
       const checks = ci.status === 'failed'
         ? reportChecks('failing', { checkRuns: others, commitStatuses })
-        : ci.status === 'passed' && ci.hasExternalCi && readComplete && requiredContexts._tag === 'Known' ? { state: 'passed' as const } : undefined
+        : ci.status === 'passed' && ci.hasExternalCi && readComplete && requiredContexts._tag === 'Known' ? reportChecks('passing', { checkRuns: others, commitStatuses }) : undefined
       const next = checks && updateChecks(waiting.body, checks)
       const commentPath = `${repoPath}/issues/comments/${waiting.id}`
       if (next) {

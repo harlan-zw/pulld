@@ -2,7 +2,7 @@ import type { FollowedProblem } from './follow.ts'
 import type { ReportedFinding, ReviewReport } from './render.ts'
 import { describeLostBlockers, describeSkippedSecurityCheck, MIXED_UP_LINE, plural } from '../review-format.ts'
 import { plainText } from '../terminal-text.ts'
-import { describeCoverage, describeEarlier, describeFailedCheck, describeLostAnswer, FOLLOW_FAILED, noteText, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
+import { describeCoverage, describeEarlier, describeFailedCheck, describeLostAnswer, describeMissing, FOLLOW_FAILED, noteText, reviewColor, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -24,7 +24,7 @@ export interface TerminalReview {
 
 /** Longer lines are hard to read, even in a wide window. */
 const MAX_WIDTH = 76
-const COLORS = { clear: 32, running: 33, look: 33, partial: 33, problems: 31 } as const
+const COLORS = { green: 32, yellow: 33, red: 31 } as const
 
 /** Markdown reads badly in a terminal. Control characters can move the cursor or hide text. */
 function plain(text: string): string {
@@ -114,6 +114,7 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
     report.mixedUp && wrap(MIXED_UP_LINE),
     report.securityCheckSkipped && wrap(describeSkippedSecurityCheck(outcome === 'problems' ? 'blocked' : 'review')),
     (report.lostAnswer || report.unconfirmed) && [...describeLostAnswer(report).split('\n').map(line => wrap(line)), ...updateHint ? [wrap(update!), ...command ? [`  ${command}`] : []] : []].join('\n'),
+    describeMissing(report) && wrap(describeMissing(report)),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     report.words && wrap(`The reviewer wrote: ${sentence(report.words)}`),
     report.lostBlockers && wrap(describeLostBlockers(report.lostBlockers)),
@@ -134,5 +135,5 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
     ].filter(Boolean).join('\n'),
     footer && plain(footer.replaceAll(/<[^>]+>/g, '')),
   ].filter(Boolean).join('\n\n'))
-  return `${color ? `\u001B[1;${COLORS[outcome]}m${headline}\u001B[0m` : headline}\n\n${text}\n`
+  return `${color ? `\u001B[1;${COLORS[reviewColor(report)]}m${headline}\u001B[0m` : headline}\n\n${text}\n`
 }

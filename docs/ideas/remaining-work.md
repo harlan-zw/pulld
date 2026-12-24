@@ -1,14 +1,14 @@
 # Remaining work
 
-Written on 24 December 2026, after the release of 0.29.0.
+Written on 24 December 2026, after the release of 0.29.0. Updated after the release of 0.30.0.
 
-Finish the open pull requests before you start something new.
+Steps 1 to 3 are done: 0.29.1, the website and the clear comments of 0.30.0.
 Work from the top. Add a new idea to this page, and build it later.
 GitHub shows the state of each pull request.
 
-## Order
+## Done
 
-| Step | Pull requests | Result for a person |
+| Done | Pull requests | Result for a person |
 | --- | --- | --- |
 | 1. Release 0.29.1 | [#353](https://github.com/harlan-zw/pulld/pull/353), [#354](https://github.com/harlan-zw/pulld/pull/354), [#324](https://github.com/harlan-zw/pulld/pull/324), [#334](https://github.com/harlan-zw/pulld/pull/334), [#338](https://github.com/harlan-zw/pulld/pull/338), [#343](https://github.com/harlan-zw/pulld/pull/343) | The background service keeps running after a restart and an update. |
 | | [#356](https://github.com/harlan-zw/pulld/pull/356), [#357](https://github.com/harlan-zw/pulld/pull/357), [#340](https://github.com/harlan-zw/pulld/pull/340), [#358](https://github.com/harlan-zw/pulld/pull/358), [#243](https://github.com/harlan-zw/pulld/pull/243) | A partial review says why. Logins are safer. The next command is clear. |
@@ -30,7 +30,6 @@ Build these only when people ask for them. The pull requests stay open.
 | [#305](https://github.com/harlan-zw/pulld/pull/305) | 55 | M | A review stays after a rebase that changes nothing. |
 | [#328](https://github.com/harlan-zw/pulld/pull/328) | 50 | S | The reviewer reads the text that your own agent writes. It reaches people when `v0` moves. |
 | [#298](https://github.com/harlan-zw/pulld/pull/298) | 45 | M | A small push gets a review of the new lines only. |
-| [#309](https://github.com/harlan-zw/pulld/pull/309) | 35 | S | The relay forgets computers that nobody used for 30 days. |
 | [#282](https://github.com/harlan-zw/pulld/pull/282) | 25 | M | A shorter prompt for agents other than Claude. Our test showed no gain. |
 
 ## Before `pulldemon watch` can ship
@@ -62,6 +61,14 @@ Build these only when people ask for them. The pull requests stay open.
 - A push can show a red check for some seconds, because GitHub still names the old commit.
 - A local review can say `ci=missing` although the checks are green.
 - `review --pr` needs about 10 seconds to read GitHub, because it asks one question after the other.
+- When GitHub's auto-merge is already on and a review finds a blocker, auto-merge stays on. Only a large change turns it off.
+- After a plan limit without a GitHub App, the job is green although nobody reviewed. Only the comment says it.
+- "We could not tell if this is fixed" about a problem from a comment of 0.28.1 or older shows the title twice, and the proposed fix is gone.
+
+**Issues**
+
+- An issue from a person outside the repository starts nothing until a maintainer adds `pulld:triage`. Only the log says so.
+- The workflow must let that label through. In 14 of the 21 workflows that we looked at, it does nothing.
 
 **Background service**
 

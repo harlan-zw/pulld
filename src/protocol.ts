@@ -169,6 +169,11 @@ export interface JobSpec {
    * leaves it out, so without this nobody sends one. It is not in `metadata`, because a person can set that for an older Action.
    */
   readsPartialReview?: true
+  /**
+   * An earlier review left problems open, so the daemon asks the agent about each of them. The question is not in
+   * `prompt`: a daemon that does not know the answers (`priorChecks`) refuses a review that holds them.
+   */
+  hasEarlierProblems?: true
 }
 
 export interface ReviewCommentItem {
@@ -339,8 +344,10 @@ export type JobEventPayload
     daemonId: string
     backend: ConcreteAgentBackend
     model?: string
-    /** This release passes on `priorChecks`. Older ones drop it without a word. */
+    /** Passes on `priorChecks`. Release 0.30.0 reads this one, and puts the question into the prompt itself. */
     checksEarlier?: true
+    /** Asks the agent about earlier problems when the job has some. Without it, nobody asked. */
+    asksEarlier?: true
   }
   | {
     type: 'agent.log'
@@ -1655,6 +1662,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.idempotencyKey !== undefined ? { idempotencyKey: raw.idempotencyKey } : {}),
     ...(raw.metadata !== undefined ? { metadata: raw.metadata as JsonObject } : {}),
     ...(raw.readsPartialReview === true ? { readsPartialReview: true } : {}),
+    ...(raw.hasEarlierProblems === true ? { hasEarlierProblems: true } : {}),
   })
 }
 
@@ -1679,6 +1687,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         backend: raw.backend as ConcreteAgentBackend,
         ...(raw.model !== undefined ? { model: raw.model } : {}),
         ...(raw.checksEarlier === true ? { checksEarlier: true } : {}),
+        ...(raw.asksEarlier === true ? { asksEarlier: true } : {}),
       })
     }
     case 'agent.log': {
