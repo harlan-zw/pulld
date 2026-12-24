@@ -8,8 +8,9 @@ import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
 import { runLocalReview } from '../src/local-review.ts'
 import { markPartialReview } from '../src/partial-review.ts'
-import { readFinishedReview, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
+import { lintReviewText } from './fixtures/comment-lint.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
 const MARKER = '<!-- pulld:cli-review:pr-7 -->'
@@ -51,6 +52,9 @@ function comment(body: string, options: Partial<FakeComment> = {}): FakeComment 
 
 /** How much of the patch the stand-in agent opened. Without it, the agent does not show that. */
 type Reads = 'whole' | 'half'
+
+/** The terminal wraps its lines. */
+const onOneLine = (text: string) => text.replaceAll(/\s+/g, ' ')
 
 /** Runs the real command with a stand-in agent that reports `findings`. */
 async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, partial?: true, failsAfter?: number, reads?: Reads, securityReads?: Reads } = {}) {
@@ -100,6 +104,81 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
 }
 
 describe('review --pr --post', () => {
+  it('posts the result in plain words, with the label first because it comes from a person\'s account', async () => {
+    const { comments: [posted], out } = await post([BUG])
+    const visible = posted!.body.split('\n').filter(line => !line.startsWith('<!-- pulld:')).join('\n')
+    expect(visible).toMatch(/^<sub>Automated review by /)
+    expect(lintReviewText(visible.split('\n').slice(2).join('\n'), 'comment')).toEqual([])
+    expect(visible).toContain('🔴 **Fix 1 problem before you merge.**')
+    expect(lintReviewText(out, 'terminal')).toEqual([])
+    expect(out).toMatch(/^Fix 1 problem before you merge\.\n/)
+    expect(readReviewResult(posted!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: BUG.summary }] })
+  })
+
+  describe('the checks on the commit', () => {
+    const withChecks = async (runs: object[]) => {
+      (github.state.api[`repos/acme/app/commits/${github.headSha}/check-runs?per_page=100`] as { total_count: number, check_runs: object[] }) = { total_count: runs.length, check_runs: runs }
+      await github.save()
+      const { comments: [posted], out } = await post()
+      const json = JSON.parse((await post([], { args: ['--pr', '7', '--json'] })).out) as { outcome: string }
+      return { body: posted!.body, out, outcome: json.outcome, stored: readReviewResult(posted!.body)?.result }
+    }
+
+    it('claims a pass only after it read one', async () => {
+      const { body, out, outcome, stored } = await withChecks([{ name: 'CI / test', status: 'completed', conclusion: 'success' }])
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(body).toContain('Checks passed.')
+      expect(out).toMatch(/^No problems found\.\n/)
+      expect([outcome, stored]).toEqual(['clear', 'ready'])
+    })
+
+    it('names a failed check and links it', async () => {
+      const { body, out, outcome, stored } = await withChecks([
+        { name: 'lint', status: 'completed', conclusion: 'success' },
+        { name: 'CI / test', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/acme/app/actions/runs/1/job/2' },
+      ])
+      expect(body).toContain('🟡 **No problems found, but a check failed.**')
+      expect(body).toContain('[`CI / test`](https://github.com/acme/app/actions/runs/1/job/2) failed on this commit.')
+      expect(out).toContain('CI / test failed on this commit.\n  https://github.com/acme/app/actions/runs/1/job/2')
+      expect([outcome, stored]).toEqual(['look', 'review'])
+    })
+
+    it('says that a check still runs, and never stores Ready', async () => {
+      const { body, outcome, stored } = await withChecks([{ name: 'CI / test', status: 'in_progress', conclusion: null }])
+      expect(body).toContain('🟡 **No problems found so far. Checks are still running.**')
+      expect([outcome, stored]).toEqual(['running', 'review'])
+    })
+
+    it('looks again after the review, so that "still running" is not old news', async () => {
+      const path = `repos/acme/app/commits/${github.headSha}/check-runs?per_page=100`
+      github.state.api[path] = { total_count: 1, check_runs: [{ name: 'CI / test', status: 'in_progress', conclusion: null }] }
+      await github.save()
+      const { comments: [posted] } = await post([BUG], {
+        during: async () => {
+          github.state.api[path] = { total_count: 1, check_runs: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }] }
+          await github.save()
+        },
+      })
+      expect(posted!.body).toContain('Checks passed.')
+      expect(posted!.body).not.toContain('still running')
+      expect(readReviewResult(posted!.body)?.result).toBe('blocked')
+    })
+
+    it('does not wait for checks that do not exist', async () => {
+      const { body, outcome, stored } = await withChecks([])
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(body).toContain('Tests not run.')
+      expect(body).not.toMatch(/still running|Checks passed/)
+      expect([outcome, stored]).toEqual(['clear', 'review'])
+    })
+
+    it('keeps a hostile check name out of the link', async () => {
+      const { body } = await withChecks([{ name: 'x](https://evil.example) @team <b>', status: 'completed', conclusion: 'failure', html_url: 'javascript:alert(1)' }])
+      expect(body).not.toMatch(/javascript:|\]\(https:\/\/evil|<b>|@team/)
+      expect(body).toContain('failed on this commit.')
+    })
+  })
+
   it('keeps one comment, edits it in place, and never touches the words of a person', async () => {
     const others = [
       comment('I will look at this tomorrow.'),
@@ -112,7 +191,7 @@ describe('review --pr --post', () => {
     const first = await post([BUG])
     expect(first.comments).toHaveLength(4)
     expect(first.comments.at(-1)!.body).toContain('counts bytes')
-    expect(first.out).toContain(`Posted review comment: ${first.comments.at(-1)!.url}`)
+    expect(first.out).toContain(`Posted to GitHub:\n  ${first.comments.at(-1)!.url}`)
 
     github.state.comments = [...first.comments, comment('Thanks, I see it.', { id: 'IC_reply' })]
     await github.save()
@@ -125,7 +204,7 @@ describe('review --pr --post', () => {
     expect(second.comments[3]!.body).not.toMatch(/fixed|previous blocker/i)
     expect(second.comments.slice(0, 3)).toEqual(others)
     expect(second.comments[4]!.body).toBe('Thanks, I see it.')
-    expect(second.out).toContain(`Updated review comment: ${first.comments[3]!.url}`)
+    expect(second.out).toContain(`Your comment on GitHub is up to date:\n  ${first.comments[3]!.url}`)
     expect(second.out).not.toMatch(/fixed/i)
 
     // One comment. No inline comments, no review, no closed threads.
@@ -139,13 +218,13 @@ describe('review --pr --post', () => {
     for (let run = 0; run < 2; run++) {
       const { comments: [partial], ...result } = await post([], { partial: true })
       expect(result.code).toBe(1)
-      expect(partial!.body).toContain('**Partial review.** The answer was cut off.')
-      expect(partial!.body).toContain('An earlier review blocked this pull request. This review does not clear it.')
-      expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes') }] })
+      expect(partial!.body).toContain('**Please run the review again. A part of it is missing.**')
+      expect(partial!.body).toMatch(/Not checked on this commit: .*counts bytes/)
+      expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes'), state: 'not checked' }] })
     }
     const { comments } = await post()
     expect(comments).toHaveLength(1)
-    expect(comments[0]!.body).not.toMatch(/partial review|does not clear/i)
+    expect(comments[0]!.body).not.toMatch(/it is missing|not checked/i)
   })
 
   it('keeps an earlier blocker when the next review could not read the file with the problem', async () => {
@@ -158,7 +237,7 @@ describe('review --pr --post', () => {
       const { code, errOut, comments } = await post()
       expect(comments).toHaveLength(1)
       expect(comments[0]!.body).toContain('Left out: `src/upload.ts`')
-      expect(comments[0]!.body).toContain('This review does not clear it.')
+      expect(comments[0]!.body).toContain('This still blocks the merge. Not checked on this commit: The limit counts bytes')
       expect(readFinishedReview(comments[0]!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes') }] })
       expect(errOut).toContain('An earlier review blocked this pull request. This review does not clear it.')
       expect(code).toBe(1)
@@ -168,20 +247,21 @@ describe('review --pr --post', () => {
   it.each([
     ['half', 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/upload.ts`.'],
     // Codex and a stand-in like this one do not show what they read.
-    [undefined, 'Large change: we could not confirm that the reviewer read all of it.\n'],
+    [undefined, 'Large change: we could not confirm that the reviewer read all of it. '],
   ] as const)('never calls a large change Ready when we saw %s of the reading', async (reads, reason) => {
     await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
     const { out, comments } = await post([], reads ? { reads } : {})
-    expect(out).toContain(reason)
+    expect(onOneLine(out)).toContain(reason.replaceAll('`', ''))
     expect(comments[0]!.body).toContain(reason)
-    expect(comments[0]!.body).not.toContain('**Ready**')
+    expect(comments[0]!.body).toContain('🟡 **Please read this large change yourself. No problems found, but some of it may not have been read.**')
+    expect(readFinishedReview(comments[0]!.body)?.result).toBe('review')
   })
 
   it('needs the same proof from the security check of a large change', async () => {
     await change({ 'src/auth/upload.ts': '// filler\n'.repeat(20_000) })
-    const { errOut, runs } = await post([], { args: ['--pr', '7', '--preset', 'strict'], reads: 'whole', securityReads: 'half' })
+    const { out, runs } = await post([], { args: ['--pr', '7', '--preset', 'strict'], reads: 'whole', securityReads: 'half' })
     expect(runs).toBe(2)
-    expect(errOut).toContain('Large change: we could not confirm that the security check read all of it. Not read in full: `src/auth/upload.ts`, `src/upload.ts`.')
+    expect(onOneLine(out)).toContain('Large change: we could not confirm that the security check read all of it. Not read in full: src/auth/upload.ts, src/upload.ts.')
   })
 
   it('says that the security check did not run on a change that it advises to close', async () => {
@@ -201,18 +281,17 @@ describe('review --pr --post', () => {
       content: Buffer.from('classifierMode: enforce\n').toString('base64'),
     }
     await change({ '.github/workflows/ci.yml': 'on: push\n' })
-    const { out, errOut, comments } = await post()
-    expect(out).toContain('is a protected path')
-    for (const text of [out + errOut, comments[0]!.body])
-      expect(text).toContain('Classifier enforce mode requires')
+    const { out, comments } = await post()
+    for (const text of [onOneLine(out), comments[0]!.body])
+      expect(text).toContain('The reviewer left out an answer that this repository requires.')
   })
 
   it('can call a large change Ready when we saw that the reviewer read every line', async () => {
     await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
     const { out, errOut, comments } = await post([], { reads: 'whole' })
     for (const text of [out, errOut, comments[0]!.body])
-      expect(text).not.toMatch(/part reviewed|partial|left out|not read/i)
-    expect(comments[0]!.body).toContain('**Ready**')
+      expect(text).not.toMatch(/part reviewed|partial|left out|not read|large change/i)
+    expect(readFinishedReview(comments[0]!.body)?.result).toBe('ready')
   })
 
   it.each<[string, Record<string, string>, ReviewFindingProposal[]]>([
@@ -221,10 +300,10 @@ describe('review --pr --post', () => {
     ['it found a problem', {}, [BUG]],
   ])('says what it did not read, and why, when %s', async (_name, files, findings) => {
     await change({ ...files, 'src/upload.ts': '// filler\n'.repeat(60_000), 'docs/dev-cert.pem': 'made up\n' })
-    const { out, errOut, comments } = await post(findings)
-    for (const text of [out + errOut, comments[0]!.body]) {
-      expect(text).toContain('The change is over 512 KB. Left out: `src/upload.ts`.')
-      expect(text).toContain('Not read: `docs/dev-cert.pem` (may hold a secret).')
+    const { out, comments } = await post(findings)
+    for (const text of [onOneLine(out), comments[0]!.body.replaceAll('`', '')]) {
+      expect(text).toContain('The change is over 512 KB. Left out: src/upload.ts.')
+      expect(text).toContain('Not read: docs/dev-cert.pem (may hold a secret).')
     }
   })
 
@@ -236,17 +315,16 @@ describe('review --pr --post', () => {
     github.state.comments = (await post([BUG], { args })).comments
     const { code, runs, comments } = await post([], { args, failsAfter: 1 })
     expect(runs).toBe(2)
-    expect(comments[0]!.body).toContain('**Partial review.** The security review did not finish.')
-    expect(comments[0]!.body).toContain('This review does not clear it.')
+    expect(comments[0]!.body).toContain('A part of it is missing.**\n\nThe security review did not finish.')
+    expect(comments[0]!.body).toContain('This still blocks the merge. Not checked on this commit: ')
     expect(code).toBe(1)
   })
 
   it('names binary files, also when a protected file needs a person', async () => {
     await change({ '.github/workflows/ci.yml': 'on: push\n', 'logo.png': '\0\u0001\0' })
-    const { out, errOut, comments } = await post()
-    expect(out).toContain('is a protected path')
-    for (const text of [errOut, comments[0]!.body])
-      expect(text).toContain('Not read: binary files.')
+    const { out, comments } = await post()
+    for (const text of [onOneLine(out), comments[0]!.body.replaceAll('`', '')])
+      expect(text).toContain('Not read: logo.png.')
   })
 
   it('says at once that it reads the pull request, but not in --json', async () => {
@@ -304,7 +382,7 @@ describe('review --pr --post', () => {
       },
     })
     expect(result.comments).toEqual([])
-    expect(result.out).toContain('Checked the upload limit.')
+    expect(result.out).toContain('No problems found.')
     expect(result.errOut).toContain('no longer open')
     expect(result.errOut).not.toContain('npx pulldemon')
     expect(result.code).toBe(1)
@@ -353,7 +431,8 @@ describe('review --pr --post', () => {
       const result = await post(findings, { during: moveBase, ...(worth === undefined ? {} : { worth }) })
       expect(result.comments).toHaveLength(1)
       const { body } = result.comments[0]!
-      expect(body).not.toContain('🟢 **Ready**')
+      expect(readReviewResult(body)).toBeDefined()
+      expect(readReviewResult(body)?.result).not.toBe('ready')
       expect(body.split('base commit moved')).toHaveLength(2)
       expect(`${result.out}${result.errOut}`).toContain('base commit moved')
       expect(result.code).toBe(code)
@@ -371,7 +450,8 @@ describe('review --pr --post', () => {
         await github.save()
       },
     })
-    expect(result.comments[0]!.body).not.toContain('🟢 **Ready**')
+    expect(readReviewResult(result.comments[0]!.body)).toBeDefined()
+    expect(readReviewResult(result.comments[0]!.body)?.result).not.toBe('ready')
     expect(result.comments[0]!.body).toContain('Could not check')
   })
 
@@ -466,7 +546,7 @@ describe('review --post beside the Action, with one account', () => {
     await github.save()
     const clean = (await post()).comments
     const comments = order === 'after' ? clean : [...clean, actionComment()]
-    expect(clean.at(-1)!.body).not.toContain('Blocked')
+    expect(readReviewResult(clean.at(-1)!.body)?.result).toBe('ready')
 
     const labels = new Set(['pulld:blocked'])
     const head = { sha: github.headSha, repo: { full_name: 'acme/app' } }

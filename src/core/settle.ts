@@ -7,7 +7,11 @@ import { findingFingerprint, numberId } from '../review-format.ts'
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 
 /** A finding with the id from the first time we raised it. */
-export type OpenFinding = ReviewFindingProposal & { id: string } & Pick<StoredProblem, 'threads' | 'unsure'>
+export type OpenFinding = ReviewFindingProposal & Pick<StoredProblem, 'threads' | 'unsure'> & {
+  id: string
+  /** It stays open because the reviewer could not tell. */
+  unconfirmed?: boolean
+}
 
 export interface SettledReview {
   /** New findings first, then the older problems that nobody raised again. */
@@ -141,7 +145,7 @@ export function settleProblems(input: {
     }
     // Doubt keeps a blocking problem open. An optional note may rest.
     else if (answer === 'still there' || (answer !== undefined && isBlockingFinding(problem))) {
-      open.push(asFinding(problem, answer === 'gone' ? problem.line : line))
+      open.push({ ...asFinding(problem, answer === 'gone' ? problem.line : line), ...(answer === 'still there' ? {} : { unconfirmed: true }) })
     }
     else {
       closed.push({ ...problem, state: answer === undefined ? 'not checked' : 'not raised', ...(unknown.some(finding => isMoved(problem, finding)) ? { unsure: true } : {}) })

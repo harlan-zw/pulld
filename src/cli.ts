@@ -610,6 +610,12 @@ export async function watchJobStream(options: {
   })
 }
 
+/** Colour and width only for a person at a real terminal. A log or a pipe gets plain text. */
+function terminalWindow(env: NodeJS.ProcessEnv): { color?: boolean, width?: number } {
+  const { isTTY, columns } = process.stdout
+  return isTTY ? { color: !env.NO_COLOR && env.TERM !== 'dumb', ...(columns ? { width: columns } : {}) } : {}
+}
+
 export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? process.env
   const cwd = deps.cwd ?? process.cwd()
@@ -1120,7 +1126,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         // The next step names the new files itself, so the result does not.
         stdout(`${formatLocalReviewTerminalOutput(result)}\n${formatNextStep(nextStep)}\n`)
       else
-        stdout(formatLocalReviewTerminalOutput(reviewRes.value))
+        stdout(formatLocalReviewTerminalOutput(reviewRes.value, terminalWindow(env)))
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // The result can already say how to update. One line about it is enough.

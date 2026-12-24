@@ -172,7 +172,7 @@ describe('a long review', () => {
       return { code, turn, out: out.join('') }
     }
     const sentence = `The security review did not finish. ${cause}.`
-    expect(await show()).toMatchObject({ code: 1, turn: 2, out: expect.stringContaining(`Partial review. ${sentence}`) })
+    expect(await show()).toMatchObject({ code: 1, turn: 2, out: expect.stringMatching(`^Please run the review again\\. A part of it is missing\\.\n\n${sentence}`) })
     const { partial, renderedMarkdown } = JSON.parse((await show('--json')).out) as { partial: unknown, renderedMarkdown: string }
     expect(partial).toMatchObject({ reason: sentence })
     expect(renderedMarkdown).toContain(sentence)
@@ -186,7 +186,8 @@ describe('a long review', () => {
     const code = await runCli(['review', '--base', 'main'], { cwd, env, drivers: [driver], stdout: text => out.push(text), stderr: text => errors.push(text), platform: 'linux', probeSandbox: () => true })
     expect(code).toBe(1)
     expect(limits).toHaveLength(1)
-    expect(out.join('')).toContain(`Partial review. ${TIME_RAN_OUT}`)
+    expect(out.join('')).toMatch(/^Please run the review again\. A part of it is missing\.\n/)
+    expect(out.join('').replaceAll(/\s+/g, ' ')).toContain(TIME_RAN_OUT)
     expect(out.join('')).toContain('The session never ends')
     expect(errors.join('')).toContain('Reviewing 1 changed file with Claude Code.')
   })
@@ -202,23 +203,23 @@ describe('a long review', () => {
     }
     const { code, out } = await show({})
     expect(code).toBe(1)
-    expect(out).toContain(`${reason}\nTo update Pulldemon, run: npm install -g pulldemon@latest\n\nI read every file.`)
+    expect(out.replace(/(?<=Code)\n/, ' ')).toContain(`${reason}\nTo update Pulldemon, run:\n  npm install -g pulldemon@latest\n\nThe reviewer wrote: I read every file.`)
     // npx keeps no installed program, so there is nothing to update. The line must not start a new review either.
-    expect((await show({ npm_command: 'exec' })).out).toContain(`${reason}\nTo use the newest Pulldemon, write npx pulldemon@latest in place of npx pulldemon.\n\nI read every file.`)
+    expect((await show({ npm_command: 'exec' })).out).toContain('2.1.357.\nTo use the newest Pulldemon, write npx pulldemon@latest in place of npx\npulldemon.\n\nThe reviewer wrote: I read every file.')
     expect(out).toContain('The session never ends')
     expect(out).not.toMatch(/Partial review|This review is partial|Ready/)
     const result = JSON.parse((await show({}, '--json')).out) as { renderedMarkdown: string }
     expect(result).toMatchObject({ verdict: 'review', partial: { reason }, updateHint: 'To update Pulldemon, run: npm install -g pulldemon@latest' })
-    expect(result.renderedMarkdown).toContain(`**${UNCONFIRMED}** This was Claude Code 2.1.357.`)
-    expect(result.renderedMarkdown).not.toContain('Partial review')
+    expect(result.renderedMarkdown).toContain(`${reason}\n`)
+    expect(result.renderedMarkdown).not.toMatch(/run the review again|update Pulldemon/i)
   })
 
   it('says one thing in the comment when Claude left small problems out', async () => {
     const out: string[] = []
     await runCli(['review', '--base', 'main', '--json'], { ...await checkout(), drivers: [reviewer({ ...answer, body: LEFT_OUT_SENTENCE }).driver], stdout: text => out.push(text), stderr: () => {}, platform: 'linux', probeSandbox: () => true })
     const { renderedMarkdown } = JSON.parse(out.join('')) as { renderedMarkdown: string }
-    expect(renderedMarkdown).toMatch(/No important issues found(?: in \S+)?\. Claude left out smaller ones\./)
-    expect(renderedMarkdown).not.toMatch(/No (?:blocking )?issues found|No important problems/)
+    expect(renderedMarkdown).toMatch(/No important problems found\.\*\*[\s\S]*Claude left out smaller ones\./)
+    expect(renderedMarkdown.match(/problems found|smaller ones/g)).toHaveLength(2)
   })
 
   it('says how far it got when it found nothing in time', async () => {
