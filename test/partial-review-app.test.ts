@@ -91,3 +91,21 @@ it('closes the thread after a check, and not on silence', async () => {
   expect(await publish([gone])).toMatchObject({ threadClosed: true, check: { conclusion: 'success' } })
   expect(await publish([review([slow])])).toMatchObject({ threadClosed: false, check: { conclusion: 'neutral' } })
 })
+
+it.each([
+  ['the answer says so', { ...review(), priorChecks: [{ id: findingFingerprint(auth), answer: 'still there' as const }] }],
+  ['it comes back with a lower rating', review([{ ...auth, severity: 'low', confidence: 30 }])],
+])('gives the check and the label the result of the comment when an earlier blocker stands: %s', async (_, proposal) => {
+  const seen = await publish([proposal, { type: 'enable_auto_merge', prNumber: 12 }])
+  expect(readReviewResult(seen.comment)?.result).toBe('blocked')
+  expect(seen).toMatchObject({ labels: ['pulld:blocked'], merged: false, check: { conclusion: 'action_required', output: { title: '🟠 Blocking findings require fixes' } } })
+})
+
+it('believes the most careful of two reviews about an earlier problem', async () => {
+  const says = (answer: 'gone' | 'still there') => ({ ...review(), priorChecks: [{ id: findingFingerprint(auth), answer }] })
+  for (const proposals of [[says('gone'), says('still there')], [says('still there'), says('gone')]]) {
+    const seen = await publish(proposals)
+    expect(readReviewResult(seen.comment)?.result).toBe('blocked')
+    expect(seen).toMatchObject({ threadClosed: false, labels: ['pulld:blocked'] })
+  }
+})

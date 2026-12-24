@@ -2855,7 +2855,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           autoMergeGraphqlCalled = true
           return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_66' } } } }), { status: 200 })
         }
-        graphqlVariables = bodyObj.variables
+        // The rule files, not the review threads.
+        if (bodyObj.variables?.e7)
+          graphqlVariables = bodyObj.variables
         return new Response(JSON.stringify({
           data: {
             repository: {
@@ -8311,7 +8313,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       }
       if (method === 'GET' && url.pathname.endsWith('/issues/173/comments')) {
         pr173ReviewGetCalls += 1
-        if (pr173ReviewGetCalls === 1) {
+        // The first read asks for earlier problems, before the job starts. The second one belongs to the publication.
+        if (pr173ReviewGetCalls === 2) {
           markFirstPublishEntered()
           await firstPublishGate
         }

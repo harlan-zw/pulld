@@ -5,7 +5,7 @@ import type {
   AdvisoryRequiredContextsRead,
   ClassifiedWebhookEvent,
 } from '../../src/advisory/index.ts'
-import type { ReviewResult } from '../../src/core/result.ts'
+import type { ReviewResult, StoredProblem } from '../../src/core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
 import type { OutsideAuthors } from '../../src/outside-authors.ts'
@@ -23,6 +23,7 @@ import {
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
 import { blocksMerge } from '../../src/core/result.ts'
+import { EARLIER_PROBLEMS_PROMPT, openProblems, priorFindingContext } from '../../src/core/settle.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
@@ -34,7 +35,7 @@ import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '.
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
-import { readRenames } from '../../src/publisher/earlier.ts'
+import { readEarlierComment, readRenames, readReviewThreads, recallProblems } from '../../src/publisher/earlier.ts'
 import {
   publishComment,
   publishCreateIssue,
@@ -56,6 +57,8 @@ import {
   extractReviewedBaseSha,
   extractReviewedSha,
   formatOverviewMarker,
+  problemId,
+  readFinishedReview,
   readReviewResult,
 } from '../../src/review-format.ts'
 import { scrubProposal } from '../../src/scrubber.ts'
@@ -367,6 +370,34 @@ function sanitizeIdFragment(raw: string): string {
   return cleaned.slice(0, 48) || crypto.randomUUID().replaceAll('-', '').slice(0, 16)
 }
 
+async function appTrust(appAuth: GitHubAppAuth, signal?: AbortSignal): Promise<TrustedStateAuthorOptions> {
+  const identity = await appAuth.identity(signal)
+  const slug = identity._tag === 'Ok' ? identity.value.slug.trim() : ''
+  return { ...(slug ? { actorLogin: slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]` } : {}), appId: appAuth.appId }
+}
+
+/** The open problems of earlier reviews. Without the comment, the review still runs, and the result says what nobody checked. */
+async function readEarlierProblems({ github, repoPath, owner, name, prNumber, appAuth, renames }: {
+  github: GitHubRestHelper
+  repoPath: string
+  owner: string
+  name: string
+  prNumber: number
+  appAuth: GitHubAppAuth
+  renames: ReadonlyMap<string, string>
+}): Promise<{ problems: StoredProblem[], dismissed: string[] }> {
+  const trustOptions = await appTrust(appAuth)
+  const earlier = await readEarlierComment(github, repoPath, prNumber, trustOptions)
+  if (!earlier)
+    return { problems: [], dismissed: [] }
+  const threads = await readReviewThreads(async (query, variables) => {
+    const read = await github.request('review', '/graphql', { method: 'POST', body: { query, variables } })
+    return read._tag === 'Ok' ? unwrapGraphqlResponse(read.value.data) : read
+  }, { owner, name, number: prNumber })
+  const { problems } = recallProblems({ review: readFinishedReview(earlier.body ?? ''), threads, trustOptions, renames })
+  return { problems: openProblems(problems, earlier.dismissed), dismissed: [...earlier.dismissed] }
+}
+
 function buildReviewPrompt(options: {
   repo: string
   prNumber: number
@@ -375,6 +406,7 @@ function buildReviewPrompt(options: {
   isFork: boolean
   fullReview: boolean
   overlayFiles: Record<string, string>
+  hasEarlierProblems: boolean
 }): string {
   const ruleNames = Object.keys(options.overlayFiles)
   return [
@@ -382,6 +414,7 @@ function buildReviewPrompt(options: {
     options.isFork ? 'This is an external fork pull request. Trust tier is untrusted; only post_review or comment outputs are permitted.' : '',
     options.fullReview ? 'Run a full review against repository rules and diff context.' : 'Review incremental changes since the previous push.',
     ruleNames.length > 0 ? `Trusted default-branch overlay files loaded: ${ruleNames.join(', ')}.` : '',
+    options.hasEarlierProblems ? EARLIER_PROBLEMS_PROMPT : '',
   ].filter(Boolean).join('\n')
 }
 
@@ -1494,7 +1527,10 @@ export async function preparePlane1WebhookJob(options: {
       : verifiedPr.allowedOutputs
     const allowedOutputs = clampAllowedOutputsForTrustTier(baseAllowed, verifiedPr.trustTier)
 
+    const earlier = await readEarlierProblems({ github, repoPath, owner: options.event.owner, name: options.event.name, prNumber: options.event.prNumber, appAuth: options.appAuth, renames: readRenames(compare.files, compare.diff) })
     const prContext: JsonObject = {
+      ...(earlier.dismissed.length > 0 ? { closedFindings: earlier.dismissed } : {}),
+      ...(earlier.problems.length > 0 ? { priorFindings: earlier.problems.map(priorFindingContext) } : {}),
       eventName: 'pull_request',
       prNumber: options.event.prNumber,
       baseRef: verifiedPr.baseRef,
@@ -1524,6 +1560,7 @@ export async function preparePlane1WebhookJob(options: {
         isFork: verifiedPr.isFork,
         fullReview: options.event.fullReview,
         overlayFiles,
+        hasEarlierProblems: earlier.problems.length > 0,
       }),
       snapshotUrl,
       backend: 'auto',
@@ -1943,8 +1980,11 @@ function combineReviewProposals(proposals: readonly PostReviewProposal[]): PostR
       : 'COMMENT'
 
   const base = proposals[0]!
+  // Every review can answer about an earlier problem. The most careful answer wins later.
+  const answered = proposals.filter(proposal => proposal.priorChecks !== undefined)
   return {
     ...base,
+    ...(answered.length > 0 ? { priorChecks: answered.flatMap(proposal => proposal.priorChecks!) } : {}),
     event,
     body: bodyParts.join('\n\n') || base.body,
     comments: combinedComments,
@@ -2216,18 +2256,7 @@ export async function publishWebhookJobOutputs(options: {
   }
 
   let cachedTrustOptions: TrustedStateAuthorOptions | undefined
-  const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => {
-    if (cachedTrustOptions)
-      return cachedTrustOptions
-    const identityRes = await options.appAuth.identity(signal)
-    const slug = identityRes._tag === 'Ok' ? identityRes.value.slug.trim() : ''
-    const actorLogin = slug ? (slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]`) : undefined
-    cachedTrustOptions = {
-      ...(actorLogin ? { actorLogin } : {}),
-      appId: options.appAuth.appId,
-    }
-    return cachedTrustOptions
-  }
+  const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => cachedTrustOptions ??= await appTrust(options.appAuth, signal)
 
   const githubGraphql = async (
     access: GitHubAccess,
@@ -2489,7 +2518,12 @@ export async function publishWebhookJobOutputs(options: {
     // Combine ALL valid `post_review` proposals into ONE canonical review before publishing so
     // a later clean proposal can never clear or overwrite an earlier blocking review.
     if (validReviewProposals.length > 0) {
-      const combinedReview = combineReviewProposals(validReviewProposals)
+      const dismissed = options.record.prNumber === undefined ? undefined : (await readEarlierComment(github, repoPath, options.record.prNumber, await resolveTrustOptions()))?.dismissed
+      if (dismissed?.size)
+        publisherOptions.dismissedFingerprints = dismissed
+      const combinedReview = combineReviewProposals(validReviewProposals.map(review => dismissed?.size && review.findings
+        ? { ...review, findings: review.findings.filter(finding => !dismissed.has(problemId(finding))) }
+        : review))
       let effectiveCiChecked = preCiChecked
       let effectiveCiStatus = preCiStatus
 
@@ -2574,7 +2608,11 @@ export async function publishWebhookJobOutputs(options: {
           if (res._tag === 'Ok') {
             published.push(res.value)
             publishedPostReview = true
-            uncheckedBlocker = res.value.type === 'post_review' && res.value.uncheckedBlocker === true
+            if (res.value.type === 'post_review') {
+              uncheckedBlocker = res.value.uncheckedBlocker === true
+              // The comment can keep a blocker that this review did not raise. Nothing below may say less than the comment.
+              hasBlockingFindings ||= (res.value.blockingCount ?? 0) > 0
+            }
           }
           else {
             writeFailure ??= res.error
@@ -2942,12 +2980,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     fetch: fetchFn,
   })
 
-  const identityRes = await options.appAuth.identity()
-  const appSlug = identityRes._tag === 'Ok' ? identityRes.value.slug.trim() : ''
-  const trustOptions: TrustedStateAuthorOptions = {
-    ...(appSlug ? { actorLogin: appSlug.toLowerCase().endsWith('[bot]') ? appSlug : `${appSlug}[bot]` } : {}),
-    appId: options.appAuth.appId,
-  }
+  const trustOptions = await appTrust(options.appAuth)
 
   const updatedPrs: Array<{ prNumber: number, label: PulldStatusLabel }> = []
 
