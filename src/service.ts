@@ -749,7 +749,6 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     `Environment=${quoteSystemdEnvAssignment('PATH', pathEnvRes.value)}`,
     `ExecStart=${execStartLine}`,
     'KillSignal=SIGTERM',
-    'KillMode=mixed',
     `TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`,
     'Restart=always',
     'RestartSec=5',
