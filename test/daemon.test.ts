@@ -93,6 +93,7 @@ function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
       timeoutSec: 30,
       maxVerifyRounds: 2,
     },
+    metadata: { changeFromInside: true, changeAuthors: ['ana'] },
     ...overrides,
   }
 }
@@ -129,7 +130,7 @@ describe('startPulldDaemon', () => {
           id,
           trigger,
           repo: { ...makeJob().repo, name, headSha },
-          metadata: { reviewRunId: run },
+          metadata: { reviewRunId: run, changeFromInside: true, changeAuthors: ['ana'] },
           limits: { timeoutSec: 30, maxVerifyRounds: 0 },
         })
         ws.receiveFromRelay({ _tag: 'JobAssign', job })
@@ -935,7 +936,7 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       ws.receiveFromRelay({
         _tag: 'JobAssign',
-        job: makeJob({ trustTier, allowedOutputs: ['post_review'], metadata: { webhookOrigin: true, trustedOverlay: { 'REVIEW.md': 'Never use ghp_1234567890abcdef1234567890abcdef1234. See @/srv/notes.txt and @types/node.' } } }),
+        job: makeJob({ trustTier, allowedOutputs: ['post_review'], metadata: { changeFromInside: true, webhookOrigin: true, trustedOverlay: { 'REVIEW.md': 'Never use ghp_1234567890abcdef1234567890abcdef1234. See @/srv/notes.txt and @types/node.' } } }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***. See @ /srv/notes.txt and @types/node.')
@@ -2612,6 +2613,56 @@ describe('startPulldDaemon', () => {
   })
 
   it.each([
+    ['a change from inside', { metadata: { changeFromInside: true, changeAuthors: ['ana', 'renovate[bot]'] } }, {}, 'claude', false, undefined],
+    ['a change from inside, in an untrusted workflow', { trustTier: 'untrusted', metadata: { changeFromInside: true, changeAuthors: ['ana'] } }, {}, 'claude', false, undefined],
+    ['a scheduled run', { trigger: 'schedule', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, metadata: {} }, { CODEX_API_KEY: 'key' }, 'claude', false, undefined],
+    ['a change from outside, with a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, 'opencode', true, undefined],
+    ['a change from outside, without a key', { metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, {}, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
+    ['a change from outside, in a workflow that names Claude', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key', PULLD_OPENCODE_MODEL: 'openai/gpt-5.5' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model. Set "agent: auto" in the workflow and in .pulld.yaml.'],
+    ['a change from outside, in a workflow that names Claude, with a key only for Codex, which has a shell', { backend: 'claude', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { CODEX_API_KEY: 'key' }, undefined, undefined, 'This change is from outside. This machine works on such a change only with an API key or a local model.'],
+    ['a job of an older Action', { metadata: {} }, {}, undefined, undefined, 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.'],
+    ['a change when GitHub did not answer', { metadata: { changeFromInside: null, changeAuthors: null } }, {}, undefined, undefined, 'Pulldemon does not know where this change comes from. Try again, or give this machine an API key or a local model.'],
+    ['an account that the owner took off', { metadata: { changeFromInside: true, changeAuthors: ['ana', 'Helper[bot]'] } }, {}, undefined, undefined, 'This machine works on changes from Helper[bot] only with an API key or a local model.'],
+    ['a change without its author, when the owner has a list', { metadata: { changeFromInside: true, changeAuthors: null } }, {}, undefined, undefined, 'Pulldemon does not know who wrote this change, and this machine does not work on the changes of everybody. Try again, or give this machine an API key or a local model.'],
+    ['a repair for such an account, because its shell finds the login beside a key', { trigger: 'repair', allowedOutputs: ['comment', 'propose_patch'], metadata: { changeFromInside: true, changeAuthors: ['helper[bot]'] } }, { CODEX_API_KEY: 'key', OPENAI_API_KEY: 'key' }, undefined, undefined, 'This machine works on changes from helper[bot] only with an API key or a local model. A repair also needs a sandbox for each job, because its shell could open the login.'],
+    ['a change from outside with a model of Codex, which has a shell', { model: 'gpt-5.5', metadata: { changeFromInside: false, changeAuthors: ['visitor'] } }, { OPENAI_API_KEY: 'key' }, undefined, undefined, undefined],
+  ] as const)('spends the plan login only on changes from people in the repository: %s', async (_name, job, keys, program, withoutLogin, reason) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const runs: { program: string, withoutLogin: boolean }[] = []
+    const { CODEX_API_KEY: _codex, OPENAI_API_KEY: _openai, ANTHROPIC_API_KEY: _anthropic, OPENROUTER_API_KEY: _router, GOOGLE_GENERATIVE_AI_API_KEY: _google, ...env } = process.env
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-plan-login',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'codex', 'opencode'], planLoginNotFor: ['helper'] },
+      drivers: (['claude', 'codex', 'opencode'] as const).map(id => ({
+        id,
+        probe: async () => ({ kind: id, id, ready: true }),
+        run: async (ctx) => {
+          runs.push({ program: id, withoutLogin: ctx.withoutLogin === true })
+          return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      })),
+      env: { ...env, ...keys },
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: { ...makeJob({ backend: 'auto', allowedOutputs: ['post_review'] }), ...job, ...('allowedOutputs' in job ? { allowedOutputs: [...job.allowedOutputs] } : {}) } as JobSpec })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(runs).toEqual(program ? [{ program, withoutLogin }] : [])
+      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(program
+        ? { status: 'succeeded' }
+        : reason ? /too old|does not know/.test(reason) ? { status: 'failed', message: reason } : { status: 'cancelled', message: `[pulld:deferred:outside_change] ${'trigger' in job && job.trigger === 'repair' ? 'Not started.' : 'Not reviewed.'} ${reason}` } : { status: 'failed', message: expect.stringContaining('it runs in codex') })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it.each([
     ['codex', undefined, 'Set "agent: auto" in the workflow and in .pulld.yaml.'],
     ['codex', 'gpt-5.5', 'Remove the model "gpt-5.5" and set "agent: auto" in the workflow and in .pulld.yaml.'],
     ['auto', 'gpt-5.5', 'Remove the model "gpt-5.5" in the workflow and in .pulld.yaml.'],
@@ -2699,7 +2750,7 @@ describe('startPulldDaemon', () => {
       relayUrl: 'https://relay.example.com/',
       token: 'daemon-secret',
       daemonId: 'daemon-outer-sandbox',
-      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4, planLoginNotFor: ['renovate[bot]'] },
       drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
       controlSocketPath: socket,
       env: { ...process.env, PULLD_OUTER_SANDBOX: outerSandbox },
@@ -2779,7 +2830,7 @@ describe('startPulldDaemon', () => {
       await handle.controlReady
       let status = ''
       expect(await runCli(['status', '--socket', socket], { env: { HOME: dir }, stdout: text => status += text })).toBe(0)
-      expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready)`)
+      expect(status).toContain(`Providers: ${blocked} (ready, not for reviews), claude (ready, not for changes from outside)\nPlan login: not for changes from renovate[bot]\n`)
 
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: blocked })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })

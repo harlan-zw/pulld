@@ -22,7 +22,7 @@ const BLOCK_REASON: Record<LimitBlock, string> = {
   unread_history: 'Could not read the earlier review, so the check stays red.',
   unread_policy: 'Could not read the review policy of this repository, so the check stays red.',
   policy: 'This repository requires a finished review (`classifierMode: enforce`), so the check stays red.',
-  auto_merge: 'Could not confirm that auto-merge is off. Turn it off before you merge.',
+  auto_merge: 'Could not confirm that auto-merge is off. Turn it off.',
 }
 
 export interface PlanLimit {
@@ -35,15 +35,22 @@ export interface PlanLimit {
 }
 
 /** Status readers use the first line of the comment, so the result name stays there. */
-export function describePlanLimit(options: { result: string, retryAt?: string | undefined, block?: LimitBlock | undefined, now?: number }): PlanLimit {
+export function describePlanLimit(options: {
+  result: string
+  retryAt?: string | undefined
+  block?: LimitBlock | undefined
+  now?: number
+  /** Another reason than a limit, with its own next step. */
+  cause?: string
+}): PlanLimit {
   const { block } = options
   const reset = formatResetTime(options.retryAt, options.now)
-  const cause = 'The agent provider reached its usage limit.'
+  const cause = options.cause ?? 'The agent provider reached its usage limit.'
   const facts = [
     ...(reset ? [`The limit resets on ${reset}.`] : []),
-    block ? BLOCK_REASON[block] : 'This limit does not block your merge.',
+    block ? BLOCK_REASON[block] : `This ${options.cause ? 'check' : 'limit'} does not block your merge.`,
   ].join(' ')
-  const next = `${facts} Request a new review after the ${reset ? 'reset' : 'limit resets'}.`
+  const next = options.cause ? `${facts}${block === 'auto_merge' ? ' Then run the review again.' : ''}` : `${facts} Request a new review after the ${reset ? 'reset' : 'limit resets'}.`
   return {
     block,
     comment: `${block ? '🔴' : '⚪'} **${options.result}** · ${cause}\n\n${next}`,

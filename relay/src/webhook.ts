@@ -5,6 +5,7 @@ import type {
   AdvisoryRequiredContextsRead,
   ClassifiedWebhookEvent,
 } from '../../src/advisory/index.ts'
+import type { ChangeOrigin } from '../../src/change-origin.ts'
 import type { ReviewResult } from '../../src/core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
@@ -47,7 +48,7 @@ import {
   publishReplyReviewComment,
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
-import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
+import { formatIdempotencyMarker, isReviewAuthor, MAX_STATE_ISSUE_PAGES } from '../../src/publisher/types.ts'
 import { loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import { reviewContext } from '../../src/review-context.ts'
 import {
@@ -751,6 +752,25 @@ async function isMaintainerActor(
   return MAINTAINER_PERMISSIONS.has(permission)
 }
 
+/** Tells the daemon where the work comes from, with the rule that `readChangeOrigin` has for the Action. */
+async function describeOrigin(
+  event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>,
+  /** Leave out when GitHub did not say it. */
+  pullRequest: { isFork: boolean, author?: string } | undefined,
+  repository: { repoPath: string, github: GitHubRestHelper },
+): Promise<ChangeOrigin> {
+  // For a pull request, the branch says enough. A label comes from a maintainer, so it counts as an order from inside.
+  const asker = event._tag === 'ReviewPr' || (event._tag === 'TriageIssue' && event.action === 'labeled')
+    ? undefined
+    : event._tag === 'TriageIssue' ? { ...event.authored } : { user: { login: event.actor }, author_association: event.authorAssociation }
+  const asked = asker ? await isInsideAuthor(asker, { owner: event.owner, ...repository }) : ok(true)
+  const authors = [pullRequest?.author, event.actor, 'authored' in event ? event.authored?.user?.login : undefined]
+  return {
+    changeFromInside: pullRequest?.isFork || (asked._tag === 'Ok' && !asked.value) ? false : pullRequest && asked._tag === 'Ok' ? true : null,
+    changeAuthors: [...new Set(authors.filter(login => typeof login === 'string'))],
+  }
+}
+
 interface VerifiedPullRequestMetadata {
   baseSha: string
   baseRef: string
@@ -758,6 +778,8 @@ interface VerifiedPullRequestMetadata {
   headRepoFullName?: string
   expectedChangedFiles?: number
   isFork: boolean
+  /** Who opened the pull request. */
+  author?: string
   trustTier: 'trusted' | 'untrusted'
   allowedOutputs: SafeOutputType[]
   hasReadyLabel?: boolean
@@ -1053,6 +1075,7 @@ async function resolveVerifiedPullRequest(options: {
     ...(headRepoFullName !== undefined ? { headRepoFullName } : {}),
     ...(expectedChangedFiles !== undefined ? { expectedChangedFiles } : {}),
     isFork: forkDecision.isFork,
+    ...(typeof githubObject(prObj?.user)?.login === 'string' ? { author: String(githubObject(prObj?.user)?.login) } : {}),
     trustTier: forkDecision.trustTier,
     allowedOutputs: forkDecision.allowedOutputs,
     ...(hasReadyLabel ? { hasReadyLabel: true } : {}),
@@ -1540,6 +1563,7 @@ export async function preparePlane1WebhookJob(options: {
         ...(compare.diff !== undefined ? { prDiff: compare.diff } : {}),
         ...(checkRunId !== undefined ? { checkRunId } : {}),
         ...(verifiedPr.isFork ? { isFork: true } : {}),
+        ...await describeOrigin(options.event, verifiedPr, { repoPath, github }),
       },
     }
 
@@ -1606,6 +1630,7 @@ export async function preparePlane1WebhookJob(options: {
         deliveryId: options.deliveryId,
         stripTopLevelDir: true,
         trustedOverlay: overlayJson,
+        ...await describeOrigin(options.event, { isFork: false }, { repoPath, github }),
       },
     }
     return ok({ spec, allowedOutputs, isFork: false })
@@ -1674,6 +1699,7 @@ export async function preparePlane1WebhookJob(options: {
         trustedOverlay: overlayJson,
         commentId: options.event.commentId,
         ...(isFork ? { isFork: true } : {}),
+        ...await describeOrigin(options.event, prRes._tag === 'Ok' ? prRes.value : undefined, { repoPath, github }),
       },
     }
     return ok({ spec, allowedOutputs, isFork })
@@ -1685,6 +1711,7 @@ export async function preparePlane1WebhookJob(options: {
   let baseRef = 'main'
   let baseSha: string | undefined
   let isFork = false
+  let author: string | undefined
   let trustTier: 'trusted' | 'untrusted' = 'untrusted'
   let lazySnapshot: LazySnapshotRegistration | undefined
   let checkRunId: number | undefined
@@ -1710,6 +1737,7 @@ export async function preparePlane1WebhookJob(options: {
     baseRef = verifiedPr.baseRef
     baseSha = verifiedPr.baseSha
     isFork = verifiedPr.isFork
+    author = verifiedPr.author
     // Only maintainers on same-repo PRs receive trusted execution.
     trustTier = maintainer && !isFork ? 'trusted' : 'untrusted'
 
@@ -1820,6 +1848,7 @@ export async function preparePlane1WebhookJob(options: {
       ...(prDiff !== undefined ? { prDiff } : {}),
       ...(checkRunId !== undefined ? { checkRunId } : {}),
       ...(isFork ? { isFork: true } : {}),
+      ...await describeOrigin(options.event, { isFork, ...(author ? { author } : {}) }, { repoPath, github }),
     },
   }
 
@@ -2023,6 +2052,42 @@ async function evaluateFreshPrRevisionAndCi(options: {
   }
 }
 
+/**
+ * GitHub can merge after a grey check. So the check of a change that nobody reviewed stays red after an earlier problem,
+ * and when auto-merge is on without a person behind it. That is the rule of the Action too.
+ */
+async function findWhyRed({ repoPath, prNumber, labels, mergesItself, github, trustOptions }: {
+  repoPath: string
+  prNumber: number
+  labels: PulldStatusLabel[] | undefined
+  mergesItself: boolean
+  github: GitHubRestHelper
+  trustOptions: TrustedStateAuthorOptions
+}): Promise<string | undefined> {
+  // The App sets no label on a fork, so there only its own comment knows the earlier result.
+  let earlier: ReviewResult | undefined
+  let isUnreadable = false
+  const marker = formatOverviewMarker(prNumber)
+  const read = await github.paginate('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
+    maxPages: MAX_STATE_ISSUE_PAGES,
+    requireArray: true,
+    onPage: (items) => {
+      const body = items.map(githubObject).find(item => typeof item?.body === 'string' && item.body.trimStart().startsWith(marker) && isReviewAuthor(item, trustOptions))?.body
+      earlier = typeof body === 'string' ? readReviewResult(body) : undefined
+      isUnreadable = body !== undefined && earlier === undefined
+      return body === undefined
+    },
+  })
+  const reviews = [earlier, earlier?.previous]
+  if (labels?.includes('pulld:blocked') || reviews.some(blocksMerge))
+    return 'An earlier review found a problem. This check stays red until a new review finishes.'
+  if (reviews.some(review => review?.partial))
+    return 'The last review was only partial. This check stays red until a new review finishes.'
+  if (labels === undefined || isUnreadable || !trustOptions.actorLogin || read._tag === 'Err' || read.value.truncated)
+    return 'GitHub did not say what an earlier review found, so this check stays red. Run the review again.'
+  return mergesItself ? 'Auto-merge is on, so this check stays red. Turn it off, then run the review again.' : undefined
+}
+
 export async function publishWebhookJobOutputs(options: {
   record: WebhookJobRecord
   proposals: readonly SafeOutputProposal[]
@@ -2074,6 +2139,7 @@ export async function publishWebhookJobOutputs(options: {
 
   // Stale-revision guard: verify the pull request still matches the reviewed head SHA, base ref, and base SHA.
   let existingPrStatusLabels: PulldStatusLabel[] | undefined
+  let livePrMergesItself = false
   let liveMergeCommitSha: string | undefined
   let liveRevisionVerified = true
   if (options.record.prNumber !== undefined && options.record.headSha) {
@@ -2141,6 +2207,8 @@ export async function publishWebhookJobOutputs(options: {
         liveRevisionVerified = false
       }
 
+      const autoMerge = githubObject(livePr?.auto_merge)
+      livePrMergesItself = autoMerge !== null && githubObject(autoMerge.enabled_by)?.type !== 'User'
       if (Array.isArray(livePr?.labels)) {
         existingPrStatusLabels = livePr.labels
           .map(githubObject)
@@ -2623,6 +2691,11 @@ export async function publishWebhookJobOutputs(options: {
   // Complete the review check run BEFORE re-checking required CI for auto-merge and PR labels so that
   // explicitly required `Pulld / Review` contexts reflect the completed check run.
   if (options.record.checkRunId !== undefined) {
+    // The daemon starts this message with a mark for programs. A person gets only the sentence.
+    const notReviewed = options.status === 'cancelled' ? /^\[pulld:deferred:outside_change\]([\s\S]+)$/.exec(options.message ?? '')?.[1]?.trim() : undefined
+    const keepsRed = notReviewed && options.record.prNumber !== undefined
+      ? await findWhyRed({ repoPath, prNumber: options.record.prNumber, labels: existingPrStatusLabels, mergesItself: livePrMergesItself, github, trustOptions: await resolveTrustOptions() })
+      : undefined
     const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
     const missingRequiredReview = !revisionMovedDuringPublish && options.status === 'succeeded' && (expectsReview || nestedVerdict) && !publishedPostReview
     let ciFailing = preCiChecked && preCiStatus === 'failing'
@@ -2633,7 +2706,7 @@ export async function publishWebhookJobOutputs(options: {
       || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
 
     let conclusion: 'cancelled' | 'failure' | 'action_required' | 'neutral' | 'success' = (options.status === 'cancelled' || revisionMovedDuringPublish)
-      ? 'cancelled'
+      ? notReviewed && !revisionMovedDuringPublish ? keepsRed ? 'action_required' : 'neutral' : 'cancelled'
       : (options.status === 'failed' || missingRequiredReview)
           ? 'failure'
           : (hasBlockingFindings || unreadParts.length > 0 || ciFailing || securityPassPending || !coverageAndRevisionVerified)
@@ -2679,7 +2752,7 @@ export async function publishWebhookJobOutputs(options: {
     const title = revisionMovedDuringPublish
       ? '⚪ Review superseded'
       : options.status === 'cancelled'
-        ? '⚪ Review cancelled'
+        ? notReviewed ? keepsRed ? '🟠 Not reviewed' : '⚪ Not reviewed' : '⚪ Review cancelled'
         : options.status === 'failed'
           ? '🔴 Review failed'
           : missingRequiredReview
@@ -2705,26 +2778,28 @@ export async function publishWebhookJobOutputs(options: {
                                     : '🟢 Review complete'
     const summary = revisionMovedDuringPublish
       ? `Pull request #${options.record.prNumber} changed before review finished. Stale review outputs were discarded.`
-      : missingRequiredReview
-        ? 'Review task finished without publishing a review comment. Re-run the review check.'
-        : unreadParts.length > 0
-          ? PARTIAL_ANSWER_REASON
-          : securityPassPending && securityDecision._tag === 'Run'
-            ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
-            : !compareComplete
-                ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
-                : !policyCoverageComplete
-                    ? 'Nested policy coverage was incomplete across touched directories. Ready and auto-merge are withheld.'
-                    : !liveRevisionVerified
-                        ? 'Could not verify the live pull request head and base revision. Ready and auto-merge are withheld.'
-                        : ciFailing
-                          ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
-                          : ciNotPassing
-                            ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
-                            : options.message
-                              || (published.length > 0
-                                ? `Published ${published.length} GitHub output(s).`
-                                : `Task finished with status ${options.status}.`)
+      : notReviewed
+        ? [notReviewed, keepsRed].filter(Boolean).join(' ')
+        : missingRequiredReview
+          ? 'Review task finished without publishing a review comment. Re-run the review check.'
+          : unreadParts.length > 0
+            ? PARTIAL_ANSWER_REASON
+            : securityPassPending && securityDecision._tag === 'Run'
+              ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
+              : !compareComplete
+                  ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
+                  : !policyCoverageComplete
+                      ? 'Nested policy coverage was incomplete across touched directories. Ready and auto-merge are withheld.'
+                      : !liveRevisionVerified
+                          ? 'Could not verify the live pull request head and base revision. Ready and auto-merge are withheld.'
+                          : ciFailing
+                            ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
+                            : ciNotPassing
+                              ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
+                              : options.message
+                                || (published.length > 0
+                                  ? `Published ${published.length} GitHub output(s).`
+                                  : `Task finished with status ${options.status}.`)
     const checkRes = await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,

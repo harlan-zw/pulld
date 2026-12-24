@@ -2,6 +2,7 @@ import type { ReadCommand } from './local-origin.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { ReviewedChange, ReviewMachine, TrustedPerson } from './trust.ts'
 import process from 'node:process'
+import { runsInCi } from './change-origin.ts'
 import { githubId, githubObject } from './github-auth.ts'
 import { findUnknownCommit } from './local-origin.ts'
 
@@ -69,10 +70,9 @@ export async function readTrustedPerson(
 }
 
 export function readReviewMachine(env: NodeJS.ProcessEnv, sandbox: ReviewMachine['sandbox'], platform: NodeJS.Platform, unattended = false): ReviewMachine {
-  const ci = env.CI?.trim().toLowerCase() ?? ''
   return {
     sandbox,
-    ci: !['', '0', 'false'].includes(ci) || env.GITHUB_ACTIONS === 'true',
+    ci: runsInCi(env),
     root: process.getuid?.() === 0,
     unattended,
     mac: platform === 'darwin',

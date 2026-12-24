@@ -1,4 +1,5 @@
 import type { UnknownCommit } from './local-origin.ts'
+import type { JobSpec } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import { isSafeInCommand, MAX_NEW_COMMITS } from './local-origin.ts'
 
@@ -13,6 +14,8 @@ import { isSafeInCommand, MAX_NEW_COMMITS } from './local-origin.ts'
  * | A teammate's                    | no         | if you turn it on | yes         |
  * | A bot's                         | no         | if you turn it on | yes         |
  * | A fork                          | never      | if you turn it on | yes         |
+ *
+ * The daemon works for a whole repository, so it has its own rule: `decideDaemonAccess`.
  *
  * The caller must keep one more promise that this file cannot see. An agent provider may use a login
  * only when the reviewer's own tools cannot read it, and a test proves that before each review.
@@ -179,4 +182,50 @@ export function decideProviderAccess({ change, person, machine }: {
       : { ...refuseFor(owner), setting: `To use an API key anyway, add "${owner.scope}" to allowKeyFor in ${person.profilePath}, for example allowKeyFor: [${owner.scope}].` },
     localModel: ALLOWED,
   }
+}
+
+type DaemonJob = Pick<JobSpec, 'trustTier' | 'metadata'> & Partial<Pick<JobSpec, 'repo' | 'trigger'>>
+
+const normalizeLogin = (login: string): string => login.trim().toLowerCase().replace(/\[bot\]$/, '')
+
+/** Nobody could say where a change comes from. A person can fix each of these, so the check is red, and not grey. */
+export const UNKNOWN_ORIGIN = {
+  oldAction: 'The Pulldemon Action in this repository is too old to say where this change comes from. Update it to get a review.',
+  noAnswer: 'Pulldemon does not know where this change comes from. Try again, or give this machine an API key or a local model.',
+  noAuthor: 'Pulldemon does not know who wrote this change, and this machine does not work on the changes of everybody. Try again, or give this machine an API key or a local model.',
+} as const
+
+/** Why the daemon may not spend the plan login of its owner on this job. Undefined when it may. */
+function refusePlanLogin({ trustTier, metadata, repo, trigger }: DaemonJob, notFor: readonly string[]): string | undefined {
+  const { changeFromInside, changeAuthors } = metadata ?? {}
+  if (changeFromInside === undefined) {
+    // Nobody else's text is in such a run. An older Action does not say where any other job comes from.
+    const isOwnRun = trustTier === 'trusted' && repo?.prNumber === undefined && repo?.issueNumber === undefined && trigger !== 'ci_failure'
+    return isOwnRun ? undefined : UNKNOWN_ORIGIN.oldAction
+  }
+  if (changeFromInside === null)
+    return UNKNOWN_ORIGIN.noAnswer
+  if (changeFromInside !== true)
+    return 'This change is from outside. This machine works on such a change only with an API key or a local model.'
+  if (notFor.length === 0)
+    return undefined
+  if (!Array.isArray(changeAuthors))
+    return UNKNOWN_ORIGIN.noAuthor
+  // A list without the "[bot]" of an app counts too, because the owner means that account.
+  const listed = new Set(notFor.map(normalizeLogin))
+  const author = changeAuthors.find(login => typeof login === 'string' && listed.has(normalizeLogin(login)))
+  return typeof author === 'string'
+    ? `This machine works on changes from ${author.replace(/[^\w[\]-]/g, '')} only with an API key or a local model.`
+    : undefined
+}
+
+/**
+ * Which credentials of its owner the daemon may spend on this job.
+ * `planLoginNotFor` comes from the profile on the machine. No repository can change it.
+ */
+export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [] }: { planLoginNotFor?: readonly string[] }): ProviderAccess {
+  const reason = refusePlanLogin(job, planLoginNotFor)
+  const planLogin = reason === undefined ? ALLOWED : refuse(reason)
+  // The ChatGPT login is a plan of the owner too.
+  return { planLogin, chatGptLogin: planLogin, apiKey: ALLOWED, localModel: ALLOWED }
 }

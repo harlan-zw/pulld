@@ -67,6 +67,8 @@ export interface DriverRunContext {
   userPrompt: string
   sandbox: DriverSandboxPaths
   toolBroker?: DriverToolBrokerConfig
+  /** True when this job may not spend a login of the owner. The agent program must then find none. */
+  withoutLogin?: boolean
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void

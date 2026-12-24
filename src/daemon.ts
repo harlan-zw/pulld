@@ -42,7 +42,8 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { keepLostText, mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
-import { createRefusals } from './job-refusal.ts'
+import { chooseAnotherProgram, createRefusals } from './job-refusal.ts'
+import { providerCredential } from './local-readiness.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { isPartialReview, takePartialMark, withoutActions } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
@@ -66,6 +67,7 @@ import {
 import { createReviewBudget } from './review-budget.ts'
 import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { decideDaemonAccess, UNKNOWN_ORIGIN } from './trust.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
@@ -138,6 +140,8 @@ export interface DaemonControlDriverStatus {
   cooldownRemainingSec: number
   /** False when this daemon uses the program only for trusted jobs that change files. */
   reviews: boolean
+  /** False when the program can only use the plan login of the owner, which is not for changes from outside the repository. */
+  outsideChanges: boolean
 }
 
 export interface DaemonControlRecentJob {
@@ -168,6 +172,8 @@ export interface DaemonControlStatus {
     patch: DaemonControlLaneStatus
   }
   drivers: DaemonControlDriverStatus[]
+  /** Accounts that the owner took off. Their changes never use the plan login. */
+  planLoginNotFor: string[]
   recentJobs: DaemonControlRecentJob[]
 }
 
@@ -1472,21 +1478,28 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   // A job that only reads gets no shell. Antigravity needs a home folder for each of these jobs, which an outer
   // sandbox does not give. Also honor any trustTiers declared by drivers.
   const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
+  const hasOwnSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
+  /** A program with a shell finds every login in a shared home folder, so a key does not help there. */
+  const hidesLogins = (job: JobSpec): boolean => hasOwnSandbox || resolveAgentTrustTier(job) === 'untrusted'
+  /** True when the program could spend a login that this job may not use. */
+  const lacksPermission = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
+    const access = decideDaemonAccess(job, effectiveProfile)
+    return id !== 'http' && access.planLogin._tag === 'Refused' && (!hidesLogins(job) || access[providerCredential(id, env, true)]._tag === 'Refused')
+  }
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
-    return tiers !== undefined && !tiers.includes(agentTier)
+    return (tiers !== undefined && !tiers.includes(agentTier)) || lacksPermission(id, job)
   }
 
   /** OpenCode refuses a job without a usable model, so another program should get it. */
   const lacksModel = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     if (id !== 'opencode')
       return false
-    const inSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
     const model = env[PROVIDER_MODEL_ENV_KEYS.opencode]?.trim() || resolveLaneProfile(effectiveProfile, resolveJobLane(job)).models.opencode
-    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !inSandbox) !== undefined
+    return openCodeModelRemedy(model, resolveAgentTrustTier(job) === 'trusted' && !hasOwnSandbox) !== undefined
   }
 
   const orderedCandidateIds = (
@@ -1855,6 +1868,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
+      const { planLogin } = decideDaemonAccess(job, effectiveProfile)
       if (!activeDriver) {
         const refusals = createRefusals(job, agentTrustTier)
         // A limit ends by itself, so it must not look like a daemon that lacks a program.
@@ -1875,6 +1889,23 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             message: `Provider ${limited} reached its usage limit, and no other ready provider can run this job.`,
             failureReason: 'provider_capacity',
             ...driverLimits.get(limited),
+          }
+        }
+        else if (planLogin._tag === 'Refused' && candidates.some(({ kind }) => lacksPermission(kind, job))) {
+          // A change from outside is not a failure and not a clean review, so the Action shows a grey check for it.
+          if (Object.values<string>(UNKNOWN_ORIGIN).includes(planLogin.reason)) {
+            finishWithStatus('failed', planLogin.reason)
+          }
+          else {
+            const isReview = job.trigger === 'pr_review' || job.allowedOutputs.includes('post_review')
+            const namesProgram = job.backend !== 'auto' || job.model?.trim()
+            const otherIsReady = namesProgram && [...driverStatuses.values()].some(({ kind, ready }) => ready && !isDriverBlockedForJob(kind, job) && !lacksModel(kind, job))
+            const steps = [
+              hidesLogins(job) ? '' : 'A repair also needs a sandbox for each job, because its shell could open the login.',
+              // This job names a program that needs the login, and another one could do the work.
+              otherIsReady ? chooseAnotherProgram(job) : '',
+            ].filter(Boolean)
+            finishWithStatus('cancelled', `[pulld:deferred:outside_change] ${[isReview ? 'Not reviewed.' : 'Not started.', planLogin.reason, ...steps].join(' ')}`)
           }
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
@@ -2078,6 +2109,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         sandbox: sandbox!.paths,
         allowPartialReview,
         ...(localToolBroker ? { toolBroker: localToolBroker.config } : {}),
+        ...(planLogin._tag === 'Refused' ? { withoutLogin: true } : {}),
         signal: entry.abortController.signal,
         onEvent: (event: JobEventPayload) => {
           if (event.type === 'agent.log')
@@ -2788,6 +2820,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ...(st?.detail !== undefined ? { detail: st.detail } : {}),
           cooldownRemainingSec,
           reviews: st?.trustTiers?.includes('untrusted') ?? true,
+          outsideChanges: id === 'http' || providerCredential(id, env, true) !== 'planLogin',
         }
       })
     return {
@@ -2795,6 +2828,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       pool: connectedPool ?? effectivePool ?? 'default',
       relayUrl: options.relayUrl,
       mode: effectiveProfile.mode ?? null,
+      planLoginNotFor: effectiveProfile.planLoginNotFor ?? [],
       uptimeSec: Math.max(0, Math.floor((currentTime - startedAtMs) / 1000)),
       ...(limit !== undefined ? { reviewBudget: { ...reviewBudget.preview(limit) } } : {}),
       connected: helloSent && currentWs !== null && currentWs.readyState === 1,

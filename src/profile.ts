@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { isAgentFile } from './agent-files.ts'
+import { parseLogins } from './outside-authors.ts'
 import { resolveJobLane, VALID_BACKENDS, VALID_CONCRETE_BACKENDS, VALID_EXECUTION_LANES } from './protocol.ts'
 import { KEY_SCOPES } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -75,6 +76,8 @@ export interface DaemonProfile {
   mineOnPublicRepos?: boolean
   /** Whose changes your API keys may review, besides your own. Default: nobody. */
   allowKeyFor?: KeyScope[]
+  /** Accounts whose changes the daemon never reviews with a plan login, although they can push to the repository. */
+  planLoginNotFor?: string[]
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
   /** Optional host machine operating mode (`laptop` or `server`). */
@@ -315,6 +318,7 @@ export function mergeDaemonProfile(base: DaemonProfile, override?: Partial<Daemo
     ...(base.mine !== undefined ? { mine: base.mine } : {}),
     ...(base.mineOnPublicRepos !== undefined ? { mineOnPublicRepos: base.mineOnPublicRepos } : {}),
     ...(base.allowKeyFor !== undefined ? { allowKeyFor: base.allowKeyFor } : {}),
+    ...(base.planLoginNotFor !== undefined ? { planLoginNotFor: base.planLoginNotFor } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),
@@ -477,6 +481,10 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     return mine
   if (raw.mineOnPublicRepos !== undefined && typeof raw.mineOnPublicRepos !== 'boolean')
     return err({ _tag: 'Configuration', message: 'mineOnPublicRepos must be true or false.' })
+  const planLoginNotFor = raw.planLoginNotFor === undefined ? [] : parseLogins(raw.planLoginNotFor)
+  // A login that never matches would leave the plan login open for that account.
+  if (planLoginNotFor === undefined)
+    return err({ _tag: 'Configuration', message: 'planLoginNotFor must be a list of up to 100 GitHub logins, without "@". An app account ends with [bot].' })
   const allowKeyFor = readStringArrayField(raw.allowKeyFor, 'allowKeyFor')
   if (allowKeyFor._tag === 'Err')
     return allowKeyFor
@@ -631,6 +639,7 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     ...(raw.mine !== undefined ? { mine: mine.value } : {}),
     ...(raw.mineOnPublicRepos !== undefined ? { mineOnPublicRepos: raw.mineOnPublicRepos } : {}),
     ...(raw.allowKeyFor !== undefined ? { allowKeyFor: allowKeyFor.value as KeyScope[] } : {}),
+    ...(raw.planLoginNotFor !== undefined ? { planLoginNotFor } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),

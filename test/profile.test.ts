@@ -210,4 +210,11 @@ describe('parseDaemonProfile and mergeDaemonProfile', () => {
     expect(parseDaemonProfile({ lanes: { patch: { paused: 1 } } })._tag).toBe('Err')
     expect(parseDaemonProfile({ lanes: { review: { driverOrder: [] } } })._tag).toBe('Err')
   })
+
+  it('refuses an account in planLoginNotFor that GitHub never names', () => {
+    expect(parseDaemonProfile({ planLoginNotFor: ['Renovate[bot]', 'ana_acme'] })).toMatchObject({ _tag: 'Ok', value: { planLoginNotFor: ['renovate[bot]', 'ana_acme'] } })
+    for (const login of ['@renovate', 'app/renovate', 'https://github.com/renovate', ''])
+      expect(parseDaemonProfile({ planLoginNotFor: [login] }), login).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('planLoginNotFor') } })
+    expect(parseDaemonProfile({ planLoginNotFor: 'renovate[bot]' })._tag).toBe('Err')
+  })
 })

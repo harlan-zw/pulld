@@ -32,7 +32,7 @@ describe('plan limit text', () => {
     ['unread_history', 'Could not read the earlier review'],
     ['unread_policy', 'Could not read the review policy'],
     ['policy', '`classifierMode: enforce`'],
-    ['auto_merge', 'Turn it off before you merge.'],
+    ['auto_merge', 'Could not confirm that auto-merge is off. Turn it off. Request a new review after'],
   ] as const)('stays red and gives the reason: %s', (block, reason) => {
     const limit = describePlanLimit({ result: 'Review incomplete', block, now })
     expect(limit.conclusion).toBe('failure')

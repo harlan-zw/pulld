@@ -99,6 +99,13 @@ describe('the stored review result', () => {
     expect(await outcome(reworded)).toEqual(await outcome(body))
   })
 
+  it('does not take a change that was not reviewed for a clean one, and keeps an earlier blocker', () => {
+    const body = `<!-- pulld:overview:pr-7 -->\n<!-- pulld:reviewed-sha:${revision.headSha} -->\n⚪ **Not reviewed** · This change is from outside.\n\n<sub>Previous: Blocked · 1 issue to fix before merge</sub>`
+    expect(readReviewResult(body)).toMatchObject({ result: 'skipped', previous: { result: 'blocked' } })
+    expect(readFinishedReview(body)).toMatchObject({ result: 'blocked' })
+    expect(reviewForRevision(body, revision)).toBe('incomplete')
+  })
+
   it('agrees with the visible words that older releases read', async () => {
     for (const [, body] of results) {
       const words = body.replace(/^<!-- pulld:result:.*\n/m, '')

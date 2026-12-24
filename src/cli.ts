@@ -43,6 +43,7 @@ import {
   runGitHubAppCreate,
 } from './app-manifest.ts'
 import { loadRepoToolModule } from './automation.ts'
+import { readOriginWithoutEvent, runsInCi } from './change-origin.ts'
 import {
   CLI_HELP_TEXT,
   DIGEST_HELP_TEXT,
@@ -208,11 +209,13 @@ function formatDaemonStatusCard(
       ? local.drivers.map((d) => {
           if (!d.ready)
             return `${d.id} (unavailable)`
-          const limit = d.reviews === false ? ', not for reviews' : ''
+          const limit = d.reviews === false ? ', not for reviews' : d.outsideChanges === false ? ', not for changes from outside' : ''
           return `${d.id} (${d.cooldownRemainingSec > 0 ? `cooldown ${d.cooldownRemainingSec}s` : 'ready'}${limit})`
         }).join(', ')
       : 'none'
     lines.push(`Providers: ${providers}`)
+    if (local.planLoginNotFor?.length)
+      lines.push(`Plan login: not for changes from ${local.planLoginNotFor.join(', ')}`)
     if (local.reviewBudget) {
       const budget = local.reviewBudget
       lines.push(`Review budget preview · ${budget.starts} provider starts across ${budget.runs} runs on this daemon`)
@@ -1686,6 +1689,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         limits: {
           timeoutSec: command.timeoutSec ?? 900,
         },
+        metadata: readOriginWithoutEvent({ prNumber: command.prNumber, issueNumber: command.issueNumber, eventName: env.GITHUB_EVENT_NAME, atTerminal: !runsInCi(env) }),
       }
 
       const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
