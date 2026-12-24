@@ -26,7 +26,7 @@ We do not design for companies that need compliance papers, for GitLab, or for c
 | The machine | Reviews run where you choose, with your own logins. |
 | The code | Pulldemon is MIT licensed, and every feature is free. |
 | The rules | They are plain files in your repository. |
-| What it learns | You can read, change and delete each learned rule. |
+| What it learns | It stays in your GitHub. You can read and delete it. |
 | The record | The full report of each pull request stays with you. |
 
 The AI model still belongs to its provider, unless you run your own.
@@ -45,7 +45,7 @@ We do not race to find the most bugs. We take care of what happens after a probl
 - Reviews of the owner's changes, from the terminal and on a pull request.
 - Each problem, from any reviewer, followed until it is fixed or a person rejects it.
 - A full report for each pull request, on the owner's machine. The comment gives the answer. The report gives the detail.
-- Learning with permission. Pulldemon proposes a rule from what the owner rejects. The rule counts when the owner accepts it into the repository.
+- Threads that remember. The owner replies once in plain words. Pulldemon says what it will remember, and forgets it when that reply is deleted.
 - Reviews in the background that respect the limits of the owner's plan.
 - The relay, the GitHub App and GitHub Actions, as ways to deliver a review. See [Run your own relay](docs/guides/self-host.md).
 
@@ -59,12 +59,12 @@ Monitors, issue triage and repairs keep working, but reviews come first.
 - Code from a pull request that runs on the owner's machine without a sandbox.
 - Repository settings that run any shell command, JavaScript or action outside the allowlist.
 - A workflow or preset that does more than the operator's repository policy allows.
-- Text by strangers that can teach a rule, or that reaches a job that can write.
+- Text by strangers that can teach it something, or that reaches a job that can write.
 
 **Honesty**
 
 - "Fixed", "ready" or "no problems" without a check that proves it.
-- A learned rule that the owner cannot see, or one that hides a serious problem or a security problem.
+- A memory that the owner cannot see, or one that hides a serious or security problem on the next pull request.
 - Scores, percentages and inside words in a comment.
 
 **Ownership**
@@ -82,6 +82,6 @@ Monitors, issue triage and repairs keep working, but reviews come first.
 | Open source, free on private repositories, runs on your machine | Always |
 | Runs on the Claude or ChatGPT plan you already pay for | Only next to the limits: your own changes, and the systems that we tested |
 | Follows every problem until it is fixed | Only after our tests show that no serious problem is wrongly called fixed |
-| Learns your rules | Only when a person can see, change and delete each one |
+| Remembers what you tell it | Only when a person can see and delete each memory |
 
 Never claim that we find more bugs than others, that we are the only one, or that your code never leaves your machine.

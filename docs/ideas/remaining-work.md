@@ -37,21 +37,20 @@ Build these only when people ask for them. The pull requests stay open.
 | [#298](https://github.com/harlan-zw/pulld/pull/298) | 45 | M | A small push gets a review of the new lines only. |
 | [#282](https://github.com/harlan-zw/pulld/pull/282) | 25 | M | A shorter prompt for agents other than Claude. Our test showed no gain. |
 
-## Ideas, not built
+## Next ideas
 
-These have no pull request. Ask people who try Pulldemon before you build one.
+| Idea | Impact /100 | Effort | What a person gets |
+| --- | ---: | :---: | --- |
+| Threads that remember | 85 | L | A reply such as "we do this on purpose" counts at once, and on the next pull requests. Today Pulldemon answers and forgets. |
+| A full report and stats in `pulldemon ui` | 80 | M | One page with the answer, every problem, what was read, and 30 days of numbers. Today the page shows jobs and no results. |
+| A first risk profile from the history of a repository | 65 | M | Setup suggests which files need more care. Today it writes `preset: balanced` for everybody. |
 
-| Idea | Impact /100 | Effort | What a person gets | Start with |
-| --- | ---: | :---: | --- | --- |
-| A full report for each pull request in `pulldemon ui` | 75 | M | One page with the answer, every problem and its history, what was read, and the checks. Today the page shows jobs and no results. | Read the hidden result in our own comment. It needs no database and no account with us. |
-| Learn from what you reject | 70 | M | Pulldemon proposes a rule, and you accept it into your repository. Today a dismissed problem counts only on that pull request. | Ask for a reason with each dismissal. Then propose one line for `REVIEW.md`. |
+Rules for all three:
 
-Rules for learning:
-
-- Only a person who can push teaches a rule. Text by strangers never does.
-- A rule can never hide a serious problem or a security problem.
-- Pulldemon reads rules from the base branch only, as it does today.
-- The report shows which rule changed a result.
+- Only a person who can push teaches Pulldemon something. Text by strangers never does.
+- A memory never hides a serious problem or a security problem on the next pull request.
+- History can suggest more care. It never lowers a protection by itself.
+- The data stays in GitHub or on the owner's machine.
 
 ## Before `pulldemon watch` can ship
 
