@@ -37,6 +37,21 @@ Build these only when people ask for them. The pull requests stay open.
 | [#298](https://github.com/harlan-zw/pulld/pull/298) | 45 | M | A small push gets a review of the new lines only. |
 | [#282](https://github.com/harlan-zw/pulld/pull/282) | 25 | M | A shorter prompt for agents other than Claude. Our test showed no gain. |
 
+## Next ideas
+
+| Idea | Impact /100 | Effort | What a person gets |
+| --- | ---: | :---: | --- |
+| Threads that remember | 85 | L | A reply such as "we do this on purpose" counts at once, and on the next pull requests. Today Pulldemon answers and forgets. |
+| A full report and stats in `pulldemon ui` | 80 | M | One page with the answer, every problem, what was read, and 30 days of numbers. Today the page shows jobs and no results. |
+| A first risk profile from the history of a repository | 65 | M | Setup suggests which files need more care. Today it writes `preset: balanced` for everybody. |
+
+Rules for all three:
+
+- Only a person who can push teaches Pulldemon something. Text by strangers never does.
+- A memory never hides a serious problem or a security problem on the next pull request.
+- History can suggest more care. It never lowers a protection by itself.
+- The data stays in GitHub or on the owner's machine.
+
 ## Before `pulldemon watch` can ship
 
 - Include the service fixes of step 1. Without them, the service keeps the old version after an update with pnpm.
