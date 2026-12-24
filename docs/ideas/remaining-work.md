@@ -1,8 +1,8 @@
 # Remaining work
 
-Written on 24 December 2026, after the release of 0.29.0. Updated after the release of 0.30.2.
+Written on 24 December 2026, after the release of 0.29.0. Updated on 25 December, after step 5.
 
-Steps 1 to 4 are done: 0.29.1, the website, the clear comments of 0.30.0, and `v0`.
+Steps 1 to 5 are done. Step 5 is on `main` and in no release yet.
 Work from the top. Add a new idea to this page, and build it later.
 GitHub shows the state of each pull request.
 
@@ -17,6 +17,13 @@ GitHub shows the state of each pull request.
 | 2. Website | [#239](https://github.com/harlan-zw/pulld/pull/239), [#234](https://github.com/harlan-zw/pulld/pull/234), [#245](https://github.com/harlan-zw/pulld/pull/245), [#251](https://github.com/harlan-zw/pulld/pull/251), [#352](https://github.com/harlan-zw/pulld/pull/352) | A new first page, support, security, a comparison and a guide for Claude reviews. |
 | 3. Clear comments | [#250](https://github.com/harlan-zw/pulld/pull/250), [#257](https://github.com/harlan-zw/pulld/pull/257), [#276](https://github.com/harlan-zw/pulld/pull/276), [#277](https://github.com/harlan-zw/pulld/pull/277), [#280](https://github.com/harlan-zw/pulld/pull/280), [#290](https://github.com/harlan-zw/pulld/pull/290), [#293](https://github.com/harlan-zw/pulld/pull/293), [#303](https://github.com/harlan-zw/pulld/pull/303), [#321](https://github.com/harlan-zw/pulld/pull/321) | One comment in plain words. "Fixed" appears only after a check on the new commit. |
 | 4. `v0` moves to 0.30.1, then to 0.30.2 | [#368](https://github.com/harlan-zw/pulld/pull/368), [#369](https://github.com/harlan-zw/pulld/pull/369), [#371](https://github.com/harlan-zw/pulld/pull/371), [#328](https://github.com/harlan-zw/pulld/pull/328), [#372](https://github.com/harlan-zw/pulld/pull/372) | A fixed pull request stays green, also with an older daemon. A review reads what your own App writes, and a job that can write or merge gets no words from outside. |
+| 5. A reviewer that is yours | [#377](https://github.com/harlan-zw/pulld/pull/377) | A vision that says who it is for and what we may claim. |
+| | [#379](https://github.com/harlan-zw/pulld/pull/379) | Reports and stats for each pull request in `pulldemon ui`. |
+| | [#383](https://github.com/harlan-zw/pulld/pull/383), [#384](https://github.com/harlan-zw/pulld/pull/384) | A reply in plain words closes a finding. A rejected small remark stays away on the next pull requests. |
+| | [#380](https://github.com/harlan-zw/pulld/pull/380), [#382](https://github.com/harlan-zw/pulld/pull/382) | Setup shows how a repository merges, finds costly files, and asks. `optionalChecks` names checks that do not count. |
+| | [#381](https://github.com/harlan-zw/pulld/pull/381) | `[skip review]` in the description skips the review of one pull request. |
+| | [#385](https://github.com/harlan-zw/pulld/pull/385) | A third less cost on the same findings. `skipProseOnly` works. A setting that does nothing gives a warning. |
+| | [#386](https://github.com/harlan-zw/pulld/pull/386), [#378](https://github.com/harlan-zw/pulld/pull/378) | Each review has exactly one ending, and a clearer first line. |
 
 ## Before `v0` moves again
 
@@ -24,6 +31,17 @@ GitHub shows the state of each pull request.
 2. Run one real review in another repository.
 3. Update your own daemon first.
 4. Write down the command that moves the tag back. Then move it.
+
+Step 5 has never run on GitHub with a real reviewer. So also try these on a test repository first:
+
+- A reply that closes a finding, a thread that somebody opens again, and "Fixed in" with a commit.
+- The box "Leave out remarks like this in this repository", and the next pull request after it.
+- `[skip review]`, and a review after the line is gone.
+- A check in `optionalChecks` that is red.
+- A run without a free machine, with and without a GitHub App. Without an App, the job is now red.
+- One day of reviews, to see what the shorter cache does to the plan limit.
+
+Move `v0` before a release of the CLI. An older Action ignores `optionalChecks` and `allowSkipReview` without a word.
 
 ## Parked, by value
 
@@ -41,16 +59,23 @@ Build these only when people ask for them. The pull requests stay open.
 
 | Idea | Impact /100 | Effort | What a person gets |
 | --- | ---: | :---: | --- |
-| Threads that remember | 85 | L | A reply such as "we do this on purpose" counts at once, and on the next pull requests. Today Pulldemon answers and forgets. |
-| A full report and stats in `pulldemon ui` | 80 | M | One page with the answer, every problem, what was read, and 30 days of numbers. Today the page shows jobs and no results. |
-| A first risk profile from the history of a repository | 65 | M | Setup suggests which files need more care. Today it writes `preset: balanced` for everybody. |
+| One pass for bugs and security | 65 | M | The separate security pass read 96% of the same files again, and found one new minor problem in 56 runs. Compare both for a week first. |
+| Offer a line for `REVIEW.md` after three replies of the same kind | 45 | S | A memory becomes a rule for everybody. It needs real replies first. |
+| Count skipped reviews and closed findings in the stats | 40 | S | The stats show both as "not reviewed" or not at all. |
+| "Needs an approval by a member" as a setting | 35 | M | Two of six studied repositories work like that. |
 
-Rules for all three:
+Tested, and not worth building:
+
+- **Risky folders from history.** In 1,145 merged pull requests, folders that needed fixes before were hardly better than random folders.
+- **No review for version bumps.** It would have lost a real blocking problem.
+- **A small model for small changes.** Both of its findings were wrong.
+
+Rules that stay:
 
 - Only a person who can push teaches Pulldemon something. Text by strangers never does.
-- A memory never hides a serious problem or a security problem on the next pull request.
-- History can suggest more care. It never lowers a protection by itself.
-- The data stays in GitHub or on the owner's machine.
+- A reply can stop a finding from blocking. It never makes a pull request ready.
+- A memory never changes a result. It only folds small remarks away.
+- History and habits only ask. They never lower a protection without a yes.
 
 ## Before `pulldemon watch` can ship
 
@@ -87,9 +112,22 @@ Rules for all three:
 - A pull request that you merge seconds after "ready" can get a red review job without words.
 - A local review can say `ci=missing` although the checks are green.
 - `review --pr` needs about 10 seconds to read GitHub, because it asks one question after the other.
-- When GitHub's auto-merge is already on and a review finds a blocker, auto-merge stays on. Only a large change turns it off.
+- Auto-merge that a person turned on stays on when a review finds a blocker, or when a later push touches a sensitive file. Ours is turned off.
 - After a plan limit without a GitHub App, the job is green although nobody reviewed. Only the comment says it.
 - "We could not tell if this is fixed" about a problem from a comment of 0.28.1 or older shows the title twice, and the proposed fix is gone.
+
+- An answer in plain prose, without our format, still ends as "Not reviewed".
+- The App posts no comment when nobody reviewed. Its check can show raw text such as `[pulld:deferred:paused]`.
+- `src/local-review.ts` still has its own flags for the ending of a review.
+- With the shared login `github-actions[bot]`, another workflow could write a decision in our name. An own App avoids this.
+- A pull request with more than 100 threads can keep a thread open after a reply closed the finding.
+
+**Settings and setup**
+
+- `onboard --force` replaces the whole `.pulld.yaml`, with every setting in it.
+- The built-in list of sensitive files minds upper and lower case, and misses folders such as `basic-auth/` and `db/migrate/`. A change there changes reviews for everybody.
+- `requireTestChange: false` alone never lets code without a test merge, because the confidence stays too low.
+- The links from a later fix to an earlier pull request miss words such as "Follow-up to". Text by a stranger can also create such a link.
 
 **Issues**
 

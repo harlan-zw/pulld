@@ -13,7 +13,7 @@ import type { AgentDriver, DriverRunContext } from '../src/drivers/index.ts'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import process from 'node:process'
 import { CODEX_KEY_READS_NOTHING } from '../src/drivers/codex.ts'
 import { createAgyDriver, createClaudeDriver, createCodexDriver, createOpenCodeDriver } from '../src/drivers/index.ts'
@@ -124,7 +124,8 @@ async function check(id: string, file: string, setup: Setup, links: boolean): Pr
     const listen = (command: string, args: readonly string[]): string[] => [`${TOOLS}/node`, `${TOOLS}/scripts/agent-config/listen.ts`, workspace, seenFile, LOGIN, command, ...args]
     const start = (command: string, args: readonly string[], options: SpawnOptions): ReturnType<typeof spawn> => {
       const env = { ...program.env(options.env ?? {}) }
-      if (command === 'bwrap') {
+      // Pulldemon starts it by its full path.
+      if (basename(command) === 'bwrap') {
         const at = args.indexOf('--')
         const inner = args.slice(at + 1)
         inner.splice(inner.indexOf(id) + 2, 0, ...(program.args ?? []))
