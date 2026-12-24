@@ -35,9 +35,11 @@ const claudeAnswer = [
  */
 const FAKE_CLAUDE = `
 login="$HOME/.claude/.credentials.json"
-if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
+case "$*" in *' auth status '*) echo '{"loggedIn":true}'; exit 0 ;; esac
 if [ "$1" = --help ]; then echo '--forward-subagent-text --include-hook-events'; exit 0; fi
 read -r request
+# This one renews an old login before the review. It asks no model.
+if [ "$request" = /cost ]; then [ -e "$HOME/slow" ] && sleep 2.5; exit 0; fi
 case "$(cat "$login")" in
   *refuse*) echo ' tried' >> "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *stale*) echo fresh > "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
