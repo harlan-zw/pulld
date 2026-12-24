@@ -1061,6 +1061,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.startedFrom ? { startedFrom: deps.startedFrom } : {}),
         release: await ownRelease(),
         cwd,
+        ...(command.json ? {} : { onProgress: line => stderr(`${line}\n`) }),
         fetch: fetchFn,
       })
       if (command.json)

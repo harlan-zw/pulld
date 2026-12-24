@@ -1,0 +1,54 @@
+# Runs the newest agent programs against scripts/check-agent-config.ts, so a program update cannot change what a review uses.
+# It needs no secret and no model. It is not a required check.
+name: Agent programs
+on:
+  schedule:
+    - cron: '23 17 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: agent-programs
+  cancel-in-progress: true
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [claude, codex, opencode, agy]
+    name: ${{ matrix.program }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Install Bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install the newest program
+        env:
+          PROGRAM: ${{ matrix.program }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/program" && cd "$RUNNER_TEMP/program"
+          export HOME="$PWD"
+          case "$PROGRAM" in
+            claude) npm install --no-save --ignore-scripts --prefix . @anthropic-ai/claude-code; file=$(find . -path '*claude-code-linux-x64/claude' -type f) ;;
+            codex) npm install --no-save --ignore-scripts --prefix . @openai/codex; file=$(find . -path '*/bin/codex' -type f) ;;
+            opencode) curl -fsSL https://opencode.ai/install | bash; file=.opencode/bin/opencode ;;
+            agy) curl -fsSL https://antigravity.google/cli/install.sh | bash; file=.local/bin/agy ;;
+          esac
+          echo "${PROGRAM^^}_BIN=$(realpath "$file")" >> "$GITHUB_ENV"
+        shell: bash
+      - run: node scripts/check-agent-config.ts "$PROGRAM" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          PROGRAM: ${{ matrix.program }}
+        shell: bash

@@ -143,6 +143,8 @@ export interface RunDoctorOptions {
   release?: OwnRelease
   cwd?: string
   fetch?: typeof globalThis.fetch
+  /** Gets a line when a check needs long. */
+  onProgress?: (line: string) => void
 }
 
 function validateHttpsRelayUrl(raw: string): Result<string, TaskFailure> {
@@ -971,6 +973,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       access: ownEditsAccess(env, platform),
       platform,
       probeAll: true,
+      onProgress: options.onProgress,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
