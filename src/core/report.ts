@@ -25,6 +25,7 @@ export interface FinishedReview {
   prose?: string
   /** Text by outside people that the reviewer did not get. */
   textLeftOut?: string
+  skipRefused?: string
   /** Why a person should look, when nobody has the diff. */
   caution?: string
   autoMerge?: boolean
@@ -98,6 +99,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(input.built?.length ? { built: input.built } : {}),
     ...(input.prose !== undefined ? { prose: input.prose } : {}),
     ...(input.textLeftOut ? { textLeftOut: input.textLeftOut } : {}),
+    ...(input.skipRefused ? { skipRefused: input.skipRefused } : {}),
     ...(input.caution ? { caution: input.caution } : {}),
     ...(input.autoMerge ? { autoMerge: true } : {}),
     ...(input.partial ? { partial: input.partial } : {}),

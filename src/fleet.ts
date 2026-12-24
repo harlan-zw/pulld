@@ -162,7 +162,7 @@ function fleetReview(body: string | undefined, revision: Parameters<typeof revie
   if (review?.result === 'reviewing')
     return 'Reviewing. Wait for the review run to finish.'
   if (review?.result === 'skipped')
-    return 'Skipped. Check the run and retry the review.'
+    return review.skippedCommit ? 'Not reviewed. The author asked for no review.' : 'Skipped. Check the run and retry the review.'
   if (review?.result === 'error')
     return 'Review failed. Check the run and retry the review.'
 

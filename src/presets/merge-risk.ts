@@ -58,7 +58,7 @@ export interface MergeRiskFloorResult {
   /** True when any raw touched path (current or previous, before ignorePaths filtering) is a lockfile. */
   hasLockfiles?: boolean
   isProseOnly: boolean
-  /** Presentation only. This never changes merge eligibility or review depth. */
+  /** Never changes merge eligibility or review depth. Such a change can go without a review when its author asks for that. */
   packagePatchVersion?: string
   reasons: string[]
   /** Non-relaxable structural floor reasons that classifierMode: enforce must never relax to Contained. */

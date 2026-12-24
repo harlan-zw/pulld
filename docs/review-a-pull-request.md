@@ -83,3 +83,27 @@ Pulldemon reads the rules from the branch you merge into. In a review from your 
 
 To get a review on each push, run Pulldemon as a background service and connect it through GitHub Actions.
 Follow [Connect GitHub](guides/connect-github.md). Your machine must be on.
+
+## Skip the review of one pull request
+
+Some changes need no review, such as a corrected typo. Put this line in the description before you open the pull request:
+
+```text
+[skip review] Only a typo.
+```
+
+The reason is optional. The line counts only when `[skip review]` starts it. In a quote, in a code block or in a hidden comment, it is only text.
+
+No AI model runs then. Our comment says that nobody reviewed the commit, and the check is grey. GitHub lets you merge with a grey check.
+
+- **Who can ask:** a person who can push to the repository, and a GitHub App of its owner. For everybody else, the line does nothing.
+- **What always gets a review:** a change to a protected or sensitive file, such as a workflow, `AGENTS.md` or `package.json`. A patch release that changes only version numbers can go without one.
+- **After a review that found a problem:** the check stays red until a new review finishes.
+- **To get a review after all:** remove the line. In GitHub Actions, also run the workflow again. The review command in a comment works too.
+- **To turn this off:** set `allowSkipReview: false` in `.pulld.yaml` on the base branch.
+
+To tell your coding agents about it, paste this into your `AGENTS.md`:
+
+```text
+If a pull request needs no review by Pulldemon, start one line of its description with `[skip review]` and a short reason. Do this before you open the pull request.
+```

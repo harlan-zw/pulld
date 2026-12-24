@@ -68,9 +68,10 @@ export async function readEarlierComment(
   repoPath: string,
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
-): Promise<{ body: string | undefined, dismissed: Set<string> } | undefined> {
+): Promise<{ id: number | undefined, body: string | undefined, dismissed: Set<string> } | undefined> {
   const marker = formatOverviewMarker(prNumber)
   const bodies: string[] = []
+  let id: number | undefined
   let body: string | undefined
   const listed = await github.paginate('comment', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
     maxPages: MAX_STATE_ISSUE_PAGES,
@@ -79,12 +80,14 @@ export async function readEarlierComment(
         if (typeof item?.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
           continue
         bodies.push(item.body)
-        if (body === undefined && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(marker))
+        if (body === undefined && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(marker)) {
           body = item.body
+          id = githubId(item.id) ? item.id : undefined
+        }
       }
     },
   })
-  return listed._tag === 'Ok' ? { body, dismissed: extractDismissedFingerprints(bodies) } : undefined
+  return listed._tag === 'Ok' ? { id, body, dismissed: extractDismissedFingerprints(bodies) } : undefined
 }
 
 /** A thread that we opened and that is still open, with the problem in it. `isRemarkBlocker` is for a review that asked for changes and rated nothing. */
