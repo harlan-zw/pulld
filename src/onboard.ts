@@ -1,13 +1,16 @@
+import type { CostlyFiles, CostlyGroup, CostlyStatus } from './costly-files.ts'
 import type { PresetBucket } from './presets/policy.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { findCostlyFiles, formatCostlyFiles, formatSensitivePaths, listTrackedFiles } from './costly-files.ts'
 import { loadE2eeKeyPair, parseE2eePublicKey, resolveDefaultE2eeKeyPath } from './crypto.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { isPresetBucket } from './presets/policy.ts'
 import { DEFAULT_PUBLIC_RELAY_URL } from './public-relay.ts'
+import { loadRepoPulldConfig, parseRepoPulldConfigYaml } from './repo-policy.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_ONBOARD_URL_CHARS = 2048
@@ -106,6 +109,10 @@ export interface OnboardRepoOptions {
   pool?: string
   prConformance?: boolean
   forkCommands?: boolean
+  /** A clear yes to the costly files that setup finds in `dir`. */
+  markSensitive?: boolean
+  /** Shows what setup found and asks a person once. Leave it out when nobody can answer. Undefined stops the setup. */
+  confirm?: (screen: string) => Promise<boolean | undefined>
   varsOnly?: boolean
   dir?: string
   force?: boolean
@@ -122,6 +129,8 @@ export interface OnboardRepoResult {
   variables: OnboardPlannedVariable[]
   secrets: OnboardPlannedSecret[]
   plannedFiles: OnboardPlannedFile[]
+  /** Missing when setup has no folder to read. */
+  costlyFiles?: CostlyFiles
   writtenFiles: string[]
   skippedFiles: string[]
 }
@@ -485,7 +494,7 @@ async function defaultOnboardExec(
   })
 }
 
-type OnboardPlan = Pick<OnboardRepoResult, 'variables' | 'secrets' | 'plannedFiles' | 'reviewOnly'>
+type OnboardPlan = Pick<OnboardRepoResult, 'variables' | 'secrets' | 'plannedFiles' | 'costlyFiles' | 'reviewOnly'>
 
 async function reviewPublicKey(options: OnboardRepoOptions): Promise<Result<string, TaskFailure>> {
   if (options.publicKey !== undefined) {
@@ -507,6 +516,8 @@ async function planReviews(options: OnboardRepoOptions, relayUrl: string): Promi
     return err({ _tag: 'Configuration', message: '--review-only uses the built-in GitHub Actions token. Remove custom bot and credential options.' })
   if (options.preset !== undefined || options.prConformance || options.aiPolicyUrl !== undefined)
     return err({ _tag: 'Configuration', message: 'Remove --preset, --pr-conformance and --ai-policy-url for --review-only setup.' })
+  if (options.markSensitive)
+    return err({ _tag: 'Configuration', message: '--review-only writes no .pulld.yaml. Remove --mark-sensitive, then add the lines that setup prints.' })
 
   const key = await reviewPublicKey(options)
   if (key._tag === 'Err')
@@ -656,6 +667,49 @@ function planWorkflows(options: OnboardRepoOptions, relayUrl: string, cwd: strin
   return ok({ variables, secrets, plannedFiles })
 }
 
+/** Finds costly files that the rules do not mark: the rules of the new `.pulld.yaml`, or else of the one that is there. */
+async function findUnmarkedFiles(dir: string, newConfig: OnboardPlannedFile | undefined): Promise<Result<CostlyGroup[], TaskFailure>> {
+  const config = newConfig ? parseRepoPulldConfigYaml(newConfig.content) : await loadRepoPulldConfig(dir)
+  if (config._tag === 'Err')
+    return config
+  const { policy, protectedPaths = [] } = config.value
+  const files = await listTrackedFiles(dir)
+  return files._tag === 'Err' ? files : ok(findCostlyFiles(files.value, { sensitivePaths: policy.mergeRisk.sensitivePaths, protectedPaths }))
+}
+
+/** Adds the marks after a yes, and only to a new `.pulld.yaml`. A file that is there already belongs to the person. */
+async function planCostlyFiles(plan: OnboardPlan, options: OnboardRepoOptions, dir: string | undefined): Promise<Result<OnboardPlan, TaskFailure>> {
+  if (dir === undefined || options.varsOnly)
+    return options.markSensitive ? err({ _tag: 'Configuration', message: '--mark-sensitive needs --dir, and does not work with --vars-only.' }) : ok(plan)
+  const newConfig = plan.plannedFiles.find(file => file.relativePath === '.pulld.yaml' && (options.force || !existsSync(join(dir, file.relativePath))))
+  const unmarked = await findUnmarkedFiles(dir, newConfig)
+  if (unmarked._tag === 'Err')
+    return options.markSensitive ? unmarked : ok({ ...plan, costlyFiles: { _tag: 'NotRead', reason: unmarked.error.message } })
+
+  const groups = unmarked.value
+  let status: CostlyStatus = 'by_hand'
+  if (newConfig && groups.length > 0) {
+    if (options.markSensitive) {
+      status = 'marked'
+    }
+    else if (options.dryRun) {
+      status = 'offered'
+    }
+    else if (options.confirm) {
+      const answer = await options.confirm(formatCostlyFiles({ _tag: 'Found', groups, status: 'offered' }))
+      if (answer === undefined)
+        return err({ _tag: 'Configuration', message: 'You stopped the setup. Nothing changed.' })
+      status = answer ? 'accepted' : 'declined'
+    }
+  }
+  const marks = status === 'marked' || status === 'accepted' ? formatSensitivePaths(groups) : ''
+  return ok({
+    ...plan,
+    plannedFiles: plan.plannedFiles.map(file => file === newConfig ? { ...file, content: file.content + marks } : file),
+    costlyFiles: { _tag: 'Found', groups, status },
+  })
+}
+
 /** Preview or apply one repository plan. No GitHub calls run during preview. */
 export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Result<OnboardRepoResult, TaskFailure>> {
   const parsedRepo = parseRepositoryName(options.repo)
@@ -669,9 +723,12 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
   const targetDir = validatePathArg(options.dir, '--dir', cwd)
   if (targetDir._tag === 'Err')
     return targetDir
-  const plan = options.reviewOnly
+  const setup = options.reviewOnly
     ? await planReviews(options, relayRes.value)
     : planWorkflows(options, relayRes.value, cwd)
+  if (setup._tag === 'Err')
+    return setup
+  const plan = await planCostlyFiles(setup.value, options, targetDir.value)
   if (plan._tag === 'Err')
     return plan
 
@@ -836,6 +893,11 @@ export function formatOnboardTextOutput(result: OnboardRepoResult, options: { va
     for (const file of result.plannedFiles)
       lines.push(`  - ${file.relativePath}`)
   }
+
+  if (result.costlyFiles)
+    lines.push('', formatCostlyFiles(result.costlyFiles, result.reviewOnly).trimEnd())
+  if (result.costlyFiles?._tag === 'Found' && result.costlyFiles.status === 'offered')
+    lines.push('To mark them, add --mark-sensitive to the command.')
 
   if (result.reviewOnly) {
     lines.push('', 'Only non-draft pull requests from this repository trigger reviews.')
