@@ -92,6 +92,7 @@ import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import { findSharedLogins, isLoginProgram, signInForService, useServiceLogin } from './service-logins.ts'
 import {
+  explainOldServiceFile,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
@@ -144,6 +145,8 @@ export interface CliDeps {
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  /** The daemon stopped, and no job of it is left. */
+  onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
   now?: () => number
 }
@@ -1372,8 +1375,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
-      if (sandboxRes._tag === 'Err')
-        return emitError(sandboxRes.error, command.json)
+      if (sandboxRes._tag === 'Err') {
+        const oldFile = await explainOldServiceFile({ env, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
+        return emitError(oldFile ? { _tag: 'Configuration', message: `The daemon did not start. ${oldFile}` } : sandboxRes.error, command.json)
+      }
 
       const sandboxBackend = sandboxRes.value
       const daemonEnv = useServiceLogin(env)
@@ -1451,6 +1456,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         process.on('SIGINT', onSigInt)
         process.on('SIGTERM', onSigTerm)
       })
+      if (daemon.activeJobIds().length === 0)
+        deps.onDaemonStopped?.()
       return 0
     }
 
@@ -2111,6 +2118,8 @@ function currentFolder(): string | undefined {
   }
 }
 
+const RELAY_CLOSE_WAIT_MS = 2000
+
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   // First, so that everything below uses the machine's own programs.
   const onlyInProject = keepMachineFolders(process.env, currentFolder())
@@ -2139,6 +2148,9 @@ export async function runCliMain(argv: readonly string[] = process.argv.slice(2)
         answered = true
         process.stdout.write(text)
       },
+      // A relay that is gone, or that never answers the close, keeps the connection open, and with it this process.
+      // The WebSocket of Node.js cannot drop it. The timer does not hold a process that ends by itself.
+      onDaemonStopped: () => void setTimeout(() => process.exit(), RELAY_CLOSE_WAIT_MS).unref(),
     })
     if (command === 'review' && process.exitCode === 1 && !answered)
       explainPrograms()

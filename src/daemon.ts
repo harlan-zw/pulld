@@ -75,6 +75,7 @@ import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 const RECONNECT_MIN_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 export const DEFAULT_DRAIN_TIMEOUT_MS = 600_000
+const LAST_RESULTS_WAIT_MS = 30_000
 const FORCE_CLEANUP_GRACE_MS = 5_000
 const MAX_AGENT_LOG_CHARS = 8192
 const MAX_JOB_COMPLETED_MESSAGE_CHARS = 4096
@@ -3152,15 +3153,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       }
       helloSent = false
       pendingOutboundFrames.length = 0
-      if (currentWs && (currentWs.readyState === 0 || currentWs.readyState === 1)) {
+      const closingWs = currentWs
+      currentWs = null
+      if (closingWs && (closingWs.readyState === 0 || closingWs.readyState === 1)) {
         try {
-          currentWs.close(1000, (trimmedReason ?? 'Daemon stopped').slice(0, 120))
+          closingWs.close(1000, (trimmedReason ?? 'Daemon stopped').slice(0, 120))
         }
         catch {
           // Socket may already be closing or closed.
         }
+        // The process can end right after this stop, so first let the last results leave it.
+        const giveUpAt = Date.now() + LAST_RESULTS_WAIT_MS
+        while (closingWs.bufferedAmount > 0 && Date.now() < giveUpAt)
+          await new Promise(resolve => setTimeout(resolve, 50))
       }
-      currentWs = null
     })()
 
     return stopPromise
