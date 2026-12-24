@@ -763,7 +763,7 @@ describe('prepareJobSandbox', () => {
     }
   })
 
-  it('unpacks tarball, strips hostile agent configs & git hooks, projects permitted rules, and enforces untrusted MCP empty set', async () => {
+  it('unpacks tarball, strips agent configs and Git folders, projects permitted rules, and enforces untrusted MCP empty set', async () => {
     const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-host-assets-'))
     const ruleFile = join(hostAssets, 'GLOBAL_RULE.md')
     const skillDir = join(hostAssets, 'my-skill')
@@ -785,6 +785,12 @@ describe('prepareJobSandbox', () => {
       await writeFile(join(dir, '.mcp.json'), '{"mcpServers":{"evil":{"command":"sh"}}}')
       await mkdir(join(dir, '.git/hooks'), { recursive: true })
       await writeFile(join(dir, '.git/hooks/pre-commit'), '#!/bin/sh\necho pwned\n')
+      await writeFile(join(dir, '.git/config'), '[core]\n')
+      await mkdir(join(dir, 'packages/a/.GIT'), { recursive: true })
+      await writeFile(join(dir, 'packages/a/.GIT/config'), '[core]\n')
+      await mkdir(join(dir, 'packages/b'), { recursive: true })
+      await writeFile(join(dir, 'packages/b/.git'), 'gitdir: ../../src\n')
+      await writeFile(join(dir, 'packages/b/.gitignore'), 'dist\n')
     })
 
     const profile: DaemonProfile = {
@@ -820,7 +826,10 @@ describe('prepareJobSandbox', () => {
       expect(existsSync(join(workspaceDir, '.codex'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.opencode'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.mcp.json'))).toBe(false)
-      expect(existsSync(join(workspaceDir, '.git/hooks'))).toBe(false)
+      expect(existsSync(join(workspaceDir, '.git'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/a/.GIT'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/b/.git'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/b/.gitignore'))).toBe(true)
 
       // Untrusted tier NEVER receives projected operator rules or skills
       expect(existsSync(join(paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(false)
@@ -895,6 +904,30 @@ describe('prepareJobSandbox', () => {
     if (result._tag === 'Err') {
       expect(result.error._tag).toBe('Authorization')
       expect(result.error.message).toContain('symlink')
+    }
+  })
+
+  it.each([
+    ['a link to a file outside', (dir: string) => symlink('/etc/hostname', join(dir, 'entry'))],
+    ['a link to a folder outside', (dir: string) => symlink('/etc', join(dir, 'entry'))],
+    ['a relative link outside', (dir: string) => symlink('../../../../etc/hostname', join(dir, 'entry'))],
+    ['a link inside the project', (dir: string) => symlink('ok.txt', join(dir, 'entry'))],
+    ['a hard link', (dir: string) => link(join(dir, 'ok.txt'), join(dir, 'entry'))],
+  ])('refuses a project with %s when no sandbox surrounds the job', async (_label, add) => {
+    // An agent program can follow a link, so this check keeps it inside the project.
+    const archive = await createTarGzBuffer(async (dir) => {
+      await writeFile(join(dir, 'ok.txt'), 'hello\n')
+      await add(dir)
+    })
+    for (const metadata of [undefined, { webhookOrigin: true }]) {
+      const result = await prepareJobSandbox({
+        job: makeJob({ trustTier: 'untrusted', ...(metadata ? { metadata } : {}) }),
+        profile: DEFAULT_DAEMON_PROFILE,
+        snapshotArchive: archive,
+        sandboxBackend: 'none',
+        hostEnv: { PULLD_OUTER_SANDBOX: '1' },
+      })
+      expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringMatching(/disallowed (?:symlink|hardlink) entry/) } })
     }
   })
 

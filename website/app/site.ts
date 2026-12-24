@@ -25,6 +25,8 @@ export const headerLinks: SiteLink[] = [
 export const footerLinks: SiteLink[] = [
   { label: 'Docs', to: '/docs/' },
   { label: 'Where your code goes', to: '/docs/where-your-code-goes/' },
+  { label: 'Alternatives', to: '/compare/self-hosted-code-review/' },
+  { label: 'Claude review guide', to: '/guides/claude-code-review-github-action/' },
   { label: 'Price', to: '/#license' },
   { label: 'Support', to: '/support/' },
   { label: 'Privacy', to: '/privacy/' },
