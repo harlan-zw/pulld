@@ -2067,6 +2067,8 @@ async function evaluateFreshPrRevisionAndCi(options: {
 export async function publishWebhookJobOutputs(options: {
   record: WebhookJobRecord
   proposals: readonly SafeOutputProposal[]
+  /** The daemon knows the question about earlier problems. */
+  checksEarlier: boolean
   status: 'succeeded' | 'failed' | 'cancelled'
   message?: string
   appAuth: GitHubAppAuth
@@ -2226,6 +2228,7 @@ export async function publishWebhookJobOutputs(options: {
   ]
 
   const publisherOptions: SafePublisherOptions = {
+    ...(options.checksEarlier ? {} : { outdatedReviewer: true }),
     renames: readRenames(options.record.changedFiles, undefined),
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],

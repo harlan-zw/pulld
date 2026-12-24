@@ -5242,7 +5242,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
     const renames = readRenames(reviewFiles, capturedDiff?.diff)
     const currentProblems = followRenames(earlierProblems, renames)
-    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
+    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
     const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
       const scrubbedPrimary = addOpenProblems(primaryReview)
@@ -5532,7 +5532,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
     uncheckedBlocker = lostBlockers > 0
-      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
+      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, isOutdated: !checksEarlier, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
     // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
     const hold = notRead
       ? { reason: notRead, label: 'file not read' }

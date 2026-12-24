@@ -4947,6 +4947,7 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()
     const proposalsByRound = new Map<number, SafeOutputProposal[]>()
     let latestRound = 0
+    let checksEarlier = false
     for (const eventRow of eventRows) {
       let raw: unknown
       try {
@@ -4956,6 +4957,8 @@ export class BridgeRelay extends DurableObject<Env> {
         continue
       }
       const parsed = parseJobEventPayload(raw)
+      if (parsed._tag === 'Ok' && parsed.value.type === 'job.claimed')
+        checksEarlier = parsed.value.checksEarlier === true
       if (parsed._tag === 'Ok' && parsed.value.type === 'job.proposal') {
         const list = proposalsByRound.get(parsed.value.round) ?? []
         list.push(parsed.value.proposal)
@@ -5042,6 +5045,7 @@ export class BridgeRelay extends DurableObject<Env> {
       const pubRes = await publishWebhookJobOutputs({
         record,
         proposals,
+        checksEarlier,
         status,
         ...(message !== undefined ? { message } : {}),
         appAuth,

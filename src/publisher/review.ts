@@ -206,6 +206,7 @@ export async function publishPostReview(
     before,
     raised,
     checks: proposal.priorChecks,
+    ...(options.outdatedReviewer ? { isOutdated: true } : {}),
     partial: isPartial,
     dismissed,
     ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
@@ -421,6 +422,8 @@ export async function publishPostReview(
   let reviewId: number | undefined
   if (candidates.length > 0) {
     const existingFingerprints = new Set<string>()
+    // Two threads of an older release can carry one id. We know which problem each of them is about.
+    const ownIds = new Map(ownThreads.map(({ comment, problem }) => [comment.id, problem.id]))
     const existingBotLocations: Array<{ path: string, line: number }> = []
     // The reviewer told these apart from what it found now, so a finding beside them is another problem.
     const answered = new Set(proposal.priorChecks?.map(check => check.id))
@@ -445,7 +448,8 @@ export async function publishPostReview(
             const [fingerprint] = fingerprints
             if (!fingerprint)
               continue
-            for (const fp of fingerprints)
+            const ownId = ownIds.get(item.id)
+            for (const fp of ownId ? [ownId] : fingerprints)
               existingFingerprints.add(fp)
             const activeLine = typeof item.line === 'number' && Number.isSafeInteger(item.line) && item.line > 0
               ? item.line

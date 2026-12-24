@@ -267,7 +267,7 @@ export interface RepairLineageState {
   priorBlockingFingerprints: string[]
 }
 
-type IdentifiedFinding = ReviewFindingProposal & { id?: string }
+type IdentifiedFinding = ReviewFindingProposal & { id?: string } & Pick<StoredProblem, 'threads' | 'unsure'>
 
 export interface CanonicalReviewInput extends ReviewBranding {
   reviewContext?: string[]
@@ -1490,6 +1490,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
                 ),
               )
 
+  // The mark of a partly read review is about the review, not about the code.
+  const problems = [...[...blocking, ...listedFollowUps].filter(finding => !isPartialReview([finding])).map(storedProblem), ...(input.closedProblems ?? [])]
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...reviewedCommitMarkers(input),
@@ -1504,14 +1506,13 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
-      // The mark of a partly read review is about the review, not about the code.
-      problems: [...[...blocking, ...listedFollowUps].filter(finding => !isPartialReview([finding])).map(storedProblem), ...(input.closedProblems ?? [])],
+      problems,
       ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}),
       ...unclearedReview(input.partial, verdict),
     }),
   ]
 
-  const previousLines = earlierLines(input)
+  const previousLines = earlierLines(input, problems)
 
   const commitRef = commitLink(input.repository, input.headSha)
   const place = commitRef ? ` in ${commitRef}` : ''
@@ -1608,8 +1609,10 @@ function unclearedReview(partial: PartialReview | undefined, result: ReviewResul
   return partial?.previousReview && !blocksMerge({ result, problems: [] }) ? { previous: partial.previousReview } : {}
 }
 
+const MIXED_UP_LINE = 'We cannot tell if this is repaired. It can be one problem that moved, or two. Both stay open until both are gone.'
+
 /** One line for each problem of an earlier review, and what nobody can check any more. */
-function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<LegacyReviewInput, 'closedProblems' | 'headSha' | 'lostBlockers'>): string[] {
+function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<LegacyReviewInput, 'closedProblems' | 'headSha' | 'lostBlockers'>, stored: readonly StoredProblem[] = closedProblems): string[] {
   // A problem that was fixed on an earlier commit has had its line already.
   const shown = closedProblems.filter(problem => problem.state !== 'fixed' || problem.commit === headSha)
   const lines = shown.slice(0, MAX_CLOSED_LINES).map(problem => `- ${CLOSED_LABELS[problem.state]} · ${cleanFindingSummary(problem.summary)}`)
@@ -1618,6 +1621,7 @@ function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<Legac
   const [problems, checked] = lostBlockers === 1 ? ['1 problem', 'it was'] : ['some problems', 'they were']
   return [
     ...(lines.length > 0 ? [...lines, ''] : []),
+    ...(stored.some(problem => problem.unsure) ? [MIXED_UP_LINE, ''] : []),
     ...(lostBlockers ? [`We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is repaired, delete this comment and start a new review.`, ''] : []),
   ]
 }
@@ -1636,6 +1640,9 @@ export function storedProblem(finding: IdentifiedFinding): StoredProblem {
     ...(why ? { why } : {}),
     ...(fix ? { fix } : {}),
     state: 'open',
+    exact: true,
+    ...(finding.unsure ? { unsure: true } : {}),
+    ...(finding.threads?.length ? { threads: finding.threads } : {}),
   }
 }
 

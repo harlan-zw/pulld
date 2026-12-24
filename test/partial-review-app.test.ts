@@ -13,7 +13,7 @@ const slow = { summary: 'Slow query', proof: 'It scans the table.', severity: 'm
 const review = (findings: Review['findings'] = []): Review => ({ type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], value: 90, visionFit: 'Aligned', scopeFit: 'Focused', findings })
 
 /** The relay publishes a review as the GitHub App. An earlier review found a problem, and its thread is still open. */
-async function publish(proposals: SafeOutputProposal[], earlier = true, notes: string[] = []) {
+async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checksEarlier = true }: { notes?: string[], checksEarlier?: boolean } = {}) {
   const author = { user: { login: 'pulld-test[bot]', type: 'Bot' }, performed_via_github_app: { id: 123 } }
   const overview = renderCanonicalReviewComment({ repository: 'acme/repo', prNumber: 12, headSha: oldSha, baseRef: 'main', reviewedBaseSha: baseSha, findings: [auth] })
   const thread = renderInlineFindingComment(auth, { headSha: oldSha })
@@ -24,6 +24,7 @@ async function publish(proposals: SafeOutputProposal[], earlier = true, notes: s
   await publishWebhookJobOutputs({
     record: { trustedPolicyYaml: 'preset: rapid\nautoMerge: true\n', nestedPolicies: [], jobId: 'j', repo: 'acme/repo', prNumber: 12, checkRunId: 42, headSha, baseSha, baseRef: 'main', isFork: false, allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], changedFiles: [file], securityPassCompleted: true } as never,
     proposals,
+    checksEarlier,
     status: 'succeeded',
     autoMergePaused: false,
     appAuth: { appId: 123, token: async () => ok({ token: 't', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }), identity: async () => ok({ id: 123, slug: 'pulld-test' }), invalidate: () => {} },
@@ -113,7 +114,15 @@ it('believes the most careful of two reviews about an earlier problem', async ()
 it('leaves out a problem that a person dismissed, also when the reviewer raises it again', async () => {
   const again = [review([auth])]
   expect(await publish(again)).toMatchObject({ labels: ['pulld:blocked'], check: { conclusion: 'action_required' } })
-  const seen = await publish(again, true, [formatDismissedMarker(findingFingerprint(auth))])
+  const seen = await publish(again, true, { notes: [formatDismissedMarker(findingFingerprint(auth))] })
   expect(seen).toMatchObject({ labels: ['pulld:needs-review'], check: { conclusion: 'success' } })
   expect(seen.comment).not.toContain('Auth is bypassed')
+})
+
+it('follows a problem that moved on an old daemon, and says how to get the check', async () => {
+  const moved = [review([{ ...auth, line: 200 }])]
+  expect(readReviewResult((await publish(moved, true, { checksEarlier: false })).comment)?.problems).toMatchObject([{ line: 200 }])
+  // A new daemon could have said where the problem is now, so its silence is a doubt.
+  expect(readReviewResult((await publish(moved)).comment)?.problems).toMatchObject([{ line: 200, unsure: true }, { line: 1, unsure: true }])
+  expect((await publish([review()], true, { checksEarlier: false })).comment).toContain('Update Pulldemon where your reviews run.')
 })
