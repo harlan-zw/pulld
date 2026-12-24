@@ -159,10 +159,15 @@ describe.runIf(enabled)(`the background service with ${manager}`, () => {
     await relay.waitForConnection(0)
     expect(readRunningVersion()).toBe(published)
 
+    // A repair of the old version runs during the whole update.
+    relay.send(repairJob('repair-1'))
+    await waitForEvent('job.claimed')
     await add(built())
     const before = relay.connections()
     const forced = await run('pulldemon service install --force')
-    expect(forced).toMatchObject({ code: 0, text: expect.stringContaining('The service is running.') })
+    expect(forced).toMatchObject({ code: 0, text: expect.stringContaining('A job is still running. The service finishes it first') })
+    await waitForEvent('job.completed')
+    expect(lastEvent('job.completed')).toMatchObject({ status: 'succeeded' })
     await relay.waitForConnection(before)
     expect(readRunningVersion()).toBe('99.0.0-test')
   }, 240_000)
