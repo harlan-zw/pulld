@@ -33,6 +33,8 @@ export interface FinishedReview {
   diffText: string
   built?: readonly string[]
   partial?: ReviewReport['partial']
+  security?: ReviewReport['security']
+  failsCheck?: boolean
   /** Why the answer of the reviewer is not whole. One entry for each reason. */
   lostAnswer?: readonly string[]
   leftOut?: string
@@ -98,6 +100,8 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(input.caution ? { caution: input.caution } : {}),
     ...(input.autoMerge ? { autoMerge: true } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
+    ...(input.security ? { security: input.security } : {}),
+    ...(input.failsCheck ? { failsCheck: true } : {}),
     ...(input.lostAnswer?.length
       ? isUnconfirmed
         ? { unconfirmed: input.lostAnswer[0]! }

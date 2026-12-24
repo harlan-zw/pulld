@@ -122,11 +122,12 @@ The full workflow can label open, non-draft pull requests when it has write acce
 
 | Label | Meaning |
 | --- | --- |
-| `pulld:ready` | Pulldemon marked the current commit Ready and CI passed. |
-| `pulld:needs-review` | Pulldemon marked the change Review or Delicate, or could not confirm that CI passed. |
+| `pulld:ready` | No problem is left, nothing asks a person to look, and CI passed. |
+| `pulld:needs-review` | A person must look first, or Pulldemon could not confirm that CI passed. The comment says why. |
 | `pulld:blocked` | Pulldemon found a blocker, recommended dismissal or saw a failed check. |
 | `pulld:working` | Pulldemon is reviewing, repairing or waiting for CI. |
 
+The label, the check and the first line of the comment say the same.
 Filter the list with `is:pr is:open label:"pulld:ready"`.
 If you enable fork reviews separately, `pulld:review` requests a review.
 Status labels never request a merge.

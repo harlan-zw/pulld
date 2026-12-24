@@ -91,8 +91,8 @@ export function describeLostBlockers(count: number): string {
   return `We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is fixed, delete this comment and start a new review.`
 }
 
-/** Shown once, when the release that reviewed is too old to check earlier problems. */
-export const UPDATE_HINT = 'Update Pulldemon where your reviews run, and it checks this again.'
+/** Shown when the release that reviewed cannot check earlier problems. The first release that asks about them is 0.30.1. */
+export const UPDATE_HINT = 'Update Pulldemon on the machine that runs your reviews to 0.30.1.'
 const MAX_CLOSED_LINES = 10
 const CLOSED_LABELS = { 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' } as const
 const SECTION_OVERHEAD = 400
@@ -145,6 +145,8 @@ export interface PartialReview {
   gap?: string
   /** Set when this review fails the check of its commit. */
   failedCommit?: string
+  /** Set when only the separate security check is missing, with its cause. The reviewer read the whole change. */
+  security?: { cause?: string }
   /** Changed files that did not fit in the review. */
   omittedFiles?: readonly string[]
   /** The headline of an earlier review that blocked. A partial review does not clear it. */
@@ -211,14 +213,16 @@ export function describeSkippedSecurityCheck(verdict: string): string {
 }
 
 /** A review that missed a file always asks for a person, so no renderer can call it Ready. */
-function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string, closedProblems?: readonly StoredProblem[], lostBlockers?: number }): ReviewRiskFlag | undefined {
+function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string, closedProblems?: readonly StoredProblem[], lostBlockers?: number, asksPerson?: boolean }): ReviewRiskFlag | undefined {
   if (input.riskFlag)
     return input.riskFlag
   if (input.partial)
     return { kind: 'review', label: 'partial review' }
   if (input.notRead)
     return { kind: 'review', label: UNREAD_FILE_LABEL }
-  return input.lostBlockers || input.closedProblems?.some(isUncheckedBlocker) ? { kind: 'review', label: UNCHECKED_PROBLEM_LABEL } : undefined
+  if (input.lostBlockers || input.closedProblems?.some(isUncheckedBlocker))
+    return { kind: 'review', label: UNCHECKED_PROBLEM_LABEL }
+  return input.asksPerson ? { kind: 'review', label: 'a person must look' } : undefined
 }
 
 /**
@@ -341,6 +345,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The words of the comment ask a person for something, so the result must not say more. */
+  asksPerson?: boolean
   /** The change needs a separate security check, which did not run because of the problems in this review. */
   securityCheckSkipped?: boolean
 }
@@ -371,6 +377,8 @@ export interface LegacyReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The words of the comment ask a person for something, so the result must not say more. */
+  asksPerson?: boolean
   /** The change needs a separate security check, which did not run because of the problems in this review. */
   securityCheckSkipped?: boolean
 }

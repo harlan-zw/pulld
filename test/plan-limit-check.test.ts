@@ -47,7 +47,10 @@ it.each<[string, Partial<Scenario>]>([
 it('posts the finished first pass as partial and ends grey when only the security pass reaches the limit', async () => {
   const seen = await reviewAtLimit({ jobs: [reviewed([]), limit()], policy: TWO_PASSES })
   expect(seen).toMatchObject({ check: 'neutral', jobFails: false, labels: ['pulld:needs-review'] })
-  expect(seen.comment).toMatch(/Reviewed \S+, but only a part of it\. The security check did not finish\. The plan that runs reviews here reached its limit\./)
+  // The reviewer read the whole change. Only the separate check is missing.
+  expect(seen.comment).toContain('🟡 **Please run the review again. The security check did not finish.**\n\nThe plan that runs reviews here reached its limit.')
+  expect(seen.comment).toContain('No problems found in the rest.')
+  expect(seen.comment).not.toMatch(/only a part of it|read the rest yourself|review check fails/)
   expect(seen.comment).toContain('This review will not block your merge.')
   expect(resultOf(seen.comment).result).not.toBe('ready')
 })
@@ -85,7 +88,7 @@ it('keeps the blocker through a partial review of its own', async () => {
     edit: rewordVisibleText,
   })
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
-  expect(seen.comment).toContain('🟡 **Please check 1 earlier problem. This review did not read everything.**')
+  expect(seen.comment).toContain('🟡 **Please check 1 earlier problem. The security check did not finish.**')
   expect(readFinishedReview(seen.comment)?.problems.map(problem => problem.summary)).toEqual(['Login check is skipped'])
 })
 

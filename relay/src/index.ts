@@ -4712,6 +4712,7 @@ export class BridgeRelay extends DurableObject<Env> {
         backend: config.provider === 'anthropic' ? 'claude' : 'codex',
         model: config.model,
         checksEarlier: true,
+        asksEarlier: true,
       },
       'running',
       'relay-fallback',
@@ -5027,7 +5028,7 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       const parsed = parseJobEventPayload(raw)
       if (parsed._tag === 'Ok' && parsed.value.type === 'job.claimed')
-        checksEarlier = parsed.value.checksEarlier === true
+        checksEarlier = parsed.value.asksEarlier === true
       if (parsed._tag === 'Ok' && parsed.value.type === 'job.completed')
         ruleFiles = parsed.value.ruleFiles
       if (parsed._tag === 'Ok' && parsed.value.type === 'job.proposal') {

@@ -8,7 +8,7 @@ const BANNED = [
   [/\b(?:Oops|Uh oh|Sorry|please note)\b/i, 'filler'],
 ] as const
 
-const FIRST_LINE = /^(?:🟢 \*\*(?:No (?:new )?problems found|No important problems found\. Claude left out smaller ones|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No (?:important |new )?problems (?:found|left)(?:, but a check failed\.(?: Claude left out smaller ones\.)?| so far\.(?: Claude left out smaller ones\.)? Checks are still running\.|\.(?: Claude left out smaller ones\.)? Look at your checks before you merge\.))\*\*|🔴 \*\*Fix \d+ problems? before you merge\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
+const FIRST_LINE = /^(?:🟢 \*\*(?:No (?:new )?problems found|No important problems found\. Claude left out smaller ones|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No (?:important |new )?problems (?:found|left)(?:, but (?:a check failed|no test ran|we could not read your checks)\.(?: Claude left out smaller ones\.)?| so far\.(?: Claude left out smaller ones\.)? Checks are still running\.|\.(?: Claude left out smaller ones\.)? Look at your checks before you merge\.))\*\*|🔴 \*\*(?:Fix \d+ problems? before you merge|Please check that you want this change)\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
 
 /** What a reader sees before they open anything. Code, links and the label are not prose. */
 function visible(text: string): string {
@@ -54,4 +54,4 @@ export function lintReviewText(raw: string, kind: 'comment' | 'terminal'): strin
 }
 
 /** Says that a problem is fixed. "We could not tell if this is fixed" and what must happen first are no claims. */
-export const CLAIMS_FIXED = /\bfixed\b(?<!could not tell if this is fixed|when these problems are fixed|until both are fixed|every earlier problem is fixed)/i
+export const CLAIMS_FIXED = /\bfixed\b(?<!could not tell if this is fixed|when these problems are fixed|until both are fixed|every earlier problem is fixed|when the problem is fixed)/i

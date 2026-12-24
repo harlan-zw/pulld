@@ -22,7 +22,7 @@ const blocker: ReviewFindingProposal = {
   fix: 'Log the user id.',
   severity: 'high',
   confidence: 95,
-  path: 'src/login.ts',
+  path: 'src/session.ts',
   line: 42,
 }
 const note: ReviewFindingProposal = { summary: 'The retry has no test', proof: 'No test covers it.', severity: 'medium', confidence: 80, path: 'src/retry.ts', line: 7 }
@@ -53,7 +53,7 @@ class Socket implements ActionWebSocket {
 function pullRequest() {
   const comments: { id: number, body: string, user: { login: string } }[] = []
   const threads: { id: string, isResolved: boolean, comment: { id: number, body: string, path: string, line: number | null, original_line?: number } }[] = []
-  const diff = { text: `diff --git a/src/login.ts b/src/login.ts\n--- a/src/login.ts\n+++ b/src/login.ts\n${patch}\n` }
+  const diff = { text: `diff --git a/src/session.ts b/src/session.ts\n--- a/src/session.ts\n+++ b/src/session.ts\n${patch}\n` }
   const prompts: string[] = []
   const jobs: { metadata?: { prContext?: { priorFindings?: { fingerprint: string, line?: number }[] } } }[] = []
   const written: string[] = []
@@ -62,7 +62,7 @@ function pullRequest() {
   let push = 0
 
   /** `later` holds the answers of a second pass, such as the security pass. */
-  async function review(findings: ReviewFindingProposal[], priorChecks?: PriorCheck[], daemon: { checksEarlier?: true } = { checksEarlier: true }, readsAll = true, later?: PriorCheck[]) {
+  async function review(findings: ReviewFindingProposal[], priorChecks?: PriorCheck[], daemon: { asksEarlier?: true } = { asksEarlier: true }, readsAll = true, later?: PriorCheck[]) {
     push++
     const head = { sha: String(push).repeat(40), ref: 'feat/x', repo: { full_name: repository } }
     const proposal: SafeOutputProposal = { type: 'post_review', prNumber: 5, event: 'COMMENT', body: '', comments: [], findings, value: 80, ...(priorChecks ? { priorChecks } : {}) }
@@ -122,7 +122,7 @@ function pullRequest() {
         if (path === '/pulls/5')
           return Response.json({ number: 5, state: 'open', draft: false, base, head, labels: [] })
         if (path === '/pulls/5/files')
-          return Response.json([{ filename: 'src/login.ts', status: 'modified', additions: 1, deletions: 1, patch }])
+          return Response.json([{ filename: 'src/session.ts', status: 'modified', additions: 1, deletions: 1, patch }])
         if (path === '/pulls/5/comments')
           return Response.json(threads.map(({ comment }) => ({ ...comment, user: { login: 'github-actions[bot]' } })))
         if (path === '/pulls/5/reviews') {
@@ -172,16 +172,16 @@ describe('an earlier problem after a new push', () => {
     expect(pr.written.join('\n')).not.toMatch(CLAIMS_FIXED)
   })
 
-  it('says once that an update brings the check back when the daemon is too old to know the question', async () => {
+  it('says that an update brings the check back when the daemon is too old to know the question', async () => {
     const pr = pullRequest()
     await pr.review([blocker], undefined, {})
     expect(pr.written.join('\n')).not.toContain('Update Pulldemon')
     const { comment, threads } = await pr.review([], undefined, {})
-    expect(comment).toContain('Not checked on this commit: The token is written to the log.\n\nUpdate Pulldemon where your reviews run, and it checks this again.\n')
+    const words = `Not checked on this commit: The token is written to the log.\n- [ ] Dismiss <!-- pulld:action:dismiss:${id} -->\n\nUpdate Pulldemon on the machine that runs your reviews to 0.30.1. Or tick Dismiss when the problem is fixed.\n`
+    expect(comment).toContain(words)
     expect(threads).toMatchObject([{ isResolved: false }])
-    const later = await pr.review([], undefined, {})
-    expect(later.comment).toContain('Not checked on this commit: The token is written to the log.')
-    expect(later.comment).not.toContain('Update Pulldemon')
+    // It stays yellow until somebody does one of the two, so the reason stays too.
+    expect((await pr.review([], undefined, {})).comment).toContain(words)
     expect(pr.written.join('\n')).not.toMatch(CLAIMS_FIXED)
   })
 
@@ -222,7 +222,7 @@ describe('an earlier problem after a new push', () => {
     const { comment, threads, result } = await pr.review([], [{ id, answer, line: 51 }])
     expect(result).toBe('blocked')
     expect(comment).toContain('**The token is written to the log.**')
-    expect(comment).toContain('src/login.ts#L51')
+    expect(comment).toContain('src/session.ts#L51')
     expect(threads).toMatchObject([{ isResolved: false }])
     if (answer === 'still there') {
       expect(comment).toContain('\nStill there as of [`2222222`]')
@@ -313,8 +313,8 @@ describe('an earlier problem after a new push', () => {
   })
 
   it.each<[string, ReviewFindingProposal[], PriorCheck[]]>([
-    ['a small finding is raised two lines away', [{ ...note, path: 'src/login.ts', line: 44, severity: 'low', confidence: 70, summary: 'Rename this variable' }], [{ id, answer: 'still there' }]],
-    ['the reviewer cannot tell, beside a new finding', [{ ...note, path: 'src/login.ts', line: 44 }], [{ id, answer: 'cannot tell' }]],
+    ['a small finding is raised two lines away', [{ ...note, path: 'src/session.ts', line: 44, severity: 'low', confidence: 70, summary: 'Rename this variable' }], [{ id, answer: 'still there' }]],
+    ['the reviewer cannot tell, beside a new finding', [{ ...note, path: 'src/session.ts', line: 44 }], [{ id, answer: 'cannot tell' }]],
     ['the answers disagree', [], [{ id, answer: 'gone' }, { id, answer: 'still there' }]],
     ['a finding in the same place says it in other words', [{ ...blocker, line: 44, summary: 'The log still holds a secret' }], [{ id, answer: 'gone' }]],
   ])('keeps the blocker when %s', async (_name, raised, checks) => {
@@ -381,7 +381,7 @@ describe('an earlier problem after a new push', () => {
   it('believes a "gone" when only a small note is raised beside the repaired line', async () => {
     const pr = pullRequest()
     await pr.review([blocker])
-    const { result, comment } = await pr.review([{ ...note, path: 'src/login.ts', line: 44 }], [{ id, answer: 'gone' }])
+    const { result, comment } = await pr.review([{ ...note, path: 'src/session.ts', line: 44 }], [{ id, answer: 'gone' }])
     expect(result).toBe('ready')
     expect(comment).toMatch(/~~The token is written to the log\.~~ Fixed as of \[/)
   })
@@ -436,10 +436,10 @@ describe('an earlier problem after a new push', () => {
   it.each([
     ['closed on silence', 'The token is written to the log', '🟢 **Fixed in [`e822923`](https://github.com/o/r/commit/e822923)**\n\n~~The token is written to the log~~ · `high · 95%`'],
     ['left open, with stars in its title', 'The glob `src/**/*.ts` skips tests', '🟠 **The glob `src/**/*.ts` skips tests** · `high · 95%` · blocks merge'],
-    ['wrote in a way that we do not know', 'An earlier problem in src/login.ts', 'login() logs it. `high · 95%`'],
+    ['wrote in a way that we do not know', 'An earlier problem in src/session.ts', 'login() logs it. `high · 95%`'],
   ])('names the problem in a thread that release 0.26.0 %s', (_name, summary, words) => {
     const body = `<!-- pulld:finding:${id} -->\n<!-- pulld:reviewed-sha:${'a'.repeat(40)} -->\n${words}\n\nlogin() logs it.`
-    const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+    const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body, path: 'src/session.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
     const { problems } = recallProblems({ review: undefined, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
     expect(problems).toMatchObject([{ id, summary, severity: 'high' }])
     expect(problems[0]!.state).not.toBe('fixed')
@@ -592,7 +592,7 @@ describe('an earlier problem after a new push', () => {
 
     it('does not turn a remark without a rating into a blocker', () => {
       const remark = `<!-- pulld:finding:${'c'.repeat(64)} -->\nnit: rename this variable`
-      const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: remark, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+      const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: remark, path: 'src/session.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
       expect(recallProblems({ review: undefined, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } }).problems).toEqual([])
     })
 
@@ -695,7 +695,7 @@ describe('an earlier problem after a new push', () => {
   })
 
   describe('a comment that an older release wrote', () => {
-    const stored = (line: number): StoredProblem => ({ id, summary: blocker.summary, path: 'src/login.ts', line, severity: 'high', confidence: 95, state: 'open' })
+    const stored = (line: number): StoredProblem => ({ id, summary: blocker.summary, path: 'src/session.ts', line, severity: 'high', confidence: 95, state: 'open' })
     const marked = (line: number | null, from: number) => ({ id: `T${from}`, isResolved: false, comments: { nodes: [{ databaseId: from, body: `<!-- pulld:finding:${id} -->\n${formatProblemMarker(stored(from))}\n🟠 **${blocker.summary}** · \`high · 95%\``, path: blocker.path, line, author: { __typename: 'Bot', login: 'pulld-bot' } }] } })
     const recall = (problems: StoredProblem[], threads: unknown[]) => recallProblems({ review: { result: 'blocked', problems }, threads, trustOptions: { actorLogin: 'pulld-bot[bot]' } })
 
@@ -759,8 +759,8 @@ describe('an earlier problem after a new push', () => {
     })
 
     it('counts its remarks when it asked for changes in plain words', () => {
-      const remark = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${'c'.repeat(64)} -->\nThat is an SQL injection.`, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
-      expect(recall([], [remark]).problems).toMatchObject([{ summary: 'An earlier problem in src/login.ts', line: 42, severity: 'high', state: 'open' }])
+      const remark = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${'c'.repeat(64)} -->\nThat is an SQL injection.`, path: 'src/session.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+      expect(recall([], [remark]).problems).toMatchObject([{ summary: 'An earlier problem in src/session.ts', line: 42, severity: 'high', state: 'open' }])
       // It names its blocker, so the remark is only a remark.
       expect(recall([stored(300)], [remark]).problems).toHaveLength(1)
     })
@@ -768,20 +768,20 @@ describe('an earlier problem after a new push', () => {
     /** Release 0.26.0 stored nothing. It showed the title in words, and the thread kept the id of the exact title. */
     const oldThread = (summary: string) => ({ id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${findingFingerprint({ ...blocker, summary })} -->\n🟠 **${summary.replace(/\.$/, '')}** · \`high · 95%\` · blocks merge`, path: blocker.path, line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } })
     const oldComment = (summary: string, place: string) => `<!-- pulld:overview:pr-5 -->\n🟠 **Blocked** · 1 issue to fix before merge\n\n1. **${summary}** \`high · 95%\`  \n   ${place}`
-    const link = `[\`login.ts:42\`](https://github.com/acme/app/blob/${'1'.repeat(40)}/src/login.ts#L42)`
+    const link = `[\`session.ts:42\`](https://github.com/acme/app/blob/${'1'.repeat(40)}/src/session.ts#L42)`
 
     it('reads a title with stars', () => {
       const review = readFinishedReview(oldComment('The glob `src/**/*.ts` skips tests', link))
-      expect(review?.problems).toMatchObject([{ summary: 'The glob `src/**/*.ts` skips tests', path: 'src/login.ts', line: 42 }])
+      expect(review?.problems).toMatchObject([{ summary: 'The glob `src/**/*.ts` skips tests', path: 'src/session.ts', line: 42 }])
       expect(review?.lostBlockers).toBeUndefined()
     })
 
     it.each([
       ['a full stop at the end of its title', 'The token is logged.', link],
-      ['a line that only the base has', 'The token is logged', '`login.ts:42` (base)'],
+      ['a line that only the base has', 'The token is logged', '`session.ts:42` (base)'],
     ])('keeps one problem with %s as one', (_, summary, place) => {
       const { problems, lostBlockers } = recallProblems({ review: readFinishedReview(oldComment(summary.replace(/\.$/, ''), place)), threads: [oldThread(summary)], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
-      expect(problems).toMatchObject([{ id: findingFingerprint({ ...blocker, summary }), path: 'src/login.ts', line: 42 }])
+      expect(problems).toMatchObject([{ id: findingFingerprint({ ...blocker, summary }), path: 'src/session.ts', line: 42 }])
       expect(lostBlockers).toBe(0)
     })
 
@@ -840,10 +840,11 @@ describe('an earlier problem after a new push', () => {
       expect(approved).toBe(false)
     })
 
-    it('approves after a check', async () => {
+    it('asks a person to read the text also after a check, so it approves nothing', async () => {
       const { body, approved } = await publishProse('APPROVE', [{ id, answer: 'gone' }])
-      expect(readReviewResult(body)?.result).toBe('ready')
-      expect(approved).toBe(true)
+      expect(body).toContain('🟡 **Please read the review below.**')
+      expect(readReviewResult(body)).toMatchObject({ result: 'review', problems: [{ id, state: 'fixed' }] })
+      expect(approved).toBe(false)
     })
   })
 
@@ -908,7 +909,7 @@ describe('an earlier problem after a new push', () => {
   it('shows one problem once after its file got a new name, and one repair later', async () => {
     const pr = pullRequest()
     await pr.review([blocker])
-    pr.diff.text = `diff --git a/src/login.ts b/src/auth.ts\nsimilarity index 90%\nrename from src/login.ts\nrename to src/auth.ts\n--- a/src/login.ts\n+++ b/src/auth.ts\n${patch}\n`
+    pr.diff.text = `diff --git a/src/session.ts b/src/auth.ts\nsimilarity index 90%\nrename from src/session.ts\nrename to src/auth.ts\n--- a/src/session.ts\n+++ b/src/auth.ts\n${patch}\n`
     for (const raised of [[{ ...blocker, path: 'src/auth.ts' }], []]) {
       const { comment } = await pr.review(raised, [{ id, answer: 'still there' }])
       expect(readReviewResult(comment)).toMatchObject({ result: 'blocked', problems: [{ id, path: 'src/auth.ts' }] })
@@ -931,11 +932,11 @@ describe('an earlier problem after a new push', () => {
 
   it('knows a problem in a file that got a new name', () => {
     const review = { result: 'blocked' as const, problems: [{ id, ...blocker, state: 'open' as const }] }
-    const diffText = 'diff --git a/src/login.ts b/src/auth/login.ts\nsimilarity index 98%\nrename from src/login.ts\nrename to src/auth/login.ts\n'
+    const diffText = 'diff --git a/src/session.ts b/src/auth/login.ts\nsimilarity index 98%\nrename from src/session.ts\nrename to src/auth/login.ts\n'
     const { problems } = recallProblems({ review, threads: [], trustOptions: {}, renames: readRenames(undefined, diffText) })
     expect(problems).toMatchObject([{ id, path: 'src/auth/login.ts' }])
     // With many edits, Git shows a deleted file and a new one. GitHub still knows the old name.
-    expect([...readRenames([{ path: 'src/auth/login.ts', previousFilename: 'src/login.ts' }], '')]).toEqual([...readRenames(undefined, diffText)])
+    expect([...readRenames([{ path: 'src/auth/login.ts', previousFilename: 'src/session.ts' }], '')]).toEqual([...readRenames(undefined, diffText)])
     const { open, closed } = settleProblems({ before: problems, raised: [{ ...blocker, path: 'src/auth/login.ts' }], checks: [{ id, answer: 'gone' }] })
     expect(open).toMatchObject([{ id, path: 'src/auth/login.ts' }])
     expect(closed).toEqual([])
@@ -955,7 +956,7 @@ describe('an earlier problem after a new push', () => {
 
     it('finds the rest again in its own threads', async () => {
       const pr = pullRequest()
-      const findings = many('src/login.ts')
+      const findings = many('src/session.ts')
       const first = await pr.review(findings)
       expect(readReviewResult(first.comment)?.omitted).toBeGreaterThan(0)
       const partly = await pr.review([], allGone(findings.slice(0, -1)))
@@ -981,7 +982,7 @@ describe('an earlier problem after a new push', () => {
     const before = [{ id, ...blocker, state: 'open' as const }]
     const checks = [{ id, answer: 'gone' as const }]
     expect(settleProblems({ before, raised: [], checks, unread: ['src/other.ts'] }).closed).toMatchObject([{ state: 'fixed' }])
-    expect(settleProblems({ before, raised: [], checks, unread: ['src/login.ts'] })).toMatchObject({ open: [{ id }], closed: [] })
+    expect(settleProblems({ before, raised: [], checks, unread: ['src/session.ts'] })).toMatchObject({ open: [{ id }], closed: [] })
   })
 
   it('reads an old comment with a damaged link', () => {

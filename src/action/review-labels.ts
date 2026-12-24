@@ -1,7 +1,7 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import { blocksMerge, isFinished } from '../core/result.ts'
-import { stopWaiting, updateChecks } from '../core/update-checks.ts'
+import { stopWaiting, updateChecks, waitsForChecks } from '../core/update-checks.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, formatOverviewMarker, readReviewResult } from '../review-format.ts'
@@ -190,7 +190,7 @@ export function createReviewLabels(target: ReviewTarget) {
         return
       const ready = review.result === 'ready'
       const blocked = blocksMerge(review)
-      const waits = review.checks === 'running'
+      const waits = waitsForChecks(body)
       if (blocked && !waits)
         return publish('pulld:blocked')
 
