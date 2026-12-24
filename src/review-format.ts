@@ -83,7 +83,7 @@ const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
 const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*(.+?)\*\*(\s+·.*)?$/u
 const STRUCK_STATUS_LINE_REGEX = /^~~(.+)~~(\s+·[^~]*)?$/
 export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
-const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
+const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*(?:blocks merge\b|Fix before you merge$)/gi
 
 /** Our comment lost them, and no thread holds them. */
 export function describeLostBlockers(count: number): string {
@@ -1800,7 +1800,6 @@ export function renderInlineFindingComment(
   const fingerprint = problemId(finding)
   const summary = cleanFindingSummary(finding.summary)
   const blocking = isBlockingFinding(finding)
-  const detail = `${formatFindingBadge(finding)} · ${blocking ? 'blocks merge' : 'does not block merge'}`
   const proof = cleanText(finding.proof)
   const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
   const cleanedSuggestion = finding.suggestion
@@ -1820,7 +1819,7 @@ export function renderInlineFindingComment(
     formatFindingMarker(fingerprint),
     ...(options.headSha && options.headSha.trim().length > 0 ? [formatReviewedShaMarker(options.headSha.trim())] : []),
     formatProblemMarker(storedProblem(finding)),
-    statusLine(blocking ? 'act' : 'work', summary, detail),
+    statusLine(blocking ? 'act' : 'work', summary, blocking ? 'Fix before you merge' : 'Optional'),
     '',
     proof,
   ]
@@ -1856,7 +1855,7 @@ export function renderResolvedFindingHeader(repository: string | undefined, comm
   return statusLine('ready', `Fixed in ${commitLink(repository, commitSha)}`)
 }
 
-/** Prepends the resolved header, strikes through the original finding summary, and strips `blocks merge`. */
+/** Prepends the resolved header, strikes through the original finding summary, and strips what it asked for. */
 export function renderResolvedThreadBody(existingBody: string, commitSha: string, repository?: string): string {
   const header = renderResolvedFindingHeader(repository, commitSha)
   const rawLines = existingBody.replaceAll('\r\n', '\n').split('\n')

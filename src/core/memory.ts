@@ -34,16 +34,18 @@ export function shortRemark(summary: string): string {
   return summary.length <= MAX_MEMORY_CHARS ? summary : `${summary.slice(0, MAX_MEMORY_CHARS).replace(/\s+\S*$/, '')}…`
 }
 
+/** One short plain phrase that names at least two things. */
+export function isMemoryPhrase(said: string): boolean {
+  return said.length <= MAX_MEMORY_CHARS && !/[\n<>[\]{}]|[.!?:] /.test(said) && !ORDER.test(said) && topicWords(said).size >= 2
+}
+
 /**
- * Reads what the agent wants to remember about a finding. Undefined for more than one short plain phrase, and for a phrase
- * that is too general: it must name at least two things, and one of them must be in the finding itself.
+ * Reads what the agent wants to remember about a finding. Undefined when it is no such phrase, or when nothing in it is in
+ * the finding itself. After this we promise it, so a later review must not ask more than `isMemoryPhrase`.
  */
 export function readMemory(remember: string | undefined, about: string): string | undefined {
   const said = remember?.trim().replace(/\.$/, '') ?? ''
-  if (!said || said.length > MAX_MEMORY_CHARS || /[\n<>[\]{}]|[.!?:] /.test(said) || ORDER.test(said))
-    return
-  const words = topicWords(said)
-  return words.size >= 2 && countShared(words, topicWords(about)) >= 1 ? said : undefined
+  return isMemoryPhrase(said) && countShared(topicWords(said), topicWords(about)) >= 1 ? said : undefined
 }
 
 export interface Memory {
