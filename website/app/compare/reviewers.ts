@@ -108,7 +108,7 @@ export const REVIEWERS: Reviewer[] = [
     href: 'https://github.com/harlan-zw/pulld',
     bestFor: 'You want a small MIT tool that uses your Claude or ChatGPT plan on your own machine, and you do not mind an early one.',
     about: '`npx pulldemon review` starts the Claude Code that you installed, on your own Claude plan. It works on Linux, in WSL2 and on a Mac. On a Mac we have tested it with a made-up login only, not with a real person’s. On Linux, `--driver codex` uses Codex and your ChatGPT plan instead. It posts nothing unless you ask. It is early, and the tools above are further along.',
-    ranHere: 'We ran it the same way. Without a login or a model it stopped, and said how to set up each one.',
+    ranHere: 'We ran version 0.29.0 with `npx pulldemon review` in the same small repo. Without a login or a model it stopped, said how to set up each one, and sent no code.',
     lookElsewhere: 'You want to use your plan on changes that other people wrote. Pulldemon uses a Claude or ChatGPT login for your own changes only. It also needs your computer to be on.',
     runsOn: { text: 'Your machine', href: 'https://github.com/harlan-zw/pulld/blob/main/docs/where-your-code-goes.md' },
     model: { text: 'Your Claude or ChatGPT login, an API key or a local model', href: 'https://github.com/harlan-zw/pulld/blob/main/COMPLIANCE.md' },
