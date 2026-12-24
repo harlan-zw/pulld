@@ -321,6 +321,10 @@ If that check passes, Pulldemon keeps the same job queued for up to five more mi
 Pulldemon checks the head commit, base commit and target branch again at claim and before publication.
 If a check fails, Pulldemon skips the review.
 
+A review that waits more than ten seconds also gets a check when a daemon claims it.
+If the pull request closed or has a newer commit, Pulldemon cancels the review.
+The daemon gives this check three seconds before it starts the agent. If GitHub needs longer, the agent can start first.
+
 The extra wait stays within the job timeout. An explicit `INPUT_QUEUE_WAIT_SEC` sets a single hard limit.
 If the review still shows **Waiting** after the timeout, rerun the workflow when a daemon has capacity.
 

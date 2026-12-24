@@ -158,6 +158,7 @@ import {
   isValidGitBranchRef,
   isValidStateKey,
   isValidToolName,
+  LONG_WAIT_MS,
   MAX_ALLOWED_TOOLS,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ERROR_CHARS,
@@ -3916,9 +3917,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
     : undefined
+  const queuedAt = Date.now()
   const mergedMetadata: JsonObject = {
     ...(baseMetadata ?? {}),
-    ...(trigger === 'pr_review' && !isDedicatedSecurityPass ? { reviewRunId: jobId } : {}),
+    ...(trigger === 'pr_review' && !isDedicatedSecurityPass ? { reviewRunId: jobId, queuedAt } : {}),
     ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
     ...(allowIncrementalCoverage ? { incremental: true } : {}),
     ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
@@ -4081,6 +4083,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     && effectiveDiffBaseSha && explicitPolicyBaseBranch
     ? Math.min(300, jobSpec.limits.timeoutSec - effectiveClaimWaitSec)
     : 0
+  // A security pass that stops here would turn its finished review red.
+  const canBeStale = trigger === 'pr_review' && !isDedicatedSecurityPass && hasGitHubAuth && effectivePrNumber !== undefined
   let retriedClaim = false
   let stoppedReview: string | undefined
   const checkQueuedReview = async () => {
@@ -4092,6 +4096,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     if (pr?.state !== 'open' || pr.draft !== false)
       return 'The pull request is closed or a draft.'
     if (githubObject(pr.head)?.sha !== options.headSha || base?.sha !== effectiveDiffBaseSha || base?.ref !== explicitPolicyBaseBranch)
+      return 'The pull request has changed since. Its newest commit needs its own review.'
+  }
+  /** Reads the pull request again when a machine takes a review that waited. No answer does not stop the review. */
+  const checkTakenReview = async () => {
+    const res = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+    const pr = res._tag === 'Ok' ? githubObject(res.value.data) : undefined
+    if (pr?.state === 'closed')
+      return 'The pull request is closed.'
+    const head = githubObject(pr?.head)?.sha
+    if (typeof head === 'string' && head.toLowerCase() !== options.headSha.toLowerCase())
       return 'The pull request has changed since. Its newest commit needs its own review.'
   }
 
@@ -4946,8 +4960,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       sendFrame({ _tag: 'ClientCancel', jobId: effectiveJobId, reason: 'No daemon claimed job within wait timeout.' })
       finish(ok(undefined))
     }
-    const verifyQueuedReview = async () => {
-      const reason = await checkQueuedReview()
+    const verifyQueuedReview = async (check: () => Promise<string | undefined> = checkQueuedReview) => {
+      const reason = await check()
       if (finished || !reason)
         return
       stoppedReview = reason
@@ -4962,7 +4976,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       retriedClaim = true
       daemonTimer = setTimeout(stopWaiting, retryWaitSec * 1000)
       // Serialize with incoming claims, including claims that race the GitHub read.
-      eventQueue = eventQueue.then(verifyQueuedReview).then(() => {
+      eventQueue = eventQueue.then(() => verifyQueuedReview()).then(() => {
         if (!finished)
           log(`[pulld] system: Daemon busy. Keeping the same review queued for up to ${retryWaitSec}s more.`)
       })
@@ -5049,12 +5063,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           lastSeq = frame.event.seq
           const event = frame.event
           // Stop the queue timer when the claim arrives. GitHub verification may finish later.
-          if (retriedClaim && event.type !== 'job.queued')
+          const wasTakenLate = event.type === 'job.claimed' && canBeStale && Date.now() - queuedAt > LONG_WAIT_MS
+          if ((retriedClaim && event.type !== 'job.queued') || wasTakenLate)
             clearTimeout(daemonTimer)
           eventQueue = eventQueue.then(async () => {
             if (retriedClaim && !claimed && event.type !== 'job.queued' && !finished)
               await verifyQueuedReview()
-            if (!retriedClaim || !finished)
+            else if (wasTakenLate && !claimed && !finished)
+              await verifyQueuedReview(checkTakenReview)
+            if ((!retriedClaim && !stoppedReview) || !finished)
               await handleEvent(event)
             if (event.type === 'job.completed')
               finish(ok(undefined))
@@ -5172,7 +5189,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     return finishWaiting(effectiveJobId, daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline', verifyRounds, waited)
   }
 
-  if (retriedClaim) {
+  if (retriedClaim || stoppedReview) {
     const reason = stoppedReview ?? await checkQueuedReview()
     if (reason) {
       await stopReview({ result: 'skipped', state: reason === UNREAD_PULL_REQUEST ? 'failed' : 'skipped', cause: reason }, reason)

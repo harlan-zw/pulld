@@ -1663,6 +1663,7 @@ export async function preparePlane1WebhookJob(options: {
         stripTopLevelDir: true,
         trustedOverlay: overlayJson,
         prContext,
+        queuedAt: now,
         baseSha: verifiedPr.baseSha,
         ...(compare.diff !== undefined ? { prDiff: compare.diff } : {}),
         ...(checkRunId !== undefined ? { checkRunId } : {}),

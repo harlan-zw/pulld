@@ -4896,6 +4896,57 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(check).toMatchObject({ conclusion: blockedBefore ? 'neutral' : 'success', output: expect.objectContaining({ title: blockedBefore ? 'Please check 1 earlier problem.' : 'No problems found.' }) })
   })
 
+  it.each([
+    ['waited and the pull request closed', { waited: 60_000, live: { state: 'closed' }, reason: 'The pull request is closed.' }],
+    ['waited and has a newer commit', { waited: 60_000, live: { head: { sha: '7'.repeat(40) } }, reason: 'The pull request has changed since. Its newest commit needs its own review.' }],
+    ['waited and nothing changed', { waited: 60_000, live: {}, reason: undefined }],
+    ['waited and GitHub gives no answer', { waited: 60_000, live: undefined, reason: undefined }],
+    ['did not wait', { waited: 0, live: { state: 'closed' }, reason: undefined }],
+  ])('stops a GitHub App review that nobody needs when a machine takes it (%s)', async (_name, { waited, live, reason }) => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const webhookSecret = 'whsec-late'
+    const head = '5'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const repo = { full_name: 'harlan-zw/pulld', default_branch: 'main' }
+    const pull = { number: 115, state: 'open', draft: false, changed_files: 1, base: { ref: 'main', sha: baseSha, repo }, head: { sha: head, repo }, labels: [] }
+    let current: Record<string, unknown> | undefined = pull
+    let check: unknown
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const { pathname } = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const path = pathname.replace('/repos/harlan-zw/pulld', '')
+      if (path.endsWith('/installations/999/access_tokens'))
+        return Response.json({ token: 'ghs_late', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' }, repositories: [{ full_name: repo.full_name }] }, { status: 201 })
+      if (path === '/pulls/115')
+        return current ? Response.json(current) : Response.json({}, { status: 404 })
+      if (init?.method === 'PATCH' && path === '/check-runs/115001')
+        check = JSON.parse(String(init.body))
+      return Response.json(({
+        '/app': { id: 12345, slug: 'pulld-app' },
+        '/installation': { id: 999 },
+        '/graphql': { data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } }, f7: { text: 'preset: balanced\n', byteSize: 17, isBinary: false } } } },
+        [`/compare/${baseSha}...${head}`]: { files: [{ filename: 'src/a.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+a' }] },
+        '/check-runs': { id: 115001 },
+        '/issues/115/comments': [],
+      } as Record<string, unknown>)[path] ?? {})
+    })
+    const h = await createDoHarness({ PULLD_WEBHOOK_SECRET: webhookSecret, PULLD_APP_ID: '12345', PULLD_APP_PRIVATE_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() })
+    const daemon = await h.connectDaemon({ daemonId: 'daemon-late', maxConcurrency: 1, drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const event = JSON.stringify({ action: 'opened', installation: { id: 999 }, repository: repo, sender: { login: 'harlan-zw', type: 'User' }, pull_request: pull })
+    await h.fetch('/webhooks/github', { method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-github-delivery': 'deliv-late', 'x-hub-signature-256': await signGitHubWebhookPayload(event, webhookSecret) }, body: event })
+    await h.flushWaitUntil('default')
+    const job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')!.job
+    expect(job.metadata?.queuedAt).toEqual(expect.any(Number))
+
+    h.getDo('default').db.prepare('UPDATE jobs SET created_at = created_at - ? WHERE id = ?').run(waited, job.id)
+    current = live && { ...pull, ...live }
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job.id, event: { type: 'job.claimed', daemonId: 'daemon-late', backend: 'claude' } })
+    await h.flushWaitUntil('default')
+
+    expect(daemon.frames().filter(f => f._tag === 'JobCancel')).toEqual(reason ? [{ _tag: 'JobCancel', jobId: job.id, reason }] : [])
+    if (reason)
+      expect(check).toMatchObject({ conclusion: 'cancelled' })
+  })
+
   it('round 6 (3): enforces tenant rate limits and fallback budgets across all pools via owner-scoped quota DO', async () => {
     const jwksUrl = 'https://jwks-r6-quota.example.test/jwks'
     const { privateKey, publicKey } = await crypto.subtle.generateKey(

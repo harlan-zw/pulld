@@ -28,6 +28,10 @@ export const RELAY_CAPABILITY_ROUND_READY = 'round_ready' as const
 export const DAEMON_SUPERSEDED_CLOSE_CODE = 4009
 export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
 export const SNAPSHOT_TTL_MS = 15 * 60 * 1000
+/** A review that waited this long can be out of date. GitHub is asked again when a machine takes it. */
+export const LONG_WAIT_MS = 10_000
+/** How long the machine leaves for that answer before it starts the agent. */
+export const LIVE_CHECK_MS = 3_000
 export const MAX_PROMPT_CHARS = 200_000
 export const MAX_VERIFY_OUTPUT_CHARS = 32_000
 export const MAX_ALLOWED_TOOLS = 32

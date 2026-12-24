@@ -41,6 +41,7 @@ import {
   clampToolDescriptorsForTrustTier,
   DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
+  LONG_WAIT_MS,
   MAX_SNAPSHOT_BYTES,
   parseClientFrame,
   parseDaemonFrame,
@@ -4040,6 +4041,7 @@ export class BridgeRelay extends DurableObject<Env> {
         fallbackDeadlineAt,
         jobId,
       )
+      this.scheduleBackgroundWork(this.stopStaleReview(job))
       await this.scheduleCleanupAlarm(jobDeadlineAt)
     }
     else if (payload.type === 'job.completed') {
@@ -4385,6 +4387,33 @@ export class BridgeRelay extends DurableObject<Env> {
     this.cleanupJobAuxTables(jobId)
     this.maybePublishWebhookJobCompletion(jobId, status, reason)
     return event
+  }
+
+  /** Asks GitHub again when a machine takes a GitHub App review that waited. An Action asks for its own review. */
+  private async stopStaleReview(job: JobRow): Promise<void> {
+    if (job.trigger !== 'pr_review' || Date.now() - job.created_at <= LONG_WAIT_MS)
+      return
+    const review = this.ctx.storage.sql
+      .exec<Pick<WebhookJobRow, 'pr_number' | 'head_sha'>>('SELECT pr_number, head_sha FROM webhook_jobs WHERE job_id = ? LIMIT 1', job.id)
+      .toArray()[0]
+    const appAuth = resolveGitHubAppAuth(this.env)
+    if (!appAuth || !review?.pr_number || !review.head_sha)
+      return
+    const live = await verifyLivePullRequestHead({
+      repo: job.repo,
+      prNumber: review.pr_number,
+      expectedHeadSha: review.head_sha,
+      requireOpen: true,
+      appAuth,
+      ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+    })
+    // No answer does not stop the review.
+    if (live._tag === 'Err' || live.value.matches)
+      return
+    if (live.value.state === 'closed')
+      await this.cancelJob(job.id, 'The pull request is closed.')
+    else if (live.value.liveHeadSha)
+      await this.cancelJob(job.id, 'The pull request has changed since. Its newest commit needs its own review.')
   }
 
   private async cancelJob(jobId: string, reason: string): Promise<JobState | null> {

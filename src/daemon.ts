@@ -23,6 +23,7 @@ import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
 import { readBaseRules } from './base-rules.ts'
 import { startControlServer } from './control.ts'
@@ -56,6 +57,8 @@ import {
   DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
   isValidToolName,
+  LIVE_CHECK_MS,
+  LONG_WAIT_MS,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
   MAX_TOOL_TIMEOUT_MS,
@@ -1975,6 +1978,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         checksEarlier: true,
         asksEarlier: true,
       })
+      const queuedAt = job.metadata?.queuedAt
+      const liveCheckUntil = typeof queuedAt === 'number' && now() - queuedAt > LONG_WAIT_MS ? now() + LIVE_CHECK_MS : 0
 
       let snapshotArchive: Buffer | undefined
       if (job.snapshotUrl) {
@@ -2191,7 +2196,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
         return driver.run(context)
       }
-      let turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
+      // Whoever queued this review asks GitHub now whether somebody still needs it. A cancel must arrive before the agent starts.
+      if (liveCheckUntil > now()) {
+        await wait(liveCheckUntil - now(), undefined, { signal: entry.abortController.signal }).catch(() => {
+          // The job stopped, so the agent does not start.
+        })
+      }
+      let turnOutcome = entry.abortController.signal.aborted ? null : await raceWithAbort(runFirstTurn(activeDriver), entry)
 
       while (true) {
         if (entry.cancelled) {

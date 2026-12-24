@@ -484,6 +484,59 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each([
+    ['waited and is cancelled when a machine takes it', { waited: 60_000, cancel: true, runs: false }],
+    ['waited and nobody cancels', { waited: 60_000, cancel: false, runs: true }],
+    ['did not wait', { waited: 100, cancel: false, runs: true }],
+  ])('starts the agent only for a review somebody still needs (%s)', async (_name, { waited, cancel, runs }) => {
+    const sockets: MockWebSocket[] = []
+    let startedAt: number | undefined
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => {
+        startedAt = Date.now()
+        return err({ _tag: 'Permanent', message: 'done' })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'ws://127.0.0.1:8787',
+      token: 'tok',
+      daemonId: 'daemon-late',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-late', metadata: { queuedAt: Date.now() - waited } }) })
+      const sent = (type: string) => ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === type ? [f.event] : [])
+      await waitFor(() => sent('job.claimed').length > 0)
+      const claimedAt = Date.now()
+      if (cancel) {
+        // GitHub needs a moment to answer.
+        await new Promise(resolve => setTimeout(resolve, 500))
+        ws.receiveFromRelay({ _tag: 'JobCancel', jobId: 'job-late', reason: 'The pull request is closed.' })
+      }
+      await waitFor(() => sent('job.completed').length > 0, 8_000)
+      expect(startedAt !== undefined).toBe(runs)
+      if (cancel)
+        expect(sent('job.completed')).toMatchObject([{ status: 'cancelled', message: 'The pull request is closed.' }])
+      else
+        expect(startedAt! - claimedAt >= 2_000).toBe(waited > 10_000)
+    }
+    finally {
+      await handle.stop()
+    }
+  }, 15_000)
+
   it('enforces plugin.authorizeJob rejection and plugin.filterProposal mutation', async () => {
     const sockets: MockWebSocket[] = []
     const runSpy = vi.fn(async () =>
