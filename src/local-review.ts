@@ -41,7 +41,7 @@ import { computeHeadCiAssessment, extractEffectivePreviousHeadline, hasBlockingR
 import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
 import { renewClaudeLogin } from './claude-readiness.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
-import { reportChecks } from './core/checks.ts'
+import { leaveOutOptional, reportChecks } from './core/checks.ts'
 import { confirmLines, EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt, NEW_FINDINGS_FILE, newFindingsContext, SHORT_ID_CHARS } from './core/earlier-check.ts'
 import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
 import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
@@ -950,18 +950,20 @@ function parseRequiredAppId(raw: unknown): number | undefined {
   return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : undefined
 }
 
-async function fetchRequiredContextsViaGh(
+/** Also returns how many approvals a ruleset asks for. The number of a classic rule needs an admin. */
+export async function fetchRequiredContextsViaGh(
   execFn: OnboardExecFn,
   cwd: string,
   repository: string,
   baseRef: string | undefined,
   hostname?: string,
-): Promise<RequiredContextsRead> {
+): Promise<RequiredContextsRead & { approvals?: number }> {
   const branch = baseRef?.trim()
   if (!branch)
     return { _tag: 'Unknown', reason: 'base branch is unknown' }
   const encodedBranch = encodeURIComponent(branch)
 
+  let approvals = 0
   const checks: RequiredCheckSpec[] = []
   const seenChecks = new Set<string>()
   const pushCheck = (context: string, appId?: number): void => {
@@ -998,6 +1000,8 @@ async function fetchRequiredContextsViaGh(
           return { _tag: 'Unknown', reason: 'branch ruleset enforces required workflows that cannot be verified locally' }
         continue
       }
+      if (rule?.type === 'pull_request')
+        approvals = Math.max(approvals, Number(githubObject(rule.parameters)?.required_approving_review_count) || 0)
       if (rule?.type !== 'required_status_checks')
         continue
       const ruleChecks = githubObject(rule.parameters)?.required_status_checks
@@ -1039,7 +1043,7 @@ async function fetchRequiredContextsViaGh(
   }
 
   const contexts = [...new Set(checks.map(check => check.context))]
-  return { _tag: 'Known', contexts, checks }
+  return { _tag: 'Known', contexts, checks, ...(approvals > 0 ? { approvals } : {}) }
 }
 
 /** Names work in this folder that a review does not see. A review of commits leaves out every later edit. */
@@ -1069,7 +1073,8 @@ async function fetchPrCiStatusViaGh(
   headSha: string,
   mergeCommitSha?: string,
   hostname?: string,
-): Promise<{ status: CiEvidenceStatus, checks: ReportedChecks | undefined }> {
+  // The base branch says which checks are optional, and we read that file later.
+): Promise<(optionalChecks: readonly string[] | undefined) => { status: CiEvidenceStatus, checks: ReportedChecks | undefined }> {
   const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: (HeadCheckRunInput & { url?: string })[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
     const checkRuns: (HeadCheckRunInput & { url?: string })[] = []
@@ -1221,19 +1226,18 @@ async function fetchPrCiStatusViaGh(
   const chosenEvidence = mergeHasEvidence ? mergeEvidence : headEvidence
   const readComplete = headEvidence.readComplete && (mergeEvidence?.readComplete ?? true)
 
-  const assessment = computeHeadCiAssessment({
-    checkRuns: chosenEvidence.checkRuns,
-    commitStatuses: chosenEvidence.commitStatuses,
-    requiredContexts,
-    excludePulld: false,
-  })
-  const answer = (status: CiEvidenceStatus) => ({ status, checks: reportChecks(status, chosenEvidence) })
-  if (assessment.status === 'failed')
-    return answer('failing')
-  // Without a valid GitHub test-merge commit, Ready cannot be proven even if head.sha passed.
-  if (!validMergeSha || !readComplete || requiredContexts._tag === 'Unknown')
-    return answer('missing')
-  return answer(assessment.status === 'passed' ? 'passing' : 'pending')
+  return (optionalChecks) => {
+    const counted = leaveOutOptional(chosenEvidence, optionalChecks, requiredContexts)
+    const { optional } = counted
+    const assessment = computeHeadCiAssessment({ ...counted, requiredContexts, excludePulld: false })
+    const answer = (status: CiEvidenceStatus) => ({ status, checks: reportChecks(status, counted) ?? (optional.length > 0 ? { state: 'none' as const, optional } : undefined) })
+    if (assessment.status === 'failed')
+      return answer('failing')
+    // Without a valid GitHub test-merge commit, Ready cannot be proven even if head.sha passed.
+    if (!validMergeSha || !readComplete || requiredContexts._tag === 'Unknown')
+      return answer('missing')
+    return answer(assessment.status === 'passed' ? 'passing' : 'pending')
+  }
 }
 
 function isRepoPulldConfigPath(relPath: string): boolean {
@@ -1598,6 +1602,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
   let checks: ReportedChecks | undefined
+  let judgeChecks: Awaited<ReturnType<typeof fetchPrCiStatusViaGh>> | undefined
   let leftOut: string | undefined
   let readBaseFile: BaseFileReader
   let pullRequestUrl: string | undefined
@@ -1789,9 +1794,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
     pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
-    const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
-    ciStatus = ci.status
-    checks = ci.checks
+    judgeChecks = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
   }
@@ -1940,6 +1943,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (configRes._tag === 'Err')
     return configRes
   const repoConfig = configRes.value
+  if (judgeChecks)
+    ({ status: ciStatus, checks } = judgeChecks(repoConfig.optionalChecks))
 
   if (diffText.trim().length === 0) {
     return ok({
@@ -2732,7 +2737,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           else if (liveHasMergeConflicts || prHasMergeConflicts)
             stalePrReason = `PR #${prNumber} has merge conflicts.`
           if (!hasNonCiBlocker || checks?.state === 'running') {
-            const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+            const ci = (await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname))(repoConfig.optionalChecks)
             checks = ci.checks
             // With another reason to hold the merge, this second look is only for the text.
             if (!hasNonCiBlocker)

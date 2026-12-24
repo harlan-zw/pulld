@@ -1,3 +1,4 @@
+import type { GitHubRestHelper } from './github.ts'
 import type { OutsideAuthors } from './outside-authors.ts'
 import type { RepoPrConformanceConfig, RepoPrConformanceOptions } from './pr-conformance.ts'
 import type { ClassifierMode, SystemRiskProfile } from './presets/classifier.ts'
@@ -5,11 +6,13 @@ import type { ReviewPolicy } from './presets/policy.ts'
 import type { PullRequestAssessment } from './presets/scoring.ts'
 import type { AgentBackend, JobTrigger, SafeOutputType } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
+import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { lstat, readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
+import { githubObject } from './github-auth.ts'
 import { parseOutsideAuthors } from './outside-authors.ts'
 import { isSafeRepoRelativeTemplatePath } from './pr-conformance.ts'
 import {
@@ -43,6 +46,8 @@ const MAX_POLICY_URL_CHARS = 2048
 const MAX_PROTECTED_PATHS = 200
 const MAX_PR_CONFORMANCE_AUTHORS = 100
 const MAX_AUTHOR_CHARS = 128
+const MAX_OPTIONAL_CHECKS = 50
+const MAX_CHECK_NAME_CHARS = 255
 const MAX_CELL_CHARS = 240
 const MARKER_FRAGMENT_PATTERN = /<!--|-->/g
 
@@ -76,6 +81,8 @@ export interface RepoPulldConfig {
   allowSkipReview?: boolean
   /** Authors outside the repository whose text may reach the agent. Only the root file sets this. Nobody by default. */
   outsideAuthors?: OutsideAuthors
+  /** Exact names of checks that a person does not wait for. Only the root file sets this, because checks belong to the whole commit. */
+  optionalChecks?: string[]
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
   /** Ancestor `.pulld.yaml` paths merged to produce this effective configuration. */
@@ -374,6 +381,14 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
   if (raw.outsideAuthors !== undefined && outsideAuthors === undefined)
     return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins. An app account ends with [bot].'))
 
+  let optionalChecks: string[] | undefined
+  if (raw.optionalChecks !== undefined) {
+    // eslint-disable-next-line no-control-regex
+    if (!Array.isArray(raw.optionalChecks) || raw.optionalChecks.length > MAX_OPTIONAL_CHECKS || raw.optionalChecks.some(item => typeof item !== 'string' || item.trim().length === 0 || item.length > MAX_CHECK_NAME_CHARS || /[\u0000-\u001F\u007F]/.test(item)))
+      return err(configError(`optionalChecks must be a list of up to ${MAX_OPTIONAL_CHECKS} exact check names.`))
+    optionalChecks = [...new Set((raw.optionalChecks as string[]).map(item => item.trim()))]
+  }
+
   let licenseKey: string | undefined
   if (raw.licenseKey !== undefined) {
     // eslint-disable-next-line no-control-regex
@@ -403,6 +418,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
     ...(raw.allowSkipReview !== undefined ? { allowSkipReview: raw.allowSkipReview } : {}),
     ...(outsideAuthors !== undefined ? { outsideAuthors } : {}),
+    ...(optionalChecks !== undefined ? { optionalChecks } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
   })
 }
@@ -790,6 +806,34 @@ function ancestorDirectoriesForPaths(touchedPaths: readonly string[]): string[] 
 
 export type PolicyFileReader = (relativePath: string) => Promise<Result<string | null, TaskFailure>>
 
+export function gitHubPolicyReader(github: GitHubRestHelper, repoPath: string, commitSha: string): PolicyFileReader {
+  return async (relativePath) => {
+    const normalized = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+    if (!normalized)
+      return err({ _tag: 'Configuration', message: `Invalid repository policy path: ${relativePath}.` })
+    const encodedPath = normalized.split('/').map(encodeURIComponent).join('/')
+    const res = await github.request('read', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`)
+    if (res._tag === 'Err') {
+      if (res.error.status === 404)
+        return ok(null)
+      return err(res.error)
+    }
+    const obj = githubObject(res.value.data)
+    if (!obj || Array.isArray(res.value.data) || obj.type !== 'file')
+      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} must be a regular file.` })
+    if (typeof obj.size !== 'number' || !Number.isFinite(obj.size) || obj.size < 0 || obj.size > MAX_PULLD_CONFIG_FILE_BYTES)
+      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
+    if (obj.size === 0)
+      return ok('')
+    if (obj.encoding !== 'base64' || typeof obj.content !== 'string')
+      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} returned unsupported content encoding.` })
+    const decoded = Buffer.from(obj.content.replaceAll(/\s+/g, ''), 'base64')
+    if (decoded.byteLength > MAX_PULLD_CONFIG_FILE_BYTES)
+      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
+    return ok(decoded.toString('utf8'))
+  }
+}
+
 /**
  * Loads root and nested subdirectory `.pulld.yaml` policies using a caller-supplied
  * commit-pinned file reader (local git or GitHub Contents API), merging ancestor chains
@@ -872,9 +916,10 @@ export async function loadEffectiveRepoPulldConfigFromReader(
     perFileConfigs.push(effective)
   }
 
-  const combined = combineEffectiveRepoPulldConfigs(perFileConfigs)
+  const { optionalChecks: _nested, ...combined } = combineEffectiveRepoPulldConfigs(perFileConfigs)
   return ok({
     ...combined,
+    ...(rootConfig.optionalChecks ? { optionalChecks: rootConfig.optionalChecks } : {}),
     policy: {
       ...combined.policy,
       mergeRisk: {

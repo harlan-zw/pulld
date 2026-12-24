@@ -468,6 +468,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     else if (configRes.error.status !== 404) {
       warnings.push(`\`${repo}\`: failed to load .pulld.yaml (${configRes.error.message}); using balanced defaults`)
     }
+    const { optionalChecks } = repoConfig
     repoConfig = applyOrgPulldPolicy(orgPolicy, repoConfig)
 
     const requiredContextsByBase = new Map<string, RequiredContextsRead>()
@@ -570,6 +571,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         requiredContexts,
         trust: trustOptions,
         runUrl: undefined,
+        optionalChecks,
       }, base, mergeSha)
       if (ci !== 'passed') {
         if (ci === 'unverified' && requiredContexts._tag !== 'Unknown')

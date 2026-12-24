@@ -158,6 +158,17 @@ describe('review --pr --post', () => {
       expect([outcome, stored]).toEqual(['look', 'review'])
     })
 
+    it('does not count a check that the base branch calls optional, and still names it', async () => {
+      await github.remove()
+      github = await fakeGitHub({ '.pulld.yaml': 'optionalChecks: [Vercel]\n', 'src/upload.ts': 'export const accepts = () => false\n' }, { 'src/upload.ts': 'export const accepts = () => true\n' })
+      const { body, out, outcome, stored } = await withChecks([{ name: 'CI / test', status: 'completed', conclusion: 'success' }, { name: 'Vercel', status: 'completed', conclusion: 'failure' }])
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(body).toContain('Optional, so not counted: `Vercel` failed.')
+      expect(out).toContain('Optional, so not counted: Vercel failed.')
+      expect(out).not.toContain('<!--')
+      expect([outcome, stored]).toEqual(['clear', 'ready'])
+    })
+
     it('says that a check still runs, and never stores Ready', async () => {
       const { body, outcome, stored } = await withChecks([{ name: 'CI / test', status: 'in_progress', conclusion: null }])
       expect(body).toContain('🟡 **No problems found so far. Checks are still running.**')

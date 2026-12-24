@@ -159,13 +159,13 @@ export function formatCostlyFiles(costly: CostlyFiles, reviewOnly = false): stri
   if (groups.length === 0)
     return 'Costly files: none found by name, except the ones that Pulldemon marks already.\n'
   if (status === 'accepted')
-    return 'Costly files: marked as sensitive in .pulld.yaml. The marks count when that file is on your default branch.\n'
+    return 'Costly files: marked as sensitive in .pulld.yaml.\n'
   if (status === 'declined')
     return 'Costly files: not marked. You can add them to mergeRisk.sensitivePaths in .pulld.yaml later.\n'
 
   const effect = reviewOnly
-    ? 'With this setup, Pulldemon never says Ready and never merges. A mark only names the file as a reason to look.'
-    : 'If a change touches a marked file, Pulldemon never says Ready and never turns on auto-merge.'
+    ? 'With this setup, a review is never green and never merges. A mark only names the file as a reason to look.'
+    : 'If a change touches a marked file, its review is never green and never turns on auto-merge.'
   if (status === 'by_hand')
     return `Costly files that Pulldemon does not mark yet. To mark them, add these paths to .pulld.yaml on your default branch:\n\n${formatSensitivePaths(groups, 'copy')}\n${effect}\n`
   const title = status === 'marked' ? 'Costly files that this setup marks as sensitive in .pulld.yaml:' : 'Costly files that Pulldemon does not mark yet:'

@@ -140,30 +140,59 @@ Supported `.pulld.yaml` fields:
 | `mergeRisk.sensitivePaths` | Glob patterns that elevate merge risk and require flagship review. |
 | `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. The reviewer still reads these files when they fit, after the other files. |
 | `protectedPaths` | Glob patterns that block agent patch proposals. |
+| `optionalChecks` | Exact names of checks that you do not wait for, such as a preview. See [Checks that do not count](#checks-that-do-not-count). |
 | `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
 | `allowSkipReview` | Set `false` to review every pull request, also when its author writes [`[skip review]`](../review-a-pull-request.md#skip-the-review-of-one-pull-request). In a subfolder, `false` counts for the files in it. Defaults to `true`. |
 | `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
 
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
 
-### Mark costly files
+### Checks that do not count
 
-Setup looks for files that are costly to get wrong and that Pulldemon does not mark already.
-It reads only the names of the files that Git tracks. It looks for login and secrets, payment, release scripts and database changes.
+A red or unfinished check normally keeps a review from being green. List the checks that you do not wait for:
+
+```yaml
+optionalChecks:
+  - Vercel
+```
+
+- The first line of the review, our check and the label no longer wait for them. The comment still names each one that did not pass.
+- They still block auto-merge.
+- A check that GitHub requires always counts, also when it is in the list.
+- A name must match exactly. Only the `.pulld.yaml` in the root folder can set the list.
+
+### What setup asks
+
+Run setup from your checkout. In a terminal, it shows two things on one screen, and then asks at most two questions.
 
 ```bash
 npx pulldemon onboard owner/repo --relay-url <url> --dir .
 ```
 
-- **In a terminal**, it shows the files and asks once. After a yes, it writes them to `mergeRisk.sensitivePaths` in a new `.pulld.yaml`.
-- **Without a terminal, in CI or with `--dry-run`**, it never waits. It shows the files and marks nothing. For a yes without a question, add `--mark-sensitive`.
-- **If you have a `.pulld.yaml`**, it leaves the file alone and prints the paths for you to add. Only `--force` replaces the file, with all settings in it.
+**How the repository merges.** Setup reads the last 60 merges with your own `gh` login, in about six requests.
+It shows how often and how fast you merge, which checks were green, and who approved. A habit needs 20 cases, and it must also hold in the newest merges.
 
-If a change touches a marked file, Pulldemon never says Ready and never turns on auto-merge.
+| Question | Default | What a yes writes |
+| --- | --- | --- |
+| Stop waiting for a check? | No | [`optionalChecks`](#checks-that-do-not-count). Setup asks only about a check that is often red or unfinished at a merge, and that GitHub does not require. |
+| Mark the costly files as sensitive? | Yes | `mergeRisk.sensitivePaths`. See [Mark costly files](#mark-costly-files). |
+
+- Setup never offers to turn auto-merge on, or to make a rule weaker in another way.
+- **Without a terminal, in CI or with `--dry-run`**, it asks nothing, reads no merges and says so.
+- **If you have a `.pulld.yaml`**, it leaves the file alone and prints the lines for you to add. Only `--force` replaces the file, with all settings in it.
+- **With `--review-only`**, it shows the same facts and asks nothing, because that setup writes no `.pulld.yaml`.
+
+### Mark costly files
+
+Setup also looks for files that are costly to get wrong and that Pulldemon does not mark already.
+It reads only the names of the files that Git tracks. It looks for login and secrets, payment, release scripts and database changes.
+For a yes without a question, add `--mark-sensitive`.
+
+If a change touches a marked file, its review is never green and never turns on auto-merge.
 Auto-merge that is on already stays on.
 With `frugal` and `rapid`, a marked file also gets the `flagship` model. With the `security` reviewer, it also gets the security review.
 
-Review-only setup already never says Ready and never merges. There, a mark only names the file as a reason to look.
+With review-only setup, a review is never green and never merges. There, a mark only names the file as a reason to look.
 
 A name does not show everything. Remove a path that is not costly, and add your own.
 
