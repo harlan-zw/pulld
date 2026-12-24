@@ -5,11 +5,8 @@ import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, 
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-<<<<<<< HEAD
-import { claudeStartFolder } from '../claude-readiness.ts'
-=======
 import { cacheFolder } from '../cache-folder.ts'
->>>>>>> origin/main
+import { claudeStartFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { parseJsonSafely } from '../proposal-payload.ts'
 import { findProgram } from '../sandbox.ts'
