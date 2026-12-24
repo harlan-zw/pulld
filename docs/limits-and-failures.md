@@ -8,19 +8,23 @@ What Pulldemon does not do, and what to try when a review fails.
 - It does not find every bug. No AI reviewer does.
 - It does not approve or merge, unless you turn that on in the full GitHub setup.
 - It cannot review while your machine is off.
-- Reviews do not work on a Mac yet. The [Claude Code plugin](claude-code-plugin.md) does. On Windows, reviews need WSL2.
+- From 0.29.0, it can use your Claude or ChatGPT login. It does that only for [your own changes](guides/whose-changes.md), never for a fork.
+- A real Claude login on a real Mac is not tested yet. [On a Mac](first-review.md#on-a-mac) has the details. Codex and Antigravity do not work there.
+- On Windows, reviews need WSL2.
 
 ## Size limits
 
 | Limit | What happens |
 | --- | --- |
 | A diff over 120,000 characters | Pulldemon marks the review incomplete |
+| A diff over 512 KB | The review also names the files that it left out |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
-| A first pass over 5 minutes | Pulldemon stops the review |
-| A security pass over 5 minutes | Pulldemon marks the review incomplete. Only some changes get this second pass |
+| A first pass over its time limit | Pulldemon stops it. If Claude's own review had listed problems by then, you see them as a partial review |
+| A security pass over the same limit | You see a partial review. Only some changes get this second pass |
 
-An incomplete review never says **Ready**.
+The time limit is 5 minutes, plus 1 minute for each 100 changed lines, up to 30 minutes.
+An incomplete or partial review never says **Ready**.
 
 ## When a review fails
 
@@ -28,19 +32,32 @@ Run `npx pulldemon doctor` first. It checks most of these.
 
 | Message | Do this |
 | --- | --- |
-| `Local reviews require a working OS sandbox.` | Install Bubblewrap. On Ubuntu 24.04, also follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `Bubblewrap is not installed.` | Install it: `sudo apt install bubblewrap` |
 | `Bubblewrap, the sandbox for reviews, is installed, but AppArmor blocks it.` | Follow [these steps](#ubuntu-2404-blocks-the-sandbox) |
 | `The sandbox for reviews can't start inside this container.` | Run the review on the machine itself |
-| `No configured agent provider is ready for a local review.` | [Set up an AI model](first-review.md#what-you-need) |
-| `Set PULLD_OPENCODE_MODEL to a provider and model` | From 0.28.1, OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
+| `No AI provider is set up.` | [Sign in to Claude Code](first-review.md#what-you-need), [use your ChatGPT login](first-review.md#use-your-chatgpt-login), or [a model on your machine](first-review.md#use-a-model-on-your-machine) |
+| `Claude Code is not signed in.` | Run `claude auth login` |
+| `Your Keychain is locked` | On a Mac, run `security unlock-keychain` |
+| `Claude Code cannot open your login inside the sandbox.` | On a Mac, run `claude setup-token`. Set `CLAUDE_CODE_OAUTH_TOKEN` to what it prints |
+| `Your Claude Code is too old to say` | Run `claude update` |
+| `Codex is not signed in.` | Run `codex login` |
+| `is too old for this review` | For Codex, run `codex update`. For Claude Code, run `claude update` |
+| `Your version of Codex does not know a setting` | Run `codex update` |
+| `With an API key, Codex cannot read files on this system` | Run the command in the message to use your ChatGPT login, or add `--driver claude` |
+| `Codex could not reach OpenAI.` | Check your network or proxy. Then run the review again |
+| `You set up …, but it is not ready.` | Start that model or fix that key. To use your Claude login instead, add `--driver claude` |
+| `opened this pull request` | It is not yours, so Pulldemon does not use your Claude or ChatGPT login. [Use a model on your machine](first-review.md#use-a-model-on-your-machine), or [turn on your API key](guides/whose-changes.md#your-settings) |
+| `that you may not have written` | Read that code. If you trust it, run the command in the message. Read [whose changes count as yours](guides/whose-changes.md) |
+| `Set PULLD_OPENCODE_MODEL to a provider and model` | OpenCode needs a model that you have a key for: `export PULLD_OPENCODE_MODEL=openai/gpt-5.5` |
 | `Cannot detect a default base branch` | Name the branch: `npx pulldemon review --base main` |
 | `No changes to review` | Commit or edit a file. For the last commit, add `--base HEAD~1` |
 | `Failed to inspect PR` | Check `gh auth status`, and that you can open the pull request |
+| `does not say which server it is for` | Your token is for a company server. Name the server, for example: `export GH_HOST=github.example.com` |
 | `Pulldemon read only the diff` | The same line names the reason, such as the size of the repository. The review is still useful, but never Ready |
 | `The review was not posted` | The same line says why. If someone pushed during the review, run it again. The review itself is in your terminal |
 | `PR diff exceeds the HTTP agent provider limit` | The change is too large for a local model. Review a smaller change |
-| `HTTP turn timed out` | The model took over 5 minutes. Try a smaller change or a faster model |
+| `Time ran out after … minutes` | Run the review again, or review a smaller change. A faster model helps too |
+| `Partial review` | The same line says what is missing. Run the review again |
 | `The structured review was cut off or malformed` | The model did not finish its answer. Run it again, or try a larger model |
 
 Your AI provider sets its own usage limits. When you reach one, wait for the reset or choose another model with `--driver`.

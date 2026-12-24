@@ -63,7 +63,7 @@ export function createProgressPrinter(write: (text: string) => void, { isTermina
       if (isTerminal) {
         write(`\r\u001B[2K${line.length < width ? line : `${line.slice(0, width - 2)}…`}`)
       }
-      else if (printedAt === undefined || Date.now() - printedAt >= LOG_MS) {
+      else if (!line.startsWith('Still ') || printedAt === undefined || Date.now() - printedAt >= LOG_MS) {
         write(`${line}\n`)
         printedAt = Date.now()
       }
