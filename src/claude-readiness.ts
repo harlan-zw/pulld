@@ -1,9 +1,10 @@
 import type { JsonValue, Result } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { accessSync, constants, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { cacheFolder } from './cache-folder.ts'
 import { claudeEnvironment } from './claude-environment.ts'
 import { err, ok } from './types.ts'
 
@@ -36,15 +37,16 @@ function readLoggedIn(stdout: unknown): boolean | undefined {
  * above, so nobody else may write to any of them. It stays, because a renewal can go on after Pulldemon ended.
  */
 export function claudeStartFolder(env: NodeJS.ProcessEnv): string {
-  const home = env.HOME?.trim() || homedir()
-  const folder = join(env.XDG_CACHE_HOME?.trim() || join(home, '.cache'), 'pulldemon/start')
+  const folder = join(cacheFolder(env), 'start')
   try {
     mkdirSync(folder, { recursive: true, mode: 0o700 })
+    // A folder that we cannot open would look like a Claude Code that cannot start.
+    accessSync(folder, constants.X_OK)
     return folder
   }
   catch {
     // A home folder that nobody can write to holds no files of a stranger either.
-    return home
+    return env.HOME?.trim() || homedir()
   }
 }
 
@@ -67,13 +69,22 @@ export function withoutNetwork<Env extends Record<string, string | undefined>>(e
 
 // Claude Code gives up after 30 seconds by itself.
 const RENEWAL_WAIT_MS = 60_000
+const SLOW_AFTER_MS = 2000
 
 /**
  * Lets Claude Code renew an old login before a review needs it, outside the sandbox, where it can save the new one.
  * `/cost` asks no model, and takes 0.2 to 0.4 s when the login is fresh. Claude waits for the new login there.
  * Never stop it: the server refuses the old login by then. So it runs on its own, and `signal` ends only our waiting.
+ *
+ * Call this before `claude auth status`. Version 2.1.292 keeps its lock after that question, and then this does nothing.
+ * Settings of a company can also give that question a network again, and a new login has nothing to renew there.
  */
-export function renewClaudeLogin({ command = 'claude', env, signal }: { command?: string, env: NodeJS.ProcessEnv, signal?: AbortSignal }): Promise<void> {
+export function renewClaudeLogin({ command = 'claude', env, signal, onProgress }: {
+  command?: string
+  env: NodeJS.ProcessEnv
+  signal?: AbortSignal | undefined
+  onProgress?: ((line: string) => void) | undefined
+}): Promise<void> {
   if (signal?.aborted)
     return Promise.resolve()
   return new Promise((resolve) => {
@@ -81,13 +92,16 @@ export function renewClaudeLogin({ command = 'claude', env, signal }: { command?
     const args = ['--print', '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '']
     // A process group of its own, so that Ctrl-C and a closed terminal do not reach it.
     const child = spawn(command, args, {
-      // Never set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here. With it, Claude ends without waiting for the new login.
-      env: claudeEnvironment(env),
+      // The person did not ask for this start, so it reports nothing. Never set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+      // here. With that one, Claude ends without waiting for the new login.
+      env: { ...claudeEnvironment(env), DISABLE_TELEMETRY: '1' },
       cwd: claudeStartFolder(env),
       detached: true,
       stdio: ['pipe', 'ignore', 'ignore'],
     })
+    const slow = setTimeout(() => onProgress?.('Checking your Claude login. This can take up to a minute.'), SLOW_AFTER_MS)
     const stopWaiting = (): void => {
+      clearTimeout(slow)
       clearTimeout(timer)
       signal?.removeEventListener('abort', stopWaiting)
       child.unref()

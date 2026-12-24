@@ -1,6 +1,6 @@
 export const reviewCommand = 'npx pulldemon review'
 /** Ollama's own address. The person replaces the model name. */
-export const firstReviewCommands = [
+export const localModelCommands = [
   'export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434',
   'export PULLD_HTTP_MODEL=qwen2.5-coder:32b',
   reviewCommand,
