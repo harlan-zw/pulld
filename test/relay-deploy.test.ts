@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { describeOwnCommands } from '../src/installed-copy.ts'
 import {
   deploySelfHostedRelay,
   formatRelayDeployTextOutput,
@@ -165,7 +166,7 @@ describe('self-hosted pulld relay deploy', () => {
     expect(res.value.daemonEnvPath).toBe('/home/alice/.config/pulld/daemon.env')
     expect(files.has('/home/alice/.config/pulld/daemon.env')).toBe(false)
 
-    const text = formatRelayDeployTextOutput(res.value)
+    const text = formatRelayDeployTextOutput(res.value, describeOwnCommands('/usr/lib/node_modules/pulldemon/bin/pulld.mjs', {}))
     expect(text).toContain('my-pulld-relay')
     expect(text).toContain('no secrets generated')
     expect(text).not.toContain('a'.repeat(32))
@@ -217,7 +218,7 @@ describe('self-hosted pulld relay deploy', () => {
 
     // Never expose secret in result JSON or formatted stdout text
     expect(JSON.stringify(res.value)).not.toContain(fixedSecret)
-    expect(formatRelayDeployTextOutput(res.value)).not.toContain(fixedSecret)
+    expect(formatRelayDeployTextOutput(res.value, describeOwnCommands('/usr/lib/node_modules/pulldemon/bin/pulld.mjs', {}))).not.toContain(fixedSecret)
 
     // Never pass secret on CLI argv; MUST deploy Worker BEFORE putting secrets via stdin
     for (const call of calls)

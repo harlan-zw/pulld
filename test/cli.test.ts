@@ -1141,6 +1141,8 @@ describe('cli onboard command', () => {
       await runCli(['start', '--relay', 'https://relay.example.dev', '--token', 'secret', '--sandbox', 'bwrap'], {
         env: { HOME: '/home/ana' },
         platform: 'linux',
+        pulldBin: '/usr/local/lib/node_modules/pulldemon/bin/pulld.mjs',
+        nodeBin: '/usr/local/bin/node',
         probeSandbox: () => false,
         serviceFs: { exists: path => path in files, readFile: async path => files[path]! } as ServiceFs,
         stdout: () => {},
@@ -1208,7 +1210,7 @@ describe('cli onboard command', () => {
           uiStatusCode = res.status
           const body = await res.json() as { online: boolean, message: string }
           expect(body.online).toBe(false)
-          expect(body.message).toContain('pulld start')
+          expect(body.message).toContain('pulldemon start')
         },
       })
       expect(exitCode).toBe(0)
@@ -1420,6 +1422,7 @@ describe('cli onboard command', () => {
         cwd: dir,
         env: { HOME: dir, PATH: '/usr/bin:/bin' },
         platform: 'darwin',
+        pulldBin: '/usr/local/lib/node_modules/pulldemon/bin/pulld.mjs',
         stdout: (c) => {
           serviceDryOut += c
         },
@@ -1594,7 +1597,7 @@ describe('cli onboard command', () => {
       expect(statusOut).toContain('pool=laptop')
       expect(statusOut).toContain('mode=laptop')
       expect(statusOut).toContain('patch')
-      expect(statusOut).toContain('state=paused  Paused until you run "pulld resume patch".')
+      expect(statusOut).toContain('state=paused  Paused until you run "npx pulldemon resume patch".')
 
       let resumeOut = ''
       const resumeCode = await runCli(['resume', '--socket', socketPath, '--json'], {
