@@ -1,4 +1,4 @@
-🟡 **Please check one thing yourself. No problems found.**
+🟡 **Please check one thing yourself. The reviewer listed no problem.**
 
 **The reviewer wrote:** No security defects found. Before merging, confirm c3e6139e is the upstream v4.0.2 tag commit and not a commit from a fork.
 

@@ -64,8 +64,19 @@ describe('the report of a finished review', () => {
     'No security defect in the diff; confirm 536ab0cf is a tagged v4 commit in github/codeql-action itself, not a fork, before merging.',
   ])('asks for one check when the reviewer found nothing and only asks for that: %s', (body) => {
     const text = renderReview(buildReviewReport({ ...base, diffText: '', review: { ...review, body } }), '')
-    expect(text).toContain('🟡 **Please check one thing yourself. No problems found.**')
+    expect(text).toContain('🟡 **Please check one thing yourself. The reviewer listed no problem.**')
     expect(text).toContain(`**The reviewer wrote:** ${body}`)
+  })
+
+  it.each([
+    'No problems found. Check the new endpoint, it skips the auth guard.',
+    'No security defects found. Confirm the token is redacted, it is written to logs in a.ts.',
+    'No problems found. Check the new endpoint that skips the auth guard.',
+  ])('never claims a clean result in the first line when a request can hide a fault: %s', (body) => {
+    const report = buildReviewReport({ ...base, diffText: '', review: { ...review, body } })
+    expect(reviewOutcome(report)).toBe('look')
+    expect(reviewHeadline(report)).not.toContain('No problems found')
+    expect(renderReview(report, '')).toContain(`**The reviewer wrote:** ${body}`)
   })
 
   it.each([
