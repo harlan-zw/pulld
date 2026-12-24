@@ -53,7 +53,7 @@ Reply in the thread in your own words. Pulldemon answers in one or two short sen
 
 | You reply | Pulldemon does this |
 | --- | --- |
-| "We do this on purpose" | Closes the finding on this pull request. |
+| "We do this on purpose" | Closes the finding on this pull request. For a small remark, it also says what it will leave out on the next ones. |
 | "Not now" | The same. |
 | "Fixed in abc123" | Reads the newest commit. It says "Fixed" and links the changed line, or it says what is still there. |
 | "Why is this a problem?" | Explains it. Nothing closes. |
@@ -67,6 +67,39 @@ The newest decision counts.
 - **Only a person who can push can close a finding.** GitHub must confirm that at that moment. On a pull request from a fork, Pulldemon answers and closes nothing. It always says why.
 - **Our reply holds the decision.** Delete it, and the finding counts again. An edited reply counts for nothing.
 - **"Fixed" needs a proof.** The file of the finding must hold a line that the last reviewed commit did not have. A repair that only deletes lines waits for the next review.
+
+### Leave out small remarks
+
+Small remarks stand in the list of optional notes, with a box under each one.
+
+- **Leave out remarks like this in this repository:** Tick it under "The getter has no `get` in its name", for example. Pulldemon answers with one comment that says what it will leave out.
+- **Dismiss:** This box stands under serious remarks, remarks about security, and remarks on a pull request from a fork. It counts on that pull request only.
+
+A reply in a review thread does the same when the thread is about a small remark. The Action opens such threads only with `inlineFollowUps: true` in `.pulld.yaml`. The App does not open them.
+
+**What the next review does:** It still reports the remark, and it decides the result as if nobody had said anything. Then the comment moves the remark into a closed list, "Left out 1 small remark", with a link to where you said it. So a memory can never make a pull request ready.
+
+**How to make it forget:** Delete its comment or its reply. To take the tick away is not enough. An edited comment counts for nothing.
+
+**The limits:**
+
+- A remark is left out only when the reviewer recognizes it and two words of its title match. A remark in other words can come back.
+- Nothing is left out while a problem blocks the merge.
+- One review leaves out 5 remarks at most, and 3 for one memory. When more than 3 seem to fit, all of them show.
+- A phrase that fits many kinds of remarks is refused, such as "missing checks".
+- The label `pulld:memory` marks each pull request that holds a memory. Search for it to see them all. A review reads the 20 of them that changed last, and uses the newest 20 memories.
+- A memory counts only while the person who gave it can push.
+
+| Setup | Can a person teach a small remark? |
+| --- | --- |
+| The workflow above, with the job token or your GitHub App | Yes |
+| Your own relay with the GitHub App | Yes, with the box |
+| `pulld onboard --review-only` | No. Its workflow does not listen to comments, so its reviews show no box. |
+| A pull request from a fork | No. The box says "Dismiss". |
+| A user token as the bot | No. Nobody could tell the words of the bot from the words of that person. |
+| `pulld review` on your machine | No. Its comment shows no box. |
+
+### When the result changes
 
 The review check and the label change with the next review. A push starts one, and so does a comment that asks your GitHub App for a review.
 

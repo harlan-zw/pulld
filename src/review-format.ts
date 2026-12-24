@@ -1710,6 +1710,7 @@ export function storedProblem(finding: IdentifiedFinding): StoredProblem {
     state: 'open',
     exact: true,
     ...(finding.unsure ? { unsure: true } : {}),
+    ...(finding.memory ? { memory: finding.memory } : {}),
     ...(finding.threads?.length ? { threads: finding.threads } : {}),
   }
 }

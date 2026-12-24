@@ -6,6 +6,7 @@ import type { ReplyCheck, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext, TrustedStateAuthorOptions } from './types.ts'
 import { describeClosed } from '../core/closing.ts'
+import { isSmallRemark, readMemory, rememberProblem } from '../core/memory.ts'
 import { sentence } from '../core/render.ts'
 import { changesState, closeInOverview, describeDecision, describeState, describeUnproven, openInOverview } from '../core/reply.ts'
 import { formatDecisionMarker, readDecisionMarker } from '../core/result.ts'
@@ -16,6 +17,7 @@ import { commitLink, extractReviewedSha, findingLocation, isFixedThread } from '
 import { neutralizeGitHubMarkdown } from '../scrubber.ts'
 import { ok } from '../types.ts'
 import { codeOf, readClosed, readEarlierComment, readFileLines, readOwnFinding, readOwnThread, readReviewThreads } from './earlier.ts'
+import { markMemory } from './memory.ts'
 import { closeOwnThread } from './review.ts'
 import { decorateBody, isReviewAuthor, isTrustedMaintainerAuthor, MAX_STATE_ISSUE_PAGES } from './types.ts'
 
@@ -92,12 +94,12 @@ async function readPull(ctx: PublisherContext, prNumber: number, trustOptions: T
 interface Answer {
   text: string
   /** Set when the finding changes its state. */
-  change?: { decision: Exclude<StoredDecision['decision'], 'dismissed'> } | { fixedIn: string }
+  change?: { decision: Exclude<StoredDecision['decision'], 'dismissed'>, remember?: StoredDecision['remember'] } | { fixedIn: string }
   warning?: string
 }
 
 /** Turns the answer of the agent into words that are true. The last sentence always says how the finding is now. */
-async function settleReply(ctx: PublisherContext, { prNumber, body, decision, check }: Reply, thread: ReplyThread, pull: Awaited<ReturnType<typeof readPull>>, signal?: AbortSignal): Promise<Answer> {
+async function settleReply(ctx: PublisherContext, { prNumber, body, decision, check, remember }: Reply, thread: ReplyThread, pull: Awaited<ReturnType<typeof readPull>>, signal?: AbortSignal): Promise<Answer> {
   const { repository, replyTo } = ctx.options
   const text = neutralizeGitHubMarkdown(body.replaceAll(/\s*—\s*/g, ', '), { mode: 'comment', repository })
   const state = pull.closed.some(({ id }) => id === thread.problem.id) ? 'closed' : thread.isFixed ? 'fixed' : 'open'
@@ -123,7 +125,16 @@ async function settleReply(ctx: PublisherContext, { prNumber, body, decision, ch
   }
   if (fixed)
     return { text: fixed.text, change: { fixedIn: fixed.in } }
-  return changesState(decision) ? { text: describeDecision(decision, text, isBlockingFinding(thread.problem)), change: { decision } } : { text }
+  if (!changesState(decision))
+    return { text }
+  const { problem } = thread
+  const said = decision === 'on purpose' && isSmallRemark(problem) ? readMemory(remember, `${problem.summary} ${problem.why ?? ''}`) : undefined
+  // The mark goes first. Without it nobody finds the memory later, so then we promise nothing.
+  const isKept = said !== undefined && await markMemory(ctx.github, ctx.repoPath, prNumber, signal)
+  return {
+    text: neutralizeGitHubMarkdown(describeDecision(decision, text, isBlockingFinding(problem), isKept ? said : undefined), { mode: 'comment', repository }),
+    change: { decision, ...(isKept ? { remember: rememberProblem(problem, said) } : {}) },
+  }
 }
 
 const MAX_WRITES = 3
@@ -190,7 +201,7 @@ export async function publishReplyReviewComment(ctx: PublisherContext, proposal:
     return published(posted.id, posted.url, await follow(posted.url, changesState(decision) ? { decision } : answer.change))
   }
   const marker = answer.change && 'decision' in answer.change && thread
-    ? formatDecisionMarker({ id: thread.problem.id, thread: thread.rootId, decision: answer.change.decision, by: thread.reply.login })
+    ? formatDecisionMarker({ id: thread.problem.id, thread: thread.rootId, decision: answer.change.decision, by: thread.reply.login, remember: answer.change.remember })
     : undefined
   const created = await ctx.github.request(
     'review',

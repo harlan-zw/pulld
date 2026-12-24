@@ -6,7 +6,7 @@ import { redactSecrets } from './scrubber.ts'
 import { isPlainObject } from './types.ts'
 
 const LIMITS = { summary: 200, proof: 2_000, fix: 1_000 } as const
-const KNOWN_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence', 'path', 'line', 'side', 'fix', 'suggestion', 'scope', 'quote'])
+const KNOWN_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence', 'path', 'line', 'side', 'fix', 'suggestion', 'scope', 'quote', 'memory'])
 const REQUIRED_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence'])
 // A finding says the same without these. Any other unknown field can hold a verdict or a second problem,
 // so the finding stays, the reader sees the text of the field, and the review becomes partial.

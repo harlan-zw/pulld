@@ -71,6 +71,8 @@ export interface StoredProblem {
   unsure?: true
   /** Our comments on the lines of this problem. */
   threads?: number[]
+  /** What a person said on another pull request, as the reviewer sees it. */
+  memory?: string
 }
 
 /** The words that releases before the marker showed. They are the only record in an old comment. */
@@ -156,6 +158,7 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     ...(typeof value.commit === 'string' ? { commit: value.commit } : {}),
     ...(value.exact === true ? { exact: true } : {}),
     ...(value.unsure === true ? { unsure: true } : {}),
+    ...(typeof value.memory === 'string' && /^m[a-f\d]{8}$/.test(value.memory) ? { memory: value.memory } : {}),
     ...(Array.isArray(value.threads) ? { threads: value.threads.filter(id => Number.isSafeInteger(id)) } : {}),
   }
 }
@@ -226,6 +229,8 @@ export interface StoredDecision {
   by?: string | undefined
   /** What the box was about. A thread shows its own problem. */
   problem?: StoredProblem | undefined
+  /** What we fold away on the next pull requests of this repository. */
+  remember?: { said?: string | undefined, remark: string, path?: string | undefined } | undefined
 }
 const DECISIONS = ['on purpose', 'not a problem', 'not now', 'dismissed', 'open again'] as const
 
@@ -234,10 +239,10 @@ export function formatDecisionMarker(decision: StoredDecision): string {
 }
 
 export function readDecisionMarker(body: string): StoredDecision | undefined {
-  const { id, thread, decision: name, by, problem } = decode('decision', body) ?? {}
+  const { id, thread, decision: name, by, problem, remember } = decode('decision', body) ?? {}
   const decision = DECISIONS.find(known => known === name)
   return typeof id === 'string' && /^[a-f\d]{64}$/.test(id) && Number.isSafeInteger(thread) && decision
-    ? { id, thread: thread as number, decision, ...(/^[\w-]{1,40}$/.test(String(by)) ? { by: String(by) } : {}), problem: parseProblem(problem) }
+    ? { id, thread: thread as number, decision, ...(/^[\w-]{1,40}$/.test(String(by)) ? { by: String(by) } : {}), problem: parseProblem(problem), remember: isRecord(remember) ? { remark: String(remember.remark), ...(remember.said !== undefined ? { said: String(remember.said) } : {}), ...(typeof remember.path === 'string' ? { path: remember.path } : {}) } : undefined }
     : undefined
 }
 

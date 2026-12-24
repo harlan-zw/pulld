@@ -178,6 +178,8 @@ export interface JobSpec {
    * `prompt`: a daemon that does not know the answers (`priorChecks`) refuses a review that holds them.
    */
   hasEarlierProblems?: true
+  /** People called some remarks intentional on earlier pull requests. The daemon asks about them, for the same reason. */
+  hasMemories?: true
 }
 
 export interface ReviewCommentItem {
@@ -230,6 +232,8 @@ export interface ReviewFindingProposal {
   side?: 'LEFT' | 'RIGHT'
   scope?: 'change' | 'existing' | 'unknown'
   suggestion?: string
+  /** The reviewer says that a person called this intentional before. Our own code decides if that counts. */
+  memory?: string
 }
 
 export interface StateBodyMarkerUpdate {
@@ -313,6 +317,8 @@ export type SafeOutputProposal
     body: string
     decision?: ReplyDecision
     check?: ReplyCheck
+    /** What we should leave out in this repository from now on. */
+    remember?: string
   }
   | {
     type: 'enable_auto_merge'
@@ -685,13 +691,13 @@ function parsePriorCheck(raw: unknown): PriorCheck | undefined {
 }
 
 /** An answer that we do not know is no answer. It never costs the reply. */
-function parseReplyAnswer(raw: Record<string, unknown>): { decision?: ReplyDecision, check?: ReplyCheck } {
+function parseReplyAnswer(raw: Record<string, unknown>): { decision?: ReplyDecision, check?: ReplyCheck, remember?: string } {
   const decision = REPLY_DECISIONS.find(known => known === raw.decision)
   const { answer, path, line, quote } = isPlainObject(raw.check) ? raw.check : {}
   const check = answer === 'gone' || answer === 'still there' || answer === 'cannot tell'
     ? { answer, ...(isNonEmptyString(path, 512) ? { path } : {}), ...(isPositiveInt(line) ? { line } : {}), ...(isNonEmptyString(quote, 1_000) ? { quote } : {}) } as const
     : undefined
-  return { ...(decision ? { decision } : {}), ...(check ? { check } : {}) }
+  return { ...(decision ? { decision } : {}), ...(check ? { check } : {}), ...(isNonEmptyString(raw.remember, 1_000) ? { remember: raw.remember.trim() } : {}) }
 }
 
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
@@ -1290,6 +1296,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             ...(f.side !== undefined ? { side: f.side } : {}),
             ...(f.scope !== undefined ? { scope: f.scope } : {}),
             ...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
+            ...(typeof f.memory === 'string' && /^m[a-f\d]{8}$/.test(f.memory) ? { memory: f.memory } : {}),
           })
         }
       }
@@ -1668,6 +1675,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.metadata !== undefined ? { metadata: raw.metadata as JsonObject } : {}),
     ...(raw.readsPartialReview === true ? { readsPartialReview: true } : {}),
     ...(raw.hasEarlierProblems === true ? { hasEarlierProblems: true } : {}),
+    ...(raw.hasMemories === true ? { hasMemories: true } : {}),
   })
 }
 

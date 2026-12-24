@@ -75,7 +75,7 @@ const others = [
   other(4, 'octocat', 'An old timer can clear a new preview', 'cannot tell'),
 ]
 
-const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst?: true, controls?: true, canDismiss?: true }?]> = {
+const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst?: true, controls?: true, canDismiss?: true, remembers?: true }?]> = {
   'clean': [{ ...none, files: 10, headSha: 'bcba0f8352e52ef1e259e0d98357973255eca457', change: 'A clean patch release now gets a lighter label than a script change. The merge rules stay the same.' }, { runUrl: run(49688425968) }],
   'clean-workflow': [gate, { agent: 'Antigravity', runUrl: run(50933044036) }],
   'clean-passed': [{ ...gate, checks: { state: 'passed' } }],
@@ -97,6 +97,8 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'no-diff': [{ ...gate, caution: 'It changes `.github/workflows/pulld.yml`. A mistake there can do real harm.' }],
   'uncleared': [{ ...gate, files: 214, partial: { reason: 'The diff is too large to review in full', omittedFiles: ['src/fees.ts'] }, notCleared: true, earlier: [old(key, 'not checked')] }],
   'boxes': [{ ...app, possible: [{ ...key, id: 'b'.repeat(64), confidence: 70 }], notes: notes.map((note, index) => ({ ...note, id: String(index).repeat(64) })) }, { runUrl: run(49583191747) }, { controls: true }],
+  'boxes-to-remember': [{ ...app, notes: notes.slice(1, 3).map((note, index) => ({ ...note, id: String(index).repeat(64) })), folded: [{ summary: 'The getter has no "get" in its name', url: 'https://github.com/acme/app/pull/7#issuecomment-1' }, { summary: 'The timer runs twice', url: 'https://github.com/acme/app/pull/9#discussion_r2' }] }, {}, { controls: true, remembers: true }],
+  'closed-problem': [{ ...after, closed: ['Closed by octocat, not now: SQL injection in login. See [the thread](https://github.com/acme/app/pull/7#discussion_r103).'] }],
   'answer-lost-twice': [{ ...gate, lostAnswer: ['1 problem could not be read in full: "The log shows the key".', 'One fix could not be read.'] }],
   'answer-lost': [{ ...gate, lostAnswer: ['1 problem could not be read in full: "The key is printed in the log".'] }],
   'out-of-time': [{ ...gate, checks: { state: 'passed' }, notCleared: true, lostAnswer: ['The security review did not finish. Time ran out.'], earlier: [old(key, 'not checked')] }],

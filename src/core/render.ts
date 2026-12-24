@@ -5,6 +5,7 @@ import type { FileToRead } from './warn.ts'
 import { formatActionCheckbox } from '../interactive-controls.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { commitLink, describeLostBlockers, describeSkippedSecurityCheck, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, MIXED_UP_LINE, NOT_CLEARED_LINE, plural, UPDATE_HINT } from '../review-format.ts'
+import { isSmallRemark } from './memory.ts'
 import { blocksMerge } from './result.ts'
 
 /** What a person needs to know. No score, no setting and no inside word goes in here. */
@@ -16,6 +17,8 @@ export interface ReviewReport {
   /** Serious, but the reviewer could not confirm them. */
   possible: readonly ListedFinding[]
   notes: readonly ListedFinding[]
+  /** Notes that a person called intentional on another pull request. They count as before, and only stand in a list of their own. */
+  folded?: readonly { summary: string, url: string }[]
   /** The review as one text, from a release that sent no list of findings. */
   prose?: string
   /** Problems that would block the merge, and that a person closed. One line for each. */
@@ -371,7 +374,7 @@ export function checksHeadlineSpot({ kind, notes }: CleanResult): string {
 function cleanResult(report: ReviewReport): CleanResult {
   const { notes, leftOutSmaller } = report
   return {
-    kind: report.closed?.length ? 'other' : fixedNow(report).length > 0 ? 'left' : leftOutSmaller ? 'important' : notes.length > 0 && notes.every(note => note.scope === 'existing') ? 'new' : 'found',
+    kind: report.closed?.length ? 'other' : fixedNow(report).length > 0 ? 'left' : leftOutSmaller ? 'important' : notes.length > 0 && !report.folded?.length && notes.every(note => note.scope === 'existing') ? 'new' : 'found',
     notes: notes.length,
   }
 }
@@ -503,7 +506,7 @@ export function reviewColor(report: ReviewReport): 'green' | 'yellow' | 'red' {
 const DOTS = { green: '🟢', yellow: '🟡', red: '🔴' } as const
 
 /** Everything below the hidden lines. `room` is what they leave of GitHub's limit. */
-export function renderReview(report: ReviewReport, label: string, options: { labelFirst?: boolean, room?: number, controls?: boolean, canDismiss?: boolean, program?: string | undefined } = {}): string {
+export function renderReview(report: ReviewReport, label: string, options: { labelFirst?: boolean, room?: number, controls?: boolean, canDismiss?: boolean, remembers?: boolean, program?: string | undefined } = {}): string {
   const at = commitLink(report.repository, report.headSha)
   const outcome = reviewOutcome(report)
   const earlier = report.earlier ?? []
@@ -522,8 +525,8 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
 
   // Nobody will check these until that computer is updated, so a person needs a way out.
   const canDismiss = report.suggestUpdate && options.canDismiss
-  const boxes = ({ id }: ListedFinding, indent: string) => options.controls && id
-    ? [formatActionCheckbox({ kind: 'file-issue', fingerprint: id }, 'Open an issue for this'), formatActionCheckbox({ kind: 'dismiss', fingerprint: id }, 'Dismiss')].map(box => `\n${indent}${box}`).join('')
+  const boxes = ({ id, ...finding }: ListedFinding, indent: string) => options.controls && id
+    ? [formatActionCheckbox({ kind: 'file-issue', fingerprint: id }, 'Open an issue for this'), options.remembers && isSmallRemark(finding) ? formatActionCheckbox({ kind: 'remember', fingerprint: id }, 'Leave out remarks like this in this repository') : formatActionCheckbox({ kind: 'dismiss', fingerprint: id }, 'Dismiss')].map(box => `\n${indent}${box}`).join('')
     : ''
 
   const render = (problems: number, notes: number): string => {
@@ -563,6 +566,11 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       noteLines.length > 0 && [
         `<details><summary>${listed.length > 0 ? plural(listed.length, 'optional note') : 'Earlier notes'}</summary>`,
         noteLines.join('\n'),
+        '</details>',
+      ].join('\n\n'),
+      report.folded?.length && [
+        `<details><summary>Left out ${plural(report.folded.length, 'small remark')}, because of earlier answers</summary>`,
+        report.folded.map(({ summary, url }) => `- ${sentence(summary)} [Why](${url})`).join('\n'),
         '</details>',
       ].join('\n\n'),
     ].filter(Boolean)

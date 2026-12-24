@@ -2900,6 +2900,49 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(comments).toEqual([expect.stringContaining('The author wrote: "Only docs."')])
   })
 
+  it('answers a ticked box through the webhook, tries again after an error, and answers once', async () => {
+    const secret = 'whsec_memory_box_001'
+    const github = threadGitHub('GitHub App')
+    await github.review({ findings: [finding('The getter has no "get" in its name', { severity: 'medium', confidence: 70 })] })
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const { pathname } = new URL(String(input instanceof Request ? input.url : input))
+      if (pathname === '/app')
+        return Response.json({ id: 42, slug: 'pulld-bot' })
+      if (pathname.endsWith('/installation'))
+        return Response.json({ id: 999 })
+      return pathname.endsWith('/access_tokens')
+        ? Response.json({ token: 'ghs_box', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' }, repositories: [{ full_name: 'acme/app' }] }, { status: 201 })
+        : github.fetch(input, init)
+    })
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: secret,
+      PULLD_APP_ID: '42',
+      PULLD_APP_PRIVATE_KEY: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    })
+    const before = github.overview()
+    const send = async (delivery: string, after: string) => {
+      const body = JSON.stringify({ action: 'edited', installation: { id: 999 }, repository: { full_name: 'acme/app' }, sender: { login: 'owner', type: 'User' }, issue: { number: 7, pull_request: {} }, comment: { id: 9_007, body: after }, changes: { body: { from: before } } })
+      const sent = await h.fetch('/webhooks/github', { method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': 'issue_comment', 'x-github-delivery': delivery, 'x-hub-signature-256': await signGitHubWebhookPayload(body, secret) }, body })
+      await h.flushWaitUntil('default')
+      return await sent.json() as { action?: string }
+    }
+    // The other box still does nothing in the App.
+    expect(await send('box-issue', before.replace('- [ ] Open an issue', '- [x] Open an issue'))).toMatchObject({ action: 'interactive_control_noop' })
+    expect(github.state.notes).toEqual([])
+
+    const ticked = before.replace('- [ ] Leave out', '- [x] Leave out')
+    github.state.refuses = /collaborators/
+    await send('box-memory', ticked)
+    expect(github.state.notes).toEqual([])
+    github.state.refuses = undefined
+    const { db, relay } = h.getDo('default')
+    db.prepare('UPDATE webhook_deliveries SET next_retry_at = 1 WHERE delivery_id = ?').run('box-memory')
+    await relay.alarm()
+    await h.flushWaitUntil('default')
+    await send('box-memory-again', ticked)
+    expect(github.state.notes.map(({ body }) => body.split('\n')[2])).toEqual(['I will leave out small remarks like this one until you delete this comment: **The getter has no "get" in its name.**'])
+  })
+
   it('persists webhook publish_state, retries failed GitHub writes via alarm(), and finalizes check run on terminal failure', async () => {
     const webhookSecret = 'whsec_retry_publish_001'
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })

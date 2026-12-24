@@ -110,7 +110,7 @@ export async function readEarlierComment(
   return listed._tag === 'Ok' ? { id, body, own } : undefined
 }
 
-function nodesOf(connection: unknown): Record<string, unknown>[] {
+export function nodesOf(connection: unknown): Record<string, unknown>[] {
   const nodes = githubObject(connection)?.nodes
   return Array.isArray(nodes) ? nodes.map(githubObject).filter(node => node !== null) : []
 }
@@ -150,9 +150,13 @@ export function readOwnThread(node: unknown, trustOptions: TrustedStateAuthorOpt
   }
 }
 
+export function isBotLogin(login: unknown): boolean {
+  return /\[bot\]$/i.test(String(login))
+}
+
 /** A person can run us with their own login. Then nobody can tell our words from theirs, so only a bot counts. */
-function isOwnBot(comment: Record<string, unknown>, trustOptions: TrustedStateAuthorOptions): boolean {
-  return /\[bot\]$/i.test(String(githubObject(comment.user)?.login)) && isReviewAuthor(comment, trustOptions)
+export function isOwnBot(comment: Record<string, unknown>, trustOptions: TrustedStateAuthorOptions): boolean {
+  return isBotLogin(githubObject(comment.user)?.login) && isReviewAuthor(comment, trustOptions)
 }
 
 /** The finding that a comment of our own bot shows, from the REST answer about that comment. */
@@ -247,7 +251,7 @@ export function closedContext(closed: readonly ClosedFinding[]): { path?: string
 }
 
 /** GraphQL leaves `[bot]` out of the login of an app. */
-function readAuthorLogin(author: Record<string, unknown> | null): string | undefined {
+export function readAuthorLogin(author: Record<string, unknown> | null): string | undefined {
   const login = typeof author?.login === 'string' ? author.login.trim() : ''
   if (!login)
     return

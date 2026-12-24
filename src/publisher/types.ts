@@ -1,4 +1,5 @@
 import type { ClosedFinding } from '../core/closing.ts'
+import type { Memory } from '../core/memory.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { ReviewBranding } from '../license.ts'
@@ -79,6 +80,10 @@ export interface SafePublisherOptions extends ReviewBranding {
   observeShadow?: ObserveShadowMarkerState
   /** Whether structured PR overview comments render 1-click follow-up action checkboxes (default true). */
   showControls?: boolean
+  /** A ticked box can fold remarks like this away on the next pull requests. False for a fork, and where nobody listens. */
+  remembers?: boolean
+  /** What people called intentional on other pull requests. It only moves small remarks into a list of their own. */
+  memories?: readonly Memory[]
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */
   commands?: readonly string[]
   /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
