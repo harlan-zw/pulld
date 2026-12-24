@@ -45,6 +45,8 @@ export interface ReviewReport {
   change?: string
   /** Words of the reviewer that say more than its list. Nothing may claim a clean result over them. */
   words?: string
+  /** The words end in a request to check one thing. They can still name a fault, so the first line never says that nothing was found. */
+  asksForCheck?: boolean
   files: number
   /** Set when this review read only the lines that came after `since`. */
   newLines?: { since: string, fullAt: string }
@@ -244,7 +246,7 @@ export function reviewHeadline(report: ReviewReport): string {
   if (report.unconfirmed)
     return report.words ? 'Please read what the reviewer wrote.' : 'Please check this review yourself.'
   if (report.words)
-    return 'Please read what the reviewer wrote. It listed no problem.'
+    return report.asksForCheck ? 'Please check one thing yourself. The reviewer listed no problem.' : 'Please read what the reviewer wrote. It listed no problem.'
   const unchecked = uncheckedCount(report)
   if (unchecked > 0)
     return `Please check ${(report.lostBlockers ?? 0) > 1 ? 'the earlier problems' : plural(unchecked, 'earlier problem')}.`
