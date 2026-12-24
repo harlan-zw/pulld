@@ -415,18 +415,22 @@ it('takes only the check command from a folder of the project on PATH', async ()
     workspaceDir: project,
     bwrapAvailable,
   })
+  // A Mac has no Bubblewrap, and this test needs one outside the project.
+  await write(root, { 'machine/bwrap': '#!/bin/sh\n' })
+  await chmod(join(root, 'machine/bwrap'), 0o755)
+  const outside = `${machinePath}:${join(root, 'machine')}`
   for (const folder of [join(project, '.venv/bin'), join(root, 'linked')]) {
-    process.env.PATH = `${folder}:${machinePath}`
+    process.env.PATH = `${folder}:${outside}`
     await rm(join(root, 'started'), { force: true })
     // The Action does this once, at its start.
     const result = await withMachinePrograms(project, async () => {
-      expect(process.env.PATH).toBe(machinePath)
+      expect(process.env.PATH).toBe(outside)
       expect((await check('own-test', false)).passed).toBe(true)
       await check('true', true)
       return ok(undefined)
     })
     expect(result._tag).toBe('Ok')
-    expect(process.env.PATH).toBe(`${folder}:${machinePath}`)
+    expect(process.env.PATH).toBe(`${folder}:${outside}`)
     expect((await readFile(join(root, 'started'), 'utf8')).trim()).toBe('own-test')
   }
 })
