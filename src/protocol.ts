@@ -178,7 +178,30 @@ export interface ReviewCommentItem {
   body: string
 }
 
+/** What the reviewer saw when it looked for one earlier problem in the newest commit. */
+export interface PriorCheck {
+  /** The id of the problem, or its first characters. */
+  id: string
+  answer: 'gone' | 'still there' | 'cannot tell'
+  line?: number
+  /** The new finding that says the same in other words, when the reviewer saw both. */
+  sameAs?: string
+}
+
+/** The same question about a thread that another reviewer or a person opened. */
+export interface ThreadCheck {
+  id: string
+  answer: PriorCheck['answer'] | 'not a problem'
+  /** The problem in one short sentence. */
+  problem?: string
+  line?: number
+}
+
 export interface ReviewFindingProposal {
+  /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
+  id?: string
+  /** An earlier problem that is still open, and that this review did not raise. Only our own code sets it. */
+  carried?: true
   summary: string
   proof: string
   fix?: string
@@ -231,6 +254,10 @@ export type SafeOutputProposal
     visionFit?: ReviewVisionFit
     scopeFit?: ReviewScopeFit
     classification?: ReviewClassification
+    /** One answer for each earlier problem that the reviewer was asked about. */
+    priorChecks?: PriorCheck[]
+    /** One answer for each thread of another reviewer. */
+    threadChecks?: ThreadCheck[]
   }
   | {
     type: 'set_labels'
@@ -312,6 +339,8 @@ export type JobEventPayload
     daemonId: string
     backend: ConcreteAgentBackend
     model?: string
+    /** This release passes on `priorChecks`. Older ones drop it without a word. */
+    checksEarlier?: true
   }
   | {
     type: 'agent.log'
@@ -345,6 +374,8 @@ export type JobEventPayload
     retryAt?: string
     message?: string
     usage?: Usage
+    /** The rule files of the base branch that the prompt held. An older daemon does not say it. */
+    ruleFiles?: string[]
   }
 
 export type JobEvent = JobEventPayload & {
@@ -597,6 +628,42 @@ function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
 }
 
+function parseThreadCheck(raw: unknown): ThreadCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^\d{1,20}$/.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell' && raw.answer !== 'not a problem')
+    return
+  return {
+    id: raw.id,
+    answer: raw.answer,
+    ...(isNonEmptyString(raw.problem, 300) ? { problem: raw.problem.trim() } : {}),
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+  }
+}
+
+/** An odd answer counts as no answer. It must not cost the review. */
+export function parseThreadChecks(raw: unknown): ThreadCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parseThreadCheck).filter(check => check !== undefined).slice(0, 100) : undefined
+}
+
+/** An odd answer counts as no answer, and no answer never says "fixed". It must not cost the review. */
+export function parsePriorChecks(raw: unknown): PriorCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) : undefined
+}
+
+function parsePriorCheck(raw: unknown): PriorCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{8,64}$/i.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
+    return
+  return {
+    id: raw.id.toLowerCase(),
+    answer: raw.answer,
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+    ...(typeof raw.sameAs === 'string' && /^[a-f\d]{8,64}$/i.test(raw.sameAs) ? { sameAs: raw.sameAs.toLowerCase() } : {}),
+  }
+}
+
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max
 }
@@ -609,6 +676,8 @@ const OWNER_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
 const REPO_NAME_PATTERN = /^[\w.-]{1,100}$/
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const JOB_ID_PATTERN = /^[\w-]{4,128}$/
+/** A name and nothing else, because a public comment shows it. */
+const isRuleFile = (name: unknown): name is string => typeof name === 'string' && /^[\w.-]{1,60}\.md(?: \(first part\))?$/.test(name)
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 export function clampAllowedOutputsForTrustTier(
@@ -1214,6 +1283,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         }
       }
 
+      const priorChecks = parsePriorChecks(raw.priorChecks)
+      const threadChecks = parseThreadChecks(raw.threadChecks)
       return ok({
         type: 'post_review',
         prNumber: raw.prNumber,
@@ -1227,6 +1298,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
+        ...(priorChecks !== undefined ? { priorChecks } : {}),
+        ...(threadChecks !== undefined ? { threadChecks } : {}),
       })
     }
     case 'set_labels': {
@@ -1605,6 +1678,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         daemonId: raw.daemonId,
         backend: raw.backend as ConcreteAgentBackend,
         ...(raw.model !== undefined ? { model: raw.model } : {}),
+        ...(raw.checksEarlier === true ? { checksEarlier: true } : {}),
       })
     }
     case 'agent.log': {
@@ -1672,11 +1746,12 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
-        // These two only inform. A bad value must never cost a job its last event.
+        // These two and the rule files only inform. A bad value must never cost a job its last event.
         ...(raw.failureReason !== undefined && raw.limitConfirmed === true ? { limitConfirmed: true } : {}),
         ...(raw.failureReason !== undefined && typeof raw.retryAt === 'string' && ISO_TIME.test(raw.retryAt) ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
+        ...(Array.isArray(raw.ruleFiles) ? { ruleFiles: raw.ruleFiles.filter(isRuleFile).slice(0, 20) } : {}),
       })
     }
     default:

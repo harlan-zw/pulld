@@ -5,10 +5,11 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { claudeStartFolder as startFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { refuseOpenCode } from '../job-refusal.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
+import { isContentPolicyRefusal, isRequestLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
 import { describeProjectFolder, prepareStart, readOnlyProjectRule, relativeToProject, separateHome } from './start-folder.ts'
 
@@ -403,7 +404,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
           errorLines.push(message.trim())
         // OpenCode calls a used-up plan `provider.quota`. It also uses that name when a provider's own words say "quota" for one minute.
         limitConfirmed = isPlainObject(parsed.error) && parsed.error.type === 'provider.quota' && parsed.error.status === 429
-          && !isMinuteLimit(JSON.stringify(parsed.error))
+          && !isRequestLimit(JSON.stringify(parsed.error))
       }
     }
 
@@ -555,6 +556,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
         try {
           child = spawnProcess(binary, ['--version'], {
             env,
+            cwd: startFolder(env),
             detached: true,
             stdio: ['ignore', 'pipe', 'pipe'],
           })

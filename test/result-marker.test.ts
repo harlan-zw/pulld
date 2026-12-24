@@ -7,7 +7,6 @@ import { extractEffectivePreviousHeadline } from '../src/action/router.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
 import { collectGitHubOutcomeRecords } from '../src/outcomes.ts'
 import {
-  extractBlockingSummaries,
   extractFindingSummaryByFingerprint,
   findingFingerprint,
   GITHUB_BODY_LIMIT,
@@ -106,12 +105,17 @@ describe('the stored review result', () => {
       expect(readReviewResult(words)?.result).toBe(readReviewResult(body)?.result)
       expect(readReviewResult(words)?.value).toBe(readReviewResult(body)?.value)
       expect(await outcome(words)).toEqual(await outcome(body))
-      expect(extractBlockingSummaries(words)).toEqual(extractBlockingSummaries(body))
+      expect(readReviewResult(words)?.problems.map(problem => problem.id)).toEqual(readReviewResult(body)?.problems.map(problem => problem.id))
     }
   })
 
   it('stays below the header lines that older releases read by position', () => {
     expect(comment().split('\n').slice(0, 5).map(line => line.split(':', 2)[1])).toEqual(['overview', 'reviewed-sha', 'reviewed-base-sha', 'reviewed-base', 'result'])
+  })
+
+  it('reads the result below any other hidden line of ours', () => {
+    const body = comment({ findings: [note] }).replace(/^<!-- pulld:overview:pr-7 -->/, '<!-- pulld:cli-review:pr-7 -->')
+    expect(readReviewResult(body)).toMatchObject({ result: 'ready', problems: [{ summary: note.summary }] })
   })
 
   it('finds the finding behind a checkbox', () => {
@@ -135,10 +139,10 @@ describe('the stored review result', () => {
     expect(readReviewResult(rewordVisibleText(running))).toMatchObject({ result: 'reviewing', runUrl: 'https://github.com/acme/app/actions/runs/12' })
     expect(readFinishedReview(rewordVisibleText(running))).toEqual(finished)
 
-    const failed = renderWorkingStatusComment({ prNumber: 7, statusText: '🔴 **Review incomplete** · Try again.', previousReview: readFinishedReview(running)! })
+    const failed = renderWorkingStatusComment({ prNumber: 7, status: { result: 'incomplete', state: 'failed' }, previousReview: readFinishedReview(running)! })
     expect(readFinishedReview(failed)).toEqual(finished)
     // A problem from an earlier commit is not a problem of this run.
-    expect(extractBlockingSummaries(running)).toEqual([])
+    expect(readReviewResult(running)?.problems).toEqual([])
   })
 
   it('reads the last result from a status that an older release wrote', () => {
@@ -150,7 +154,7 @@ describe('the stored review result', () => {
 
   it('retries a review that ran out of capacity', () => {
     const retry = { headSha: revision.headSha, baseSha: revision.baseSha, baseRef: 'main', reason: 'provider_capacity' as const }
-    const body = renderWorkingStatusComment({ prNumber: 7, statusText: '🔴 **Review incomplete** · Plan limit.', retry })
+    const body = renderWorkingStatusComment({ prNumber: 7, status: { result: 'incomplete', state: 'limit' }, retry })
     expect(reviewRetryForRevision(rewordVisibleText(body), retry)).toEqual(retry)
     expect(reviewRetryForRevision(rewordVisibleText(body).replace(/^<!-- pulld:result:.*\n/m, ''), retry)).toBeUndefined()
   })

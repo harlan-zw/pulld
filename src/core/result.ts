@@ -1,5 +1,7 @@
 import type { ReviewFindingSeverity } from '../protocol.ts'
+import type { FollowedProblem } from './follow.ts'
 import { Buffer } from 'node:buffer'
+import { isBlockingFinding } from '../presets/scoring.ts'
 
 /**
  * The result of a review, stored out of sight in our own comment.
@@ -16,11 +18,23 @@ export interface ReviewResult {
   value?: number
   risk?: 'Contained' | 'Reviewable' | 'Sensitive'
   riskReasons?: string[]
+  /** What GitHub had said about the checks when this was written. */
+  checks?: 'passed' | 'failed' | 'running'
+  /** What the pull request does. A review that reads only new lines cannot know that, so it keeps this. */
+  about?: string
+  /** The last review that read the whole change, and how many smaller ones came after it. */
+  full?: { commit: string, since: number }
+  /** A hash of the rules, settings and model that reviewed. Another hash asks for a full review. */
+  settings?: string
   /** The run that writes this comment now. */
   runUrl?: string
   problems: StoredProblem[]
+  /** Problems of other reviewers that a check found gone. Nobody pays to check them again. */
+  followed?: FollowedProblem[]
   /** Problems left out to fit GitHub's size limit. */
   omitted?: number
+  /** How many of those must be fixed before a merge. Until somebody checks them, no later review is ready. */
+  lostBlockers?: number
   /** The last finished review, while a later run writes the comment or a partial review did not clear its blocker. */
   previous?: ReviewResult
 }
@@ -36,7 +50,18 @@ export interface StoredProblem {
   /** Why it matters, in one line. */
   why?: string
   fix?: string
-  state: 'open' | 'fixed'
+  /** `not raised`: the reviewer could not tell. `not checked`: nobody looked. */
+  /** The line in the same file that stops the fault now. */
+  proofLine?: number
+  state: 'open' | 'fixed' | 'not raised' | 'not checked'
+  /** The commit on which a check found that it was gone. */
+  commit?: string
+  /** The id names only this problem. An older release gives one id to two problems with one title in a file. */
+  exact?: true
+  /** An older release mixed this place up with another one that has the same title. Both are gone, or none is. */
+  unsure?: true
+  /** Our comments on the lines of this problem. */
+  threads?: number[]
 }
 
 /** The words that releases before the marker showed. They are the only record in an old comment. */
@@ -61,6 +86,7 @@ export type ReviewResultName = typeof WORDS[keyof typeof WORDS]
 const NAMES: ReadonlySet<unknown> = new Set(Object.values(WORDS))
 const FINISHED: ReadonlySet<ReviewResultName> = new Set(['ready', 'review', 'delicate', 'blocked', 'dismiss'])
 const SEVERITIES: ReadonlySet<unknown> = new Set(['critical', 'high', 'medium', 'low'])
+const STATES: ReadonlySet<unknown> = new Set(['open', 'fixed', 'not raised', 'not checked'])
 const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensitive'])
 /** Room for the marker beside the visible text, in encoded characters. */
 const MAX_MARKER_CHARS = 16_000
@@ -114,10 +140,28 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     summary: value.summary,
     ...(typeof value.path === 'string' ? { path: value.path } : {}),
     ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
+    ...(Number.isSafeInteger(value.proofLine) ? { proofLine: value.proofLine as number } : {}),
     ...(typeof value.why === 'string' ? { why: value.why } : {}),
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
-    state: value.state === 'fixed' ? 'fixed' : 'open',
+    state: STATES.has(value.state) ? value.state as StoredProblem['state'] : 'open',
+    ...(typeof value.commit === 'string' ? { commit: value.commit } : {}),
+    ...(value.exact === true ? { exact: true } : {}),
+    ...(value.unsure === true ? { unsure: true } : {}),
+    ...(Array.isArray(value.threads) ? { threads: value.threads.filter(id => Number.isSafeInteger(id)) } : {}),
   }
+}
+
+function parseFollowed(value: unknown): FollowedProblem | undefined {
+  if (!isRecord(value) || value.state !== 'gone' || typeof value.id !== 'string' || !/^\d{1,20}$/.test(value.id))
+    return
+  const { id, author, url, path, problem, line, commit } = value
+  if (typeof author !== 'string' || typeof url !== 'string' || !url.startsWith('https://') || typeof path !== 'string' || typeof problem !== 'string')
+    return
+  return { id, author, url, path, problem, state: 'gone', ...(typeof line === 'number' ? { line } : {}), ...(typeof commit === 'string' ? { commit } : {}) }
+}
+
+function isFullReview(value: unknown): value is { commit: string, since: number } {
+  return isRecord(value) && typeof value.commit === 'string' && /^[a-f\d]{40}$/i.test(value.commit) && Number.isSafeInteger(value.since) && Number(value.since) >= 0
 }
 
 function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
@@ -132,9 +176,15 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(Number.isSafeInteger(value.value) ? { value: value.value as number } : {}),
     ...(RISKS.has(value.risk) ? { risk: value.risk as NonNullable<ReviewResult['risk']> } : {}),
     ...(Array.isArray(value.riskReasons) ? { riskReasons: value.riskReasons.filter(reason => typeof reason === 'string') } : {}),
+    ...(value.checks === 'passed' || value.checks === 'failed' || value.checks === 'running' ? { checks: value.checks } : {}),
+    ...(typeof value.about === 'string' ? { about: value.about } : {}),
+    ...(isFullReview(value.full) ? { full: { commit: value.full.commit, since: value.full.since } } : {}),
+    ...(typeof value.settings === 'string' && /^[a-f\d]{64}$/.test(value.settings) ? { settings: value.settings } : {}),
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
     problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
+    ...(Array.isArray(value.followed) ? { followed: value.followed.map(parseFollowed).filter(problem => problem !== undefined) } : {}),
     ...(Number.isSafeInteger(value.omitted) ? { omitted: value.omitted as number } : {}),
+    ...(Number.isSafeInteger(value.lostBlockers) ? { lostBlockers: value.lostBlockers as number } : {}),
     ...(previous ? { previous } : {}),
   }
 }
@@ -153,27 +203,48 @@ export function formatProblemMarker(problem: StoredProblem): string {
   return encode('problem', problem)
 }
 
-function withProblems(review: ReviewResult, change: (problems: StoredProblem[]) => StoredProblem[]): ReviewResult {
-  const problems = change(review.problems)
-  const omitted = (review.omitted ?? 0) + review.problems.length - problems.length
+/** What a later review misses least goes first: a fixed problem, then an optional note. A blocker goes last. */
+function weight(problem: StoredProblem): number {
+  return problem.state === 'fixed' ? 0 : isBlockingFinding(problem) ? 2 : 1
+}
+
+function withoutLeastProblem(review: ReviewResult): ReviewResult {
+  const lowest = Math.min(...review.problems.map(weight))
+  const at = review.problems.findLastIndex(problem => weight(problem) === lowest)
   return {
     ...review,
-    problems,
-    ...(omitted > 0 ? { omitted } : {}),
-    ...(review.previous ? { previous: withProblems(review.previous, change) } : {}),
+    ...(at >= 0 ? { problems: review.problems.toSpliced(at, 1) } : {}),
+    ...(at >= 0 && lowest > 0 ? { omitted: (review.omitted ?? 0) + 1 } : {}),
+    ...(at >= 0 && lowest === 2 ? { lostBlockers: (review.lostBlockers ?? 0) + 1 } : {}),
+    ...(review.previous ? { previous: withoutLeastProblem(review.previous) } : {}),
   }
 }
 
-/** Drops the longer text first, then the last problems, until the marker fits. */
+function withoutLongText(review: ReviewResult): ReviewResult {
+  return {
+    ...review,
+    problems: review.problems.map(({ why: _why, fix: _fix, ...problem }) => problem),
+    ...(review.previous ? { previous: withoutLongText(review.previous) } : {}),
+  }
+}
+
+/** Drops the longer text first, then one problem after the other, until the marker fits. It counts what it drops. */
 export function formatResultMarker(review: ReviewResult): string {
-  let fitted = review
+  const { followed = [], ...rest } = review
+  const gone = followed.filter(problem => problem.state === 'gone')
+  let fitted: ReviewResult = gone.length > 0 ? { ...rest, followed: gone } : rest
   let marker = encode('result', fitted)
+  // Without this list, the next review only checks those threads once more.
+  if (marker.length > MAX_MARKER_CHARS && gone.length > 0) {
+    fitted = rest
+    marker = encode('result', fitted)
+  }
   if (marker.length > MAX_MARKER_CHARS) {
-    fitted = withProblems(fitted, problems => problems.map(({ why: _why, fix: _fix, ...problem }) => problem))
+    fitted = withoutLongText(fitted)
     marker = encode('result', fitted)
   }
   while (marker.length > MAX_MARKER_CHARS && (fitted.problems.length > 0 || fitted.previous?.problems.length)) {
-    fitted = withProblems(fitted, problems => problems.slice(0, -1))
+    fitted = withoutLeastProblem(fitted)
     marker = encode('result', fitted)
   }
   return marker
@@ -190,5 +261,7 @@ export function resultFromWords(headline: string | undefined): ReviewResult | un
     return
   // The score is the last field.
   const value = / · V(100|[1-9]?\d)$/.exec(headline)?.[1]
-  return { result, ...(value ? { value: Number(value) } : {}), problems: [] }
+  // An older release can say how many there were without naming them.
+  const blockers = / · (\d+) issues? to fix before merge\b/.exec(headline)?.[1]
+  return { result, ...(value ? { value: Number(value) } : {}), problems: [], ...(blockers ? { lostBlockers: Number(blockers) } : {}) }
 }

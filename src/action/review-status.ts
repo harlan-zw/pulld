@@ -1,6 +1,8 @@
+import type { ReportedChecks } from '../core/render.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { RequiredContextsRead } from './router.ts'
+import { reportChecks } from '../core/checks.ts'
 import { blocksMerge } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
@@ -29,7 +31,7 @@ export async function readReviewCi(
   mergeSha: string | undefined,
   reviewCheckId?: number,
   workingRunUrl?: string,
-): Promise<{ ci: CiStatus, running: boolean, head: Evidence }> {
+): Promise<{ ci: CiStatus, running: boolean, head: Evidence, checks?: ReportedChecks | undefined }> {
   const { github, repoPath, headSha, trust: { appId }, runUrl, repository } = source
   const [requiredContexts, head, merge] = await Promise.all([
     source.requiredContexts ?? fetchRequiredContexts(repoPath, base, github, repository),
@@ -54,16 +56,18 @@ export async function readReviewCi(
   const checkRuns = evidence.checkRuns.filter(counts)
   const { commitStatuses } = evidence
   const { status: ci } = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts, excludePulld: false })
+  const answers = { checkRuns: checkRuns.map(({ name, status, conclusion, detailsUrl }) => ({ name, status, conclusion: conclusion ?? null, ...(detailsUrl ? { url: detailsUrl } : {}) })), commitStatuses }
   if (ci === 'failed')
-    return { ci, running: false, head }
+    return { ci, running: false, head, checks: reportChecks('failing', answers) }
   if (!evidence.readComplete || merge?.readComplete === false || requiredContexts._tag === 'Unknown')
     return { ci: 'unverified', running: false, head }
   // An ambiguous review name alone cannot prove CI ran.
   const hasCI = commitStatuses.length > 0 || checkRuns.some(run => external(run) && !reviewJob(run) && run.name !== 'pulld / review')
+  const checks = reportChecks(ci === 'passed' && hasCI ? 'passing' : 'pending', answers)
   if (mergeSha && ci === 'passed' && hasCI)
-    return { ci, running: false, head }
+    return { ci, running: false, head, checks }
   const running = checkRuns.some(run => run.status !== 'completed') || commitStatuses.some(s => s.state === 'pending')
-  return { ci: hasCI ? 'pending' : 'missing', running, head }
+  return { ci: hasCI ? 'pending' : 'missing', running, head, checks }
 }
 
 interface StatusRequest extends StatusSource {

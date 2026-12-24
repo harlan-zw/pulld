@@ -1,8 +1,10 @@
 import type { AddressInfo } from 'node:net'
 import type { AgentDriver } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
+import type { OwnRelease } from './own-release.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus } from './protocol.ts'
+import type { ServiceFs } from './service.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
@@ -13,9 +15,12 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { githubId, githubObject } from './github-auth.ts'
+import { describeOwnCommands, describePlace } from './installed-copy.ts'
 import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview } from './local-readiness.ts'
+import { describeOwnCopy } from './own-release.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { alwaysHasShell } from './sandbox.ts'
+import { findServiceProblem, resolveDefaultPulldBin } from './service.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_APP_NAME_CHARS = 34
@@ -109,7 +114,7 @@ export interface AppCreateResult {
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'skip'
 
 export interface DoctorCheck {
-  id: 'node' | 'drivers' | 'sandbox' | 'relay'
+  id: 'version' | 'node' | 'drivers' | 'sandbox' | 'service' | 'relay'
   label: string
   status: DoctorCheckStatus
   detail: string
@@ -130,7 +135,16 @@ export interface RunDoctorOptions {
   platform?: NodeJS.Platform
   drivers?: readonly AgentDriver[]
   checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
+  fs?: ServiceFs
+  /** Our own file, to name a command that works. */
+  program?: string
+  /** The path that the person started. */
+  startedFrom?: string
+  release?: OwnRelease
+  cwd?: string
   fetch?: typeof globalThis.fetch
+  /** Gets a line when a check needs long. */
+  onProgress?: (line: string) => void
 }
 
 function validateHttpsRelayUrl(raw: string): Result<string, TaskFailure> {
@@ -619,12 +633,12 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
         const code = parsedUrl.searchParams.get('code') ?? ''
         if (!constantTimeEquals(receivedState, state)) {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end('State mismatch. Run "pulld app create" again.')
+          res.end('State mismatch. Run "npx pulldemon app create" again.')
           return
         }
         if (!code) {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end('GitHub did not return a conversion code. Run "pulld app create" again.')
+          res.end('GitHub did not return a conversion code. Run "npx pulldemon app create" again.')
           return
         }
 
@@ -654,7 +668,7 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
     })
 
     const timer = setTimeout(() => {
-      finish(err({ _tag: 'Transient', message: 'Timed out waiting for GitHub callback. Run "pulld app create" again.' }))
+      finish(err({ _tag: 'Transient', message: 'Timed out waiting for GitHub callback. Run "npx pulldemon app create" again.' }))
     }, timeoutMs)
     timer.unref?.()
 
@@ -874,7 +888,7 @@ function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv):
   return { status: 'pass', detail: `${name} is ready.` }
 }
 
-function describeRelayHealth(url: string, health: Record<string, unknown>): DoctorCheck {
+function describeRelayHealth(url: string, health: Record<string, unknown>, pulldemon: string): DoctorCheck {
   const info = { id: 'relay', label: 'Relay health' } as const
   const { connectedWorkers, activeJobs } = health
   if (typeof connectedWorkers !== 'number' || !Number.isSafeInteger(connectedWorkers) || connectedWorkers < 0) {
@@ -882,7 +896,7 @@ function describeRelayHealth(url: string, health: Record<string, unknown>): Doct
       ...info,
       status: 'warn',
       detail: `${url} is healthy. Daemon status is unknown.`,
-      remedy: 'Run "pulld status" on the machine that runs your daemon.',
+      remedy: `Run "${pulldemon} status" on the machine that runs your daemon.`,
     }
   }
   if (connectedWorkers === 0) {
@@ -890,7 +904,7 @@ function describeRelayHealth(url: string, health: Record<string, unknown>): Doct
       ...info,
       status: 'warn',
       detail: `${url} is healthy, with 0 daemons connected.`,
-      remedy: `Start your local daemon: pulld start --relay ${url}`,
+      remedy: `Start your local daemon: ${pulldemon} start --relay ${url}`,
     }
   }
   const daemonCount = `${connectedWorkers} ${connectedWorkers === 1 ? 'daemon' : 'daemons'}`
@@ -913,6 +927,9 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   const nodeVersion = options.nodeVersion ?? process.versions.node
   const fetchFn = options.fetch ?? globalThis.fetch
   const checks: DoctorCheck[] = []
+  const program = options.program ?? resolveDefaultPulldBin()
+  if (options.release)
+    checks.push({ id: 'version', label: 'Pulldemon', status: 'pass', detail: describeOwnCopy(options.release, describePlace(program, env, options.startedFrom)) })
 
   // 1. Node.js version check
   const major = parseNodeMajor(nodeVersion)
@@ -956,6 +973,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       access: ownEditsAccess(env, platform),
       platform,
       probeAll: true,
+      onProgress: options.onProgress,
       ...(options.drivers ? { drivers: options.drivers } : {}),
     })
     visibleDrivers = filterVisibleDriverStatuses(statuses, {
@@ -978,6 +996,18 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     ...(sandboxResult.remedy ? { remedy: sandboxResult.remedy } : {}),
   })
 
+  const service = await findServiceProblem({ platform, env, pulldBin: program, ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.fs ? { fs: options.fs } : {}) })
+  if (service) {
+    checks.push({
+      id: 'service',
+      label: 'Background service',
+      // The other problems leave a service that still works.
+      status: service.kind === 'project' || service.kind === 'gone' ? 'fail' : 'warn',
+      detail: service.detail,
+      remedy: service.remedy,
+    })
+  }
+
   // 4. Optional relay /health check
   const rawRelay = (options.relayUrl ?? env.PULLD_RELAY_URL ?? '').trim().replace(/\/+$/, '')
   if (!rawRelay) {
@@ -985,7 +1015,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'relay',
       label: 'Relay health',
       status: 'skip',
-      detail: 'No relay URL set. Not required for local "pulld review".',
+      detail: 'No relay URL set. Not required for local "npx pulldemon review".',
       remedy: 'To check your relay, pass --relay <url> or set PULLD_RELAY_URL.',
     })
   }
@@ -1050,7 +1080,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           })
         }
         else {
-          checks.push(describeRelayHealth(rawRelay, json))
+          checks.push(describeRelayHealth(rawRelay, json, describeOwnCommands(program, env).pulldemon))
         }
       }
     }

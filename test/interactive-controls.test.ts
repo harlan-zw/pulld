@@ -1,18 +1,16 @@
 import type { InteractiveAction } from '../src/interactive-controls.ts'
 import { describe, expect, it } from 'vitest'
-import { extractEffectivePreviousHeadline } from '../src/action/router.ts'
-import { formatResultMarker } from '../src/core/result.ts'
 import {
   detectCheckedControls,
   formatActionCheckbox,
   parseActionCheckboxes,
 } from '../src/interactive-controls.ts'
 import {
-  DEFAULT_ATTRIBUTION_FOOTER,
   extractReviewedSha,
-  extractStatusHeadline,
-  formatOverviewMarker,
   formatReviewedShaMarker,
+  readFinishedReview,
+  readReviewResult,
+  renderCanonicalReviewComment,
   renderWorkingStatusComment,
 } from '../src/review-format.ts'
 
@@ -127,101 +125,56 @@ describe('detectCheckedControls', () => {
 })
 
 describe('renderWorkingStatusComment', () => {
-  it('preserves the last blocked review while the next revision is deferred', () => {
+  const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/123456'
+  const visible = (body: string) => body.split('\n').filter(line => !line.startsWith('<!--')).join('\n')
+
+  it('keeps the last blocked review while the next one waits', () => {
+    const previousReview = readFinishedReview(renderCanonicalReviewComment({ prNumber: 12, headSha: SHA, findings: [{ summary: 'Fees are charged twice', proof: 'Two calls.', severity: 'high', confidence: 95 }] }))!
     const rendered = renderWorkingStatusComment({
       prNumber: 12,
       lastReviewedSha: SHA,
-      previousHeadline: 'Blocked · V80',
-      statusText: '⚪ **Deferred** · Lane paused',
+      previousReview,
+      status: { result: 'deferred', state: 'paused' },
       retry: { headSha: 'c'.repeat(40), baseSha: 'b'.repeat(40), baseRef: 'main', reason: 'deferred' },
     })
     expect(extractReviewedSha(rendered)).toBe(SHA)
-    expect(extractEffectivePreviousHeadline(rendered)).toBe('Blocked · V80')
+    expect(readFinishedReview(rendered)).toEqual(previousReview)
+    expect(rendered).toContain('This review will not block your merge, but the last one found a problem to fix.')
   })
 
-  it('renders complete working comment without advancing reviewed-sha when lastReviewedSha is omitted', () => {
-    const rendered = renderWorkingStatusComment({
-      repository: REPO,
-      headSha: SHA,
-      prNumber: 47,
-      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456',
-      previousHeadline: 'Blocked · 1 issue to fix before merge',
-    })
-
-    expect(rendered).toBe([
-      formatOverviewMarker(47),
-      formatResultMarker({ result: 'reviewing', problems: [], runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456' }),
-      `⚪ **Reviewing** [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}) · [view run](https://github.com/harlan-zw/pulld/actions/runs/123456)`,
+  it('says what it reads, and never that this commit is reviewed', () => {
+    const rendered = renderWorkingStatusComment({ repository: REPO, headSha: SHA, prNumber: 47, runUrl })
+    expect(visible(rendered)).toBe([
+      '⚪ **Reviewing now.**',
       '',
-      '<sub>Previous: Blocked · 1 issue to fix before merge</sub>',
+      `Reading the change at [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}). This comment updates when the review ends.`,
       '',
-      `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
+      `<sub>Automated review by <a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="14" height="14" hspace="3" alt="" align="absmiddle">Pulldemon</a> · [logs](${runUrl})</sub>`,
     ].join('\n'))
-
+    expect(readReviewResult(rendered)).toEqual({ result: 'reviewing', problems: [], runUrl })
     expect(extractReviewedSha(rendered)).toBeUndefined()
-    expect(extractStatusHeadline(rendered)).toBe('Reviewing 186f9b7 · view run')
     assertNoForbiddenDashes(rendered)
   })
 
-  it('preserves lastReviewedSha marker instead of headSha when lastReviewedSha is supplied', () => {
-    const prevSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-    const rendered = renderWorkingStatusComment({
-      repository: REPO,
-      headSha: SHA,
-      lastReviewedSha: prevSha,
-      prNumber: 47,
-      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456',
-    })
-
-    expect(rendered).toBe([
-      formatOverviewMarker(47),
-      formatReviewedShaMarker(prevSha),
-      formatResultMarker({ result: 'reviewing', problems: [], runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456' }),
-      `⚪ **Reviewing** [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}) · [view run](https://github.com/harlan-zw/pulld/actions/runs/123456)`,
-      '',
-      `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
-    ].join('\n'))
-
-    expect(extractReviewedSha(rendered)).toBe(prevSha)
+  it('keeps the last reviewed commit, not the new one', () => {
+    const previous = 'a'.repeat(40)
+    const rendered = renderWorkingStatusComment({ repository: REPO, headSha: SHA, lastReviewedSha: previous, prNumber: 47 })
+    expect(extractReviewedSha(rendered)).toBe(previous)
     expect(rendered).not.toContain(formatReviewedShaMarker(SHA))
-    assertNoForbiddenDashes(rendered)
   })
 
-  it('omits view run when runUrl is missing or unsafe, omits Previous when absent, and respects disclosure', () => {
-    const minimal = renderWorkingStatusComment({
-      headSha: SHA,
-      prNumber: 12,
-    })
-    expect(minimal).toBe([
-      formatOverviewMarker(12),
-      formatResultMarker({ result: 'reviewing', problems: [] }),
-      '⚪ **Reviewing** `186f9b7`',
-      '',
-      `${DEFAULT_ATTRIBUTION_FOOTER} <sub>·</sub> <sub>Automated review</sub>`,
-    ].join('\n'))
-    expect(extractReviewedSha(minimal)).toBeUndefined()
-    assertNoForbiddenDashes(minimal)
-
-    const unsafeUrl = renderWorkingStatusComment({
+  it('links nothing unsafe, and keeps a disclosure and a policy', () => {
+    const rendered = renderWorkingStatusComment({
       repository: REPO,
       headSha: SHA,
       prNumber: 12,
       runUrl: 'javascript:alert(1)',
+      policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
       disclosure: '<sub>Custom reviewer</sub>',
     })
-    expect(unsafeUrl).not.toContain('view run')
-    expect(unsafeUrl).not.toContain('Previous:')
-    expect(unsafeUrl).toContain('<sub>Custom reviewer</sub>')
-    assertNoForbiddenDashes(unsafeUrl)
-
-    const withPolicy = renderWorkingStatusComment({
-      repository: REPO,
-      headSha: SHA,
-      prNumber: 12,
-      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456',
-      policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
-    })
-    expect(withPolicy).toContain('<sub>Automated review · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>')
-    assertNoForbiddenDashes(withPolicy)
+    expect(rendered).not.toContain('javascript:')
+    expect(rendered).not.toContain('[logs]')
+    expect(rendered).toContain('[AI policy](https://harlanzw.com/blog/ai-in-open-source) · Custom reviewer</sub>')
+    assertNoForbiddenDashes(rendered)
   })
 })

@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 import { extractReviewedSha, readFinishedReview, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { finding, HEAD, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 
-const unread = '1 finding could not be read: "Auth is bypassed".'
+const unread = '1 problem could not be read in full: "Auth is bypassed".'
 
 it.each<[string, Scenario]>([
   ['the first review', { jobs: [reviewed([], { unread })] }],
@@ -13,8 +13,8 @@ it.each<[string, Scenario]>([
 ])('never calls a review Ready when part of %s could not be read', async (name, scenario) => {
   const seen = await reviewPullRequest(scenario)
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'], started: scenario.jobs.length })
-  expect(seen.comment).toContain('**Partial review.** Part of the answer could not be read. Run the review again.')
-  expect(seen.comment).toContain('\n- 1 finding could not be read: "Auth is bypassed".\n')
+  expect(seen.comment).toContain('🟡 **Please run the review again. A part of it is missing.**')
+  expect(seen.comment).toContain('1 problem could not be read in full: "Auth is bypassed".\n')
   // The notice is about the review, not about the code, so nobody can dismiss it.
   expect(seen.comment).not.toContain('Part of this review could not be read')
   expect(seen.outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
@@ -27,7 +27,8 @@ it.each<[string, Scenario]>([
 it('still blocks on the findings that could be read', async () => {
   const seen = await reviewPullRequest({ jobs: [reviewed([finding('Login check is skipped')], { unread })] })
   expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
-  expect(seen.comment).toContain('🟠 **Blocked** · 1 issue to fix before merge')
+  expect(seen.comment).toContain('🔴 **Fix 1 problem before you merge.**')
+  expect(seen.comment).toContain('A part of this review is missing, so run it again. 1 problem could not be read in full')
   expect(seen.comment).toContain('Login check is skipped')
 })
 
@@ -36,21 +37,21 @@ it('still blocks when the reviewer asked for changes', async () => {
   for (const job of [reviewed([], { unread, veto: true }), [other!, ...reviewed([], { unread })]]) {
     const seen = await reviewPullRequest({ jobs: [job] })
     expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
-    expect(seen.comment).toContain('1 finding could not be read')
+    expect(seen.comment).toContain('1 problem could not be read in full')
   }
 })
 
 it('keeps a problem that an agent names like the notice', async () => {
   const seen = await reviewPullRequest({ jobs: [reviewed([{ ...finding('Part of this review could not be read'), severity: 'critical' }], { veto: true })] })
   expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
-  expect(seen.comment).not.toContain('Partial review')
+  expect(seen.comment).not.toContain('answer was lost')
 })
 
 it('shows each missing part on its own line, and none of it as a mention or a link', async () => {
   const long = 'long text '.repeat(30)
   const parts = Array.from({ length: 12 }, (_, i) => `Part ${i + 1} could not be read: ${i === 0 ? long : ''}@octocat fixes #1.`)
   const { comment } = await reviewPullRequest({ jobs: [reviewed([], { unread: parts.join('\n') })] })
-  expect(comment).toContain('**Partial review.** Part of the answer could not be read. Run the review again.')
+  expect(comment).toContain('**Please run the review again. A part of it is missing.**')
   const lines = comment.split('\n').filter(line => /^- Part \d+ could not be read/.test(line))
   expect(lines).toHaveLength(10)
   expect(comment).toContain('\n- 2 more parts are not shown.\n')
@@ -63,7 +64,7 @@ it('keeps a key out of the list of missing parts', async () => {
   const text = 'A part could not be read: -----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nAnother part could not be read.'
   const { comment } = await reviewPullRequest({ jobs: [reviewed([], { unread: text })] })
   expect(comment).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQEFAASC')
-  expect(comment).toContain('\n- A part could not be read: [REDACTED_PRIVATE_KEY]\n- Another part could not be read.\n')
+  expect(comment).toContain('\n- A part could not be read: [REDACTED_PRIVATE_KEY].\n- Another part could not be read.\n')
 })
 
 it('stays red when the next review of the same commit reaches a plan limit', async () => {
@@ -73,8 +74,8 @@ it('stays red when the next review of the same commit reaches a plan limit', asy
   for (const jobs of [[[...limit]], [[...limit]], [reviewed([]), [...limit]], [[...limit]]]) {
     const seen = await reviewPullRequest({ jobs, policy: jobs.length > 1 ? TWO_PASSES : 'preset: balanced\n', earlier: { commit: HEAD, blocks: false }, edit: () => comment })
     expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'] })
-    expect(seen.comment).toContain('The last review of this commit was only partial, so the check stays red.')
-    expect(seen.comment).toContain('**Partial review.**')
+    expect(seen.comment).toContain('review check fails until a review finishes.')
+    expect(seen.comment).toMatch(jobs.length > 1 ? /The security check did not finish\./ : /A part of it is missing\.|The security check did not finish\./)
     comment = seen.comment
   }
   // The limit says nothing about a new commit.
@@ -94,6 +95,6 @@ it('stays red when a plan limit then stops the security review', async () => {
   const limit = [{ type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true }] as const
   const seen = await reviewPullRequest({ jobs: [reviewed([], { unread }), [...limit]], policy: TWO_PASSES })
   expect(seen).toMatchObject({ check: 'failure', jobFails: true })
-  expect(seen.comment).toContain('1 finding could not be read')
+  expect(seen.comment).toContain('1 problem could not be read in full')
   expect(seen.comment).not.toContain('does not block your merge')
 })

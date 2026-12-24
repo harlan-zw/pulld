@@ -1,6 +1,7 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import { blocksMerge, isFinished } from '../core/result.ts'
+import { stopWaiting, updateChecks } from '../core/update-checks.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, formatOverviewMarker, readReviewResult } from '../review-format.ts'
@@ -155,6 +156,17 @@ export function createReviewLabels(target: ReviewTarget) {
     }
   }
 
+  /** The comment says what the checks said, without another review. Returns the text that is there now. */
+  const writeChecks = async (id: number, body: string, next: string | undefined): Promise<string> => {
+    // Another run can write its own review while we read the checks.
+    if (next === undefined || await readOverview(id) !== body)
+      return body
+    const written = await github.request('comment', `${repoPath}/issues/comments/${id}`, { method: 'PATCH', body: { body: next } })
+    if (written._tag === 'Err')
+      warn(`Could not write the result of the checks. ${written.error.message}`)
+    return written._tag === 'Ok' ? next : body
+  }
+
   const settle = async (overviewId: number, reviewCheckId?: number) => {
     for (let attempt = 0; !signal?.aborted; attempt++) {
       const live = await current()
@@ -167,19 +179,29 @@ export function createReviewLabels(target: ReviewTarget) {
         return
       if (!body)
         return set(null, live.base)
-      const publish = (label: Label | null) => set(label, live.base, live.mergeSha, { id: overviewId, body })
+      let shown = body
+      const publish = (label: Label | null) => set(label, live.base, live.mergeSha, { id: overviewId, body: shown })
       if (extractReviewedSha(body) !== headSha || (extractReviewedBaseRef(body) ?? live.base) !== live.base)
         return
       if (!target.baseSha || extractReviewedBaseSha(body) !== target.baseSha)
         return publish(null)
       const review = readReviewResult(body)
-      if (blocksMerge(review))
-        return publish('pulld:blocked')
       if (!review || !isFinished(review))
         return
       const ready = review.result === 'ready'
+      const blocked = blocksMerge(review)
+      const waits = review.checks === 'running'
+      if (blocked && !waits)
+        return publish('pulld:blocked')
 
-      const { ci, running } = await readReviewCi(target, live.base, live.mergeSha, reviewCheckId)
+      const { ci, running, checks } = await readReviewCi(target, live.base, live.mergeSha, reviewCheckId)
+      // A refresh runs again after the next workflow, so it leaves a waiting comment alone.
+      const lastTry = !target.refresh && (blocked || !running || attempt >= 8)
+      if (waits)
+        shown = await writeChecks(overviewId, body, checks && checks.state !== 'running' ? updateChecks(body, checks) : lastTry ? stopWaiting(body) : undefined)
+      // A problem keeps its label whatever the checks say, so do not hold the runner for them.
+      if (blocked)
+        return publish('pulld:blocked')
       if (ci === 'failed')
         return publish('pulld:blocked')
       if (ci === 'unverified') {

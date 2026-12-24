@@ -40,7 +40,7 @@ Your AI agent can open whole files at the newest commit of the pull request, so 
 
 Your checkout stays unchanged. If it does not hold the commit, Pulldemon downloads the commit to a private temporary folder. It deletes the folder after the review, and also when you press Ctrl+C.
 
-A very large repository gets a review of the diff alone. Pulldemon tells you so, and never calls the change Ready. The limits are:
+A very large repository gets a review of the diff alone. The review then says that it read only the changed lines. The limits are:
 
 - 60 seconds or 500 MB for the download
 - 25,000 files and folders, or 256 MB of files

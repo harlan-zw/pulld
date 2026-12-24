@@ -1,0 +1,4 @@
+Please read the rest yourself. No problems found in the part reviewed.
+
+Reviewed your changes since main, but only a part of it. It was too large to
+read in full. Not read: pnpm-lock.yaml. Tests not run.

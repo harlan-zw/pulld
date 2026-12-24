@@ -1,5 +1,5 @@
+import type { ReviewReport } from '../src/core/render.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
-import type { LocalReviewResult } from '../src/local-review.ts'
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -8,8 +8,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { renderTerminalReview } from '../src/core/terminal.ts'
 import { LEFT_OUT_SENTENCE } from '../src/drivers/claude-code-review.ts'
-import { formatLocalReviewTerminalOutput } from '../src/local-review.ts'
 import { ok } from '../src/types.ts'
 
 const run = promisify(execFile)
@@ -62,12 +62,12 @@ describe('a local review that found nothing to fix', () => {
   })
 
   it.each([
-    ['notes', [note, note], /^No problems found\. 2 optional notes\.\n/],
-    ['a possible problem', [possible, note], /^Please check 1 possible problem\.\n/],
+    ['notes', [note, note], /^No problems found\. 2 optional notes\.\n[\s\S]*2 optional notes:/],
+    ['a possible problem', [possible, note], /^Please check 1 possible problem\.\n[\s\S]*1 optional note:/],
     ['a grave problem that the reviewer doubts', [{ ...possible, severity: 'critical' as const, confidence: 55, summary: 'Anyone can delete all data' }], /^Please check 1 possible problem\.\n[\s\S]*Anyone can delete all data/],
-    ['a small one that the screen leaves out', [{ ...note, severity: 'low' as const, confidence: 99 }], /^No problems to fix\. 1 small or unsure one is in --json\.\n/],
-    ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No problems to fix\. 1 optional note\. 2 small or unsure ones are in --json\.\n/],
-  ])('counts %s in the first line, because a real problem can hide there', async (_, findings, first) => {
+    ['a small one', [{ ...note, severity: 'low' as const, confidence: 99 }], /^No problems found\. 1 optional note\.\n[\s\S]*1 optional note:\n {2}The helper has no test\./],
+    ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No problems found\. 3 optional notes\.\n[\s\S]*3 optional notes:[\s\S]*The reviewer is not sure\./],
+  ])('shows and counts %s, because a real problem can hide there', async (_, findings, first) => {
     expect((await reviewEdit(findings)).out).toMatch(first)
   })
 
@@ -81,14 +81,13 @@ describe('a local review that found nothing to fix', () => {
 
   it('says it also when a part was not read', async () => {
     const { out } = await reviewEdit([], { words: LEFT_OUT_SENTENCE, prepare: cwd => writeFile(join(cwd, 'new.ts'), 'export {}\n') })
-    expect(out).toMatch(/^No important problems found in the part reviewed\. Claude left out smaller ones\.\nNot reviewed: 1 new file\./)
-    expect(out.match(/smaller ones/g)).toHaveLength(1)
+    expect(out).toMatch(/^No important problems found in the part reviewed\. Claude left out smaller\nones\.\n\nNot reviewed: 1 new file\./)
+    expect(out.match(/smaller\s+ones/g)).toHaveLength(1)
   })
 
-  it('says that a listed problem was there, and points at the words too', async () => {
+  it('points at the words of the reviewer, and still lists the notes', async () => {
     const low = { ...note, severity: 'low' as const }
-    expect((await reviewEdit([low, low], { words: 'I could not open a.ts.' })).out).toMatch(/^No problems to fix\. Please read the reviewer's words below\. 2 small or unsure ones are in --json\.\n/)
-    expect((await reviewEdit([note], { words: 'I could not open a.ts.' })).out).toMatch(/^No problems to fix\. Please read the reviewer's words below\. 1 optional note\.\n/)
+    expect((await reviewEdit([low, low], { words: 'I could not open a.ts.' })).out).toMatch(/^Please read what the reviewer wrote\.[^\n]*\n[\s\S]*I could not open a\.ts\.[\s\S]*2 optional notes:/)
   })
 
   it('calls only a new problem new', async () => {
@@ -107,7 +106,7 @@ describe('a local review that found nothing to fix', () => {
 
   it.each(['The new query is open to SQL injection.', 'I could not open a.ts.'])('points at the words of the reviewer when it wrote some: %s', async (words) => {
     const { out } = await reviewEdit([], { words })
-    expect(out).toMatch(/^The reviewer listed no problems\. Please read its words below\.\n/)
+    expect(out).toMatch(/^Please read what the reviewer wrote\. It listed no problem\.\n/)
     expect(out).toContain(words)
     expect(out).not.toContain('No problems found')
   })
@@ -117,24 +116,24 @@ describe('a local review that found nothing to fix', () => {
       await writeFile(join(cwd, 'data.bin'), '\u0000\u0001')
       await git('add', 'data.bin')
     } })
-    expect(out).toMatch(/^No problems found in the part reviewed\.\n/)
+    expect(out).toMatch(/^Please check data\.bin yourself\. No problems found in the rest\.\n/)
   })
 
   it('names a new file that Git does not know, also when there is nothing else to review', async () => {
     const write = (cwd: string) => writeFile(join(cwd, 'new.ts'), 'export {}\n')
     const beside = await reviewEdit([], { prepare: write })
-    expect(beside.out).toMatch(/^No problems found in the part reviewed\.\nNot reviewed: 1 new file\. Run git add to include it\.\n/)
+    expect(beside.out).toMatch(/^No problems found in the part reviewed\.\n\nNot reviewed: 1 new file\. Run git add to include it\.\n/)
     const alone = await reviewEdit([], { prepare: async (cwd, git) => {
       await git('checkout', '--', '.')
       await write(cwd)
     } })
-    expect(alone.out).toMatch(/^No changes to review .*\nNot reviewed: 1 new file\. Run git add to include it\.\n/)
+    expect(alone.out).toMatch(/^No changes to review[^\n]*\n\nNot reviewed: 1 new file\. Run git add to include it\. Then run:\n {2}npx pulldemon review\n/)
     const added = await reviewEdit([], { prepare: async (cwd, git) => {
       await write(cwd)
       await git('add', 'new.ts')
     } })
     expect(added.out).toMatch(/^No problems found\.\n/)
-    expect(added.out).toContain('new.ts')
+    expect(added.out).not.toContain('Not reviewed')
   })
 
   it('names edits that a review of commits leaves out', async () => {
@@ -143,12 +142,12 @@ describe('a local review that found nothing to fix', () => {
       await git('commit', '-qam', 'change')
       await writeFile(join(cwd, 'README.md'), 'three\n')
     } })
-    expect(out).toMatch(/^No problems found in the part reviewed\.\nNot reviewed: your uncommitted edits\. Commit them to include them\.\n/)
+    expect(out).toMatch(/^No problems found in the part reviewed\.\n\nNot reviewed: your uncommitted edits\. Commit them to include them\.\n/)
   })
 
   it('says nothing of the kind above a problem', async () => {
     const { code, out } = await reviewEdit([{ ...note, severity: 'high', confidence: 95 }])
-    expect(out).toMatch(/^Blocked /)
+    expect(out).toMatch(/^Fix 1 problem before you push\.\n/)
     expect(out).not.toContain('No problems found')
     expect(code).toBe(1)
   })
@@ -162,29 +161,24 @@ describe('a local review that found nothing to fix', () => {
   })
 })
 
-describe('the first two lines of a clean review', () => {
-  const clean: LocalReviewResult = { status: 'reviewed', targetLabel: 'acme/app#7', prNumber: 7, preset: 'balanced', verdict: 'review', ciStatus: 'missing', summary: '', findings: [], blockingCount: 0, followUpCount: 0, renderedMarkdown: '' }
-  const ci = (label: string) => ({ kind: 'review' as const, label, reason: 'CI checks or required branch contexts are not verified for this diff.' })
+describe('the first line of a clean review', () => {
+  const clean: ReviewReport = { problems: [], possible: [], notes: [], files: 2 }
 
-  it.each<[string, Partial<LocalReviewResult>, string]>([
-    ['the checks passed', { verdict: 'ready', ciStatus: 'passing' }, 'No problems found.\nChecks passed.\n'],
-    ['every check was skipped', { verdict: 'ready', ciStatus: 'passing', reading: { noCheckSucceeded: true } }, 'No problems found.\nChecks are not confirmed.\n'],
-    ['nobody could read the checks', { riskFlag: ci('CI unverified') }, 'No problems found.\nChecks are not confirmed.\n'],
-    ['a required check did not report yet', { ciStatus: 'pending', riskFlag: ci('CI pending') }, 'No problems found.\nChecks are not confirmed.\n'],
-    ['a check failed', { ciStatus: 'failing', riskFlag: ci('CI failing') }, 'No problems found, but a check failed.\n\n'],
-    ['a part was not read', { reading: { inPart: true }, riskFlag: { kind: 'review', label: 'incomplete diff', reason: 'The change is over 512 KB.' } }, 'No problems found in the part reviewed.\nChecks are not confirmed.\n'],
-    ['Claude left out smaller ones', { reading: { leftOutSmaller: true } }, 'No important problems found. Claude left out smaller ones.\nChecks are not confirmed.\n'],
-  ])('are plain when %s', (_, extra, lines) => {
-    expect(formatLocalReviewTerminalOutput({ ...clean, ...extra }).startsWith(lines)).toBe(true)
-  })
-
-  it('names each other reason for a person once', () => {
-    const text = formatLocalReviewTerminalOutput({ ...clean, riskFlag: { kind: 'delicate', label: 'protected paths', reason: '`ci.yml` is a protected path.' } })
-    expect(text.match(/Needs human review/g)).toHaveLength(1)
-    expect(formatLocalReviewTerminalOutput({ ...clean, riskFlag: ci('CI unverified') })).not.toContain('Needs human review')
-  })
-
-  it('claims nothing about an answer that we could not read in full', () => {
-    expect(formatLocalReviewTerminalOutput({ ...clean, partial: { reason: 'One finding could not be read' } })).not.toContain('No problems found')
+  it.each<[string, Partial<ReviewReport>, string]>([
+    ['the checks passed', { checks: { state: 'passed' } }, 'No problems found.'],
+    ['nobody could read the checks', {}, 'No problems found.'],
+    ['a check failed', { checks: { state: 'failed' } }, 'No problems found, but a check failed.'],
+    ['a check failed, and Claude left out smaller ones', { checks: { state: 'failed' }, leftOutSmaller: true }, 'No important problems found, but a check failed. Claude left out smaller ones.'],
+    ['a part was not read', { partial: { reason: 'The change is over 512 KB' }, leftOutSmaller: true }, 'Please read the rest yourself. No important problems found in the part reviewed.'],
+    ['a part of the answer is missing', { lostAnswer: ['One finding could not be read'] }, 'Please run the review again. A part of it is missing.'],
+    ['its last words are new to us', { unconfirmed: 'Claude finished, but we could not confirm the result.', words: 'The list is above.' }, 'Please read what the reviewer wrote.'],
+    ['its last words are new to us, and we have none of them', { unconfirmed: 'Claude finished, but we could not confirm the result.' }, 'Please check this review yourself.'],
+  ])('is true when %s', (_, extra, line) => {
+    const text = renderTerminalReview({ report: { ...clean, ...extra }, target: { kind: 'pull request', number: 7 } })
+    expect(text.split('\n\n')[0]!.replace('\n', ' ')).toBe(line)
+    if (extra.leftOutSmaller)
+      expect(text.replaceAll('\n', ' ')).toContain('Claude left out smaller ones.')
+    if (extra.unconfirmed)
+      expect(text).toContain(extra.unconfirmed)
   })
 })

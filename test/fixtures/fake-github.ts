@@ -18,8 +18,12 @@ export interface FakeGitHubState {
   /** Replaces the REST answer for the pull request. GraphQL still tells the truth. */
   restPullRequest?: { json: unknown } | { error: string }
   comments: FakeComment[]
+  /** Open pull requests of the signed-in account, newest first. Absent when GitHub CLI is not signed in. */
+  mine?: { number: number, title: string, isCrossRepository: boolean }[]
   /** When set, GitHub refuses each comment write with this text. */
   refuseWrites?: string
+  /** Every question about the pull request's comments fails with this message. */
+  refuseReads?: string
   /** How long GitHub takes to answer a write. */
   writeDelayMs?: number
   /** How many writes to refuse. Absent means all of them. */
@@ -85,6 +89,18 @@ function graphql({ query, variables }) {
       pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) },
     },
   } } }
+}
+if (args[0] === 'pr' && args[1] === 'list' && args.includes('@me')) {
+  if (!state.mine) {
+    process.stderr.write('To get started with GitHub CLI, please run: gh auth login\\n')
+    process.exit(4)
+  }
+  process.stdout.write(JSON.stringify(state.mine))
+  process.exit(0)
+}
+if (args[1] === 'graphql' && state.refuseReads) {
+  process.stderr.write('gh: ' + state.refuseReads + '\\n')
+  process.exit(1)
 }
 if (args[1] === 'graphql') {
   process.stdout.write(JSON.stringify({ data: graphql(JSON.parse(readFileSync(0, 'utf8'))) }))
@@ -171,7 +187,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const headSha = await commit(change, 'feat: change')
   git(author, 'push', '-q', server, 'feature')
 
-  const state: FakeGitHubState = { api: {}, diff: {}, credential: '', comments: [] }
+  const state: FakeGitHubState = { api: { user: { id: 1 } }, diff: {}, credential: '', comments: [] }
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
   /** Commits many paths that share one content. They go straight into the index, so no file is written. */
   const commitTree = async (content: string, paths: string[]) => {

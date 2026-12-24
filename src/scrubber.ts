@@ -68,6 +68,33 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
+/** A shorter name can be an ordinary word, such as `ana` or `admin`. */
+const MIN_PROXY_TOKEN_CHARS = 12
+
+/**
+ * The login of each proxy in the environment, for `privateDetails`: `user:password`, or a token in the place of the name.
+ * A general rule for such URLs would also change ordinary code, such as a database address in a test.
+ */
+export function proxyLogins(env: NodeJS.ProcessEnv): string[] {
+  const logins = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'].flatMap(name => [env[name], env[name.toLowerCase()]]).flatMap((url) => {
+    const match = /^(?:[a-z][\w+.-]*:\/\/)?([^\s/@:]+)(?::([^\s/@]*))?@([^\s/]+)/i.exec(url?.trim() ?? '')
+    if (!match)
+      return []
+    const [, name = '', password = '', host = ''] = match
+    if (password)
+      return [`${name}:${password}`]
+    return [`${name}@${host}`, ...(name.length >= MIN_PROXY_TOKEN_CHARS ? [name] : [])]
+  })
+  return [...new Set(logins.flatMap((login) => {
+    try {
+      return [login, decodeURIComponent(login)]
+    }
+    catch {
+      return [login]
+    }
+  }))]
+}
+
 const PULLD_MARKER_START = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):/i
 const MAX_NESTED_MARKERS = 20
 
@@ -166,6 +193,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
               })),
             }
           : {}),
+        ...(proposal.threadChecks ? { threadChecks: proposal.threadChecks.map(check => ({ ...check, ...(check.problem ? { problem: cleanBody(check.problem) } : {}) })) } : {}),
         ...(scrubbedClassification !== undefined ? { classification: scrubbedClassification } : {}),
       }
     }

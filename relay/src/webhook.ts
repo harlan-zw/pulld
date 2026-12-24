@@ -5,7 +5,7 @@ import type {
   AdvisoryRequiredContextsRead,
   ClassifiedWebhookEvent,
 } from '../../src/advisory/index.ts'
-import type { ReviewResult } from '../../src/core/result.ts'
+import type { ReviewResult, StoredProblem } from '../../src/core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
 import type { OutsideAuthors } from '../../src/outside-authors.ts'
@@ -22,7 +22,10 @@ import {
   fetchTrustedDefaultBranchRules,
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
+import { reportChecks } from '../../src/core/checks.ts'
 import { blocksMerge } from '../../src/core/result.ts'
+import { EARLIER_PROBLEMS_PROMPT, openProblems, priorFindingContext } from '../../src/core/settle.ts'
+import { updateChecks } from '../../src/core/update-checks.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
@@ -34,6 +37,7 @@ import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '.
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
+import { readEarlierComment, readRenames, readReviewThreads, recallProblems } from '../../src/publisher/earlier.ts'
 import {
   publishComment,
   publishCreateIssue,
@@ -51,10 +55,13 @@ import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/typ
 import { loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import { reviewContext } from '../../src/review-context.ts'
 import {
+  describeUnprovenRead,
   extractReviewedBaseRef,
   extractReviewedBaseSha,
   extractReviewedSha,
   formatOverviewMarker,
+  problemId,
+  readFinishedReview,
   readReviewResult,
 } from '../../src/review-format.ts'
 import { scrubProposal } from '../../src/scrubber.ts'
@@ -103,10 +110,13 @@ export interface WebhookJobRecord {
   headSha?: string
   baseRef?: string
   baseSha?: string
+  /** The rule files that the prompt held. Undefined when the daemon does not say it. */
   ruleFiles?: string[]
   trustedPolicyYaml?: string
   nestedPolicies?: Record<string, string>
   changedFiles?: PullRequestFile[]
+  /** The diff is so long that nobody can assume that the reviewer read all of it. */
+  isLargeChange?: boolean
   compareComplete?: boolean
   policyCoverageComplete?: boolean
   securityPassCompleted?: boolean
@@ -366,6 +376,34 @@ function sanitizeIdFragment(raw: string): string {
   return cleaned.slice(0, 48) || crypto.randomUUID().replaceAll('-', '').slice(0, 16)
 }
 
+async function appTrust(appAuth: GitHubAppAuth, signal?: AbortSignal): Promise<TrustedStateAuthorOptions> {
+  const identity = await appAuth.identity(signal)
+  const slug = identity._tag === 'Ok' ? identity.value.slug.trim() : ''
+  return { ...(slug ? { actorLogin: slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]` } : {}), appId: appAuth.appId }
+}
+
+/** The open problems of earlier reviews. Without the comment, the review still runs, and the result says what nobody checked. */
+async function readEarlierProblems({ github, repoPath, owner, name, prNumber, appAuth, renames }: {
+  github: GitHubRestHelper
+  repoPath: string
+  owner: string
+  name: string
+  prNumber: number
+  appAuth: GitHubAppAuth
+  renames: ReadonlyMap<string, string>
+}): Promise<{ problems: StoredProblem[], dismissed: string[] }> {
+  const trustOptions = await appTrust(appAuth)
+  const earlier = await readEarlierComment(github, repoPath, prNumber, trustOptions)
+  if (!earlier)
+    return { problems: [], dismissed: [] }
+  const threads = await readReviewThreads(async (query, variables) => {
+    const read = await github.request('review', '/graphql', { method: 'POST', body: { query, variables } })
+    return read._tag === 'Ok' ? unwrapGraphqlResponse(read.value.data) : read
+  }, { owner, name, number: prNumber })
+  const { problems } = recallProblems({ review: readFinishedReview(earlier.body ?? ''), threads, trustOptions, renames })
+  return { problems: openProblems(problems, earlier.dismissed), dismissed: [...earlier.dismissed] }
+}
+
 function buildReviewPrompt(options: {
   repo: string
   prNumber: number
@@ -374,6 +412,7 @@ function buildReviewPrompt(options: {
   isFork: boolean
   fullReview: boolean
   overlayFiles: Record<string, string>
+  hasEarlierProblems: boolean
 }): string {
   const ruleNames = Object.keys(options.overlayFiles)
   return [
@@ -381,6 +420,7 @@ function buildReviewPrompt(options: {
     options.isFork ? 'This is an external fork pull request. Trust tier is untrusted; only post_review or comment outputs are permitted.' : '',
     options.fullReview ? 'Run a full review against repository rules and diff context.' : 'Review incremental changes since the previous push.',
     ruleNames.length > 0 ? `Trusted default-branch overlay files loaded: ${ruleNames.join(', ')}.` : '',
+    options.hasEarlierProblems ? EARLIER_PROBLEMS_PROMPT : '',
   ].filter(Boolean).join('\n')
 }
 
@@ -1493,7 +1533,10 @@ export async function preparePlane1WebhookJob(options: {
       : verifiedPr.allowedOutputs
     const allowedOutputs = clampAllowedOutputsForTrustTier(baseAllowed, verifiedPr.trustTier)
 
+    const earlier = await readEarlierProblems({ github, repoPath, owner: options.event.owner, name: options.event.name, prNumber: options.event.prNumber, appAuth: options.appAuth, renames: readRenames(compare.files, compare.diff) })
     const prContext: JsonObject = {
+      ...(earlier.dismissed.length > 0 ? { closedFindings: earlier.dismissed } : {}),
+      ...(earlier.problems.length > 0 ? { priorFindings: earlier.problems.map(priorFindingContext) } : {}),
       eventName: 'pull_request',
       prNumber: options.event.prNumber,
       baseRef: verifiedPr.baseRef,
@@ -1523,6 +1566,7 @@ export async function preparePlane1WebhookJob(options: {
         isFork: verifiedPr.isFork,
         fullReview: options.event.fullReview,
         overlayFiles,
+        hasEarlierProblems: earlier.problems.length > 0,
       }),
       snapshotUrl,
       backend: 'auto',
@@ -1942,8 +1986,11 @@ function combineReviewProposals(proposals: readonly PostReviewProposal[]): PostR
       : 'COMMENT'
 
   const base = proposals[0]!
+  // Every review can answer about an earlier problem. The most careful answer wins later.
+  const answered = proposals.filter(proposal => proposal.priorChecks !== undefined)
   return {
     ...base,
+    ...(answered.length > 0 ? { priorChecks: answered.flatMap(proposal => proposal.priorChecks!) } : {}),
     event,
     body: bodyParts.join('\n\n') || base.body,
     comments: combinedComments,
@@ -1973,6 +2020,7 @@ async function evaluateFreshPrRevisionAndCi(options: {
     _tag: 'Current'
     ciStatus: 'passing' | 'failing' | 'missing' | 'pending'
     ci: ReturnType<typeof evaluateHeadCiStatus>
+    evidence: Awaited<ReturnType<typeof fetchPrCiEvidenceWorker>>
     requiredContexts: AdvisoryRequiredContextsRead
     readComplete: boolean
   }
@@ -2018,6 +2066,7 @@ async function evaluateFreshPrRevisionAndCi(options: {
     _tag: 'Current',
     ciStatus,
     ci,
+    evidence: headEvidence,
     requiredContexts,
     readComplete: headEvidence.readComplete,
   }
@@ -2026,6 +2075,8 @@ async function evaluateFreshPrRevisionAndCi(options: {
 export async function publishWebhookJobOutputs(options: {
   record: WebhookJobRecord
   proposals: readonly SafeOutputProposal[]
+  /** The daemon knows the question about earlier problems. */
+  checksEarlier: boolean
   status: 'succeeded' | 'failed' | 'cancelled'
   message?: string
   appAuth: GitHubAppAuth
@@ -2058,6 +2109,7 @@ export async function publishWebhookJobOutputs(options: {
   const compareComplete = options.record.compareComplete !== false
   const policyCoverageComplete = options.record.policyCoverageComplete !== false
   const fullCoverageComplete = compareComplete && policyCoverageComplete
+  const isLargeChange = options.record.isLargeChange === true
   const floor = evaluateMergeRiskFloor(changedFiles, effectivePolicy.policy.mergeRisk, {
     extraProtectedPaths: effectivePolicy.protectedPaths,
   })
@@ -2065,7 +2117,7 @@ export async function publishWebhookJobOutputs(options: {
     reviewers: effectivePolicy.policy.reviewers,
     files: changedFiles,
     floor,
-    isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && fullCoverageComplete && !options.record.isFork && !options.autoMergePaused,
+    isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && fullCoverageComplete && !isLargeChange && !options.record.isFork && !options.autoMergePaused,
     isExternalFork: options.record.isFork,
   })
   const securityPassPending = securityDecision._tag === 'Run' && options.record.securityPassCompleted !== true
@@ -2160,6 +2212,7 @@ export async function publishWebhookJobOutputs(options: {
     options.record.isFork
     || options.autoMergePaused
     || !coverageAndRevisionVerified
+    || isLargeChange
     || !effectivePolicy.valid
     || !effectivePolicy.autoMergeEnabled
     || securityPassPending
@@ -2185,6 +2238,9 @@ export async function publishWebhookJobOutputs(options: {
   ]
 
   const publisherOptions: SafePublisherOptions = {
+    ...(options.checksEarlier ? {} : { outdatedReviewer: true }),
+    ...(isLargeChange ? { notRead: describeUnprovenRead('reviewer', []) } : {}),
+    renames: readRenames(options.record.changedFiles, undefined),
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],
     appAuth: options.appAuth,
@@ -2199,7 +2255,7 @@ export async function publishWebhookJobOutputs(options: {
       head: options.record.headSha,
       base: options.record.baseSha,
       files: options.record.changedFiles,
-      rules: options.record.ruleFiles?.filter(name => name !== '.pulld.yaml'),
+      rules: options.record.ruleFiles,
       policies: effectivePolicy.sourcePolicyFiles,
       limitations: [
         ...(!compareComplete ? ['Partial comparison'] : []),
@@ -2214,18 +2270,7 @@ export async function publishWebhookJobOutputs(options: {
   }
 
   let cachedTrustOptions: TrustedStateAuthorOptions | undefined
-  const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => {
-    if (cachedTrustOptions)
-      return cachedTrustOptions
-    const identityRes = await options.appAuth.identity(signal)
-    const slug = identityRes._tag === 'Ok' ? identityRes.value.slug.trim() : ''
-    const actorLogin = slug ? (slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]`) : undefined
-    cachedTrustOptions = {
-      ...(actorLogin ? { actorLogin } : {}),
-      appId: options.appAuth.appId,
-    }
-    return cachedTrustOptions
-  }
+  const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => cachedTrustOptions ??= await appTrust(options.appAuth, signal)
 
   const githubGraphql = async (
     access: GitHubAccess,
@@ -2259,10 +2304,14 @@ export async function publishWebhookJobOutputs(options: {
   const published: PublishedOutput[] = []
   let hasBlockingFindings = false
   let publishedPostReview = false
+  /** Nobody checked an earlier blocker on this commit, so nothing here may call it ready. */
+  let uncheckedBlocker = false
   let primaryReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   let prelimAssessment: PullRequestAssessment | undefined
   let preCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = 'pending'
   let preCiChecked = false
+  /** What GitHub said about each check. The status alone is too careful for a person: "pending" can also mean that there is no check. */
+  let checkEvidence: Awaited<ReturnType<typeof fetchPrCiEvidenceWorker>> | undefined
   let writeFailure: TaskFailure | undefined
   const deferredAutoMerge: Array<Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>> = []
 
@@ -2305,6 +2354,7 @@ export async function publishWebhookJobOutputs(options: {
         : {}),
     })
     preCiChecked = true
+    checkEvidence = preHeadEvidence
     if (preCi.status === 'failed') {
       preCiStatus = 'failing'
     }
@@ -2344,7 +2394,7 @@ export async function publishWebhookJobOutputs(options: {
       coverage: coverageAndRevisionVerified ? 'complete' : 'incomplete',
       isProseOnly: floor.isProseOnly,
       ...(proposal.findings !== undefined ? { findings: proposal.findings } : {}),
-      mergeProofEligible: !securityPassPending && coverageAndRevisionVerified,
+      mergeProofEligible: !securityPassPending && coverageAndRevisionVerified && !isLargeChange,
       isFork: options.record.isFork,
       isUntrustedAuthor: options.record.isFork,
       policy: effectivePolicy.policy,
@@ -2355,14 +2405,8 @@ export async function publishWebhookJobOutputs(options: {
   // What is missing from the agent's answer. A partial review is never Ready, and it closes no earlier problem.
   const unreadParts: string[] = []
 
-  const computeReviewRiskFlag = (
-    assessment: PullRequestAssessment,
-    ciChecked: boolean,
-    ciState: 'passing' | 'failing' | 'missing' | 'pending',
-    hasMalformedReview: boolean,
-  ): SafePublisherOptions['riskFlag'] => {
-    if (unreadParts.length > 0)
-      return { kind: 'review', label: 'partial review', reason: PARTIAL_ANSWER_REASON }
+  /** What this review could not see. The comment says so, and no other reason may hide it. */
+  const findReviewGap = (hasMalformedReview: boolean): SafePublisherOptions['riskFlag'] => {
     if (securityPassPending && securityDecision._tag === 'Run') {
       return {
         kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
@@ -2374,30 +2418,42 @@ export async function publishWebhookJobOutputs(options: {
       return {
         kind: 'review',
         label: 'incomplete diff coverage',
-        reason: 'Pull request diff was truncated or incomplete. Review remaining changes manually.',
+        reason: 'GitHub did not send the whole change.',
       }
     }
     if (!policyCoverageComplete) {
       return {
         kind: 'review',
         label: 'incomplete policy coverage',
-        reason: 'Nested policy coverage was incomplete across touched directories. Review changes manually.',
+        reason: 'Some settings in `.pulld.yaml` could not be read.',
       }
     }
     if (!liveRevisionVerified) {
       return {
         kind: 'review',
         label: 'unverified pull request revision',
-        reason: 'Could not verify the live pull request head and base revision. Re-run the review check.',
+        reason: 'We could not confirm that this is the newest commit. Run the review again.',
       }
     }
     if (hasMalformedReview) {
       return {
         kind: 'review',
         label: 'incomplete review output',
-        reason: 'One or more review proposals were malformed and omitted structured findings. Review changes manually.',
+        reason: 'A part of the answer could not be read.',
       }
     }
+    return undefined
+  }
+
+  const computeReviewRiskFlag = (
+    assessment: PullRequestAssessment,
+    ciChecked: boolean,
+    ciState: 'passing' | 'failing' | 'missing' | 'pending',
+    hasMalformedReview: boolean,
+  ): SafePublisherOptions['riskFlag'] => {
+    const gap = findReviewGap(hasMalformedReview)
+    if (gap)
+      return gap
     if (ciChecked && ciState === 'failing') {
       return {
         kind: 'review',
@@ -2414,6 +2470,9 @@ export async function publishWebhookJobOutputs(options: {
           : 'No passing external CI evidence was found for this commit.',
       }
     }
+    // The comment names this in a line of its own, so it hides none of the reasons above.
+    if (isLargeChange)
+      return { kind: 'review', label: 'large change' }
     if (assessment.verdict === 'Delicate') {
       return {
         kind: 'delicate',
@@ -2485,7 +2544,12 @@ export async function publishWebhookJobOutputs(options: {
     // Combine ALL valid `post_review` proposals into ONE canonical review before publishing so
     // a later clean proposal can never clear or overwrite an earlier blocking review.
     if (validReviewProposals.length > 0) {
-      const combinedReview = combineReviewProposals(validReviewProposals)
+      const dismissed = options.record.prNumber === undefined ? undefined : (await readEarlierComment(github, repoPath, options.record.prNumber, await resolveTrustOptions()))?.dismissed
+      if (dismissed?.size)
+        publisherOptions.dismissedFingerprints = dismissed
+      const combinedReview = combineReviewProposals(validReviewProposals.map(review => dismissed?.size && review.findings
+        ? { ...review, findings: review.findings.filter(finding => !dismissed.has(problemId(finding))) }
+        : review))
       let effectiveCiChecked = preCiChecked
       let effectiveCiStatus = preCiStatus
 
@@ -2535,6 +2599,7 @@ export async function publishWebhookJobOutputs(options: {
           effectiveCiStatus = fresh.ciStatus
           preCiChecked = true
           preCiStatus = fresh.ciStatus
+          checkEvidence = fresh.evidence
           assessment = evaluateProposalAssessment(combinedReview, effectiveCiStatus)
           reviewRiskFlag = computeReviewRiskFlag(assessment, effectiveCiChecked, effectiveCiStatus, sawMalformedReviewProposal)
         }
@@ -2555,6 +2620,7 @@ export async function publishWebhookJobOutputs(options: {
         prelimAssessment = assessment
 
         if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(clampedReview.prNumber)) {
+          const checks = checkEvidence && reportChecks(effectiveCiStatus, { ...checkEvidence, checkRuns: checkEvidence.checkRuns.filter(run => run.appId !== options.appAuth.appId) })
           const partial = unreadParts.length > 0
             ? { reason: PARTIAL_ANSWER_REASON, unreadParts, ...(options.record.headSha !== undefined ? { failedCommit: options.record.headSha } : {}) }
             : undefined
@@ -2563,6 +2629,12 @@ export async function publishWebhookJobOutputs(options: {
             options: {
               ...ctx.options,
               ...(reviewRiskFlag ? { riskFlag: reviewRiskFlag } : {}),
+              facts: {
+                files: options.record.changedFiles?.length ?? 0,
+                gap: findReviewGap(sawMalformedReviewProposal)?.reason,
+                ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
+                ...(checks ? { checks } : {}),
+              },
               ...(partial ? { partial, keepEarlierBlocker: true } : {}),
             },
           }
@@ -2570,6 +2642,11 @@ export async function publishWebhookJobOutputs(options: {
           if (res._tag === 'Ok') {
             published.push(res.value)
             publishedPostReview = true
+            if (res.value.type === 'post_review') {
+              uncheckedBlocker = res.value.uncheckedBlocker === true
+              // The comment can keep a blocker that this review did not raise. Nothing below may say less than the comment.
+              hasBlockingFindings ||= (res.value.blockingCount ?? 0) > 0
+            }
           }
           else {
             writeFailure ??= res.error
@@ -2628,6 +2705,8 @@ export async function publishWebhookJobOutputs(options: {
     let ciFailing = preCiChecked && preCiStatus === 'failing'
     let ciNotPassing = preCiChecked && preCiStatus !== 'passing'
     let needsHumanReview = securityPassPending
+      || isLargeChange
+      || uncheckedBlocker
       || !coverageAndRevisionVerified
       || ciNotPassing
       || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
@@ -2698,11 +2777,13 @@ export async function publishWebhookJobOutputs(options: {
                             ? '🟡 Human review required (incomplete policy coverage)'
                             : !liveRevisionVerified
                                 ? '🟡 Human review required (unverified revision)'
-                                : ciNotPassing
-                                  ? '🟡 Waiting for required checks'
-                                  : needsHumanReview
-                                    ? '🟡 Human review required'
-                                    : '🟢 Review complete'
+                                : uncheckedBlocker
+                                  ? '🟡 Human review required (earlier problem not checked)'
+                                  : ciNotPassing
+                                    ? '🟡 Waiting for required checks'
+                                    : needsHumanReview
+                                      ? '🟡 Human review required'
+                                      : '🟢 Review complete'
     const summary = revisionMovedDuringPublish
       ? `Pull request #${options.record.prNumber} changed before review finished. Stale review outputs were discarded.`
       : missingRequiredReview
@@ -2790,6 +2871,8 @@ export async function publishWebhookJobOutputs(options: {
       }
       else if (
         securityPassPending
+        || isLargeChange
+        || uncheckedBlocker
         || !coverageAndRevisionVerified
         || !readComplete
         || requiredContexts._tag === 'Unknown'
@@ -2859,6 +2942,8 @@ export async function publishWebhookJobOutputs(options: {
       && !hasBlockingFindings
       && unreadParts.length === 0
       && !securityPassPending
+      && !isLargeChange
+      && !uncheckedBlocker
       && coverageAndRevisionVerified
       && !options.autoMergePaused
       && effectivePolicy.valid
@@ -2932,14 +3017,10 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     fetch: fetchFn,
   })
 
-  const identityRes = await options.appAuth.identity()
-  const appSlug = identityRes._tag === 'Ok' ? identityRes.value.slug.trim() : ''
-  const trustOptions: TrustedStateAuthorOptions = {
-    ...(appSlug ? { actorLogin: appSlug.toLowerCase().endsWith('[bot]') ? appSlug : `${appSlug}[bot]` } : {}),
-    appId: options.appAuth.appId,
-  }
+  const trustOptions = await appTrust(options.appAuth)
 
   const updatedPrs: Array<{ prNumber: number, label: PulldStatusLabel }> = []
+  let commentFailure: TaskFailure | undefined
 
   for (const prNumber of options.event.prNumbers.slice(0, 5)) {
     const prRes = await github.request('read', `${repoPath}/pulls/${prNumber}`)
@@ -2977,6 +3058,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     ])
 
     let review: ReviewResult | undefined
+    let waiting: { id: number, body: string } | undefined
     if (commentsRes._tag === 'Ok' && Array.isArray(commentsRes.value.data)) {
       const marker = formatOverviewMarker(prNumber)
       const overview = commentsRes.value.data
@@ -2998,8 +3080,11 @@ export async function handleCheckSuiteCompletedWebhook(options: {
         const baseShaMatches = reviewedBaseSha !== undefined
           && liveBaseSha !== undefined
           && reviewedBaseSha.toLowerCase() === liveBaseSha.toLowerCase()
-        if (headMatches && baseRefMatches && baseShaMatches)
+        if (headMatches && baseRefMatches && baseShaMatches) {
           review = readReviewResult(overviewBody)
+          if (review?.checks === 'running' && githubId(overview?.id))
+            waiting = { id: overview!.id as number, body: overviewBody }
+        }
       }
     }
 
@@ -3010,6 +3095,27 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       requiredContexts,
       readComplete,
     })
+
+    // The comment waited for these checks, so it says what they said. No reviewer runs again.
+    if (waiting) {
+      const { checkRuns, commitStatuses } = combinedEvidence
+      const others = checkRuns.filter(run => run.appId !== options.appAuth.appId)
+      const checks = ci.status === 'failed'
+        ? reportChecks('failing', { checkRuns: others, commitStatuses })
+        : ci.status === 'passed' && ci.hasExternalCi && readComplete && requiredContexts._tag === 'Known' ? { state: 'passed' as const } : undefined
+      const next = checks && updateChecks(waiting.body, checks)
+      const commentPath = `${repoPath}/issues/comments/${waiting.id}`
+      if (next) {
+        const current = await github.request('comment', commentPath)
+        // Another review can write the comment while we read the checks.
+        const written = current._tag === 'Ok' && githubObject(current.value.data)?.body === waiting.body
+          ? await github.request('comment', commentPath, { method: 'PATCH', body: { body: next } })
+          : current
+        // A failure waits until the labels are set. Then the delivery runs again for the comment.
+        if (written._tag === 'Err')
+          commentFailure ??= written.error
+      }
+    }
 
     const existingStatusLabels: PulldStatusLabel[] = Array.isArray(pr.labels)
       ? pr.labels
@@ -3088,7 +3194,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     }
   }
 
-  return ok({ updatedPrs })
+  return commentFailure ? err(commentFailure) : ok({ updatedPrs })
 }
 
 /**

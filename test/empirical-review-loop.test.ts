@@ -56,6 +56,7 @@ import {
   formatRepairLineageMarker,
 } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
+import { resultOf } from './fixtures/comment-result.ts'
 import { diffResponse } from './fixtures/diff.ts'
 
 const tempDirs: string[] = []
@@ -1403,7 +1404,7 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(escalatedSensitive.res._tag).toBe('Ok')
     expect(escalatedSensitive.autoMergeGraphqlCalls).toBe(0)
-    expect(escalatedSensitive.postedComments[0]).toContain('⚪ **Delicate**')
+    expect(resultOf(escalatedSensitive.postedComments[0])).toMatchObject({ result: 'delicate' })
     expect(escalatedSensitive.postedComments[0]).not.toContain('pulld:observe-shadow')
     expect(escalatedSensitive.postedComments[0]).not.toContain('hogwild.internal.lan')
     expect(escalatedSensitive.completedCheckRuns.at(-1)?.summary).not.toContain('hogwild.internal.lan')
@@ -1442,7 +1443,7 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(relaxedSoftFloor.res._tag).toBe('Ok')
     expect(relaxedSoftFloor.autoMergeGraphqlCalls).toBe(1)
-    expect(relaxedSoftFloor.postedComments.at(-1)).toContain('🟢 **Ready** · auto-merge · V78')
+    expect(resultOf(relaxedSoftFloor.postedComments.at(-1))).toMatchObject({ result: 'ready', value: 78 })
 
     // 3. Contained floor escalated to Reviewable -> blocks auto-merge and renders Review badge.
     const escalatedReviewable = await runEnforceCase({
@@ -1472,7 +1473,7 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(escalatedReviewable.res._tag).toBe('Ok')
     expect(escalatedReviewable.autoMergeGraphqlCalls).toBe(0)
-    expect(escalatedReviewable.postedComments[0]).toContain('⚪ **Review**')
+    expect(resultOf(escalatedReviewable.postedComments[0])).toMatchObject({ result: 'review' })
 
     // 4. Sensitive path rated medium stays Delicate and blocks auto-merge (monotonic).
     const monotonicSensitive = await runEnforceCase({
@@ -1502,7 +1503,7 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(monotonicSensitive.res._tag).toBe('Ok')
     expect(monotonicSensitive.autoMergeGraphqlCalls).toBe(0)
-    expect(monotonicSensitive.postedComments[0]).toContain('⚪ **Delicate**')
+    expect(resultOf(monotonicSensitive.postedComments[0])).toMatchObject({ result: 'delicate' })
 
     // 5. Duplicate prose-only reviews and legacy APPROVE without findings fail the check run and withhold Ready / reviewed-sha / auto-merge.
     const proseConsolidation = await runEnforceCase({
@@ -1539,7 +1540,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(proseConsolidation.postedComments).toHaveLength(0)
     expect(proseConsolidation.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // No verdict can borrow a classification from another verdict.
@@ -1563,7 +1564,7 @@ describe('structured post_review classification in observe mode', () => {
         ],
       })
       expect(mixed.res).toMatchObject({ _tag: 'Ok', value: { shouldFail: true } })
-      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Review incomplete' })
+      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Not reviewed. The review stopped before it finished.' })
       expect(mixed.autoMergeGraphqlCalls).toBe(0)
       expect(mixed.postedComments).toHaveLength(0)
     }
@@ -1594,7 +1595,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(legacyApproveNoFindings.postedComments).toHaveLength(0)
     expect(legacyApproveNoFindings.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // 6. Missing PR file list (undefined mergeRiskFloor) or empty proposals list fails enforce check closed.
@@ -1623,7 +1624,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(missingFloor.postedComments).toHaveLength(0)
     expect(missingFloor.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     const noProposals = await runEnforceCase({
@@ -1638,7 +1639,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(noProposals.postedComments).toHaveLength(0)
     expect(noProposals.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // 7. Primary review without classification fails before merging security pass (security pass cannot backfill classification).
@@ -1685,7 +1686,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(missingPrimaryClass.postedComments).toHaveLength(0)
     expect(missingPrimaryClass.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Review incomplete',
+      title: 'Not reviewed. The review stopped before it finished.',
     })
 
     // 8. Patchless file with unknown binary status blocks relaxation and withholds Ready in enforce mode.
@@ -1715,8 +1716,8 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(unknownBinaryEnforce.res._tag).toBe('Ok')
     expect(unknownBinaryEnforce.autoMergeGraphqlCalls).toBe(0)
-    expect(unknownBinaryEnforce.postedComments[0]).toContain('⚪ **Review** · binary status unverified')
-    expect(unknownBinaryEnforce.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(resultOf(unknownBinaryEnforce.postedComments[0])).toMatchObject({ result: 'review', flag: 'binary status unverified', green: false })
+    expect(resultOf(unknownBinaryEnforce.postedComments[0]).result).not.toBe('ready')
 
     // 9. Reviews without baseRef still resolve base commit from GitHub and ignore working-tree `.pulld.yaml` (never trusting checkout policy).
     const untrustedPolicy = await runEnforceCase({
@@ -1777,7 +1778,7 @@ describe('structured post_review classification in observe mode', () => {
     if (noBaseRefUnverified.res._tag === 'Ok')
       expect(noBaseRefUnverified.res.value.shouldFail).toBe(true)
     expect(noBaseRefUnverified.autoMergeGraphqlCalls).toBe(0)
-    expect(noBaseRefUnverified.postedComments[0]).toContain('⚪ **Review** · policy unverified')
+    expect(resultOf(noBaseRefUnverified.postedComments[0])).toMatchObject({ result: 'review', flag: 'policy unverified', green: false })
     expect(noBaseRefUnverified.postedComments[0]).not.toContain('pulld:reviewed-sha:')
 
     // 10. Stale local `main` (enforce) cannot authorize relaxation when the live PR base commit disabled enforce (observe) or is missing locally.
@@ -1945,8 +1946,8 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(missingBasePreservesNested.res._tag).toBe('Ok')
     expect(missingBasePreservesNested.autoMergeGraphqlCalls).toBe(0)
-    expect(missingBasePreservesNested.postedComments[0]).toContain('⚪ **Delicate**')
-    expect(missingBasePreservesNested.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(resultOf(missingBasePreservesNested.postedComments[0])).toMatchObject({ result: 'delicate' })
+    expect(resultOf(missingBasePreservesNested.postedComments[0]).result).not.toBe('ready')
 
     // 15. Observe mode withholds Ready and blocks auto-merge for unverified ambiguous zero-line binary changes.
     const observeZeroLineUnverified = await runEnforceCase({
@@ -1973,8 +1974,8 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(observeZeroLineUnverified.res._tag).toBe('Ok')
     expect(observeZeroLineUnverified.autoMergeGraphqlCalls).toBe(0)
-    expect(observeZeroLineUnverified.postedComments[0]).toContain('⚪ **Review** · binary status unverified')
-    expect(observeZeroLineUnverified.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(resultOf(observeZeroLineUnverified.postedComments[0])).toMatchObject({ result: 'review', flag: 'binary status unverified', green: false })
+    expect(resultOf(observeZeroLineUnverified.postedComments[0]).result).not.toBe('ready')
 
     // 16. Label opt-in uses the final effective nested classifierMode (not the pre-nested root classifierMode).
     const labelOptInNestedObserve = await runEnforceCase({
@@ -2029,12 +2030,12 @@ describe('structured post_review classification in observe mode', () => {
     if (missingBaseShaBlocked.res._tag === 'Ok')
       expect(missingBaseShaBlocked.res.value.shouldFail).toBe(true)
     expect(missingBaseShaBlocked.autoMergeGraphqlCalls).toBe(0)
-    expect(missingBaseShaBlocked.postedComments[0]).toContain('⚪ **Review** · policy unverified')
-    expect(missingBaseShaBlocked.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(resultOf(missingBaseShaBlocked.postedComments[0])).toMatchObject({ result: 'review', flag: 'policy unverified', green: false })
+    expect(resultOf(missingBaseShaBlocked.postedComments[0]).result).not.toBe('ready')
     expect(missingBaseShaBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(missingBaseShaBlocked.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 18. Nested policy error on verified base commit merges fallback strictest-wins without discarding verified root protectedPaths.
@@ -2065,12 +2066,12 @@ describe('structured post_review classification in observe mode', () => {
     if (invalidNestedKeepsVerifiedRootProtections.res._tag === 'Ok')
       expect(invalidNestedKeepsVerifiedRootProtections.res.value.shouldFail).toBe(true)
     expect(invalidNestedKeepsVerifiedRootProtections.autoMergeGraphqlCalls).toBe(0)
-    expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).toContain('⚪ **Delicate**')
-    expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(resultOf(invalidNestedKeepsVerifiedRootProtections.postedComments[0])).toMatchObject({ result: 'delicate' })
+    expect(resultOf(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).result).not.toBe('ready')
     expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(invalidNestedKeepsVerifiedRootProtections.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 19. Truncated PR file list marks policy unverified, fails check without reviewed-sha, and blocks automatic repair.
@@ -2110,7 +2111,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(truncatedFilesBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(truncatedFilesBlocked.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 20. Verified base commit disabling autoRepair overrides stale local branch autoRepair: true.
@@ -2177,11 +2178,11 @@ describe('structured post_review classification in observe mode', () => {
     if (headMismatchUnverified.res._tag === 'Ok')
       expect(headMismatchUnverified.res.value.shouldFail).toBe(true)
     expect(headMismatchUnverified.autoMergeGraphqlCalls).toBe(0)
-    expect(headMismatchUnverified.postedComments[0]).toContain('⚪ **Review** · policy unverified')
+    expect(resultOf(headMismatchUnverified.postedComments[0])).toMatchObject({ result: 'review', flag: 'policy unverified', green: false })
     expect(headMismatchUnverified.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(headMismatchUnverified.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 22. Same-head review reuse never returns neutral when base policy is unverified.
@@ -2216,7 +2217,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(unverifiedSkipsReuse.jobCount).toBe(1)
     expect(unverifiedSkipsReuse.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 23. Automation `decision.verify` precedence is preserved when preflight reloads verified base policy without `verify`.
@@ -2348,7 +2349,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(failedRefreshBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
     expect(failedRefreshBlocked.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
-      title: 'Policy unverified',
+      title: 'The review rules of this repository could not be read.',
     })
 
     // 25. Retired custom autoMergeLabel from stale branch policy does NOT survive verified base policy reload.
@@ -2531,7 +2532,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(forkContentsOk.res._tag).toBe('Ok')
     if (forkContentsOk.res._tag === 'Ok')
       expect(forkContentsOk.res.value.shouldFail).toBe(false)
-    expect(forkContentsOk.forkComments[0]).toContain('⚪ **Delicate**')
+    expect(resultOf(forkContentsOk.forkComments[0])).toMatchObject({ result: 'delicate' })
     expect(forkContentsOk.forkComments[0]).toContain(`<!-- pulld:reviewed-sha:${'b'.repeat(40)} -->`)
     expect(forkContentsOk.forkChecks.at(-1)?.conclusion).toBe('success')
     expect(requestedForkContentsPaths).toContain('a/.pulld.yaml')
@@ -2544,7 +2545,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(forkContentsSymlink.res._tag).toBe('Ok')
     if (forkContentsSymlink.res._tag === 'Ok')
       expect(forkContentsSymlink.res.value.shouldFail).toBe(true)
-    expect(forkContentsSymlink.forkChecks.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Policy unverified' })
+    expect(forkContentsSymlink.forkChecks.at(-1)).toMatchObject({ conclusion: 'failure', title: 'The review rules of this repository could not be read.' })
 
     // 28. PR review without baseRef ignores hostile working-tree `.pulld.yaml` (prompt, agent, model) and uses verified base commit policy.
     const checkoutIsolationRepo = await makeTempDir('pulld-checkout-isolation-')
@@ -2841,7 +2842,7 @@ describe('structured post_review classification in observe mode', () => {
     if (preListRes._tag === 'Ok')
       expect(preListRes.value.shouldFail).toBe(true)
     expect(preListChecks.at(-1)?.conclusion).toBe('failure')
-    expect(preListChecks.at(-1)?.title).toBe('Policy unverified')
+    expect(preListChecks.at(-1)?.title).toBe('The review rules of this repository could not be read.')
 
     // 31. Repair run resolves commit-pinned layered folder policy so a touched folder's allowPushToPrBranch: false blocks direct PR branch pushes.
     const repairPolicyRepo = await makeTempDir('pulld-repair-folder-policy-')
@@ -3238,7 +3239,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Review incomplete')
+    expect(finalCheck?.title).toBe('Not reviewed. The review stopped before it finished.')
   })
 
   it.each([
@@ -3246,8 +3247,8 @@ describe('incomplete required security pass fails closed', () => {
     ['daemon_offline', 'No daemon is online', 'security'],
     ['daemon_busy', 'The daemon is busy', 'security'],
     ['deferred', 'The daemon deferred the security pass', 'security'],
-    ['provider_capacity', 'An earlier review found a problem.', 'security'],
-    ['provider_capacity', 'An earlier review found a problem.', 'primary'],
+    ['provider_capacity', 'The last review found a problem, so the review check fails until a review finishes.', 'security'],
+    ['provider_capacity', 'The last review found a problem, so the review check fails until a review finishes.', 'primary'],
     ['daemon_offline', 'no daemon online', 'comment'],
   ] as const)('preserves prior findings on %s (case %$)', async (reason, message, pass) => {
     const primary = pass === 'primary'
@@ -3416,23 +3417,22 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeAttempted).toBe(false)
     expect(threadResolveAttempted).toBe(false)
     const finalStatusComment = patchedComments.at(-1) ?? ''
-    const title = primary ? 'Changes needed' : 'Security pass incomplete'
+    const title = primary ? 'Fix the problems of the last review.' : 'The security check did not finish.'
     if (res._tag === 'Ok')
       expect(res.value.followUpUsage?.security?.blockingOutcome).toBe(primary ? undefined : 'incomplete')
     if (primary) {
       // The earlier review comes back, with its finding, the commit it read and a note.
-      expect(finalStatusComment).toContain('🟠 **Blocked** · 1 issue to fix before merge')
+      expect(resultOf(finalStatusComment)).toMatchObject({ result: 'blocked' })
       expect(finalStatusComment).toContain('Auth check bypassed on refresh token')
       expect(finalStatusComment).toContain('pulld:reviewed-sha:1111111')
     }
     else {
-      expect(finalStatusComment).toContain('**Partial review.** The security review did not finish')
-      expect(finalStatusComment).toContain('Previous blocker · Auth check bypassed on refresh token')
-      expect(finalStatusComment).toContain('An earlier review blocked this pull request. This review does not clear it.')
-      expect(finalStatusComment).toContain('<sub>Previous: Blocked · 1 issue to fix before merge · V80</sub>')
+      expect(finalStatusComment).toContain('🟡 **Please check 1 earlier problem. This review did not read everything.**')
+      expect(finalStatusComment).toContain('Not checked on this commit: Auth check bypassed on refresh token.')
+      expect(finalStatusComment).toMatch(/Reviewed \S+, but only a part of it\. The security check did not finish/)
     }
     expect(finalStatusComment).not.toContain('Fixed since')
-    expect(finalStatusComment).not.toContain('Ready')
+    expect(resultOf(finalStatusComment).result).not.toBe('ready')
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
@@ -3442,7 +3442,8 @@ describe('incomplete required security pass fails closed', () => {
     if (reason === 'partial_review')
       expect(finalCheck?.summary).toContain('Security · claude · Usage unavailable')
     expect(finalCheck?.summary).toContain(message)
-    expect(finalStatusComment).toContain(message)
+    // The comment is for everyone, so it gives the reason in plain words. The check keeps the detail.
+    expect(finalStatusComment).toContain({ daemon_offline: 'because the machine that runs reviews here is offline', daemon_busy: 'because the machine that runs reviews here is busy', deferred: 'because the machine that runs reviews here put it off' }[reason as string] ?? (reason === 'provider_capacity' ? 'review check fails until a review finishes.' : 'The security check did not finish.'))
     if (reason === 'partial_review' || primary)
       expect(finalStatusComment).not.toContain('pulld:retry:')
     else
@@ -3576,7 +3577,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeAttempted).toBe(false)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Security pass incomplete')
+    expect(finalCheck?.title).toBe('The security check did not finish.')
 
     // Advancing the live PR base commit between the primary pass and the dedicated security pass must also fail closed.
     await writeFile(join(repoDir, 'README.md'), '# updated base\n', 'utf8')
@@ -3652,7 +3653,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCount).toBe(2)
     expect(autoMergeAttempted).toBe(false)
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('failure')
-    expect(completedCheckRuns.at(-1)?.title).toBe('Security pass incomplete')
+    expect(completedCheckRuns.at(-1)?.title).toBe('The security check did not finish.')
   })
 
   it.each(['blocker', 'veto', 'clean'] as const)('reports the security pass outcome after merging duplicate reviews (%s)', async (outcome) => {
@@ -3804,16 +3805,16 @@ describe('incomplete required security pass fails closed', () => {
       return
     }
     expect(postedComments[0]).toContain('JWT signature check skipped for alg none')
-    expect(postedComments[0]).not.toContain('Ready')
+    expect(resultOf(postedComments[0]).result).not.toBe('ready')
     expect(res).toMatchObject({ value: { shouldFail: false } })
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
-    expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
+    expect(completedCheckRuns.at(-1)?.title).toBe('Fix 1 problem before you merge.')
     expect(summary).toContain('Primary · claude · 100 in / 20 out')
     expect(summary).toContain('Security · claude · 300 in / 50 out')
     expect(summary).toContain('200 cached')
     expect(summary).toContain('Reported total · 400 in / 70 out')
-    expect(summary).toContain('This neutral check does not block merging.')
-    expect(summary).toContain('Review the findings')
+    expect(summary).toContain('This check does not block the merge.')
+    expect(summary).toContain('Push a fix, or say why the problem is fine.')
     expect(summary).toContain('allowPushToPrBranch')
     expect(summary).not.toContain('budget exhausted')
   })
@@ -3911,8 +3912,8 @@ describe('incomplete required security pass fails closed', () => {
     expect(resA._tag).toBe('Ok')
     expect(autoMergeA).toBe(false)
     expect(postedA).toHaveLength(1)
-    expect(postedA[0]).not.toContain('Ready')
-    expect(checksA.at(-1)?.title).toBe('Changes needed')
+    expect(resultOf(postedA[0]).result).not.toBe('ready')
+    expect(checksA.at(-1)?.title).toBe('Please check that you want this change.')
     expect(checksA.at(-1)?.conclusion).toBe('failure')
     expect(resA).toMatchObject({ value: { shouldFail: true } })
   })
@@ -4014,7 +4015,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCountB).toBe(2)
     expect(checksB).toHaveLength(1)
     expect(checksB[0]?.conclusion).toBe('failure')
-    expect(checksB[0]?.title).toBe('Security pass incomplete')
+    expect(checksB[0]?.title).toBe('The security check did not finish.')
 
     // Case C: combining a worth: 5 (human sign-off required) primary review with a worth: 3 review preserves worth: 5
     let jobIdC = ''
@@ -4100,7 +4101,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(jobCountC).toBe(2)
     expect(autoMergeC).toBe(false)
     expect(postedC).toHaveLength(1)
-    expect(postedC[0]).toContain('worth 5/5')
+    expect(resultOf(postedC[0])).toMatchObject({ value: 100, green: false })
 
     // Case D: workflow-enabled enable_auto_merge triggers dedicated security pass even on non-boundary prod files
     let jobIdD = ''

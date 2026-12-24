@@ -7,5 +7,6 @@ export default defineContentConfig({
       type: 'page',
       source: { cwd: new URL('../docs', import.meta.url).pathname, include: '*.md', prefix: '/docs' },
     }),
+    pages: defineCollection({ type: 'page', source: '*.md' }),
   },
 })

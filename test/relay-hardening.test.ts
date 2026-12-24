@@ -1,6 +1,7 @@
 import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,12 +15,14 @@ import {
   verifyTenantDaemonToken,
 } from '../relay/src/oidc.ts'
 import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitSecondParentPublic } from '../relay/src/webhook.ts'
+import { countIdleRecords, readRows } from '../scripts/count-idle-relay-records.ts'
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
 import { buildDriverSystemPrompt } from '../src/drivers/proposals.ts'
 import { markPartialReview } from '../src/partial-review.ts'
-import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { resultOf } from './fixtures/comment-result.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
 vi.mock('cloudflare:workers', () => {
@@ -221,6 +224,7 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
     waitUntils: Promise<unknown>[]
     getAlarm: () => number | null
     hibernate: () => void
+    wakeByAlarm: () => Promise<void>
   }>()
 
   const getOrCreateDo = (name: string) => {
@@ -265,6 +269,13 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
       getAlarm: () => alarmTs,
       hibernate() {
         record.relay = new relayModule.BridgeRelay(ctx, env)
+      },
+      /** As Cloudflare does it for a part that sleeps: a new object, and no alarm until the code sets one. */
+      async wakeByAlarm() {
+        record.hibernate()
+        alarmTs = null
+        await record.relay.alarm()
+        await Promise.all(waitUntils.splice(0))
       },
     }
     instances.set(name, record)
@@ -653,6 +664,172 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     await daemon.send({ _tag: 'DaemonPing', ts: 123456 })
     expect(daemon.frames()).toContainEqual({ _tag: 'RelayPong', ts: 123456 })
+  })
+
+  it('forgets a computer and an account 30 days after their last use, and lets both come back', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const { db, getAlarm } = h.getDo('default')
+    const kept = () => ({
+      computers: db.prepare('SELECT daemon_id FROM daemon_owners').all().map(row => row.daemon_id),
+      accounts: db.prepare('SELECT id FROM do_identity').all().length,
+    })
+    const pass = async (days: number) => {
+      now += days * DAY
+      await h.getDo('default').relay.alarm()
+    }
+    const connect = () => h.connectDaemon({ daemonId: 'anas-laptop', drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const register = (id: string) => h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id })),
+    })
+    const daemon = await connect()
+    expect((await register('job_first')).status).toBe(201)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
+    // Nothing else may wake this relay again.
+    expect(getAlarm()).toBeLessThanOrEqual(now + 30 * DAY)
+
+    // A connected computer is in use, however long ago it connected.
+    await pass(31)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 0 })
+    expect(getAlarm()).toBeGreaterThan(now)
+    expect(getAlarm()).toBeLessThanOrEqual(now + 30 * DAY)
+
+    await pass(5)
+    await daemon.close()
+    await pass(29)
+    expect(kept().computers).toEqual(['anas-laptop'])
+    await pass(2)
+    expect(kept()).toEqual({ computers: [], accounts: 0 })
+
+    const back = await connect()
+    expect((await register('job_after_a_break')).status).toBe(201)
+    expect(back.frames().some(frame => frame._tag === 'JobAssign' && frame.job.id === 'job_after_a_break')).toBe(true)
+    expect(kept()).toEqual({ computers: ['anas-laptop'], accounts: 1 })
+  })
+
+  it('forgets an order 90 days after its key was sent', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } })
+    const { db, relay, getAlarm } = h.getDo('default')
+    db.prepare('INSERT INTO license_deliveries VALUES (?, ?, ?, ?, ?)').run('stripe:cs_1', 'stripe', 'cs_1', 'pro', now)
+    db.prepare('INSERT INTO license_delivery_attempts VALUES (?, ?, ?)').run('stripe:cs_2', 'Email', now / 1000)
+    const orders = () => db.prepare('SELECT dedup_key FROM license_deliveries UNION SELECT dedup_key FROM license_delivery_attempts').all().length
+    now += 89 * DAY
+    await relay.alarm()
+    expect(orders()).toBe(2)
+    expect(getAlarm()).toBe(now + DAY)
+    now += DAY
+    await relay.alarm()
+    expect(orders()).toBe(0)
+  })
+
+  it('keeps its next alarm when the alarm itself wakes it', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const part = h.getDo('default')
+    const daemon = await h.connectDaemon({ daemonId: 'anas-laptop', drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const register = (id: string) => h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id })),
+    })
+    await register('job_missed')
+
+    // The laptop sleeps and never takes the job, so the relay must try again soon, and not after 30 days.
+    now += h.relayModule.JOB_CLAIM_DEADLINE_MS + 100
+    await part.wakeByAlarm()
+    expect(part.getAlarm()).toBeLessThan(now + 2_000)
+    now = part.getAlarm()! + 100
+    await part.wakeByAlarm()
+    expect(daemon.frames().filter(frame => frame._tag === 'JobAssign' && frame.job.id === 'job_missed')).toHaveLength(2)
+
+    // The details of a finished job go after 24 hours.
+    await daemon.send({ _tag: 'DaemonEvent', jobId: 'job_missed', event: { type: 'job.claimed', daemonId: 'anas-laptop', backend: 'claude' } })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: 'job_missed', event: { type: 'job.completed', status: 'succeeded' } })
+    now += 60_000
+    await part.wakeByAlarm()
+    expect(part.getAlarm()).toBeLessThanOrEqual(now + DAY)
+    now += DAY
+    await part.wakeByAlarm()
+    expect(part.db.prepare('SELECT id FROM jobs').all()).toEqual([])
+    expect(part.getAlarm()).toBeGreaterThan(now + 20 * DAY)
+  })
+
+  it('forgets the account number in a request counter one day after the counter ends', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    let now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    const { db, relay, getAlarm } = h.getDo('quota:123')
+    const count = (body: object) => relay.fetch(new Request('https://internal.pulld/internal/quota', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }))
+    await count({ bucket: 'tenant:123', limit: 60, windowMs: 60_000 })
+    await count({ githubOwnerId: '123' })
+    const rows = () => db.prepare('SELECT bucket FROM tenant_rate_limits').all().length
+    expect(rows()).toBe(2)
+    expect(getAlarm()).toBeLessThanOrEqual(now + DAY + 60_000)
+    now = getAlarm()! + 60_000
+    await relay.alarm()
+    expect(rows()).toBe(0)
+  })
+
+  it('counts beforehand exactly what the relay then forgets, and changes nothing', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const now = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const h = await createDoHarness()
+    await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } })
+    const { db, relay } = h.getDo('default')
+    db.exec(`INSERT INTO daemon_owners (daemon_id, updated_at) VALUES ('old', ${now - 31 * DAY}), ('older', ${now - 99 * DAY}), ('new', ${now - 29 * DAY})`)
+    db.exec(`INSERT INTO do_identity (id, tenant_owner_id, pool, updated_at) VALUES (1, '123', 'default', ${now - 40 * DAY})`)
+    db.exec(`INSERT INTO license_deliveries VALUES ('a', 'stripe', 'a', 'pro', ${now - 91 * DAY}), ('b', 'stripe', 'b', 'pro', ${now - 80 * DAY})`)
+    db.exec(`INSERT INTO license_delivery_attempts VALUES ('c', 'Email', ${(now - 95 * DAY) / 1000})`)
+    db.exec(`INSERT INTO tenant_rate_limits VALUES ('tenant:123', 4, ${now - 2 * DAY}), ('tenant:124', 1, ${now + 1000})`)
+    // These parts are from before this rule, so their accounts have no time. Only the second one has a computer that was there lately.
+    const beforeRule = async (name: string, lastSeen: number) => {
+      const part = h.getDo(name)
+      part.db.exec(`CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL); INSERT INTO do_identity VALUES (1, '456', 'default')`)
+      part.db.exec(`CREATE TABLE daemon_owners (daemon_id TEXT PRIMARY KEY, instance_id TEXT, draining INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL); INSERT INTO daemon_owners VALUES ('laptop', NULL, 0, ${lastSeen})`)
+      return part
+    }
+    const left = await beforeRule('left', now - 200 * DAY)
+    const active = await beforeRule('active', now - 3 * DAY)
+    // Somebody only uploaded files here, so nothing says when. Its time starts at the next visit.
+    const unknown = h.getDo('unknown')
+    unknown.db.exec(`CREATE TABLE do_identity (id INTEGER PRIMARY KEY CHECK (id = 1), tenant_owner_id TEXT, pool TEXT NOT NULL); INSERT INTO do_identity VALUES (1, '789', 'default')`)
+    const parts = { default: db, left: left.db, active: active.db, unknown: unknown.db, empty: new DatabaseSync(':memory:') }
+    const count = () => countIdleRecords(Object.keys(parts), async (id, sql) => parts[id as keyof typeof parts].prepare(sql).all() as Record<string, unknown>[], now)
+
+    const changes = db.prepare('SELECT total_changes() AS n')
+    const untouched = changes.get()
+    expect(await count()).toEqual({ 'Names of computers': { old: 3, kept: 2 }, 'Account numbers': { old: 3, kept: 3 }, 'Order numbers': { old: 2, kept: 1 } })
+    expect(changes.get()).toEqual(untouched)
+
+    await relay.alarm()
+    // Any visit wakes an old part, also one that only reads. Then the part plans its own clean-up.
+    for (const part of [left, active, unknown]) {
+      expect(part.getAlarm()).toBeNull()
+      await part.relay.fetch(new Request(`${RELAY_ORIGIN}/v1/ps`, { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } }))
+      await Promise.all(part.waitUntils.splice(0))
+    }
+    expect(left.getAlarm()).toBeLessThan(now + 60_000)
+    expect(active.getAlarm()).toBe(now + 27 * DAY)
+    expect(unknown.getAlarm()).toBe(now + 30 * DAY)
+    for (const part of [left, active, unknown])
+      await part.wakeByAlarm()
+    expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 2 }, 'Account numbers': { old: 0, kept: 3 }, 'Order numbers': { old: 0, kept: 1 } })
+    // The answer of Cloudflare to one query.
+    expect(readRows({ results: [{ columns: ['old', 'all'], rows: [[2, 3]], meta: { rows_read: 3, rows_written: 0 } }] })).toEqual([{ old: 2, all: 3 }])
+    expect(() => readRows({ results: [] })).toThrow('cannot read')
+    expect(readFileSync('scripts/count-idle-relay-records.ts', 'utf8')).not.toMatch(/\b(?:DELETE|DROP|UPDATE|INSERT|REPLACE|ALTER|CREATE|PRAGMA)\b/)
   })
 
   it('persists daemon_backoffs across DO hibernation and enforces claim_deadline_at and job_deadline_at in alarm()', async () => {
@@ -1169,7 +1346,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         model: 'claude-sonnet-4-5',
       },
     })
-    expect(directOverlayRes._tag).toBe('Ok')
+    expect(directOverlayRes).toMatchObject({ _tag: 'Ok', value: { ruleFiles: ['AGENTS.md'] } })
     expect(lastUserPrompt).toContain('<trusted_repo_rules>')
     expect(lastUserPrompt).toContain('# Base trusted rules')
 
@@ -2855,7 +3032,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           autoMergeGraphqlCalled = true
           return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_66' } } } }), { status: 200 })
         }
-        graphqlVariables = bodyObj.variables
+        // The rule files, not the review threads.
+        if (bodyObj.variables?.e7)
+          graphqlVariables = bodyObj.variables
         return new Response(JSON.stringify({
           data: {
             repository: {
@@ -2993,10 +3172,12 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         proposal: { type: 'enable_auto_merge', prNumber: 66, mergeMethod: 'SQUASH' },
       },
     })
+    // The relay reads the size of the diff from the job that it kept.
+    h.getDo('default').db.prepare('UPDATE jobs SET spec_json = json_set(spec_json, \'$.metadata.prDiff\', ?) WHERE id = ?').run('+x\n'.repeat(50_000), assigned.job.id)
     await daemon.send({
       _tag: 'DaemonEvent',
       jobId: assigned.job.id,
-      event: { type: 'job.completed', status: 'succeeded' },
+      event: { type: 'job.completed', status: 'succeeded', ruleFiles: ['REVIEW.md'] },
     })
     await h.flushWaitUntil('default')
 
@@ -3004,8 +3185,10 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(autoMergeGraphqlCalled).toBe(false)
     // Finding 2 (Round 3): Overview comment MUST NOT print `🟢 **Ready**` when security pass is pending,
     // and gated status label MUST be `pulld:needs-review` (never `pulld:ready`).
-    expect(overviewBodyPosted).not.toContain('🟢 **Ready**')
-    expect(overviewBodyPosted).toContain('security pass pending')
+    expect(resultOf(overviewBodyPosted).result).not.toBe('ready')
+    expect(overviewBodyPosted).toContain('Dedicated security review required')
+    expect(resultOf(overviewBodyPosted).green).toBe(false)
+    expect(overviewBodyPosted).toContain('We could not confirm that all of it was read.')
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
       conclusion: 'action_required',
@@ -3228,8 +3411,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     await daemon.send({ _tag: 'DaemonEvent', jobId: job70.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
-    expect(pr70Overview).not.toContain('🟢 **Ready**')
-    expect(pr70Overview).toContain('incomplete diff coverage')
+    expect(resultOf(pr70Overview).result).not.toBe('ready')
+    expect(pr70Overview).toContain('GitHub did not send the whole change.')
+    expect(resultOf(pr70Overview).green).toBe(false)
 
     // Finding 2 (Round 4): Accepted webhook delivery persists payload & retries automatically via DO alarm()
     const first71 = await sendWh('deliv-retryable-71', 71, '1'.repeat(40))
@@ -3625,8 +3809,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job93.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(truncatedOverview).not.toContain('🟢 **Ready**')
-    expect(truncatedOverview).toContain('incomplete diff coverage')
+    expect(resultOf(truncatedOverview).result).not.toBe('ready')
+    expect(truncatedOverview).toContain('GitHub did not send the whole change.')
+    expect(resultOf(truncatedOverview).green).toBe(false)
     expect(truncatedCheckPatch).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
@@ -3952,8 +4137,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
 
     const pr103Comment = postedComments.find(c => c.path.endsWith('/issues/103/comments'))?.body ?? ''
-    expect(pr103Comment).not.toContain('🟢 **Ready**')
-    expect(pr103Comment).toContain('incomplete policy coverage')
+    expect(resultOf(pr103Comment).result).not.toBe('ready')
+    expect(pr103Comment).toContain('Some settings in `.pulld.yaml` could not be read.')
+    expect(resultOf(pr103Comment).green).toBe(false)
     expect(checkPatches.find(p => p.id === pr103CheckId)?.body).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
@@ -4553,12 +4739,72 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job113.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(pr113Overview).not.toContain('🟢 **Ready**')
-    expect(pr113Overview).toContain('checks failing')
+    expect(resultOf(pr113Overview).result).not.toBe('ready')
+    expect(pr113Overview).toContain('🟡 **No problems found, but a check failed.**')
     expect(pr113CheckPatch).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟠 Required checks failed' }),
     })
+  })
+
+  it.each([false, true])('gitHub App review with an unchecked earlier blocker (%s) is never ready', async (blockedBefore) => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const webhookSecret = 'whsec-unchecked'
+    const head = '5'.repeat(40)
+    const merge = '6'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const repo = { full_name: 'harlan-zw/pulld', default_branch: 'main' }
+    const pull = { number: 114, state: 'open', draft: false, changed_files: 1, base: { ref: 'main', sha: baseSha, repo }, head: { sha: head, repo }, merge_commit_sha: merge, labels: [] }
+    const earlier = renderCanonicalReviewComment({ repository: repo.full_name, prNumber: 114, headSha: '1'.repeat(40), baseRef: 'main', reviewedBaseSha: baseSha, findings: [{ summary: 'Fees are charged twice', proof: 'Two calls.', severity: 'high', confidence: 95, path: 'README.md', line: 1 }] })
+    let overview = ''
+    let check: unknown
+    const labels: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const { pathname } = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      const path = pathname.replace('/repos/harlan-zw/pulld', '')
+      if (path.endsWith('/installations/999/access_tokens'))
+        return Response.json({ token: 'ghs_unchecked', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' }, repositories: [{ full_name: repo.full_name }] }, { status: 201 })
+      if ((method === 'PATCH' && path === '/issues/comments/11401') || (method === 'POST' && path === '/issues/114/comments'))
+        overview = body.body
+      if (method === 'PATCH' && path === '/check-runs/114001')
+        check = body
+      if (method === 'POST' && path === '/issues/114/labels')
+        labels.push(...body.labels)
+      return Response.json(({
+        '/app': { id: 12345, slug: 'pulld-app' },
+        '/installation': { id: 999 },
+        '/graphql': { data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } }, f7: { text: 'preset: balanced\n', byteSize: 17, isBinary: false } } } },
+        '/pulls/114': pull,
+        [`/compare/${baseSha}...${head}`]: { files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+doc' }] },
+        '/rules/branches/main': [],
+        '/branches/main': { protection: { required_status_checks: { contexts: ['ci'] } } },
+        [`/commits/${head}/check-runs`]: { total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] },
+        [`/commits/${merge}/check-runs`]: { total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] },
+        [`/commits/${head}/status`]: { statuses: [] },
+        [`/commits/${merge}/status`]: { statuses: [] },
+        '/check-runs': { id: 114001 },
+        '/issues/114/comments': blockedBefore && method === 'GET' ? [{ id: 11401, user: { login: 'pulld-app[bot]' }, body: overview || earlier }] : method === 'GET' ? [] : { id: 11401 },
+      } as Record<string, unknown>)[path] ?? {})
+    })
+    const h = await createDoHarness({ PULLD_WEBHOOK_SECRET: webhookSecret, PULLD_APP_ID: '12345', PULLD_APP_PRIVATE_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() })
+    const daemon = await h.connectDaemon({ daemonId: 'daemon-unchecked', maxConcurrency: 1, drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+    const event = JSON.stringify({ action: 'opened', installation: { id: 999 }, repository: repo, sender: { login: 'harlan-zw', type: 'User' }, pull_request: pull })
+    expect((await h.fetch('/webhooks/github', { method: 'POST', headers: { 'content-type': 'application/json', 'x-github-event': 'pull_request', 'x-github-delivery': 'deliv-unchecked', 'x-hub-signature-256': await signGitHubWebhookPayload(event, webhookSecret) }, body: event })).status).toBe(202)
+    await h.flushWaitUntil('default')
+    const job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')!.job
+    for (const item of [
+      { type: 'job.claimed', daemonId: 'daemon-unchecked', backend: 'claude' },
+      { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 114, event: 'APPROVE', body: 'ok', comments: [], findings: [], worth: 3, visionFit: 'Aligned', scopeFit: 'Focused' } },
+      { type: 'job.completed', status: 'succeeded' },
+    ] as const)
+      await daemon.send({ _tag: 'DaemonEvent', jobId: job.id, event: item })
+    await h.flushWaitUntil('default')
+
+    expect(readReviewResult(overview)?.result).toBe(blockedBefore ? 'review' : 'ready')
+    expect(labels.includes('pulld:ready')).toBe(!blockedBefore)
+    expect(check).toMatchObject({ conclusion: blockedBefore ? 'neutral' : 'success', output: expect.objectContaining({ title: blockedBefore ? '🟡 Human review required (earlier problem not checked)' : '🟢 Review complete' }) })
   })
 
   it('round 6 (3): enforces tenant rate limits and fallback budgets across all pools via owner-scoped quota DO', async () => {
@@ -4873,8 +5119,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job115.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(pr115Overview).not.toContain('🟢 **Ready**')
-    expect(pr115Overview).toContain('incomplete policy coverage')
+    expect(resultOf(pr115Overview).result).not.toBe('ready')
+    expect(pr115Overview).toContain('Some settings in `.pulld.yaml` could not be read.')
+    expect(resultOf(pr115Overview).green).toBe(false)
     expect(pr115CheckPatch).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
@@ -6011,7 +6258,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     it('shows the rest of a review that it cannot read in full, and never approves it', async () => {
       const broken = { summary: 'Auth is bypassed', proof: 'Empty token passes.', severity: 'urgent', confidence: 95 }
-      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, '1 finding could not be read: "Auth is bypassed".')
+      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, '1 problem could not be read in full: "Auth is bypassed".')
       const content = fence([{ ...review, event: 'APPROVE', findings: [finding, broken] }])
       expect(await answer(content, { readsPartialReview: true })).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
       // An older Action calls an open problem fixed when a review leaves it out.
@@ -6481,8 +6728,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
 
     const overview141 = commentsByPath['/repos/harlan-zw/pulld/issues/141/comments'] ?? ''
-    expect(overview141).toContain('🟠 **Blocked**')
-    expect(overview141).not.toContain('🟢 **Ready**')
+    expect(resultOf(overview141)).toMatchObject({ result: 'blocked' })
+    expect(resultOf(overview141).result).not.toBe('ready')
     expect(checkPatches[check141Id]).toMatchObject({ conclusion: 'action_required' })
 
     // Subsequent passing check_suite.completed MUST NOT turn PR #141 into pulld:ready!
@@ -8251,7 +8498,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       }
       if (method === 'GET' && url.pathname.endsWith('/issues/173/comments')) {
         pr173ReviewGetCalls += 1
-        if (pr173ReviewGetCalls === 1) {
+        // The first read asks for earlier problems, before the job starts. The second one belongs to the publication.
+        if (pr173ReviewGetCalls === 2) {
           markFirstPublishEntered()
           await firstPublishGate
         }
@@ -8910,7 +9158,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     await daemon.send({ _tag: 'DaemonEvent', jobId: job190.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
-    expect(commentsByPath['/repos/harlan-zw/pulld/issues/190/comments']?.at(-1)).not.toContain('🟢 **Ready**')
+    expect(resultOf(commentsByPath['/repos/harlan-zw/pulld/issues/190/comments']?.at(-1)).result).not.toBe('ready')
     expect(checkPatches[check190Id]).toMatchObject({
       conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
@@ -8965,8 +9213,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     // Must publish ONCE with blocking verdict preserved, NEVER overwritten with Ready!
     const comments191 = commentsByPath['/repos/harlan-zw/pulld/issues/191/comments'] ?? []
     expect(comments191).toHaveLength(1)
-    expect(comments191[0]).toContain('🟠 **Blocked**')
-    expect(comments191[0]).not.toContain('🟢 **Ready**')
+    expect(resultOf(comments191[0])).toMatchObject({ result: 'blocked' })
+    expect(resultOf(comments191[0]).result).not.toBe('ready')
     expect(checkPatches[check191Id]).toMatchObject({ conclusion: 'action_required' })
     expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/191/labels'] ?? [])).not.toContain('pulld:ready')
 
@@ -8988,7 +9236,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job192.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
     const comments192 = commentsByPath['/repos/harlan-zw/pulld/issues/192/comments'] ?? []
-    expect(comments192.at(-1)).not.toContain('🟢 **Ready**')
+    expect(resultOf(comments192.at(-1)).result).not.toBe('ready')
     expect(checkPatches[check192Id]).not.toMatchObject({ conclusion: 'success' })
     expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/192/labels'] ?? [])).not.toContain('pulld:ready')
     expect(autoMergeCalled).toBe(false)

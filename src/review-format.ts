@@ -1,3 +1,5 @@
+import type { FollowedProblem } from './core/follow.ts'
+import type { NotReviewed } from './core/render.ts'
 import type { ReviewResult, ReviewResultName, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
@@ -11,10 +13,12 @@ import type {
   SafeOutputProposal,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
+import { renderNotReviewed, renderReviewLabel } from './core/render.ts'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
+import { isUncheckedBlocker } from './core/settle.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
-import { UNCONFIRMED } from './partial-review.ts'
+import { isPartialReview, UNCONFIRMED } from './partial-review.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -68,15 +72,29 @@ const ACTION_MARKER_ANY_REGEX = /<!--\s*pulld:action:/i
 const INDENTED_CHECKBOX_PREFIX_REGEX = /^\s*[-*]\s+\[[ x]\]\s/i
 const FOLLOW_UP_HEAD_REGEX = /^-\s+`(?:critical|high|medium|low)\s*·\s*\d+%`\s+(\S.*)$/
 const FOLLOW_UP_LOCATION_SUFFIX_REGEX = /\s+·\s+(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))$/
-const BLOCKING_HEAD_REGEX = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/
+const VISIBLE_BLOCKER_REGEX = /^\d+\. \*\*(?<summary>.+?)\*\* `(?<severity>critical|high|medium|low) · (?<confidence>\d{1,3})%`/
+const VISIBLE_FOLLOW_UP_REGEX = /^- `(?<severity>critical|high|medium|low) · (?<confidence>\d{1,3})%` (?<summary>\S.*)$/
+const FINDING_LINK_REGEX = /\[`[^`]+`\]\(https:\/\/github\.com\/[^/)]+\/[^/)]+\/blob\/[a-f\d]+\/([^)#]+)(?:#L(\d+))?\)/
+const BLOCKING_HEAD_REGEX = /^\d+\.\s+\*\*(.+?)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/
 const BLOCKING_LOCATION_PREFIX_REGEX = /^(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))(?:\s+·\s+(\S.*))?$/
 const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
 const LEADING_PULLD_MARKER_REGEX = /^<!--\s*pulld:[^>]+-->$/
 const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
-const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
+const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*(.+?)\*\*(\s+·.*)?$/u
+const STRUCK_STATUS_LINE_REGEX = /^~~(.+)~~(\s+·[^~]*)?$/
 export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
+/** Our comment lost them, and no thread holds them. */
+export function describeLostBlockers(count: number): string {
+  const [problems, checked] = count === 1 ? ['1 problem', 'it was'] : ['some problems', 'they were']
+  return `We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is fixed, delete this comment and start a new review.`
+}
+
+/** Shown once, when the release that reviewed is too old to check earlier problems. */
+export const UPDATE_HINT = 'Update Pulldemon where your reviews run, and it checks this again.'
+const MAX_CLOSED_LINES = 10
+const CLOSED_LABELS = { 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' } as const
 const SECTION_OVERHEAD = 400
 const FIT_NOTES_RESERVE = 200
 const BODY_SAFETY_MARGIN = 64
@@ -123,6 +141,8 @@ export interface PartialReview {
   reason: string
   /** What is missing from the reviewer's answer, one entry for each part. */
   unreadParts?: readonly string[]
+  /** Why nobody reviewed the whole change. Missing when only the answer has a gap. */
+  gap?: string
   /** Set when this review fails the check of its commit. */
   failedCommit?: string
   /** Changed files that did not fit in the review. */
@@ -142,10 +162,18 @@ export const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. Th
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
-  const files = [...new Set(partial.omittedFiles ?? [])].map(file => `\`${cleanLine(file).replaceAll('`', '')}\``)
-  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).join(', ')
-  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
-  return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
+  const files = [...new Set(partial.omittedFiles ?? [])]
+  return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listFiles(files)}.` : ''}`
+}
+
+function listFiles(files: readonly string[]): string {
+  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).map(file => `\`${cleanLine(file).replaceAll('`', '')}\``).join(', ')
+  return files.length > MAX_LISTED_OMITTED_FILES ? `${listed} and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : listed
+}
+
+/** Says that nothing proves a full look at a large change. `files` are the ones with a line that we did not see. */
+export function describeUnprovenRead(reader: 'reviewer' | 'security check', files: readonly string[]): string {
+  return `We could not confirm that ${reader === 'reviewer' ? 'all of it was read' : `the ${reader} read all of it`}.${files.length > 0 ? ` Not read in full: ${listFiles(files)}.` : ''}`
 }
 
 const MAX_LISTED_UNREAD_PARTS = 10
@@ -168,23 +196,29 @@ export function keepEarlierBlocker(partial: PartialReview, earlierOverview: stri
 }
 
 const UNREAD_FILE_LABEL = 'file not read'
+export const UNCHECKED_PROBLEM_LABEL = 'earlier problem not checked'
 
 /** Names files that a rule left out, in one line. */
-export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository'): string | undefined {
+export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository' | 'may hold a secret'): string | undefined {
   if (files.length === 0)
     return undefined
-  const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).map(file => `\`${cleanLine(file).replaceAll('`', '')}\``).join(', ')
-  const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
-  return `Not read: ${listed}${more} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`
+  return `Not read: ${listFiles(files)} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`
+}
+
+/** The security check reads a change that has no known problem left. A person must know that it still has to run. */
+export function describeSkippedSecurityCheck(verdict: string): string {
+  return `The separate security check did not run.${verdict === 'blocked' ? ' It runs when these problems are fixed.' : ''}`
 }
 
 /** A review that missed a file always asks for a person, so no renderer can call it Ready. */
-function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string }): ReviewRiskFlag | undefined {
+function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string, closedProblems?: readonly StoredProblem[], lostBlockers?: number }): ReviewRiskFlag | undefined {
   if (input.riskFlag)
     return input.riskFlag
   if (input.partial)
     return { kind: 'review', label: 'partial review' }
-  return input.notRead ? { kind: 'review', label: UNREAD_FILE_LABEL } : undefined
+  if (input.notRead)
+    return { kind: 'review', label: UNREAD_FILE_LABEL }
+  return input.lostBlockers || input.closedProblems?.some(isUncheckedBlocker) ? { kind: 'review', label: UNCHECKED_PROBLEM_LABEL } : undefined
 }
 
 /**
@@ -257,6 +291,8 @@ export interface RepairLineageState {
   priorBlockingFingerprints: string[]
 }
 
+type IdentifiedFinding = ReviewFindingProposal & { id?: string } & Pick<StoredProblem, 'threads' | 'unsure'>
+
 export interface CanonicalReviewInput extends ReviewBranding {
   reviewContext?: string[]
   repository?: string
@@ -264,7 +300,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   reviewedBaseSha?: string
   baseRef?: string
   prNumber: number
-  findings: readonly ReviewFindingProposal[]
+  /** `id` keeps the first fingerprint of a finding that came back with other words. */
+  findings: readonly IdentifiedFinding[]
   worth?: ReviewWorthTier
   value?: number
   valueSignals?: ReviewValueSignals
@@ -285,7 +322,16 @@ export interface CanonicalReviewInput extends ReviewBranding {
   policyUrl?: string
   disclosure?: string
   commands?: readonly string[]
-  previousFixedSummaries?: readonly string[]
+  /** Earlier problems that are no longer open, with the reason. */
+  closedProblems?: readonly StoredProblem[]
+  /** Problems of other reviewers. The marker keeps those that are gone. */
+  followed?: readonly FollowedProblem[]
+  /** What the next review needs to know. Nobody sees it. */
+  memory?: Pick<ReviewResult, 'about' | 'checks' | 'full' | 'settings'>
+  /** Blocking problems of an earlier review that our comment lost, and that nobody found again. */
+  lostBlockers?: number
+  /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
+  suggestUpdate?: boolean
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
@@ -295,9 +341,14 @@ export interface CanonicalReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
+  /** Problems of earlier reviews. This text says nothing about them. */
+  closedProblems?: readonly StoredProblem[]
+  lostBlockers?: number
   reviewContext?: string[]
   repository?: string
   headSha?: string
@@ -320,6 +371,8 @@ export interface LegacyReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
 }
 
 export interface InlineFindingRenderOptions {
@@ -368,7 +421,7 @@ function cleanFindingAction(value: string): string {
 }
 
 /** Escapes Markdown block openers so continuation lines stay inside their list item. */
-function escapeBlockStart(text: string): string {
+export function escapeBlockStart(text: string): string {
   return text
     .replace(/^(\d{1,9})([.)]\s)/, '$1\\$2')
     .replace(/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|`{3}|~{3}|<[a-z/!?])/i, '\\$&')
@@ -437,21 +490,46 @@ export function findingLocation(
   return `[\`${label}\`](https://github.com/${repository}/blob/${headSha}/${encodedPath}${hasLine ? `#L${line}` : ''})`
 }
 
-/** Extracts numbered blocking finding summaries from a prior canonical overview comment. */
-export function extractBlockingSummaries(overviewBody: string): string[] {
-  const stored = readResultMarker(overviewBody)
-  if (stored)
-    return stored.problems.filter(problem => problem.state === 'open' && isBlockingFinding(problem)).map(problem => problem.summary)
-  const summaries: string[] = []
-  for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
-    const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/.exec(line)
-    if (match?.[1]) {
-      const cleaned = match[1].trim()
-      if (cleaned.length > 0 && !summaries.includes(cleaned))
-        summaries.push(cleaned)
-    }
+/** The problems that a release before the stored result listed, with the same ids as its threads and checkboxes. */
+/** Anybody who can edit the comment can damage a link in it. */
+function decodePath(path: string): string {
+  try {
+    return decodeURIComponent(path)
   }
-  return summaries
+  catch {
+    return path
+  }
+}
+
+function readVisibleProblems(overviewBody: string): StoredProblem[] {
+  const problems: StoredProblem[] = []
+  const lines = overviewBody.split(/\r?\n/)
+  for (const [index, line] of lines.entries()) {
+    const blocking = VISIBLE_BLOCKER_REGEX.exec(line)
+    const row = blocking ?? VISIBLE_FOLLOW_UP_REGEX.exec(line)
+    if (!row?.groups)
+      continue
+    const { summary = '', severity, confidence } = row.groups
+    const link = FINDING_LINK_REGEX.exec(blocking ? lines[index + 1] ?? '' : line)
+    const finding = {
+      summary: cleanFindingSummary(link && !blocking ? summary.slice(0, summary.lastIndexOf(' · [`')) : summary),
+      ...(link?.[1] ? { path: decodePath(link[1]) } : {}),
+      ...(link?.[2] ? { line: Number(link[2]) } : {}),
+    }
+    problems.push({ id: findingFingerprint(finding), severity: severity as StoredProblem['severity'], confidence: Number(confidence), ...finding, state: 'open' })
+  }
+  return problems
+}
+
+/** What an inline comment without a hidden result says. Every release writes the rating of a problem in it. */
+export function readVisibleFindingStatus(body: string): Pick<StoredProblem, 'summary' | 'severity' | 'confidence'> | undefined {
+  const rating = /`(critical|high|medium|low) · (\d{1,3})%`/.exec(body)
+  if (!rating)
+    return
+  const [, summary = ''] = body.split(/\r?\n/)
+    .map(line => FINDING_STATUS_LINE_REGEX.exec(line.trim()) ?? STRUCK_STATUS_LINE_REGEX.exec(line.trim()))
+    .find(match => match !== null) ?? []
+  return { summary: cleanFindingSummary(summary), severity: rating[1] as StoredProblem['severity'], confidence: Number(rating[2]) }
 }
 
 /** Stable 64-char sha256 fingerprint across line-number shifts. */
@@ -461,6 +539,18 @@ export function findingFingerprint(finding: Pick<ReviewFindingProposal, 'path' |
   return createHash('sha256')
     .update(JSON.stringify([normalizedPath, normalizedSummary]), 'utf8')
     .digest('hex')
+}
+
+/**
+ * One file can have the same title twice. The first problem keeps the plain fingerprint, which is the only id that older
+ * releases know. The others get a number, so that one repair never clears two problems.
+ */
+export function numberId(fingerprint: string, used: Set<string>): string {
+  let id = fingerprint
+  for (let number = 2; used.has(id); number++)
+    id = createHash('sha256').update(`${fingerprint}:${number}`, 'utf8').digest('hex')
+  used.add(id)
+  return id
 }
 
 export function formatOverviewMarker(prNumber: number): string {
@@ -784,6 +874,12 @@ export function extractStatusHeadline(overviewBody: string): string | undefined 
   return undefined
 }
 
+function withVisibleProblems({ lostBlockers = 0, ...review }: ReviewResult, overviewBody: string): ReviewResult {
+  const problems = readVisibleProblems(overviewBody)
+  const lost = lostBlockers - problems.filter(isBlockingFinding).length
+  return { ...review, problems, ...(lost > 0 ? { lostBlockers: lost } : {}) }
+}
+
 /**
  * The stored result, or what the visible words meant when an older release wrote the comment.
  * A person can edit those words. Known words that block win over a softer result, and never the other way.
@@ -796,8 +892,9 @@ export function readReviewResult(overviewBody: string): ReviewResult | undefined
   if (!review)
     return
   const finished = isFinished(review)
+  const read = finished ? withVisibleProblems(review, overviewBody) : review
   const previous = resultFromWords(finished ? extractUnclearedHeadline(overviewBody) : PREVIOUS_HEADLINE_REGEX.exec(overviewBody)?.[1]?.trim())
-  return previous && isFinished(previous) ? { ...review, ...(finished ? { partial: true } : {}), previous } : review
+  return previous && isFinished(previous) ? { ...read, ...(finished ? { partial: true } : {}), previous } : read
 }
 
 /** The last review that reached a result. A new run keeps it until it has its own, and a partial review does not clear a blocker. */
@@ -805,7 +902,15 @@ export function readFinishedReview(overviewBody: string): ReviewResult | undefin
   const review = readReviewResult(overviewBody)
   if (!review || !isFinished(review))
     return review?.previous
-  return review.partial && !blocksMerge(review) && blocksMerge(review.previous) ? review.previous : review
+  const { previous } = review
+  if (!review.partial || blocksMerge(review) || !previous || !blocksMerge(previous))
+    return review
+  // The blocker stands, and the partial review knows the newest state of each problem.
+  const known = new Set(review.problems.map(problem => problem.id))
+  // A partial review counts again what is lost, and it can find a problem in its thread.
+  const { lostBlockers: before = 0, ...finished } = previous
+  const lostBlockers = review.lostBlockers ?? before
+  return { ...finished, problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))], ...(lostBlockers > 0 ? { lostBlockers } : {}) }
 }
 
 /** Extracts all finding fingerprints embedded in a comment body. */
@@ -821,7 +926,7 @@ export function extractFindingFingerprints(body: string): string[] {
   return out
 }
 
-function cleanDisclosureText(disclosure: string | undefined): string {
+export function cleanDisclosureText(disclosure: string | undefined): string {
   if (!disclosure)
     return ''
   let text = disclosure.trim()
@@ -834,7 +939,7 @@ function cleanDisclosureText(disclosure: string | undefined): string {
   return cleanLine(text)
 }
 
-function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
+export function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl)
     return null
   const trimmed = rawUrl.trim()
@@ -853,12 +958,33 @@ function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   return trimmed
 }
 
+const PULLDEMON: ReviewBrand = { name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' }
+
 function brandLink(brand: ReviewBrand): string {
   const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   return `<a href="${escape(brand.url)}"><img src="${escape(brand.logoUrl)}" width="18" height="18" alt="" align="absmiddle"> <strong>${escape(brand.name)}</strong></a>`
 }
 
-export const DEFAULT_ATTRIBUTION_FOOTER = brandLink({ name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' })
+/** The words that a key holder asked for. */
+export function labelFooter(options: ReviewBranding): string {
+  return options.hideBranding && !options.reviewBrand ? cleanDisclosureText(options.customFooter) : ''
+}
+
+/** The link after "Automated review by". A paid key removes our name, our mark and our link, or shows the owner's own. */
+export function labelBrand(options: ReviewBranding): string {
+  const brand = options.reviewBrand && isReviewBrand(options.reviewBrand) ? options.reviewBrand : undefined
+  if (options.hideBranding && !brand)
+    return ''
+  // A space in the link would show its underline beside the mark.
+  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14" hspace="3"').replace('> <strong>', '>').replace('</strong>', '')
+}
+
+/** What to call the program in a sentence. Nothing means our own name, which a paid key can hide. */
+export function programName({ hideBranding, reviewBrand }: ReviewBranding): string | undefined {
+  return hideBranding ? (reviewBrand && isReviewBrand(reviewBrand) ? reviewBrand.name : 'the review program') : undefined
+}
+
+export const DEFAULT_ATTRIBUTION_FOOTER = brandLink(PULLDEMON)
 
 export interface AttributionFooterOptions extends ReviewBranding {
   disclosure?: string
@@ -945,7 +1071,7 @@ function formatFindingBadge(finding: Pick<ReviewFindingProposal, 'severity' | 'c
   return `\`${finding.severity} · ${sanitizeConfidence(finding.confidence)}%\``
 }
 
-function sortFindings(findings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] {
+function sortFindings(findings: readonly IdentifiedFinding[]): IdentifiedFinding[] {
   return sortReviewFindings(
     findings.map(finding => ({
       finding,
@@ -985,7 +1111,7 @@ function formatBlockingRow(
 }
 
 interface FollowUpEntry {
-  finding: ReviewFindingProposal
+  finding: IdentifiedFinding
   head: string
   detail: string
   controls: readonly string[]
@@ -1003,7 +1129,7 @@ function formatFollowUpEntryLines(entry: FollowUpEntry): string[] {
 function buildFollowUpSection(
   repository: string | undefined,
   headSha: string | undefined,
-  listed: readonly ReviewFindingProposal[],
+  listed: readonly IdentifiedFinding[],
   hiddenCount: number,
   baseRef: string | undefined,
   budget: number,
@@ -1018,7 +1144,7 @@ function buildFollowUpSection(
     const head = `- ${formatFindingBadge(finding)} ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
-    const fp = findingFingerprint(finding)
+    const fp = problemId(finding)
     // No Fix box until repairs land reliably. A ticked Fix box in an older comment still works.
     const controls = showControls
       ? [
@@ -1284,46 +1410,50 @@ export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry,
   }
 }
 
+/** Why there is no result yet. `result` is what our own code reads. */
+export type WorkingStatus = Omit<NotReviewed, 'repository' | 'headSha' | 'runUrl' | 'last'> & {
+  result: Exclude<ReviewResultName, 'ready' | 'review' | 'delicate' | 'blocked' | 'dismiss'>
+}
+
 type WorkingReviewComment = AttributionFooterOptions & {
   prNumber: number
+  repository?: string
+  headSha?: string
   lastReviewedSha?: string
   repairLineage?: RepairLineageState
-  previousHeadline?: string
   /** The last finished review. It stays in the comment until this run has its own result. */
   previousReview?: ReviewResult
   runUrl?: string
   policyUrl?: string
-} & ({ headSha: string, repository?: string } | { statusText: string, retry?: ReviewRetry })
+  /** Missing while the review runs. */
+  status?: WorkingStatus
+  retry?: ReviewRetry
+}
 
 /** Keep the last completed review markers until a new verdict replaces the temporary status. */
 export function renderWorkingStatusComment(input: WorkingReviewComment): string {
-  const runUrl = sanitizeHttpsUrl(input.runUrl)
-  const previous = cleanLine(input.previousHeadline ?? '')
-  const headline = 'statusText' in input
-    ? input.statusText
-    : [
-        ['⚪ **Reviewing**', commitLink(input.repository, input.headSha)].filter(Boolean).join(' '),
-        ...(runUrl ? [`[view run](${runUrl})`] : []),
-      ].join(' · ')
-  const current = resultFromWords(extractStatusHeadline(headline))
+  const runUrl = sanitizeHttpsUrl(input.runUrl) ?? undefined
+  const policyUrl = sanitizeHttpsUrl(input.policyUrl)
+  const { result, ...status }: WorkingStatus = input.status ?? { result: 'reviewing', state: 'reviewing' }
   return [
     formatOverviewMarker(input.prNumber),
-    ...('retry' in input && input.retry ? [formatReviewRetryMarker(input.retry)] : []),
+    ...(input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    ...(current ? [formatResultMarker({ ...current, ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) })] : []),
-    headline,
-    ...(previous ? ['', `<sub>Previous: ${previous}</sub>`] : []),
-    '',
-    formatSummaryFooter({
-      ...(input.hideBranding ? { hideBranding: true } : {}),
-      ...(input.customFooter ? { customFooter: input.customFooter } : {}),
-      ...(input.reviewBrand ? { reviewBrand: input.reviewBrand } : {}),
-      ...('statusText' in input && runUrl ? { runUrl } : {}),
-      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-      includeMergeNote: false,
-    }),
+    formatResultMarker({ result, problems: [], ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
+    renderNotReviewed({
+      ...status,
+      program: programName(input),
+      ...(input.repository ? { repository: input.repository } : {}),
+      ...(input.headSha ? { headSha: input.headSha } : {}),
+      ...(runUrl ? { runUrl } : {}),
+      ...(input.previousReview ? { last: input.previousReview } : {}),
+    }, renderReviewLabel({
+      ...(runUrl ? { runUrl } : {}),
+      ...(policyUrl ? { policyUrl } : {}),
+      brand: labelBrand(input),
+      footer: [cleanDisclosureText(input.disclosure).replace(/^Automated by .*/i, ''), labelFooter(input)].filter(Boolean).join(' · '),
+    })),
   ].join('\n')
 }
 
@@ -1337,7 +1467,7 @@ export type ReviewVerdict = 'ready' | 'review' | 'delicate' | 'blocked' | 'dismi
 export function canonicalReview(input: CanonicalReviewInput) {
   const dismissed = input.dismissedFingerprints
   const activeFindings = dismissed && dismissed.size > 0
-    ? input.findings.filter(f => !dismissed.has(findingFingerprint(f)))
+    ? input.findings.filter(f => !dismissed.has(problemId(f)))
     : input.findings
   const blocking = sortFindings(activeFindings.filter(isBlockingFinding))
   const nonBlocking = activeFindings.filter(f => !isBlockingFinding(f))
@@ -1417,6 +1547,8 @@ export function canonicalReview(input: CanonicalReviewInput) {
                 ),
               )
 
+  // The mark of a partly read review is about the review, not about the code.
+  const problems = [...[...blocking, ...listedFollowUps].filter(finding => !isPartialReview([finding])).map(storedProblem), ...(input.closedProblems ?? [])]
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...reviewedCommitMarkers(input),
@@ -1431,15 +1563,15 @@ export function canonicalReview(input: CanonicalReviewInput) {
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
       ...(input.scoreBreakdown?.riskReasons?.length ? { riskReasons: input.scoreBreakdown.riskReasons.slice(0, MAX_SCORE_BREAKDOWN_REASONS).map(cleanBreakdownReason) } : {}),
-      problems: [...blocking, ...listedFollowUps].map(storedProblem),
+      problems,
+      ...(input.followed?.length ? { followed: [...input.followed] } : {}),
+      ...input.memory,
+      ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}),
       ...unclearedReview(input.partial, verdict),
     }),
   ]
 
-  const previousLines = (input.previousFixedSummaries ?? [])
-    .map(cleanFindingSummary)
-    .filter(summary => summary.length > 0)
-    .map(summary => `- Previous blocker · ${summary}`)
+  const previousLines = earlierLines(input, problems)
 
   const commitRef = commitLink(input.repository, input.headSha)
   const place = commitRef ? ` in ${commitRef}` : ''
@@ -1473,10 +1605,12 @@ export function canonicalReview(input: CanonicalReviewInput) {
 
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
-    ...(previousLines.length > 0 ? [...previousLines, ''] : []),
+    ...previousLines,
+    ...(input.suggestUpdate ? [UPDATE_HINT, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
     ...(input.notRead ? [input.notRead, ''] : []),
+    ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(verdict), ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1522,7 +1656,12 @@ export function canonicalReview(input: CanonicalReviewInput) {
     input.showControls === true,
   )
 
-  return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
+  return { header: markers.join('\n'), body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
+}
+
+/** The id that a problem keeps. Two problems can share a title, so its fingerprint alone is not enough. */
+export function problemId(finding: Pick<ReviewFindingProposal, 'id' | 'path' | 'summary'>): string {
+  return finding.id ?? findingFingerprint(finding)
 }
 
 /** Keeps the earlier blocker, unless this review blocks by itself. */
@@ -1530,11 +1669,28 @@ function unclearedReview(partial: PartialReview | undefined, result: ReviewResul
   return partial?.previousReview && !blocksMerge({ result, problems: [] }) ? { previous: partial.previousReview } : {}
 }
 
-function storedProblem(finding: ReviewFindingProposal): StoredProblem {
+/** Shown once, however many problems there are. */
+export const MIXED_UP_LINE = 'This may be one problem that moved, or two. Both stay open until both are fixed.'
+
+/** One line for each problem of an earlier review, and what nobody can check any more. */
+function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<LegacyReviewInput, 'closedProblems' | 'headSha' | 'lostBlockers'>, stored: readonly StoredProblem[] = closedProblems): string[] {
+  // A problem that was fixed on an earlier commit has had its line already.
+  const shown = closedProblems.filter(problem => problem.state !== 'fixed' || problem.commit === headSha)
+  const lines = shown.slice(0, MAX_CLOSED_LINES).map(problem => `- ${CLOSED_LABELS[problem.state]} · ${cleanFindingSummary(problem.summary)}`)
+  if (shown.length > MAX_CLOSED_LINES)
+    lines.push(`- ${shown.length - MAX_CLOSED_LINES} more from earlier reviews`)
+  return [
+    ...(lines.length > 0 ? [...lines, ''] : []),
+    ...(stored.some(problem => problem.unsure) ? [MIXED_UP_LINE, ''] : []),
+    ...(lostBlockers ? [describeLostBlockers(lostBlockers), ''] : []),
+  ]
+}
+
+export function storedProblem(finding: IdentifiedFinding): StoredProblem {
   const why = cleanLine(finding.proof)
   const fix = finding.fix ? cleanFindingAction(finding.fix) : ''
   return {
-    id: findingFingerprint(finding),
+    id: problemId(finding),
     severity: finding.severity,
     confidence: sanitizeConfidence(finding.confidence),
     summary: cleanFindingSummary(finding.summary),
@@ -1544,7 +1700,27 @@ function storedProblem(finding: ReviewFindingProposal): StoredProblem {
     ...(why ? { why } : {}),
     ...(fix ? { fix } : {}),
     state: 'open',
+    exact: true,
+    ...(finding.unsure ? { unsure: true } : {}),
+    ...(finding.threads?.length ? { threads: finding.threads } : {}),
   }
+}
+
+/** The hidden lines for a review that is one text, from a release that sent no list of findings. */
+export function legacyReviewHeader(input: LegacyReviewInput): string {
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const result = input.event === 'REQUEST_CHANGES'
+    ? 'blocked'
+    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
+
+  return [
+    formatOverviewMarker(input.prNumber),
+    ...reviewedCommitMarkers(input),
+    ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}), ...unclearedReview(input.partial, result) }),
+  ].join('\n')
 }
 
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
@@ -1566,17 +1742,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
       : input.event === 'APPROVE'
         ? statusLine('ready', 'Ready', commitRef || undefined)
         : statusLine('work', 'Review', commitRef || undefined)
-  const result = input.event === 'REQUEST_CHANGES'
-    ? 'blocked'
-    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
-
-  const markers: string[] = [
-    formatOverviewMarker(input.prNumber),
-    ...reviewedCommitMarkers(input),
-    ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
-    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [], ...unclearedReview(input.partial, result) }),
-  ]
+  const markers = [legacyReviewHeader(input)]
 
   const footer = formatSummaryFooter(input)
 
@@ -1587,8 +1753,8 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : [])]
-  const headerLines = [...markers, status, '', ...partialLines]
+  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : []), ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(input.event === 'REQUEST_CHANGES' ? 'blocked' : 'review'), ''] : [])]
+  const headerLines = [...markers, status, '', ...earlierLines(input), ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0
     ? [
@@ -1619,10 +1785,10 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
 
 /** Renders one inline review thread card beside the code. */
 export function renderInlineFindingComment(
-  finding: ReviewFindingProposal,
+  finding: IdentifiedFinding,
   options: InlineFindingRenderOptions = {},
 ): string {
-  const fingerprint = findingFingerprint(finding)
+  const fingerprint = problemId(finding)
   const summary = cleanFindingSummary(finding.summary)
   const blocking = isBlockingFinding(finding)
   const detail = `${formatFindingBadge(finding)} · ${blocking ? 'blocks merge' : 'does not block merge'}`
@@ -1690,7 +1856,7 @@ export function renderResolvedThreadBody(existingBody: string, commitSha: string
   let idx = 0
   const stored = readProblemMarker(existingBody)
   while (idx < rawLines.length && LEADING_PULLD_MARKER_REGEX.test(rawLines[idx]!.trim())) {
-    leadingMarkers.push(stored && rawLines[idx]!.includes('pulld:problem:') ? formatProblemMarker({ ...stored, state: 'fixed' }) : rawLines[idx]!)
+    leadingMarkers.push(stored && rawLines[idx]!.includes('pulld:problem:') ? formatProblemMarker({ ...stored, state: 'fixed', commit: commitSha }) : rawLines[idx]!)
     idx++
   }
 

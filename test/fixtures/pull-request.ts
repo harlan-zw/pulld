@@ -1,6 +1,7 @@
 import type { ActionRunResult, ActionWebSocket } from '../../src/action.ts'
 import type { JobEventPayload, ReviewFindingProposal, SafeOutputProposal } from '../../src/protocol.ts'
 import type { JsonObject } from '../../src/types.ts'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,10 +25,11 @@ export function finding(summary: string): ReviewFindingProposal {
 }
 
 /** What an agent sends when it finishes a review. `unread` says which part of its answer could not be read. */
-export function reviewed(findings: ReviewFindingProposal[], { unread, veto }: { unread?: string, veto?: boolean } = {}): JobEventPayload[] {
+export function reviewed(findings: ReviewFindingProposal[], { unread, veto, autoMerge }: { unread?: string, veto?: boolean, autoMerge?: boolean } = {}): JobEventPayload[] {
   const review: PostReview = { type: 'post_review', prNumber: 7, event: veto ? 'REQUEST_CHANGES' : 'COMMENT', body: '', comments: [], findings }
   return [
     { type: 'job.proposal', round: 1, proposal: unread ? markPartialReview(review, unread) : review },
+    ...(autoMerge ? [{ type: 'job.proposal', round: 1, proposal: { type: 'enable_auto_merge', prNumber: 7 } } as const] : []),
     { type: 'job.completed', status: 'succeeded' },
   ]
 }
@@ -45,10 +47,14 @@ export interface Scenario {
   /** The comments of the pull request cannot be read. */
   commentsFail?: boolean
   label?: string
+  /** Gives the agent a file with this diff, as a real run does, and a passed CI. Without it, the diff is small and part of the job. */
+  diff?: string
+  /** The agent also asks for auto-merge, and the policy and the label allow it. */
+  wantsAutoMerge?: boolean
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, wantsAutoMerge }: Scenario) {
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
     comment: earlier
@@ -62,7 +68,8 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         }))
       : '',
     check: undefined as string | undefined,
-    labels: new Set(earlier?.blocks ? ['pulld:blocked'] : label ? [label] : []),
+    checkText: '',
+    labels: new Set([...(earlier?.blocks ? ['pulld:blocked'] : label ? [label] : []), ...(wantsAutoMerge ? ['pulld:auto-merge'] : [])]),
     autoMerge: autoMergeBy !== undefined,
   }
   let jobId = ''
@@ -78,9 +85,14 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     labels: [...seen.labels].map(name => ({ name })),
     head: { sha: HEAD, ref: 'change', repo: { full_name: 'acme/app' } },
     base: { sha: baseSha, ref: 'main', repo: { full_name: 'acme/app' } },
+    ...(largeDiff === undefined ? {} : { merge_commit_sha: 'c'.repeat(40) }),
     auto_merge: seen.autoMerge && autoMergeBy ? { enabled_by: autoMergeBy } : null,
   })
   const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-review-'))
+  if (largeDiff !== undefined) {
+    execFileSync('git', ['init', '--quiet', '-b', 'main'], { cwd: workspaceDir })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'base'], { cwd: workspaceDir })
+  }
   const result = await runAction({
     relayUrl: 'https://relay.example.com',
     repository: 'acme/app',
@@ -92,7 +104,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       ? { eventName: 'check_run', eventPayload: { action: 'rerequested', check_run: { name: 'pulld / review', head_sha: HEAD, pull_requests: [pull()] }, repository } }
       : { eventName: 'pull_request', eventPayload: { action: 'synchronize', number: 7, pull_request: pull(), repository } }),
     relayToken: 'static-client-token',
-    skipSnapshot: true,
+    skipSnapshot: largeDiff === undefined,
     reportReview: true,
     onLog: () => {},
     ...(botName ? { identity: { actorLogin: botName } } : {}),
@@ -107,7 +119,9 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       const method = init?.method ?? 'GET'
       const diff = diffResponse(String(input), init, 'src/a.ts')
       if (diff)
-        return diff
+        return largeDiff === undefined ? diff : new Response(largeDiff)
+      if (path.startsWith('/v1/snapshots/'))
+        return Response.json({}, { status: 201 })
       const body = init?.body ? JSON.parse(String(init.body)) : {}
       if (path === '/v1/jobs') {
         jobId = body.id
@@ -116,7 +130,12 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         return Response.json({ id: jobId, connectedWorkers: 1 }, { status: 201 })
       }
       if (path === '/graphql') {
-        seen.autoMerge = false
+        if (body.query.includes('enablePullRequestAutoMerge')) {
+          seen.autoMerge = true
+          return Response.json({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_7', autoMergeRequest: { enabledAt: '2026-12-24T00:00:00Z' } } } } })
+        }
+        if (body.query.includes('disablePullRequestAutoMerge'))
+          seen.autoMerge = false
         return Response.json({ data: { disablePullRequestAutoMerge: { pullRequest: { autoMergeRequest: null } } } })
       }
       if (path === '/contents/.pulld.yaml') {
@@ -126,6 +145,14 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       }
       if (path.startsWith('/contents/'))
         return Response.json({}, { status: 404 })
+      if (largeDiff !== undefined && path === '/pulls/7/files')
+        return Response.json([...largeDiff.matchAll(/^diff --git a\/(\S+)/gm)].map(([, filename]) => ({ filename, status: 'modified', additions: 1, deletions: 1 })))
+      if (largeDiff !== undefined && path === '/branches/main')
+        return Response.json({ protected: false })
+      if (largeDiff !== undefined && /^\/commits\/\w+\/status$/.test(path))
+        return Response.json({ state: 'success', statuses: [], total_count: 0 })
+      if (largeDiff !== undefined && /^\/commits\/\w+\/check-runs$/.test(path))
+        return Response.json({ total_count: 1, check_runs: [{ id: 8, name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368, slug: 'github-actions' } }] })
       if (path === '/pulls/7')
         return Response.json(pull())
       if (path === '/pulls/7/files')
@@ -144,9 +171,10 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         seen.labels.delete(decodeURIComponent(path.split('/').at(-1)!))
       if (path.startsWith('/check-runs')) {
         seen.check = body.conclusion ?? seen.check
+        seen.checkText = [body.output?.title, body.output?.summary].filter(Boolean).join('\n')
         return Response.json({ id: 5 }, { status: 201 })
       }
-      return Response.json(/\/(?:comments|reviews)$/.test(path) ? [] : {})
+      return Response.json(/\/(?:comments|reviews)$/.test(path) || (largeDiff !== undefined && path.startsWith('/rules/')) ? [] : {})
     },
     createWebSocket: () => {
       const listeners = new Map<string, (event: unknown) => void>()
