@@ -2,7 +2,7 @@
 
 Put Pulldemon on a small server or a spare computer, and get reviews while your laptop sleeps.
 
-You need about 15 minutes, a machine with Ubuntu 24.04, and your own Claude plan.
+You need about 15 minutes, a machine with Ubuntu 24.04 or 26.04, and your own Claude plan.
 
 **The machine will hold your GitHub login and your Claude login.** Use one that only you can open. Do not share the user account.
 
@@ -27,7 +27,7 @@ sudo apt install --yes nodejs
 curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Then [let Bubblewrap run](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
+On Ubuntu 24.04, also [let Bubblewrap run](limits-and-failures.md#ubuntu-2404-blocks-the-sandbox). Ubuntu 26.04 does not need this step.
 
 Open a new session, so that your terminal finds `claude`. Then install Pulldemon.
 
