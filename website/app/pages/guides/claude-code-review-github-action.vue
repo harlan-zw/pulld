@@ -40,7 +40,7 @@ const SYMPTOMS = [
         </h2>
         <p>The line <code>prompt</code> decides this. It needs <code class="whitespace-nowrap">--comment</code>.</p>
         <p>
-          We looked at 126 public files that run Claude on pull requests. 32 use Anthropic’s review plugin, and 16 of those do not have it. Files that Claude Code made <a :href="SOURCES.quickSetup">before version 2.1.229</a> do not have it. Each push can then cost a full review that nobody sees.
+          We looked at 126 public files that run Claude on pull requests. 32 use Anthropic’s review plugin, and <code class="whitespace-nowrap">--comment</code> is missing in 16 of those. Claude Code <a :href="SOURCES.quickSetup">did not write it before version 2.1.229</a>. Each push can then cost a full review that nobody sees.
         </p>
         <p>Put these two lines in place of yours. The second one <a :href="SOURCES.lineComments">lets Claude comment on lines</a>.</p>
         <CopyBlock :code="LINES.plugin" label="With Anthropic’s review plugin" />
