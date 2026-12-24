@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
 import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
-import { readReviewAnswer } from '../review-answer.ts'
+import { markLostText, readReviewAnswer } from '../review-answer.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
@@ -80,7 +80,14 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   const reason = reviewConflict(text, proposals, prNumber, allowPartialReview)
   if (reason || !review)
     return { _tag: 'Rejected', reason: reason ?? 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
-  return { _tag: 'Complete', review, proposals }
+  const complete = allowPartialReview ? keepLostText(proposals, text, allowed) : proposals
+  return { _tag: 'Complete', review: complete.find(p => p.type === 'post_review') ?? review, proposals: complete }
+}
+
+/** Adds the text that would disappear beside the review to the review itself. Every round of a job needs this. */
+export function keepLostText(proposals: SafeOutputProposal[], text: string, allowed: readonly SafeOutputType[]): SafeOutputProposal[] {
+  const answer = readReviewAnswer(text, false, true)
+  return answer ? proposals.map(proposal => proposal.type === 'post_review' ? markLostText(proposal, answer, allowed) : proposal) : proposals
 }
 
 /** A patch verification round can omit the verdict. Any supplied verdict must be unambiguous. */

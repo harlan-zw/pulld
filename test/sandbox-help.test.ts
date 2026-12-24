@@ -39,6 +39,14 @@ function explain({ programs = { 'bwrap': '/usr/bin/bwrap', 'apt-get': '/usr/bin/
 
 const RESTRICTED = { 'kernel/apparmor_restrict_unprivileged_userns': '1' }
 
+it('says what it means on a Mac when the command finds no fault', () => {
+  // The command allows everything, so it can succeed while our own rules do not.
+  expect(explainMissingSandbox('darwin', undefined)).toMatchObject({
+    command: expect.stringContaining('(allow default)'),
+    note: expect.stringMatching(/^If that command prints nothing, the fault is in our rules\. Please tell us: https:/),
+  })
+})
+
 describe('ubuntu blocks Bubblewrap', () => {
   const blocked: Machine = { settings: RESTRICTED, says: { '/usr/bin/bwrap': BLOCKED_BY_APPARMOR } }
 
