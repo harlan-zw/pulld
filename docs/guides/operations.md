@@ -69,13 +69,14 @@ A run has one ending. The comment, the check, the label, auto-merge, the job and
 
 | What happened | Check `pulld / review` | Job with a GitHub App | Job without one |
 | --- | --- | --- | --- |
-| No daemon is free or online, reviews are paused, or somebody cancelled the run | grey | passes | **fails** |
-| A confirmed [plan limit](#when-the-plan-limit-is-reached) | grey | passes | passes, with a warning |
+| No daemon is free or online, or somebody cancelled the run | grey | passes | **fails** |
+| A confirmed [plan limit](#when-the-plan-limit-is-reached), a pause or a daily budget that is used up | grey | passes | passes, with a warning |
 | The author asked for no review, or only documentation changed | grey | passes | passes |
 | The pull request is closed, or it has a newer commit | grey | passes | passes |
 | The review failed or could not start | red or grey | **fails** | **fails** |
 
 GitHub Actions has no grey result for a job. Without a GitHub App there is no check of ours, so only a failed job can say that a review is still due.
+A limit, a pause and a budget are choices of the owner, so they fail nothing. The comment says that nobody reviewed the commit.
 To start the review again, use **Re-run failed jobs** in GitHub.
 
 While an earlier review holds a problem that nobody fixed or closed, every ending in this table is red and keeps the label `pulld:blocked`.

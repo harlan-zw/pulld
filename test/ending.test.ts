@@ -68,9 +68,14 @@ describe('the rules of every ending', () => {
   })
 
   it('never leaves a green job as the only sign when a review is still due', () => {
-    // A plan limit, a closed pull request and a job without a review owe nobody anything, so they may not block a merge.
-    const owes = stops.filter(({ why }) => !['limit', 'waits for limit', 'not needed', 'no answer'].includes(why)).map(stop => ({ reviewer: 'gave no answer' as const, stop }))
+    // The owner chose a plan, a budget and a pause. A closed pull request and a job without a review owe nobody anything.
+    const owes = stops.filter(({ why }) => !['limit', 'waits for limit', 'paused', 'spent', 'not needed', 'no answer'].includes(why)).map(stop => ({ reviewer: 'gave no answer' as const, stop }))
     expect(each(owes, (ending, _facts, pull) => ending.job === 'red' || (pull.hasCheck && ending.check === 'grey'))).toEqual([])
+  })
+
+  it.each(['paused', 'spent'] as const)('fails no job for a choice of the owner: %s', (why) => {
+    const calm: PullRequestFacts = { openBlocker: false, hasCheck: false, autoMerge: 'nobody' }
+    expect(endReview({ reviewer: 'gave no answer', stop: { why } }, calm)).toMatchObject({ is: 'not reviewed', check: 'grey', job: 'green', mayMerge: false })
   })
 
   it('keeps an open blocker red and labelled until a complete review or a person clears it', () => {

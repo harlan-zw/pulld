@@ -102,8 +102,11 @@ export type ReviewEnding
 
 export type EndedAs<Name extends ReviewEnding['is']> = Extract<ReviewEnding, { is: Name }>
 
-/** The pull request still needs a review after these, so something on GitHub must say that. */
-const OWES_REVIEW: ReadonlySet<Stop['why']> = new Set(['busy', 'offline', 'paused', 'spent', 'put off', 'unread', 'cancelled'])
+/**
+ * The pull request still needs a review after these, and nobody chose that, so something on GitHub must say it.
+ * A pause and a daily budget are the choice of the owner. As with a plan limit, only the comment and a warning say it.
+ */
+const OWES_REVIEW: ReadonlySet<Stop['why']> = new Set(['busy', 'offline', 'put off', 'unread', 'cancelled'])
 
 function isBlocking(verdict: ReviewVerdict | undefined): boolean {
   return verdict === 'blocked' || verdict === 'dismiss'
