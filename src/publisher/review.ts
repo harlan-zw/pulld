@@ -195,8 +195,6 @@ export async function publishPostReview(
       },
     },
   )
-  if (overviewSearch._tag === 'Err')
-    return overviewSearch
 
   const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
   const { problems: before, threads: ownThreads, lostBlockers } = recallProblems({
@@ -321,6 +319,9 @@ export async function publishPostReview(
     ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
   })
   const { body: overviewBody, title } = renderReviewComment(commentOptions, report, header)
+  // The caller can still show the review somewhere else.
+  if (overviewSearch._tag === 'Err')
+    return err({ ...overviewSearch.error, review: { body: overviewBody } })
 
   let overviewId = 0
   let overviewUrl: string | undefined
@@ -332,7 +333,7 @@ export async function publishPostReview(
       signal,
     })
     if (updated._tag === 'Err')
-      return updated
+      return err({ ...updated.error, review: { body: overviewBody } })
     const obj = githubObject(updated.value.data)
     overviewId = existingOverview.id
     overviewUrl = typeof obj?.html_url === 'string'
@@ -349,11 +350,21 @@ export async function publishPostReview(
       signal,
     })
     if (created._tag === 'Err')
-      return created
+      return err({ ...created.error, review: { body: overviewBody } })
     const obj = githubObject(created.value.data)
     overviewId = githubId(obj?.id) ? obj.id : 0
     overviewUrl = typeof obj?.html_url === 'string' ? obj.html_url : undefined
   }
+  const output = {
+    type: 'post_review' as const,
+    id: overviewId,
+    title,
+    ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : openBlockers > 0 ? { verdict: 'blocked' as const, blockingCount: openBlockers } : {}),
+    ...(uncheckedBlocker ? { uncheckedBlocker: true as const } : {}),
+    ...(overviewUrl ? { url: overviewUrl } : {}),
+    updated: overviewUpdated,
+  }
+  const failBesideComment = (error: TaskFailure) => err({ ...error, review: { body: overviewBody, output } })
 
   const resolvedRootCommentIds = new Set<number>()
   const resolvedIds = new Set<string>()
@@ -478,7 +489,7 @@ export async function publishPostReview(
       },
     )
     if (commentsPageRes._tag === 'Err')
-      return commentsPageRes
+      return failBesideComment(commentsPageRes.error)
 
     const toPost: Array<Omit<CandidateInlineComment, 'fingerprint'>> = []
     for (const { fingerprint, ...comment } of candidates) {
@@ -527,13 +538,13 @@ export async function publishPostReview(
                 reviewId = obj.id
             }
             else if (!singleRes.error.message.includes('HTTP 422')) {
-              return singleRes
+              return failBesideComment(singleRes.error)
             }
           }
         }
       }
       else {
-        return reviewRes
+        return failBesideComment(reviewRes.error)
       }
     }
   }
@@ -580,21 +591,15 @@ export async function publishPostReview(
       signal,
     })
     if (approveRes._tag === 'Err')
-      return approveRes
+      return failBesideComment(approveRes.error)
     const obj = githubObject(approveRes.value.data)
     if (githubId(obj?.id))
       reviewId = obj.id
   }
 
   return ok({
-    type: 'post_review',
-    id: overviewId,
-    title,
-    ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : openBlockers > 0 ? { verdict: 'blocked' as const, blockingCount: openBlockers } : {}),
-    ...(uncheckedBlocker ? { uncheckedBlocker: true } : {}),
-    ...(overviewUrl ? { url: overviewUrl } : {}),
+    ...output,
     ...(reviewId !== undefined ? { reviewId } : {}),
-    updated: overviewUpdated,
     ...(resolvedThreads > 0 ? { resolvedThreads } : {}),
   })
 }
