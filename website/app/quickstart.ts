@@ -21,7 +21,7 @@ export const automaticReviewSteps = [
   {
     title: 'Start the review service',
     command: 'npm install --global pulldemon\npulldemon init --mode review-only\npulldemon service install',
-    detail: 'Install Pulldemon first, so that the service has a fixed copy. For a fresh profile, add your provider variables to ~/.config/pulld/daemon.env before installing the service. On Ubuntu 24.04 and 26.04, the last command says Installed, but the service stays down for now. Use the example unit in docs/guides/sandbox.md there.',
+    detail: 'Install Pulldemon first, so that the service has a fixed copy. For a fresh profile, add your provider variables to ~/.config/pulld/daemon.env before installing the service.',
   },
   {
     title: 'Preview the repository changes',

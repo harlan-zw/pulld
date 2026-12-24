@@ -58,8 +58,6 @@ Optional flags:
 Then initialize your profile, install the service or start the daemon, and run health checks.
 Install Pulldemon first, so that the service has a fixed copy.
 
-**On Ubuntu 24.04 and 26.04, `pulldemon service install` does not start the service yet.** It says "Installed", but the service stays down. Use the [example unit in the sandbox guide](sandbox.md#option-1-linux-bubblewrap-bwrap-systemd-user-service) there. Reviews from your terminal work.
-
 ```bash
 npm install --global pulldemon
 pulldemon init --relay https://pulld-relay.<your-subdomain>.workers.dev
