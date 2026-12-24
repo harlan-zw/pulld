@@ -94,7 +94,7 @@ const SEVERITIES: ReadonlySet<unknown> = new Set(['critical', 'high', 'medium', 
 const STATES: ReadonlySet<unknown> = new Set(['open', 'fixed', 'not raised', 'not checked'])
 const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensitive'])
 /** Room for the marker beside the visible text, in encoded characters. */
-const MAX_MARKER_CHARS = 16_000
+export const MAX_MARKER_CHARS = 16_000
 
 export function isFinished(review: ReviewResult): boolean {
   return FINISHED.has(review.result)

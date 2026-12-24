@@ -172,6 +172,16 @@ describe.each(ROUTES)('a reply to a finding (%s)', (route) => {
     })
   })
 
+  it('does not close what a review found fixed, and opens it again when a person says so', async () => {
+    const { github, thread } = await start(route)
+    github.push(renamed)
+    await github.reply(thread, 'Fixed', { decision: 'claims fixed', check: gone })
+    await github.review(job => ({ findings: [], priorChecks: ((job.metadata?.prContext as { priorFindings?: { fingerprint: string }[] }).priorFindings ?? []).map(({ fingerprint: id }) => ({ id, answer: 'gone' as const })) }))
+    expect((await github.reply(thread, 'It was on purpose.', { decision: 'on purpose', body: 'I see.' })).text).toBe('I see. The last review found this fixed.')
+    expect((await github.reply(thread, 'It is not fixed.', { decision: 'open again' })).text).toBe('Okay, this is open again. The next review counts it.')
+    expect(github.state.resolved.size).toBe(0)
+  })
+
   describe('taking it back', () => {
     it('opens it again for "I was wrong, this must be fixed"', async () => {
       const { github, thread } = await start(route)

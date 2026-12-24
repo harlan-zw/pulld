@@ -8,7 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { startControlServer } from '../src/control.ts'
 import { generateE2eeKeyPair, loadOrCreateE2eeKeyPair } from '../src/crypto.ts'
 import { createControlSocketUiBackend, escapeHtml, parseAllowedUiOrigins, sanitizeLocalUiStatus, startLocalUiServer } from '../src/local-ui.ts'
-import { ok } from '../src/types.ts'
+import { buildReport, buildRepositoryReport } from '../src/reports/report.ts'
+import { err, ok } from '../src/types.ts'
 
 const activeServers: LocalUiServerHandle[] = []
 const closeHooks: Array<() => Promise<void>> = []
@@ -387,5 +388,91 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
       body: '{"lane":"all"}',
     })
     expect(badOrigin.status).toBe(403)
+  })
+})
+
+describe('the reports in the local page', () => {
+  const TRUST = { repository: 'acme/app' }
+  const pull = { number: 7, title: '<img src=x onerror=alert(1)>', body: '', state: 'open', draft: false, headSha: 'c'.repeat(40), mergeCommitSha: '', createdAt: '2026-12-20T10:00:00Z', updatedAt: '2026-12-24T10:00:00Z', comments: [] } as const
+  const list = buildRepositoryReport({ repository: 'acme/app', pulls: [pull], complete: true, since: '2026-11-25T12:00:00Z', readAt: '2026-12-25T12:00:00Z' }, TRUST)
+
+  async function start(changes: Partial<Parameters<typeof startLocalUiServer>[0]> = {}) {
+    const asked: unknown[] = []
+    const started = await startLocalUiServer({
+      port: 0,
+      getStatus: () => ({ online: false }),
+      pause: () => ok({ online: false }),
+      resume: () => ok({ online: false }),
+      reports: {
+        readRepository: async (options) => {
+          asked.push(options)
+          return ok(list)
+        },
+        readReport: async (number) => {
+          asked.push(number)
+          return number === 7 ? ok({ ...buildReport(pull, TRUST), checks: { text: 'The checks passed.', failed: [] } }) : err({ _tag: 'Permanent', message: 'GitHub did not find it.' })
+        },
+      },
+      ...changes,
+    })
+    if (started._tag === 'Err')
+      throw new Error(started.error.message)
+    activeServers.push(started.value)
+    const { port, token } = started.value
+    const get = (path: string, headers: Record<string, string> = { authorization: `Bearer ${token}` }, method = 'GET') => reqLoopback({ port, path, method, headers })
+    return { asked, get, port, token }
+  }
+
+  it('gives the list and one report without the background service', async () => {
+    const { asked, get } = await start()
+    expect(JSON.parse((await get('/api/reports')).body)).toMatchObject({ repository: 'acme/app', withoutReview: 1 })
+    expect(JSON.parse((await get('/api/reports?fresh=1')).body)).toMatchObject({ repository: 'acme/app' })
+    expect(JSON.parse((await get('/api/reports/7')).body)).toMatchObject({ number: 7, checks: { text: 'The checks passed.' } })
+    expect(asked).toEqual([{ fresh: false }, { fresh: true }, 7])
+  })
+
+  it('keeps every protection of the other endpoints, and only reads', async () => {
+    const { asked, get, port, token } = await start()
+    for (const path of ['/api/reports', '/api/reports/7']) {
+      const authorization = `Bearer ${token}`
+      expect((await get(path, {})).status).toBe(401)
+      expect((await get(path, { authorization: 'Bearer wrong' })).status).toBe(401)
+      expect((await get(`${path}?token=${token}`, {})).status).toBe(401)
+      expect((await get(path, { authorization, host: 'evil.example' })).status).toBe(403)
+      expect((await get(path, { authorization, origin: 'https://evil.example' })).status).toBe(403)
+      for (const method of ['POST', 'PUT', 'DELETE'])
+        expect((await get(path, { authorization, origin: `http://127.0.0.1:${port}` }, method)).status).toBe(405)
+      const { headers } = await get(path)
+      expect(headers).toMatchObject({ 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-type': 'application/json; charset=utf-8' })
+    }
+    expect(asked).toHaveLength(2)
+  })
+
+  it('takes only a pull request number', async () => {
+    const { asked, get } = await start()
+    for (const path of ['/api/reports/', '/api/reports/0', '/api/reports/7/files', '/api/reports/..%2Fuser', '/api/reports/-1', '/api/reports/99999999999'])
+      expect((await get(path)).status).toBe(404)
+    expect(asked).toEqual([])
+  })
+
+  it('passes on the reason when GitHub gives nothing', async () => {
+    const { get } = await start({ reports: { readRepository: async () => err({ _tag: 'Configuration', message: 'This folder has no GitHub repository.' }), readReport: async () => Promise.reject(new Error('boom')) } })
+    expect(await get('/api/reports')).toMatchObject({ status: 400, body: JSON.stringify({ error: 'This folder has no GitHub repository.' }) })
+    expect(await get('/api/reports/7')).toMatchObject({ status: 503, body: JSON.stringify({ error: 'boom' }) })
+  })
+
+  it('shows only the service to a host that gives no reports', async () => {
+    const { get } = await start({ reports: undefined as never })
+    expect((await get('/api/reports')).status).toBe(404)
+    expect((await get('/')).body).not.toContain('<nav')
+  })
+
+  it('opens on the reports, and keeps the service in its own view', async () => {
+    const { body } = await (await start()).get('/', {})
+    expect(body).toMatch(/<nav[^>]*>.*Pull requests.*Stats.*Service.*<\/nav>/)
+    expect(body).toMatch(/<section[^>]*id="view-service"[^>]*hidden/)
+    // The page builds every text from GitHub with textContent.
+    expect(body).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(/)
+    expect(body).not.toContain('https://')
   })
 })

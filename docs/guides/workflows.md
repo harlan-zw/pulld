@@ -168,6 +168,27 @@ Supported `.pulld.yaml` fields:
 
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
 
+### Mark costly files
+
+Setup looks for files that are costly to get wrong and that Pulldemon does not mark already.
+It reads only the names of the files that Git tracks. It looks for login and secrets, payment, release scripts and database changes.
+
+```bash
+npx pulldemon onboard owner/repo --relay-url <url> --dir .
+```
+
+- **In a terminal**, it shows the files and asks once. After a yes, it writes them to `mergeRisk.sensitivePaths` in a new `.pulld.yaml`.
+- **Without a terminal, in CI or with `--dry-run`**, it never waits. It shows the files and marks nothing. For a yes without a question, add `--mark-sensitive`.
+- **If you have a `.pulld.yaml`**, it leaves the file alone and prints the paths for you to add. Only `--force` replaces the file, with all settings in it.
+
+If a change touches a marked file, Pulldemon never says Ready and never turns on auto-merge.
+Auto-merge that is on already stays on.
+With `frugal` and `rapid`, a marked file also gets the `flagship` model. With the `security` reviewer, it also gets the security review.
+
+Review-only setup already never says Ready and never merges. There, a mark only names the file as a reason to look.
+
+A name does not show everything. Remove a path that is not costly, and add your own.
+
 ## Select a preset (`pulld/presets`)
 
 Use one of four built-in presets in `.pulld.yaml` or programmatically through `pulld/presets`:

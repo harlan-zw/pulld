@@ -109,7 +109,8 @@ async function settleReply(ctx: PublisherContext, { prNumber, body, decision, ch
   if (decision === 'claims fixed' && typeof proof !== 'object')
     return { text: proof ? NO_NEW_COMMIT : NOT_CONFIRMED }
   const fixed = typeof proof === 'object' ? { in: proof.commit, text: `Fixed as of ${commitLink(repository, proof.commit)}. See ${findingLocation(repository, proof.commit, thread.problem.path, proof.line)}.` } : undefined
-  if (!fixed && (!changesState(decision) || (decision === 'open again' && state === 'open')))
+  // Nobody needs to close what is fixed, or to open what is open.
+  if (!fixed && (!changesState(decision) || state === (decision === 'open again' ? 'open' : 'fixed')))
     return { text: `${text} ${describeState(state)}` }
   // Asked now, because rights change.
   const pushes = replyTo?.isTrusted && thread.reply.isPerson ? await canPush(thread.reply.login, { repoPath: ctx.repoPath, github: ctx.github }) : ok(false)
