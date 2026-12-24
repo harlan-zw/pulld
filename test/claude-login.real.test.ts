@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { checkClaudeAuthentication } from '../src/claude-readiness.ts'
 import { runDoctor, runLocalReview } from '../src/index.ts'
 import { startFakeAnthropic } from './fixtures/fake-anthropic.ts'
 
@@ -149,12 +150,20 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     // The settings of the person must not change this question.
     if (!isMac)
       await writeFile(join(env.HOME, '.claude/settings.json'), JSON.stringify({ env: { https_proxy: api.proxy, NO_PROXY: '' } }))
-    const doctor = await runDoctor({ env })
-    expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: true })
+    expect(await checkClaudeAuthentication({ env })).toMatchObject({ _tag: 'Ok' })
     // Claude Code can still be busy with the login after it answered.
     await new Promise(resolve => setTimeout(resolve, 2000))
     expect(api.renewed).toEqual([])
     expect(await readLogin()).toContain('FAKE-EXPIRED')
+  })
+
+  // On a Mac, doctor only asks. See the second try of a review there.
+  it.skipIf(isMac)('renews an expired login in doctor, so that a review right after it can start', async () => {
+    const { api, env, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 }, renewalMs: 3000 })
+    const doctor = await runDoctor({ env })
+    expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: true })
+    expect(api.renewed).toEqual(['EXPIRED'])
+    expect(await readLogin()).toContain('FAKE-RENEWED')
   })
 
   it('renews an expired login, and saves the new one for you', async () => {
