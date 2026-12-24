@@ -1,7 +1,8 @@
+import type { Buffer } from 'node:buffer'
+import type { NestedRepository } from '../git-folders.ts'
 import type { ManifestDependencySpecs, WorkspaceLockfileConfig } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result } from '../types.ts'
-import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
@@ -9,7 +10,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix as posixPath, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { isCleanupProblem, withKnownRepositories } from '../git-folders.ts'
 import { parseRepositoryName } from '../github-auth.ts'
+import { checkCommandPath, machineEnv, machineProgram } from '../machine-program.ts'
 import {
   checkManifestChange,
   discoverWorkspaceImporters,
@@ -28,6 +31,7 @@ import {
 } from '../manifest-guard.ts'
 import { probeBwrapAvailable } from '../process-runner.ts'
 import { isProtectedPath } from '../profile.ts'
+import { gitHubLogin, projectGitArgs } from '../project-git.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { resolvePatchBranchName } from '../publisher.ts'
 import { FORBIDDEN_HOST_SUFFIXES } from '../sandbox.ts'
@@ -153,6 +157,8 @@ export interface BuildVerifyInvocationOptions {
   env?: NodeJS.ProcessEnv
   /** Unshare the network namespace inside Bubblewrap (loopback stays available; defaults to true). */
   unshareNet?: boolean
+  /** Repositories inside the project, such as submodules. The command can read them, like the project's own one. */
+  nestedRepositories?: readonly NestedRepository[]
 }
 
 const SAFE_VERIFY_ENV_EXACT = new Set([
@@ -180,11 +186,23 @@ const SAFE_VERIFY_ENV_EXACT = new Set([
 
 const SAFE_VERIFY_ENV_PREFIXES = ['LC_', 'XDG_', 'COREPACK_']
 
+interface ProjectGitOptions {
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  maxBuffer?: number
+}
+
+function runProjectGit(args: readonly string[], options: ProjectGitOptions & { encoding: 'buffer' }): Promise<{ stdout: Buffer }>
+function runProjectGit(args: readonly string[], options: ProjectGitOptions): Promise<{ stdout: string }>
+function runProjectGit(args: readonly string[], options: ProjectGitOptions): Promise<{ stdout: string | Buffer }> {
+  return execFileAsync('git', projectGitArgs(args), { ...options, env: machineEnv(options.env ?? process.env, options.cwd) })
+}
+
 export async function runGitResetClean(workspaceDir: string): Promise<void> {
-  await execFileAsync('git', ['reset', '--hard', 'HEAD'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
+  await runProjectGit(['reset', '--hard', 'HEAD'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
     // Best-effort reset before/after verify round.
   })
-  await execFileAsync('git', ['clean', '-fd'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
+  await runProjectGit(['clean', '-fd'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
     // Best-effort clean before/after verify round.
   })
 }
@@ -235,7 +253,7 @@ export async function ensureVerifyDependencies(
   }
 
   const runExec = options.exec ?? ((file, args, execOpts) => execFileAsync(file, [...args], execOpts))
-  const sourceEnv = options.env ?? process.env
+  const sourceEnv = options.env ?? { ...process.env, PATH: checkCommandPath() }
   const env = buildVerifyEnv(sourceEnv, { isolated: true })
   const execOpts = {
     cwd: resolvedWorkspace,
@@ -244,11 +262,11 @@ export async function ensureVerifyDependencies(
     ...(options.signal ? { signal: options.signal } : {}),
   }
 
-  const runSandboxed = (shellCmd: string) => {
+  const runSandboxed = (shellCmd: string) => withKnownRepositories(resolvedWorkspace, async (nestedRepositories) => {
     // Clean-base dependency installation runs before any agent patch is applied and requires registry network access.
-    const invocation = buildVerifyInvocation(shellCmd, resolvedWorkspace, true, { env: sourceEnv, unshareNet: false })
+    const invocation = buildVerifyInvocation(shellCmd, resolvedWorkspace, true, { env: sourceEnv, unshareNet: false, nestedRepositories })
     return runExec(invocation.command, invocation.args, execOpts)
-  }
+  })
 
   if (hasPnpmLock) {
     options.log?.('[pulld] system: Installing verify dependencies lazily inside Bubblewrap with pnpm install --frozen-lockfile...')
@@ -1135,9 +1153,10 @@ export function buildVerifyInvocation(
       : ['--symlink', mount.target, mount.guest],
   )
   const gitMetadataPath = join(resolvedWorkspace, '.git')
-  const gitRoBind = existsSync(gitMetadataPath)
-    ? ['--ro-bind', gitMetadataPath, gitMetadataPath]
-    : []
+  const gitRoBind = [
+    ...(existsSync(gitMetadataPath) ? [gitMetadataPath] : []),
+    ...(options.nestedRepositories ?? []).map(({ path }) => path),
+  ].flatMap(path => ['--ro-bind', path, path])
   const unshareNetArgs = options.unshareNet !== false ? ['--unshare-net'] : []
   // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
   // namespace's /proc hides the parent node process's /proc/$PPID/environ.
@@ -1148,7 +1167,7 @@ export function buildVerifyInvocation(
   // Re-bind .git read-only after --bind workspaceDir so sandboxed install/test scripts
   // cannot tamper with .git/hooks or .git/config executed by host git commands.
   return {
-    command: 'bwrap',
+    command: machineProgram('bwrap', sourceEnv.PATH, resolvedWorkspace),
     args: [
       '--die-with-parent',
       '--unshare-pid',
@@ -1280,11 +1299,11 @@ export function resolvePatchVerifyChain(
 
 export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyExecutionResult> {
   const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
-  const originalHeadBranch = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+  const originalHeadBranch = await runProjectGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], {
     cwd: input.workspaceDir,
     maxBuffer: 1024 * 1024,
   }).then(({ stdout }) => stdout.trim(), () => '')
-  const originalHeadRef = originalHeadBranch || await execFileAsync('git', ['rev-parse', 'HEAD'], {
+  const originalHeadRef = originalHeadBranch || await runProjectGit(['rev-parse', 'HEAD'], {
     cwd: input.workspaceDir,
     maxBuffer: 1024 * 1024,
   }).then(({ stdout }) => stdout.trim(), () => '')
@@ -1301,7 +1320,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
       }
       if (input.pinnedBaseSha) {
-        const pinnedCheck = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${input.pinnedBaseSha}^{commit}`], {
+        const pinnedCheck = await runProjectGit(['rev-parse', '--verify', '--quiet', `${input.pinnedBaseSha}^{commit}`], {
           cwd: input.workspaceDir,
           maxBuffer: 1024 * 1024,
         }).then(({ stdout }) => ok(stdout.trim()), (error: unknown) => {
@@ -1343,26 +1362,19 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
               `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`,
             ]
           : ['fetch', '--no-tags', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`]
-        if (canonicalRepoUrl && input.gitAuthToken) {
-          const encoded = Buffer.from(`x-access-token:${input.gitAuthToken}`, 'utf8').toString('base64')
-          fetchEnv.GIT_CONFIG_COUNT = '1'
-          fetchEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`
-          fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
-        }
-        const fetched = await execFileAsync(
-          'git',
+        if (canonicalRepoUrl && serverOrigin && input.gitAuthToken)
+          Object.assign(fetchEnv, await gitHubLogin({ server: serverOrigin, token: input.gitAuthToken, address: canonicalRepoUrl, cwd: input.workspaceDir, env: machineEnv(fetchEnv, input.workspaceDir) }))
+        const fetched = await runProjectGit(
           fetchArgs,
           { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
         ).then(() => ok(`refs/remotes/origin/${input.baseRef}`), async (fetchError: unknown) => {
-          const remoteTrackingExists = await execFileAsync(
-            'git',
+          const remoteTrackingExists = await runProjectGit(
             ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${input.baseRef}`],
             { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
           ).then(() => true, () => false)
           if (remoteTrackingExists)
             return ok(`refs/remotes/origin/${input.baseRef}`)
-          const localExists = await execFileAsync(
-            'git',
+          const localExists = await runProjectGit(
             ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
             { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
           ).then(() => true, () => false)
@@ -1381,12 +1393,12 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
           }
         }
-        resolvedBaseSha = await execFileAsync('git', ['rev-parse', '--verify', `${fetched.value}^{commit}`], {
+        resolvedBaseSha = await runProjectGit(['rev-parse', '--verify', `${fetched.value}^{commit}`], {
           cwd: input.workspaceDir,
           maxBuffer: 1024 * 1024,
         }).then(({ stdout }) => stdout.trim() || undefined, () => undefined)
       }
-      const checkedOut = await execFileAsync('git', ['checkout', '--detach', resolvedBaseSha ?? `refs/remotes/origin/${input.baseRef}`], {
+      const checkedOut = await runProjectGit(['checkout', '--detach', resolvedBaseSha ?? `refs/remotes/origin/${input.baseRef}`], {
         cwd: input.workspaceDir,
         maxBuffer: 2 * 1024 * 1024,
       }).then(() => ok(undefined), (error: unknown) => {
@@ -1431,7 +1443,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
 
     const verifyIndexFile = join(tempDir, 'verify.index')
     const candidateIndexEnv: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: verifyIndexFile }
-    const seedIndex = await execFileAsync('git', ['read-tree', 'HEAD'], {
+    const seedIndex = await runProjectGit(['read-tree', 'HEAD'], {
       cwd: input.workspaceDir,
       env: candidateIndexEnv,
       maxBuffer: 2 * 1024 * 1024,
@@ -1451,7 +1463,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
     verifyIndexEnv = candidateIndexEnv
-    await execFileAsync('git', ['update-index', '-q', '--refresh'], {
+    await runProjectGit(['update-index', '-q', '--refresh'], {
       cwd: input.workspaceDir,
       env: verifyIndexEnv,
       maxBuffer: 2 * 1024 * 1024,
@@ -1464,7 +1476,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       const currentPatch = patchChain[step]!
       const patchPath = join(tempDir, `round-${input.round}-step-${step}.patch`)
       await writeFile(patchPath, currentPatch.diff, 'utf8')
-      const applied = await execFileAsync('git', ['apply', '--index', patchPath], {
+      const applied = await runProjectGit(['apply', '--index', patchPath], {
         cwd: input.workspaceDir,
         env: verifyIndexEnv,
         maxBuffer: 2 * 1024 * 1024,
@@ -1487,7 +1499,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const rawDiffRes = await execFileAsync('git', ['diff', '--cached', '--raw', '--no-renames', '-z'], {
+    const rawDiffRes = await runProjectGit(['diff', '--cached', '--raw', '--no-renames', '-z'], {
       cwd: input.workspaceDir,
       env: verifyIndexEnv,
       maxBuffer: 4 * 1024 * 1024,
@@ -1548,7 +1560,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       kind: 'ls-tree' | 'ls-files',
       env?: NodeJS.ProcessEnv,
     ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[], blobOids: Map<string, string> }, string>> => {
-      const listRes = await execFileAsync('git', listArgs, {
+      const listRes = await runProjectGit(listArgs, {
         cwd: input.workspaceDir,
         ...(env ? { env } : {}),
         maxBuffer: 16 * 1024 * 1024,
@@ -1585,7 +1597,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           continue
         if (!oid)
           return err(`missing object id for symlink ${entryPath}`)
-        const targetRes = await execFileAsync('git', ['cat-file', 'blob', oid], {
+        const targetRes = await runProjectGit(['cat-file', 'blob', oid], {
           cwd: input.workspaceDir,
           ...(env ? { env } : {}),
           encoding: 'buffer',
@@ -1721,7 +1733,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             return err(`missing git object id for ${resolvedRel}`)
           return ok<string | null>(null)
         }
-        return execFileAsync('git', ['cat-file', 'blob', oid], {
+        return runProjectGit(['cat-file', 'blob', oid], {
           cwd: input.workspaceDir,
           ...(opts.env ? { env: opts.env } : {}),
           encoding: 'buffer',
@@ -2015,15 +2027,19 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap, {
-      env: process.env,
-      unshareNet: input.allowNetwork !== true,
-    })
-    const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
-      cwd: input.workspaceDir,
-      env: buildVerifyEnv(process.env, { isolated: useBwrap }),
-      maxBuffer: 4 * 1024 * 1024,
-      ...(input.signal ? { signal: input.signal } : {}),
+    const checkEnv = { ...process.env, PATH: checkCommandPath() }
+    const verifyOutcome = await withKnownRepositories(resolve(input.workspaceDir), async (nestedRepositories) => {
+      const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap, {
+        env: checkEnv,
+        unshareNet: input.allowNetwork !== true,
+        nestedRepositories,
+      })
+      return execFileAsync(invocation.command, invocation.args, {
+        cwd: input.workspaceDir,
+        env: buildVerifyEnv(checkEnv, { isolated: useBwrap }),
+        maxBuffer: 4 * 1024 * 1024,
+        ...(input.signal ? { signal: input.signal } : {}),
+      })
     }).then(
       ({ stdout, stderr }) => ({
         passed: true,
@@ -2034,7 +2050,9 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         const stdout = typeof error === 'object' && error !== null && 'stdout' in error ? String(error.stdout) : ''
         const stderr = typeof error === 'object' && error !== null && 'stderr' in error ? String(error.stderr) : ''
         const fallback = error instanceof Error ? error.message : String(error)
-        const combined = `${stdout}${stderr}`.trim()
+        const combined = isCleanupProblem(error)
+          ? `Pulldemon could not clean up after the check command, so it does not publish this patch. Problem: ${error.message}`
+          : `${stdout}${stderr}`.trim()
         return {
           passed: false,
           output: combined.length > 0 ? combined : fallback,
@@ -2046,7 +2064,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
   }
   finally {
     if (verifyIndexEnv) {
-      await execFileAsync('git', ['reset', '--hard', 'HEAD'], {
+      await runProjectGit(['reset', '--hard', 'HEAD'], {
         cwd: input.workspaceDir,
         env: verifyIndexEnv,
         maxBuffer: 2 * 1024 * 1024,
@@ -2056,7 +2074,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
     await runGitResetClean(input.workspaceDir)
     if (switchedBaseRef && originalHeadRef) {
-      await execFileAsync('git', ['checkout', '--force', originalHeadRef], {
+      await runProjectGit(['checkout', '--force', originalHeadRef], {
         cwd: input.workspaceDir,
         maxBuffer: 1024 * 1024,
       }).catch(() => {

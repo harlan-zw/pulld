@@ -33,6 +33,8 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
+import { removeNestedRepositories } from './git-folders.ts'
+import { machineEnv, machineProgram } from './machine-program.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -875,7 +877,7 @@ export function buildBwrapCommand(
   bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
 
   return {
-    command: 'bwrap',
+    command: machineProgram('bwrap', env.PATH),
     args: bwrapArgs,
     env: nextEnv,
   }
@@ -1101,7 +1103,7 @@ export function buildSeatbeltCommand(
     ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
-    command: 'sandbox-exec',
+    command: machineProgram('sandbox-exec', env.PATH),
     args: ['-f', resolve(profilePath), command, ...args],
     env: nextEnv,
   }
@@ -1389,7 +1391,7 @@ export function buildDockerCommand(
   dockerArgs.push('-w', DOCKER_GUEST_WORKSPACE_DIR, '--entrypoint', translatedCommand, image, ...translatedArgs)
 
   return {
-    command: 'docker',
+    command: machineProgram('docker', env.PATH),
     args: dockerArgs,
     env: translatedEnv,
   }
@@ -1397,7 +1399,7 @@ export function buildDockerCommand(
 
 function buildIsolatedGitEnv(): Record<string, string> {
   const clean: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(machineEnv(process.env))) {
     if (value === undefined)
       continue
     if (
@@ -1458,6 +1460,7 @@ async function initSealedBaselineGit(
 
   // Keep workspaceDir completely free of .git so agents can never tamper with repository config.
   await rm(join(resolvedWorkspace, '.git'), { recursive: true, force: true })
+  await removeNestedRepositories(resolvedWorkspace)
   await rm(resolvedGitDir, { recursive: true, force: true })
   await mkdir(resolvedGitDir, { recursive: true, mode: 0o700 })
 
@@ -1542,6 +1545,17 @@ export async function captureWorkspaceDiff(
   if (!existsSync(resolvedGitDir) || !GIT_SHA40_RE.test(baseline.baseSha))
     return ok('')
 
+  // A repository inside the project is part of the project, so its files belong in the diff.
+  const plain = await removeNestedRepositories(resolvedWorkspace).then(
+    () => ok(undefined),
+    (error: unknown) => err<TaskFailure>({
+      _tag: 'Transient',
+      message: `Failed to read the workspace for diff capture: ${error instanceof Error ? error.message : String(error)}`,
+    }),
+  )
+  if (plain._tag === 'Err')
+    return plain
+
   // Copy the sealed baseline index to a fresh temporary index so diff capture is read-only
   // against the sealed gitDir and never reads agent-writable workspaceDir/.git/config.
   const baselineIndexPath = join(resolvedGitDir, 'index')
@@ -1603,6 +1617,7 @@ export async function captureWorkspaceDiff(
         'diff',
         '--no-ext-diff',
         '--no-textconv',
+        '--ignore-submodules=all',
         baseline.baseSha,
         '--',
         '.',

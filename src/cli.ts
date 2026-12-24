@@ -75,6 +75,7 @@ import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { createLocalReviewDrivers } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
+import { machinePath } from './machine-program.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
@@ -1236,6 +1237,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Start': {
+      // A job works in its own folder, so a relative folder on PATH would be a folder of the job.
+      // Every other folder stays: a job cannot write there, and many people keep their agents in ~/.local/bin.
+      if (env.PATH !== undefined)
+        env.PATH = machinePath(env.PATH)
       const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
       const profileRes = await loadDaemonProfile(profilePath)
       if (profileRes._tag === 'Err')

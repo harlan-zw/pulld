@@ -116,6 +116,7 @@ import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
+import { machineEnv, withMachinePrograms } from './machine-program.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -6238,6 +6239,14 @@ async function resolveTrustedModuleRef(
 export async function runActionFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<RunActionOptions> = {},
+): Promise<Result<ActionRunResult, TaskFailure>> {
+  const project = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
+  return withMachinePrograms(project, () => runActionWithEnv(machineEnv(env, project), overrides))
+}
+
+async function runActionWithEnv(
+  env: NodeJS.ProcessEnv,
+  overrides: Partial<RunActionOptions>,
 ): Promise<Result<ActionRunResult, TaskFailure>> {
   const log = overrides.onLog ?? ((line: string) => {
     process.stdout.write(`${line}\n`)
