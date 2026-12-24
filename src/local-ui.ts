@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { ReportsBackend } from './reports/github.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
@@ -7,6 +8,7 @@ import { join } from 'node:path'
 import { requestControl } from './control.ts'
 import { loadE2eeKeyPair, resolveDefaultE2eeKeyPath } from './crypto.ts'
 import { describeOwnCommands } from './installed-copy.ts'
+import { REPORTS_CSS, REPORTS_NAV, REPORTS_SCRIPT } from './reports/page.ts'
 import { resolveDefaultPulldBin } from './service.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -66,6 +68,8 @@ export interface StartLocalUiServerOptions {
   getStatus: () => Promise<LocalUiStatusSnapshot> | LocalUiStatusSnapshot
   pause: (lane: LocalUiLane) => Promise<Result<LocalUiStatusSnapshot, TaskFailure>> | Result<LocalUiStatusSnapshot, TaskFailure>
   resume: (lane: LocalUiLane) => Promise<Result<LocalUiStatusSnapshot, TaskFailure>> | Result<LocalUiStatusSnapshot, TaskFailure>
+  /** Reads the reviews of one repository from GitHub. Without it, the page has only the service view. */
+  reports?: ReportsBackend
   pollIntervalMs?: number
   eventTicketTtlMs?: number
 }
@@ -339,7 +343,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extra?: Re
   res.end(JSON.stringify(body))
 }
 
-function renderLocalUiHtml(nonce: string): string {
+const transientFailure = (e: unknown): Result<never, TaskFailure> => err({ _tag: 'Transient', message: e instanceof Error ? e.message : String(e) })
+const failureStatus = (error: TaskFailure): number => error._tag === 'Configuration' ? 400 : error._tag === 'Authorization' ? 403 : 503
+
+function renderLocalUiHtml(nonce: string, hasReports: boolean): string {
   const safeNonce = escapeHtml(nonce)
   const css = [
     ':root{color-scheme:dark;--bg:#07080a;--sf:#111111;--sf2:#17181c;--bd:#232323;--bd2:#34363d;--tx:#f2efe8;--mu:#9a9891;--ac:#f4c224;--ac-i:#111111;--ok:#5be4a8;--ok-bg:rgba(91,228,168,.13);--wn:#f4c224;--wn-bg:rgba(244,194,36,.15);--er:#f06250;--er-bg:rgba(224,53,32,.16);--fc:#f4c224;--sh:0 18px 48px rgba(0,0,0,.55);--mo:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sa:ui-sans-serif,system-ui,-apple-system,sans-serif}',
@@ -360,12 +367,13 @@ function renderLocalUiHtml(nonce: string): string {
     '.bk{position:fixed;inset:0;z-index:40;background:rgba(7,8,10,.62);opacity:0;pointer-events:none;transition:opacity .2s}.bk.open{opacity:1;pointer-events:auto}.dr{position:fixed;top:0;right:0;bottom:0;z-index:50;width:min(460px,100vw);background:var(--sf);border-left:1px solid var(--bd);box-shadow:var(--sh);transform:translateX(100%);visibility:hidden;transition:transform .22s ease,visibility .22s;display:flex;flex-direction:column}.dr.open{transform:translateX(0);visibility:visible}',
     '.dh{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 18px;border-bottom:1px solid var(--bd)}.dh h2{margin:0;font-size:16px;font-weight:700;color:var(--tx);text-transform:none;letter-spacing:0}.db{padding:16px 18px 28px;overflow-y:auto;display:grid;gap:14px;align-content:start}.did{font:12px var(--mo);color:var(--mu);word-break:break-all}.kv{display:grid;grid-template-columns:108px minmax(0,1fr);gap:8px 12px;font-size:13.5px;margin:0}.kv dt{color:var(--mu)}.kv dd{margin:0;word-break:break-word;font:12.5px var(--mo)}.pre{margin:0;padding:12px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);font:12.5px/1.55 var(--mo);white-space:pre-wrap;word-break:break-word;max-height:46vh;overflow-y:auto}',
     '@media(max-width:767px){.top{position:static}.top-in{padding:10px 14px}.sh{padding:14px 14px 44px;gap:14px}.ms{grid-template-columns:repeat(2,minmax(0,1fr))}.lg,.sp{grid-template-columns:1fr}.jr{grid-template-columns:1fr;gap:8px}.jr>.ch{justify-self:start}.jmt{justify-content:flex-start}.btn,.fp{min-height:40px}}@media(max-width:520px){.rm{display:none}}@media(prefers-reduced-motion:reduce){.ch.ok .dot{animation:none}.bf,.bk,.dr{transition:none}}',
+    REPORTS_CSS,
   ].join('\n')
 
   const js = `(function(){
 var h=location.hash||'',m=/(?:^#|&)token=([^&]+)/.exec(h),tok='';
 if(m){tok=decodeURIComponent(m[1]);try{sessionStorage.setItem('pulld-ui-token',tok)}catch(_){}}
-if(h)history.replaceState(null,'','/');
+if(m)history.replaceState(null,'','/');
 if(!tok){try{tok=sessionStorage.getItem('pulld-ui-token')||localStorage.getItem('pulld-ui-token')||''}catch(_){}}
 var $=function(i){return document.getElementById(i)},R=document.documentElement,bn=$('offline-banner'),ul=$('unlock-box'),ti=$('tok-input'),tr=$('tok-rem'),bu=$('btn-unlock'),bl=$('btn-lock'),cp=$('conn-pill'),cl=$('conn-label'),hd=$('h-daemon'),hs=$('h-sandbox'),hm=$('h-mode'),lr=$('last-refresh'),br=$('btn-refresh'),bt=$('btn-theme'),ma=$('m-active'),mp=$('m-pool'),mr=$('m-relay'),mu=$('m-uptime'),lg=$('lanes-grid'),bpa=$('btn-pause-all'),bra=$('btn-resume-all'),ps=$('providers-summary'),pb=$('providers-box'),pd=$('provider-detail'),pk=$('pubkey-box'),bck=$('btn-copy-key'),jb=$('jobs-box'),jf=$('job-filters'),bk=$('drawer-backdrop'),dr=$('job-drawer'),bcd=$('btn-close-drawer'),ds=$('d-status'),di=$('d-job-id'),dk=$('d-kv'),dm=$('d-message');
 var st={s:null,f:'all',at:0,p:{},sp:null,sj:null,lf:null,es:null},sv='';
@@ -471,7 +479,7 @@ function fillDr(j){
 function openDr(j,t){st.sj=j.jobId;st.lf=t||document.activeElement;fillDr(j);bk.classList.add('open');dr.classList.add('open');dr.setAttribute('aria-hidden','false');bcd.focus()}
 function closeDr(){if(!dr.classList.contains('open'))return;st.sj=null;bk.classList.remove('open');dr.classList.remove('open');dr.setAttribute('aria-hidden','true');if(st.lf&&st.lf.focus)st.lf.focus()}
 bcd.addEventListener('click',closeDr);bk.addEventListener('click',closeDr);
-document.addEventListener('keydown',function(ev){if(ev.key==='Escape')closeDr();else if((ev.key==='r'||ev.key==='R')&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&!/INPUT|TEXTAREA|SELECT/.test((ev.target&&ev.target.tagName)||''))refresh()});
+document.addEventListener('keydown',function(ev){if(ev.key==='Escape')closeDr();else if((ev.key==='r'||ev.key==='R')&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&!/INPUT|TEXTAREA|SELECT/.test((ev.target&&ev.target.tagName)||''))vs.hidden?show(true):refresh()});
 function render(s){st.s=s;st.at=Date.now();rHead(s);setBn(!s||!s.online?((s&&s.message)||'Daemon not running.'):'',false);rLanes(s);rProv(s);rKey(s);rJobs(s);tick()}
 function tick(){
   lr.textContent=st.at?('Updated '+fAgo(st.at)):'';var now=Date.now();
@@ -488,8 +496,8 @@ function actLane(a,l){
 }
 bpa.addEventListener('click',function(){actLane('pause','all')});bra.addEventListener('click',function(){actLane('resume','all')});
 function syncLock(){ul.className='ul'+(tok?'':' on');bl.hidden=!tok}
-function clearTok(){tok='';if(st.es){try{st.es.close()}catch(_){}st.es=null}try{sessionStorage.removeItem('pulld-ui-token');localStorage.removeItem('pulld-ui-token')}catch(_){}syncLock();rHead(null)}
-function unlock(){var v=(ti.value||'').trim();if(!v)return;tok=v;ti.value='';try{sessionStorage.setItem('pulld-ui-token',tok);if(tr.checked)localStorage.setItem('pulld-ui-token',tok);else localStorage.removeItem('pulld-ui-token')}catch(_){}syncLock();refresh();connect()}
+function clearTok(){tok='';if(st.es){try{st.es.close()}catch(_){}st.es=null}try{sessionStorage.removeItem('pulld-ui-token');localStorage.removeItem('pulld-ui-token')}catch(_){}syncLock();rHead(null);repo=null;show()}
+function unlock(){var v=(ti.value||'').trim();if(!v)return;tok=v;ti.value='';try{sessionStorage.setItem('pulld-ui-token',tok);if(tr.checked)localStorage.setItem('pulld-ui-token',tok);else localStorage.removeItem('pulld-ui-token')}catch(_){}syncLock();refresh();connect();show()}
 bu.addEventListener('click',unlock);ti.addEventListener('keydown',function(ev){if(ev.key==='Enter')unlock()});bl.addEventListener('click',function(){clearTok();setBn('Locked. Paste your UI token or open the URL with #token= to unlock.',false)});
 function refresh(){
   syncLock();
@@ -509,10 +517,11 @@ function connect(){
     es.onerror=function(){es.close();if(st.es===es)st.es=null;if(tok)setTimeout(connect,3000)};
   }).catch(function(){if(tok)setTimeout(connect,5000)});
 }
-refresh();connect();
+${REPORTS_SCRIPT}
+refresh();connect();show();
 })();`
 
-  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulld Local Console</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>${css}</style></head><body><header class="top"><div class="top-in"><div class="brand"><span class="mark">${PULLDEMON_MARK_SVG}</span><h1>Pulld</h1><div class="chips"><span id="h-daemon" class="ch mo" hidden></span><span id="h-sandbox" class="ch mo" hidden></span><span id="h-mode" class="ch mo" hidden></span></div></div><div class="hr"><span id="conn-pill" class="ch wn"><span class="dot" aria-hidden="true"></span><span id="conn-label">Connecting</span></span><span id="last-refresh" class="rm mo"></span><button type="button" id="btn-refresh" class="btn" title="Refresh status (R)">Refresh <kbd>R</kbd></button><button type="button" id="btn-lock" class="btn" hidden>Lock</button><button type="button" id="btn-theme" class="btn" aria-label="Switch theme">Light</button></div></div></header><main class="sh"><div id="offline-banner" class="bn" role="alert"></div><div id="unlock-box" class="ul"><input type="password" id="tok-input" placeholder="Paste PULLD_UI_TOKEN" autocomplete="off" spellcheck="false"><label><input type="checkbox" id="tok-rem" checked> Remember in this browser</label><button type="button" id="btn-unlock" class="btn pri">Unlock</button></div><section class="ms" aria-label="Daemon telemetry"><div class="m"><div class="mk">Active Jobs</div><div id="m-active" class="mv">n/a</div></div><div class="m"><div class="mk">Pool</div><div id="m-pool" class="mv">default</div></div><div class="m"><div class="mk">Relay</div><div id="m-relay" class="mv">n/a</div></div><div class="m"><div class="mk">Uptime</div><div id="m-uptime" class="mv">n/a</div></div></section><section aria-labelledby="lanes-h"><div class="hd"><h2 id="lanes-h">Execution Lanes</h2><div class="chips"><button type="button" id="btn-pause-all" class="btn" data-action="pause" data-lane="all" disabled>Pause all</button><button type="button" id="btn-resume-all" class="btn" data-action="resume" data-lane="all" disabled>Resume all</button></div></div><div id="lanes-grid" class="lg"></div></section><section class="sp" aria-label="Agent providers and daemon key"><div class="card"><div class="hd"><h2>Agent Providers</h2><span id="providers-summary" class="ch mo">0 reported</span></div><div id="providers-box"><p class="em">No agent providers reported.</p></div><div id="provider-detail" class="pd" hidden></div></div><div class="card"><div class="hd"><h2>Daemon Key</h2><span class="ch mo">E2EE</span></div><p id="pubkey-box" class="em">Not configured</p><button type="button" id="btn-copy-key" class="btn" hidden>Copy key</button></div></section><section class="card" aria-labelledby="jobs-h"><div class="hd"><h2 id="jobs-h">Recent Jobs</h2><div id="job-filters" class="fl" role="group" aria-label="Filter recent jobs"></div></div><div id="jobs-box"><p class="em">No recent jobs recorded.</p></div></section></main><div id="drawer-backdrop" class="bk"></div><aside id="job-drawer" class="dr" aria-hidden="true" aria-labelledby="drawer-heading" role="dialog"><div class="dh"><div class="chips"><span id="d-status" class="ch"></span><h2 id="drawer-heading">Job Details</h2></div><button type="button" id="btn-close-drawer" class="btn" aria-label="Close job details">&times;</button></div><div class="db"><div id="d-job-id" class="did"></div><dl id="d-kv" class="kv"></dl><div><h3 class="mk" style="margin:0 0 6px">Summary</h3><pre id="d-message" class="pre"></pre></div></div></aside><script nonce="${safeNonce}">${js}</script></body></html>`
+  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulldemon</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>${css}</style></head><body><header class="top"><div class="top-in"><div class="brand"><span class="mark">${PULLDEMON_MARK_SVG}</span><h1>Pulldemon</h1><div class="chips" data-service hidden><span id="h-daemon" class="ch mo" hidden></span><span id="h-sandbox" class="ch mo" hidden></span><span id="h-mode" class="ch mo" hidden></span></div></div><div class="hr"><span class="hr" data-service hidden><span id="conn-pill" class="ch wn"><span class="dot" aria-hidden="true"></span><span id="conn-label">Connecting</span></span><span id="last-refresh" class="rm mo"></span><button type="button" id="btn-refresh" class="btn" title="Refresh status (R)">Refresh <kbd>R</kbd></button></span><button type="button" id="btn-lock" class="btn" hidden>Lock</button><button type="button" id="btn-theme" class="btn" aria-label="Switch theme">Light</button></div></div>${hasReports ? REPORTS_NAV : ''}</header><main class="sh"><div id="view-reports" class="rp"></div><div id="unlock-box" class="ul"><input type="password" id="tok-input" placeholder="Paste PULLD_UI_TOKEN" autocomplete="off" spellcheck="false"><label><input type="checkbox" id="tok-rem" checked> Remember in this browser</label><button type="button" id="btn-unlock" class="btn pri">Unlock</button></div><section id="view-service" class="sv" aria-label="Service" hidden><div id="offline-banner" class="bn" role="alert"></div><section class="ms" aria-label="Daemon telemetry"><div class="m"><div class="mk">Active Jobs</div><div id="m-active" class="mv">n/a</div></div><div class="m"><div class="mk">Pool</div><div id="m-pool" class="mv">default</div></div><div class="m"><div class="mk">Relay</div><div id="m-relay" class="mv">n/a</div></div><div class="m"><div class="mk">Uptime</div><div id="m-uptime" class="mv">n/a</div></div></section><section aria-labelledby="lanes-h"><div class="hd"><h2 id="lanes-h">Execution Lanes</h2><div class="chips"><button type="button" id="btn-pause-all" class="btn" data-action="pause" data-lane="all" disabled>Pause all</button><button type="button" id="btn-resume-all" class="btn" data-action="resume" data-lane="all" disabled>Resume all</button></div></div><div id="lanes-grid" class="lg"></div></section><section class="sp" aria-label="Agent providers and daemon key"><div class="card"><div class="hd"><h2>Agent Providers</h2><span id="providers-summary" class="ch mo">0 reported</span></div><div id="providers-box"><p class="em">No agent providers reported.</p></div><div id="provider-detail" class="pd" hidden></div></div><div class="card"><div class="hd"><h2>Daemon Key</h2><span class="ch mo">E2EE</span></div><p id="pubkey-box" class="em">Not configured</p><button type="button" id="btn-copy-key" class="btn" hidden>Copy key</button></div></section><section class="card" aria-labelledby="jobs-h"><div class="hd"><h2 id="jobs-h">Recent Jobs</h2><div id="job-filters" class="fl" role="group" aria-label="Filter recent jobs"></div></div><div id="jobs-box"><p class="em">No recent jobs recorded.</p></div></section></section></main><div id="drawer-backdrop" class="bk"></div><aside id="job-drawer" class="dr" aria-hidden="true" aria-labelledby="drawer-heading" role="dialog"><div class="dh"><div class="chips"><span id="d-status" class="ch"></span><h2 id="drawer-heading">Job Details</h2></div><button type="button" id="btn-close-drawer" class="btn" aria-label="Close job details">&times;</button></div><div class="db"><div id="d-job-id" class="did"></div><dl id="d-kv" class="kv"></dl><div><h3 class="mk" style="margin:0 0 6px">Summary</h3><pre id="d-message" class="pre"></pre></div></div></aside><script nonce="${safeNonce}">${js}</script></body></html>`
 }
 
 export function resolveDefaultControlSocketPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -670,7 +679,7 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
         'x-content-type-options': 'nosniff',
         'referrer-policy': 'no-referrer',
       })
-      res.end(renderLocalUiHtml(nonce))
+      res.end(renderLocalUiHtml(nonce, options.reports !== undefined))
       return
     }
 
@@ -719,6 +728,15 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
         void getSanitizedStatus().then(s => sendJson(res, 200, s))
         return
       }
+      const report = /^\/api\/reports(?:\/([1-9]\d{0,8}))?$/.exec(parsedUrl.pathname)
+      const { reports } = options
+      if (report && reports) {
+        if (req.method !== 'GET')
+          return sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' })
+        const read = async (): Promise<Result<unknown, TaskFailure>> => report[1] ? reports.readReport(Number(report[1])) : reports.readRepository({ fresh: parsedUrl.searchParams.get('fresh') === '1' })
+        void read().catch(transientFailure).then(found => found._tag === 'Err' ? sendJson(res, failureStatus(found.error), { error: found.error.message }) : sendJson(res, 200, found.value))
+        return
+      }
       if (parsedUrl.pathname === '/api/events-ticket') {
         if (req.method !== 'POST')
           return sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'POST' })
@@ -738,9 +756,9 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
             return sendJson(res, 400, { error: laneRes.error.message })
           const outcome = await Promise.resolve()
             .then(() => isPause ? options.pause(laneRes.value) : options.resume(laneRes.value))
-            .catch((e: unknown) => err<TaskFailure>({ _tag: 'Transient', message: e instanceof Error ? e.message : String(e) }))
+            .catch(transientFailure)
           if (outcome._tag === 'Err')
-            return sendJson(res, outcome.error._tag === 'Configuration' ? 400 : outcome.error._tag === 'Authorization' ? 403 : 503, { error: outcome.error.message })
+            return sendJson(res, failureStatus(outcome.error), { error: outcome.error.message })
           const sanitized = sanitizeLocalUiStatus(outcome.value)
           broadcast('status', sanitized)
           sendJson(res, 200, { ok: true, status: sanitized })

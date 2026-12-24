@@ -280,6 +280,19 @@ pulld pause patch      # accepts review, patch, or all
 pulld resume patch     # resumes paused lane
 ```
 
+## Read your reviews on one page
+
+`npx pulldemon ui` opens a page on your machine. It lists the pull requests that Pulldemon reviewed in the last 30 days, with a report for each one and a few numbers.
+It reads GitHub with the login of your GitHub CLI, keeps nothing on disk, and works when the background service is stopped.
+
+```bash
+npx pulldemon ui                          # the GitHub repository of this folder
+npx pulldemon ui --repo owner/name        # another repository
+npx pulldemon ui --bot-name "my-app[bot]" # reviews by an App that somebody else owns
+```
+
+The page counts a review by GitHub Actions, by a person who can push, or by an App of the repository owner. Anybody else can copy the hidden lines of a review, so their comments do not count.
+
 ## Manage the daemon service
 
 On Linux hosts running [examples/sandbox/pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service):

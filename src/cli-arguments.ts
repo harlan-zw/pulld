@@ -5,6 +5,7 @@ import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceAction, ServiceMode } from './service.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
 import { VALID_COLLECTOR_ROUTINES } from './collectors.ts'
+import { parseRepositoryName } from './github-auth.ts'
 import { BUILTIN_ONBOARD_MONITORS, normalizeOnboardMonitors } from './onboard.ts'
 import { isValidToolName, VALID_BACKENDS, VALID_SAFE_OUTPUTS, VALID_TRIGGERS, VALID_TRUST_TIERS } from './protocol.ts'
 import { VALID_SANDBOX_BACKENDS } from './sandbox.ts'
@@ -199,6 +200,10 @@ export type CliCommand
     port?: number
     socketPath?: string
     allowedOrigins?: string[]
+    /** The repository of the reports, when it is not the one of the current folder. */
+    repository?: string
+    /** An App whose review comments the reports may trust. */
+    botName?: string
     noOpen: boolean
     json: boolean
   }
@@ -1020,7 +1025,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     case 'ui': {
       const tokens = tokenizeArgs(
         rest,
-        new Set(['--port', '--socket', '--allowed-origin']),
+        new Set(['--port', '--socket', '--allowed-origin', '--repo', '--bot-name']),
         new Set(['--no-open', '--json']),
       )
       if (tokens._tag === 'Err')
@@ -1036,8 +1041,16 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
 
       const socketPath = tokens.value.values.get('--socket')
       const rawAllowedOrigin = tokens.value.values.get('--allowed-origin')
+      const repository = tokens.value.values.get('--repo')?.trim()
+      if (repository !== undefined && parseRepositoryName(repository)._tag === 'Err')
+        return err({ _tag: 'Configuration', message: 'Option --repo needs a name such as owner/name.' })
+      const botName = tokens.value.values.get('--bot-name')?.trim()
+      if (botName !== undefined && !/^[a-z\d][\w-]*\[bot\]$/i.test(botName))
+        return err({ _tag: 'Configuration', message: 'Option --bot-name needs the name of an App, such as "my-app[bot]".' })
       return ok({
         _tag: 'Ui',
+        ...(repository ? { repository } : {}),
+        ...(botName ? { botName } : {}),
         ...(port.value !== undefined ? { port: port.value } : {}),
         ...(socketPath ? { socketPath } : {}),
         ...(rawAllowedOrigin ? { allowedOrigins: [rawAllowedOrigin] } : {}),
@@ -1596,7 +1609,7 @@ Usage:
   pulld review [target] [--base REF] [--pr NUMBER] [--post] [--follow] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
   pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
   pulld login [--relay URL] [--pool NAME] [--no-open] [--timeout SEC] [--json]
-  pulld ui [--port N] [--socket PATH] [--allowed-origin HTTPS_ORIGIN]... [--no-open] [--json]
+  pulld ui [--repo OWNER/NAME] [--bot-name NAME] [--port N] [--socket PATH] [--allowed-origin HTTPS_ORIGIN]... [--no-open] [--json]
   pulld relay deploy [--name NAME] [--owners LOGIN,...] [--repos OWNER/REPO,...] [--dir PATH] [--dry-run] [--json]
   pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--from-source] [--dry-run] [--force] [--json]
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]

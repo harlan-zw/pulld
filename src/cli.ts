@@ -92,6 +92,7 @@ import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDesc
 import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
+import { createReportsBackend } from './reports/github.ts'
 import { createProgressPrinter } from './review-progress.ts'
 import { explainMissingSandbox } from './sandbox-help.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
@@ -1223,6 +1224,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         getStatus: backend.getStatus,
         pause: backend.pause,
         resume: backend.resume,
+        reports: createReportsBackend({
+          exec: deps.exec ?? defaultLocalExec,
+          cwd,
+          ...(command.repository ? { repository: command.repository } : {}),
+          ...(command.botName ? { botName: command.botName } : {}),
+        }),
       })
       if (uiRes._tag === 'Err')
         return emitError(uiRes.error, command.json)

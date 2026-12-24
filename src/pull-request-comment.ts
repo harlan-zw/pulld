@@ -38,7 +38,7 @@ const UPDATE_MUTATION = `mutation($id: ID!, $body: String!) {
  * Marks the comment of this command. The Action finds its own comment by the overview marker, and it can
  * run with the same account. Two marks keep each from editing, or reading, the comment of the other.
  */
-function formatCliReviewMarker(prNumber: number): string {
+export function formatCliReviewMarker(prNumber: number): string {
   return `<!-- pulld:cli-review:pr-${prNumber} -->`
 }
 
