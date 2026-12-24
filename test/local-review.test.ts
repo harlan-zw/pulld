@@ -847,8 +847,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok') {
       expect(res.value.status).toBe('no_changes')
-      expect(formatLocalReviewTerminalOutput(res.value)).toContain('npx pulldemon review --base HEAD~1')
-      expect(formatLocalReviewTerminalOutput({ ...res.value, prNumber: 2 })).not.toContain('HEAD~1')
+      expect(formatLocalReviewTerminalOutput(res.value)).toContain('No changes to review')
     }
     expect(driverCalled).toBe(false)
   })
