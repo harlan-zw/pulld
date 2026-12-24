@@ -1,7 +1,7 @@
 import type { DaemonProfile } from '../src/profile.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
+import { createClaudeDriver } from '../src/drivers/claude.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import {
   buildBwrapCommand,
@@ -34,6 +35,7 @@ import {
 } from '../src/sandbox.ts'
 
 const execFileAsync = promisify(execFile)
+const canRunBwrap = process.platform === 'linux' && spawnSync('/usr/bin/bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).status === 0
 
 function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
   return {
@@ -749,6 +751,31 @@ describe('prepareJobSandbox', () => {
       loginFile: '/home/ana/.claude/.credentials.json',
     })
     expect(prepared).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('login') } })
+  })
+
+  it.skipIf(!canRunBwrap)('lets the setting for the prompt cache through to Claude inside Bubblewrap', async () => {
+    const prepared = await prepareJobSandbox({ job: makeJob(), profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'bwrap' })
+    if (prepared._tag === 'Err')
+      throw new Error(prepared.error.message)
+    try {
+      const binary = join(prepared.value.workspaceDir, 'claude')
+      await writeFile(binary, `#!/bin/sh\necho '{"type":"result","is_error":false,"result":"five minutes: '$FORCE_PROMPT_CACHING_5M', process: '$$'"}'\n`, { mode: 0o755 })
+      const turn = await createClaudeDriver({ binary, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: homedir() } }).run({
+        job: makeJob(),
+        trustTier: 'untrusted',
+        round: 1,
+        systemPrompt: '',
+        userPrompt: 'Review this.',
+        sandbox: prepared.value.paths,
+        signal: new AbortController().signal,
+        onEvent: () => {},
+      })
+      // A small process number proves that it ran inside.
+      expect(turn).toMatchObject({ _tag: 'Ok', value: { finalText: expect.stringMatching(/^five minutes: 1, process: \d$/) } })
+    }
+    finally {
+      await prepared.value.cleanup()
+    }
   })
 
   it('prepares a job when the running Node.js file is gone, and names no home folder', async () => {

@@ -212,6 +212,9 @@ The JSON field `reviewBudget.providers` shows reported token counts across the e
 Check `missingUsage` before comparing providers. It includes pending starts and starts without a usage report.
 Cached input counts are part of input where providers report them.
 
+A review with Claude keeps its prompt cache for five minutes, because a longer time costs more and a review ends sooner.
+To choose another time, set `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` where Pulldemon starts.
+
 Use `reviewBudget.pullRequests` to see how many distinct PRs the budget covers.
 The preview counts PRs by repository and number. Unlinked runs consume starts but do not count as PRs.
 

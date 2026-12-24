@@ -5,7 +5,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
+import { claudeEnvironment, claudeLoginPath, reviewCacheEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
@@ -321,6 +321,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     const env = withExplicitGitFolders({
       ...toStringEnv(claudeEnvironment(baseEnv)),
+      // Other jobs can wait for checks between two answers, and that can take longer than the short cache.
+      ...(ctx.job.trigger === 'pr_review' ? reviewCacheEnvironment(baseEnv) : {}),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
