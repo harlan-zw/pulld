@@ -20,6 +20,7 @@ const ENDS_LINE = new RegExp(String.raw`^[ \t]*(?:$|[\r\n"'\x60]|${BACKSLASHES}[
 const ENDS_KEY = new RegExp(String.raw`^(?:${BACKSLASHES}[nrt]|<br ?\/?>|[^a-z0-9/\n\\<])*(?:\n[^\n]*)?$`, 'i')
 /** An encrypted key of the old kind can start with any letters, but it has headers. */
 const AFTER_HEADERS = /DEK-Info: [\w,-]{1,100}[^\w,-]/
+const HEADER = /(?:Proc-Type|DEK-Info): /
 /** A name in code goes on with one of these. A line of a key does not. */
 const GOES_ON = /^[\w.({:;@$]/
 
@@ -27,7 +28,8 @@ const GOES_ON = /^[\w.({:;@$]/
 const MAX_KEY_CHARS = 64_000
 /** Without an end marker, the next line of a key must come soon. A log can put a lot of text before each line. */
 const MAX_GAP_CHARS = 400
-const MAX_HEADER_CHARS = 1_200
+/** The two headers and the empty line after them can each have that much text too. */
+const MAX_HEADER_CHARS = 4 * MAX_GAP_CHARS + 200
 const NEAR_CHARS = 80
 /** A line number before a line of a key can grow by this much. */
 const MAX_INDENT_CHANGE = 8
@@ -57,7 +59,7 @@ function findKeyLines(body: string, hasEnd: boolean): [start: number, end: numbe
     const start = piece.index
     const end = start + piece[1].length
     const gap = body.slice(last, Math.min(start, last + MAX_HEADER_CHARS))
-    if (!hasEnd && start - last > (AFTER_HEADERS.test(gap) ? MAX_HEADER_CHARS : MAX_GAP_CHARS))
+    if (!hasEnd && start - last > (HEADER.test(gap) ? MAX_HEADER_CHARS : MAX_GAP_CHARS))
       break
     const rest = body.slice(end, end + 200)
     const word = piece[1].replace(INVISIBLE_LETTER, '').replace(REWRITTEN_LETTER, '+')

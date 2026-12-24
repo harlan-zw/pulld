@@ -75,6 +75,7 @@ const forms: Record<string, (key: string) => string> = {
   'one line with semicolons': key => key.trimEnd().replaceAll('\n', ';'),
   'narrow lines': key => key.replace(/(?<=-----\n)[^:]+?(?=\n-----END)/, body => wrap(body.replaceAll('\n', ''), 20)),
   'a log with a lot of text before each line': eachLine(number => `Build and deploy the website\tPrint the configuration of the deployment\t2026-12-24T05:19:${String(number % 60).padStart(2, '0')}.1234567Z `),
+  'a log with very much text before each line': eachLine(number => `${'Print the configuration of the deployment '.repeat(6)}${String(number).padStart(4)} `),
   'a log with colours': key => key.trimEnd().split('\n').map(line => `\u001B[32m+${line}\u001B[0m`).join('\n'),
   'one line with spaces': key => key.trimEnd().replaceAll('\n', ' '),
   'one line without spaces': key => key.replaceAll('\n', ''),
@@ -122,11 +123,14 @@ describe('a private key', () => {
   })
 
   it('is hidden wherever the cut falls in its first two lines', () => {
-    for (const form of ['a file', 'an added file in a diff', 'a log with colours', 'a log with a lot of text before each line', 'search results']) {
+    const some = ['a file', 'an added file in a diff', 'a log with colours', 'a log with a lot of text before each line', 'search results'].map(form => [form, forms[form]!] as const)
+    for (const [form, write] of [...some, ['a log with 390 letters before each line', eachLine(() => 'Print the settings '.repeat(21).slice(0, 390))] as const]) {
       for (const [kind, key] of Object.entries(keys)) {
-        const text = forms[form]!(key)
-        for (let cut = text.indexOf('KEY-----') + 8; cut < Math.min(900, text.indexOf('-----END')); cut++)
-          expect(visible(key.slice(0, 900), redactSecrets(text.slice(0, cut))), `${form}, ${kind}, ${cut}`).toBeLessThan(32)
+        const text = write(key)
+        const lines = key.split('\n').filter(line => line && !/:|-----/.test(line)).slice(0, 2)
+        const last = text.indexOf(lines.at(-1)!) + lines.at(-1)!.length
+        for (let cut = text.indexOf('KEY-----') + 8; cut <= last; cut++)
+          expect(visible(lines.join('\n'), redactSecrets(text.slice(0, cut))), `${form}, ${kind}, ${cut}`).toBeLessThan(32)
       }
     }
   })
