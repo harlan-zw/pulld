@@ -767,7 +767,7 @@ describe('startPulldDaemon', () => {
     expect(httpReview).toEqual({ claimedModel: 'local-review-model', driverModel: 'local-review-model' })
   })
 
-  it('strips sandbox workspace and root temp path prefixes from agent.log summaries before emitting over relay', async () => {
+  it('strips sandbox paths and the login of a proxy from agent.log summaries before emitting over relay', async () => {
     expect(stripSandboxPathsFromSummary(
       'Read: /tmp/pulld-job-QlTxWk/workspace/src/action.ts',
       '/tmp/pulld-job-QlTxWk/workspace',
@@ -796,6 +796,11 @@ describe('startPulldDaemon', () => {
           stream: 'tool',
           summary: `Glob: ${ctx.sandbox.workspaceDir}`,
         })
+        ctx.onEvent({
+          type: 'agent.log',
+          stream: 'text',
+          summary: 'The proxy is http://ana:p%40ss@proxy.local:3128, so ana:p@ss works. A password is needed.',
+        })
         return ok({ finalText: '', proposals: [] })
       },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -805,6 +810,7 @@ describe('startPulldDaemon', () => {
       relayUrl: 'http://localhost:8787',
       token: 'tok',
       daemonId: 'daemon-strip-paths',
+      env: { ...process.env, HTTPS_PROXY: 'http://ana:p%40ss@proxy.local:3128' },
       profile: DEFAULT_DAEMON_PROFILE,
       drivers: [driver],
       createWebSocket: (url) => {
@@ -839,6 +845,7 @@ describe('startPulldDaemon', () => {
       expect(logSummaries).toEqual([
         'Read: src/action.ts',
         'Glob: .',
+        'The proxy is http://[REDACTED_PRIVATE]@proxy.local:3128, so [REDACTED_PRIVATE] works. A password is needed.',
       ])
     }
     finally {
@@ -2857,14 +2864,15 @@ describe('startPulldDaemon', () => {
   })
 
   it.each([
-    ['trusted', undefined, 'claude'],
-    ['untrusted', undefined, 'claude'],
-    ['untrusted', 'openai/gpt-5.5', 'opencode'],
-  ] as const)('reports the limit of Claude, or moves to an OpenCode that has a model (%s, %s)', async (trustTier, model, last) => {
+    ['opencode', 'trusted', undefined, 'claude'],
+    ['opencode', 'untrusted', undefined, 'claude'],
+    ['opencode', 'untrusted', 'openai/gpt-5.5', 'opencode'],
+    ['codex', 'untrusted', undefined, 'claude'],
+  ] as const)('reports the limit of Claude, or moves to the next program that can run the job (%s, %s, %s)', async (next, trustTier, model, last) => {
     const ws = new MockWebSocket('ws://localhost')
     const runs: string[] = []
     const retryAt = new Date(Date.now() + 60 * 60_000).toISOString()
-    const makeDriver = (id: 'claude' | 'opencode'): AgentDriver => ({
+    const makeDriver = (id: 'claude' | 'opencode' | 'codex'): AgentDriver => ({
       id,
       probe: async () => ({ kind: id, id, ready: true }),
       run: async (ctx) => {
@@ -2880,8 +2888,8 @@ describe('startPulldDaemon', () => {
       relayUrl: 'http://localhost:8787',
       token: 'tok',
       daemonId: 'daemon-limit',
-      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'opencode'] },
-      drivers: [makeDriver('claude'), makeDriver('opencode')],
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', next] },
+      drivers: [makeDriver('claude'), makeDriver(next)],
       env: { ...env, ...(model ? { PULLD_OPENCODE_MODEL: model } : {}) },
       bwrapAvailable: true,
       createWebSocket: () => ws as unknown as WebSocket,
