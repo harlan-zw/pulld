@@ -2016,6 +2016,7 @@ async function evaluateFreshPrRevisionAndCi(options: {
     _tag: 'Current'
     ciStatus: 'passing' | 'failing' | 'missing' | 'pending'
     ci: ReturnType<typeof evaluateHeadCiStatus>
+    evidence: Awaited<ReturnType<typeof fetchPrCiEvidenceWorker>>
     requiredContexts: AdvisoryRequiredContextsRead
     readComplete: boolean
   }
@@ -2061,6 +2062,7 @@ async function evaluateFreshPrRevisionAndCi(options: {
     _tag: 'Current',
     ciStatus,
     ci,
+    evidence: headEvidence,
     requiredContexts,
     readComplete: headEvidence.readComplete,
   }
@@ -2298,6 +2300,8 @@ export async function publishWebhookJobOutputs(options: {
   let prelimAssessment: PullRequestAssessment | undefined
   let preCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = 'pending'
   let preCiChecked = false
+  /** What GitHub said about each check. The status alone is too careful for a person: "pending" can also mean that there is no check. */
+  let checkEvidence: Awaited<ReturnType<typeof fetchPrCiEvidenceWorker>> | undefined
   let writeFailure: TaskFailure | undefined
   const deferredAutoMerge: Array<Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>> = []
 
@@ -2340,6 +2344,7 @@ export async function publishWebhookJobOutputs(options: {
         : {}),
     })
     preCiChecked = true
+    checkEvidence = preHeadEvidence
     if (preCi.status === 'failed') {
       preCiStatus = 'failing'
     }
@@ -2581,6 +2586,7 @@ export async function publishWebhookJobOutputs(options: {
           effectiveCiStatus = fresh.ciStatus
           preCiChecked = true
           preCiStatus = fresh.ciStatus
+          checkEvidence = fresh.evidence
           assessment = evaluateProposalAssessment(combinedReview, effectiveCiStatus)
           reviewRiskFlag = computeReviewRiskFlag(assessment, effectiveCiChecked, effectiveCiStatus, sawMalformedReviewProposal)
         }
@@ -2601,7 +2607,7 @@ export async function publishWebhookJobOutputs(options: {
         prelimAssessment = assessment
 
         if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(clampedReview.prNumber)) {
-          const checksState = effectiveCiChecked ? ({ passing: 'passed', failing: 'failed', pending: 'running', missing: undefined } as const)[effectiveCiStatus] : undefined
+          const checks = checkEvidence && reportChecks(effectiveCiStatus, { ...checkEvidence, checkRuns: checkEvidence.checkRuns.filter(run => run.appId !== options.appAuth.appId) })
           const partial = unreadParts.length > 0
             ? { reason: PARTIAL_ANSWER_REASON, unreadParts, ...(options.record.headSha !== undefined ? { failedCommit: options.record.headSha } : {}) }
             : undefined
@@ -2613,7 +2619,7 @@ export async function publishWebhookJobOutputs(options: {
               facts: {
                 files: options.record.changedFiles?.length ?? 0,
                 gap: findReviewGap(sawMalformedReviewProposal)?.reason,
-                ...(checksState ? { checks: { state: checksState } } : {}),
+                ...(checks ? { checks } : {}),
               },
               ...(partial ? { partial, keepEarlierBlocker: true } : {}),
             },

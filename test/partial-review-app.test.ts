@@ -2,7 +2,7 @@ import type { SafeOutputProposal } from '../src/protocol.ts'
 import { expect, it } from 'vitest'
 import { publishWebhookJobOutputs } from '../relay/src/webhook.ts'
 import { markPartialReview } from '../src/partial-review.ts'
-import { extractReviewedSha, findingFingerprint, readReviewResult, renderCanonicalReviewComment, renderInlineFindingComment } from '../src/review-format.ts'
+import { extractReviewedSha, findingFingerprint, formatDismissedMarker, readReviewResult, renderCanonicalReviewComment, renderInlineFindingComment } from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
@@ -13,7 +13,7 @@ const slow = { summary: 'Slow query', proof: 'It scans the table.', severity: 'm
 const review = (findings: Review['findings'] = []): Review => ({ type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], value: 90, visionFit: 'Aligned', scopeFit: 'Focused', findings })
 
 /** The relay publishes a review as the GitHub App. An earlier review found a problem, and its thread is still open. */
-async function publish(proposals: SafeOutputProposal[], earlier = true) {
+async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }] }: { notes?: string[], checks?: { name: string, status: string, conclusion: string | null }[] } = {}) {
   const author = { user: { login: 'pulld-test[bot]', type: 'Bot' }, performed_via_github_app: { id: 123 } }
   const overview = renderCanonicalReviewComment({ repository: 'acme/repo', prNumber: 12, headSha: oldSha, baseRef: 'main', reviewedBaseSha: baseSha, findings: [auth] })
   const thread = renderInlineFindingComment(auth, { headSha: oldSha })
@@ -42,7 +42,7 @@ async function publish(proposals: SafeOutputProposal[], earlier = true) {
       if (path === '/pulls/12/files')
         return Response.json([file])
       if (path === '/issues/12/comments' && method === 'GET')
-        return Response.json(earlier ? [{ id: 91, body: overview, ...author }] : [])
+        return Response.json([...earlier ? [overview] : [], ...notes].map((body, index) => ({ id: 91 + index, body, ...author })))
       if (path === '/pulls/12/comments')
         return Response.json(earlier ? [{ id: 900, body: thread, path: 'src/a.ts', line: 40, ...author }] : [])
       if (/^\/issues\/(?:12\/comments|comments\/91)$/.test(path))
@@ -55,7 +55,7 @@ async function publish(proposals: SafeOutputProposal[], earlier = true) {
       if (path === '/check-runs/42')
         seen.check = body
       if (path.endsWith('/check-runs'))
-        return Response.json({ total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] })
+        return Response.json({ total_count: checks.length, check_runs: checks })
       if (path.endsWith('/status'))
         return Response.json({ state: 'success', statuses: [], total_count: 0 })
       if (path.includes('/rules/'))
@@ -108,4 +108,24 @@ it('believes the most careful of two reviews about an earlier problem', async ()
     expect(readReviewResult(seen.comment)?.result).toBe('blocked')
     expect(seen).toMatchObject({ threadClosed: false, labels: ['pulld:blocked'] })
   }
+})
+
+it('leaves out a problem that a person dismissed, also when the reviewer raises it again', async () => {
+  const again = [review([auth])]
+  expect(await publish(again)).toMatchObject({ labels: ['pulld:blocked'], check: { conclusion: 'action_required' } })
+  const seen = await publish(again, true, { notes: [formatDismissedMarker(findingFingerprint(auth))] })
+  expect(seen).toMatchObject({ labels: ['pulld:needs-review'], check: { conclusion: 'success' } })
+  expect(seen.comment).not.toContain('Auth is bypassed')
+})
+
+it.each([
+  ['the checks passed', [{ name: 'ci', status: 'completed', conclusion: 'success' }], '🟢 **No problems found.**', 'Checks passed.'],
+  ['a check still runs', [{ name: 'ci', status: 'in_progress', conclusion: null }], '🟡 **No problems found so far. Checks are still running.**', undefined],
+  ['there is no check', [], '🟢 **No problems found.**', 'Tests not run.'],
+  ['every check was skipped', [{ name: 'ci', status: 'completed', conclusion: 'skipped' }], '🟢 **No problems found.**', 'Tests not run.'],
+])('says what is true about the checks when %s', async (_, checks, headline, line) => {
+  const { comment } = await publish([review()], false, { checks })
+  expect(comment).toContain(headline)
+  if (line)
+    expect(comment).toContain(line)
 })

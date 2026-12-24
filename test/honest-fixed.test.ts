@@ -1,4 +1,5 @@
 import type { ActionWebSocket } from '../src/action.ts'
+import type { StoredProblem } from '../src/core/result.ts'
 import type { PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
@@ -9,7 +10,7 @@ import { parseSafeOutputProposal } from '../src/protocol.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
 import { readRenames, recallProblems } from '../src/publisher/earlier.ts'
 import { readReviewAnswer } from '../src/review-answer.ts'
-import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment, renderInlineFindingComment } from '../src/review-format.ts'
 import { reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
 
 const repository = 'acme/app'
@@ -50,7 +51,7 @@ class Socket implements ActionWebSocket {
 /** One pull request on a fake GitHub. It keeps our comment and our threads between reviews. */
 function pullRequest() {
   const comments: { id: number, body: string, user: { login: string } }[] = []
-  const threads: { id: string, isResolved: boolean, comment: { id: number, body: string, path: string, line: number } }[] = []
+  const threads: { id: string, isResolved: boolean, comment: { id: number, body: string, path: string, line: number | null, original_line?: number } }[] = []
   const diff = { text: `diff --git a/src/login.ts b/src/login.ts\n--- a/src/login.ts\n+++ b/src/login.ts\n${patch}\n` }
   const prompts: string[] = []
   const jobs: { metadata?: { prContext?: { priorFindings?: { fingerprint: string, line?: number }[] } } }[] = []
@@ -574,6 +575,33 @@ describe('an earlier problem after a new push', () => {
       expect(threads.map(thread => thread.isResolved)).toEqual([true, true])
     })
 
+    it.each(['a person opened the first one again', 'GitHub refuses to close them'])('never hides a second problem with the same title behind two threads: %s', async (cause) => {
+      // Line 200 is not in the diff, so this one has no thread.
+      const second = { ...blocker, line: 200 }
+      const pr = pullRequest()
+      pr.refuses.closing = cause.startsWith('GitHub')
+      await pr.review([blocker, second])
+      if (pr.refuses.closing)
+        await pr.review([second], answer('gone'))
+      else
+        pr.threads[0]!.isResolved = true
+      expect((await pr.review([blocker, second])).threads).toHaveLength(2)
+      pr.threads[0]!.isResolved = false
+      const { comment, result } = await pr.review([second], answer('gone'))
+      expect(pr.jobs.at(-1)?.metadata?.prContext?.priorFindings?.map(({ line }) => line)).toEqual([42, 200])
+      expect(result).toBe('blocked')
+      expect(readReviewResult(comment)?.problems).toMatchObject([{ line: 200, state: 'open' }, { line: 42, state: 'fixed' }])
+    })
+
+    it('is asked about at the line where the reviewer saw it last, also when GitHub lost the line of its thread', async () => {
+      const pr = pullRequest()
+      await pr.review([{ ...blocker, line: 42 }])
+      Object.assign(pr.threads[0]!.comment, { line: null, original_line: 42 })
+      await pr.review([], [{ id, answer: 'still there', line: 90 }])
+      await pr.review([], answer('cannot tell'))
+      expect(pr.jobs.at(-1)?.metadata?.prContext?.priorFindings).toMatchObject([{ fingerprint: id, line: 90 }])
+    })
+
     it('stays closed after a person closed it, when the reviewer did not raise it again', async () => {
       const pr = pullRequest()
       await pr.review([blocker])
@@ -605,6 +633,29 @@ describe('an earlier problem after a new push', () => {
   })
 
   describe('a comment that an older release wrote', () => {
+    const marked = (line: number | null, from: number) => ({ id: `T${from}`, isResolved: false, comments: { nodes: [{ databaseId: from, body: renderInlineFindingComment({ ...blocker, id, line: from }, { headSha: '1'.repeat(40) }), path: blocker.path, line, author: { __typename: 'Bot', login: 'pulld-bot' } }] } })
+    const stored = (line: number): StoredProblem => ({ id, summary: blocker.summary, path: 'src/login.ts', line, severity: 'high', confidence: 95, state: 'open' })
+    const recall = (problems: StoredProblem[], threads: unknown[]) => recallProblems({ review: { result: 'blocked', problems }, threads, trustOptions: { actorLogin: 'pulld-bot[bot]' } })
+
+    it.each([
+      ['the thread of the second one', [marked(800, 800)], [300, 800]],
+      ['threads of both, in any order', [marked(805, 800), marked(320, 300)], [320, 805]],
+      ['two threads of the second one', [marked(800, 800), marked(801, 800)], [300, 800]],
+      ['an outdated thread of the second one', [marked(null, 800)], [300, 800]],
+    ])('asks about both problems that got one id, with %s', (_, threads, lines) => {
+      const recalled = recall([stored(300), stored(800)], threads)
+      expect(recalled.problems.map(({ line }) => line)).toEqual(lines)
+      expect(new Set(recalled.problems.map(problem => problem.id)).size).toBe(2)
+      expect(recalled.threads.at(-1)?.problem.line).toBe(lines[threads.length === 2 && lines[0] === 320 ? 0 : 1])
+    })
+
+    it('counts its remarks when it asked for changes in plain words', () => {
+      const remark = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${'c'.repeat(64)} -->\nThat is an SQL injection.`, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+      expect(recall([], [remark]).problems).toMatchObject([{ summary: 'An earlier problem in src/login.ts', line: 42, severity: 'high', state: 'open' }])
+      // It names its blocker, so the remark is only a remark.
+      expect(recall([stored(300)], [remark]).problems).toHaveLength(1)
+    })
+
     /** Release 0.26.0 stored nothing. It showed the title in words, and the thread kept the id of the exact title. */
     const oldThread = (summary: string) => ({ id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${findingFingerprint({ ...blocker, summary })} -->\n🟠 **${summary.replace(/\.$/, '')}** · \`high · 95%\` · blocks merge`, path: blocker.path, line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } })
     const oldComment = (summary: string, place: string) => `<!-- pulld:overview:pr-5 -->\n🟠 **Blocked** · 1 issue to fix before merge\n\n1. **${summary}** \`high · 95%\`  \n   ${place}`
