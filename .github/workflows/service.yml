@@ -12,11 +12,13 @@ on:
       - src/cli.ts
       - src/daemon.ts
       - src/daemon-start.ts
+      - src/installed-copy.ts
       - src/sandbox.ts
       - src/service.ts
       - src/service-watch.ts
       - test/fixtures/fake-relay.ts
       - test/service.real.test.ts
+      - test/service-update.real.test.ts
   pull_request:
     paths: *paths
 permissions:
@@ -34,7 +36,7 @@ jobs:
         manager: [npm, pnpm]
     name: ${{ matrix.os }}, ${{ matrix.manager }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -70,6 +72,15 @@ jobs:
         id: test-the-service
         timeout-minutes: 8
         run: pnpm test:run test/service.real.test.ts --reporter=verbose
+        env:
+          PACKAGE_MANAGER: ${{ matrix.manager }}
+          PULLD_TEST_SERVICE: throwaway-machine
+      - name: Update the package below a running service
+        id: update-the-package
+        timeout-minutes: 5
+        run: |
+          rm "$RUNNER_TEMP/service-step.txt"
+          pnpm test:run test/service-update.real.test.ts --reporter=verbose
         env:
           PACKAGE_MANAGER: ${{ matrix.manager }}
           PULLD_TEST_SERVICE: throwaway-machine

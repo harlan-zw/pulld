@@ -261,23 +261,33 @@ function keyAgent(options: LocalDriverOptions): 'codex' | 'opencode' {
   return onSeatbelt(options) || (options.sandboxed && blocksNestedSandbox()) ? 'opencode' : 'codex'
 }
 
-function otherWays(options: LocalDriverOptions, reviewCommand: string): string {
+function otherWays(options: LocalDriverOptions, reviewCommand: string, namesClaude = true): string {
   const { planLogin, chatGptLogin, apiKey } = options.access
   const agent = keyAgent(options)
   // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
   const key = options.sandboxed ? `OPENAI_API_KEY${agent === 'opencode' ? ' and PULLD_OPENCODE_MODEL' : ''}` : 'CODEX_API_KEY'
   const codexInstalled = findProgram('codex', options.env.PATH) !== undefined
+  // Codex needs its name in the command, because a login file of Claude Code stops every other choice of a login.
+  const chatGptPlan = [
+    '',
+    '  Your ChatGPT plan',
+    codexInstalled ? '    Run:' : '    Install Codex from https://learn.chatgpt.com/docs/codex/cli. Then run:',
+    '    codex login',
+    `    ${reviewCommand} --driver codex`,
+  ]
   return [
-    ...(planLogin._tag === 'Allowed'
-      ? [
-          'Use one of these:',
-          '',
-          '  Your Claude plan',
-          '    Install Claude Code from https://claude.com/claude-code. Then run:',
-          '    claude auth login',
-          ...(codexInstalled || chatGptLogin._tag === 'Refused' ? [] : ['', '  Your ChatGPT plan', '    Install Codex from https://learn.chatgpt.com/docs/codex/cli. Then run:', '    codex login']),
-        ]
-      : ['Use one of these instead:']),
+    ...(!namesClaude
+      ? ['Or use one of these:', ...(chatGptLogin._tag === 'Allowed' ? chatGptPlan : [])]
+      : planLogin._tag === 'Allowed'
+        ? [
+            'Use one of these:',
+            '',
+            '  Your Claude plan',
+            '    Install Claude Code from https://claude.com/claude-code. Then run:',
+            '    claude auth login',
+            ...(codexInstalled || chatGptLogin._tag === 'Refused' ? [] : chatGptPlan),
+          ]
+        : ['Use one of these instead:']),
     '',
     '  A model on this machine',
     '    Start Ollama. Set PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL. Then run:',
@@ -342,15 +352,20 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
   const claude = usesClaude ? await options.claude?.() : undefined
   if (claude?._tag === 'Err') {
     const failure = describe(claude.error)
-    const next = `${failure.next}\n\n${useInstead}`
-    return useInstead ? { ...failure, remedy: next, next } : failure
+    const others = alternative
+      // The order in a profile says which one comes first. Our own setup wrote Claude first, so that is no choice.
+      ? [useInstead, requested === 'auto' && `To always use ${PROVIDER_LABELS[alternative.kind]} first, set this in ${localProfilePath(env)}:\n  driverOrder: [${[...new Set([alternative.kind, ...options.profile?.driverOrder ?? []])].join(', ')}]`]
+      // A login file can stay after the person removed Claude Code.
+      : [!findProgram('claude', env.PATH) && otherWays(options, reviewCommand, false)]
+    const next = [failure.next, ...others].filter(Boolean).join('\n\n')
+    return next === failure.next ? failure : { ...failure, remedy: next, next }
   }
   if (alternative) {
     return {
       detail: requested === 'auto'
         ? 'No configured agent provider is ready for a local review.'
         : requested === 'http' && !problem ? 'You did not set up a local model.' : unavailable,
-      remedy: `Run "pulld review --driver ${alternative.kind}" or update your profile.`,
+      remedy: `Run "npx pulldemon review --driver ${alternative.kind}" or update your profile.`,
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
@@ -371,7 +386,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
-    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${keyAgent(options) === 'opencode' ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${keyAgent(options) === 'opencode' ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "npx pulldemon review --driver http".`,
     next: otherWays(options, reviewCommand),
   }
 }

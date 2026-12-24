@@ -195,7 +195,7 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
     const backend = createControlSocketUiBackend({ socketPath, e2eeKeyPath: keyPath })
     const offline = await backend.getStatus()
     expect(offline.online).toBe(false)
-    expect(offline.message).toContain('pulld start')
+    expect(offline.message).toContain('pulldemon start')
     expect(offline.publicKey).toBe(keyRes.value.keyPair.publicKey)
     expect((await backend.pause('all'))._tag).toBe('Err')
 
