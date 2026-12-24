@@ -3085,7 +3085,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   /** Turns off the auto-merge that we turned on ourselves. */
   const stopAutoMerge = async (): Promise<AutoMergeOwner> => options.dryRun || trigger !== 'pr_review' || effectivePrNumber === undefined || !hasGitHubAuth
     ? 'nobody'
-    : stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, readOwnLogin })
+    : stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, headSha: options.headSha, readOwnLogin })
 
   /** Everything after this reads the ending, and nothing else decides one. Auto-merge stops first, unless this ending may merge. */
   const decideEnding = async (facts: ReviewerFacts, known: Partial<PullRequestFacts> = {}): Promise<ReviewEnding> => {

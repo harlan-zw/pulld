@@ -83,7 +83,7 @@ export async function publishSkip({ github, repoPath, overviewId, readOwnLogin, 
   because: EndedAs<'skipped'>['because']
 } & Pick<PullRequestFacts, 'openBlocker' | 'hasCheck'>): Promise<Result<{ ending: ReviewEnding, title: string, summary: string }>> {
   const { prNumber, previousReview, repository, headSha, runUrl } = comment
-  const autoMerge = await stopOwnAutoMerge({ github, repoPath, prNumber, readOwnLogin })
+  const autoMerge = await stopOwnAutoMerge({ github, repoPath, prNumber, headSha, readOwnLogin })
   const ending = endReview({ reviewer: 'was not asked', because }, { openBlocker, hasCheck, autoMerge })
   const status: WorkingStatus = {
     result: 'skipped',

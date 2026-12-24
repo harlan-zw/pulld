@@ -95,15 +95,18 @@ export async function stopOwnAutoMerge(options: {
   github: Pick<GitHubRestHelper, 'request'>
   repoPath: string
   prNumber: number
+  /** The commit of this run. A newer one has a run of its own, and that one decides about auto-merge. */
+  headSha: string | undefined
   readOwnLogin: () => Promise<string | undefined>
 }): Promise<AutoMergeOwner> {
-  const { github, repoPath, prNumber } = options
+  const { github, repoPath, prNumber, headSha } = options
   const read = await github.request('read', `${repoPath}/pulls/${prNumber}`)
   const pr = read._tag === 'Ok' ? githubObject(read.value.data) : null
   if (!pr)
     return 'unknown'
   const autoMerge = githubObject(pr.auto_merge)
-  if (!autoMerge)
+  const newest = githubObject(pr.head)?.sha
+  if (!autoMerge || (headSha && typeof newest === 'string' && newest.toLowerCase() !== headSha.toLowerCase()))
     return 'nobody'
   const owner = githubObject(autoMerge.enabled_by)
   const ownLogin = await options.readOwnLogin()

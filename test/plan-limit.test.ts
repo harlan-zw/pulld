@@ -81,6 +81,7 @@ describe('auto-merge after a plan limit', () => {
     { name: 'GitHub reports an error', pr: by('pulld-bot[bot]', 'Bot'), reply: { data: null, errors: [{ message: 'no' }] }, writes: 1, owner: 'we' },
     { name: 'GitHub refuses the write', pr: by('pulld-bot[bot]', 'Bot'), writes: 1, owner: 'we' },
     { name: 'the pull request cannot be read', writes: 0, owner: 'unknown' },
+    { name: 'it belongs to the review of a newer commit', pr: { ...by('pulld-bot[bot]', 'Bot'), head: { sha: 'b'.repeat(40) } }, writes: 0, owner: 'nobody' },
   ])('leaves it to $owner when $name', async ({ pr, reply, writes, owner, ownLogin }) => {
     const sent: unknown[] = []
     const failure = err({ _tag: 'Authorization' as const, message: 'Refused' })
@@ -90,7 +91,7 @@ describe('auto-merge after a plan limit', () => {
       sent.push(init?.body)
       return reply ? ok({ data: reply } as never) : failure
     }
-    expect(await stopOwnAutoMerge({ github: { request }, repoPath: '/repos/acme/app', prNumber: 7, readOwnLogin: async () => ownLogin === null ? undefined : ownLogin ?? 'pulld-bot[bot]' })).toBe(owner)
+    expect(await stopOwnAutoMerge({ github: { request }, repoPath: '/repos/acme/app', prNumber: 7, headSha: 'a'.repeat(40), readOwnLogin: async () => ownLogin === null ? undefined : ownLogin ?? 'pulld-bot[bot]' })).toBe(owner)
     expect(sent).toHaveLength(writes)
     if (writes)
       expect(sent[0]).toMatchObject({ variables: { pullRequestId: 'PR_1' } })

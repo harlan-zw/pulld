@@ -2847,7 +2847,7 @@ export async function publishWebhookJobOutputs(options: {
     if (ending.mayMerge || revisionMovedDuringPublish || prNumber === undefined || !expectsReview)
       return ending
     // A push keeps the auto-merge that we turned on for an earlier commit, and only a ready review may keep it on.
-    return endReview(facts, { ...pull, autoMerge: await stopOwnAutoMerge({ github, repoPath, prNumber, readOwnLogin: async () => (await resolveTrustOptions()).actorLogin }) })
+    return endReview(facts, { ...pull, autoMerge: await stopOwnAutoMerge({ github, repoPath, prNumber, headSha: options.record.headSha, readOwnLogin: async () => (await resolveTrustOptions()).actorLogin }) })
   }
   const ending = await decideEnding()
 
