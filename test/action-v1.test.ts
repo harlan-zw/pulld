@@ -3033,8 +3033,8 @@ describe('pulld action v1', () => {
     const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
     await execFileAsync('git', ['checkout', '-b', 'feat/huge-sec'], { cwd: repoDir })
-    // Exceed MAX_CAPTURED_PR_DIFF_CHARS (200_000) so capturedDiff.truncated === true
-    await writeFile(join(repoDir, 'big.ts'), `export const data = "${'x'.repeat(210_000)}"\n`, 'utf8')
+    // Exceed MAX_CAPTURED_PR_DIFF_CHARS so capturedDiff.truncated === true
+    await writeFile(join(repoDir, 'big.ts'), `export const data = "${'x'.repeat(530_000)}"\n`, 'utf8')
     await execFileAsync('git', ['commit', '-am', 'huge diff'], { cwd: repoDir })
     const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
@@ -3234,7 +3234,11 @@ describe('pulld action v1', () => {
     expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
   })
 
-  it('requires a complete pinned diff for dedicated security passes without falsely blocking complete >64KiB snapshot diffs', async () => {
+  it.each([
+    ['80,000', 80_000],
+    // Real pull requests of this size were refused before.
+    ['330,000', 330_000],
+  ])('requires a complete pinned diff for dedicated security passes without falsely blocking a complete snapshot diff of %s characters', async (_label, diffChars) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-complete-diff-'))
     tempDirs.push(repoDir)
 
@@ -3248,8 +3252,8 @@ describe('pulld action v1', () => {
     const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
     await execFileAsync('git', ['checkout', '-b', 'feat/medium-sec'], { cwd: repoDir })
-    // 80,000 chars: exceeds the 64 KiB metadata fallback cap, but well within MAX_CAPTURED_PR_DIFF_CHARS (200,000)
-    await writeFile(join(repoDir, 'medium.ts'), `export const data = "${'m'.repeat(80_000)}"\n`, 'utf8')
+    // Exceeds the 64 KiB metadata fallback cap, but stays within MAX_CAPTURED_PR_DIFF_CHARS.
+    await writeFile(join(repoDir, 'medium.ts'), `export const data = "${'m'.repeat(diffChars)}"\n`, 'utf8')
     await execFileAsync('git', ['commit', '-am', 'medium diff'], { cwd: repoDir })
     const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
@@ -3311,7 +3315,7 @@ describe('pulld action v1', () => {
     }
     expect(jobsPosted).toBe(0)
 
-    // (b) Complete snapshot diff (80 KiB > 64 KiB fallback cap, < 200 KiB snapshot cap) must NOT be falsely blocked
+    // (b) Complete snapshot diff (over the 64 KiB fallback cap, under the snapshot cap) must NOT be falsely blocked
     //     even if contextJson.diff also carries a >64 KiB diff string.
     const completeSnapshotRes = await runAction({
       relayUrl: 'https://relay.pulld.dev',
