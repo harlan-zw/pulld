@@ -1594,7 +1594,7 @@ describe('cli onboard command', () => {
       expect(statusOut).toContain('pool=laptop')
       expect(statusOut).toContain('mode=laptop')
       expect(statusOut).toContain('patch')
-      expect(statusOut).toContain('state=paused')
+      expect(statusOut).toContain('state=paused  Paused until you run "pulld resume patch".')
 
       let resumeOut = ''
       const resumeCode = await runCli(['resume', '--socket', socketPath, '--json'], {
