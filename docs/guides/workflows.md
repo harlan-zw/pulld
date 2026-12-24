@@ -67,8 +67,15 @@ outsideAuthors: # only these logins
 Triage of an outside issue has no write tools. It can post one triage comment and set the matching label.
 
 The same setting covers the title and description of pull requests by bots and outside authors.
-By default, a review reads the changes but leaves that text out. The comment says so under **Review context**. A maintainer can include the text for one pull request by asking your GitHub App for a review in a comment.
-List your own agent here if it opens pull requests and you want the reviewer to read its descriptions.
+By default, a review reads the changes but leaves that text out. The comment says so. A maintainer can include the text for one pull request by asking your GitHub App for a review in a comment.
+Your own agent needs no entry for its pull requests. A review reads the title and description of a pull request by a GitHub App when GitHub shows that the App belongs to:
+
+- The owner of the repository.
+- A person who can push to the repository.
+
+A private App, or an App of a company such as Renovate, needs an entry in `outsideAuthors`.
+If your own App copies words by strangers into its pull requests, the review reads those too. A job that can write, such as an automatic repair, does not get them.
+An issue by an App always counts as an issue from outside.
 
 If you use the GitHub App route of a relay instead of a workflow, the same rules apply, with two additions:
 

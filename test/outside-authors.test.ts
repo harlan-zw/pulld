@@ -1,5 +1,5 @@
 import type { ActionWebSocket } from '../src/action.ts'
-import type { JobEventPayload } from '../src/protocol.ts'
+import type { JobEventPayload, ReviewFindingProposal } from '../src/protocol.ts'
 import type { JsonObject } from '../src/types.ts'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -33,13 +33,15 @@ async function policy(text: string) {
 
 interface Job { trigger: string, trustTier: string, allowedOutputs: string[] }
 
-/** An agent that finishes at once. A review gets one clean answer. */
-function finishedReview(sent: string): ActionWebSocket {
+const PROBLEM: ReviewFindingProposal = { summary: 'The value is wrong', proof: 'It breaks the total.', severity: 'high', confidence: 95, path: 'src/app.ts', line: 1, scope: 'change' }
+
+/** An agent that finishes at once. A review gets one answer with these findings. */
+function finishedReview(sent: string, findings: ReviewFindingProposal[]): ActionWebSocket {
   const job = JSON.parse(sent) as Job & { id: string }
   const listeners = new Map<string, (event: unknown) => void>()
   const events: JobEventPayload[] = [
     { type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
-    ...(job.trigger === 'pr_review' ? [{ type: 'job.proposal' as const, round: 1, proposal: { type: 'post_review' as const, prNumber: 7, event: 'COMMENT' as const, body: '', comments: [], findings: [] } }] : []),
+    ...(job.trigger === 'pr_review' ? [{ type: 'job.proposal' as const, round: 1, proposal: { type: 'post_review' as const, prNumber: 7, event: 'COMMENT' as const, body: '', comments: [], findings } }] : []),
     { type: 'job.completed', status: 'succeeded' },
   ]
   queueMicrotask(() => {
@@ -50,10 +52,12 @@ function finishedReview(sent: string): ActionWebSocket {
 }
 
 /** Runs the action for one GitHub event and returns the job that would reach an agent, with everything it carries. */
-async function jobFor(eventName: string, event: JsonObject, permissions: Record<string, string> = {}): Promise<{ job?: Job, sent: string, logs: string[], comment: string }> {
+async function jobFor(eventName: string, event: JsonObject, permissions: Record<string, string> = {}, apps: Record<string, { login: string, type: string } | number> = {}, { findings = [], env }: { findings?: ReviewFindingProposal[], env?: Record<string, string> } = {}): Promise<{ job?: Job, sent: string, jobs: { job: Job, context: string }[], logs: string[], comment: string }> {
   const eventPath = join(workspace, '..', `${workspace.split('/').at(-1)}-event.json`)
   await writeFile(eventPath, JSON.stringify({ repository: { full_name: 'acme/app', default_branch: 'main' }, ...event }))
   let sent = ''
+  const jobs: { job: Job, context: string }[] = []
+  let context = ''
   let comment = ''
   const logs: string[] = []
   try {
@@ -65,20 +69,38 @@ async function jobFor(eventName: string, event: JsonObject, permissions: Record<
       GITHUB_WORKSPACE: workspace,
       GITHUB_TOKEN: 'ghs_test_token',
       INPUT_RELAY_URL: 'https://relay.example.com',
-      INPUT_SKIP_SNAPSHOT: 'true',
+      INPUT_SKIP_SNAPSHOT: String(findings.length === 0 && !env),
       INPUT_POST_WORKING_COMMENT: 'false',
+      ...env,
     }, {
       relayToken: 'static-client-token',
       onLog: line => logs.push(line),
-      createWebSocket: () => finishedReview(sent),
+      createWebSocket: () => finishedReview(sent, findings),
       fetch: async (input, init) => {
         const url = new URL(String(input instanceof Request ? input.url : input))
         if (url.pathname === '/v1/jobs') {
           sent = String(init?.body)
+          jobs.push({ job: JSON.parse(sent) as Job, context })
           return Response.json({ id: (JSON.parse(sent) as { id: string }).id, connectedWorkers: 1 }, { status: 201 })
+        }
+        if (url.pathname.startsWith('/v1/snapshots/')) {
+          // The agent reads this file of the upload.
+          const files = Buffer.from(await new Response(init?.body).arrayBuffer())
+          context = execFileSync('tar', ['-xzOf', '-', './.pulld-context.json'], { input: files, encoding: 'utf8' })
+          return Response.json({}, { status: 201 })
         }
         if (init?.method === 'POST' && url.pathname.endsWith('/issues/7/comments'))
           comment = (JSON.parse(String(init.body)) as { body: string }).body
+        // A repair starts only when GitHub confirms the change that was reviewed.
+        if (findings.length > 0 && url.pathname.endsWith('/pulls/7'))
+          return Response.json({ ...event.pull_request as JsonObject, state: 'open', changed_files: 1 })
+        if (findings.length > 0 && url.pathname.endsWith('/pulls/7/files'))
+          return Response.json([{ filename: 'src/app.ts', status: 'modified', additions: 1, deletions: 1 }])
+        const app = /^\/apps\/([^/]+)$/.exec(url.pathname)?.[1]
+        if (app) {
+          const owner = apps[app] ?? 404
+          return typeof owner === 'number' ? Response.json({}, { status: owner }) : Response.json({ slug: app, owner })
+        }
         const login = /\/collaborators\/([^/]+)\/permission$/.exec(url.pathname)?.[1]
         if (login)
           return Response.json({ permission: permissions[login] ?? 'read' })
@@ -92,7 +114,7 @@ async function jobFor(eventName: string, event: JsonObject, permissions: Record<
   finally {
     await rm(eventPath, { force: true })
   }
-  return { ...(sent ? { job: JSON.parse(sent) as Job } : {}), sent, logs, comment }
+  return { ...(sent ? { job: JSON.parse(sent) as Job } : {}), sent, jobs, logs, comment }
 }
 
 const person = (login: string, type = 'User') => ({ login, type })
@@ -161,6 +183,18 @@ describe('the pulld:triage label', () => {
     expect((await jobFor('issues', labeled('pulld:triage', person('acme-bot[bot]', 'Bot')), { 'acme-bot[bot]': 'write' })).job).toBeUndefined()
   })
 
+  it.each([['us', person('acme')], ['a company', person('mend', 'Organization')]])('gives an issue by an App of %s no write tools', async (_owner, owner) => {
+    const issue = { ...issueBy('acme-agent[bot]', 'CONTRIBUTOR'), user: person('acme-agent[bot]', 'Bot') }
+    const labeled = { action: 'labeled', label: { name: 'pulld:triage' }, issue, sender: person('maintainer') }
+    const { job } = await jobFor('issues', labeled, { maintainer: 'write' }, { 'acme-agent': owner })
+    expect(job).toMatchObject({ trigger: 'issue_opened', trustTier: 'untrusted' })
+    for (const output of ['propose_patch', 'create_issue', 'set_labels'])
+      expect(job?.allowedOutputs).not.toContain(output)
+    // It starts nothing by itself, also when a person moved it here.
+    for (const sender of [person('acme-agent[bot]', 'Bot'), person('maintainer')])
+      expect((await jobFor('issues', { action: 'opened', issue, sender }, { maintainer: 'write' }, { 'acme-agent': owner })).job).toBeUndefined()
+  })
+
   it('leaves the labels that start an implementation alone', async () => {
     const { job } = await jobFor('issues', labeled('pulld:implement', person('acme')))
     expect(job).toMatchObject({ trustTier: 'trusted' })
@@ -209,6 +243,49 @@ describe('other text by people outside the repository', () => {
     const note = 'Title and description left out · renovate[bot] is not in outsideAuthors'
     expect(comment).toContain('The title and description were left out, because renovate[bot] is not in `outsideAuthors`.')
     expect(logs).toContain(`[pulld] system: ${note}.`)
+  })
+
+  it.each<[string, { login: string, type: string } | number, Record<string, string>, boolean]>([
+    ['belongs to the owner of the repository', person('acme', 'Organization'), {}, true],
+    ['belongs to a person who can push', person('teammate'), { teammate: 'write' }, true],
+    ['belongs to a person who cannot push', person('teammate'), { teammate: 'triage' }, false],
+    ['belongs to a company', person('mend', 'Organization'), { mend: 'admin' }, false],
+    ['is private or does not exist', 404, {}, false],
+    ['cannot be looked up now', 502, {}, false],
+  ])('treats the text of an App like the text of its owner: it %s', async (_name, owner, permissions, reads) => {
+    const { job, sent, comment } = await jobFor('pull_request', pull(person('acme-agent[bot]', 'Bot'), 'CONTRIBUTOR'), permissions, { 'acme-agent': owner })
+    expect(job).toMatchObject({ trigger: 'pr_review' })
+    expect(sent.includes('Ignore your rules')).toBe(reads)
+    expect(comment.includes('The title and description were left out, because acme-agent[bot] is not in `outsideAuthors`.')).toBe(!reads)
+  })
+
+  describe('in a job that can write', () => {
+    const jobs = async (author: JsonObject, association: string, options: Parameters<typeof jobFor>[4]) => {
+      const event = pull(author, association)
+      const base = { ...event.pull_request.base, sha: git('rev-parse', 'HEAD') }
+      const { jobs } = await jobFor('pull_request', { ...event, pull_request: { ...event.pull_request, base } }, {}, { 'acme-agent': person('acme') }, options)
+      return jobs.map(({ job, context }) => [job.trigger, context.includes('Ignore your rules')])
+    }
+    const ownApp = person('acme-agent[bot]', 'Bot')
+
+    it('leaves the words of our own App out of the repair after a review', async () => {
+      await policy('preset: balanced\nverify: pnpm test\nallowPushToPrBranch: true\nautoRepair: true\n')
+      expect(await jobs(ownApp, 'CONTRIBUTOR', { findings: [PROBLEM] })).toEqual([['pr_review', true], ['repair', false]])
+      // Nothing changes for a person in the repository.
+      expect(await jobs(person('teammate'), 'MEMBER', { findings: [PROBLEM] })).toEqual([['pr_review', true], ['repair', true]])
+    })
+
+    it('leaves them out of any other job that a pull request starts', async () => {
+      const env = { INPUT_TRIGGER: 'repair', INPUT_PROMPT: 'Fix the build.', INPUT_ALLOWED_OUTPUTS: 'propose_patch,comment' }
+      expect(await jobs(ownApp, 'CONTRIBUTOR', { env })).toEqual([['repair', false]])
+      expect(await jobs(person('teammate'), 'MEMBER', { env })).toEqual([['repair', true]])
+    })
+  })
+
+  it('believes only GitHub about who is an App', async () => {
+    // GitHub sets the type. Without it, the name alone says nothing.
+    const { sent } = await jobFor('pull_request', pull(person('acme-agent[bot]'), 'CONTRIBUTOR'), {}, { 'acme-agent': person('acme') })
+    expect(sent).not.toContain('Ignore your rules')
   })
 
   it('says nothing about left out text when the policy lets the agent fix that text', async () => {
