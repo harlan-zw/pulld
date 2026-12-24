@@ -3122,6 +3122,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
+      // A half renewed login signs the owner out. Whatever runs us can kill all that is left when this ends.
+      const slow = setTimeout(log, 1000, 'Waiting until an agent program saved its new login.')
+      await Promise.all(options.drivers.map(driver => driver.finish?.()))
+      clearTimeout(slow)
+
       forceAbortTrigger = null
       stopped = true
       clearInterval(recheckTimer)

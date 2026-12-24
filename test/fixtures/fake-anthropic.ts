@@ -44,9 +44,11 @@ function createCertificate(folder: string): { key: string, cert: string, certifi
   return { key: readFileSync(join(folder, 'api.key'), 'utf8'), cert: readFileSync(join(folder, 'api.pem'), 'utf8'), certificate: join(folder, 'ca.pem') }
 }
 
-export async function startFakeAnthropic(folder: string, tools: ToolRequest[], finalText: string): Promise<FakeAnthropic> {
+/** `endless` asks for the same tools again and again, so the review never ends by itself. A renewal takes `renewalMs`. */
+export async function startFakeAnthropic(folder: string, tools: ToolRequest[], finalText: string, { endless = false, renewalMs = 0 } = {}): Promise<FakeAnthropic> {
   const { key, cert, certificate } = createCertificate(folder)
   const seen: Omit<FakeAnthropic, 'proxy' | 'close'> = { certificate, logins: [], renewed: [], toolNames: new Set(), answers: [], otherHosts: [] }
+  const answered = new Set<string>()
 
   const respond = (request: IncomingMessage, body: string, response: ServerResponse): void => {
     const json = (status: number, value: unknown) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value))
@@ -56,7 +58,8 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
         return
       }
       seen.renewed.push(nameLogin(body))
-      json(200, { token_type: 'Bearer', access_token: 'sk-ant-oat01-FAKE-RENEWED', refresh_token: 'sk-ant-ort01-FAKE-RENEWED', expires_in: 28_800, scope: 'user:inference user:profile' })
+      // The new login exists from now on, also when nobody waits for the answer.
+      setTimeout(json, renewalMs, 200, { token_type: 'Bearer', access_token: 'sk-ant-oat01-FAKE-RENEWED', refresh_token: 'sk-ant-ort01-FAKE-RENEWED', expires_in: 28_800, scope: 'user:inference user:profile' })
       return
     }
     if (!request.url?.startsWith('/v1/messages')) {
@@ -74,16 +77,19 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
       seen.toolNames.add(tool.name)
     const results = input.messages.flatMap(message => Array.isArray(message.content) ? message.content.filter(part => part.type === 'tool_result') : [])
     for (const result of results) {
-      const tool = tools[Number(result.tool_use_id?.split('_')[1])]
-      if (tool)
+      const id = result.tool_use_id ?? ''
+      const tool = tools[Number(id.split('_')[1])]
+      // Claude sends the older results again with each request.
+      if (tool && !answered.has(id))
         seen.answers.push({ ...tool, refused: result.is_error === true, text: typeof result.content === 'string' ? result.content : JSON.stringify(result.content) })
+      answered.add(id)
     }
     // `/code-review` counts only when its reviewer opened the patch and got its lines, so it does that first.
     const isOwnReview = body.includes('Review target: ')
-    const readPatch = isOwnReview ? [{ type: 'tool_use', id: 'toolu_patch', name: 'Read', input: { file_path: '.pulld-diff.patch' } }] : []
-    const useTools = (input.tools ?? []).length > 0 && results.length === 0 && readPatch.length + tools.length > 0
+    const readPatch = isOwnReview ? [{ type: 'tool_use', id: `toolu_patch_${seen.logins.length}`, name: 'Read', input: { file_path: '.pulld-diff.patch' } }] : []
+    const useTools = (input.tools ?? []).length > 0 && (endless || results.length === 0) && readPatch.length + tools.length > 0
     const content = useTools
-      ? [...readPatch, ...tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}`, name: tool.name, input: tool.input }))]
+      ? [...readPatch, ...tools.map((tool, index) => ({ type: 'tool_use', id: `toolu_${index}_${seen.logins.length}`, name: tool.name, input: tool.input }))]
       // `/code-review` wants a plain list of problems. This one is empty.
       : [{ type: 'text', text: isOwnReview ? '[]' : finalText }]
     const message = { id: 'msg_fake', type: 'message', role: 'assistant', model: input.model, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }

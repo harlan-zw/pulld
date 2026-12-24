@@ -2678,6 +2678,42 @@ describe('startPulldDaemon', () => {
       expect(sentence).toContain(step)
   })
 
+  it('ends only after a program saved its new login, also when the job is cancelled', async () => {
+    const ws = new MockWebSocket('ws://localhost')
+    let saveLogin = () => {}
+    const saved = new Promise<void>((resolve) => {
+      saveLogin = resolve
+    })
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-saves-login',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: ({ signal }) => new Promise(resolve => signal.addEventListener('abort', () => resolve(err({ _tag: 'Permanent', message: 'cancelled' })))),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        finish: () => saved,
+      }],
+      env: {},
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    ws.open()
+    await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+    ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ backend: 'auto', allowedOutputs: ['post_review'] }) })
+    await waitFor(() => handle.activeJobIds().length === 1)
+    let isStopped = false
+    const stopping = handle.stop('test', { force: true }).then(() => {
+      isStopped = true
+    })
+    await waitFor(() => handle.activeJobIds().length === 0)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(isStopped).toBe(false)
+    saveLogin()
+    await stopping
+  })
+
   it.runIf(process.platform === 'linux').each([
     ['a review', { trigger: 'pr_review', trustTier: 'trusted', allowedOutputs: ['post_review'] }, true],
     ['a repair, because it has a shell', { trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['comment', 'propose_patch'] }, false],
