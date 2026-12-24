@@ -2,7 +2,7 @@ import type { MacLogin } from '../src/drivers/types.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -180,7 +180,12 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
 
     outside('/usr/bin/open', ['-g', app])
     outside('/bin/launchctl', submit('outside'))
-    await sleep(3000)
+    // Both programs start on their own, and a busy Mac needs a while for that.
+    const start = Date.now()
+    const isWritten = (name: string) => existsSync(proof(name)) && readFileSync(proof(name), 'utf8') === 'private notes'
+    while (!['open', 'launchctl'].every(isWritten) && Date.now() - start < 30_000)
+      await sleep(100)
+    const patience = Math.max(3000, 2 * (Date.now() - start))
     for (const name of ['open', 'launchctl']) {
       expect(await readFile(proof(name), 'utf8'), name).toBe('private notes')
       await rm(proof(name))
@@ -189,10 +194,10 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
 
     run('/usr/bin/open', ['-g', app])
     run('/bin/launchctl', submit('inside'))
-    await sleep(3000)
+    await sleep(patience)
     expect(existsSync(proof('open'))).toBe(false)
     expect(existsSync(proof('launchctl'))).toBe(false)
-  })
+  }, 120_000)
 
   it('reaches its own tool socket, and no other one', async () => {
     const { home, rootDir, run } = await startJob()

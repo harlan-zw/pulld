@@ -1304,6 +1304,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let textLeftOut: string | undefined
   const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
+  // With a personal token, our comment belongs to a person, so GitHub starts a run for it. That run would answer itself.
+  if (eventAction === 'created' && typeof payloadComment?.body === 'string' && /^<!-- pulld:[^>]+-->\s*$/m.test(payloadComment.body))
+    return returnNeutralNoOp('Ignoring a comment by Pulldemon itself. Exiting neutrally.')
+
   // Zero-LLM `@pulld` command router & 1-click checkbox router on `issue_comment` when prompt is empty.
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
     const commentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
