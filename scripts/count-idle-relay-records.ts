@@ -74,10 +74,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Cloudflare sends the rows as lists beside the column names. */
-function readRows(result: unknown): Row[] {
-  const answer = Array.isArray(result) ? result[0] : result
-  const table = isRecord(answer) && isRecord(answer.results) ? answer.results : answer
+/** Cloudflare sends one table for each query, with the rows as lists beside the column names. */
+export function readRows(result: unknown): Row[] {
+  const table: unknown = isRecord(result) && Array.isArray(result.results) ? result.results[0] : undefined
   if (!isRecord(table) || !Array.isArray(table.columns) || !Array.isArray(table.rows))
     throw new Error('Cloudflare gave an answer that this script cannot read.')
   const { columns, rows } = table

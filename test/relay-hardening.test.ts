@@ -15,7 +15,7 @@ import {
   verifyTenantDaemonToken,
 } from '../relay/src/oidc.ts'
 import { createByteCapTransformStream, proxyCodeloadSnapshot, verifyMergeCommitSecondParentPublic } from '../relay/src/webhook.ts'
-import { countIdleRecords } from '../scripts/count-idle-relay-records.ts'
+import { countIdleRecords, readRows } from '../scripts/count-idle-relay-records.ts'
 import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
@@ -825,6 +825,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     for (const part of [left, active, unknown])
       await part.wakeByAlarm()
     expect(await count()).toEqual({ 'Names of computers': { old: 0, kept: 2 }, 'Account numbers': { old: 0, kept: 3 }, 'Order numbers': { old: 0, kept: 1 } })
+    // The answer of Cloudflare to one query.
+    expect(readRows({ results: [{ columns: ['old', 'all'], rows: [[2, 3]], meta: { rows_read: 3, rows_written: 0 } }] })).toEqual([{ old: 2, all: 3 }])
+    expect(() => readRows({ results: [] })).toThrow('cannot read')
     expect(readFileSync('scripts/count-idle-relay-records.ts', 'utf8')).not.toMatch(/\b(?:DELETE|DROP|UPDATE|INSERT|REPLACE|ALTER|CREATE|PRAGMA)\b/)
   })
 
