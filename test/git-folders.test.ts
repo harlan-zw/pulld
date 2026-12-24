@@ -108,13 +108,24 @@ describe('files that look like a Git folder', () => {
     expect(existsSync(marker)).toBe(false)
   })
 
-  it('keeps other Git settings of the environment', () => {
-    expect(withExplicitGitFolders({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c' })).toEqual({
-      GIT_CONFIG_COUNT: '2',
-      GIT_CONFIG_KEY_0: 'a.b',
-      GIT_CONFIG_VALUE_0: 'c',
-      GIT_CONFIG_KEY_1: 'safe.bareRepository',
-      GIT_CONFIG_VALUE_1: 'explicit',
+  describe('the setting for Git', () => {
+    const own = { PATH: process.env.PATH, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.email', GIT_CONFIG_VALUE_0: 'ana@example.org', GIT_CONFIG_PARAMETERS: `'user.name=Ana B'` }
+    const ask = async (env: NodeJS.ProcessEnv, name: string): Promise<string> => (await execFileAsync('git', ['config', '--get', name], { cwd: await tempDir(), env })).stdout.trim()
+
+    it('stays beside the other settings of the environment', async () => {
+      const env = withExplicitGitFolders(own)
+      expect(await ask(env, 'safe.bareRepository')).toBe('explicit')
+      expect(await ask(env, 'user.email')).toBe('ana@example.org')
+      expect(await ask(env, 'user.name')).toBe('Ana B')
+    })
+
+    it('stays when an agent program drops variables with KEY in the name', async () => {
+      const kept = Object.entries(withExplicitGitFolders({ PATH: process.env.PATH })).filter(([name]) => !name.includes('KEY'))
+      expect(await ask(Object.fromEntries(kept), 'safe.bareRepository')).toBe('explicit')
+    })
+
+    it('wins over an earlier value', async () => {
+      expect(await ask(withExplicitGitFolders({ PATH: process.env.PATH, GIT_CONFIG_PARAMETERS: `'safe.bareRepository=all'` }), 'safe.bareRepository')).toBe('explicit')
     })
   })
 
