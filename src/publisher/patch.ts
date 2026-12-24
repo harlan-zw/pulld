@@ -27,7 +27,7 @@ import {
 } from '../manifest-guard.ts'
 import { formatPrPatchDisclosure } from '../pr-conformance.ts'
 import { isProtectedPath } from '../profile.ts'
-import { gitHubLogin, projectGitArgs, withMachinePath } from '../project-git.ts'
+import { gitHubLogin, projectGitArgs, projectGitEnv, withMachinePath } from '../project-git.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
@@ -349,7 +349,7 @@ function createDefaultGitRunner(apiUrl: string, authToken?: string): (args: stri
   }
   return async (args, cwd) => {
     // A patch holds the pointer of a large file, so Git LFS has nothing to download.
-    const env: NodeJS.ProcessEnv = { ...withMachinePath(process.env), GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1' }
+    const env: NodeJS.ProcessEnv = { ...withMachinePath(projectGitEnv(process.env)), GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1' }
     if (authToken) {
       login ??= findLogin(authToken, cwd, { ...env }).then(ok, () => err<TaskFailure>({ _tag: 'Configuration', message: `Pulldemon cannot read the address of the GitHub API or server: ${apiUrl}` }))
       const found = await login
@@ -440,7 +440,7 @@ export async function publishProposePatch(
         return options.runGit(args, options.workspaceDir!)
       return execFileAsync('git', projectGitArgs(args), {
         cwd: options.workspaceDir!,
-        env: withMachinePath(process.env),
+        env: withMachinePath(projectGitEnv(process.env)),
         encoding: 'buffer',
         maxBuffer,
       }).then(({ stdout }) => ok(preserveRawUtf8 ? stdout.toString('utf8') : UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {

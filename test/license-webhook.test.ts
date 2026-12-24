@@ -1,9 +1,9 @@
 import { Buffer } from 'node:buffer'
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { handleLicenseWebhook } from '../relay/src/license-webhook.ts'
-import { generatePulldLicenseKeyPair, verifyPulldLicense } from '../src/license.ts'
+import { generatePulldLicenseKeyPair, signPulldLicense, verifyPulldLicense } from '../src/license.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -275,6 +275,12 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
         hideBranding: true,
       },
     })
+
+    // The steps in relay/README.md make the same key by hand. The provider and the tier are part of it.
+    const byHand = (order: string, tier: 'pro' | 'team') => signPulldLicense({ tier, sub: `order:${createHash('sha256').update(order).digest('hex')}`, hideBranding: true }, keys.privateKeyPem)
+    expect(byHand('polar:ord_polar_123', 'team')).toEqual({ _tag: 'Ok', value: mintedKey })
+    expect(byHand('ord_polar_123', 'team')).not.toEqual({ _tag: 'Ok', value: mintedKey })
+    expect(byHand('polar:ord_polar_123', 'pro')).not.toEqual({ _tag: 'Ok', value: mintedKey })
 
     // Non-order.paid Polar event is acknowledged and ignored without calling delivery.
     const ignoredPayload = JSON.stringify({ type: 'order.created', data: { id: 'ord_polar_124' } })
@@ -562,11 +568,14 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
   async function checkoutRelay(config: Record<string, unknown>, db = new DatabaseSync(':memory:')) {
     const path: string = '../relay/src/index.ts'
     const { default: worker, BridgeRelay } = await import(path)
-    const relay = new BridgeRelay({ storage: { sql: createFakeSql(db), sync: async () => {} } }, config)
+    const alarms: number[] = []
+    const relay = new BridgeRelay({ getWebSockets: () => [], storage: { sql: createFakeSql(db), sync: async () => {}, getAlarm: async () => null, setAlarm: async (at: number) => void alarms.push(at) } }, config)
     const bindings = { ...config, BRIDGE_RELAY: { getByName: () => relay } }
     return {
+      alarms,
       request: (input: Request) => worker.fetch(input, bindings) as Promise<Response>,
       checkout: () => worker.fetch(new Request('https://relay.example/license/checkout'), bindings) as Promise<Response>,
+      alarm: () => relay.alarm() as Promise<void>,
       close: () => db.close(),
     }
   }
@@ -606,6 +615,8 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       expect(await (await relay.checkout()).json()).toMatchObject({ url: link.url })
       const response = await relay.request(paidEmailOrder(email))
       expect(await response.json()).toMatchObject({ delivered: true })
+      // The relay wakes up to forget the order.
+      expect(Math.round((relay.alarms[0]! - Date.now()) / 86_400_000)).toBe(90)
       const restarted = await checkoutRelay(settings, db)
       expect(await (await restarted.request(paidEmailOrder(email))).json()).toMatchObject({ duplicate: true })
       expect(send).toHaveBeenCalledTimes(1)
@@ -620,6 +631,38 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       expect(mail.html).toContain(key)
       expect(mail.subject).not.toContain(key)
       expect(mail.html.match(/(?:href|src)="[^"]*"/g)?.join(' ')).not.toContain(key)
+    }
+    finally {
+      vi.unstubAllGlobals()
+      relay.close()
+    }
+  })
+
+  it('makes a lost key again from the order number, also after the relay forgot the order', async () => {
+    const db = new DatabaseSync(':memory:')
+    const send = vi.fn(async (_mail: { text: string }) => ({ messageId: 'message-id' }))
+    const relay = await checkoutRelay({ ...mailEnv, PULLD_LICENSE_EMAIL: { send } }, db)
+    const mailedKey = (index: number) => send.mock.calls[index]![0].text.match(/pulld_lic_v1\.[\w-]+\.[\w-]+/)?.[0]
+    const orders = () => db.prepare('SELECT order_id FROM license_deliveries').all().length
+    stubStripe()
+    try {
+      await relay.request(paidEmailOrder())
+      const lost = mailedKey(0)
+      expect(orders()).toBe(1)
+
+      const later = Date.now() + 91 * 24 * 60 * 60 * 1000
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+      await relay.alarm()
+      expect(orders()).toBe(0)
+
+      // By hand, with the number that Stripe shows for the order. relay/README.md has these lines.
+      const sub = `order:${createHash('sha256').update('stripe:cs_test_mail').digest('hex')}`
+      expect(signPulldLicense({ tier: 'pro', sub, hideBranding: true }, keys.privateKeyPem)).toEqual({ _tag: 'Ok', value: lost })
+
+      // Or by the relay, when Stripe sends the order again.
+      expect(await (await relay.request(paidEmailOrder())).json()).toMatchObject({ delivered: true })
+      expect(mailedKey(1)).toBe(lost)
+      clock.mockRestore()
     }
     finally {
       vi.unstubAllGlobals()
