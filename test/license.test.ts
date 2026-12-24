@@ -418,6 +418,6 @@ describe('review summary attribution footer', () => {
     const withoutLicense = await runPlane1Publish({
       licensePublicKeyPem: keys.publicKeyPem,
     })
-    expect(withoutLicense).toContain('> Pulldemon</a>')
+    expect(withoutLicense).toContain('>Pulldemon</a>')
   })
 })

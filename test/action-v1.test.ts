@@ -10068,7 +10068,7 @@ export default async function () {
       return
     const brandedComment = await runReviewInRepo({ env: { INPUT_LICENSE_KEY: branded.value } })
     expect(brandedComment).toContain('https://example.org/agent.svg')
-    expect(brandedComment).toContain('> Sample Agent</a>')
+    expect(brandedComment).toContain('>Sample Agent</a>')
     expect(brandedComment).not.toContain('pulld.dev')
 
     const logs: string[] = []
@@ -10076,7 +10076,7 @@ export default async function () {
       env: { INPUT_ALLOWED_OUTPUTS: 'post_review', INPUT_LICENSE_KEY: 'invalid-test-license' },
       logs,
     })
-    expect(reviewOnly).toContain('> Pulldemon</a>')
+    expect(reviewOnly).toContain('>Pulldemon</a>')
     expect(reviewOnly).not.toContain('@pulld repair')
     expect(reviewOnly).not.toContain('@pulld review')
     expect(logs.join(' ')).toContain('Using the default review footer')
