@@ -554,6 +554,24 @@ describe('an earlier problem after a new push', () => {
       expect(threads.map(thread => thread.isResolved)).toEqual([true, true])
     })
 
+    it.each(['a person opened the first one again', 'GitHub refuses to close them'])('never hides a second problem with the same title behind two threads: %s', async (cause) => {
+      // Line 200 is not in the diff, so this one has no thread.
+      const second = { ...blocker, line: 200 }
+      const pr = pullRequest()
+      pr.refuses.closing = cause.startsWith('GitHub')
+      await pr.review([blocker, second])
+      if (pr.refuses.closing)
+        await pr.review([second], answer('gone'))
+      else
+        pr.threads[0]!.isResolved = true
+      expect((await pr.review([blocker, second])).threads).toHaveLength(2)
+      pr.threads[0]!.isResolved = false
+      const { comment, result } = await pr.review([second], answer('gone'))
+      expect(pr.jobs.at(-1)?.metadata?.prContext?.priorFindings?.map(({ line }) => line)).toEqual([42, 200])
+      expect(result).toBe('blocked')
+      expect(readReviewResult(comment)?.problems).toMatchObject([{ line: 200, state: 'open' }, { line: 42, state: 'fixed' }])
+    })
+
     it('stays closed after a person closed it, when the reviewer did not raise it again', async () => {
       const pr = pullRequest()
       await pr.review([blocker])

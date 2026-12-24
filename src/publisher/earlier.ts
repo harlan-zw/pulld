@@ -142,6 +142,7 @@ const NEARBY_LINES = 5
  *
  * Older releases gave two problems with one title the same id, so then the closest free one wins. They also stored no
  * result, and their comment shows a title without its full stop. GitHub can keep a repaired thread open, so one problem can have two.
+ * The second thread of a problem must never take the place of another one, because then nobody asks about that one again.
  */
 function findProblem({ comment, problem: seen }: OwnThread, problems: readonly StoredProblem[], threads: readonly OwnThread[], listed: number): number {
   const far = (problem: StoredProblem) => problem.line === undefined || seen.line === undefined ? 0 : Math.abs(problem.line - seen.line)
@@ -154,7 +155,7 @@ function findProblem({ comment, problem: seen }: OwnThread, problems: readonly S
     .map((problem, index) => ({ index, problem }))
     .filter(({ index, problem }) => isFree(problem) && index < listed
       && (findingFingerprint(problem) === seen.id || (title(problem) === title(seen) && (problem.path === undefined || problem.path === seen.path)))
-      && (exact >= 0 || far(problem) <= NEARBY_LINES))
+      && (exact >= 0 ? far(problem) < far(problems[exact]!) : far(problem) <= NEARBY_LINES))
     .sort((a, b) => far(a.problem) - far(b.problem))[0]
   if (near)
     return near.index
