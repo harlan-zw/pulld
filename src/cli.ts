@@ -75,10 +75,11 @@ import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
-import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
+import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
+import { findNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
@@ -606,6 +607,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return 1
   }
 
+  if (args.length === 0) {
+    stdout(await startScreen({ exec: deps.exec ?? defaultLocalExec, cwd }))
+    return 0
+  }
+
   if (args[0] === 'service') {
     const parsedService = parseServiceCliArgs(args.slice(1))
     if (parsedService._tag === 'Err')
@@ -1063,12 +1069,17 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       for (const warning of reviewRes.value.warnings ?? [])
         stderr(`${plainText(warning)}\n`)
 
-      if (command.json) {
-        stdout(`${plainJson({ ...reviewRes.value, reading: undefined })}\n`)
-      }
-      else {
+      const nextStep = reviewRes.value.status === 'no_changes' && reviewRes.value.prNumber === undefined && command.baseRef !== 'HEAD~1'
+        ? await findNextStep({ exec: deps.exec ?? defaultLocalExec, cwd })
+        : undefined
+      const { reading: _reading, ...result } = reviewRes.value
+      if (command.json)
+        stdout(`${plainJson({ ...result, ...(nextStep ? { nextStep } : {}) })}\n`)
+      else if (nextStep)
+        // The next step names the new files itself, so the result does not.
+        stdout(`${formatLocalReviewTerminalOutput(result)}\n${formatNextStep(nextStep)}\n`)
+      else
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
-      }
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.
