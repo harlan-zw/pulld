@@ -99,6 +99,20 @@ PULLD_OPENCODE_MODEL=openai/gpt-5.5
 A local model works too. Then start the service again.
 A job for a change from outside gets no shell. So a repair can write a patch, but it cannot run the tests itself.
 
+### Let a maintainer allow one commit from outside
+
+This is off by default. Turn it on in your own profile. No repository can turn it on.
+
+```yaml
+planLoginForLabeledChanges: true
+```
+
+Your plan login then also reviews a change from outside, after a maintainer adds the label `pulld:review` to it.
+The label counts for one commit. After a new push, take the label off and add it again.
+Pulldemon asks GitHub who set the label. It must be a person with write access. A label from an app does not count.
+The repository needs [pulld-commands.yml](../../examples/workflows/pulld-commands.yml), because GitHub's own event says which commit the label was for.
+The review only reads, and only the one login is open to it. So this needs a Bubblewrap sandbox for each job, or util-linux 2.40 or later in an outer sandbox. Else it stays off, and the log of the service says so.
+
 ### Without a key or a local model
 
 The pull request says **Not reviewed** and why. The check is grey: it does not block the merge, and it does not count as a review.

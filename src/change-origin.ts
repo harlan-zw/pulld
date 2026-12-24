@@ -1,7 +1,9 @@
 import type { GitHubRestHelper } from './github.ts'
 import type { JsonObject } from './types.ts'
 import { githubObject } from './github-auth.ts'
+import { findLabelPerson } from './label-person.ts'
 import { isInsideAuthor } from './outside-authors.ts'
+import { REVIEW_TRIGGER_LABEL } from './repo-policy.ts'
 
 /**
  * Where a change comes from, for the daemon. It spends the plan login of its owner only on changes from inside.
@@ -12,6 +14,11 @@ export interface ChangeOrigin extends JsonObject {
   changeFromInside: boolean | null
   /** Everybody behind the job: who wrote the change, who asked, and who started it. The owner of the daemon can take an account off. */
   changeAuthors: string[] | null
+  /**
+   * The commit that a person with write access labeled for a review. A later commit needs the label again.
+   * The GitHub App leaves this out, because it does not read that label yet.
+   */
+  labeledCommit?: string | null
 }
 
 export interface ChangeQuestion {
@@ -21,10 +28,11 @@ export interface ChangeQuestion {
   owner: string
   repoPath: string
   prNumber: number | undefined
+  headSha: string
   /** True when the account of this Action wrote the comment. */
   isOwnComment: (comment: Record<string, unknown>) => boolean
   /** Leave out when no token is available. */
-  github: Pick<GitHubRestHelper, 'request'> | undefined
+  github: Pick<GitHubRestHelper, 'request' | 'paginate'> | undefined
 }
 
 /** The owner's own runs. Only people and apps with write access to the repository start them. */
@@ -62,7 +70,21 @@ export function readOriginWithoutEvent({ prNumber, issueNumber, eventName, atTer
     : { changeFromInside: null, changeAuthors: null }
 }
 
-export async function readChangeOrigin({ eventName, event, repository, owner, repoPath, prNumber, isOwnComment, github }: ChangeQuestion): Promise<ChangeOrigin> {
+/**
+ * GitHub's own event names the head at the moment of the label, so a label from before a push never counts.
+ * The API then says who set it. The date of a commit proves nothing, because its author chooses it.
+ */
+async function readLabeledCommit({ event, repoPath, prNumber, headSha, github }: ChangeQuestion): Promise<string | null> {
+  const labeled = githubObject(event.pull_request)
+  const label = githubObject(event.label)?.name
+  if (event.action !== 'labeled' || label !== REVIEW_TRIGGER_LABEL || prNumber === undefined || labeled?.number !== prNumber || githubObject(labeled.head)?.sha !== headSha || !github)
+    return null
+  const person = await findLabelPerson({ github, repoPath, number: prNumber, label })
+  return person._tag === 'Ok' && person.value !== undefined && person.value === githubObject(event.sender)?.login ? headSha : null
+}
+
+export async function readChangeOrigin(question: ChangeQuestion): Promise<ChangeOrigin> {
+  const { eventName, event, repository, owner, repoPath, prNumber, isOwnComment, github } = question
   const base = { fullName: repository, id: githubObject(event.repository)?.id }
   const [comment, review, issue, run] = [event.comment, event.review, event.issue, event.workflow_run].map(githubObject)
   const suite = githubObject(event.check_suite ?? githubObject(event.check_run)?.check_suite)
@@ -134,5 +156,5 @@ export async function readChangeOrigin({ eventName, event, repository, owner, re
   for (const user of [issue?.user, words?.user, event.sender, run?.actor, run?.triggering_actor])
     addAuthor(user)
   const changeFromInside = answers.includes(false) ? false : answers.includes(null) ? null : true
-  return { changeFromInside, changeAuthors: authors.size > 0 || changeFromInside === true ? [...authors] : null }
+  return { changeFromInside, changeAuthors: authors.size > 0 || changeFromInside === true ? [...authors] : null, labeledCommit: await readLabeledCommit(question) }
 }

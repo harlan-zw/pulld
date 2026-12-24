@@ -213,7 +213,7 @@ function formatDaemonStatusCard(
           if (!d.ready)
             return `${d.id} (unavailable)`
           const limits = [...(d.repairs === false ? ['repairs'] : []), d.reviews === false ? 'reviews' : d.outsideChanges === false ? 'changes from outside' : ''].filter(Boolean)
-          const limit = limits.length > 0 ? `, not for ${limits.join(' or ')}` : ''
+          const limit = `${limits.length > 0 ? `, not for ${limits.join(' or ')}` : ''}${d.reviews !== false && d.outsideChanges === 'labeled' ? ', from outside only with a label' : ''}`
           return `${d.id} (${d.cooldownRemainingSec > 0 ? `cooldown ${d.cooldownRemainingSec}s` : 'ready'}${limit})`
         }).join(', ')
       : 'none'

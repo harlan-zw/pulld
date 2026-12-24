@@ -123,6 +123,7 @@ import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { chooseAnotherProgram, plainSentence, readRefusal } from './job-refusal.ts'
+import { findLabelPerson } from './label-person.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { machineEnv, withMachinePrograms } from './machine-program.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
@@ -1888,13 +1889,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
   const changeOrigin: ChangeOrigin = eventPayload
-    ? await readChangeOrigin({ eventName: normalizedEventName, event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, isOwnComment: comment => isTrustedBotAuthor(comment, getTrustOptions()), github: hasGitHubAuth ? githubHelper : undefined })
+    ? await readChangeOrigin({ eventName: normalizedEventName, event: eventPayload, repository: options.repository, owner: parsedRepo.value.owner, repoPath, prNumber: effectivePrNumber, headSha: options.headSha, isOwnComment: comment => isTrustedBotAuthor(comment, getTrustOptions()), github: hasGitHubAuth ? githubHelper : undefined })
     // A follow-up run gets no event, so the first run says it.
     : options.metadata?.changeFromInside === undefined
       ? readOriginWithoutEvent({ prNumber: effectivePrNumber, issueNumber: options.issueNumber, eventName: normalizedEventName, atTerminal: false })
       : {
           changeFromInside: typeof options.metadata.changeFromInside === 'boolean' ? options.metadata.changeFromInside : null,
           changeAuthors: Array.isArray(options.metadata.changeAuthors) ? options.metadata.changeAuthors.filter(login => typeof login === 'string') : null,
+          labeledCommit: typeof options.metadata.labeledCommit === 'string' ? options.metadata.labeledCommit : null,
         }
   // Outside text never reaches an agent that can write.
   let trustTier: TrustTier = isExternalFork || outsideIssue ? 'untrusted' : (options.trustTier ?? 'trusted')
@@ -5516,6 +5518,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         })
       : undefined
 
+    // A bot can label its own pull request, so this label counts only when a person with write access set it.
+    const mergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
+    let countedLabels = effectivePrLabels
+    if (repoConfig.autoMerge === false && effectivePrNumber !== undefined && hasAutoMergeOptInLabel(effectivePrLabels, mergeLabel)) {
+      const person = await findLabelPerson({ github: githubHelper, repoPath, number: effectivePrNumber, label: mergeLabel })
+      if (person._tag === 'Err' || person.value === undefined) {
+        countedLabels = effectivePrLabels.filter(label => label.trim().toLowerCase() !== mergeLabel.trim().toLowerCase())
+        log(`[pulld] system: The label ${mergeLabel} does not count. ${person._tag === 'Err' ? `GitHub did not say who set it: ${person.error.message}` : 'No person with write access set it.'}`)
+      }
+    }
     const decided = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
@@ -5526,7 +5538,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       repoConfig,
       ciStatus: effectiveCiStatus,
       requiredChecksEnforced: effectiveRequiredChecksEnforced,
-      ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
+      ...(effectivePrLabels.length > 0 ? { prLabels: countedLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
       ...(postReviewClassifierDecision ? { classifierDecision: postReviewClassifierDecision } : {}),

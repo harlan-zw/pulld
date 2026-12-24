@@ -11,7 +11,7 @@ const comment = (login: string) => ({ comment: { user: user(login), author_assoc
 const issue = (login: string) => ({ issue: { number: 9, user: user(login), author_association: login === 'visitor' ? 'NONE' : 'MEMBER' } })
 
 /** `live` is what GitHub says about pull request 7 when the event does not hold it. */
-function read(eventName: string, event: JsonObject, prNumber: number | undefined, live?: JsonObject) {
+function read(eventName: string, event: JsonObject, prNumber: number | undefined, live?: JsonObject, labels: JsonObject[] = []) {
   return readChangeOrigin({
     eventName,
     event: { repository: inside, ...event },
@@ -19,8 +19,10 @@ function read(eventName: string, event: JsonObject, prNumber: number | undefined
     owner: 'acme',
     repoPath: '/repos/acme/app',
     prNumber,
+    headSha: 'a'.repeat(40),
     isOwnComment: comment => (comment.user as JsonObject).login === 'github-actions[bot]',
     github: {
+      paginate: async () => ok({ items: labels, truncated: false }),
       request: async (_access, path) => {
         if (path.endsWith('/permission'))
           return ok({ status: 200, headers: new Headers(), data: { permission: path.includes('/visitor/') ? 'read' : 'write' } }) as never
@@ -85,5 +87,22 @@ describe('readChangeOrigin', () => {
     const origin = await read(eventName, event, prNumber, live)
     expect(origin.changeFromInside).toBe(changeFromInside)
     expect(origin.changeAuthors?.toSorted() ?? null).toEqual(changeAuthors?.toSorted() ?? null)
+  })
+
+  const label = (login: string, change: JsonObject = {}): JsonObject => ({ event: 'labeled', label: { name: 'pulld:review' }, actor: user(login), ...change })
+  const labeled = (login: string, sha = 'a'.repeat(40)): JsonObject => ({ action: 'labeled', label: { name: 'pulld:review' }, sender: user(login), pull_request: { ...pull(fork, 'visitor'), head: { repo: fork, sha } } })
+  it.each([
+    ['a member', labeled('ana'), [label('ana')], true],
+    ['a member, after somebody took the label off once', labeled('ana'), [label('ben'), label('ben', { event: 'unlabeled' }), label('ana')], true],
+    ['a visitor', labeled('visitor'), [label('visitor')], false],
+    ['an app', labeled('helper[bot]'), [label('helper[bot]')], false],
+    ['an app in the name of a member', labeled('ana'), [label('ana', { performed_via_github_app: { id: 1 } })], false],
+    ['a member, for an earlier commit', labeled('ana', 'b'.repeat(40)), [label('ana')], false],
+    ['a member, and the label is gone again', labeled('ana'), [label('ana'), label('ana', { event: 'unlabeled' })], false],
+    ['a member, but GitHub names another person', labeled('ana'), [label('ben')], false],
+    ['a member before, and a push starts this run', { action: 'synchronize', pull_request: { ...pull(fork, 'visitor'), head: { repo: fork, sha: 'a'.repeat(40) } } }, [label('ana')], false],
+    ['a member, with another label', { ...labeled('ana'), label: { name: 'bug' } }, [{ ...label('ana'), label: { name: 'bug' } }], false],
+  ] as [string, JsonObject, JsonObject[], boolean][])('a label for this commit from %s', async (_name, event, labels, counts) => {
+    expect((await read('pull_request_target', event, 7, undefined, labels)).labeledCommit).toBe(counts ? 'a'.repeat(40) : null)
   })
 })

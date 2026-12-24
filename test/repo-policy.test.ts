@@ -49,6 +49,12 @@ afterEach(async () => {
 })
 
 describe('parseRepoPulldConfigYaml', () => {
+  it('cannot let the plan login of a daemon review changes from outside', () => {
+    const parsed = parseRepoPulldConfigYaml('preset: balanced\nplanLoginForLabeledChanges: true\nplanLoginNotFor: []\n')
+    expect(parsed._tag).toBe('Ok')
+    expect(JSON.stringify(parsed)).not.toContain('planLogin')
+  })
+
   it('defaults to balanced policy for empty or comment-only YAML', () => {
     for (const text of ['', '   \n  ', '# only a comment\n']) {
       const parsed = parseRepoPulldConfigYaml(text)

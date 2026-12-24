@@ -15,6 +15,7 @@ import type {
 import type { ReviewBudgetPreview } from './review-budget.ts'
 import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
+import type { DaemonLoginSettings } from './trust.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -145,7 +146,7 @@ export interface DaemonControlDriverStatus {
   /** False when this daemon uses the program only for trusted jobs that change files. */
   reviews: boolean
   /** False when the program can only use the plan login of the owner, which is not for changes from outside the repository. */
-  outsideChanges: boolean
+  outsideChanges: boolean | 'labeled'
   /** False when a sandbox for each job hides the login from a program with a shell. */
   repairs: boolean
 }
@@ -1487,11 +1488,19 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   // sandbox does not give. Also honor any trustTiers declared by drivers.
   const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
   const hasOwnSandbox = (options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')) !== 'none'
+  /** For a change from outside, only the one login in use may be open. That needs one of these two. */
+  const showsOneLogin = options.sandboxBackend === 'bwrap' || options.closesFiles === true
+  const loginSettings: DaemonLoginSettings = {
+    ...(effectiveProfile.planLoginNotFor ? { planLoginNotFor: effectiveProfile.planLoginNotFor } : {}),
+    planLoginForLabeledChanges: effectiveProfile.planLoginForLabeledChanges === true && showsOneLogin,
+  }
+  if (effectiveProfile.planLoginForLabeledChanges && !showsOneLogin)
+    log('planLoginForLabeledChanges is off here. It needs a Bubblewrap sandbox for each job, or util-linux 2.40 or later.')
   /** A program with a shell finds every login in a shared home folder, so a key does not help there. */
   const hidesLogins = (job: JobSpec): boolean => hasOwnSandbox || resolveAgentTrustTier(job) === 'untrusted'
   /** True when the program could spend a login that this job may not use. */
   const lacksPermission = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
-    const access = decideDaemonAccess(job, effectiveProfile)
+    const access = decideDaemonAccess(job, loginSettings)
     return id !== 'http' && access.planLogin._tag === 'Refused' && (!hidesLogins(job) || access[providerCredential(id, env, true)]._tag === 'Refused')
   }
   /** In a sandbox for each job, only a program without a shell gets the Claude login. Claude Code takes no key here. */
@@ -1879,7 +1888,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
-      const { planLogin } = decideDaemonAccess(job, effectiveProfile)
+      const { planLogin } = decideDaemonAccess(job, loginSettings)
       if (!activeDriver) {
         const refusals = createRefusals(job, agentTrustTier)
         // A limit ends by itself, so it must not look like a daemon that lacks a program.
@@ -2868,7 +2877,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           ...(st?.detail !== undefined ? { detail: st.detail } : {}),
           cooldownRemainingSec,
           reviews: st?.trustTiers?.includes('untrusted') ?? true,
-          outsideChanges: id === 'http' || providerCredential(id, env, true) !== 'planLogin',
+          outsideChanges: id === 'http' || providerCredential(id, env, true) !== 'planLogin' || (loginSettings.planLoginForLabeledChanges === true && 'labeled'),
           repairs: !(id === 'claude' && hasOwnSandbox),
         }
       })

@@ -2678,6 +2678,59 @@ describe('startPulldDaemon', () => {
       expect(sentence).toContain(step)
   })
 
+  it.each([
+    ['the label is for this commit', {}, {}, true, undefined],
+    ['the label is for this commit, with all other files closed', { sandboxBackend: 'none', closesFiles: true }, {}, true, undefined],
+    ['a later commit has no label', {}, { metadata: { changeFromInside: false, changeAuthors: ['visitor'], labeledCommit: 'b'.repeat(40) } }, false, ' A maintainer can allow it for this commit: add the label pulld:review, or take it off and add it again.'],
+    ['nobody set the label', {}, { metadata: { changeFromInside: false, changeAuthors: ['visitor'], labeledCommit: null } }, false, ' A maintainer can allow it for this commit: add the label pulld:review, or take it off and add it again.'],
+    ['the job is not a review', {}, { trigger: 'issue_comment' }, false, ''],
+    ['the owner did not turn it on', { isOff: true }, {}, false, ''],
+    ['the program could open other logins', { sandboxBackend: 'none' }, {}, false, ''],
+  ] as const)('reviews a change from outside with the plan login only after a label for its commit: %s', async (_name, options, job, runs, hint) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const started: string[] = []
+    const { OPENAI_API_KEY: _openai, ANTHROPIC_API_KEY: _anthropic, ...env } = process.env
+    const { isOff, ...sandbox } = { isOff: false, sandboxBackend: 'bwrap' as const, ...options }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-label',
+      profile: { ...DEFAULT_DAEMON_PROFILE, ...(isOff ? {} : { planLoginForLabeledChanges: true }) },
+      ...sandbox,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async (ctx) => {
+          started.push(`${ctx.trustTier} ${ctx.withoutLogin === true}`)
+          return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env,
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const outside = makeJob({
+        backend: 'auto',
+        trustTier: 'untrusted',
+        allowedOutputs: ['post_review'],
+        repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), prNumber: 7 },
+        metadata: { changeFromInside: false, changeAuthors: ['visitor'], labeledCommit: 'a'.repeat(40) },
+      })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: { ...outside, ...job } as JobSpec })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(started).toEqual(runs ? ['untrusted false'] : [])
+      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(runs
+        ? { status: 'succeeded' }
+        : { status: 'cancelled', message: `[pulld:deferred:outside_change] Not reviewed. This change is from outside. This machine works on such a change only with an API key or a local model.${hint}` })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('ends only after a program saved its new login, also when the job is cancelled', async () => {
     const ws = new MockWebSocket('ws://localhost')
     let saveLogin = () => {}

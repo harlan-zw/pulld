@@ -219,13 +219,22 @@ function refusePlanLogin({ trustTier, metadata, repo, trigger }: DaemonJob, notF
     : undefined
 }
 
-/**
- * Which credentials of its owner the daemon may spend on this job.
- * `planLoginNotFor` comes from the profile on the machine. No repository can change it.
- */
-export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [] }: { planLoginNotFor?: readonly string[] }): ProviderAccess {
-  const reason = refusePlanLogin(job, planLoginNotFor)
-  const planLogin = reason === undefined ? ALLOWED : refuse(reason)
+/** The owner's own settings, from the profile on the machine. No repository can change them. */
+export interface DaemonLoginSettings {
+  /** Accounts whose changes count as ones from outside. */
+  planLoginNotFor?: readonly string[]
+  /** True when a label from a maintainer lets the plan login review that one commit. */
+  planLoginForLabeledChanges?: boolean
+}
+
+/** Which credentials of its owner the daemon may spend on this job. */
+export function decideDaemonAccess(job: DaemonJob, { planLoginNotFor = [], planLoginForLabeledChanges = false }: DaemonLoginSettings): ProviderAccess {
+  // The label counts for a review of the commit that had it, and for nothing else.
+  const isLabeled = planLoginForLabeledChanges && job.trigger === 'pr_review' && job.repo !== undefined && job.metadata?.labeledCommit === job.repo.headSha
+  const reason = isLabeled ? undefined : refusePlanLogin(job, planLoginNotFor)
+  const isFromOutside = reason !== undefined && !Object.values<string>(UNKNOWN_ORIGIN).includes(reason)
+  const next = isFromOutside && planLoginForLabeledChanges && job.trigger === 'pr_review' && job.metadata?.labeledCommit !== undefined ? ' A maintainer can allow it for this commit: add the label pulld:review, or take it off and add it again.' : ''
+  const planLogin = reason === undefined ? ALLOWED : refuse(`${reason}${next}`)
   // The ChatGPT login is a plan of the owner too.
   return { planLogin, chatGptLogin: planLogin, apiKey: ALLOWED, localModel: ALLOWED }
 }
