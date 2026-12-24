@@ -73,7 +73,7 @@ on:
         default: true
         type: boolean
       wait-for-daemon:
-        description: Seconds to wait for an online daemon before exiting neutrally.
+        description: Seconds to wait for an online daemon.
         required: false
         default: 30
         type: number

@@ -644,8 +644,9 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
   const found = lastFound(input.last)
   const effect = [
     input.effect ?? (input.blocks
+      // A problem that is still open always holds the merge, so the other text has nothing to say about one.
       ? `The review check fails until a review finishes.${found && ` The last review found ${found} to fix.`}`
-      : `This${state === 'declined' ? '' : ' review'} will not block your merge${found && `, but the last one found ${found} to fix`}.`),
+      : `This${state === 'declined' ? '' : ' review'} will not block your merge.`),
     input.autoMergeMayBeOn && MAY_MERGE,
   ].filter(Boolean).join(' ')
   const lines = {
