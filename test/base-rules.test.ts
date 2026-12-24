@@ -38,7 +38,7 @@ async function openArchive(files: Record<string, string>, job: Partial<JobSpec>)
 
 async function readRules(files: Record<string, string>, job: Partial<JobSpec> = {}): Promise<string> {
   const { spec, workspaceDir } = await openArchive(files, job)
-  return readBaseRules(spec, workspaceDir)
+  return (await readBaseRules(spec, workspaceDir)).text
 }
 
 async function openWorkspace(files: Record<string, string>, job: Partial<JobSpec> = {}): Promise<string[]> {
@@ -52,6 +52,11 @@ describe('readBaseRules', () => {
     expect(rules).toContain('come from the base branch')
     expect(rules).not.toContain('CLAUDE.md')
     expect(rules).not.toContain('Hello.')
+  })
+
+  it('names each file whose text is in the prompt, and no other file', async () => {
+    const { spec, workspaceDir } = await openArchive({ 'AGENTS.md': 'Use tabs.\n', 'CLAUDE.md': 'Use tabs.\n', 'REVIEW.md': '@AGENTS.md\n', 'VISION.md': 'x'.repeat(9_000), 'README.md': 'Hello.' }, {})
+    expect((await readBaseRules(spec, workspaceDir)).files).toEqual(['AGENTS.md', 'CLAUDE.md', 'VISION.md (first part)'])
   })
 
   it('gives a review the rules that the relay read from the base', async () => {
@@ -119,6 +124,6 @@ describe('readBaseRules', () => {
     await writeFile(outside, 'A file of this machine.')
     await symlink(outside, join(folder, 'AGENTS.md'))
     const job = { repo: { prNumber: 1 }, trustTier: 'untrusted', allowedOutputs: ['post_review'], metadata: { instructionsFromBase: true } } as unknown as JobSpec
-    expect(await readBaseRules(job, folder)).toBe('')
+    expect(await readBaseRules(job, folder)).toEqual({ text: '', files: [] })
   })
 })

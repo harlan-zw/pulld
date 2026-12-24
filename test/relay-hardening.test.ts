@@ -1169,7 +1169,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         model: 'claude-sonnet-4-5',
       },
     })
-    expect(directOverlayRes._tag).toBe('Ok')
+    expect(directOverlayRes).toMatchObject({ _tag: 'Ok', value: { ruleFiles: ['AGENTS.md'] } })
     expect(lastUserPrompt).toContain('<trusted_repo_rules>')
     expect(lastUserPrompt).toContain('# Base trusted rules')
 
@@ -2996,7 +2996,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({
       _tag: 'DaemonEvent',
       jobId: assigned.job.id,
-      event: { type: 'job.completed', status: 'succeeded' },
+      event: { type: 'job.completed', status: 'succeeded', ruleFiles: ['REVIEW.md'] },
     })
     await h.flushWaitUntil('default')
 
@@ -3006,6 +3006,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     // and gated status label MUST be `pulld:needs-review` (never `pulld:ready`).
     expect(overviewBodyPosted).not.toContain('🟢 **Ready**')
     expect(overviewBodyPosted).toContain('security pass pending')
+    // The base has other rule files too. Only the daemon knows which ones the prompt held.
+    expect(overviewBodyPosted).toContain('`Rule files · REVIEW.md`')
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
       conclusion: 'action_required',
