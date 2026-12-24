@@ -128,7 +128,7 @@ describe('a local review that found nothing to fix', () => {
       await git('checkout', '--', '.')
       await write(cwd)
     } })
-    expect(alone.out).toMatch(/^No changes to review .*\nNot reviewed: 1 new file\. Run git add to include it\.\n/)
+    expect(alone.out).toMatch(/^No changes to review[^\n]*\n\nNot reviewed: 1 new file\. Run git add to include it\. Then run:\n {2}npx pulldemon review\n/)
     const added = await reviewEdit([], { prepare: async (cwd, git) => {
       await write(cwd)
       await git('add', 'new.ts')
