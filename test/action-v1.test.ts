@@ -342,7 +342,7 @@ describe('pulld action v1', () => {
               proposal: { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: 75 },
             },
           })
-          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded', ...(isFork ? {} : { ruleFiles: ['REVIEW.md', 'AGENTS.md (first part)'] }) } })
         })
         return sock
       },
@@ -353,6 +353,8 @@ describe('pulld action v1', () => {
     else
       expect(reviewOutputs(result)).toMatchObject({ 'review-status': 'completed', 'reviewed-sha': headSha, 'review-verdict': 'review', 'blocking-count': '0' })
     expect(overview).toContain('Review context')
+    // An older daemon does not say which rules it used.
+    expect(overview).toContain(isFork ? '`Rule files · unknown`' : '`Rule files · REVIEW.md, AGENTS.md (first part)`')
     if (scenario === 'same repository') {
       expect(lookups).toEqual(['/repos/owner/repo/issues/81'])
       expect(context).toMatchObject({ relatedWork: [{ kind: 'pr', number: 81, state: 'closed' }] })
@@ -3032,8 +3034,8 @@ describe('pulld action v1', () => {
     const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
     await execFileAsync('git', ['checkout', '-b', 'feat/huge-sec'], { cwd: repoDir })
-    // Exceed MAX_CAPTURED_PR_DIFF_CHARS (200_000) so capturedDiff.truncated === true
-    await writeFile(join(repoDir, 'big.ts'), `export const data = "${'x'.repeat(210_000)}"\n`, 'utf8')
+    // Exceed MAX_CAPTURED_PR_DIFF_CHARS so capturedDiff.truncated === true
+    await writeFile(join(repoDir, 'big.ts'), `export const data = "${'x'.repeat(530_000)}"\n`, 'utf8')
     await execFileAsync('git', ['commit', '-am', 'huge diff'], { cwd: repoDir })
     const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
@@ -3233,7 +3235,11 @@ describe('pulld action v1', () => {
     expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
   })
 
-  it('requires a complete pinned diff for dedicated security passes without falsely blocking complete >64KiB snapshot diffs', async () => {
+  it.each([
+    ['80,000', 80_000],
+    // Real pull requests of this size were refused before.
+    ['330,000', 330_000],
+  ])('requires a complete pinned diff for dedicated security passes without falsely blocking a complete snapshot diff of %s characters', async (_label, diffChars) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-complete-diff-'))
     tempDirs.push(repoDir)
 
@@ -3247,8 +3253,8 @@ describe('pulld action v1', () => {
     const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
     await execFileAsync('git', ['checkout', '-b', 'feat/medium-sec'], { cwd: repoDir })
-    // 80,000 chars: exceeds the 64 KiB metadata fallback cap, but well within MAX_CAPTURED_PR_DIFF_CHARS (200,000)
-    await writeFile(join(repoDir, 'medium.ts'), `export const data = "${'m'.repeat(80_000)}"\n`, 'utf8')
+    // Exceeds the 64 KiB metadata fallback cap, but stays within MAX_CAPTURED_PR_DIFF_CHARS.
+    await writeFile(join(repoDir, 'medium.ts'), `export const data = "${'m'.repeat(diffChars)}"\n`, 'utf8')
     await execFileAsync('git', ['commit', '-am', 'medium diff'], { cwd: repoDir })
     const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
@@ -3310,7 +3316,7 @@ describe('pulld action v1', () => {
     }
     expect(jobsPosted).toBe(0)
 
-    // (b) Complete snapshot diff (80 KiB > 64 KiB fallback cap, < 200 KiB snapshot cap) must NOT be falsely blocked
+    // (b) Complete snapshot diff (over the 64 KiB fallback cap, under the snapshot cap) must NOT be falsely blocked
     //     even if contextJson.diff also carries a >64 KiB diff string.
     const completeSnapshotRes = await runAction({
       relayUrl: 'https://relay.pulld.dev',
@@ -4522,6 +4528,43 @@ describe('pulld action v1', () => {
     expect(botThreadRc._tag).toBe('Ok')
     if (botThreadRc._tag === 'Ok')
       expect(botThreadRc.value.neutralReason).toBe('daemon_offline')
+  })
+
+  // With a personal token, our comment belongs to a person, so GitHub starts a run for it.
+  it.each([
+    ['our own answer in a thread', 'pull_request_review_comment', 'Yes, it is.\n\n<!-- pulld:idempotency:job-1_1 -->', undefined, 0],
+    ['our own answer in a thread, with a prompt in the workflow', 'pull_request_review_comment', 'Yes, it is.\n\n<!-- pulld:idempotency:job-1_1 -->', 'Answer.', 0],
+    ['our own comment on the pull request, with a prompt in the workflow', 'issue_comment', '<!-- pulld:overview:pr-15 -->\nReady', 'Answer.', 0],
+    ['a person who answers in the same thread', 'pull_request_review_comment', 'Why?', undefined, 1],
+    ['a person who quotes us', 'pull_request_review_comment', '> Yes, it is.\n> <!-- pulld:idempotency:job-1_1 -->\n\nWhy?', undefined, 1],
+  ])('starts no run for its own comment: %s', async (_, eventName, body, prompt, starts) => {
+    let jobs = 0
+    await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName,
+      eventPayload: {
+        action: 'created',
+        ...(eventName === 'issue_comment' ? { issue: { number: 15, pull_request: { url: 'https://api.github.com/repos/harlan-zw/pulld/pulls/15' } } } : { pull_request: { number: 15 } }),
+        sender: { login: 'harlan-zw', type: 'User' },
+        comment: { id: 604, in_reply_to_id: 500, body, user: { login: 'harlan-zw', type: 'User' }, author_association: 'OWNER' },
+      },
+      ...(prompt ? { prompt } : {}),
+      skipSnapshot: true,
+      githubToken: 'ghp_test_token',
+      relayToken: 'static-client-token',
+      fetch: async (input) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/v1/jobs'))
+          jobs++
+        if (url.pathname.endsWith('/pulls/comments/500'))
+          return Response.json({ id: 500, user: { login: 'github-actions[bot]', type: 'Bot' }, body: 'A finding.' })
+        return Response.json({}, { status: 503 })
+      },
+      onLog: () => {},
+    })
+    expect(jobs).toBe(starts)
   })
 
   it('fails closed on deleted forks and workflow_run forks, and applies relay trustTier/allowedOutputs downgrades locally', async () => {

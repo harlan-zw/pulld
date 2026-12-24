@@ -376,6 +376,12 @@ const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
 const WEBHOOK_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000
+/** The name of a computer and the number of a GitHub account go this long after their last use. */
+const IDLE_RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000
+/** An order number stops a second key when the payment provider sends the same order again. It does that for weeks, not months. */
+const ORDER_TTL_MS = 90 * 24 * 60 * 60 * 1000
+/** A request counter names an account. One clean-up a day is enough for it. */
+const COUNTER_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_TENANT_RATE_LIMIT_PER_MIN = 60
 const TENANT_RATE_WINDOW_MS = 60_000
@@ -1251,9 +1257,15 @@ export class BridgeRelay extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS do_identity (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         tenant_owner_id TEXT,
-        pool TEXT NOT NULL
+        pool TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0
       )
     `)
+    if (!sql.exec<{ name: string }>('PRAGMA table_info(do_identity)').toArray().some(col => col.name === 'updated_at')) {
+      sql.exec('ALTER TABLE do_identity ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
+      // The last sign of its computers and jobs says when somebody used this account. Without one, its time starts now.
+      sql.exec('UPDATE do_identity SET updated_at = COALESCE((SELECT MAX(updated_at) FROM (SELECT updated_at FROM daemon_owners UNION ALL SELECT updated_at FROM jobs)), ?)', Date.now())
+    }
     sql.exec(`
       CREATE TABLE IF NOT EXISTS repo_outcomes (
         repo TEXT NOT NULL,
@@ -1302,8 +1314,34 @@ export class BridgeRelay extends DurableObject<Env> {
     this.schemaReady = true
   }
 
-  override async fetch(request: Request): Promise<Response> {
+  /**
+   * Every entry but `alarm` starts here. A part from before the clean-up has no alarm, so its first visit plans one.
+   * `alarm` must not do this. It plans the next alarm at its end, and a second plan could move that one away.
+   */
+  private async wake(): Promise<void> {
+    if (this.schemaReady)
+      return
     this.ensureSchema()
+    const forgetAt = this.nextForgetAt()
+    if (forgetAt !== null)
+      await this.scheduleCleanupAlarm(Math.max(forgetAt, Date.now() + 1_000))
+  }
+
+  /** When the next record of a computer, an account or an order is old enough to go. */
+  private nextForgetAt(): number | null {
+    return this.ctx.storage.sql.exec<MinTsRow>(
+      `SELECT MIN(at) AS min_ts FROM (
+         SELECT updated_at + ${IDLE_RECORD_TTL_MS} AS at FROM daemon_owners
+         UNION ALL SELECT updated_at + ${IDLE_RECORD_TTL_MS} FROM do_identity
+         UNION ALL SELECT delivered_at + ${ORDER_TTL_MS} FROM license_deliveries
+         UNION ALL SELECT started_at * 1000 + ${ORDER_TTL_MS} FROM license_delivery_attempts
+         UNION ALL SELECT reset_at + ${COUNTER_TTL_MS} FROM tenant_rate_limits
+       )`,
+    ).toArray()[0]?.min_ts ?? null
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    await this.wake()
     const url = new URL(request.url)
 
     if (url.pathname === '/internal/quota') {
@@ -1387,7 +1425,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const rawText = typeof message === 'string' ? message : textDecoder.decode(message)
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (!attachment) {
@@ -1420,7 +1458,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.clearDaemonBackoff(attachment.daemonId)
@@ -1435,7 +1473,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.clearDaemonBackoff(attachment.daemonId)
@@ -1539,6 +1577,19 @@ export class BridgeRelay extends DurableObject<Env> {
     let nextR2Snapshot: number | null = null
     if (this.env.SNAPSHOTS)
       nextR2Snapshot = await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
+
+    // 2b. Forget who stopped using the relay. A daemon that comes back registers again, and a job records its account again.
+    const idleCutoff = now - IDLE_RECORD_TTL_MS
+    for (const { daemon_id } of this.ctx.storage.sql.exec<DaemonOwnerRow>('SELECT * FROM daemon_owners WHERE updated_at <= ?', idleCutoff).toArray()) {
+      if (this.findDaemonSocket(daemon_id))
+        this.ctx.storage.sql.exec('UPDATE daemon_owners SET updated_at = ? WHERE daemon_id = ?', now, daemon_id)
+      else
+        this.ctx.storage.sql.exec('DELETE FROM daemon_owners WHERE daemon_id = ?', daemon_id)
+    }
+    this.ctx.storage.sql.exec('DELETE FROM do_identity WHERE updated_at <= ?', idleCutoff)
+    this.ctx.storage.sql.exec('DELETE FROM license_deliveries WHERE delivered_at <= ?', now - ORDER_TTL_MS)
+    // This table counts in seconds.
+    this.ctx.storage.sql.exec('DELETE FROM license_delivery_attempts WHERE started_at * 1000 <= ?', now - ORDER_TTL_MS)
 
     // 3. Purge terminal jobs older than 24h and their orphaned events.
     const jobCutoff = now - COMPLETED_JOB_TTL_MS
@@ -1669,6 +1720,9 @@ export class BridgeRelay extends DurableObject<Env> {
       ?.min_ts ?? null
 
     const candidates: number[] = []
+    const nextForget = this.nextForgetAt()
+    if (nextForget !== null)
+      candidates.push(nextForget)
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
     if (nextLazySnapshot !== null)
@@ -1702,12 +1756,15 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
-  private recordDoIdentity(tenantOwnerId: string | null, pool: string): void {
+  private async recordDoIdentity(tenantOwnerId: string | null, pool: string): Promise<void> {
+    const now = Date.now()
     this.ctx.storage.sql.exec(
-      'INSERT OR REPLACE INTO do_identity (id, tenant_owner_id, pool) VALUES (1, ?, ?)',
+      'INSERT OR REPLACE INTO do_identity (id, tenant_owner_id, pool, updated_at) VALUES (1, ?, ?, ?)',
       tenantOwnerId,
       pool,
+      now,
     )
+    await this.scheduleCleanupAlarm(now + IDLE_RECORD_TTL_MS)
   }
 
   private getDoIdentity(): { tenantOwnerId: string | null, pool: string } {
@@ -1854,7 +1911,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     const { githubOwnerId, bucket, limit, windowMs } = bodyRes.value
     if (typeof githubOwnerId === 'string' && /^\d{1,20}$/.test(githubOwnerId))
-      return jsonResponse(this.reserveGitHubRead(githubOwnerId), 200)
+      return this.answerQuota(this.reserveGitHubRead(githubOwnerId))
     if (
       !isNonEmptyString(bucket)
       || typeof limit !== 'number'
@@ -1866,7 +1923,13 @@ export class BridgeRelay extends DurableObject<Env> {
     ) {
       return errorResponse(400, 'invalid_request_error', 'Invalid quota request parameters.')
     }
-    const decision = this.consumeLocalQuota(bucket.trim(), limit, windowMs)
+    return this.answerQuota(this.consumeLocalQuota(bucket.trim(), limit, windowMs))
+  }
+
+  private async answerQuota(decision: { allowed: boolean, retryAfterSec?: number }): Promise<Response> {
+    const forgetAt = this.nextForgetAt()
+    if (forgetAt !== null)
+      await this.scheduleCleanupAlarm(forgetAt)
     return jsonResponse(decision, 200)
   }
 
@@ -2237,7 +2300,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
     if (isMultiTenantMode(this.env) && !tenantOwnerId)
       return errorResponse(403, 'authorization_error', 'Tenant identity is required to upload snapshots.')
-    this.recordDoIdentity(tenantOwnerId, requestPool)
+    await this.recordDoIdentity(tenantOwnerId, requestPool)
     const r2Key = this.r2SnapshotKey(tenantOwnerId, requestPool, snapshotId)
 
     const scopeParam = (request.headers.get('x-pulld-snapshot-scope') ?? requestUrl.searchParams.get('scope') ?? '').trim().toLowerCase()
@@ -2954,7 +3017,7 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     }
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
-    this.recordDoIdentity(tenantOwnerId, requestPool)
+    await this.recordDoIdentity(tenantOwnerId, requestPool)
     const callerOwnerRun = auth.value._tag === 'Oidc'
       ? this.oidcOwnerRun(auth.value.identity)
       : (request.headers.get('x-pulld-owner-run')?.trim()
@@ -3491,6 +3554,7 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       this.upsertDaemonOwner(hello.daemonId, hello.instanceId, nextAttachment.draining)
+      await this.scheduleCleanupAlarm(Date.now() + IDLE_RECORD_TTL_MS)
 
       const evictedDuplicate = this.evictDuplicateDaemonSockets(hello.daemonId, ws)
       await this.reconcileReconnectedDaemon(ws, nextAttachment, hello.activeJobIds, hello.activeJobTokens, evictedDuplicate)
@@ -4368,6 +4432,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private async scheduleDaemonDisconnectGrace(daemonId: string, closingWs: WebSocket): Promise<void> {
     if (this.findDaemonSocket(daemonId, closingWs))
       return
+    this.ctx.storage.sql.exec('UPDATE daemon_owners SET updated_at = ? WHERE daemon_id = ?', Date.now(), daemonId)
     const runningCount = this.ctx.storage.sql
       .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
       .toArray()[0]
@@ -4692,6 +4757,7 @@ export class BridgeRelay extends DurableObject<Env> {
         status: 'succeeded',
         message: `Completed via Worker sleep fallback (${result.value.provider}/${result.value.model}).`,
         ...(result.value.usage !== undefined ? { usage: result.value.usage } : {}),
+        ruleFiles: result.value.ruleFiles,
       }
       const doneEvent = this.appendJobEvent(currentRow, completedPayload, 'succeeded', 'relay-fallback')
       this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: doneEvent })
@@ -4947,6 +5013,9 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()
     const proposalsByRound = new Map<number, SafeOutputProposal[]>()
     let latestRound = 0
+    let checksEarlier = false
+    // Only the program that wrote the prompt knows which rules it held.
+    let ruleFiles: string[] | undefined
     for (const eventRow of eventRows) {
       let raw: unknown
       try {
@@ -4956,6 +5025,10 @@ export class BridgeRelay extends DurableObject<Env> {
         continue
       }
       const parsed = parseJobEventPayload(raw)
+      if (parsed._tag === 'Ok' && parsed.value.type === 'job.claimed')
+        checksEarlier = parsed.value.checksEarlier === true
+      if (parsed._tag === 'Ok' && parsed.value.type === 'job.completed')
+        ruleFiles = parsed.value.ruleFiles
       if (parsed._tag === 'Ok' && parsed.value.type === 'job.proposal') {
         const list = proposalsByRound.get(parsed.value.round) ?? []
         list.push(parsed.value.proposal)
@@ -5007,17 +5080,8 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
-    // Read only names from the pinned overlay. Keep rule contents out of published output.
-    const ruleFiles = this.ctx.storage.sql
-      .exec<{ name: string }>(
-        `SELECT rule.key AS name FROM jobs, json_each(jobs.spec_json, '$.metadata.trustedOverlay') AS rule
-         WHERE jobs.id = ? AND rule.type = 'text'`,
-        row.job_id,
-      )
-      .toArray()
-      .map(rule => rule.name)
     const record: WebhookJobRecord = {
-      ruleFiles,
+      ...(ruleFiles ? { ruleFiles } : {}),
       jobId: row.job_id,
       repo: row.repo,
       ...(row.pr_number !== null ? { prNumber: row.pr_number } : {}),
@@ -5042,6 +5106,7 @@ export class BridgeRelay extends DurableObject<Env> {
       const pubRes = await publishWebhookJobOutputs({
         record,
         proposals,
+        checksEarlier,
         status,
         ...(message !== undefined ? { message } : {}),
         appAuth,
@@ -5107,7 +5172,7 @@ export class BridgeRelay extends DurableObject<Env> {
             .toArray()
           return rows[0]?.tier
         },
-        reserve: async (dedupKey, channel, now) => {
+        reserve: async (dedupKey, channel, nowSec) => {
           const sql = this.ctx.storage.sql
           // Only the HTTPS receiver supports idempotent requests.
           const inserted = sql.exec(
@@ -5117,10 +5182,11 @@ export class BridgeRelay extends DurableObject<Env> {
              RETURNING dedup_key`,
             dedupKey,
             channel,
-            now,
+            nowSec,
           ).toArray()
           if (!inserted.length)
             return false
+          await this.scheduleCleanupAlarm(nowSec * 1000 + ORDER_TTL_MS)
           if (channel === 'Email')
             await this.ctx.storage.sync()
           return true

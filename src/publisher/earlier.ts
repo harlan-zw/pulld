@@ -4,7 +4,7 @@ import type { PullRequestFile } from '../presets/merge-risk.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
 import { blocksMerge, readProblemMarker } from '../core/result.ts'
-import { githubObject } from '../github-auth.ts'
+import { githubId, githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { cleanFindingSummary, extractDismissedFingerprints, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, readVisibleFindingStatus } from '../review-format.ts'
 import { isReviewAuthor, isTrustedBotAuthor, MAX_STATE_ISSUE_PAGES } from './types.ts'
@@ -22,6 +22,7 @@ const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number:
               body
               path
               line
+              originalLine
               author {
                 __typename
                 login
@@ -43,6 +44,8 @@ export interface OwnThread {
   problem: StoredProblem
   /** GitHub still knows the line. An outdated thread has only the line of its first review. */
   isPlaced: boolean
+  /** The line now, and the one where the thread began. */
+  lines: number[]
 }
 
 /** Reads the review threads. An error returns nothing, because the token may not read them and that must not stop a review. */
@@ -99,13 +102,15 @@ export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAutho
   const path = typeof comment.path === 'string' ? comment.path.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '') : undefined
   // Older threads show the problem only in words. Without a rating it is a remark, and nobody promised to check that.
   const shown = readVisibleFindingStatus(body) ?? (isRemarkBlocker ? { summary: '', severity: 'high' as const, confidence: 100 } : undefined)
-  const problem = readProblemMarker(body) ?? (shown && { ...shown, state: isFixedThread(body) ? 'fixed' as const : 'open' as const })
+  const stored = readProblemMarker(body)
+  const problem = stored ?? (shown && { ...shown, state: isFixedThread(body) ? 'fixed' as const : 'open' as const })
   if (!problem)
     return
   return {
     id: thread.id,
     comment: { id: comment.databaseId, body },
     isPlaced: typeof comment.line === 'number',
+    lines: [comment.line, comment.originalLine, stored?.line].filter(line => typeof line === 'number'),
     problem: {
       ...problem,
       id,
@@ -141,35 +146,20 @@ export function followRenames(problems: readonly StoredProblem[], renames: Reado
 const NEARBY_LINES = 5
 
 /**
- * The place of a thread's problem in the list, or the end of the list for a new one.
+ * The problem in the list that a thread is about, or undefined when none is certain.
  *
- * An id names one problem, except when an older release gave it to two with the same title. Then, and when the list does
- * not know the id, the closest problem with that title wins. GitHub can keep a repaired thread open, so one problem can
- * have two threads. But a thread far from a problem that has one already is about something else, and we ask about both.
+ * Our comment remembers its threads, and a thread of this release has an id of its own. An older release gives one id to
+ * two problems with the same title, and one thread for both. There, only the place can tell. GitHub can keep a repaired
+ * thread open, so one problem can have two.
  */
-function findProblem({ comment, problem: seen, isPlaced }: OwnThread, problems: readonly StoredProblem[], threads: readonly OwnThread[], listed: number, shared: ReadonlySet<string>): number {
-  const isShared = shared.has(seen.id)
+function findProblem({ comment, problem: seen, lines }: OwnThread, problems: readonly StoredProblem[], taken: ReadonlySet<StoredProblem>): StoredProblem | undefined {
   const title = (problem: StoredProblem) => cleanFindingSummary(problem.summary).toLowerCase()
-  const [closest] = problems
-    .map((problem, index) => ({
-      index,
-      isExact: problem.id === seen.id,
-      isFree: !threads.some(thread => thread.problem.id === problem.id),
-      // The line of an outdated thread is old. It only helps to tell two problems with one id apart.
-      far: problem.line === undefined || seen.line === undefined || !(isPlaced || isShared) ? 0 : Math.abs(problem.line - seen.line),
-      isSame: problem.id === seen.id || (index < listed
-        && (findingFingerprint(problem) === seen.id || (title(problem) === title(seen) && (problem.path === undefined || problem.path === seen.path)))),
-    }))
-    .filter(({ isSame }) => isSame)
-    .sort((a, b) => (isShared ? 0 : Number(b.isExact && b.isFree) - Number(a.isExact && a.isFree))
-      || a.far - b.far
-      || (isShared ? Number(b.isFree) - Number(a.isFree) : Number(b.isExact) - Number(a.isExact)))
-  if (!closest)
-    return problems.length
-  const isNear = closest.far <= NEARBY_LINES
-  const isKnown = problems.some(({ id }) => id === seen.id)
-  const fits = closest.isFree ? isKnown || isNear : isKnown && (isNear || isFixedThread(comment.body))
-  return fits ? closest.index : problems.length
+  const isSame = (problem: StoredProblem) => problem.id === seen.id || findingFingerprint(problem) === seen.id
+    || (title(problem) === title(seen) && (problem.path === undefined || problem.path === seen.path))
+  const far = ({ line }: StoredProblem) => line === undefined || lines.length === 0 ? 0 : Math.min(...lines.map(at => Math.abs(line - at)))
+  return problems.find(problem => problem.threads?.includes(comment.id as number))
+    ?? (seen.exact ? problems.find(problem => problem.exact && problem.id === seen.id) : undefined)
+    ?? problems.filter(problem => isSame(problem) && far(problem) <= NEARBY_LINES).sort((a, b) => Number(taken.has(a)) - Number(taken.has(b)) || far(a) - far(b))[0]
 }
 
 /**
@@ -186,31 +176,62 @@ export function recallProblems(input: {
   renames?: ReadonlyMap<string, string> | undefined
 }): { problems: StoredProblem[], threads: OwnThread[], lostBlockers: number } {
   const used = new Set<string>()
-  const stored = input.review?.problems ?? []
-  const shared = new Set(stored.flatMap(({ id }, index) => stored.slice(0, index).some(problem => problem.id === id) ? [id] : []))
   // An older release could ask for changes in plain words only. Then nobody can tell which of its remarks blocks.
-  const isRemarkBlocker = blocksMerge(input.review) && !stored.some(isBlockingFinding)
-  const problems = stored.map(problem => ({ ...problem, id: numberId(problem.id, used) }))
-  const listed = problems.length
+  const isRemarkBlocker = blocksMerge(input.review) && !input.review?.problems.some(isBlockingFinding)
+  const listed = (input.review?.problems ?? []).map(problem => ({ ...problem, id: numberId(problem.id, used) }))
+  const problems = [...listed]
+  const remembered = new Map(listed.map(problem => [problem, problem.threads]))
   const threads: OwnThread[] = []
+  const placed = new Set<StoredProblem>()
+  const taken = new Set<StoredProblem>()
+  const doubts: [OwnThread, StoredProblem, StoredProblem[]][] = []
   let found = 0
-  const isKnown = ({ problem }: OwnThread) => problems.some(({ id }) => id === problem.id)
-  const open = (input.threads ?? []).flatMap(node => readOwnOpenThread(node, input.trustOptions, isRemarkBlocker) ?? []).toSorted((a, b) => Number(isKnown(b)) - Number(isKnown(a)) || Number(isFixedThread(a.comment.body)) - Number(isFixedThread(b.comment.body)))
+  const open = (input.threads ?? []).flatMap(node => readOwnOpenThread(node, input.trustOptions, isRemarkBlocker) ?? []).toSorted((a, b) => Number(isFixedThread(a.comment.body)) - Number(isFixedThread(b.comment.body)))
+  // Without the threads, GitHub did not answer, and the memory stays as it is.
+  const isOpen = (threadId: number) => !input.threads || open.some(({ comment }) => comment.id === threadId)
   for (const thread of open) {
-    const at = findProblem(thread, problems, threads, listed, shared)
-    const known = problems[at]
-    const isFirst = !threads.some(({ problem }) => problem.id === known?.id)
-    // The id of an old comment is only a guess from its words. The thread has the real one.
-    const isGuess = known !== undefined && at < listed && known.id !== thread.problem.id && findingFingerprint(known) !== thread.problem.id
-    const problem = known
-      ? { ...known, ...(isGuess ? { id: numberId(thread.problem.id, used) } : {}), ...(isFirst && thread.problem.line !== undefined && (thread.isPlaced || known.line === undefined) ? { path: thread.problem.path!, line: thread.problem.line } : {}) }
-      : { ...thread.problem, id: numberId(thread.problem.id, used) }
-    // Two threads say "fixed" without proof: one that a person opened again, and one that an older release closed on silence.
-    if (problem.state === 'fixed' && (thread.comment.body.includes(THREAD_CLOSED_MARKER) || problem.commit === undefined))
+    const { id, line, path } = thread.problem
+    const known = findProblem(thread, problems, taken)
+    const problem = known ?? { ...thread.problem, id: numberId(id, used) }
+    if (!known)
+      problems.push(problem)
+    // The thread has the real id. A list from an older release only guessed it from the words.
+    const holder = problems.find(other => other.id === id)
+    if (!holder && !problem.exact)
+      problem.id = numberId(id, used)
+    else if (holder && holder !== problem && !holder.exact && !taken.has(holder))
+      [holder.id, problem.id] = [problem.id, holder.id]
+    if (!placed.has(problem) && line !== undefined && (thread.isPlaced || problem.line === undefined))
+      Object.assign(problem, { path, line })
+    if (thread.isPlaced)
+      placed.add(problem)
+    taken.add(problem)
+    // An open thread doubts a "fixed" when somebody opened it again. We mark each thread that we close, and our comment
+    // remembers the ones that were open. An older release closes a thread on silence, and it stores no commit of a check.
+    const isRemembered = remembered.get(problem)?.includes(thread.comment.id as number)
+    if (problem.state === 'fixed' && (!isRemembered || !isFixedThread(thread.comment.body) || thread.comment.body.includes(THREAD_CLOSED_MARKER) || problem.commit === undefined))
       problem.state = 'not checked'
-    problems[at] = problem
+    if (githubId(thread.comment.id))
+      problem.threads = [...new Set([...problem.threads ?? [], thread.comment.id])]
     threads.push({ ...thread, problem })
     found += !known && isBlockingFinding(problem) && problem.state !== 'fixed' ? 1 : 0
+    if (known || problem.state === 'fixed' || thread.problem.exact)
+      continue
+    // The thread names a place that the comment does not have. That can be a problem that moved, or a second one.
+    const mixedUp = listed.filter(other => other.state !== 'fixed' && findingFingerprint(other) === findingFingerprint(problem))
+    if (mixedUp.length > 0)
+      doubts.push([thread, problem, mixedUp])
+  }
+  // With a thread at each place, there are two problems. Without that, nobody can tell.
+  for (const [thread, problem, others] of doubts) {
+    const mixedUp = others.filter(other => !thread.isPlaced || !placed.has(other))
+    for (const one of mixedUp.length > 0 ? [problem, ...mixedUp] : [])
+      one.unsure = true
+  }
+  for (const problem of problems) {
+    problem.exact = true
+    if (problem.threads)
+      problem.threads = problem.threads.filter(isOpen)
   }
   return { problems: followRenames(problems, input.renames), threads, lostBlockers: Math.max(0, (input.review?.lostBlockers ?? 0) - found) }
 }

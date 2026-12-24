@@ -1,5 +1,5 @@
 import type { ReportedFinding, ReviewReport } from './render.ts'
-import { plural } from '../review-format.ts'
+import { describeSkippedSecurityCheck, MIXED_UP_LINE, plural } from '../review-format.ts'
 import { plainText } from '../terminal-text.ts'
 import { describeCoverage, describeFailedCheck, describeLostAnswer, noteText, reviewHeadline, reviewOutcome } from './render.ts'
 
@@ -74,7 +74,7 @@ function problemLines(finding: ReportedFinding, number: string, wrap: Wrap, widt
     wrap(sentence(finding.summary), '  ', at ? '  ' : `  ${number}`),
     wrap(sentence(finding.proof), '  '),
     ...(finding.fix ? ['', wrap(`Fix: ${sentence(finding.fix)}`, '  ')] : []),
-    ...(finding.unconfirmed ? ['', wrap('The reviewer could not tell if this is gone.', '  ')] : []),
+    ...(finding.unconfirmed && !finding.unsure ? ['', wrap('The reviewer could not tell if this is gone.', '  ')] : []),
   ].join('\n')
 }
 
@@ -100,6 +100,8 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
   const text = plainText([
     report.leftOut && wrap(report.leftOut),
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
+    report.mixedUp && wrap(MIXED_UP_LINE),
+    report.securityCheckSkipped && wrap(describeSkippedSecurityCheck(outcome === 'problems' ? 'blocked' : 'review')),
     (report.lostAnswer || report.unconfirmed) && [wrap(describeLostAnswer(report)), ...updateHint ? [wrap(update!), ...command ? [`  ${command}`] : []] : []].join('\n'),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     report.words && wrap(`The reviewer wrote: ${sentence(report.words)}`),

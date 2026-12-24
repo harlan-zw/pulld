@@ -7,9 +7,18 @@ permissions:
   contents: read
   id-token: write
 jobs:
+  # A service that does not start must not reach a release.
+  service:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/service.yml
   publish:
+    needs: service
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # The program must know its own age.
+      PULLDEMON_NEEDS_DATE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

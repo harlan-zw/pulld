@@ -43,6 +43,12 @@ export interface StoredProblem {
   state: 'open' | 'fixed' | 'not raised' | 'not checked'
   /** The commit on which a check found that it was gone. */
   commit?: string
+  /** The id names only this problem. An older release gives one id to two problems with one title in a file. */
+  exact?: true
+  /** An older release mixed this place up with another one that has the same title. Both are gone, or none is. */
+  unsure?: true
+  /** Our comments on the lines of this problem. */
+  threads?: number[]
 }
 
 /** The words that releases before the marker showed. They are the only record in an old comment. */
@@ -125,6 +131,9 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
     state: STATES.has(value.state) ? value.state as StoredProblem['state'] : 'open',
     ...(typeof value.commit === 'string' ? { commit: value.commit } : {}),
+    ...(value.exact === true ? { exact: true } : {}),
+    ...(value.unsure === true ? { unsure: true } : {}),
+    ...(Array.isArray(value.threads) ? { threads: value.threads.filter(id => Number.isSafeInteger(id)) } : {}),
   }
 }
 

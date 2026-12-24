@@ -107,6 +107,7 @@ export interface WebhookJobRecord {
   headSha?: string
   baseRef?: string
   baseSha?: string
+  /** The rule files that the prompt held. Undefined when the daemon does not say it. */
   ruleFiles?: string[]
   trustedPolicyYaml?: string
   nestedPolicies?: Record<string, string>
@@ -2067,6 +2068,8 @@ async function evaluateFreshPrRevisionAndCi(options: {
 export async function publishWebhookJobOutputs(options: {
   record: WebhookJobRecord
   proposals: readonly SafeOutputProposal[]
+  /** The daemon knows the question about earlier problems. */
+  checksEarlier: boolean
   status: 'succeeded' | 'failed' | 'cancelled'
   message?: string
   appAuth: GitHubAppAuth
@@ -2226,6 +2229,7 @@ export async function publishWebhookJobOutputs(options: {
   ]
 
   const publisherOptions: SafePublisherOptions = {
+    ...(options.checksEarlier ? {} : { outdatedReviewer: true }),
     renames: readRenames(options.record.changedFiles, undefined),
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],
@@ -2241,7 +2245,7 @@ export async function publishWebhookJobOutputs(options: {
       head: options.record.headSha,
       base: options.record.baseSha,
       files: options.record.changedFiles,
-      rules: options.record.ruleFiles?.filter(name => name !== '.pulld.yaml'),
+      rules: options.record.ruleFiles,
       policies: effectivePolicy.sourcePolicyFiles,
       limitations: [
         ...(!compareComplete ? ['Partial comparison'] : []),

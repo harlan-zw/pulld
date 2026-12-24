@@ -15,6 +15,7 @@ import type {
   OnboardRepoOptions,
   OnboardRepoResult,
 } from './onboard.ts'
+import type { OwnRelease } from './own-release.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, ToolDescriptor } from './protocol.ts'
 import type { PulldLoginReadyInfo } from './public-relay.ts'
@@ -32,6 +33,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseToolSecretsInput, runActionFromEnv } from './action.ts'
 import {
@@ -74,13 +76,16 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
-import { createLocalReviewDrivers, ownEditsAccess } from './local-readiness.ts'
+import { describeOwnCommands, describePlace } from './installed-copy.ts'
+import { describePause } from './lane-pauses.ts'
+import { createLocalReviewDrivers, explainSandboxToDaemon, ownEditsAccess } from './local-readiness.ts'
 import { defaultLocalExec, formatLocalReviewTerminalOutput, formatNextStep, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
-import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
+import { explainOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { findNextStep, startScreen } from './next-step.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
+import { explainInstalledCopy, RELEASED_AT } from './own-release.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
@@ -88,13 +93,18 @@ import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } f
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createProgressPrinter } from './review-progress.ts'
+import { explainMissingSandbox } from './sandbox-help.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
+  checkServiceCopy,
+  describeOutcome,
   explainOldServiceFile,
+  findReinstallCommand,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
   readDaemonServiceLogs,
+  resolveDefaultPulldBin,
   restartDaemonService,
   uninstallDaemonService,
 } from './service.ts'
@@ -106,6 +116,7 @@ import {
   createPulldToolRegistry,
   toToolDescriptor,
 } from './tools.ts'
+import { readReviewMachine } from './trust-facts.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export { runFleetDigest }
@@ -138,17 +149,27 @@ export interface CliDeps {
   platform?: NodeJS.Platform
   checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
   probeSandbox?: (command: string, args: string[]) => boolean
+  explainSandbox?: typeof explainMissingSandbox
   openUrl?: (url: string) => void
   onAppCreateReady?: (info: AppCreateReadyInfo) => void
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
+  /** The file of Pulldemon that a background service starts. */
+  pulldBin?: string
+  nodeBin?: string
+  /** The path that the person started. */
+  startedFrom?: string
+  release?: OwnRelease
+  isTerminal?: boolean
+  wait?: (ms: number) => Promise<unknown>
   /** The daemon stopped, and no job of it is left. */
   onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
   now?: () => number
 }
 
+const REFUSED_START_WAIT_MS = 60_000
 const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
 
 function resolveDefaultProfilePath(env: NodeJS.ProcessEnv): string {
@@ -242,7 +263,7 @@ function formatDaemonStatusCard(
       const allowed = local.allowedLanes.includes(laneName)
       const budget = lane.maxJobsPerDay !== null ? `${lane.todayCount}/${lane.maxJobsPerDay}` : `${lane.todayCount}/unlimited`
       const state = !allowed ? 'disallowed' : (lane.paused ? 'paused' : 'running')
-      lines.push(`  ${laneName.padEnd(7)} active=${lane.active}/${lane.maxConcurrency}  today=${budget.padEnd(11)}  state=${state}`)
+      lines.push(`  ${laneName.padEnd(7)} active=${lane.active}/${lane.maxConcurrency}  today=${budget.padEnd(11)}  state=${state}${allowed && lane.pause ? `  ${describePause(laneName, lane.pause)}` : ''}`)
     }
     if (local.recentJobs.length > 0) {
       lines.push('Recent jobs:')
@@ -616,6 +637,19 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     return 0
   }
 
+  const ownProgram = deps.pulldBin ?? resolveDefaultPulldBin()
+  const ownCommands = () => describeOwnCommands(ownProgram, env)
+  const ownRelease = async (): Promise<OwnRelease> => deps.release ?? { version: await readPackageVersion(), ...(RELEASED_AT ? { releasedAt: RELEASED_AT } : {}) }
+  const serviceDeps = {
+    env,
+    ...(deps.platform ? { platform: deps.platform } : {}),
+    ...(deps.exec ? { exec: deps.exec } : {}),
+    ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+    ...(deps.pulldBin ? { pulldBin: deps.pulldBin } : {}),
+    ...(deps.nodeBin ? { nodeBin: deps.nodeBin } : {}),
+    ...(deps.wait ? { wait: deps.wait } : {}),
+  }
+
   if (args[0] === 'service') {
     const parsedService = parseServiceCliArgs(args.slice(1))
     if (parsedService._tag === 'Err')
@@ -625,21 +659,17 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return 0
     }
 
-    const commonOpts = {
-      env,
-      ...(deps.platform ? { platform: deps.platform } : {}),
-      ...(deps.exec ? { exec: deps.exec } : {}),
-      ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
-    }
-
     switch (parsedService.value.action) {
       case 'install': {
         const res = await installDaemonService({
-          ...commonOpts,
+          ...serviceDeps,
           ...(parsedService.value.relayUrl ? { relayUrl: parsedService.value.relayUrl } : {}),
           ...(parsedService.value.tokenFile ? { tokenFile: resolve(cwd, parsedService.value.tokenFile) } : {}),
           mode: parsedService.value.mode,
           withCatchup: parsedService.value.withCatchup,
+          fromSource: parsedService.value.fromSource,
+          cwd,
+          ...(deps.startedFrom ? { startedFrom: deps.startedFrom } : {}),
           dryRun: parsedService.value.dryRun,
           force: parsedService.value.force,
         })
@@ -654,7 +684,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       case 'uninstall': {
         const res = await uninstallDaemonService({
-          ...commonOpts,
+          ...serviceDeps,
           dryRun: parsedService.value.dryRun,
         })
         if (res._tag === 'Err')
@@ -666,26 +696,29 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           stdout(`${res.value.action === 'dry_run' ? 'Dry run for pulld service uninstall' : 'Uninstalled pulld daemon service'} (${res.value.manager})\n`)
           for (const filePath of res.value.removedFiles)
             stdout(`  ${res.value.action === 'dry_run' ? 'would remove' : 'removed'} ${filePath}\n`)
+          for (const line of describeOutcome(res.value.outcome))
+            stdout(`${line}\n`)
         }
         return 0
       }
 
       case 'status': {
-        const res = await getDaemonServiceStatus(commonOpts)
+        const res = await getDaemonServiceStatus({ ...serviceDeps, cwd })
         if (res._tag === 'Err')
           return emitError(res.error, parsedService.value.json)
         if (parsedService.value.json) {
           stdout(`${JSON.stringify(res.value)}\n`)
         }
         else {
-          stdout(`Manager: ${res.value.manager}\nInstalled: ${res.value.installed ? 'yes' : 'no'} (${res.value.unitPath})\nActive: ${res.value.active ? 'yes' : 'no'}\nCatch-up timer: ${res.value.catchupInstalled ? 'installed' : 'not installed'}\nDetail: ${res.value.detail}\n`)
+          stdout(`Manager: ${res.value.manager}\nInstalled: ${res.value.installed ? 'yes' : 'no'} (${res.value.unitPath})\nActive: ${res.value.active ? 'yes' : 'no'}\nCatch-up timer: ${res.value.catchupInstalled ? 'installed' : 'not installed'}\nDetail: ${res.value.detail}\n${res.value.problem ? `\n${res.value.problem}\n` : ''}`)
         }
         return res.value.active ? 0 : 1
       }
 
       case 'restart': {
         const res = await restartDaemonService({
-          ...commonOpts,
+          ...serviceDeps,
+          cwd,
           dryRun: parsedService.value.dryRun,
         })
         if (res._tag === 'Err')
@@ -693,13 +726,15 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         if (parsedService.value.json)
           stdout(`${JSON.stringify(res.value)}\n`)
         else
-          stdout(`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}\n`)
+          stdout(`${[`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}`, ...describeOutcome(res.value.outcome)].join('\n')}\n`)
+        if (res.value.problem)
+          stderr(`${res.value.problem}\n`)
         return 0
       }
 
       case 'logs': {
         const res = await readDaemonServiceLogs({
-          ...commonOpts,
+          ...serviceDeps,
           ...(parsedService.value.lines !== undefined ? { lines: parsedService.value.lines } : {}),
         })
         if (res._tag === 'Err')
@@ -740,7 +775,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     if (parsedRelay.value.json)
       stdout(`${JSON.stringify(res.value)}\n`)
     else
-      stdout(formatRelayDeployTextOutput(res.value))
+      stdout(formatRelayDeployTextOutput(res.value, ownCommands()))
     return 0
   }
 
@@ -753,6 +788,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return 0
     }
 
+    const copyRes = await checkServiceCopy(serviceDeps)
+    if (copyRes._tag === 'Err')
+      return emitError(copyRes.error, parsedMonitors.value.json)
+    if (copyRes.value.warning)
+      stderr(`${copyRes.value.warning}\n`)
     const res = await runMonitorsCatchup({
       ...(parsedMonitors.value.repos.length > 0 ? { repos: parsedMonitors.value.repos } : {}),
       ...(parsedMonitors.value.workflow ? { workflow: parsedMonitors.value.workflow } : {}),
@@ -999,8 +1039,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return 0
 
     case 'Version': {
-      const version = await readPackageVersion()
-      stdout(command.json ? `${JSON.stringify({ version })}\n` : `pulld ${version}\n`)
+      const release = await ownRelease()
+      stdout(command.json ? `${JSON.stringify(release)}\n` : `pulld ${release.version}\n`)
       return 0
     }
 
@@ -1025,6 +1065,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.platform ? { platform: deps.platform } : {}),
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.checkSandbox ? { checkSandbox: deps.checkSandbox } : {}),
+        ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+        ...(deps.pulldBin ? { program: deps.pulldBin } : {}),
+        ...(deps.startedFrom ? { startedFrom: deps.startedFrom } : {}),
+        release: await ownRelease(),
+        cwd,
+        ...(command.json ? {} : { onProgress: line => stderr(`${line}\n`) }),
         fetch: fetchFn,
       })
       if (command.json)
@@ -1083,6 +1129,13 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stdout(formatLocalReviewTerminalOutput(reviewRes.value, terminalWindow(env)))
       if (reviewRes.value.postError)
         stderr(`The review was not posted. ${plainText(reviewRes.value.postError)}\n`)
+      // The result can already say how to update. One line about it is enough.
+      const isWatched = !command.json && (deps.isTerminal ?? process.stdout.isTTY === true) && !readReviewMachine(env, 'none', deps.platform ?? process.platform).ci
+      const hint = isWatched && !stoppedBy && !reviewRes.value.updateHint
+        ? explainInstalledCopy(await ownRelease(), describePlace(ownProgram, env, deps.startedFrom), env, (deps.now ?? Date.now)())
+        : undefined
+      if (hint)
+        stderr(`${hint}\n`)
       // A review that finished before the stop still prints. The exit code still says that it was stopped.
       if (stoppedBy)
         return stopExitCode(stoppedBy)
@@ -1094,7 +1147,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'AppCreate': {
       const relayUrl = command.relayUrl ?? env.PULLD_RELAY_URL
       if (!relayUrl)
-        return emitError({ _tag: 'Configuration', message: 'Missing relay URL for "pulld app create". Pass --relay <url> or set PULLD_RELAY_URL.' }, command.json)
+        return emitError({ _tag: 'Configuration', message: 'Missing relay URL for "npx pulldemon app create". Pass --relay <url> or set PULLD_RELAY_URL.' }, command.json)
 
       const appRes = await runGitHubAppCreate({
         relayUrl,
@@ -1153,6 +1206,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Ui': {
       const backend = createControlSocketUiBackend({
         env,
+        ...(deps.pulldBin ? { program: deps.pulldBin } : {}),
         ...(command.socketPath ? { socketPath: command.socketPath } : {}),
       })
       const envAllowedOrigins = env.PULLD_UI_ALLOWED_ORIGIN?.trim()
@@ -1308,12 +1362,21 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           if (!command.includeSkills)
             stdout('Skills default to off (skills: []). Re-run with --include-skills --force to opt in.\n')
         }
-        stdout('\nNext step (optional): preview OS background service with "pulld service install --dry-run".\n')
+        stdout(`\nNext step (optional): preview the background service.\n${ownCommands().installService(' --dry-run').map(line => `  ${line}\n`).join('')}`)
       }
       return 0
     }
 
     case 'Start': {
+      const copyRes = await checkServiceCopy(serviceDeps)
+      if (copyRes._tag === 'Err') {
+        const code = emitError(copyRes.error, command.json)
+        // The service manager starts it again at once, and each start adds this text to the log.
+        await (deps.wait ?? wait)(REFUSED_START_WAIT_MS)
+        return code
+      }
+      if (copyRes.value.warning)
+        stderr(`${copyRes.value.warning}\n`)
       const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
       const profileRes = await loadDaemonProfile(profilePath)
       if (profileRes._tag === 'Err')
@@ -1364,8 +1427,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           : profile.driverOrder
       ).filter(kind => kind !== 'http')
 
-      const sandboxRes = detectSandboxBackend({
-        requested: requestedSandbox,
+      const detectSandbox = (requested: SandboxBackend | 'auto') => detectSandboxBackend({
+        requested,
         ...(deps.platform ? { platform: deps.platform } : {}),
         ...(deps.probeSandbox ? { probeExec: deps.probeSandbox } : {}),
         unsafeNoSandbox,
@@ -1373,9 +1436,18 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
+      const requestedRes = detectSandbox(requestedSandbox)
+      const system = deps.platform ?? process.platform
+      // Doctor runs in a terminal, and a service can fail for another reason, so find out right here.
+      const problem = requestedRes._tag === 'Err' && system === 'linux' && ['auto', 'bwrap'].includes(requestedSandbox)
+        ? (deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH)
+        : undefined
+      // Our service file names Bubblewrap. Only in a container can the setting of its owner take that back.
+      const sandboxRes = problem?.inContainer && outerSandbox ? detectSandbox('auto') : requestedRes
       if (sandboxRes._tag === 'Err') {
-        const oldFile = await explainOldServiceFile({ env, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
-        return emitError(oldFile ? { _tag: 'Configuration', message: `The daemon did not start. ${oldFile}` } : sandboxRes.error, command.json)
+        const oldFile = await explainOldServiceFile(serviceDeps)
+        const cause = oldFile ?? (problem && explainSandboxToDaemon(problem, await findReinstallCommand(serviceDeps)))
+        return emitError(cause ? { _tag: 'Configuration', message: `The daemon did not start. ${cause}` } : sandboxRes.error, command.json)
       }
 
       const sandboxBackend = sandboxRes.value
@@ -2125,12 +2197,13 @@ export async function runCliMain(argv: readonly string[] = process.argv.slice(2)
     if (start._tag === 'Err')
       throw new Error(start.error.message)
     if (command === 'review') {
-      const notice = await explainNpxOnOtherBranch(process.env, currentFolder())
+      const notice = await explainOtherBranch(process.env, currentFolder(), resolveDefaultPulldBin())
       if (notice)
         process.stderr.write(`${notice}\n`)
     }
     process.exitCode = await runCli(start.value.args, {
       env: start.value.env,
+      ...(process.argv[1] ? { startedFrom: process.argv[1] } : {}),
       stdout: (text) => {
         answered = true
         process.stdout.write(text)
