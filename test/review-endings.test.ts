@@ -160,6 +160,9 @@ describe('a review that finished', () => {
     for (const text of [seen.checkText, seen.logged.join('\n')])
       expect(text).toContain('🔴 **Fix 1 problem before you merge.**\n\n**Fees are wrong.**')
     expect(seen.checkText).not.toContain('<!-- pulld:')
+    // The reviewer must not give orders to GitHub Actions through the log.
+    const words = await reviewPullRequest({ checks: passed, jobs: [wroteText('Words.\n::add-mask::a')], refusesReview: true })
+    expect(words.logged.join('\n')).toContain('Words.\n: :add-mask::a')
   })
 })
 

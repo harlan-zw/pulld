@@ -566,6 +566,7 @@ function parseRelayClientFrame(raw: string): RelayToClientFrame | null {
 const MAX_AGENT_TRACE_ENTRIES = 100
 const MAX_AGENT_TRACE_BYTES = 12 * 1024
 const MAX_AGENT_TRACE_LINE_CHARS = 400
+const MAX_CHECK_REVIEW_CHARS = 50_000
 
 function sanitizeHttpsRunUrl(rawUrl: string | undefined): string | undefined {
   if (!rawUrl)
@@ -3579,15 +3580,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const showInLogs = async (ending: ReviewEnding, review: string): Promise<void> => {
     const text = review.replaceAll(/^<!--.*-->\n/gm, '').trim()
     await updateWorkingCommentStatus({ result: 'incomplete', state: 'unposted', blocks: true })
-    await completeCheckRun(ending.check, { title: 'Please read this review below.', summary: 'GitHub did not take the comment of this review.' }, text)
+    // GitHub takes 65,535 characters here, and the log of the agent needs some of them.
+    const shown = text.length > MAX_CHECK_REVIEW_CHARS ? `${text.slice(0, MAX_CHECK_REVIEW_CHARS)}\n\nThe log has the rest.` : text
+    await completeCheckRun(ending.check, { title: 'Please read this review below.', summary: 'GitHub did not take the comment of this review.' }, shown)
     await reviewLabels?.set(ending.label ?? null)
     if (options.summaryPath?.trim()) {
       await appendFile(options.summaryPath, `${text}\n`, 'utf8').catch(() => {
         // The same as for every other line of this summary.
       })
     }
-    // Without a GitHub App and a summary, the log is the only place left.
-    log(text)
+    // Without a GitHub App and a summary, the log is the only place left. A line that starts with `::` is an order to GitHub Actions.
+    log(text.replaceAll(/^(\s*)::/gm, '$1: :'))
   }
   /** Ends the run with an error, because no reviewer could start or its answer is lost. */
   const failReview = async (stop: Stop, failure: TaskFailure): Promise<Result<never>> => {
