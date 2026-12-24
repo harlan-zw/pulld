@@ -32,7 +32,7 @@ jobs:
       (github.event_name != 'pull_request_review_comment' || (github.event.sender.type == 'User' && github.event.action == 'created' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.in_reply_to_id != null || contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && vars.PULLD_APP_ID != '' && contains(github.event.comment.body || '', '@'))))) &&
       (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:triage' || github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready'))))) &&
       (github.event_name != 'check_run' || (github.event.action == 'rerequested' && startsWith(github.event.check_run.name || '', 'pulld')))
-    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
+    uses: harlan-zw/pulld/.github/workflows/pulld.yml@ddf2ee2d6138f93263fa38601f0f6aa8234db2c2
     with:
       # Use the job token even when an organization supplies a default App ID.
       app-id: '0'
