@@ -471,8 +471,8 @@ describe('bench', () => {
     return { status: result.status, text: result.stdout, error: result.stderr }
   }
 
-  it.each(['**Gone**', '**Gone (3)**', '**Gone:**', '### Gone'])('reports a wrong "gone" under %s', (heading) => {
-    const { text } = score({ 'page-logos.opus.md': `**1 still there, 1 gone** at x\n\n**Still there**\n1. other\n\n${heading}\n- A use in Markdown is reported.\n\n**Next:** merge.\n` })
+  it.each(['**Fixed**', '**Fixed (3)**', '**Fixed:**', '### Fixed', '**Gone**'])('reports a wrong "gone" under %s', (heading) => {
+    const { text } = score({ 'page-logos.opus.md': `**1 still there, 1 fixed** at x\n\n**Still there**\n1. other\n\n${heading}\n- A use in Markdown is reported.\n\n**Next:** merge.\n` })
     expect(text).toMatch(/WRONG GONE: page-logos\.opus\.md · A use in Markdown is not reported/)
   })
 
