@@ -57,13 +57,13 @@ describe.runIf(canCloseFiles())('how a closed program starts', () => {
   const context = () => ({ sandbox: { workspaceDir: join(folder, 'read'), agentConfigDir: join(folder, 'write') } }) as never
 
   it.each([
-    ['a script that starts the program in another folder', async (real: string, shims: string) => writeFile(join(shims, 'agent'), `#!/bin/sh\nexec "${real}" "$@"\n`, { mode: 0o755 })],
+    ['a script that starts the program in another folder', async (real: string, shims: string) => writeFile(join(shims, 'agent'), `#!/bin/sh\nexport SET_BY=script\nexec "${real}" "$@"\n`, { mode: 0o755 }), 'read script\n'],
     ['a link to a tool that starts the program', async (real: string, shims: string) => {
       await writeFile(join(folder, 'manager'), `#!/bin/sh\n[ -f "$HOME/.manager" ] && exec "${real}" "$@"; echo "no such tool"; exit 1\n`, { mode: 0o755 })
       await writeFile(join(folder, '.manager'), '')
       await symlink(join(folder, 'manager'), join(shims, 'agent'))
-    }],
-  ])('starts the program itself, behind %s', async (_name, install) => {
+    }, 'read \n'],
+  ])('starts the program itself, behind %s', async (_name, install, says) => {
     const shims = join(folder, 'shims')
     await Promise.all([shims, join(folder, 'versions/2')].map(path => mkdir(path, { recursive: true })))
     // A native program, because a script would be only one more step.
@@ -72,10 +72,10 @@ describe.runIf(canCloseFiles())('how a closed program starts', () => {
     await chmod(real, 0o755)
     await install(real, shims)
     const env = { PATH: `${shims}:/usr/bin:/bin`, HOME: folder }
-    const { command, args } = await closeOtherFiles(context(), 'agent', ['-c', 'echo "$(<read/file)"'], { ...env, HOME: join(folder, 'write') }, { write: [], outsideEnv: env })
+    const { command, args } = await closeOtherFiles(context(), 'agent', ['-c', 'echo "$(<read/file) $SET_BY"'], { ...env, HOME: join(folder, 'write') }, { write: [], outsideEnv: env })
     // The home folder of a job is another one, so a tool finds none of its settings there.
     const run = spawnSync(command, args, { cwd: folder, env: { ...env, HOME: join(folder, 'write') }, encoding: 'utf8' })
-    expect(run).toMatchObject({ stdout: 'read\n', stderr: '' })
+    expect(run).toMatchObject({ stdout: says, stderr: '' })
   })
 
   it('opens the certificates that a folder only links to', async () => {

@@ -119,18 +119,19 @@ export async function closeOtherFiles(
 ): Promise<{ command: string, args: string[] }> {
   const { workspaceDir, agentConfigDir } = ctx.sandbox
   const program = findProgram(command, env.PATH)
-  const real = program && await findRealProgram(program, outsideEnv)
+  const real = program ? await findRealProgram(program, outsideEnv) : undefined
   return closeFiles({
     run: [
       // A program folder that surrounds the project or a login stays closed.
       ...collectPermittedToolRoBinds(env, [], [workspaceDir, agentConfigDir, ...write, ...(login ? [login] : [])]),
       ...(program ? [resolveLinkedProgram(program)?.files ?? program] : []),
-      ...(real ? [packageFolder(real) ?? real] : []),
+      ...(real ? [packageFolder(real.file) ?? real.file] : []),
       ...(guardNodePath ? [guardNodePath] : []),
     ],
     read: [workspaceDir, agentConfigDir, ...[login, env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE].filter(path => path !== undefined), ...listCertificates(env.SSL_CERT_DIR)],
     write,
-  }, real || command, args)
+    // Keep a start script when it works, because a person can set something in it.
+  }, real?.needsHome ? real.file : command, args)
 }
 
 /** A folder with certificates often holds only links to files in another folder. */
