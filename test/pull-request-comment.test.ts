@@ -33,6 +33,13 @@ beforeEach(async () => {
 
 afterEach(() => github.remove())
 
+/** Pushes a new commit to the pull request. */
+async function change(files: Record<string, string>) {
+  const sha = await github.commit(files, 'feat: change')
+  github.git(github.author, 'push', '-q', github.server, 'HEAD:feature')
+  await github.openPullRequest(sha)
+}
+
 let commentCount = 0
 
 function comment(body: string, options: Partial<FakeComment> = {}): FakeComment {
@@ -147,6 +154,27 @@ describe('review --pr --post', () => {
     }
   })
 
+  it('calls a long change complete, because the reviewer gets all of it', async () => {
+    await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
+    const { out, errOut, comments } = await post()
+    for (const text of [out, errOut, comments[0]!.body])
+      expect(text).not.toMatch(/part reviewed|partial|left out|not read/i)
+    expect(comments[0]!.body).toContain('**Ready**')
+  })
+
+  it.each<[string, Record<string, string>, ReviewFindingProposal[]]>([
+    ['nothing else needs a person', {}, []],
+    ['a protected file needs a person', { '.github/workflows/ci.yml': 'on: push\n' }, []],
+    ['it found a problem', {}, [BUG]],
+  ])('says what it did not read, and why, when %s', async (_name, files, findings) => {
+    await change({ ...files, 'src/upload.ts': '// filler\n'.repeat(60_000), 'docs/dev-cert.pem': 'made up\n' })
+    const { out, errOut, comments } = await post(findings)
+    for (const text of [out + errOut, comments[0]!.body]) {
+      expect(text).toContain('The change is over 512 KB. Left out: `src/upload.ts`.')
+      expect(text).toContain('Not read: `docs/dev-cert.pem` (may hold a secret).')
+    }
+  })
+
   it('keeps an earlier blocker when the security review did not finish', async () => {
     const args = ['--pr', '7', '--post', '--preset', 'strict']
     const risky = await github.commit({ '.github/workflows/ci.yml': 'on: push\n' }, 'ci: add')
@@ -158,6 +186,21 @@ describe('review --pr --post', () => {
     expect(comments[0]!.body).toContain('**Partial review.** The security review did not finish.')
     expect(comments[0]!.body).toContain('This review does not clear it.')
     expect(code).toBe(1)
+  })
+
+  it('names binary files, also when a protected file needs a person', async () => {
+    await change({ '.github/workflows/ci.yml': 'on: push\n', 'logo.png': '\0\u0001\0' })
+    const { out, errOut, comments } = await post()
+    expect(out).toContain('is a protected path')
+    for (const text of [errOut, comments[0]!.body])
+      expect(text).toContain('Not read: binary files.')
+  })
+
+  it('says at once that it reads the pull request, but not in --json', async () => {
+    expect((await post()).errOut).toMatch(/^Reading pull request #7 from GitHub\.\n/)
+    const json = await post([], { args: ['--pr', '7', '--json'] })
+    expect(json.out).toMatch(/^\{/)
+    expect(json.errOut).not.toContain('Reading')
   })
 
   it('finds its comment under a long conversation', async () => {

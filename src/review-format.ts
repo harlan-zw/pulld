@@ -170,13 +170,16 @@ export function keepEarlierBlocker(partial: PartialReview, earlierOverview: stri
 const UNREAD_FILE_LABEL = 'file not read'
 
 /** Names files that a rule left out, in one line. */
-export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository'): string | undefined {
+export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository' | 'may hold a secret'): string | undefined {
   if (files.length === 0)
     return undefined
   const listed = files.slice(0, MAX_LISTED_OMITTED_FILES).map(file => `\`${cleanLine(file).replaceAll('`', '')}\``).join(', ')
   const more = files.length > MAX_LISTED_OMITTED_FILES ? ` and ${plural(files.length - MAX_LISTED_OMITTED_FILES, 'more file')}` : ''
   return `Not read: ${listed}${more} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`
 }
+
+/** The security check reads a change that has no known problem left. A person must know that it still has to run. */
+export const SECURITY_CHECK_SKIPPED_LINE = 'The separate security check did not run. It runs when these problems are fixed.'
 
 /** A review that missed a file always asks for a person, so no renderer can call it Ready. */
 function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string }): ReviewRiskFlag | undefined {
@@ -295,6 +298,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
 }
 
 export interface LegacyReviewInput extends ReviewBranding {
@@ -320,6 +325,8 @@ export interface LegacyReviewInput extends ReviewBranding {
   partial?: PartialReview
   /** Names the files that a rule left out of the review. Such a review is never Ready. */
   notRead?: string
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
 }
 
 export interface InlineFindingRenderOptions {
@@ -1477,6 +1484,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
     ...(input.notRead ? [input.notRead, ''] : []),
+    ...(input.securityCheckSkipped && verdict === 'blocked' ? [SECURITY_CHECK_SKIPPED_LINE, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1587,7 +1595,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : [])]
+  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : []), ...(input.securityCheckSkipped && result === 'blocked' ? [SECURITY_CHECK_SKIPPED_LINE, ''] : [])]
   const headerLines = [...markers, status, '', ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0

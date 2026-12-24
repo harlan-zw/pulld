@@ -1811,7 +1811,7 @@ describe('local-first pulld review execution and security hardening', () => {
       }
       if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
         const diff = mode === 'truncated_diff'
-          ? `diff --git a/README.md b/README.md\n+${'x'.repeat(130_000)}\n`
+          ? `diff --git a/README.md b/README.md\n+${'x'.repeat(600_000)}\n`
           : 'diff --git a/docs/page-0.md b/docs/page-0.md\n+hello\n'
         return { exitCode: 0, stdout: diff, stderr: '' }
       }
