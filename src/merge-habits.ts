@@ -2,6 +2,7 @@ import type { RequiredContextsRead } from './action/router.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { githubObject } from './github-auth.ts'
+import { plural } from './review-format.ts'
 import { plainText } from './terminal-text.ts'
 import { err, ok } from './types.ts'
 
@@ -21,6 +22,8 @@ type CheckState = 'red' | 'unfinished' | 'green' | 'skipped'
 
 interface Merge {
   at: number
+  /** From the opening of the pull request to the merge. */
+  took: number
   by: string
   author: string
   isBotAuthor: boolean
@@ -38,7 +41,7 @@ export interface HabitOffer {
   question: string
   /** The careful answer. It never removes a protection. */
   careful: 'yes' | 'no'
-  key: 'autoMerge' | 'optionalChecks'
+  key: 'optionalChecks'
   yaml: string
 }
 
@@ -73,6 +76,21 @@ const quote = (name: string) => `"${cleanName(name)}"`
 const isOwnCheck = (name: string) => /^pulld(?:$|[\s/:_-])|\/ (?:pulld|fork-review|retarget-stack)$/i.test(name)
 const day = (at: number) => new Date(at).toISOString().slice(0, 10)
 
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
+
+function duration(ms: number): string {
+  return ms < 2 * HOUR ? plural(Math.max(1, Math.round(ms / MINUTE)), 'minute') : ms < 2 * DAY ? plural(Math.round(ms / HOUR), 'hour') : plural(Math.round(ms / DAY), 'day')
+}
+
+/** How often and how fast. Expects the newest merge first. */
+function describePace(merges: readonly Merge[]): string {
+  const days = Math.max(1, Math.ceil((merges[0]!.at - merges.at(-1)!.at) / DAY))
+  const middle = merges.map(({ took }) => took).sort((a, b) => a - b)[Math.floor((merges.length - 1) / 2)]!
+  return `${merges.length} merges in ${plural(days, 'day')}. Half of them came within ${duration(middle)} of the opening.`
+}
+
 /** The checks that GitHub requires. Without such a rule, the checks that were green anyway. */
 function describeChecks(merges: readonly Merge[], rules: MergeRules, green: readonly { name: string, states: readonly CheckState[] }[]): string {
   const required = rules._tag === 'Known' ? rules.contexts.filter(name => !isOwnCheck(name)) : []
@@ -86,7 +104,7 @@ function describeChecks(merges: readonly Merge[], rules: MergeRules, green: read
 
 /** Says only what the counts prove. Expects the newest merge first. */
 function describeHabits(merges: readonly Merge[], rules: MergeRules): { facts: string[], offers: HabitOffer[] } {
-  const facts: string[] = []
+  const facts: string[] = [describePace(merges)]
   const offers: HabitOffer[] = []
   const required = rules._tag === 'Known' ? rules.contexts.map(name => name.trim()) : []
   const ran = [...new Set(merges.flatMap(({ checks }) => [...checks.keys()]))]
@@ -120,10 +138,12 @@ function describeHabits(merges: readonly Merge[], rules: MergeRules): { facts: s
 
   const people = [...new Set(merges.map(({ by }) => by))].map(name => ({ name, count: countOf(merges.map(({ by }) => by === name)) })).sort((a, b) => b.count - a.count)
   const automatic = countOf(merges.map(merge => merge.isAutomatic))
-  facts.push(`${cleanName(people[0]!.name)} merged ${people[0]!.count} of ${merges.length}${people.length > 1 ? `, the most of ${people.length} people` : ''}. Auto-merge was on at ${automatic || 'none'}.`)
+  // One person who merges everything knows that.
+  const who = people.length > 1 ? `${cleanName(people[0]!.name)} merged ${people[0]!.count} of ${merges.length}, the most of ${people.length} people.` : ''
+  const auto = automatic > 0 ? `Auto-merge was on at ${automatic}.` : ''
+  if (who || auto)
+    facts.push([who, auto].filter(Boolean).join(' '))
 
-  if (automatic === 0)
-    offers.push({ question: 'Keep auto-merge off? It is off now. A yes writes it down, so no workflow can turn it on.', careful: 'yes', key: 'autoMerge', yaml: 'autoMerge: false\n' })
   if (ignored)
     offers.push({ question: `Stop waiting for ${quote(ignored.name)}? Then it no longer keeps a review from being green.`, careful: 'no', key: 'optionalChecks', yaml: `optionalChecks:\n  - '${ignored.name.replaceAll('\'', '\'\'')}'\n` })
   return { facts, offers }
@@ -148,7 +168,8 @@ function readMerge(raw: unknown): Merge | undefined {
   const by = githubObject(pull?.mergedBy)
   const author = githubObject(pull?.author)
   const at = Date.parse(String(pull?.mergedAt))
-  if (!pull || !by || by.is_bot === true || typeof by.login !== 'string' || Number.isNaN(at))
+  const took = at - Date.parse(String(pull?.createdAt))
+  if (!pull || !by || by.is_bot === true || typeof by.login !== 'string' || Number.isNaN(took))
     return undefined
   // A new run of one workflow replaces the older one. Two workflows can use one name, and then the worst of them counts.
   const runs = (Array.isArray(pull.statusCheckRollup) ? pull.statusCheckRollup : []).map(item => readCheck(item, at)).filter(check => check !== undefined)
@@ -158,6 +179,7 @@ function readMerge(raw: unknown): Merge | undefined {
   const reviews = (Array.isArray(pull.reviews) ? pull.reviews : []).map(githubObject)
   return {
     at,
+    took,
     by: by.login,
     author: String(author?.login),
     isBotAuthor: author?.is_bot === true,
@@ -216,7 +238,7 @@ export async function readMergeHabits(options: {
     return notRead(every.error.message)
   if (every.value.length >= MAX_LISTED)
     return notRead('There are too many merges to find the newest ones.')
-  const details = await list('author,mergedAt,mergedBy,autoMergeRequest,reviews,statusCheckRollup', since(startOfNewest(every.value)), MAX_MERGES, 60_000)
+  const details = await list('author,createdAt,mergedAt,mergedBy,autoMergeRequest,reviews,statusCheckRollup', since(startOfNewest(every.value)), MAX_MERGES, 60_000)
   if (details._tag === 'Err')
     return notRead(details.error.message)
   const merges = details.value.map(readMerge).filter(merge => merge !== undefined).sort((a, b) => b.at - a.at)
@@ -224,7 +246,7 @@ export async function readMergeHabits(options: {
     return notRead(`People made ${merges.length} of the last ${details.value.length} merges, and it takes ${MIN_CASES} to see a habit.`)
   return {
     _tag: 'Read',
-    title: `Merge habits, from the last ${merges.length} merges, ${day(merges.at(-1)!.at)} to ${day(merges[0]!.at)}:`,
+    title: `How you merge, from ${day(merges.at(-1)!.at)} to ${day(merges[0]!.at)}:`,
     ...describeHabits(merges, await rules),
   }
 }

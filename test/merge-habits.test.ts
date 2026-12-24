@@ -28,6 +28,7 @@ function pull({ by = 'ann', author = 'ann', approvedBy, autoMerge, checks = { te
   const at = NEWEST - age * DAY
   return {
     number: 1000 - age,
+    createdAt: iso(at - 25 * 60_000),
     mergedAt: iso(at),
     author: { login: author, is_bot: author.startsWith('app/') },
     mergedBy: by && { login: by, is_bot: by.startsWith('app/') },
@@ -135,11 +136,15 @@ const waits = (state: State) => (index: number): FakeMerge => ({ checks: { test:
 describe('what setup says about the merges', () => {
   it('counts, with dates, and names the difference between the rule and the habit', async () => {
     const { text } = await setUp({ approvals: 1, merges: many(60, index => index < 40 ? { author: 'zoe', approvedBy: 'MEMBER' } : {}) }, { answers: ['n'] })
-    expect(text).toContain('the last 60 merges, 2026-10-26 to 2026-12-24')
+    expect(text).toContain('How you merge, from 2026-10-26 to 2026-12-24:\n  - 60 merges in 59 days. Half of them came within 25 minutes of the opening.')
     expect(text).toContain('GitHub requires no check. "test" was green at 60 of 60.')
     expect(text).toContain('GitHub asks for 1 approval. A member approved 40 of 40 pull requests by other people, and 0 of 20 by the person who merged.')
-    expect(text.match(/ann merged 60 of 60/g)).toHaveLength(1)
-    expect(text).toContain('ann merged 60 of 60. Auto-merge was on at none.')
+    expect(text).not.toMatch(/ann merged|Auto-merge/)
+  })
+
+  it('names the person who merges the most only when there are more', async () => {
+    const { text } = await setUp({ merges: many(60, index => ({ by: index % 4 === 0 ? 'bob' : 'ann' })) })
+    expect(text).toContain('ann merged 45 of 60, the most of 2 people.')
   })
 
   it('says how often the required checks had passed', async () => {
@@ -147,14 +152,14 @@ describe('what setup says about the merges', () => {
     expect(text).toContain('GitHub requires 2 checks. All of them had passed at 54 of 60.')
   })
 
-  it('shows at most four facts', async () => {
+  it('shows at most five facts', async () => {
     const { text } = await setUp({ approvals: 1, required: ['test'], merges: many(60, index => ({ author: 'zoe', approvedBy: 'OWNER', ...waits('red')(index) })) }, { answers: ['n', 'n'] })
-    expect(text.match(/^ {2}- /gm)).toHaveLength(4)
+    expect(text.match(/^ {2}- /gm)!.length).toBeLessThanOrEqual(5)
   })
 
   it('counts only people who may merge, and approvals of members', async () => {
     const { text } = await setUp({ merges: many(60, index => ({ by: index % 2 === 0 ? 'ann' : 'app/merge-queue', author: 'zoe', approvedBy: index % 4 === 0 ? 'NONE' : 'CONTRIBUTOR' })) }, { answers: ['n'] })
-    expect(text).toContain('the last 30 merges')
+    expect(text).toContain('30 merges in 58 days.')
     expect(text).toContain('A member approved 0 of 30 pull requests by other people.')
   })
 
@@ -182,11 +187,10 @@ describe('what setup says about the merges', () => {
 })
 
 describe('what setup asks', () => {
-  it('keeps auto-merge off by default, and writes it only once', async () => {
-    const seen = await setUp({}, { answers: [''] })
-    expect(seen.prompts).toEqual([expect.stringMatching(/^Keep auto-merge off\? .*\[Y\/n\] $/)])
-    expect(settings(seen.config)).toEqual({ autoMerge: false, optionalChecks: undefined })
-    expect((await setUp({}, { answers: ['n'] })).config).toBe(TODAY)
+  it('asks nothing when there is nothing to decide', async () => {
+    const seen = await setUp({})
+    expect([seen.questions, seen.config]).toEqual([[], TODAY])
+    expect(seen.text).toContain('60 merges in 59 days.')
   })
 
   it('never offers to turn auto-merge on', async () => {
@@ -197,11 +201,11 @@ describe('what setup asks', () => {
 
   it.each(['red', 'unfinished'] as const)('stops waiting for a check only after a clear yes, when it is often %s', async (state) => {
     const github = { merges: many(60, waits(state)) }
-    const seen = await setUp(github, { answers: ['', ''] })
+    const seen = await setUp(github, { answers: [''] })
     expect(seen.text).toContain(`"mac" ${state === 'red' ? 'was red' : 'had not finished'} at 48 of 60, and at 8 of the newest 10.`)
-    expect(seen.prompts[1]).toMatch(/^Stop waiting for "mac"\? .*\[y\/N\] $/)
-    expect(settings(seen.config)).toEqual({ autoMerge: false, optionalChecks: undefined })
-    expect(settings((await setUp(github, { answers: ['n', 'y'] })).config)).toEqual({ autoMerge: undefined, optionalChecks: ['mac'] })
+    expect(seen.prompts[0]).toMatch(/^Stop waiting for "mac"\? .*\[y\/N\] $/)
+    expect(settings(seen.config)).toEqual({ autoMerge: undefined, optionalChecks: undefined })
+    expect(settings((await setUp(github, { answers: ['y'] })).config)).toEqual({ autoMerge: undefined, optionalChecks: ['mac'] })
   })
 
   it('never calls a cancelled check red', async () => {
@@ -214,30 +218,30 @@ describe('what setup asks', () => {
     ['it is green in the newest merges', { merges: many(60, index => ({ checks: { test: 'green', mac: index < 8 ? 'green' : 'red' } })) }],
     ['it ran only a few times', { merges: many(60, index => ({ checks: { test: 'green', ...(index < 15 ? { mac: 'red' } : {}) } })) }],
   ])('does not offer to stop waiting when %s', async (_, github) => {
-    expect((await setUp(github, { answers: ['n'] })).questions).toEqual([expect.stringMatching(/^Keep auto-merge off/)])
+    expect((await setUp(github, { answers: ['n'] })).questions).toEqual([])
   })
 
   it('asks about costly files on the same screen, after everything is shown', async () => {
-    const seen = await setUp({ merges: many(60, waits('red')) }, { answers: ['y', 'y', 'y'], dir: await checkout('stripe.ts') })
-    expect(seen.questions).toEqual([expect.stringMatching(/^Keep auto-merge off/), expect.stringMatching(/^Stop waiting for "mac"/), expect.stringMatching(/^Mark the costly files/)])
-    expect(seen.text.indexOf('the last 60 merges')).toBeLessThan(seen.text.indexOf('stripe.ts'))
-    expect(settings(seen.config)).toEqual({ autoMerge: false, optionalChecks: ['mac'] })
+    const seen = await setUp({ merges: many(60, waits('red')) }, { answers: ['y', 'y'], dir: await checkout('stripe.ts') })
+    expect(seen.questions).toEqual([expect.stringMatching(/^Stop waiting for "mac"/), expect.stringMatching(/^Mark the costly files/)])
+    expect(seen.text.indexOf('60 merges in')).toBeLessThan(seen.text.indexOf('stripe.ts'))
+    expect(settings(seen.config)).toEqual({ autoMerge: undefined, optionalChecks: ['mac'] })
     expect(seen.config).toContain('- \'stripe.ts\'')
   })
 
   it('changes nothing when the person stops at any question', async () => {
     for (const answers of [[undefined], ['y', undefined]]) {
-      const seen = await setUp({ merges: many(60, waits('red')) }, { answers })
+      const seen = await setUp({ merges: many(60, waits('red')) }, { answers, dir: await checkout('stripe.ts') })
       expect([seen.code, seen.writes, seen.config]).toEqual([130, [], undefined])
     }
   })
 
   it('writes names of strangers as plain text, and never offers one that hides something', async () => {
     const name = 'it\'s: "a" # check'
-    const seen = await setUp({ merges: many(60, index => ({ checks: { test: 'green', [name]: index % 5 === 0 ? 'green' : 'red' } })) }, { answers: ['n', 'y'] })
+    const seen = await setUp({ merges: many(60, index => ({ checks: { test: 'green', [name]: index % 5 === 0 ? 'green' : 'red' } })) }, { answers: ['y'] })
     expect(settings(seen.config).optionalChecks).toEqual([name])
 
-    const hidden = await setUp({ merges: many(60, { by: 'a\u001B[2Jnn', checks: { 'x\u001B[2J\n‮mac': 'red', 'test': 'green' } }) }, { answers: ['n'] })
+    const hidden = await setUp({ merges: many(60, index => ({ by: index % 4 === 0 ? 'bob' : 'a\u001B[2Jnn', checks: { 'x\u001B[2J\n‮mac': 'red', 'test': 'green' } })) }, { answers: ['n'] })
     // eslint-disable-next-line no-control-regex
     expect(hidden.text).not.toMatch(/[\u0000-\u0009\u000B-\u001F\u007F-\u009F‮]/)
   })
@@ -288,7 +292,7 @@ describe('when setup cannot read or ask', () => {
     const dir = await checkout()
     const seen = await setUp({ merges: many(60, waits('red')) }, { dir, flags: ['--review-only', '--public-key', generateE2eeKeyPair().publicKey] })
     expect([seen.code, seen.questions, seen.config]).toEqual([0, [], undefined])
-    expect(seen.text).toContain('the last 60 merges')
+    expect(seen.text).toContain('60 merges in 59 days.')
     expect(seen.text).not.toMatch(/optionalChecks|autoMerge:/)
   })
 })

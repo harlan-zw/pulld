@@ -162,18 +162,17 @@ optionalChecks:
 
 ### What setup asks
 
-Run setup from your checkout. In a terminal, it shows two things on one screen, and then asks at most three questions.
+Run setup from your checkout. In a terminal, it shows two things on one screen, and then asks at most two questions.
 
 ```bash
 npx pulldemon onboard owner/repo --relay-url <url> --dir .
 ```
 
 **How the repository merges.** Setup reads the last 60 merges with your own `gh` login, in about six requests.
-It shows counts and dates, such as which checks were green and who approved. A habit needs 20 cases, and it must also hold in the newest merges.
+It shows how often and how fast you merge, which checks were green, and who approved. A habit needs 20 cases, and it must also hold in the newest merges.
 
 | Question | Default | What a yes writes |
 | --- | --- | --- |
-| Keep auto-merge off? | Yes | `autoMerge: false`. Auto-merge is off without it too. With it, no workflow can turn it on. The label for auto-merge still can. |
 | Stop waiting for a check? | No | [`optionalChecks`](#checks-that-do-not-count). Setup asks only about a check that is often red or unfinished at a merge, and that GitHub does not require. |
 | Mark the costly files as sensitive? | Yes | `mergeRisk.sensitivePaths`. See [Mark costly files](#mark-costly-files). |
 

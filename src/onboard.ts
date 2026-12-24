@@ -936,7 +936,7 @@ export function formatOnboardTextOutput(result: OnboardRepoResult, options: { va
     lines.push('', formatCostlyFiles(costlyFiles, result.reviewOnly).trimEnd())
   if (costlyFiles?._tag === 'Found' && costlyFiles.status === 'offered')
     lines.push('To mark them, add --mark-sensitive to the command.')
-  if (result.action === 'applied' && result.plannedFiles.some(file => file.relativePath === '.pulld.yaml' && /^(?:autoMerge|optionalChecks|mergeRisk):/m.test(file.content)))
+  if (result.action === 'applied' && result.plannedFiles.some(file => file.relativePath === '.pulld.yaml' && /^(?:optionalChecks|mergeRisk):/m.test(file.content)))
     lines.push('', 'These settings count when .pulld.yaml is on your default branch.')
 
   if (result.reviewOnly) {
