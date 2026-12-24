@@ -3,7 +3,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { PullRequestFile } from '../presets/merge-risk.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
-import { readProblemMarker } from '../core/result.ts'
+import { blocksMerge, readProblemMarker } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { cleanFindingSummary, extractDismissedFingerprints, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, readVisibleFindingStatus } from '../review-format.ts'
@@ -41,6 +41,8 @@ export interface OwnThread {
   id: string
   comment: { id: unknown, body: string }
   problem: StoredProblem
+  /** GitHub still knows the line. An outdated thread has only the line of its first review. */
+  isPlaced: boolean
 }
 
 /** Reads the review threads. An error returns nothing, because the token may not read them and that must not stop a review. */
@@ -82,8 +84,8 @@ export async function readEarlierComment(
   return listed._tag === 'Ok' ? { body, dismissed: extractDismissedFingerprints(bodies) } : undefined
 }
 
-/** A thread that we opened and that is still open, with the problem in it. */
-export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAuthorOptions): OwnThread | undefined {
+/** A thread that we opened and that is still open, with the problem in it. `isRemarkBlocker` is for a review that asked for changes and rated nothing. */
+export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAuthorOptions, isRemarkBlocker = false): OwnThread | undefined {
   const thread = githubObject(node)
   const comments = githubObject(thread?.comments)
   const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
@@ -96,13 +98,14 @@ export function readOwnOpenThread(node: unknown, trustOptions: TrustedStateAutho
     return
   const path = typeof comment.path === 'string' ? comment.path.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '') : undefined
   // Older threads show the problem only in words. Without a rating it is a remark, and nobody promised to check that.
-  const shown = readVisibleFindingStatus(body)
+  const shown = readVisibleFindingStatus(body) ?? (isRemarkBlocker ? { summary: '', severity: 'high' as const, confidence: 100 } : undefined)
   const problem = readProblemMarker(body) ?? (shown && { ...shown, state: isFixedThread(body) ? 'fixed' as const : 'open' as const })
   if (!problem)
     return
   return {
     id: thread.id,
     comment: { id: comment.databaseId, body },
+    isPlaced: typeof comment.line === 'number',
     problem: {
       ...problem,
       id,
@@ -140,27 +143,33 @@ const NEARBY_LINES = 5
 /**
  * The place of a thread's problem in the list, or the end of the list for a new one.
  *
- * Older releases gave two problems with one title the same id, so then the closest free one wins. They also stored no
- * result, and their comment shows a title without its full stop. GitHub can keep a repaired thread open, so one problem can have two.
- * The second thread of a problem must never take the place of another one, because then nobody asks about that one again.
+ * An id names one problem, except when an older release gave it to two with the same title. Then, and when the list does
+ * not know the id, the closest problem with that title wins. GitHub can keep a repaired thread open, so one problem can
+ * have two threads. But a thread far from a problem that has one already is about something else, and we ask about both.
  */
-function findProblem({ comment, problem: seen }: OwnThread, problems: readonly StoredProblem[], threads: readonly OwnThread[], listed: number): number {
-  const far = (problem: StoredProblem) => problem.line === undefined || seen.line === undefined ? 0 : Math.abs(problem.line - seen.line)
+function findProblem({ comment, problem: seen, isPlaced }: OwnThread, problems: readonly StoredProblem[], threads: readonly OwnThread[], listed: number, shared: ReadonlySet<string>): number {
+  const isShared = shared.has(seen.id)
   const title = (problem: StoredProblem) => cleanFindingSummary(problem.summary).toLowerCase()
-  const isFree = (problem: StoredProblem) => !threads.some(thread => thread.problem.id === problem.id)
-  const exact = problems.findIndex(problem => problem.id === seen.id)
-  if (exact >= 0 && isFree(problems[exact]!))
-    return exact
-  const near = problems
-    .map((problem, index) => ({ index, problem }))
-    .filter(({ index, problem }) => isFree(problem) && index < listed
-      && (findingFingerprint(problem) === seen.id || (title(problem) === title(seen) && (problem.path === undefined || problem.path === seen.path)))
-      && (exact >= 0 ? far(problem) < far(problems[exact]!) : far(problem) <= NEARBY_LINES))
-    .sort((a, b) => far(a.problem) - far(b.problem))[0]
-  if (near)
-    return near.index
-  const isTwin = exact >= 0 && (far(problems[exact]!) <= NEARBY_LINES || isFixedThread(comment.body))
-  return isTwin ? exact : problems.length
+  const [closest] = problems
+    .map((problem, index) => ({
+      index,
+      isExact: problem.id === seen.id,
+      isFree: !threads.some(thread => thread.problem.id === problem.id),
+      // The line of an outdated thread is old. It only helps to tell two problems with one id apart.
+      far: problem.line === undefined || seen.line === undefined || !(isPlaced || isShared) ? 0 : Math.abs(problem.line - seen.line),
+      isSame: problem.id === seen.id || (index < listed
+        && (findingFingerprint(problem) === seen.id || (title(problem) === title(seen) && (problem.path === undefined || problem.path === seen.path)))),
+    }))
+    .filter(({ isSame }) => isSame)
+    .sort((a, b) => (isShared ? 0 : Number(b.isExact && b.isFree) - Number(a.isExact && a.isFree))
+      || a.far - b.far
+      || (isShared ? Number(b.isFree) - Number(a.isFree) : Number(b.isExact) - Number(a.isExact)))
+  if (!closest)
+    return problems.length
+  const isNear = closest.far <= NEARBY_LINES
+  const isKnown = problems.some(({ id }) => id === seen.id)
+  const fits = closest.isFree ? isKnown || isNear : isKnown && (isNear || isFixedThread(comment.body))
+  return fits ? closest.index : problems.length
 }
 
 /**
@@ -177,20 +186,24 @@ export function recallProblems(input: {
   renames?: ReadonlyMap<string, string> | undefined
 }): { problems: StoredProblem[], threads: OwnThread[], lostBlockers: number } {
   const used = new Set<string>()
-  const problems = (input.review?.problems ?? []).map(problem => ({ ...problem, id: numberId(problem.id, used) }))
+  const stored = input.review?.problems ?? []
+  const shared = new Set(stored.flatMap(({ id }, index) => stored.slice(0, index).some(problem => problem.id === id) ? [id] : []))
+  // An older release could ask for changes in plain words only. Then nobody can tell which of its remarks blocks.
+  const isRemarkBlocker = blocksMerge(input.review) && !stored.some(isBlockingFinding)
+  const problems = stored.map(problem => ({ ...problem, id: numberId(problem.id, used) }))
   const listed = problems.length
   const threads: OwnThread[] = []
   let found = 0
   const isKnown = ({ problem }: OwnThread) => problems.some(({ id }) => id === problem.id)
-  const open = (input.threads ?? []).flatMap(node => readOwnOpenThread(node, input.trustOptions) ?? []).toSorted((a, b) => Number(isKnown(b)) - Number(isKnown(a)) || Number(isFixedThread(a.comment.body)) - Number(isFixedThread(b.comment.body)))
+  const open = (input.threads ?? []).flatMap(node => readOwnOpenThread(node, input.trustOptions, isRemarkBlocker) ?? []).toSorted((a, b) => Number(isKnown(b)) - Number(isKnown(a)) || Number(isFixedThread(a.comment.body)) - Number(isFixedThread(b.comment.body)))
   for (const thread of open) {
-    const at = findProblem(thread, problems, threads, listed)
+    const at = findProblem(thread, problems, threads, listed, shared)
     const known = problems[at]
     const isFirst = !threads.some(({ problem }) => problem.id === known?.id)
     // The id of an old comment is only a guess from its words. The thread has the real one.
     const isGuess = known !== undefined && at < listed && known.id !== thread.problem.id && findingFingerprint(known) !== thread.problem.id
     const problem = known
-      ? { ...known, ...(isGuess ? { id: numberId(thread.problem.id, used) } : {}), ...(isFirst && thread.problem.line !== undefined ? { path: thread.problem.path!, line: thread.problem.line } : {}) }
+      ? { ...known, ...(isGuess ? { id: numberId(thread.problem.id, used) } : {}), ...(isFirst && thread.problem.line !== undefined && (thread.isPlaced || known.line === undefined) ? { path: thread.problem.path!, line: thread.problem.line } : {}) }
       : { ...thread.problem, id: numberId(thread.problem.id, used) }
     // Two threads say "fixed" without proof: one that a person opened again, and one that an older release closed on silence.
     if (problem.state === 'fixed' && (thread.comment.body.includes(THREAD_CLOSED_MARKER) || problem.commit === undefined))
