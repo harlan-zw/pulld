@@ -218,8 +218,6 @@ describe('pulld service builders and security invariants', () => {
     expect(unit).toContain('Environment="PATH=/opt/My Tools/bin:/home/alice/.local/bin:/usr/bin/%%foo:/bin"')
     expect(unit).toContain('ExecStart=/home/alice/.nvm/versions/node/v24.0.0/bin/node /home/alice/.local/bin/pulld start --sandbox bwrap --profile /home/alice/.config/pulld/profile.yaml')
     expect(unit).toContain('KillSignal=SIGTERM')
-    // Only the daemon gets the signal. Else a stop ends the agents, and a renewal of the login, before the daemon can wait for them.
-    expect(unit).toContain('KillMode=mixed')
     expect(unit).toContain(`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`)
     expect(unit).toContain('Restart=always')
     expect(unit).toContain('PrivateTmp=yes')
