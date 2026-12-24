@@ -41,11 +41,20 @@ const runThis = (command: string): string => `Run this, then try again:\n  ${com
 
 const describe = ({ detail, command }: SetupProblem): ReadinessFailure => ({ detail, remedy: `Run ${command}`, next: runThis(command) })
 
-export function describeSandbox({ detail, command, note }: SandboxProblem): ReadinessFailure {
+function describeSandbox({ detail, command, note }: SandboxProblem): ReadinessFailure {
   if (command && !note)
     return describe({ detail, command })
   const next = [command && runThis(command.replaceAll('\n', '\n  ')), note].filter(Boolean).join('\n\n')
   return { detail, remedy: next, next }
+}
+
+/** The same help for a daemon that did not start. Its owner may have no terminal in that place. */
+export function explainSandboxToDaemon(problem: SandboxProblem, isOurService: boolean): string {
+  const { detail, remedy, next = remedy } = describeSandbox(problem)
+  const steps = problem.inContainer
+    ? ['Start the daemon on the machine itself, outside the container.', 'Does the container hide your own files and logins? Then you can set PULLD_OUTER_SANDBOX=1 instead. Pulldemon then starts no sandbox of its own.']
+    : [next, ...(isOurService && problem.changesPath ? ['The service has a PATH of its own, so then run:\n  pulldemon service install --force'] : [])]
+  return [detail, ...steps].join('\n\n')
 }
 
 /** Explains why a review did not start. The first line is the cause, and the next step is a command. */

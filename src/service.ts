@@ -923,11 +923,8 @@ async function detectBwrapPath(exec: ServiceExecFn, fs: ServiceFs): Promise<stri
   return undefined
 }
 
-/**
- * Says what to do when an older version wrote our service file with PrivateTmp=yes. No sandbox can start in such a
- * service. The next step replaces the file, so this looks only at a file that we wrote.
- */
-export async function explainOldServiceFile(options: ServiceCommonOptions = {}): Promise<string | undefined> {
+/** Reads our service file when this process runs in that service. Nothing when a person wrote the file with the same name. */
+export async function readOurServiceFile(options: ServiceCommonOptions = {}): Promise<string | undefined> {
   const { platform = process.platform, env = process.env, fs = createDefaultServiceFs() } = options
   if (platform !== 'linux')
     return undefined
@@ -937,7 +934,12 @@ export async function explainOldServiceFile(options: ServiceCommonOptions = {}):
   if (!group.split(/[/\n]/).includes(SERVICE_SYSTEMD_UNIT) || !fs.exists(file))
     return undefined
   const unit = await fs.readFile(file).catch(() => '')
-  return unit.includes('Description=Pulld local agent daemon (') && /^PrivateTmp=yes$/m.test(unit)
+  return unit.includes('Description=Pulld local agent daemon (') ? unit : undefined
+}
+
+/** Says what to do when an older version wrote our service file with PrivateTmp=yes. No sandbox can start in such a service. */
+export function explainOldServiceFile(unit: string): string | undefined {
+  return /^PrivateTmp=yes$/m.test(unit)
     ? 'An older Pulldemon wrote PrivateTmp=yes into the service file, and then no sandbox can start in this service.\n\nRun this:\n  pulldemon service install --force'
     : undefined
 }

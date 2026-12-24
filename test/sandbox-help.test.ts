@@ -31,7 +31,7 @@ interface Machine {
 function explain({ programs = { 'bwrap': '/usr/bin/bwrap', 'apt-get': '/usr/bin/apt-get' }, settings = {}, files = [], says = {} }: Machine) {
   const texts: Record<string, string> = Array.isArray(files) ? Object.fromEntries(files.map(file => [file, ''])) : files
   return explainMissingSandbox('linux', undefined, {
-    find: name => programs[name],
+    find: (name, path) => path === '/usr/bin' ? Object.values(programs).find(program => program === `/usr/bin/${name}`) : programs[name],
     read: file => texts[file] ?? settings[file.replace('/proc/sys/', '')],
     run: program => says[program],
   })
@@ -77,11 +77,21 @@ describe('ubuntu blocks Bubblewrap', () => {
     expect(problem.note).toMatch(/^This turns on the rule in that file\.\n/)
   })
 
-  it('names a copy that no rule covers', () => {
-    const problem = explain({ settings: RESTRICTED, programs: { bwrap: '/opt/bin/bwrap' }, says: { '/opt/bin/bwrap': BLOCKED_BY_APPARMOR } })
-    expect(problem.detail).toBe('AppArmor blocks this copy of Bubblewrap: /opt/bin/bwrap.')
-    expect(problem.command).toBeUndefined()
-    expect(problem.note).toContain('/usr/bin/bwrap')
+  it('names a copy that no rule covers, and installs the one of Ubuntu only when it is missing', () => {
+    const copy = { settings: RESTRICTED, says: { '/opt/bin/bwrap': BLOCKED_BY_APPARMOR } }
+    const alone = explain({ ...copy, programs: { bwrap: '/opt/bin/bwrap' } })
+    expect(alone).toEqual({
+      detail: 'AppArmor blocks this copy of Bubblewrap: /opt/bin/bwrap.',
+      command: 'sudo apt update; sudo apt install bubblewrap',
+      note: 'Ubuntu\'s own rule allows only /usr/bin/bwrap. This installs it. Also put /usr/bin first in your PATH.',
+      changesPath: true,
+    })
+    const both = explain({ ...copy, programs: { bwrap: '/opt/bin/bwrap', other: '/usr/bin/bwrap' } })
+    expect(both).toEqual({
+      detail: alone.detail,
+      note: 'Ubuntu\'s own rule allows only /usr/bin/bwrap. Put /usr/bin first in your PATH, and try again.',
+      changesPath: true,
+    })
   })
 
   it('believes what Bubblewrap says, not the setting alone', () => {

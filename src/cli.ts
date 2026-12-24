@@ -74,7 +74,7 @@ import {
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
-import { createLocalReviewDrivers, describeSandbox, ownEditsAccess } from './local-readiness.ts'
+import { createLocalReviewDrivers, explainSandboxToDaemon, ownEditsAccess } from './local-readiness.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { explainNpxOnOtherBranch, explainProjectPrograms, keepMachineFolders } from './machine-folders.ts'
@@ -95,6 +95,7 @@ import {
   getDaemonServiceStatus,
   installDaemonService,
   readDaemonServiceLogs,
+  readOurServiceFile,
   restartDaemonService,
   uninstallDaemonService,
 } from './service.ts'
@@ -1349,8 +1350,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           : profile.driverOrder
       ).filter(kind => kind !== 'http')
 
-      const sandboxRes = detectSandboxBackend({
-        requested: requestedSandbox,
+      const detectSandbox = (requested: SandboxBackend | 'auto') => detectSandboxBackend({
+        requested,
         ...(deps.platform ? { platform: deps.platform } : {}),
         ...(deps.probeSandbox ? { probeExec: deps.probeSandbox } : {}),
         unsafeNoSandbox,
@@ -1358,17 +1359,17 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
+      const requestedRes = detectSandbox(requestedSandbox)
+      const system = deps.platform ?? process.platform
+      // Doctor runs in a terminal, and a service can fail for another reason, so find out right here.
+      const problem = requestedRes._tag === 'Err' && system === 'linux' && ['auto', 'bwrap'].includes(requestedSandbox)
+        ? (deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH)
+        : undefined
+      // Our service file names Bubblewrap. Only in a container can the setting of its owner take that back.
+      const sandboxRes = problem?.inContainer && outerSandbox ? detectSandbox('auto') : requestedRes
       if (sandboxRes._tag === 'Err') {
-        const oldFile = await explainOldServiceFile({ env, ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
-        const system = deps.platform ?? process.platform
-        // Doctor runs in a terminal, and a service can fail for another reason, so say what went wrong right here.
-        const useContainer = `If you trust the container to keep each job inside, set PULLD_OUTER_SANDBOX=1${requestedSandbox === 'bwrap' ? ' and start it with "--sandbox auto"' : ''}.`
-        const explain = (): string => {
-          const problem = (deps.explainSandbox ?? explainMissingSandbox)(system, env.PATH)
-          const { detail, remedy, next = remedy } = describeSandbox(problem)
-          return `${detail}\n\n${problem.inContainer ? useContainer : next}`
-        }
-        const cause = oldFile ?? (system === 'linux' && ['auto', 'bwrap'].includes(requestedSandbox) ? explain() : undefined)
+        const unit = await readOurServiceFile({ env, platform: system, ...(deps.serviceFs ? { fs: deps.serviceFs } : {}) })
+        const cause = (unit && explainOldServiceFile(unit)) || (problem && explainSandboxToDaemon(problem, unit !== undefined))
         return emitError(cause ? { _tag: 'Configuration', message: `The daemon did not start. ${cause}` } : sandboxRes.error, command.json)
       }
 
