@@ -16,7 +16,7 @@ What Pulldemon does not do, and what to try when a review fails.
 
 | Limit | What happens |
 | --- | --- |
-| A diff over 120,000 characters | Pulldemon marks the review incomplete |
+| A diff over 120,000 characters, in a local review | Pulldemon marks the review incomplete |
 | A diff over 512 KB | The review also names the files that it left out |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
