@@ -13,14 +13,25 @@ GitHub shows the state of each pull request.
 | 1. Release 0.29.1 | [#353](https://github.com/harlan-zw/pulld/pull/353), [#354](https://github.com/harlan-zw/pulld/pull/354), [#324](https://github.com/harlan-zw/pulld/pull/324), [#334](https://github.com/harlan-zw/pulld/pull/334), [#338](https://github.com/harlan-zw/pulld/pull/338), [#343](https://github.com/harlan-zw/pulld/pull/343) | The background service keeps running after a restart and an update. |
 | | [#356](https://github.com/harlan-zw/pulld/pull/356), [#357](https://github.com/harlan-zw/pulld/pull/357), [#340](https://github.com/harlan-zw/pulld/pull/340), [#358](https://github.com/harlan-zw/pulld/pull/358), [#243](https://github.com/harlan-zw/pulld/pull/243) | A partial review says why. Logins are safer. The next command is clear. |
 | | [#283](https://github.com/harlan-zw/pulld/pull/283), [#289](https://github.com/harlan-zw/pulld/pull/289), [#295](https://github.com/harlan-zw/pulld/pull/295), [#310](https://github.com/harlan-zw/pulld/pull/310), [#322](https://github.com/harlan-zw/pulld/pull/322), [#339](https://github.com/harlan-zw/pulld/pull/339), [#342](https://github.com/harlan-zw/pulld/pull/342), [#344](https://github.com/harlan-zw/pulld/pull/344) | Small fixes. Close one if a later change replaced it. |
+| | [#327](https://github.com/harlan-zw/pulld/pull/327), [#315](https://github.com/harlan-zw/pulld/pull/315) | The daemon starts again by itself after a plan limit. A daily test finds a new agent program that breaks a rule. |
 | 2. Website | [#239](https://github.com/harlan-zw/pulld/pull/239), [#234](https://github.com/harlan-zw/pulld/pull/234), [#245](https://github.com/harlan-zw/pulld/pull/245), [#251](https://github.com/harlan-zw/pulld/pull/251), [#352](https://github.com/harlan-zw/pulld/pull/352) | A new first page, support, security, a comparison and a guide for Claude reviews. |
 | 3. Clear comments | [#250](https://github.com/harlan-zw/pulld/pull/250), [#257](https://github.com/harlan-zw/pulld/pull/257), [#276](https://github.com/harlan-zw/pulld/pull/276), [#277](https://github.com/harlan-zw/pulld/pull/277), [#280](https://github.com/harlan-zw/pulld/pull/280), [#290](https://github.com/harlan-zw/pulld/pull/290), [#293](https://github.com/harlan-zw/pulld/pull/293), [#303](https://github.com/harlan-zw/pulld/pull/303), [#321](https://github.com/harlan-zw/pulld/pull/321) | One comment in plain words. "Fixed" appears only after a check on the new commit. |
-| 4. Background reviews on your own login | [#323](https://github.com/harlan-zw/pulld/pull/323), [#326](https://github.com/harlan-zw/pulld/pull/326), [#329](https://github.com/harlan-zw/pulld/pull/329), [#332](https://github.com/harlan-zw/pulld/pull/332), [#355](https://github.com/harlan-zw/pulld/pull/355), [#341](https://github.com/harlan-zw/pulld/pull/341) | The service reviews with your Claude plan. Each job has its own home folder. |
-| 5. Single features | [#282](https://github.com/harlan-zw/pulld/pull/282), [#305](https://github.com/harlan-zw/pulld/pull/305), [#309](https://github.com/harlan-zw/pulld/pull/309), [#315](https://github.com/harlan-zw/pulld/pull/315), [#327](https://github.com/harlan-zw/pulld/pull/327), [#328](https://github.com/harlan-zw/pulld/pull/328) | A shorter prompt, a review that stays after a rebase, and work that goes on after a plan limit. |
-| 6. `pulldemon watch` | [#260](https://github.com/harlan-zw/pulld/pull/260), [#261](https://github.com/harlan-zw/pulld/pull/261), [#262](https://github.com/harlan-zw/pulld/pull/262), [#263](https://github.com/harlan-zw/pulld/pull/263), [#264](https://github.com/harlan-zw/pulld/pull/264), [#286](https://github.com/harlan-zw/pulld/pull/286), [#313](https://github.com/harlan-zw/pulld/pull/313) | Your changes get a review by themselves. |
-| 7. After the first release of watch | [#298](https://github.com/harlan-zw/pulld/pull/298) | A small push gets a review of the new lines only. |
 
 Move the `v0` tag to a newer version when enough reviews have finished with it.
+
+## Parked, by value
+
+Build these only when people ask for them. The pull requests stay open.
+
+| Pull requests | Impact /100 | Effort | What a person gets |
+| --- | ---: | :---: | --- |
+| `pulldemon watch`: [#260](https://github.com/harlan-zw/pulld/pull/260), [#261](https://github.com/harlan-zw/pulld/pull/261), [#262](https://github.com/harlan-zw/pulld/pull/262), [#263](https://github.com/harlan-zw/pulld/pull/263), [#264](https://github.com/harlan-zw/pulld/pull/264), [#286](https://github.com/harlan-zw/pulld/pull/286), [#313](https://github.com/harlan-zw/pulld/pull/313) | 85 | L | Your changes get a review by themselves. No relay is needed. |
+| Background reviews on your own login: [#323](https://github.com/harlan-zw/pulld/pull/323), [#326](https://github.com/harlan-zw/pulld/pull/326), [#329](https://github.com/harlan-zw/pulld/pull/329), [#332](https://github.com/harlan-zw/pulld/pull/332), [#355](https://github.com/harlan-zw/pulld/pull/355), [#341](https://github.com/harlan-zw/pulld/pull/341) | 70 | L | The service reviews with your Claude plan. Each job has its own home folder. |
+| [#305](https://github.com/harlan-zw/pulld/pull/305) | 55 | M | A review stays after a rebase that changes nothing. |
+| [#328](https://github.com/harlan-zw/pulld/pull/328) | 50 | S | The reviewer reads the text that your own agent writes. It reaches people when `v0` moves. |
+| [#298](https://github.com/harlan-zw/pulld/pull/298) | 45 | M | A small push gets a review of the new lines only. |
+| [#309](https://github.com/harlan-zw/pulld/pull/309) | 35 | S | The relay forgets computers that nobody used for 30 days. |
+| [#282](https://github.com/harlan-zw/pulld/pull/282) | 25 | M | A shorter prompt for agents other than Claude. Our test showed no gain. |
 
 ## Before `pulldemon watch` can ship
 
