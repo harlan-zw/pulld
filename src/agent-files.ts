@@ -10,7 +10,7 @@
  * and characters that nobody can see.
  */
 export function comparableName(name: string): string {
-  return name.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase()
+  return name.normalize('NFKC').replace(/\p{Default_Ignorable_Code_Point}/gu, '').toLowerCase().toUpperCase().toLowerCase()
 }
 
 const segmentsOf = (path: string) => path.split('/').map(comparableName)

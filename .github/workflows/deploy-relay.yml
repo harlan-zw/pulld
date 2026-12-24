@@ -34,7 +34,9 @@ on:
       - src/presets/policy.ts
       - src/presets/scoring.ts
       - src/presets/security.ts
+      - src/private-key.ts
       - src/profile.ts
+      - src/project-git.ts
       - src/proposal-payload.ts
       - src/protocol.ts
       - src/publisher/earlier.ts
@@ -81,7 +83,9 @@ on:
       - src/presets/policy.ts
       - src/presets/scoring.ts
       - src/presets/security.ts
+      - src/private-key.ts
       - src/profile.ts
+      - src/project-git.ts
       - src/proposal-payload.ts
       - src/protocol.ts
       - src/publisher/earlier.ts

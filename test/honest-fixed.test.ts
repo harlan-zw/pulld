@@ -54,6 +54,8 @@ function pullRequest() {
   const prompts: string[] = []
   const jobs: { metadata?: { prContext?: { priorFindings?: { fingerprint: string, line?: number }[] } } }[] = []
   const written: string[] = []
+  /** What GitHub refuses for now. */
+  const refuses = { closing: false, edits: false }
   let push = 0
 
   /** `later` holds the answers of a second pass, such as the security pass. */
@@ -105,6 +107,8 @@ function pullRequest() {
           written.push(body.body)
         if (path === '/graphql') {
           const thread = threads.find(({ id }) => id === body.variables.threadId)
+          if (thread && refuses.closing)
+            return Response.json({ message: 'Resource not accessible by integration' }, { status: 403 })
           if (thread)
             thread.isResolved = true
           return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes: threads.map(({ comment, ...rest }) => ({
@@ -125,6 +129,8 @@ function pullRequest() {
         }
         const thread = threads.find(({ comment }) => path === `/pulls/comments/${comment.id}`)
         if (thread && method === 'PATCH') {
+          if (refuses.edits)
+            return Response.json({}, { status: 502 })
           thread.comment.body = body.body
           return Response.json(thread.comment)
         }
@@ -143,7 +149,7 @@ function pullRequest() {
       throw new Error(result.error.message)
     return { result: readReviewResult(comments[0]!.body)?.result, comment: comments[0]!.body, threads }
   }
-  return { review, prompts, jobs, written, comments, threads, diff }
+  return { review, prompts, jobs, written, comments, threads, diff, refuses }
 }
 
 describe('an earlier problem after a new push', () => {
@@ -383,7 +389,7 @@ describe('an earlier problem after a new push', () => {
   it.each([
     ['closed on silence', 'The token is written to the log', '🟢 **Fixed in [`e822923`](https://github.com/o/r/commit/e822923)**\n\n~~The token is written to the log~~ · `high · 95%`'],
     ['left open, with stars in its title', 'The glob `src/**/*.ts` skips tests', '🟠 **The glob `src/**/*.ts` skips tests** · `high · 95%` · blocks merge'],
-    ['wrote in a way that we do not know', 'An earlier problem in src/login.ts', 'login() logs it.'],
+    ['wrote in a way that we do not know', 'An earlier problem in src/login.ts', 'login() logs it. `high · 95%`'],
   ])('names the problem in a thread that release 0.26.0 %s', (_name, summary, words) => {
     const body = `<!-- pulld:finding:${id} -->\n<!-- pulld:reviewed-sha:${'a'.repeat(40)} -->\n${words}\n\nlogin() logs it.`
     const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
@@ -473,7 +479,7 @@ describe('an earlier problem after a new push', () => {
     it('knows each problem by its id, also when the other one is closer to the thread', () => {
       const [plain, numbered] = [findingFingerprint(first), 'b'.repeat(64)]
       const review = { result: 'blocked' as const, problems: [{ ...first, id: plain, line: 300, state: 'open' as const }, { ...first, id: numbered, line: 44, state: 'open' as const }] }
-      const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${plain} -->`, path: first.path, line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+      const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${plain} -->\n🟠 **${first.summary}** · \`high · 95%\``, path: first.path, line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
       const { problems } = recallProblems({ review, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
       expect(problems.map(({ id: known, line }) => [known, line])).toEqual([[plain, 42], [numbered, 44]])
     })
@@ -511,7 +517,7 @@ describe('an earlier problem after a new push', () => {
       const pr = pullRequest()
       await pr.review([blocker])
       pr.comments[0]!.body = '<!-- pulld:overview:pr-5 -->\n<!-- pulld:reviewed-sha:9999999999999999999999999999999999999999 -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready** · V80'
-      pr.threads[0]!.comment.body = [`<!-- pulld:finding:${id} -->`, marker, '🟢 **Fixed in `1234567`**', '', '~~The token is written to the log~~'].filter(Boolean).join('\n')
+      pr.threads[0]!.comment.body = [`<!-- pulld:finding:${id} -->`, marker, '🟢 **Fixed in `1234567`**', '', '~~The token is written to the log~~ · `high · 95%`'].filter(Boolean).join('\n')
       const silent = await pr.review([])
       expect(silent.result).toBe('review')
       expect(silent.threads[0]!.isResolved).toBe(false)
@@ -519,6 +525,144 @@ describe('an earlier problem after a new push', () => {
       const checked = await pr.review([], [{ id, answer: 'gone' }])
       expect(checked.result).toBe('ready')
       expect(checked.threads[0]).toMatchObject({ isResolved: true, comment: { body: expect.stringContaining('Fixed in [`3333333`]') } })
+    })
+  })
+
+  // Our own review of this change found these on 24 December 2026.
+  describe('a thread and its problem', () => {
+    const answer = (value: PriorCheck['answer']): PriorCheck[] => [{ id, answer: value }]
+
+    it('does not turn a remark without a rating into a blocker', () => {
+      const remark = `<!-- pulld:finding:${'c'.repeat(64)} -->\nnit: rename this variable`
+      const thread = { id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: remark, path: 'src/login.ts', line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } }
+      expect(recallProblems({ review: undefined, threads: [thread], trustOptions: { actorLogin: 'pulld-bot[bot]' } }).problems).toEqual([])
+    })
+
+    it('stays one problem when GitHub kept its old thread open', async () => {
+      const pr = pullRequest()
+      await pr.review([blocker])
+      pr.refuses.closing = true
+      await pr.review([], answer('gone'))
+      expect(pr.threads).toMatchObject([{ isResolved: false, comment: { body: expect.stringContaining('Fixed in') } }])
+      // The fault comes back and gets a second thread.
+      await pr.review([blocker])
+      expect(pr.threads).toHaveLength(2)
+      const { comment } = await pr.review([], answer('still there'))
+      expect(readReviewResult(comment)?.problems).toMatchObject([{ id, state: 'open' }])
+      pr.refuses.closing = false
+      const { threads } = await pr.review([], answer('gone'))
+      expect(threads.map(thread => thread.isResolved)).toEqual([true, true])
+    })
+
+    it('stays closed after a person closed it, when the reviewer did not raise it again', async () => {
+      const pr = pullRequest()
+      await pr.review([blocker])
+      pr.threads[0]!.isResolved = true
+      for (const value of ['cannot tell', 'still there'] as const) {
+        const { threads, result } = await pr.review([], answer(value))
+        expect(threads).toHaveLength(1)
+        expect(result).toBe('blocked')
+      }
+      // Found again, it is news for that person.
+      expect((await pr.review([blocker])).threads).toHaveLength(2)
+    })
+
+    it('stays open after a person opened it again, also when GitHub refused our edit before', async () => {
+      const pr = pullRequest()
+      await pr.review([blocker])
+      pr.refuses.edits = true
+      await pr.review([], answer('gone'))
+      // Without its mark, nobody could tell later who opened it. So it closes with the next review.
+      expect(pr.threads[0]!.isResolved).toBe(false)
+      pr.refuses.edits = false
+      expect((await pr.review([])).threads[0]!.isResolved).toBe(true)
+      pr.threads[0]!.isResolved = false
+      const { result, threads } = await pr.review([])
+      expect(threads[0]!.isResolved).toBe(false)
+      expect(pr.jobs.at(-1)?.metadata?.prContext?.priorFindings).toMatchObject([{ fingerprint: id }])
+      expect(result).toBe('review')
+    })
+  })
+
+  describe('a comment that an older release wrote', () => {
+    /** Release 0.26.0 stored nothing. It showed the title in words, and the thread kept the id of the exact title. */
+    const oldThread = (summary: string) => ({ id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 1, body: `<!-- pulld:finding:${findingFingerprint({ ...blocker, summary })} -->\n🟠 **${summary.replace(/\.$/, '')}** · \`high · 95%\` · blocks merge`, path: blocker.path, line: 42, author: { __typename: 'Bot', login: 'pulld-bot' } }] } })
+    const oldComment = (summary: string, place: string) => `<!-- pulld:overview:pr-5 -->\n🟠 **Blocked** · 1 issue to fix before merge\n\n1. **${summary}** \`high · 95%\`  \n   ${place}`
+    const link = `[\`login.ts:42\`](https://github.com/acme/app/blob/${'1'.repeat(40)}/src/login.ts#L42)`
+
+    it('reads a title with stars', () => {
+      const review = readFinishedReview(oldComment('The glob `src/**/*.ts` skips tests', link))
+      expect(review?.problems).toMatchObject([{ summary: 'The glob `src/**/*.ts` skips tests', path: 'src/login.ts', line: 42 }])
+      expect(review?.lostBlockers).toBeUndefined()
+    })
+
+    it.each([
+      ['a full stop at the end of its title', 'The token is logged.', link],
+      ['a line that only the base has', 'The token is logged', '`login.ts:42` (base)'],
+    ])('keeps one problem with %s as one', (_, summary, place) => {
+      const { problems, lostBlockers } = recallProblems({ review: readFinishedReview(oldComment(summary.replace(/\.$/, ''), place)), threads: [oldThread(summary)], trustOptions: { actorLogin: 'pulld-bot[bot]' } })
+      expect(problems).toMatchObject([{ id: findingFingerprint({ ...blocker, summary }), path: 'src/login.ts', line: 42 }])
+      expect(lostBlockers).toBe(0)
+    })
+
+    it('does not say for ever that a problem is lost after its thread showed it again', async () => {
+      const pr = pullRequest()
+      await pr.review([blocker])
+      pr.comments[0]!.body = '<!-- pulld:overview:pr-5 -->\n🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · 1 issue to fix before merge</sub>'
+      // This one reads only a part, so it clears nothing.
+      const partly = await pr.review([], undefined, undefined, false)
+      expect(readFinishedReview(partly.comment)?.problems).toMatchObject([{ id }])
+      const whole = await pr.review([], answer('gone'))
+      expect(whole.comment).not.toContain('We lost')
+      expect(whole.result).toBe('ready')
+    })
+
+    const answer = (value: PriorCheck['answer']): PriorCheck[] => [{ id, answer: value }]
+  })
+
+  describe('a review without a list of findings', () => {
+    /** A workflow with its own prompt can publish this. */
+    async function publishProse(event: 'APPROVE' | 'COMMENT', priorChecks?: PriorCheck[]) {
+      let body = renderCanonicalReviewComment({ repository, prNumber: 5, headSha: '1'.repeat(40), baseRef: 'main', findings: [blocker] })
+      let approved = false
+      const publisher = createSafeOutputsPublisher({ repository, allowedOutputs: ['post_review'], token: 'ghs_example_value', headSha: '2'.repeat(40), baseRef: 'main', allowApprove: true, fetch: async (input, init) => {
+        const path = new URL(String(input)).pathname.replace(`/repos/${repository}`, '')
+        const sent = init?.body ? JSON.parse(String(init.body)) : {}
+        approved ||= sent.event === 'APPROVE'
+        if (path === '/graphql')
+          return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } })
+        if (path === '/issues/comments/91')
+          body = sent.body ?? body
+        if (path === '/pulls/5')
+          return Response.json({ number: 5, state: 'open', head: { sha: '2'.repeat(40) }, base: { ref: 'main' } })
+        return Response.json(path === '/issues/5/comments' ? [{ id: 91, body, user: { login: 'github-actions[bot]' } }] : path === '/issues/comments/91' ? { id: 91 } : [])
+      } })
+      const published = await publisher.publishAll([{ type: 'post_review', prNumber: 5, event, body: 'Looks good.', comments: [], ...(priorChecks ? { priorChecks } : {}) }])
+      if (published._tag === 'Err')
+        throw new Error(published.error.message)
+      return { body, approved, output: published.value[0] }
+    }
+
+    it.each(['still there', 'cannot tell'] as const)('keeps an earlier blocker that is %s, and approves nothing', async (value) => {
+      const { body, approved, output } = await publishProse('APPROVE', [{ id, answer: value }])
+      expect(readReviewResult(body)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
+      expect(body).toContain('- Still open · The token is written to the log')
+      expect(body).toContain('Looks good.')
+      expect(approved).toBe(false)
+      expect(output).toMatchObject({ verdict: 'blocked', blockingCount: 1 })
+    })
+
+    it('names a blocker that nobody checked', async () => {
+      const { body, approved } = await publishProse('APPROVE')
+      expect(body).toContain('- Not checked on this commit · The token is written to the log')
+      expect(readReviewResult(body)?.result).toBe('review')
+      expect(approved).toBe(false)
+    })
+
+    it('approves after a check', async () => {
+      const { body, approved } = await publishProse('APPROVE', [{ id, answer: 'gone' }])
+      expect(readReviewResult(body)?.result).toBe('ready')
+      expect(approved).toBe(true)
     })
   })
 

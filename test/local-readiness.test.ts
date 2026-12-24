@@ -188,6 +188,13 @@ describe('first local review', () => {
     expect(message).not.toContain('--driver codex')
   })
 
+  it.each([{}, { unsafeNoSandbox: true }])('never sends a Mac user to a ChatGPT login: %o', async (extra) => {
+    const { env, ...options } = await fixture()
+    const review = await runLocalReview({ ...options, env, platform: 'darwin', probeSandbox: () => true, ...extra })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.not.stringContaining('codex login') } })
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('claude auth login') } })
+  })
+
   it.each(['linux', 'darwin'] as const)('does not send you to a login that it refuses (%s)', async (platform) => {
     const { env } = await fixture()
     const remedy = async (extra: NodeJS.ProcessEnv) => (await runDoctor({ env: { ...env, ...extra }, platform, checkSandbox })).checks.find(check => check.id === 'drivers')?.remedy
@@ -203,7 +210,7 @@ describe('first local review', () => {
     const review = await runLocalReview({
       ...options,
       platform: 'darwin',
-      probeSandbox: binary => binary === 'sandbox-exec',
+      probeSandbox: binary => binary === '/usr/bin/sandbox-exec',
       drivers: [{
         ...readyDriver,
         id: 'claude',
@@ -222,7 +229,7 @@ describe('first local review', () => {
       }],
     })
     expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
-    expect(command).toBe('sandbox-exec')
+    expect(command).toBe('/usr/bin/sandbox-exec')
   })
 
   it.each([
