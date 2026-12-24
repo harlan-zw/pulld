@@ -124,29 +124,38 @@ export interface ReviewTranscript {
   readonly hasReadPatch: boolean
 }
 
-export function createReviewTranscript(): ReviewTranscript {
+/** Keeps what Claude Code printed to the model each time that it opened the patch. Claude Code writes these events, not the model. */
+export function createPatchReads() {
+  const looks = new Set<unknown>()
   const texts: string[] = []
-  const patchReads = new Set<unknown>()
+  return {
+    texts,
+    take({ type, message }: Record<string, unknown>): void {
+      if (!isPlainObject(message) || !Array.isArray(message.content))
+        return
+      for (const block of message.content.filter(isPlainObject)) {
+        if (type === 'assistant' && block.type === 'tool_use' && block.name === 'Read' && isPlainObject(block.input) && typeof block.input.file_path === 'string' && block.input.file_path.split('/').at(-1) === PATCH_NAME)
+          looks.add(block.id)
+        // A look that the path guard refused, or that failed, is an error.
+        else if (type === 'user' && block.type === 'tool_result' && block.is_error !== true && looks.has(block.tool_use_id))
+          texts.push(typeof block.content === 'string' ? block.content : [block.content].flat().map(part => isPlainObject(part) && typeof part.text === 'string' ? part.text : '').join(''))
+      }
+    },
+  }
+}
+
+export function createReviewTranscript(patchReads: { readonly texts: readonly string[] }): ReviewTranscript {
+  const texts: string[] = []
   let lastReply: string | undefined
   let notice: string | undefined
   let firstList: string | undefined
-  let hasReadPatch = false
   return {
     take({ type, error, message }) {
       if (!isPlainObject(message) || !Array.isArray(message.content))
         return
       const blocks = message.content.filter(isPlainObject)
-      if (type === 'user') {
-        // A look that the path guard refused, or that failed, is an error. Its text holds no line of a patch either.
-        hasReadPatch ||= blocks.some(block => block.type === 'tool_result' && patchReads.has(block.tool_use_id) && block.is_error !== true && /diff --git |@@ -/.test(JSON.stringify(block.content) ?? ''))
-        return
-      }
       if (type !== 'assistant')
         return
-      for (const block of blocks) {
-        if (block.type === 'tool_use' && block.name === 'Read' && isPlainObject(block.input) && typeof block.input.file_path === 'string' && block.input.file_path.split('/').at(-1) === PATCH_NAME)
-          patchReads.add(block.id)
-      }
       const text = blocks.map(block => block.type === 'text' && typeof block.text === 'string' ? block.text : '').join('').trim()
       lastReply = undefined
       // Claude Code writes its own notices under a name such as `<synthetic>`.
@@ -170,7 +179,7 @@ export function createReviewTranscript(): ReviewTranscript {
     get lastReply() { return lastReply },
     get notice() { return notice },
     get firstList() { return firstList },
-    get hasReadPatch() { return hasReadPatch },
+    get hasReadPatch() { return patchReads.texts.some(text => /diff --git |@@ -/.test(text)) },
   }
 }
 

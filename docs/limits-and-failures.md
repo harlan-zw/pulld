@@ -16,6 +16,7 @@ What Pulldemon does not do, and what to try when a review fails.
 
 | Limit | What happens |
 | --- | --- |
+| A diff over 120,000 characters | The review is complete only when Pulldemon saw that Claude read every line. Else it says so, and names the files. Codex does not show what it read |
 | A diff over 512 KB | Pulldemon marks the review incomplete, and names the files that it left out |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |

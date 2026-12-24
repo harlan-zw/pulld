@@ -67,10 +67,11 @@ import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { publishReviewComment } from './pull-request-comment.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
+import { checkPatchReads, isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
   cleanFindingSummary,
   describePartialReview,
+  describeUnprovenRead,
   describeUnreadFiles,
   formatAttributionFooter,
   isListedFollowUpFinding,
@@ -97,8 +98,9 @@ const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 /** A change is read whole first, so that the files which do not fit can be chosen and named. */
 const MAX_CHANGE_CHARS = 32 * 1024 * 1024
-/** The reviewer gets the patch as a file, so it can read all of this. */
 const MAX_PATCH_CHARS = 512 * 1024
+/** The reviewer opens a patch in parts. Above this size, it must be seen that it read every line. */
+const LARGE_PATCH_CHARS = 120_000
 const TOO_LONG_TO_READ = 'The change is too long to read in full.'
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
 const MAX_CI_API_PAGES = 10
@@ -2328,8 +2330,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     snapshotArchive = minimal.value
   }
 
-  const changeDataIncompleteReason = coverageGaps.length > 0 ? coverageGaps.join(' ') : undefined
-
   const sandboxes: PreparedSandbox[] = []
 
   const abortController = new AbortController()
@@ -2463,6 +2463,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
   let securityCheckSkipped = false
+  let firstReads: readonly string[] | undefined
 
   try {
     const turnResult = await runPass(jobSpec, 1)
@@ -2489,6 +2490,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return turnResult
     }
     scrubbedProposal = readReview(turnResult.value.review)
+    firstReads = turnResult.value.patchReads
     usage = turnResult.value.usage
     const securityCheck = shouldRunDedicatedSecurityPass({
       reviewers: repoConfig.policy.reviewers,
@@ -2539,6 +2541,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   // A person who stopped the review does not want its comment.
   if (signal?.aborted)
     return stopped
+
+  if (safeDiffText.length > LARGE_PATCH_CHARS) {
+    const read = checkPatchReads(safeDiffText, firstReads)
+    const securityRead = securityPassResult?._tag === 'Ok' ? checkPatchReads(safeDiffText, securityPassResult.value.patchReads) : undefined
+    if (!read.isWhole)
+      coverageGaps.push(describeUnprovenRead('reviewer', read.unreadFiles))
+    else if (securityRead?.isWhole === false)
+      coverageGaps.push(describeUnprovenRead('security check', securityRead.unreadFiles))
+  }
+  const changeDataIncompleteReason = coverageGaps.length > 0 ? coverageGaps.join(' ') : undefined
 
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event

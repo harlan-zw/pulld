@@ -11,7 +11,7 @@ import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, createPatchReads, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -352,7 +352,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
-    const transcript = createReviewTranscript()
+    const patchReads = createPatchReads()
+    const transcript = createReviewTranscript(patchReads)
     let resultKind: unknown
     /** An error that Claude Code names in the main turn only, after its reviewer ended. */
     let mainError: string | undefined
@@ -398,6 +399,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         version = parsed.claude_code_version
 
       const isAboutReview = ownReview && Boolean(parsed.parent_tool_use_id)
+      // Its own review has a reviewer. What the main turn reads there does not count.
+      if (isAboutReview || !ownReview)
+        patchReads.take(parsed)
       if (isAboutReview)
         transcript.take(parsed)
 
@@ -620,6 +624,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         ...(sessionId !== undefined ? { sessionId } : {}),
         finalText: '',
         proposals: [partialReason ? markPartialReview(review, partialReason) : review],
+        patchReads: patchReads.texts,
         ...(usage !== undefined ? { usage } : {}),
       })
     }
@@ -686,6 +691,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     return finishAssistantTurn(ctx, {
       ...(sessionId !== undefined ? { sessionId } : {}),
       finalText: (resultText ?? assistantTextParts.join('\n')).trim(),
+      patchReads: patchReads.texts,
       ...(usage !== undefined ? { usage } : {}),
     }, textDeltas.length ? [...assistantTextParts, hideEncodedTokens(textDeltas.join(''))] : assistantTextParts)
   }

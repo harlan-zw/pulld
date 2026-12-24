@@ -1,6 +1,8 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import type { FakeComment, FakeGitHub } from './fixtures/fake-github.ts'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
@@ -47,13 +49,16 @@ function comment(body: string, options: Partial<FakeComment> = {}): FakeComment 
   return { id, url: `https://github.com/acme/app/pull/7#issuecomment-${id}`, body, viewerDidAuthor: true, isMinimized: false, ...options }
 }
 
+/** How much of the patch the stand-in agent opened. Without it, the agent does not show that. */
+type Reads = 'whole' | 'half'
+
 /** Runs the real command with a stand-in agent that reports `findings`. */
-async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, partial?: true, failsAfter?: number } = {}) {
+async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, partial?: true, failsAfter?: number, reads?: Reads, securityReads?: Reads } = {}) {
   let runs = 0
   const driver: AgentDriver = {
     id: 'claude',
     probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
-    run: async ({ job }) => {
+    run: async ({ job, sandbox }) => {
       runs++
       await options.during?.()
       if (options.failsAfter !== undefined && runs > options.failsAfter)
@@ -70,7 +75,13 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
         scopeFit: 'Focused' as const,
         findings,
       }
-      return ok({ finalText: '', proposals: [options.partial ? markPartialReview(review, 'The answer was cut off.') : review] })
+      const reads = runs > 1 ? options.securityReads ?? options.reads : options.reads
+      const patch = (await readFile(join(sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8')).split('\n').map((line, index) => `${index + 1}\t${line}`)
+      return ok({
+        finalText: '',
+        proposals: [options.partial ? markPartialReview(review, 'The answer was cut off.') : review],
+        ...(reads ? { patchReads: [patch.slice(0, reads === 'half' ? patch.length / 2 : undefined).join('\n')] } : {}),
+      })
     },
     resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
   }
@@ -154,9 +165,28 @@ describe('review --pr --post', () => {
     }
   })
 
-  it('calls a long change complete, because the reviewer gets all of it', async () => {
+  it.each([
+    ['half', 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/upload.ts`.'],
+    // Codex and a stand-in like this one do not show what they read.
+    [undefined, 'Large change: we could not confirm that the reviewer read all of it.\n'],
+  ] as const)('never calls a large change Ready when we saw %s of the reading', async (reads, reason) => {
     await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
-    const { out, errOut, comments } = await post()
+    const { out, comments } = await post([], reads ? { reads } : {})
+    expect(out).toContain(reason)
+    expect(comments[0]!.body).toContain(reason)
+    expect(comments[0]!.body).not.toContain('**Ready**')
+  })
+
+  it('needs the same proof from the security check of a large change', async () => {
+    await change({ 'src/auth/upload.ts': '// filler\n'.repeat(20_000) })
+    const { errOut, runs } = await post([], { args: ['--pr', '7', '--preset', 'strict'], reads: 'whole', securityReads: 'half' })
+    expect(runs).toBe(2)
+    expect(errOut).toContain('Large change: we could not confirm that the security check read all of it. Not read in full: `src/auth/upload.ts`, `src/upload.ts`.')
+  })
+
+  it('can call a large change Ready when we saw that the reviewer read every line', async () => {
+    await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
+    const { out, errOut, comments } = await post([], { reads: 'whole' })
     for (const text of [out, errOut, comments[0]!.body])
       expect(text).not.toMatch(/part reviewed|partial|left out|not read/i)
     expect(comments[0]!.body).toContain('**Ready**')
