@@ -64,7 +64,7 @@ describe('a security check that waits for other problems', () => {
     const { out, turns, json } = await reviewFile('src/auth/session.ts', [BUG])
     expect(turns).toBe(1)
     expect(out).toContain('The login check is skipped')
-    expect(out.split(SENTENCE)).toHaveLength(2)
+    expect(out.replaceAll(/\s+/g, ' ').split(SENTENCE)).toHaveLength(2)
     expect(json.securityCheckSkipped).toBe(true)
     expect(json.renderedMarkdown).toContain(SENTENCE)
   })

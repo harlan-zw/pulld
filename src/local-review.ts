@@ -1,5 +1,7 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
 import type { CommitSource } from './commit-download.ts'
+import type { ReportedChecks, ReviewOutcome, ReviewReport } from './core/render.ts'
+import type { TerminalReview } from './core/terminal.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { ReviewBranding } from './license.ts'
@@ -36,9 +38,14 @@ import { computeHeadCiAssessment, extractEffectivePreviousHeadline, hasBlockingR
 import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
 import { renewClaudeLogin } from './claude-readiness.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
+import { reportChecks } from './core/checks.ts'
+import { agentName, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
+import { buildReviewReport } from './core/report.ts'
 import { blocksMerge } from './core/result.ts'
+import { settleProblems } from './core/settle.ts'
+import { renderTerminalReview } from './core/terminal.ts'
 import { isSensitiveCredentialPath } from './credential-path.ts'
-import { isEarlyEnd, LEFT_OUT_SENTENCE } from './drivers/claude-code-review.ts'
+import { isEarlyEnd } from './drivers/claude-code-review.ts'
 import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { GIT_DIFF_NAMES, GIT_DIFF_PATCH, gitDiffEnvironment, readGeneratedMarks } from './git-diff.ts'
@@ -49,7 +56,7 @@ import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './git
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, findClaudeLogin, formatCannotReview, localProfilePath, probeLocalReview, providerCredential, quoteForShell, watchClaudeLogin } from './local-readiness.ts'
 import { findMacLogin } from './mac-login.ts'
-import { takePartialMark, UNCONFIRMED } from './partial-review.ts'
+import { isResultUnconfirmed, takePartialMark } from './partial-review.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -58,8 +65,6 @@ import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
   resolvePullRequestValue,
-  sanitizeConfidence,
-  sortReviewFindings,
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { loadDaemonProfile } from './profile.ts'
@@ -69,24 +74,23 @@ import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
 import { checkPatchReads, isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
-  cleanFindingSummary,
+  canonicalReview,
   describePartialReview,
-  describeSkippedSecurityCheck,
   describeUnprovenRead,
   describeUnreadFiles,
-  formatAttributionFooter,
+  GITHUB_BODY_LIMIT,
   isListedFollowUpFinding,
+  labelBrand,
+  labelFooter,
   NOT_CLEARED_LINE,
   patchReleaseReviewFlag,
   plural,
   readFinishedReview,
-  renderCanonicalReviewComment,
 } from './review-format.ts'
 import { PROVIDER_LABELS, reviewTimeLimit, trackReview } from './review-progress.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, proxyLogins, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
-import { plainText } from './terminal-text.ts'
 import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -304,22 +308,18 @@ export interface LocalReviewResult extends ReviewBranding {
   model?: string
   ciStatus?: CiEvidenceStatus
   verdict: 'ready' | 'review' | 'blocked' | 'dismiss' | 'no_changes'
+  /** What a person has to do: nothing, read or check something, fix problems, or read the rest. */
+  outcome?: ReviewOutcome
+  /** The facts behind the text. */
+  report?: ReviewReport
+  noTest?: boolean
   riskFlag?: ReviewRiskFlag
   /** Set when part of the answer could not be read. The verdict is never `ready` then. */
   partial?: PartialReview
   /** The change needs a separate security check. It did not run, because the first turn found problems to fix. */
   securityCheckSkipped?: true
-  /** What the first lines need to stay true. `--json` leaves it out. */
-  reading?: {
-    /** The reviewer did not see the whole change, or a part of the review did not finish. */
-    inPart?: true
-    /** The reviewer named only the important problems. */
-    leftOutSmaller?: true
-    /** No check failed, and none really ran. */
-    noCheckSucceeded?: true
-    /** One sentence about work in this folder that no review saw. */
-    leftOut?: string
-  }
+  /** One sentence about work in this folder that no review saw. The report of a finished review has it too. */
+  reading?: { leftOut?: string }
   summary: string
   worth?: number
   value?: number
@@ -1056,10 +1056,10 @@ async function fetchPrCiStatusViaGh(
   headSha: string,
   mergeCommitSha?: string,
   hostname?: string,
-): Promise<{ status: CiEvidenceStatus, succeeded: boolean }> {
-  const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
+): Promise<{ status: CiEvidenceStatus, checks: ReportedChecks | undefined }> {
+  const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: (HeadCheckRunInput & { url?: string })[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
-    const checkRuns: HeadCheckRunInput[] = []
+    const checkRuns: (HeadCheckRunInput & { url?: string })[] = []
     let complete = true
     let totalRawRuns = 0
     let expectedTotal: number | undefined
@@ -1100,6 +1100,7 @@ async function fetchPrCiStatusViaGh(
           status: typeof run.status === 'string' ? run.status : '',
           conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
           appId: parseRequiredAppId(appObj?.id) ?? null,
+          ...(typeof run.html_url === 'string' ? { url: run.html_url } : {}),
         })
       }
 
@@ -1117,9 +1118,9 @@ async function fetchPrCiStatusViaGh(
     return { checkRuns, complete }
   }
 
-  const readCommitStatuses = async (commitSha: string): Promise<{ commitStatuses: HeadCommitStatusInput[], complete: boolean }> => {
+  const readCommitStatuses = async (commitSha: string): Promise<{ commitStatuses: (HeadCommitStatusInput & { url?: string })[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
-    const commitStatuses: HeadCommitStatusInput[] = []
+    const commitStatuses: (HeadCommitStatusInput & { url?: string })[] = []
     let complete = true
     let totalRawStatuses = 0
     let expectedTotal: number | undefined
@@ -1154,7 +1155,7 @@ async function fetchPrCiStatusViaGh(
         const st = githubObject(rawStatus)
         if (!st || typeof st.context !== 'string' || typeof st.state !== 'string')
           continue
-        commitStatuses.push({ context: st.context, state: st.state })
+        commitStatuses.push({ context: st.context, state: st.state, ...(typeof st.target_url === 'string' ? { url: st.target_url } : {}) })
       }
 
       if (statuses.length < CI_API_PAGE_SIZE || (expectedTotal !== undefined && totalRawStatuses >= expectedTotal))
@@ -1172,8 +1173,8 @@ async function fetchPrCiStatusViaGh(
   }
 
   const readCommitEvidence = async (commitSha: string): Promise<{
-    checkRuns: HeadCheckRunInput[]
-    commitStatuses: HeadCommitStatusInput[]
+    checkRuns: (HeadCheckRunInput & { url?: string })[]
+    commitStatuses: (HeadCommitStatusInput & { url?: string })[]
     readComplete: boolean
   }> => {
     const [checkRunsRead, statusesRead] = await Promise.all([
@@ -1213,13 +1214,13 @@ async function fetchPrCiStatusViaGh(
     requiredContexts,
     excludePulld: false,
   })
-  const succeeded = chosenEvidence.checkRuns.some(run => run.conclusion === 'success') || chosenEvidence.commitStatuses.some(item => item.state === 'success')
+  const answer = (status: CiEvidenceStatus) => ({ status, checks: reportChecks(status, chosenEvidence) })
   if (assessment.status === 'failed')
-    return { status: 'failing', succeeded }
+    return answer('failing')
   // Without a valid GitHub test-merge commit, Ready cannot be proven even if head.sha passed.
   if (!validMergeSha || !readComplete || requiredContexts._tag === 'Unknown')
-    return { status: 'missing', succeeded }
-  return { status: assessment.status === 'passed' ? 'passing' : 'pending', succeeded }
+    return answer('missing')
+  return answer(assessment.status === 'passed' ? 'passing' : 'pending')
 }
 
 function isRepoPulldConfigPath(relPath: string): boolean {
@@ -1464,7 +1465,7 @@ function buildLocalReviewPrompt(input: {
     '- "event": "APPROVE" | "COMMENT" | "REQUEST_CHANGES"',
     '- "worth": 0..5, "value": 0..100, "visionFit": "Aligned" | "Reconsider" | "Misaligned", "scopeFit": "Focused" | "BatchedFollowUp" | "ScopeCreep" | "WrongPremise"',
     '- "findings": array of { summary, proof, fix?, severity: "critical"|"high"|"medium"|"low", confidence: 0..100, path?, line?, suggestion? }',
-    '- "body": concise 1-2 sentence summary (empty string if clean)',
+    '- "body": one or two short plain sentences that say what the change does. Never put the result, a finding or a score there',
     'Report only concrete, diff-verified defects. Do not fabricate issues.',
   ]
 
@@ -1499,55 +1500,8 @@ function buildLocalReviewPrompt(input: {
   return sections.join('\n')
 }
 
-/** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
-const isGrave = ({ severity }: ReviewFindingProposal): boolean => severity === 'critical' || severity === 'high'
-
-/** A grave problem shows on the screen, also when the reviewer doubts it. */
-const isShown = (finding: ReviewFindingProposal): boolean => !isBlockingFinding(finding) && (isListedFollowUpFinding(finding) || isGrave(finding))
-
-function describeChecks({ prNumber, ciStatus, reading }: LocalReviewResult): string | undefined {
-  // A local change has no checks yet.
-  if (prNumber === undefined)
-    return
-  if (ciStatus === 'failing')
-    return 'A check failed.'
-  return ciStatus === 'passing' && !reading?.noCheckSucceeded ? 'Checks passed.' : 'Checks are not confirmed.'
-}
-
-/**
- * The first lines of a review that lists nothing to fix. Without them, a person reads only why nobody can call it Ready.
- * They claim a clean result only when nothing was found, nothing was left out and the reviewer said nothing else.
- */
-function describeCleanReview(result: LocalReviewResult): string[] {
-  const { findings, reading = {} } = result
-  if (result.verdict === 'blocked' || result.verdict === 'dismiss' || result.partial)
-    return []
-  const possible = findings.filter(isGrave).length
-  const listed = findings.filter(finding => isShown(finding) && !isGrave(finding))
-  const notes = listed.length
-  const hidden = findings.length - possible - notes
-  const checks = describeChecks(result)
-  const leftOut = reading.leftOutSmaller && hidden === 0
-  const claims = possible === 0 && (leftOut || !result.summary)
-  const failed = claims && checks === 'A check failed.'
-  const isOld = notes > 0 && listed.every(finding => finding.scope === 'existing')
-  const found = hidden > 0 ? 'No problems to fix' : `No ${leftOut ? 'important ' : isOld ? 'new ' : ''}problems found`
-  return [
-    [
-      possible > 0
-        ? `Please check ${plural(possible, 'possible problem')}.`
-        : claims
-          ? `${found}${reading.inPart ? ' in the part reviewed' : ''}${failed ? ', but a check failed' : ''}.`
-          : findings.length > 0 ? 'No problems to fix. Please read the reviewer\'s words below.' : 'The reviewer listed no problems. Please read its words below.',
-      claims && leftOut && 'Claude left out smaller ones.',
-      possible === 0 && notes > 0 && `${plural(notes, 'optional note')}.`,
-      hidden > 0 && `${hidden} small or unsure ${hidden === 1 ? 'one is' : 'ones are'} in --json.`,
-    ].filter(Boolean).join(' '),
-    ...(checks && !failed ? [checks] : []),
-  ]
-}
-
-export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
+/** The text for a person in a terminal. `window` holds what the terminal can show. */
+export function formatLocalReviewTerminalOutput(result: LocalReviewResult, window: Partial<Pick<TerminalReview, 'color' | 'width'>> = {}): string {
   if (result.status === 'no_changes') {
     const line = result.targetLabel === `${result.baseRef}..HEAD`
       ? `No changes to review. This branch adds nothing to ${result.baseRef}, and you have no uncommitted edits.`
@@ -1555,123 +1509,20 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     return `${line}\n${result.reading?.leftOut ? `${result.reading.leftOut}\n` : ''}`
   }
 
-  const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
-    ready: 'Ready',
-    review: result.riskFlag?.kind === 'delicate' ? 'Delicate' : 'Review',
-    blocked: 'Blocked',
-    dismiss: 'Dismissal recommended',
-    no_changes: 'No changes',
-  }
-
-  const metrics: string[] = []
-  if (result.value !== undefined)
-    metrics.push(`W/V=${result.value}`)
-  else if (result.worth !== undefined)
-    metrics.push(`W=${result.worth}/5`)
-  if (result.findings.length > 0 && !result.ownReview) {
-    const topConfidence = Math.max(...result.findings.map(f => sanitizeConfidence(f.confidence)))
-    metrics.push(`C=${topConfidence}%`)
-  }
-  if (result.easeFloor !== undefined)
-    metrics.push(`E=${result.easeFloor}/5`)
-  if (result.risk)
-    metrics.push(`risk=${result.risk}`)
-  if (result.ciStatus && result.prNumber !== undefined)
-    metrics.push(`ci=${result.ciStatus}`)
-
-  const clean = describeCleanReview(result)
-  const first = [...clean, ...(result.reading?.leftOut ? [result.reading.leftOut] : [])]
-  const lines: string[] = [
-    ...first,
-    ...(first.length > 0 ? [''] : []),
-    `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
-    `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
-    ...(result.ownReview ? ['Reviewed with Claude Code\'s own /code-review.'] : []),
-  ]
-
-  if (result.reviewContext)
-    lines.push('Review context', ...result.reviewContext)
-  else if (result.context === 'commit')
-    lines.push(`Files from ${result.headSha?.slice(0, 7)}. Local edits excluded.`)
-  else if (result.context === 'working_tree')
-    lines.push('Tracked working tree files included.')
-  else if (result.context === 'diff_only')
-    lines.push('Diff and rules only. No repository files included.')
-
-  // The second line says it already, or a local change has no checks at all.
-  const isAboutChecks = clean.length > 0 && result.riskFlag?.label.startsWith('CI ')
-  if (result.riskFlag?.reason && result.verdict === 'review' && !isAboutChecks)
-    lines.push(`Needs human review: ${result.riskFlag.reason}`)
-
-  if (result.partial)
-    lines.push('', `${result.updateHint ? '' : 'Partial review. '}${describePartialReview(result.partial)}`)
-  if (result.updateHint)
-    lines.push(result.updateHint)
-
-  // The first line says it already.
-  const isSaid = clean.length > 0 && result.reading?.leftOutSmaller
-  if (result.summary && !isSaid)
-    lines.push('', result.summary)
-
-  const label = (finding: ReviewFindingProposal): string => result.ownReview ? '' : `[${finding.severity} ${sanitizeConfidence(finding.confidence)}%] `
-  const blocking = sortReviewFindings(
-    result.findings.filter(isBlockingFinding).map(f => ({
-      finding: f,
-      severity: f.severity,
-      confidence: f.confidence,
-      path: f.path ?? '',
-      line: f.line ?? 0,
-    })),
-  ).map(entry => entry.finding)
-
-  const followUps = sortReviewFindings(
-    result.findings.filter(isShown).map(f => ({
-      finding: f,
-      severity: f.severity,
-      confidence: f.confidence,
-      path: f.path ?? '',
-      line: f.line ?? 0,
-    })),
-  ).map(entry => entry.finding)
-
-  if (blocking.length > 0) {
-    lines.push('', `Blocking findings (${blocking.length}):`)
-    for (let i = 0; i < blocking.length; i++) {
-      const f = blocking[i]!
-      const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  ${i + 1}. ${label(f)}${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
-      if (f.fix)
-        lines.push(`     Fix: ${f.fix.trim()}`)
-      else if (f.proof)
-        lines.push(`     Proof: ${f.proof.trim()}`)
-    }
-  }
-  if (result.securityCheckSkipped)
-    lines.push('', describeSkippedSecurityCheck(result.verdict))
-
-  if (followUps.length > 0) {
-    lines.push('', `Follow-ups (${plural(followUps.length, 'note')}):`)
-    for (const f of followUps) {
-      const loc = f.path ? `${f.path}${f.line ? `:${f.line}` : ''}` : ''
-      lines.push(`  - ${label(f)}${cleanFindingSummary(f.summary)}${loc ? ` (${loc})` : ''}`)
-    }
-  }
-
-  if (result.postedUrl)
-    lines.push('', `${result.postAction === 'updated' ? 'Updated' : 'Posted'} review comment: ${result.postedUrl}`)
-
-  const attribution = formatAttributionFooter(options)
-  if (attribution) {
-    const plainAttribution = options.hideBranding && options.reviewBrand
-      ? `Reviewed locally via ${options.reviewBrand.name} · ${options.reviewBrand.url}`
-      : options.customFooter
-        ? attribution.replace(/<[^>]+>/g, '').trim()
-        : 'Reviewed locally via Pulldemon · https://pulld.dev'
-    if (plainAttribution)
-      lines.push('', plainAttribution)
-  }
-
-  return `${plainText(lines.join('\n'))}\n`
+  if (!result.report)
+    return ''
+  return renderTerminalReview({
+    report: result.report,
+    target: result.prNumber !== undefined
+      ? { kind: 'pull request', number: result.prNumber }
+      : result.targetLabel === 'working tree' ? { kind: 'edits' } : { kind: 'branch', base: result.baseRef ?? result.targetLabel },
+    ...(result.noTest ? { noTest: true } : {}),
+    ...(result.updateHint ? { updateHint: result.updateHint } : {}),
+    ...(result.ownReview ? { ownReview: true } : {}),
+    ...(result.hideBranding ? { footer: result.reviewBrand ? `${result.reviewBrand.name} ${result.reviewBrand.url}` : labelFooter(result) } : {}),
+    ...(result.postedUrl ? { posted: { url: result.postedUrl, updated: result.postAction === 'updated' } } : {}),
+    ...window,
+  })
 }
 
 /**
@@ -1727,7 +1578,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
-  let checkSucceeded = false
+  let checks: ReportedChecks | undefined
   let leftOut: string | undefined
   let readBaseFile: BaseFileReader
   let pullRequestUrl: string | undefined
@@ -1921,7 +1772,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     pullRequestUrl = `https://${githubHostname ?? (process.env.GH_HOST?.trim() || 'github.com')}/${repository}.git`
     const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
     ciStatus = ci.status
-    checkSucceeded = ci.succeeded
+    checks = ci.checks
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
   }
@@ -2630,9 +2481,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
   const partial: PartialReview | undefined = unreadReasons.length > 0 ? { reason: [...new Set(unreadReasons)].join(' ') } : undefined
-  const isOnlyUnconfirmed = unreadReasons.length > 0 && unreadReasons.every(reason => reason.startsWith(UNCONFIRMED))
   // npx keeps no installed program that a person could update.
-  const updateHint = !isOnlyUnconfirmed
+  const updateHint = !isResultUnconfirmed(unreadReasons)
     ? undefined
     : env.npm_command === 'exec'
       ? 'To use the newest Pulldemon, write npx pulldemon@latest in place of npx pulldemon.'
@@ -2641,7 +2491,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
   const advisoryRisk = hasAdvisoryFindingRisk(findings)
-  const leftOutSmaller = !partial && findings.length === 0 && scrubbedProposal.body.trim() === LEFT_OUT_SENTENCE
   const summaryNote = scrubbedProposal.body.trim()
     ? neutralizeGitHubMarkdown(scrubbedProposal.body.trim(), { mode: 'pr-body', repository })
     : ''
@@ -2721,7 +2570,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || advisoryRisk
     || isFork
 
-  if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
+  if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker || checks?.state === 'running')) {
     const verifyPrRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     movedReason = `Could not check PR #${prNumber} again after the review.`
     if (verifyPrRes._tag === 'Ok' && verifyPrRes.value.exitCode === 0) {
@@ -2771,10 +2620,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             stalePrReason = `PR #${prNumber} is still a draft.`
           else if (liveHasMergeConflicts || prHasMergeConflicts)
             stalePrReason = `PR #${prNumber} has merge conflicts.`
-          if (!hasNonCiBlocker) {
-            const live = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
-            ciStatus = live.status
-            checkSucceeded = live.succeeded
+          if (!hasNonCiBlocker || checks?.state === 'running') {
+            const ci = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
+            checks = ci.checks
+            // With another reason to hold the merge, this second look is only for the text.
+            if (!hasNonCiBlocker)
+              ciStatus = ci.status
           }
         }
       }
@@ -2910,21 +2761,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ? 'review'
         : 'ready'
 
-  // Another reason can hold the headline, so a posted review also says this in its text.
-  const movedNote = options.post && movedReason && riskFlag?.reason !== movedReason ? movedReason : ''
-  if (movedNote)
-    warnings.push(movedNote)
-  // Another reason can hold the headline. The files that nobody read are named in every result.
-  const notRead = [
-    builtFilesLine,
-    changeDataIncompleteReason,
-    hasBinaryFiles && riskFlag?.label !== 'binary changes' ? 'Not read: binary files.' : undefined,
-    // With a problem to fix, these two do not matter yet. A partial review names its own cause.
-    ...(riskFlag && !partial ? [enforceIncompleteReason, securityPassIncompleteReason] : []),
-  ].filter(line => line && line !== riskFlag?.reason).join(' ')
-  if (notRead)
-    warnings.push(notRead)
-
   const resolvedLicense = resolvePulldLicense({
     ...(effectiveEnvLicenseKey ? { envKey: effectiveEnvLicenseKey } : {}),
     ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
@@ -2946,60 +2782,69 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(strippedEntries ? [`Snapshot entries omitted · ${strippedEntries}`] : []),
     ],
   })
-  const render = (partialReview: PartialReview | undefined): string => redactSecrets(renderCanonicalReviewComment({
-    reviewContext: inputs,
-    ...(repository ? { repository } : {}),
-    ...(headSha ? { headSha } : {}),
-    ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
-    ...(baseRef ? { baseRef } : {}),
-    prNumber: driverPrNumber,
-    findings,
-    ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
-    ...(resolvedValue ? { value: resolvedValue.value } : {}),
-    ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
-    ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
-    ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
-    ...(changesRequested ? { changesRequested: true } : {}),
-    ...(riskFlag ? { riskFlag } : {}),
-    ...(notRead ? { notRead } : {}),
-    ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
-    ...(partialReview ? { partial: partialReview } : {}),
-    // The comment says this in its line about the result.
-    ...(leftOutSmaller ? { leftOutSmaller } : {}),
-    ...(movedNote || (summaryNote && !leftOutSmaller) ? { summaryNote: `${movedNote} ${leftOutSmaller ? '' : summaryNote}`.trim() } : {}),
-    backend: selectedDriver.id,
-    ...(effectiveModel ? { model: effectiveModel } : {}),
-    ...reviewBranding(resolvedLicense),
-    showControls: false,
-    scoreBreakdown: {
+  // The line about a missing part of the answer names a security check that ended early.
+  const gap = changeDataIncompleteReason
+    ?? (securityPassIncompleteReason && !partial ? 'The security check did not run' : undefined)
+    ?? (enforceIncompleteReason ? 'The reviewer left out an answer that this repository requires' : undefined)
+  const unread: ReviewReport['partial'] = gap === undefined ? undefined : { reason: gap, ...(gap === unprovenRead ? { isUnproven: true } : {}) }
+  const agent = agentName(selectedDriver.id, effectiveModel)
+  const branding = reviewBranding(resolvedLicense)
+  const label = renderReviewLabel({ ...(agent ? { agent } : {}), brand: labelBrand(branding), footer: labelFooter(branding) })
+  /** A review that read only a part does not clear an earlier problem. `comment` is what our comment says now. */
+  const incomplete: PartialReview | undefined = partial ?? unread
+  const compose = (comment: string | undefined) => {
+    const previous = incomplete && comment !== undefined ? readFinishedReview(comment) : undefined
+    const settled = settleProblems({ before: previous?.problems ?? [], raised: findings, checks: undefined, partial: incomplete !== undefined })
+    const notCleared = verdict === 'review' && blocksMerge(previous)
+    const report = buildReviewReport({
+      ...(repository ? { repository } : {}),
+      ...(headSha ? { headSha } : {}),
+      review: { ...scrubbedProposal, event: effectiveEvent, body: summaryNote },
+      ...settled,
+      files: files.length,
+      diffText: sanitizedDiff,
+      ...(reviewDiff.skippedFiles.length > 0 ? { built: reviewDiff.skippedFiles } : {}),
+      ...(unread ? { partial: unread } : {}),
+      ...(partial ? { lostAnswer: [...new Set(unreadReasons)] } : {}),
+      ...(leftOut ? { leftOut } : {}),
+      ...(notCleared ? { notCleared } : {}),
+      ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
+      ...(context === 'diff_only' ? { linesOnly: true } : {}),
+      ...(checks ? { checks } : {}),
+      ...(safePrTitle ? { title: safePrTitle } : {}),
+      ...(movedReason ? { moved: movedReason } : prHasMergeConflicts ? { moved: 'This pull request has merge conflicts' } : {}),
+    })
+    const { header } = canonicalReview({
+      ...(repository ? { repository } : {}),
+      ...(headSha ? { headSha } : {}),
+      ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
+      ...(baseRef ? { baseRef } : {}),
+      prNumber: driverPrNumber,
+      findings: settled.open,
+      closedProblems: settled.closed,
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
-      easeFloor: effectiveFloor.easeFloor,
-      risk: effectiveRisk._tag,
-      ...(effectiveFloor.reasons.length > 0 ? { riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })) } : {}),
-      preset: repoConfig.policy.name,
-      backend: selectedDriver.id,
-      ...(effectiveModel ? { model: effectiveModel } : {}),
-    },
-  }), { privateDetails })
-  const renderedMarkdown = render(partial)
-  /** A review that did not cover the whole change does not clear a problem that our comment still blocks for. */
-  const incomplete: PartialReview | undefined = partial
-    ?? (changeDataIncompleteReason
-      ? { reason: 'This review did not cover the whole change' }
-      : securityPassIncompleteReason ? { reason: 'The security review did not finish' } : undefined)
-  let keepsBlocker = false
-  const renderComment = (current = ''): string => {
-    const previousReview = verdict === 'review' ? readFinishedReview(current) : undefined
-    keepsBlocker = incomplete !== undefined && blocksMerge(previousReview)
-    return incomplete && previousReview && keepsBlocker
-      ? render({ ...incomplete, previousBlocked: extractEffectivePreviousHeadline(current) ?? 'Blocked', previousReview })
-      : renderedMarkdown
+      ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
+      ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
+      ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
+      ...(changesRequested ? { changesRequested: true } : {}),
+      ...(riskFlag ? { riskFlag } : {}),
+      scoreBreakdown: {
+        risk: effectiveRisk._tag,
+        riskReasons: effectiveFloor.reasons.map(reason => redactSecrets(reason, { privateDetails })),
+      },
+      ...(incomplete ? { partial: { ...incomplete, ...(notCleared ? { previousBlocked: extractEffectivePreviousHeadline(comment!) ?? 'Blocked', previousReview: previous! } : {}) } } : {}),
+    })
+    // The comment comes from a person's own account, so the label comes first. Nobody should think that they wrote it.
+    const text = `${header}\n${renderReview(report, label, { labelFirst: true, room: GITHUB_BODY_LIMIT - header.length - 100 })}`
+    return { report, notCleared, markdown: redactSecrets(text, { privateDetails }) }
   }
+  const { report, markdown: renderedMarkdown } = compose(undefined)
 
   // The review is finished and paid for. A problem with the comment must never hide it.
   let posted: PublishedReviewComment | undefined
   let postError: string | undefined
+  let keepsBlocker = false
   if (options.post && prNumber !== undefined && repository && headSha && baseRef) {
     const comment = {
       exec: execFn,
@@ -3009,7 +2854,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       prNumber,
       headSha,
       baseRef,
-      body: renderComment,
+      body: (current: string | undefined) => {
+        const composed = compose(current)
+        keepsBlocker = composed.notCleared
+        return composed.markdown
+      },
     }
     let published = await publishReviewComment(comment)
     if (published._tag === 'Err' && published.error._tag === 'Transient' && !signal?.aborted)
@@ -3041,15 +2890,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(effectiveModel ? { model: effectiveModel } : {}),
     ciStatus,
     verdict,
+    outcome: reviewOutcome(report),
+    report,
+    noTest: floor.testFiles === 0 && floor.prodFiles > 0,
     ...(riskFlag ? { riskFlag } : {}),
     ...(partial ? { partial } : {}),
     ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
-    reading: {
-      ...(changeDataIncompleteReason || builtFilesLine || securityPassIncompleteReason || enforceIncompleteReason || hasBinaryFiles || leftOut ? { inPart: true } : {}),
-      ...(leftOutSmaller ? { leftOutSmaller } : {}),
-      ...(checkSucceeded ? {} : { noCheckSucceeded: true }),
-      ...(leftOut ? { leftOut } : {}),
-    },
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
@@ -3069,6 +2915,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(warning ? { licenseWarning: warning } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(updateHint ? { updateHint } : {}),
-    ...reviewBranding(resolvedLicense),
+    ...branding,
   })
 }

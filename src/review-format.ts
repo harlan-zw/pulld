@@ -82,6 +82,14 @@ const STRUCK_STATUS_LINE_REGEX = /^~~(.+)~~(\s+·[^~]*)?$/
 export const PREVIOUS_HEADLINE_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
+/** Our comment lost them, and no thread holds them. */
+export function describeLostBlockers(count: number): string {
+  const [problems, checked] = count === 1 ? ['1 problem', 'it was'] : ['some problems', 'they were']
+  return `We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is repaired, delete this comment and start a new review.`
+}
+
+/** Shown once, when the release that reviewed is too old to check earlier problems. */
+export const UPDATE_HINT = 'Update Pulldemon where your reviews run, and it checks this again.'
 const MAX_CLOSED_LINES = 10
 const CLOSED_LABELS = { 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' } as const
 const SECTION_OVERHEAD = 400
@@ -404,7 +412,7 @@ function cleanFindingAction(value: string): string {
 }
 
 /** Escapes Markdown block openers so continuation lines stay inside their list item. */
-function escapeBlockStart(text: string): string {
+export function escapeBlockStart(text: string): string {
   return text
     .replace(/^(\d{1,9})([.)]\s)/, '$1\\$2')
     .replace(/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|`{3}|~{3}|<[a-z/!?])/i, '\\$&')
@@ -941,12 +949,27 @@ function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   return trimmed
 }
 
+const PULLDEMON: ReviewBrand = { name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' }
+
 function brandLink(brand: ReviewBrand): string {
   const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   return `<a href="${escape(brand.url)}"><img src="${escape(brand.logoUrl)}" width="18" height="18" alt="" align="absmiddle"> <strong>${escape(brand.name)}</strong></a>`
 }
 
-export const DEFAULT_ATTRIBUTION_FOOTER = brandLink({ name: 'Pulldemon', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' })
+/** The words that a key holder asked for. */
+export function labelFooter(options: ReviewBranding): string {
+  return options.hideBranding && !options.reviewBrand ? cleanDisclosureText(options.customFooter) : ''
+}
+
+/** The link after "Automated review by". A paid key removes our name, our mark and our link, or shows the owner's own. */
+export function labelBrand(options: ReviewBranding): string {
+  const brand = options.reviewBrand && isReviewBrand(options.reviewBrand) ? options.reviewBrand : undefined
+  if (options.hideBranding && !brand)
+    return ''
+  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14"').replaceAll(/<\/?strong>/g, '')
+}
+
+export const DEFAULT_ATTRIBUTION_FOOTER = brandLink(PULLDEMON)
 
 export interface AttributionFooterOptions extends ReviewBranding {
   disclosure?: string
@@ -1562,7 +1585,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const summaryLines: string[] = [
     ...previousLines,
-    ...(input.suggestUpdate ? ['Update Pulldemon where your reviews run. Then it checks earlier problems on each new commit.', ''] : []),
+    ...(input.suggestUpdate ? [UPDATE_HINT, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
     ...(input.notRead ? [input.notRead, ''] : []),
@@ -1612,7 +1635,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     input.showControls === true,
   )
 
-  return { body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
+  return { header: markers.join('\n'), body: [...above, ...followUpLines, ...below].join('\n'), verdict, blockingCount: blocking.length }
 }
 
 /** The id that a problem keeps. Two problems can share a title, so its fingerprint alone is not enough. */
@@ -1625,7 +1648,8 @@ function unclearedReview(partial: PartialReview | undefined, result: ReviewResul
   return partial?.previousReview && !blocksMerge({ result, problems: [] }) ? { previous: partial.previousReview } : {}
 }
 
-const MIXED_UP_LINE = 'We cannot tell if this is repaired. It can be one problem that moved, or two. Both stay open until both are gone.'
+/** Shown once, however many problems there are. */
+export const MIXED_UP_LINE = 'We cannot tell if this is repaired. It can be one problem that moved, or two. Both stay open until both are gone.'
 
 /** One line for each problem of an earlier review, and what nobody can check any more. */
 function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<LegacyReviewInput, 'closedProblems' | 'headSha' | 'lostBlockers'>, stored: readonly StoredProblem[] = closedProblems): string[] {
@@ -1634,11 +1658,10 @@ function earlierLines({ closedProblems = [], headSha, lostBlockers }: Pick<Legac
   const lines = shown.slice(0, MAX_CLOSED_LINES).map(problem => `- ${CLOSED_LABELS[problem.state]} · ${cleanFindingSummary(problem.summary)}`)
   if (shown.length > MAX_CLOSED_LINES)
     lines.push(`- ${shown.length - MAX_CLOSED_LINES} more from earlier reviews`)
-  const [problems, checked] = lostBlockers === 1 ? ['1 problem', 'it was'] : ['some problems', 'they were']
   return [
     ...(lines.length > 0 ? [...lines, ''] : []),
     ...(stored.some(problem => problem.unsure) ? [MIXED_UP_LINE, ''] : []),
-    ...(lostBlockers ? [`We lost ${problems} of an earlier review and cannot tell if ${checked} checked again. If every earlier problem is repaired, delete this comment and start a new review.`, ''] : []),
+    ...(lostBlockers ? [describeLostBlockers(lostBlockers), ''] : []),
   ]
 }
 

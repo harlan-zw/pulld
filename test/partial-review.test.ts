@@ -265,26 +265,27 @@ describe('a local review that is partial', () => {
   it('says so above the findings, and exits with 1', async () => {
     const complete = await review([whole])
     expect(complete.exitCode).toBe(0)
-    expect(complete.output).not.toContain('Partial review')
+    expect(complete.output).not.toContain('run the review again')
     const partial = await review([markPartialReview(whole, reason)])
     expect(partial.exitCode).toBe(1)
-    expect(partial.output).toMatch(/Partial review\. One finding could not be read: "Auth is bypassed"\.[\s\S]*Fee is charged twice/)
-    expect(partial.output).not.toMatch(/^Blocked|Part of this review could not be read/)
+    expect(partial.output).toMatch(/^Please run the review again\. A part of it is missing\.\n\nOne finding could not be read: "Auth is bypassed"\.[\s\S]*Fee is charged twice/m)
+    // The reviewer read the change. Only its answer has a gap.
+    expect(partial.output).not.toMatch(/No problems found|read the rest yourself|Part of this review could not be read/)
   })
 
   it('shows a finished review with a guessed score', async () => {
     const { exitCode, output } = await review([`\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, value: '74/100' }] })}\n\`\`\``])
     expect(exitCode).toBe(1)
-    expect(output).toMatch(/Partial review\. A part of the review could not be read: value: 74\/100\.[\s\S]*Fee is charged twice/)
+    expect(output).toMatch(/A part of it is missing\.\n\nA part of the review could not be read: value: 74\/100\.[\s\S]*Fee is charged twice/)
   })
 
-  it.each<[string, Review]>([
-    ['another finding blocks', { ...whole, findings: [{ ...finding, severity: 'high', confidence: 95 }] }],
-    ['the reviewer asks for changes', veto],
-  ])('keeps the reason when %s', async (_name, blocked) => {
+  it.each<[string, Review, RegExp]>([
+    ['another finding blocks', { ...whole, findings: [{ ...finding, severity: 'high', confidence: 95 }] }, /^Fix 1 problem before you push\. .*A part of this review is missing, so run it again\. One finding could not be read/],
+    ['the reviewer asks for changes', veto, /^Please run the review again\. .*One finding could not be read.*The reviewer asked for changes and named no problem\./],
+  ])('keeps the reason when %s', async (_name, blocked, text) => {
     const { exitCode, output } = await review([markPartialReview(blocked, reason)])
     expect(exitCode).toBe(1)
-    expect(output).toMatch(/^Blocked[\s\S]*Partial review\. One finding could not be read/)
+    expect(output.replaceAll(/\s+/g, ' ')).toMatch(text)
   })
 
   it('runs the security review too, and gives the reasons of both', async () => {
@@ -295,15 +296,16 @@ describe('a local review that is partial', () => {
       'preset: strict\nmergeRisk:\n  sensitivePaths: [fee.ts]\n',
     )
     expect(left).toBe(0)
-    expect(output).toContain(`Partial review. ${reason} ${second}`)
+    expect(output.replaceAll(/\s+/g, ' ')).toContain(`${reason} ${second}`)
   })
 
-  it('shows a long reason to the end, and pings nobody', async () => {
+  it('shows a long reason to the end, and gives a program no text that pings somebody', async () => {
     const long = `${'One finding could not be read. '.repeat(12)}The last one: "@octocat says auth is bypassed".`
     for (const args of [[], ['--json']]) {
       const { output } = await review([markPartialReview(whole, long)], args)
       expect(output).toContain('says auth is bypassed')
-      expect(output).not.toContain('@octocat')
+      // A terminal pings nobody, so it shows the name as it is. A program can post this text.
+      expect(output.includes('@octocat')).toBe(args.length === 0)
     }
   })
 
@@ -311,7 +313,7 @@ describe('a local review that is partial', () => {
     const { output } = await review([markPartialReview({ ...whole, findings: [] }, reason)], ['--json'])
     const result = JSON.parse(output) as { verdict: string, findings: unknown[], partial: { reason: string }, renderedMarkdown: string }
     expect(result).toMatchObject({ verdict: 'review', findings: [], partial: { reason }, riskFlag: { label: 'partial review' } })
-    expect(result.renderedMarkdown).toContain(`**Partial review.** ${reason}`)
+    expect(result.renderedMarkdown).toContain(`🟡 **Please run the review again. A part of it is missing.**\n\n${reason}\n`)
     expect(result.renderedMarkdown).not.toContain('pulld:reviewed-sha')
   })
 })

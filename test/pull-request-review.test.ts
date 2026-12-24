@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { downloadCommit, findCommitInCheckout } from '../src/commit-download.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from '../src/local-review.ts'
+import { readReviewResult } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
@@ -117,12 +118,12 @@ describe('review --pr reads whole files', () => {
 
   it('reviews a change with terminal codes, and never sends them to the terminal', async () => {
     const code = '\u001B]0;owned\u0007\u001B[2J\u009B31m'
-    const sha = await github.commit({ [`.github/${code}.yml`]: `name: ${code}\n`, 'src/upload.ts': `export const clear = '${code}'\n` }, 'feat: add codes')
+    const sha = await github.commit({ [`.github/workflows/${code}.yml`]: `name: ${code}\non: pull_request_target\npermissions: write-all\n`, 'src/upload.ts': `export const clear = '${code}'\n` }, 'feat: add codes')
     github.git(github.author, 'push', '-q', github.server, 'feature')
     await github.openPullRequest(sha)
     // GitHub sends the raw file name. Git prints a quoted one.
     const compare = `repos/acme/app/compare/${github.baseSha}...${sha}`
-    github.state.api[compare] = { files: [`.github/${code}.yml`, 'src/upload.ts'].map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) }
+    github.state.api[compare] = { files: [`.github/workflows/${code}.yml`, 'src/upload.ts'].map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) }
     await github.save()
 
     const { files, review: result } = await review()
@@ -140,7 +141,7 @@ describe('review --pr reads whole files', () => {
         stdout: (text) => { printed += text },
         stderr: (text) => { printed += text },
       })
-      expect(printed).toContain('protected path')
+      expect(printed).toContain('.github/workflows/')
       // eslint-disable-next-line no-control-regex
       expect(printed).not.toMatch(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/)
     }
@@ -241,9 +242,10 @@ describe('review --pr reads whole files', () => {
     expect(files).not.toHaveProperty(['src/limits.ts'])
     expect(result).toMatchObject({ context: 'diff_only', verdict: 'review' })
     expect(result.warnings).toEqual([expect.stringContaining('only the diff')])
-    expect(result.renderedMarkdown).toContain('Diff and rules only')
-    expect(result.renderedMarkdown).not.toContain('🟢 **Ready**')
-    expect(formatLocalReviewTerminalOutput(result)).toContain('only the diff')
+    expect(result.renderedMarkdown).toContain('Read only the changed lines of ')
+    expect(readReviewResult(result.renderedMarkdown)).toBeDefined()
+    expect(readReviewResult(result.renderedMarkdown)?.result).not.toBe('ready')
+    expect(formatLocalReviewTerminalOutput(result).replaceAll(/\s+/g, ' ')).toContain('Read only the changed lines of ')
   })
 
   it('leaves no copy of the code behind', async () => {

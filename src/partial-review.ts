@@ -29,6 +29,11 @@ function findNotice(findings: Review['findings']): NonNullable<Review['findings'
 /** The reason when only the words around the result are new to us. The review did finish, so say that first. */
 export const UNCONFIRMED = 'Claude finished, but we could not confirm the result.'
 
+/** True when nothing is missing from the answer, and only its last words are new to us. */
+export function isResultUnconfirmed(reasons: readonly string[] = []): boolean {
+  return reasons.length > 0 && reasons.every(reason => reason.startsWith(UNCONFIRMED))
+}
+
 /** An agent that copies our notice would lose its request for changes. Its finding stays under a name of its own. */
 export function renameCopiedNotice(summary: string): string {
   return [NOTICE, NOTICE_WITH_VETO].includes(summary) ? `From the reviewer: ${summary}` : summary

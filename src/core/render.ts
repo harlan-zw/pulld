@@ -1,0 +1,404 @@
+import type { ReviewFindingProposal } from '../protocol.ts'
+import type { StoredProblem } from './result.ts'
+import type { FileToRead } from './warn.ts'
+import { commitLink, describeLostBlockers, describeSkippedSecurityCheck, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, MIXED_UP_LINE, NOT_CLEARED_LINE, plural, UPDATE_HINT } from '../review-format.ts'
+
+/** What a person needs to know. No score, no setting and no inside word goes in here. */
+export interface ReviewReport {
+  repository?: string
+  headSha?: string
+  /** Problems to fix before a merge. */
+  problems: readonly ReportedFinding[]
+  /** Serious, but the reviewer could not confirm them. */
+  possible: readonly ReviewFindingProposal[]
+  notes: readonly ReviewFindingProposal[]
+  /** Problems from earlier reviews that are no longer open. */
+  earlier?: readonly StoredProblem[]
+  suggestUpdate?: boolean
+  /** Blocking problems of an earlier review that our comment lost, and that nobody found again. */
+  lostBlockers?: number
+  /** The one file that a person should read. */
+  read?: FileToRead
+  /** Why the change itself may be wrong. */
+  doubt?: string
+  /** What the pull request does, in the words of the reviewer. */
+  change?: string
+  /** Words of the reviewer that say more than its list. Nothing may claim a clean result over them. */
+  words?: string
+  files: number
+  /** Changed files that nobody can read as text, such as an image. */
+  unreadable?: readonly string[]
+  /** Changed files that a tool wrote. The reviewer does not read them. */
+  built?: readonly string[]
+  /** The reviewer saw the changed lines and not the files around them. */
+  linesOnly?: boolean
+  /** Set when the reviewer did not see the whole change. */
+  partial?: {
+    reason: string
+    omittedFiles?: readonly string[]
+    /** The reviewer got the whole change, and nothing proves that it read all of it. */
+    isUnproven?: boolean
+  }
+  /** What is missing from the answer of the reviewer, for example because time ran out. */
+  lostAnswer?: string
+  /** The reviewer finished, but its last words are new to this version. This says so. */
+  unconfirmed?: string
+  /** The reviewer named only the important problems, and left out smaller ones. */
+  leftOutSmaller?: boolean
+  /** One sentence about work in this folder that no review saw. */
+  leftOut?: string
+  /** An earlier review blocked the merge, and this one did not cover enough to clear it. */
+  notCleared?: boolean
+  /** The change needs a separate security check. It did not run, because there are problems to fix first. */
+  securityCheckSkipped?: boolean
+  /** One earlier problem can be two, and nobody can tell which place is repaired. */
+  mixedUp?: boolean
+  /** The checks on this commit, as GitHub reported them. Missing when nobody read a result. */
+  checks?: ReportedChecks
+  /** What changed on GitHub during the review. It belongs in every result. */
+  moved?: string
+}
+
+export interface ReportedChecks {
+  state: 'passed' | 'failed' | 'running'
+  /** The check that failed, and its page. */
+  name?: string
+  url?: string
+}
+
+export type ReportedFinding = ReviewFindingProposal & {
+  /** The reviewer could not tell if an earlier problem is gone. */
+  unconfirmed?: boolean
+  /** One line for all of them says why nobody can tell. */
+  unsure?: boolean
+  /** The changed line itself. */
+  quote?: string
+}
+/** `running`: nothing found, and the checks have not finished. */
+export type ReviewOutcome = 'clear' | 'running' | 'look' | 'problems' | 'partial'
+
+export interface ReviewLabel {
+  agent?: string | undefined
+  runUrl?: string | undefined
+  policyUrl?: string
+  /** The link and mark after "by". Empty for a paid key. */
+  brand: string
+  /** The words of a key holder. */
+  footer?: string
+}
+
+const MAX_NAMED_FILES = 2
+const CHECKS_RUNNING = 'Checks are still running.'
+
+export function reviewOutcome(report: ReviewReport): ReviewOutcome {
+  if (report.problems.length > 0)
+    return 'problems'
+  if (report.partial)
+    return 'partial'
+  if (needsLook(report) || report.checks?.state === 'failed')
+    return 'look'
+  return report.checks?.state === 'running' ? 'running' : 'clear'
+}
+
+/** Something in the change itself, apart from its checks. */
+function needsLook(report: ReviewReport): boolean {
+  return Boolean(report.read || report.doubt || report.lostAnswer || report.unconfirmed || report.words || report.leftOut || report.notCleared) || needsEyes(report).length > 0 || report.possible.length > 0 || uncheckedCount(report) > 0 || Boolean(report.built?.length)
+}
+
+const MEDIA = /\.(?:avif|bmp|eot|gif|ico|jpe?g|mp3|mp4|otf|pdf|png|svgz?|ttf|webm|webp|woff2?)$/i
+
+/** Files that only a person can judge. A picture beside code is fine, a program is not. */
+function needsEyes({ files, unreadable = [], built = [] }: ReviewReport): readonly string[] {
+  return files > 0 && unreadable.length + built.length >= files ? unreadable : unreadable.filter(path => !MEDIA.test(path))
+}
+
+function uncheckedCount(report: ReviewReport): number {
+  return uncheckedProblems(report).length + (report.lostBlockers ?? 0)
+}
+
+function uncheckedProblems(report: ReviewReport): StoredProblem[] {
+  return (report.earlier ?? []).filter(problem => problem.state === 'not checked' && (problem.severity === 'critical' || problem.severity === 'high'))
+}
+
+/** Shows a tag as text. A stray one could fold away the rest of the comment. Code keeps its own characters. */
+function withoutTags(text: string): string {
+  return text.split(/(`[^`]*`)/).map((part, index) => index % 2 === 1 ? part : part.replaceAll(/<(?=[a-z/!?])/gi, '&lt;')).join('')
+}
+
+function sentence(text: string): string {
+  const clean = withoutTags(text.replaceAll(/\s+/g, ' ').trim())
+  return clean === '' || /[.!?]$/.test(clean) ? clean : `${clean}.`
+}
+
+/** Keeps the first sentences whole. A person reads two, and the rest is in the log. */
+function brief(text: string, words = 45, sentences = 3): string {
+  let kept = ''
+  for (const part of sentence(text).split(/(?<=[.!?])\s+(?=[\p{Lu}`[(])/u).slice(0, sentences)) {
+    if (kept && `${kept} ${part}`.split(' ').length > words)
+      break
+    kept = kept ? `${kept} ${part}` : part
+  }
+  return kept
+}
+
+/** A small finding. An unsure one stays in the list, so the count is true. */
+export function noteText({ summary, confidence }: Pick<ReviewFindingProposal, 'summary' | 'confidence'>): string {
+  return `${sentence(summary)}${confidence < FOLLOW_UP_CONFIDENCE_FLOOR ? ' The reviewer is not sure.' : ''}`
+}
+
+function location(report: ReviewReport, finding: Pick<ReviewFindingProposal, 'path' | 'line' | 'side'>): string {
+  const link = findingLocation(report.repository, report.headSha, finding.path, finding.line, finding.side)
+  return link ? ` See ${link}.` : ''
+}
+
+const SMALLER_LEFT_OUT = 'Claude left out smaller ones.'
+
+/** The claim that a person trusts most, so it never says more than the review can prove. */
+function foundNothing({ notes, leftOut, leftOutSmaller }: ReviewReport, where = leftOut ? ' in the part reviewed' : ''): string {
+  const kind = leftOutSmaller ? 'important ' : notes.length > 0 && notes.every(note => note.scope === 'existing') ? 'new ' : ''
+  return `No ${kind}problems found${where}`
+}
+
+export function reviewHeadline(report: ReviewReport): string {
+  const outcome = reviewOutcome(report)
+  if (outcome === 'problems')
+    return `Fix ${plural(report.problems.length, 'problem')} before you merge.`
+  if (outcome === 'partial' && report.partial?.isUnproven)
+    return `Please read this large change yourself. ${foundNothing(report)}, but some of it may not have been read.`
+  if (outcome === 'partial')
+    return `Please read the rest yourself. ${foundNothing(report, ' in the part reviewed')}.`
+  if (report.lostAnswer)
+    return 'Please run the review again. A part of it is missing.'
+  if (report.doubt)
+    return 'Please check that you want this change.'
+  if (report.possible.length > 0)
+    return `Please check ${plural(report.possible.length, 'possible problem')}.`
+  if (report.unconfirmed)
+    return report.words ? 'Please read what the reviewer wrote.' : 'Please check this review yourself.'
+  if (report.words)
+    return 'Please read what the reviewer wrote. It listed no problem.'
+  const unchecked = uncheckedCount(report)
+  if (unchecked > 0)
+    return `Please check ${(report.lostBlockers ?? 0) > 1 ? 'the earlier problems' : plural(unchecked, 'earlier problem')}.`
+  const fixed = fixedNow(report).length > 0
+  if (report.read)
+    return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : `${foundNothing(report)}.`}`
+  const eyes = needsEyes(report)
+  if (eyes.length > 0) {
+    const nothingElse = eyes.length + (report.built?.length ?? 0) >= report.files
+    return `Please check ${eyes.length === 1 ? `\`${eyes[0]!.replaceAll('`', '')}\`` : plural(eyes.length, 'file')} yourself. ${nothingElse ? 'There was no text to read.' : fixed ? 'The earlier problem is fixed.' : `${foundNothing(report, ' in the rest')}.`}`
+  }
+  if (report.built?.length)
+    return `Please check that ${report.built.length === 1 ? `\`${report.built[0]!.replaceAll('`', '')}\` matches` : `the ${report.built.length} built files match`} the code. ${fixed ? 'The earlier problem is fixed.' : `${foundNothing(report, ' in the rest')}.`}`
+  const result = fixed ? 'No problems left' : foundNothing(report)
+  if (report.checks?.state === 'failed')
+    return `${result}, but a check failed.`
+  if (report.checks?.state === 'running')
+    return `${result} so far. ${CHECKS_RUNNING}`
+  return fixed ? 'Fixed. No problems left.' : `${result}.${report.leftOutSmaller ? ` ${SMALLER_LEFT_OUT}` : ''}`
+}
+
+/** Says what is missing. When another line comes first, it also says what to do about it. */
+export function describeLostAnswer(report: ReviewReport): string {
+  if (!report.lostAnswer)
+    return report.unconfirmed ? sentence(report.unconfirmed) : ''
+  return `${reviewOutcome(report) === 'look' ? '' : 'A part of this review is missing, so run it again. '}${sentence(report.lostAnswer)}`
+}
+
+/** Names the file. The link opens the line. */
+function readLink({ repository, headSha, read }: ReviewReport): string {
+  return read ? findingLocation(repository, headSha, read.path, read.line).replace(/:\d+`/, '`') || `\`${read.path}\`` : ''
+}
+
+function fixedNow(report: ReviewReport): StoredProblem[] {
+  return (report.earlier ?? []).filter(problem => problem.state === 'fixed' && problem.commit === report.headSha)
+}
+
+function isNote(problem: StoredProblem): boolean {
+  return problem.severity === 'medium' || problem.severity === 'low'
+}
+
+/** Names the check that failed. A person opens it next. */
+export function describeFailedCheck({ checks }: ReviewReport): string {
+  if (checks?.state !== 'failed')
+    return ''
+  // Whoever writes the workflow chooses the name. In a code span it cannot mention or link anything.
+  const clean = checks.name?.replaceAll(/[[\]()`<>@\p{Cc}]/gu, '').trim()
+  const name = clean ? `\`${clean.slice(0, 80)}\`` : 'A check'
+  return `${checks.url ? `[${name}](${checks.url})` : name} failed on this commit.`
+}
+
+/** `at` names the commit or the base. A person's own edits have neither. */
+export function describeCoverage(report: ReviewReport, at?: string): string {
+  const { files, partial, linesOnly, built = [] } = report
+  const unreadable = [...report.unreadable ?? [], ...built]
+  const read = partial?.isUnproven
+    ? sentence(partial.reason)
+    : partial
+      ? `Read part of ${at === undefined ? 'your uncommitted changes' : `this change${at}`}. ${sentence(partial.reason)}`
+      : linesOnly
+        ? `Read only the changed lines of ${plural(files, 'file')}${at ?? ''}.`
+        : unreadable.length > 0
+          ? `Read ${files - unreadable.length} of ${plural(files, 'changed file')}${at ?? ''}.`
+          : at === undefined ? 'Read your uncommitted changes.' : `${report.words ? 'The reviewer got' : 'Read'} ${files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}${at}.`
+  const left = [...partial?.omittedFiles ?? [], ...unreadable]
+  const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
+  return [
+    read,
+    left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
+    built.length > 0 && 'Pulldemon does not read built files.',
+    report.leftOutSmaller && !reviewHeadline(report).includes(SMALLER_LEFT_OUT) && SMALLER_LEFT_OUT,
+    report.checks === undefined && 'Tests not run.',
+    report.checks?.state === 'passed' && 'Checks passed.',
+    report.checks?.state === 'running' && reviewOutcome(report) !== 'running' && CHECKS_RUNNING,
+  ].filter(Boolean).join(' ')
+}
+
+function problemBlock(report: ReviewReport, finding: ReportedFinding, index: number, numbered: boolean): string {
+  const indent = numbered ? '   ' : ''
+  return [
+    `${numbered ? `${index + 1}. ` : ''}**${sentence(finding.summary)}**`,
+    `${indent}${escapeBlockStart(brief(finding.proof))}${location(report, finding)}`,
+    finding.fix && `${indent}**Fix:** ${brief(finding.fix)}`,
+    finding.unconfirmed && !finding.unsure && `${indent}The reviewer could not tell if this is gone.`,
+  ].filter(Boolean).join('  \n')
+}
+
+export function renderReviewLabel({ agent, runUrl, policyUrl, brand, footer }: ReviewLabel): string {
+  return `<sub>${[
+    `Automated review${brand ? ` by ${brand}` : ''}${agent ? ` with ${agent}` : ''}`,
+    runUrl && `[logs](${runUrl})`,
+    policyUrl && `[AI policy](${policyUrl})`,
+    footer,
+  ].filter(Boolean).join(' · ')}</sub>`
+}
+
+const DOTS: Record<ReviewOutcome, string> = { clear: '🟢', running: '🟡', look: '🟡', partial: '🟡', problems: '🔴' }
+
+/** Everything below the hidden lines. `room` is what they leave of GitHub's limit. */
+export function renderReview(report: ReviewReport, label: string, options: { labelFirst?: boolean, room?: number } = {}): string {
+  const at = commitLink(report.repository, report.headSha)
+  const here = at ? ` at ${at}` : ''
+  const outcome = reviewOutcome(report)
+  const earlier = report.earlier ?? []
+  const fixedLine = (problem: StoredProblem) => `~~${sentence(problem.summary)}~~ Fixed${here}.`
+  const oldNotes = earlier.filter(problem => isNote(problem) && (problem.state !== 'fixed' || problem.commit === report.headSha))
+  const change = report.change ? brief(report.change, 35, 2) : ''
+  // Next to a real problem, an uncertain one is only a note. It must still show.
+  const listed = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
+  const fileFirst = outcome === 'look' && !report.lostAnswer && !report.unconfirmed && !report.doubt && !report.words && report.possible.length === 0 && uncheckedCount(report) === 0
+  const readLine = !report.read || outcome === 'problems'
+    ? ''
+    : fileFirst ? report.read.reason : `Please also read ${readLink(report)}. ${report.read.reason}`
+
+  const render = (problems: number, notes: number): string => {
+    const noteLines = [
+      ...listed.slice(0, notes).map(note => `- ${noteText(note)}${location(report, note)}`),
+      ...oldNotes.slice(0, notes).map(note => `- ${note.state === 'fixed' ? fixedLine(note) : `${note.state === 'not raised' ? 'Not raised again' : 'Not checked on this commit'}: ${sentence(note.summary)}`}`),
+    ]
+    const left = report.problems.length - Math.min(problems, report.problems.length)
+    const body = [
+      `${DOTS[outcome]} **${reviewHeadline(report)}**`,
+      ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
+      left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
+      report.mixedUp && MIXED_UP_LINE,
+      report.securityCheckSkipped && describeSkippedSecurityCheck(outcome === 'problems' ? 'blocked' : 'review'),
+      describeLostAnswer(report),
+      report.notCleared && uncheckedProblems(report).length === 0 && NOT_CLEARED_LINE,
+      report.doubt && outcome === 'look' && sentence(brief(report.doubt)),
+      report.words && `**The reviewer wrote:** ${brief(report.words, 80, 5)}`,
+      ...(outcome === 'problems' ? [] : report.possible.map(finding => `**${sentence(finding.summary)}**  \n${escapeBlockStart(brief(finding.proof, 30))}${location(report, finding)} The reviewer could not confirm this.`)),
+      ...uncheckedProblems(report).map(problem => `${report.notCleared ? 'This still blocks the merge. ' : ''}Not checked on this commit: ${sentence(problem.summary)}`),
+      report.lostBlockers && describeLostBlockers(report.lostBlockers),
+      report.suggestUpdate && UPDATE_HINT,
+      readLine,
+      describeFailedCheck(report),
+      report.moved && sentence(report.moved),
+      fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
+      [change && `**This change:** ${change}`, describeCoverage(report, here)].filter(Boolean).join('  \n'),
+      noteLines.length > 0 && [
+        `<details><summary>${listed.length > 0 ? plural(listed.length, 'optional note') : 'Earlier notes'}</summary>`,
+        noteLines.join('\n'),
+        '</details>',
+      ].join('\n\n'),
+    ].filter(Boolean)
+    return (options.labelFirst ? [label, ...body] : [...body, label]).join('\n\n')
+  }
+
+  const room = options.room ?? GITHUB_BODY_LIMIT
+  let problems = report.problems.length
+  let notes = Math.max(listed.length, oldNotes.length)
+  let text = render(problems, notes)
+  while (text.length > room && (notes > 0 || problems > 1)) {
+    if (notes > 0)
+      notes = Math.floor(notes / 2)
+    else
+      problems = Math.max(1, Math.floor(problems / 2))
+    text = render(problems, notes)
+  }
+  return text
+}
+
+export interface NotReviewed {
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'limit' | 'failed'
+  repository?: string
+  headSha?: string
+  runUrl?: string
+  /** Changed files, while a review runs. */
+  files?: number
+  /** Whose plan reached its limit, and when it resets. */
+  plan?: string
+  resets?: string
+  /** The review check failed, so it can hold the merge. The text must never deny that. */
+  blocks?: boolean
+  /** Nobody could confirm that GitHub will not merge this commit by itself. */
+  autoMergeMayBeOn?: boolean
+}
+
+/** Grey is about us, never about the code. It always names the cause, the effect and one action. */
+export function renderNotReviewed(input: NotReviewed, label: string): string {
+  const { state, files, plan, resets, runUrl } = input
+  const commit = commitLink(input.repository, input.headSha)
+  const again = (text: string) => runUrl ? `[${text}](${runUrl})` : text
+  const forCommit = commit ? `To get a review of ${commit}, ` : 'To get a review, '
+  const effect = [
+    input.blocks ? 'The review check fails until a review finishes.' : 'This review will not block your merge.',
+    input.autoMergeMayBeOn && 'Auto-merge may still be on. Turn it off before you merge.',
+  ].filter(Boolean).join(' ')
+  const lines = {
+    reviewing: [
+      'Reviewing now.',
+      `${files ? `Reading ${plural(files, 'changed file')}` : 'Reading the change'}${commit ? ` at ${commit}` : ''}. This comment updates when the review ends.`,
+    ],
+    waiting: [
+      'Not reviewed yet. The machine that runs reviews here is offline.',
+      effect,
+      `${forCommit}start Pulldemon on that machine. Then ${again('run it again')}.`,
+    ],
+    busy: ['Not reviewed yet. The machine that runs reviews here is busy.', effect, `${forCommit}${again('run it again')} later.`],
+    paused: ['Not reviewed yet. Reviews are paused here.', effect, `${forCommit}turn reviews on. Then ${again('run it again')}.`],
+    limit: [
+      `Not reviewed. The ${plan ? `${plan} plan` : 'plan'} that runs reviews here reached its limit.`,
+      `${resets ? `The limit resets on ${resets}.` : 'Pulldemon does not know when it resets.'} ${effect}`,
+      `${forCommit}${again('run it again')} after the reset.`,
+    ],
+    failed: [
+      'Not reviewed. The review stopped before it finished.',
+      `This is a fault in the review, not in your code. ${effect}`,
+      `${again('Run it again')}.${runUrl ? ` If it stops again, the [logs](${runUrl}) show the cause.` : ''}`,
+    ],
+  }[state]
+  return [`⚪ **${lines[0]}**`, ...lines.slice(1), label].join('\n\n')
+}
+
+const AGENTS: Record<string, string> = { agy: 'Antigravity', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' }
+
+/** `claude` with `claude-opus-5-5` is "Claude Opus 5.5". People know the name, not the id. */
+export function agentName(backend: string | undefined, model?: string): string | undefined {
+  if (!backend || backend === 'http')
+    return model
+  const claude = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:$|-|\[)/.exec(model ?? '')
+  if (backend === 'claude' && claude)
+    return `Claude ${claude[1]![0]!.toUpperCase()}${claude[1]!.slice(1)} ${claude[2]}${claude[3] ? `.${claude[3]}` : ''}`
+  return AGENTS[backend] ?? backend
+}

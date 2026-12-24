@@ -113,6 +113,11 @@ describe('the stored review result', () => {
     expect(comment().split('\n').slice(0, 5).map(line => line.split(':', 2)[1])).toEqual(['overview', 'reviewed-sha', 'reviewed-base-sha', 'reviewed-base', 'result'])
   })
 
+  it('reads the result below any other hidden line of ours', () => {
+    const body = comment({ findings: [note] }).replace(/^<!-- pulld:overview:pr-7 -->/, '<!-- pulld:cli-review:pr-7 -->')
+    expect(readReviewResult(body)).toMatchObject({ result: 'ready', problems: [{ summary: note.summary }] })
+  })
+
   it('finds the finding behind a checkbox', () => {
     const body = comment({ findings: [note] })
     const id = findingFingerprint(note)

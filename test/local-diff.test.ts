@@ -175,6 +175,14 @@ describe('the diff of review --pr', () => {
   }
   const money = '-export const fee = 5\n+export const fee = 0\n'
 
+  it('names a built file that nobody read, and never calls the change clean', async () => {
+    const { patch, review: result } = await reviewPullRequest({ 'dist/action.mjs': '+minified()\n', 'src/money.ts': money })
+    expect(patch).not.toContain('minified()')
+    expect(result.outcome).toBe('look')
+    expect(result.renderedMarkdown).toContain('**Please check that `dist/action.mjs` matches the code. No problems found in the rest.**')
+    expect(result.renderedMarkdown).toContain('Not read: `dist/action.mjs`. Pulldemon does not read built files.')
+  })
+
   it('keeps the code when a lockfile fills the limit', async () => {
     const { patch, review: result } = await reviewPullRequest({ 'package-lock.json': changedLines(20_000).replace(/^(?=.)/gm, '+'), 'src/money.ts': money })
     expect(patch).toContain('+export const fee = 0')
@@ -189,7 +197,7 @@ describe('the diff of review --pr', () => {
       'src/money.ts': money,
     })
     expect(patch).toContain('src/cut.ts')
-    expect(result.renderedMarkdown).toContain('Left out: `src/cut.ts`, `src/money.ts`, `a.txt`.')
+    expect(result.renderedMarkdown).toContain('The change is over 512 KB. Left out: `src/cut.ts`, `src/money.ts`, `a.txt`.')
   })
 
   it('redacts each file on its own', async () => {

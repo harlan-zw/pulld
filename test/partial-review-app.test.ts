@@ -124,5 +124,5 @@ it('follows a problem that moved on an old daemon, and says how to get the check
   expect(readReviewResult((await publish(moved, true, { checksEarlier: false })).comment)?.problems).toMatchObject([{ line: 200 }])
   // A new daemon could have said where the problem is now, so its silence is a doubt.
   expect(readReviewResult((await publish(moved)).comment)?.problems).toMatchObject([{ line: 200, unsure: true }, { line: 1, unsure: true }])
-  expect((await publish([review()], true, { checksEarlier: false })).comment).toContain('Update Pulldemon where your reviews run.')
+  expect((await publish([review()], true, { checksEarlier: false })).comment).toContain('Update Pulldemon where your reviews run')
 })

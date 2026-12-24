@@ -42,18 +42,21 @@ npx pulldemon review --base HEAD~1
 
 ## Read the result
 
-| It says | It means |
-| --- | --- |
-| **No problems found.** | The reviewer listed nothing to fix |
-| **No problems found in the part reviewed.** | The same, but a part was not reviewed |
-| **No important problems found. Claude left out smaller ones.** | Nothing important to fix. Claude does not list the small problems |
-| **Review** | A person should read the change too, also when no problem was found |
-| **Blocking findings** | Problems to fix before you merge |
-| **Follow-ups** | Smaller problems, or serious ones that the reviewer is not sure about. Check the serious ones |
-| **Partial review** | A part of the review is missing, for example because time ran out. More problems may be there. Run it again |
+The first line says what to do.
 
-A partial review is never **Ready**.
-A review can miss a bug, and it does not run your tests.
+| First line | What it means |
+| --- | --- |
+| `No problems found.` | Nothing to fix |
+| `No problems found in the part reviewed.` | The same, but the review did not see all of your work. The next line names the rest |
+| `No important problems found. Claude left out smaller ones.` | Nothing important to fix. Claude does not list the small problems |
+| `Fix 1 problem before you push.` | The review shows the place, the reason and a fix |
+| `Please check 1 possible problem.` | It could be serious, but the reviewer could not confirm it |
+| `Please read deploy.yml yourself.` | A mistake in this file could do real harm, so a person should read it |
+| `Please read what the reviewer wrote.` | Its words can say more than its list |
+| `Please run the review again.` | A part of it is missing, for example because time ran out. The review shows the rest |
+| `Please read the rest yourself.` | The change was too large, or a part was left out. The review names it |
+
+Optional notes can wait. A review can miss a bug, and it does not run your tests.
 
 ## How Pulldemon uses your Claude login
 

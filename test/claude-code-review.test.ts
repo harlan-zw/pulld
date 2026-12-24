@@ -591,7 +591,7 @@ describe('choosing the reviewer for a local review', () => {
     expect(result).toMatchObject({ ownReview: true, findings: [{ summary: 'From its own review' }] })
     const text = formatLocalReviewTerminalOutput(result)
     expect(text).toContain('Reviewed with Claude Code\'s own /code-review.')
-    expect(text).toContain('1. From its own review (checkin.ts:1)')
+    expect(text).toMatch(/checkin\.ts:1\n[\s\S]*From its own review\./)
     expect(text).not.toMatch(/\d%/)
   })
 
