@@ -1,4 +1,4 @@
-import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
+import type { DriverSandboxPaths, MacLogin, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { AgentBackend, JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
@@ -31,13 +31,14 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { comparableName, isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
-import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
+import { isGitFolder, isGitHeadFile, removeNestedRepositories, withExplicitGitFolders } from './git-folders.ts'
 import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
+import { machineEnv, machineProgram } from './machine-program.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
@@ -467,12 +468,17 @@ export interface DetectSandboxBackendOptions {
   requiredBinaries?: readonly string[]
 }
 
+/** macOS keeps this program in one place. */
+const SEATBELT_PROGRAM = '/usr/bin/sandbox-exec'
+
 /** The smallest sandbox. A machine that starts it can start the real one. */
 export const BWRAP_PROBE_ARGS = ['--unshare-pid', '--ro-bind', '/', '/', 'true']
 
 function defaultSandboxProbe(command: string, args: string[]): boolean {
   try {
-    execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
+    // Other programs can call this without the command line, so leave out relative folders here too.
+    const PATH = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter) || '/usr/bin:/bin'
+    execFileSync(command, args, { stdio: 'ignore', timeout: 2000, env: { ...process.env, PATH } })
     return true
   }
   catch {
@@ -518,7 +524,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
         message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
       })
     }
-    if (probe('sandbox-exec', seatbeltProbeArgs()))
+    if (probe(SEATBELT_PROGRAM, seatbeltProbeArgs()))
       return ok('seatbelt')
     return err({
       _tag: 'Configuration',
@@ -563,7 +569,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   if (platform === 'linux' && probe('bwrap', BWRAP_PROBE_ARGS))
     return ok('bwrap')
 
-  if (platform === 'darwin' && probe('sandbox-exec', seatbeltProbeArgs()))
+  if (platform === 'darwin' && probe(SEATBELT_PROGRAM, seatbeltProbeArgs()))
     return ok('seatbelt')
 
   if (outerSandbox || unsafeNoSandbox)
@@ -599,6 +605,8 @@ export interface SeatbeltOptions {
   env?: Record<string, string>
   unshareNet?: boolean
   homeDir?: string
+  /** Lets Apple's own `security` program, and nothing else, read the login Keychain. */
+  keychainLogin?: boolean
 }
 
 export const DOCKER_GUEST_WORKSPACE_DIR = '/pulld/workspace'
@@ -935,7 +943,7 @@ export function buildBwrapCommand(
   bwrapArgs.push('--chdir', resolvedWorkspace, '--', linked?.target ?? command, ...args)
 
   return {
-    command: 'bwrap',
+    command: machineProgram('bwrap', hostEnv.PATH),
     args: bwrapArgs,
     env: nextEnv,
   }
@@ -1245,6 +1253,23 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   }
   lines.push(')')
 
+  // Read only, so a job can never change or remove a login. The agent's file tools stay outside.
+  if (options.keychainLogin === true) {
+    lines.push(
+      '(allow file-read* (require-all',
+      '  (process-path "/usr/bin/security")',
+      `  (require-any (subpath "${escapeSeatbeltString(join(resolvedHome, 'Library/Keychains'))}") (subpath "/private/var/db/mds")`,
+      // This file names the Keychain to use, for a person who does not use the usual one.
+      `    (literal "${escapeSeatbeltString(join(resolvedHome, 'Library/Preferences/com.apple.security.plist'))}"))`,
+      '))',
+      // Keychain files are encrypted. This service opens an item, for the same program only.
+      '(allow mach-lookup (require-all (process-path "/usr/bin/security") (global-name "com.apple.SecurityServer")))',
+    )
+  }
+
+  // The program that a PATH link leads to. `buildSeatbeltCommand` names it for each command.
+  lines.push('(allow file-read* (subpath (param "PROGRAM")))')
+
   if (options.unshareNet === true)
     lines.push('(deny network*)')
 
@@ -1271,7 +1296,7 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
 /** Starts one program under the rules of a real job, so a passing check means that a review can start. */
 function seatbeltProbeArgs(): string[] {
   const nowhere = '/private/var/empty'
-  return ['-p', buildSeatbeltProfile({ workspaceDir: nowhere, agentConfigDir: nowhere, trustTier: 'untrusted' }), '/usr/bin/true']
+  return ['-D', 'PROGRAM=/usr/bin/true', '-p', buildSeatbeltProfile({ workspaceDir: nowhere, agentConfigDir: nowhere, trustTier: 'untrusted' }), '/usr/bin/true']
 }
 
 export function buildSeatbeltCommand(
@@ -1281,14 +1306,18 @@ export function buildSeatbeltCommand(
   env: Record<string, string>,
   jobTmpDir?: string,
 ): { command: string, args: string[], env: Record<string, string> } {
+  const program = findProgram(command, env.PATH)
+  const linked = program ? resolveLinkedProgram(program) : undefined
   const nextEnv: Record<string, string> = {
     ...env,
+    // A PATH entry such as `node_modules/.bin` would start programs from the change under review.
+    ...(env.PATH !== undefined ? { PATH: env.PATH.split(':').filter(isAbsolute).join(':') } : {}),
     // Claude Code ignores TMPDIR on macOS and writes to /tmp, which the job cannot reach.
     ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir), CLAUDE_CODE_TMPDIR: resolve(jobTmpDir) } : {}),
   }
   return {
-    command: 'sandbox-exec',
-    args: ['-f', resolve(profilePath), command, ...args],
+    command: SEATBELT_PROGRAM,
+    args: ['-D', `PROGRAM=${linked?.files ?? '/usr/bin/true'}`, '-f', resolve(profilePath), linked?.target ?? command, ...args],
     env: nextEnv,
   }
 }
@@ -1575,7 +1604,7 @@ export function buildDockerCommand(
   dockerArgs.push('-w', DOCKER_GUEST_WORKSPACE_DIR, '--entrypoint', translatedCommand, image, ...translatedArgs)
 
   return {
-    command: 'docker',
+    command: machineProgram('docker', env.PATH),
     args: dockerArgs,
     env: translatedEnv,
   }
@@ -1583,7 +1612,7 @@ export function buildDockerCommand(
 
 function buildIsolatedGitEnv(): Record<string, string> {
   const clean: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(machineEnv(process.env))) {
     if (value === undefined)
       continue
     if (
@@ -1644,6 +1673,7 @@ async function initSealedBaselineGit(
 
   // Keep workspaceDir completely free of .git so agents can never tamper with repository config.
   await rm(join(resolvedWorkspace, '.git'), { recursive: true, force: true })
+  await removeNestedRepositories(resolvedWorkspace)
   await rm(resolvedGitDir, { recursive: true, force: true })
   await mkdir(resolvedGitDir, { recursive: true, mode: 0o700 })
 
@@ -1728,6 +1758,17 @@ export async function captureWorkspaceDiff(
   if (!existsSync(resolvedGitDir) || !GIT_SHA40_RE.test(baseline.baseSha))
     return ok('')
 
+  // A repository inside the project is part of the project, so its files belong in the diff.
+  const plain = await removeNestedRepositories(resolvedWorkspace).then(
+    () => ok(undefined),
+    (error: unknown) => err<TaskFailure>({
+      _tag: 'Transient',
+      message: `Failed to read the workspace for diff capture: ${error instanceof Error ? error.message : String(error)}`,
+    }),
+  )
+  if (plain._tag === 'Err')
+    return plain
+
   // Copy the sealed baseline index to a fresh temporary index so diff capture is read-only
   // against the sealed gitDir and never reads agent-writable workspaceDir/.git/config.
   const baselineIndexPath = join(resolvedGitDir, 'index')
@@ -1789,6 +1830,7 @@ export async function captureWorkspaceDiff(
         'diff',
         '--no-ext-diff',
         '--no-textconv',
+        '--ignore-submodules=all',
         baseline.baseSha,
         '--',
         '.',
@@ -1857,6 +1899,8 @@ export interface PrepareSandboxOptions {
   requireSandbox?: boolean
   /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
   loginFile?: string
+  /** The person's own Claude login on macOS. The same rule applies. */
+  macLogin?: MacLogin
   baseTempDir?: string
   hostEnv?: NodeJS.ProcessEnv
   removeContainer?: (containerName: string) => Promise<boolean | void>
@@ -2165,6 +2209,12 @@ export async function prepareJobSandbox(
       message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
     })
   }
+  if (options.macLogin && (effectiveBackend !== 'seatbelt' || options.job.trustTier !== 'untrusted')) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Your own login on a Mac can enter only a Seatbelt sandbox whose agent has no shell.',
+    })
+  }
   if (effectiveBackend === 'seatbelt' && !seatbeltTrustTiers(options.agent ?? options.job.backend).includes(resolveAgentTrustTier(options.job))) {
     return err({
       _tag: 'Configuration',
@@ -2180,7 +2230,8 @@ export async function prepareJobSandbox(
 
   const baseTemp = options.baseTempDir ? resolve(options.baseTempDir) : tmpdir()
   await mkdir(baseTemp, { recursive: true })
-  const rootDir = await mkdtemp(join(baseTemp, 'pulld-job-'))
+  // The temporary folder of a Mac is a link. Claude Code names each file by its real place, and the path guard compares names.
+  const rootDir = await realpath(await mkdtemp(join(baseTemp, 'pulld-job-')))
   const workspaceDir = join(rootDir, 'workspace')
   const agentConfigDir = join(rootDir, 'agent-config')
   const sessionDir = join(rootDir, 'session')
@@ -2377,6 +2428,7 @@ export async function prepareJobSandbox(
         tmpDir: jobTmpDir,
         socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
+        keychainLogin: options.macLogin === 'keychain',
         ...(runningNode ? { extraRoPaths: [runningNode] } : {}),
         env: hostStringEnv,
       })
@@ -2423,6 +2475,7 @@ export async function prepareJobSandbox(
       guardScriptPath,
       ...(guardNodePath ? { guardNodePath } : {}),
       ...(options.loginFile ? { loginFile: options.loginFile } : {}),
+      ...(options.macLogin ? { macLogin: options.macLogin } : {}),
       mcpConfigPath,
       mcps,
       ...(wrapCommand ? { wrapCommand } : {}),

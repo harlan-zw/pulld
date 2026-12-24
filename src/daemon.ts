@@ -41,10 +41,10 @@ import {
   parseProposalsFromText,
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
-import { mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
+import { keepLostText, mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { createRefusals } from './job-refusal.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
-import { isPartialReview } from './partial-review.ts'
+import { isPartialReview, takePartialMark, withoutActions } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -71,6 +71,7 @@ import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 const RECONNECT_MIN_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 export const DEFAULT_DRAIN_TIMEOUT_MS = 600_000
+const LAST_RESULTS_WAIT_MS = 30_000
 const FORCE_CLEANUP_GRACE_MS = 5_000
 const MAX_AGENT_LOG_CHARS = 8192
 const MAX_JOB_COMPLETED_MESSAGE_CHARS = 4096
@@ -2066,6 +2067,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         resolveAllPendingToolCalls(entry, `Job timed out after ${job.limits.timeoutSec}s.`)
       }, job.limits.timeoutSec * 1000)
 
+      const requiresReview = requiresReviewVerdict(job.trigger, clampedOutputs)
+      // Another job, such as a repair, still publishes its patch when a review beside it is broken.
+      const allowPartialReview = requiresReview && job.readsPartialReview === true
       const makeContext = (round: number, model: string | undefined): DriverRunContext => ({
         job,
         trustTier: agentTrustTier,
@@ -2074,6 +2078,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         systemPrompt,
         userPrompt: job.prompt,
         sandbox: sandbox!.paths,
+        allowPartialReview,
         ...(localToolBroker ? { toolBroker: localToolBroker.config } : {}),
         signal: entry.abortController.signal,
         onEvent: (event: JobEventPayload) => {
@@ -2134,7 +2139,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
       let reviewRetried = false
-      const requiresReview = requiresReviewVerdict(job.trigger, clampedOutputs)
       const runFirstTurn = (driver: AgentDriver) => {
         const context = makeContext(round, activeModel)
         if (requiresReview && job.repo.prNumber !== undefined) {
@@ -2322,7 +2326,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ) {
           const workspaceDiff = await ensureWorkspaceDiff()
           if (workspaceDiff) {
-            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo })
+            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff, repo: job.repo, allowPartialReview })
             // Only the patch was missing. The review was already checked, so never replace it with the raw one.
             const patches = reparsed._tag === 'Extracted' ? reparsed.proposals.filter(p => p.type === 'propose_patch') : []
             const isPartial = effectiveProposals.some(p => p.type === 'post_review' && isPartialReview(p.findings))
@@ -2343,7 +2347,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             const extraction = parseProposalsFromText(
               trimmedFinalText,
               clampedOutputs,
-              { repo: job.repo, ...(workspaceDiff ? { workspaceDiff } : {}) },
+              { repo: job.repo, allowPartialReview, ...(workspaceDiff ? { workspaceDiff } : {}) },
             )
             if (extraction._tag === 'Extracted') {
               effectiveProposals = extraction.proposals
@@ -2403,10 +2407,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
 
         if (requiresReview && round > 1 && job.repo.prNumber !== undefined) {
-          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber)
+          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber, allowPartialReview)
           if (conflict) {
             finishWithStatus('failed', conflict, totalUsage)
             return
+          }
+          if (allowPartialReview)
+            effectiveProposals = keepLostText(effectiveProposals, trimmedFinalText, clampedOutputs)
+        }
+        effectiveProposals = withoutActions(effectiveProposals)
+        for (const proposal of effectiveProposals) {
+          const reason = proposal.type === 'post_review' ? takePartialMark(proposal).reason : undefined
+          if (reason) {
+            log(`Partial review: ${reason}`)
+            emitJobEvent(job.id, { type: 'agent.log', stream: 'system', summary: `Partial review: ${reason}` })
           }
         }
         const proposalResult = await processAndEmitProposals(effectiveProposals, round)
@@ -3042,15 +3056,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       }
       helloSent = false
       pendingOutboundFrames.length = 0
-      if (currentWs && (currentWs.readyState === 0 || currentWs.readyState === 1)) {
+      const closingWs = currentWs
+      currentWs = null
+      if (closingWs && (closingWs.readyState === 0 || closingWs.readyState === 1)) {
         try {
-          currentWs.close(1000, (trimmedReason ?? 'Daemon stopped').slice(0, 120))
+          closingWs.close(1000, (trimmedReason ?? 'Daemon stopped').slice(0, 120))
         }
         catch {
           // Socket may already be closing or closed.
         }
+        // The process can end right after this stop, so first let the last results leave it.
+        const giveUpAt = Date.now() + LAST_RESULTS_WAIT_MS
+        while (closingWs.bufferedAmount > 0 && Date.now() < giveUpAt)
+          await new Promise(resolve => setTimeout(resolve, 50))
       }
-      currentWs = null
     })()
 
     return stopPromise
