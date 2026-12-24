@@ -1,0 +1,110 @@
+import type { AutoMergeOwner, Missing, PullRequestFacts, ReviewEnding, ReviewerFacts, Stop } from '../src/core/ending.ts'
+import type { ReviewVerdict } from '../src/review-format.ts'
+import { describe, expect, it } from 'vitest'
+import { endReview } from '../src/core/ending.ts'
+
+const both = [true, false]
+const cause = 'Words.'
+const stops: Stop[] = [
+  ...(['busy', 'offline', 'paused', 'spent', 'put off'] as const).map(why => ({ why })),
+  { why: 'waits for limit' },
+  ...both.map(isConfirmed => ({ why: 'limit' as const, isConfirmed })),
+  { why: 'not needed', cause },
+  { why: 'unread', cause },
+  { why: 'cancelled' },
+  { why: 'no answer', cause },
+  ...both.map(isRetried => ({ why: 'unreachable' as const, cause, isRetried })),
+  { why: 'failed' },
+]
+const limited: Missing = { part: 'security check', why: cause, reason: 'provider_capacity', isConfirmed: true }
+const gaps: Missing[] = [
+  { part: 'change', why: cause },
+  { part: 'settings', why: cause },
+  { part: 'answer', why: cause },
+  { part: 'comment', why: cause },
+  { part: 'security check', why: cause },
+  { part: 'security check', why: cause, reason: 'daemon_busy' },
+  { ...limited, isConfirmed: false },
+  limited,
+]
+const verdicts: (ReviewVerdict | undefined)[] = ['ready', 'review', 'delicate', 'blocked', 'dismiss', undefined]
+
+const answers: Extract<ReviewerFacts, { reviewer: 'answered' }>[] = [[], ...gaps.map(gap => [gap]), [gaps[2]!, limited]].flatMap(missing => verdicts.flatMap(verdict =>
+  both.flatMap(asksForChanges => both.flatMap(leavesBlocker => both.map(needsPerson => ({ reviewer: 'answered' as const, missing, verdict, asksForChanges, leavesBlocker, needsPerson }))))))
+const skips: ReviewerFacts[] = [{ reviewer: 'was not asked', because: 'the author asked' }, { reviewer: 'was not asked', because: 'only docs' }]
+const reused: ReviewerFacts = { reviewer: 'was not needed' }
+const everything: ReviewerFacts[] = [...answers, ...stops.map(stop => ({ reviewer: 'gave no answer' as const, stop })), ...skips, reused]
+
+const doubts = both.flatMap(isPartial => both.flatMap(isHistoryUnread => both.flatMap(isPolicyUnread => both.map(requiresReview => ({ isPartial, isHistoryUnread, isPolicyUnread, requiresReview })))))
+const pulls: PullRequestFacts[] = both.flatMap(openBlocker => both.flatMap(hasCheck => (['nobody', 'a person', 'another bot', 'we', 'unknown'] satisfies AutoMergeOwner[]).flatMap(autoMerge =>
+  doubts.map(atLimit => ({ openBlocker, hasCheck, autoMerge, atLimit })))))
+
+/** Runs every run that can happen on every pull request that can exist. */
+function each(facts: readonly ReviewerFacts[], check: (ending: ReviewEnding, facts: ReviewerFacts, pull: PullRequestFacts) => boolean): string[] {
+  const broken = facts.flatMap(one => pulls.filter(pull => !check(endReview(one, pull), one, pull)).map(pull => JSON.stringify([one, pull, endReview(one, pull)])))
+  return broken.slice(0, 3)
+}
+
+describe('the rules of every ending', () => {
+  it('never says "not reviewed" when the reviewer gave an answer, and names each missing part', () => {
+    expect(each(answers, (ending, facts) => facts.reviewer === 'answered' && (facts.missing.length > 0
+      ? ending.is === 'partly reviewed' && ending.missing.length === facts.missing.length
+      : ending.is === 'reviewed'))).toEqual([])
+  })
+
+  it('is green, or may merge, only after a complete review that is ready', () => {
+    expect(each(everything, (ending, facts) => {
+      const isComplete = facts.reviewer === 'answered' && facts.missing.length === 0
+      const mayMerge = isComplete && facts.verdict === 'ready' && !facts.asksForChanges && !facts.leavesBlocker
+      return (ending.check !== 'green' || isComplete) && (!ending.mayMerge || mayMerge || ending.is === 'reused')
+    })).toEqual([])
+  })
+
+  it('never lets an auto-merge of our own run on without such a review', () => {
+    expect(each(everything.filter(facts => facts !== reused), (ending, _facts, pull) => pull.autoMerge !== 'we' || ending.check === 'red')).toEqual([])
+  })
+
+  it('never leaves a green job as the only sign when a review is still due', () => {
+    // A plan limit, a closed pull request and a job without a review owe nobody anything, so they may not block a merge.
+    const owes = stops.filter(({ why }) => !['limit', 'waits for limit', 'not needed', 'no answer'].includes(why)).map(stop => ({ reviewer: 'gave no answer' as const, stop }))
+    expect(each(owes, (ending, _facts, pull) => ending.job === 'red' || (pull.hasCheck && ending.check === 'grey'))).toEqual([])
+  })
+
+  it('keeps an open blocker red and labelled until a complete review or a person clears it', () => {
+    const others = everything.filter(facts => facts.reviewer !== 'answered' || facts.missing.length > 0)
+    expect(each(others, (ending, _facts, pull) => !pull.openBlocker || (ending.check === 'red' && ending.job === 'red' && ending.label === 'pulld:blocked' && !ending.mayMerge))).toEqual([])
+  })
+
+  it('blocks no merge for a confirmed plan limit alone', () => {
+    const calm: PullRequestFacts = { openBlocker: false, hasCheck: false, autoMerge: 'nobody' }
+    expect(endReview({ reviewer: 'gave no answer', stop: { why: 'limit', isConfirmed: true } }, calm)).toMatchObject({ check: 'grey', job: 'green' })
+    expect(endReview({ reviewer: 'answered', missing: [limited] }, calm)).toMatchObject({ is: 'partly reviewed', check: 'grey', job: 'green', label: 'pulld:needs-review' })
+    expect(endReview({ reviewer: 'answered', missing: [limited, gaps[2]!] }, calm)).toMatchObject({ check: 'red', job: 'red' })
+  })
+
+  it('has no red check over a green job', () => {
+    expect(each(everything, ending => ending.check !== 'red' || ending.job === 'red')).toEqual([])
+  })
+})
+
+it.each<[string, Partial<PullRequestFacts>, string | undefined]>([
+  ['nothing', {}, undefined],
+  ['a person who turned on auto-merge', { autoMerge: 'a person' }, undefined],
+  ['an open blocker', { openBlocker: true, autoMerge: 'another bot' }, 'earlier_problem'],
+  ['a partial review of the same commit', { atLimit: { isPartial: true, isHistoryUnread: true, isPolicyUnread: true, requiresReview: true } }, 'partial_review'],
+  ['a history that nobody could read', { atLimit: { isPartial: false, isHistoryUnread: true, isPolicyUnread: true, requiresReview: true } }, 'unread_history'],
+  ['settings that nobody could read', { atLimit: { isPartial: false, isHistoryUnread: false, isPolicyUnread: true, requiresReview: true } }, 'unread_policy'],
+  ['settings that require a review', { atLimit: { isPartial: false, isHistoryUnread: false, isPolicyUnread: false, requiresReview: true } }, 'policy'],
+  ['another bot that merges', { autoMerge: 'another bot' }, 'auto_merge'],
+])('after a plan limit, %s decides', (_name, pull, hold) => {
+  const ending = endReview({ reviewer: 'gave no answer', stop: { why: 'limit', isConfirmed: true } }, { openBlocker: false, hasCheck: true, autoMerge: 'nobody', ...pull })
+  expect(ending.hold).toBe(hold)
+  expect(ending.check).toBe(hold ? 'red' : 'grey')
+})
+
+it('does not stop another bot that merges a reviewed change, unless a person must look', () => {
+  const pull: PullRequestFacts = { openBlocker: false, hasCheck: true, autoMerge: 'another bot' }
+  const review = { reviewer: 'answered', missing: [], verdict: 'review' } as const
+  expect(endReview(review, pull)).toMatchObject({ check: 'green', job: 'green' })
+  expect(endReview({ ...review, needsPerson: true }, pull)).toMatchObject({ check: 'red', job: 'red', hold: 'auto_merge', label: 'pulld:needs-review' })
+})
