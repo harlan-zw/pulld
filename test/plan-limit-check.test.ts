@@ -88,6 +88,15 @@ it('keeps the blocker through a partial review of its own', async () => {
   expect(readFinishedReview(seen.comment)?.problems.map(problem => problem.summary)).toEqual(['Login check is skipped'])
 })
 
+it('stays red when the last review was silent about an earlier blocker', async () => {
+  // Its result is "review", but the blocker is still unchecked.
+  const seen = await reviewAtLimit({
+    earlier: { commit: '1'.repeat(40), blocks: true },
+    edit: comment => renderCanonicalReviewComment({ repository: 'acme/app', prNumber: 7, headSha: '2'.repeat(40), baseRef: 'main', findings: [], closedProblems: readFinishedReview(comment)!.problems.map(problem => ({ ...problem, state: 'not checked' })) }),
+  })
+  expect(seen).toMatchObject({ check: 'failure', jobFails: true })
+})
+
 it('keeps the blocked label when the earlier review cannot be read', async () => {
   const seen = await reviewAtLimit({ commentsFail: true, label: 'pulld:blocked' })
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })

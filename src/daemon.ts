@@ -1967,6 +1967,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         daemonId,
         backend: activeDriver.id,
         ...(activeModel ? { model: activeModel } : {}),
+        checksEarlier: true,
       })
 
       let snapshotArchive: Buffer | undefined
@@ -2278,6 +2279,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   daemonId,
                   backend: activeDriver.id,
                   ...(activeModel ? { model: activeModel } : {}),
+                  checksEarlier: true,
                 })
                 turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
                 continue

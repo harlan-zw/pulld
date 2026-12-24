@@ -1,5 +1,6 @@
 import type { ReviewFindingSeverity } from '../protocol.ts'
 import { Buffer } from 'node:buffer'
+import { isBlockingFinding } from '../presets/scoring.ts'
 
 /**
  * The result of a review, stored out of sight in our own comment.
@@ -21,6 +22,8 @@ export interface ReviewResult {
   problems: StoredProblem[]
   /** Problems left out to fit GitHub's size limit. */
   omitted?: number
+  /** How many of those must be fixed before a merge. Until somebody checks them, no later review is ready. */
+  lostBlockers?: number
   /** The last finished review, while a later run writes the comment or a partial review did not clear its blocker. */
   previous?: ReviewResult
 }
@@ -36,7 +39,16 @@ export interface StoredProblem {
   /** Why it matters, in one line. */
   why?: string
   fix?: string
-  state: 'open' | 'fixed'
+  /** `not raised`: the reviewer could not tell. `not checked`: nobody looked. */
+  state: 'open' | 'fixed' | 'not raised' | 'not checked'
+  /** The commit on which a check found that it was gone. */
+  commit?: string
+  /** The id names only this problem. An older release gives one id to two problems with one title in a file. */
+  exact?: true
+  /** An older release mixed this place up with another one that has the same title. Both are gone, or none is. */
+  unsure?: true
+  /** Our comments on the lines of this problem. */
+  threads?: number[]
 }
 
 /** The words that releases before the marker showed. They are the only record in an old comment. */
@@ -61,6 +73,7 @@ export type ReviewResultName = typeof WORDS[keyof typeof WORDS]
 const NAMES: ReadonlySet<unknown> = new Set(Object.values(WORDS))
 const FINISHED: ReadonlySet<ReviewResultName> = new Set(['ready', 'review', 'delicate', 'blocked', 'dismiss'])
 const SEVERITIES: ReadonlySet<unknown> = new Set(['critical', 'high', 'medium', 'low'])
+const STATES: ReadonlySet<unknown> = new Set(['open', 'fixed', 'not raised', 'not checked'])
 const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensitive'])
 /** Room for the marker beside the visible text, in encoded characters. */
 const MAX_MARKER_CHARS = 16_000
@@ -116,7 +129,11 @@ function parseProblem(value: unknown): StoredProblem | undefined {
     ...(Number.isSafeInteger(value.line) ? { line: value.line as number } : {}),
     ...(typeof value.why === 'string' ? { why: value.why } : {}),
     ...(typeof value.fix === 'string' ? { fix: value.fix } : {}),
-    state: value.state === 'fixed' ? 'fixed' : 'open',
+    state: STATES.has(value.state) ? value.state as StoredProblem['state'] : 'open',
+    ...(typeof value.commit === 'string' ? { commit: value.commit } : {}),
+    ...(value.exact === true ? { exact: true } : {}),
+    ...(value.unsure === true ? { unsure: true } : {}),
+    ...(Array.isArray(value.threads) ? { threads: value.threads.filter(id => Number.isSafeInteger(id)) } : {}),
   }
 }
 
@@ -135,6 +152,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
     problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
     ...(Number.isSafeInteger(value.omitted) ? { omitted: value.omitted as number } : {}),
+    ...(Number.isSafeInteger(value.lostBlockers) ? { lostBlockers: value.lostBlockers as number } : {}),
     ...(previous ? { previous } : {}),
   }
 }
@@ -153,27 +171,41 @@ export function formatProblemMarker(problem: StoredProblem): string {
   return encode('problem', problem)
 }
 
-function withProblems(review: ReviewResult, change: (problems: StoredProblem[]) => StoredProblem[]): ReviewResult {
-  const problems = change(review.problems)
-  const omitted = (review.omitted ?? 0) + review.problems.length - problems.length
+/** What a later review misses least goes first: a fixed problem, then an optional note. A blocker goes last. */
+function weight(problem: StoredProblem): number {
+  return problem.state === 'fixed' ? 0 : isBlockingFinding(problem) ? 2 : 1
+}
+
+function withoutLeastProblem(review: ReviewResult): ReviewResult {
+  const lowest = Math.min(...review.problems.map(weight))
+  const at = review.problems.findLastIndex(problem => weight(problem) === lowest)
   return {
     ...review,
-    problems,
-    ...(omitted > 0 ? { omitted } : {}),
-    ...(review.previous ? { previous: withProblems(review.previous, change) } : {}),
+    ...(at >= 0 ? { problems: review.problems.toSpliced(at, 1) } : {}),
+    ...(at >= 0 && lowest > 0 ? { omitted: (review.omitted ?? 0) + 1 } : {}),
+    ...(at >= 0 && lowest === 2 ? { lostBlockers: (review.lostBlockers ?? 0) + 1 } : {}),
+    ...(review.previous ? { previous: withoutLeastProblem(review.previous) } : {}),
   }
 }
 
-/** Drops the longer text first, then the last problems, until the marker fits. */
+function withoutLongText(review: ReviewResult): ReviewResult {
+  return {
+    ...review,
+    problems: review.problems.map(({ why: _why, fix: _fix, ...problem }) => problem),
+    ...(review.previous ? { previous: withoutLongText(review.previous) } : {}),
+  }
+}
+
+/** Drops the longer text first, then one problem after the other, until the marker fits. It counts what it drops. */
 export function formatResultMarker(review: ReviewResult): string {
   let fitted = review
   let marker = encode('result', fitted)
   if (marker.length > MAX_MARKER_CHARS) {
-    fitted = withProblems(fitted, problems => problems.map(({ why: _why, fix: _fix, ...problem }) => problem))
+    fitted = withoutLongText(fitted)
     marker = encode('result', fitted)
   }
   while (marker.length > MAX_MARKER_CHARS && (fitted.problems.length > 0 || fitted.previous?.problems.length)) {
-    fitted = withProblems(fitted, problems => problems.slice(0, -1))
+    fitted = withoutLeastProblem(fitted)
     marker = encode('result', fitted)
   }
   return marker
@@ -190,5 +222,7 @@ export function resultFromWords(headline: string | undefined): ReviewResult | un
     return
   // The score is the last field.
   const value = / · V(100|[1-9]?\d)$/.exec(headline)?.[1]
-  return { result, ...(value ? { value: Number(value) } : {}), problems: [] }
+  // An older release can say how many there were without naming them.
+  const blockers = / · (\d+) issues? to fix before merge\b/.exec(headline)?.[1]
+  return { result, ...(value ? { value: Number(value) } : {}), problems: [], ...(blockers ? { lostBlockers: Number(blockers) } : {}) }
 }

@@ -319,6 +319,7 @@ describe('startPulldDaemon', () => {
         daemonId: 'daemon-test-1',
         backend: 'claude',
         model: 'claude-sonnet-4-6',
+        checksEarlier: true,
       })
 
       const firstLog = eventsRound1.find(e => e.type === 'agent.log')
@@ -1341,8 +1342,8 @@ describe('startPulldDaemon', () => {
         summary: 'Provider claude reached its usage limit; failing over to http.',
       })
       expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http', checksEarlier: true },
       ])
       expect(job1Events).toContainEqual({
         type: 'job.proposal',
@@ -1372,7 +1373,7 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(httpRun).toHaveBeenCalledTimes(2)
       expect(eventsFor('job-failover-02').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http', checksEarlier: true },
       ])
 
       expect(await requestControl({ path: socketPath, command: 'status', args: { reviewBudget: 1 } })).toMatchObject({
@@ -1499,7 +1500,7 @@ describe('startPulldDaemon', () => {
 
       expect(claudeRun).toHaveBeenCalledTimes(3)
       expect(eventsFor('job-after-resume').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true },
       ])
 
       // 6. Explicit provider-specific job.model with backend='auto' neither fails over nor gets cooldown-rerouted.
@@ -1539,7 +1540,7 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(5)
       expect(httpRun).toHaveBeenCalledTimes(3)
       expect(eventsFor('job-explicit-model-ignores-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true },
       ])
     }
     finally {
@@ -1898,8 +1899,8 @@ describe('startPulldDaemon', () => {
         summary: 'Provider codex refused request (content policy); failing over to claude.',
       })
       expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex' },
-        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'claude', model: 'claude-opus-5-5' },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex', checksEarlier: true },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true },
       ])
       expect(job1Events).toContainEqual({
         type: 'job.proposal',
@@ -1927,7 +1928,7 @@ describe('startPulldDaemon', () => {
       expect(codexRun).toHaveBeenCalledTimes(2)
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(eventsFor('job-policy-02').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex' },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex', checksEarlier: true },
       ])
       expect(eventsFor('job-policy-02').at(-1)).toMatchObject({
         type: 'job.completed',

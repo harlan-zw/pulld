@@ -3,7 +3,7 @@ import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
-import type { ReviewResult } from './core/result.ts'
+import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -106,6 +106,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { blocksMerge } from './core/result.ts'
+import { EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -140,7 +141,7 @@ import {
 import { BREAK_GLASS_INSTRUCTION, buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
-import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
+import { detectImplementationDrift, isBlockingFinding, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import { POOL_NAME_PATTERN } from './profile.ts'
@@ -175,6 +176,7 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
+import { followRenames, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
 import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
@@ -203,9 +205,11 @@ import {
   hasRepairLineage,
   listUnreadParts,
   normalizeBranchRefName,
+  problemId,
   readFinishedReview,
   readReviewResult,
   renderWorkingStatusComment,
+  UNCHECKED_PROBLEM_LABEL,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -2944,6 +2948,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let lastReviewedBaseRef: string | undefined
   let previousHeadline: string | undefined
   let previousReview: ReviewResult | undefined
+  let checksEarlier = false
+  let earlierProblems: StoredProblem[] = []
+  let lostBlockers = 0
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
@@ -3050,22 +3057,37 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
 
     let priorOpenFindingsCount = 0
+    previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
+    if (existingOverview || (priorFindingsRes._tag === 'Ok' && priorFindingsRes.value.length > 0)) {
+      const threads = await readReviewThreads(async (query, variables) => {
+        const read = await githubRest('review', '/graphql', { method: 'POST', body: { query, variables } })
+        return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
+      }, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number: effectivePrNumber })
+      const recalled = recallProblems({ review: previousReview, threads, trustOptions })
+      earlierProblems = recalled.problems
+      lostBlockers = recalled.lostBlockers
+    }
+    const priorFindings = new Map<string, JsonObject>()
+    for (const problem of openProblems(earlierProblems, dismissedFingerprints))
+      priorFindings.set(problem.id, priorFindingContext(problem))
     if (priorFindingsRes._tag === 'Ok') {
       priorOpenFindingsCount = priorFindingsRes.value.length
-      if (priorFindingsRes.value.length > 0) {
-        effectiveContextJson = {
-          ...(effectiveContextJson ?? {}),
-          priorFindings: priorFindingsRes.value.map(entry => ({
-            fingerprint: entry.fingerprint,
-            ...(entry.path ? { path: entry.path } : {}),
-            ...(entry.line !== undefined ? { line: entry.line } : {}),
-            ...(entry.summary ? { summary: entry.summary } : {}),
-          })),
-        }
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.`
+      for (const entry of priorFindingsRes.value) {
+        priorFindings.set(entry.fingerprint, {
+          fingerprint: entry.fingerprint,
+          ...(entry.path ? { path: entry.path } : {}),
+          ...(entry.line !== undefined ? { line: entry.line } : {}),
+          ...(entry.summary ? { summary: entry.summary } : {}),
+          // GitHub can only give the first line of an outdated thread. What we know is newer.
+          ...priorFindings.get(entry.fingerprint),
+        })
       }
     }
-    else {
+    if (priorFindings.size > 0) {
+      effectiveContextJson = { ...(effectiveContextJson ?? {}), priorFindings: [...priorFindings.values()] }
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${EARLIER_PROBLEMS_PROMPT}`
+    }
+    if (priorFindingsRes._tag === 'Err') {
       log(`[pulld] system: Warning: failed to inspect prior inline review findings: ${priorFindingsRes.error.message}`)
     }
 
@@ -3075,7 +3097,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
       if (blocksMerge(readReviewResult(existingOverview.body)))
         earlierBlockedReview = existingOverview.body
-      previousReview = readFinishedReview(existingOverview.body)
       const shown = readReviewResult(existingOverview.body)
       // A run that stopped halfway keeps the earlier result inside its own.
       partialOnThisCommit = [shown, shown?.previous].some(review => review?.failedCommit === options.headSha)
@@ -3723,6 +3744,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(!willUploadSnapshot && relatedWork.length
           ? { relatedWork: relatedWork.map(({ number, kind, state }) => ({ number, kind, state })) }
           : {}),
+        // A review without a snapshot has no context file, as for a fork. The question needs its list.
+        ...(Array.isArray(effectiveContextJson?.priorFindings) ? { priorFindings: effectiveContextJson.priorFindings.slice(0, 100) } : {}),
+        ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
     : undefined
   const mergedMetadata: JsonObject = {
@@ -4573,6 +4597,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         claimed = true
         backend = event.backend
         model = event.model
+        checksEarlier = event.checksEarlier === true
         progressProjector?.ingestEvent(event)
         log(`[pulld] system: Claimed by daemon ${event.daemonId} using ${event.backend}${event.model ? ` (${event.model})` : ''}.`)
         break
@@ -5089,6 +5114,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   const published: PublishedOutput[] = []
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
+  let uncheckedBlocker = false
   let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
   let autoRepairSummary: AutoRepairRunSummary | undefined
   let skippedRepairReason: string | undefined
@@ -5147,7 +5173,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const readPlanLimit = async (result: string, reported: typeof limit): Promise<PlanLimit> => {
     const merges = await stopAutoMerge()
     // The label was set by the last finished review, so it still counts when the comments cannot be read.
-    const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+    const blocked = blocksMerge(previousReview) || lostBlockers > 0 || openProblems(earlierProblems, dismissedFingerprints).some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
       ['earlier_problem', blocked],
       ['partial_review', partialOnThisCommit],
@@ -5224,8 +5250,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
       }
     }
-    if (postReviewProposal !== undefined) {
-      const scrubbedPrimary = scrubActionPostReview(postReviewProposal)
+    // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
+    const renames = readRenames(reviewFiles, capturedDiff?.diff)
+    const currentProblems = followRenames(earlierProblems, renames)
+    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
+    const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
+    if (postReviewProposal !== undefined && primaryReview !== undefined) {
+      const scrubbedPrimary = addOpenProblems(primaryReview)
       const primaryIdx = finalProposals.indexOf(postReviewProposal)
       if (primaryIdx >= 0)
         finalProposals[primaryIdx] = scrubbedPrimary
@@ -5378,9 +5409,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
           }
           else {
-            const merged = scrubActionPostReview(
-              consolidatePrPostReviews([postReviewProposal, takeUnreadParts(matchingSecReview)], { allowLegacyProseClassification }).proposal,
-            )
+            const merged = addOpenProblems(scrubActionPostReview(
+              consolidatePrPostReviews([primaryReview ?? postReviewProposal, takeUnreadParts(matchingSecReview)], { allowLegacyProseClassification }).proposal,
+            ))
             const idx = finalProposals.indexOf(postReviewProposal)
             if (idx >= 0)
               finalProposals[idx] = merged
@@ -5466,7 +5497,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       : undefined
     const postReviewActiveFindings = postReviewProposal?.findings !== undefined
       ? (dismissedFingerprints.size > 0
-          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(problemId(f)))
           : postReviewProposal.findings)
       : undefined
     const postReviewClassifierDecision: ClassifierPolicyDecision | undefined = mergeRiskFloor
@@ -5512,13 +5543,18 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
-    // Code that nobody read can run, so a person must look before the merge.
-    const governance: typeof decided = notRead && postReviewProposal
+    uncheckedBlocker = lostBlockers > 0
+      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, isOutdated: !checksEarlier, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
+    // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
+    const hold = notRead
+      ? { reason: notRead, label: unreadFiles ? 'file not read' : 'large change' }
+      : uncheckedBlocker ? { reason: 'An earlier problem was not checked on this commit.', label: UNCHECKED_PROBLEM_LABEL } : undefined
+    const governance: typeof decided = hold && postReviewProposal
       ? {
           ...decided,
           autoMergeAllowed: false,
-          autoMergeDenyReason: decided.autoMergeDenyReason ?? notRead,
-          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: unreadFiles ? 'file not read' : 'large change' } }),
+          autoMergeDenyReason: decided.autoMergeDenyReason ?? hold.reason,
+          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: hold.label } }),
         }
       : decided
     postReviewGovernance = governance
@@ -5782,7 +5818,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(extra.hasBinaryFiles === true ? { hasBinaryFiles: true } : {}),
         ...(basePolicyUnverifiedReason ? { omitReviewedShaMarker: true } : {}),
         ...(partialReview ? { partial: partialReview } : {}),
+        ...(checksEarlier ? {} : { outdatedReviewer: true }),
         ...(notRead ? { notRead } : {}),
+        ...(capturedDiff?.skippedFiles?.length ? { unreadFiles: capturedDiff.skippedFiles } : {}),
+        renames,
         ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
@@ -6124,6 +6163,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           : 'Review the findings and push a fix or explain your decision.')
         await completeCheckRun('neutral', 'Changes needed', summary.join(' '))
       }
+      else if (uncheckedBlocker && postReviewPublished) {
+        await completeCheckRun('neutral', 'Earlier problem not checked', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge. A person must look, or start a new review.')
+      }
       else if (postReviewGovernance?.riskFlag) {
         const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
         const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
@@ -6328,6 +6370,7 @@ function consolidatePrPostReviews(
   const comments: typeof first.comments = []
   let hasStructured = false
   let hasUnstructured = false
+  const priorChecks = reviews.some(review => review.priorChecks) ? reviews.flatMap(review => review.priorChecks ?? []) : undefined
   let hasUnstructuredRequestChanges = false
   let unstructuredRequestChangesBody = ''
   let mergedFindings: NonNullable<typeof first.findings> = []
@@ -6407,6 +6450,7 @@ function consolidatePrPostReviews(
     ...(visionFit !== undefined ? { visionFit } : {}),
     ...(scopeFit !== undefined ? { scopeFit } : {}),
     ...(classification !== undefined ? { classification } : {}),
+    ...(priorChecks ? { priorChecks } : {}),
   }
   return { proposal: consolidated, hasUnstructured }
 }
