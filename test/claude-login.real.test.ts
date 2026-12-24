@@ -63,11 +63,12 @@ function useOwnKeychain() {
 /** Shows the message when a review stops, so a failed run on a far machine explains itself. */
 const outcome = (result: Awaited<ReturnType<typeof runLocalReview>>) => result._tag === 'Ok' ? result.value.status : result.error.message
 
-interface Setup { login?: { name: string, secondsLeft: number }, token?: string, tools?: (home: string, change: string) => ToolRequest[], endless?: boolean }
+interface Setup { login?: { name: string, secondsLeft: number }, token?: string, tools?: (home: string, change: string) => ToolRequest[], endless?: boolean, renewalMs?: number }
 
-async function setup({ login, token, tools, endless }: Setup) {
+async function setup({ login, token, tools, endless, renewalMs }: Setup) {
   const root = realpathSync(await mkdtemp(join(tmpdir(), 'pulld-real-claude-')))
-  cleanups.push(() => rm(root, { recursive: true, force: true }))
+  // Claude Code can still write there after a stop, because nothing may end it while it renews the login.
+  cleanups.push(() => rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }))
   // The Keychain belongs to the real account, so a Mac keeps its own home folder.
   const home = isMac ? homedir() : join(root, 'home')
   const loginFile = join(home, '.claude/.credentials.json')
@@ -100,7 +101,7 @@ async function setup({ login, token, tools, endless }: Setup) {
   await mkdir(bin)
   const claude = execFileSync('/bin/sh', ['-c', 'command -v claude'], { encoding: 'utf8' }).trim()
   await symlink(realpathSync(claude), join(bin, 'claude'))
-  const api: FakeAnthropic = await startFakeAnthropic(bin, tools?.(home, change) ?? [], finalText, { endless })
+  const api: FakeAnthropic = await startFakeAnthropic(bin, tools?.(home, change) ?? [], finalText, { endless, renewalMs })
   cleanups.push(api.close)
   const path = `${bin}:${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`
   vi.stubEnv('PATH', path)
@@ -143,12 +144,44 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(await readLogin()).toContain('FAKE-SAVED')
   })
 
+  it('leaves an expired login alone when it only asks for it', async () => {
+    const { api, env, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 } })
+    // The settings of the person must not change this question.
+    if (!isMac)
+      await writeFile(join(env.HOME, '.claude/settings.json'), JSON.stringify({ env: { https_proxy: api.proxy, NO_PROXY: '' } }))
+    const doctor = await runDoctor({ env })
+    expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: true })
+    // Claude Code can still be busy with the login after it answered.
+    await new Promise(resolve => setTimeout(resolve, 2000))
+    expect(api.renewed).toEqual([])
+    expect(await readLogin()).toContain('FAKE-EXPIRED')
+  })
+
   it('renews an expired login, and saves the new one for you', async () => {
-    const { api, start, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 } })
+    // A slow answer, because `claude auth status` gives up after 8.5 seconds and then nobody has the new login.
+    const { root, api, start, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 }, renewalMs: 10_000 })
     expect(outcome(await start())).toBe('reviewed')
+    // The renewal must not show up in the person's own list of sessions.
+    if (!isMac)
+      expect((await readdir(join(root, 'home/.claude'), { recursive: true })).filter(name => name.endsWith('.jsonl'))).toEqual([])
     expect(api.renewed).toEqual(['EXPIRED'])
     expect(api.logins.at(-1)).toBe('RENEWED')
     expect(await readLogin()).toContain('FAKE-RENEWED')
+  })
+
+  it.each<[string, NodeJS.Signals]>([
+    ['Ctrl+C', 'SIGINT'],
+    ['a request to end', 'SIGTERM'],
+    ['a crash of Pulldemon', 'SIGKILL'],
+  ])('keeps you signed in after %s while Claude Code renews your login', async (_how, stopSignal) => {
+    const { change, api, env, readLogin } = await setup({ login: { name: 'EXPIRED', secondsLeft: -3600 }, renewalMs: 3000 })
+    const child = spawn(process.execPath, ['--experimental-strip-types', join(import.meta.dirname, '../src/cli-entry.ts'), 'review', '--base', 'main', '--driver', 'claude'], { cwd: change, env, stdio: 'ignore' })
+    const ended = new Promise(resolve => child.once('exit', resolve))
+    await vi.waitFor(() => expect(api.renewed).toEqual(['EXPIRED']), { timeout: 60_000, interval: 20 })
+    child.kill(stopSignal)
+    await ended
+    await vi.waitFor(async () => expect(await readLogin()).toContain('FAKE-RENEWED'), { timeout: 10_000, interval: 100 })
+    expect(api.renewed).toEqual(['EXPIRED'])
   })
 
   it.each<[string, NodeJS.Signals | undefined]>([
@@ -183,7 +216,8 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
     expect(api.logins.length, how).toBe(asked)
     // A crash leaves the folder, because nothing is there to delete it.
     if (how !== 'a crash of Pulldemon')
-      expect(await readdir(temporary), how).toEqual([])
+      // Claude Code keeps folders of its own there, as in every start by the person.
+      expect((await readdir(temporary)).filter(name => !/^(?:cc-socks|claude-\d+)$/.test(name)), how).toEqual([])
   })
 
   it.runIf(isMac)('uses the token that you set, and leaves the Keychain closed', async () => {

@@ -35,9 +35,11 @@ const claudeAnswer = [
  */
 const FAKE_CLAUDE = `
 login="$HOME/.claude/.credentials.json"
-if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
+case "$*" in *' auth status '*) echo '{"loggedIn":true}'; exit 0 ;; esac
 if [ "$1" = --help ]; then echo '--forward-subagent-text --include-hook-events'; exit 0; fi
 read -r request
+# This one renews an old login before the review. It asks no model.
+if [ "$request" = /cost ]; then [ -e "$HOME/slow" ] && sleep 2.5; exit 0; fi
 case "$(cat "$login")" in
   *refuse*) echo ' tried' >> "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *stale*) echo fresh > "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
@@ -131,6 +133,18 @@ describe('a review on your own Claude login', () => {
     expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', findings: [{ summary: `saw ${['.claude/.credentials.json', ...program].map(file => `./${file}`).join(' ')}` }] } })
     // Claude refreshes a login while it works. The new one must reach your own file.
     expect(await readFile(login, 'utf8')).toBe('refreshed\n')
+  })
+
+  it.skipIf(!canRunBwrap)('says what it waits for when the login takes long to renew', async () => {
+    const { cwd, env, home } = await signedIn()
+    const linesOf = async () => {
+      const lines: string[] = []
+      await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, onProgress: line => lines.push(line) })
+      return lines.map(line => line.split('.')[0])
+    }
+    expect(await linesOf()).toEqual(['Reviewing 1 changed file with Claude Code'])
+    await writeFile(join(home, 'slow'), '')
+    expect(await linesOf()).toEqual(['Renewing your Claude login', 'Reviewing 1 changed file with Claude Code'])
   })
 
   it.skipIf(!canRunBwrap)('tries once more when the login changed during the review', async () => {
