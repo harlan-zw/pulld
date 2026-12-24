@@ -1,6 +1,8 @@
 import type { JsonValue, Result } from './types.ts'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { claudeEnvironment } from './claude-environment.ts'
 import { err, ok } from './types.ts'
@@ -29,6 +31,80 @@ function readLoggedIn(stdout: unknown): boolean | undefined {
   }
 }
 
+/**
+ * The working folder for Claude Code when it runs outside the sandbox. It reads files from there and from the folders
+ * above, so nobody else may write to any of them. It stays, because a renewal can go on after Pulldemon ended.
+ */
+export function claudeStartFolder(env: NodeJS.ProcessEnv): string {
+  const home = env.HOME?.trim() || homedir()
+  const folder = join(env.XDG_CACHE_HOME?.trim() || join(home, '.cache'), 'pulldemon/start')
+  try {
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
+    return folder
+  }
+  catch {
+    // A home folder that nobody can write to holds no files of a stranger either.
+    return home
+  }
+}
+
+// Nothing listens on this address, so every request ends at once.
+const NOWHERE = 'http://127.0.0.1:9'
+
+/**
+ * For `claude auth status` only. It answers from the saved login, but with a network it also starts to renew an
+ * old one. Claude Code then ends without waiting for it: after 0.2 s in 2.1.292, and after 8.5 s in 2.1.357.
+ * The server made a new login by then and refuses the saved one, so the person is signed out everywhere.
+ */
+export function withoutNetwork<Env extends Record<string, string | undefined>>(env: Env): Env {
+  return {
+    ...env,
+    ...Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy'].map(name => [name, NOWHERE])),
+    NO_PROXY: '',
+    no_proxy: '',
+  }
+}
+
+// Claude Code gives up after 30 seconds by itself.
+const RENEWAL_WAIT_MS = 60_000
+
+/**
+ * Lets Claude Code renew an old login before a review needs it, outside the sandbox, where it can save the new one.
+ * `/cost` asks no model, and takes 0.2 to 0.4 s when the login is fresh. Claude waits for the new login there.
+ * Never stop it: the server refuses the old login by then. So it runs on its own, and `signal` ends only our waiting.
+ */
+export function renewClaudeLogin({ command = 'claude', env, signal }: { command?: string, env: NodeJS.ProcessEnv, signal?: AbortSignal }): Promise<void> {
+  if (signal?.aborted)
+    return Promise.resolve()
+  return new Promise((resolve) => {
+    // Without `--no-session-persistence`, the person would find a `/cost` session for each review in their own list.
+    const args = ['--print', '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '']
+    // A process group of its own, so that Ctrl-C and a closed terminal do not reach it.
+    const child = spawn(command, args, {
+      // Never set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here. With it, Claude ends without waiting for the new login.
+      env: claudeEnvironment(env),
+      cwd: claudeStartFolder(env),
+      detached: true,
+      stdio: ['pipe', 'ignore', 'ignore'],
+    })
+    const stopWaiting = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stopWaiting)
+      child.unref()
+      resolve()
+    }
+    const timer = setTimeout(stopWaiting, RENEWAL_WAIT_MS)
+    signal?.addEventListener('abort', stopWaiting, { once: true })
+    // The review itself names what is wrong with a Claude Code that cannot start.
+    child.once('error', stopWaiting)
+    child.once('exit', stopWaiting)
+    child.stdin.on('error', () => {
+      // It can end before it reads its input.
+    })
+    child.stdin.end('/cost')
+  })
+}
+
 /** Ask Claude Code if it is signed in, without starting a model turn or exposing account details. */
 export async function readClaudeLoginState(options: ClaudeAuthenticationOptions = {}): Promise<ClaudeLoginState> {
   const command = options.command ?? 'claude'
@@ -39,9 +115,10 @@ export async function readClaudeLoginState(options: ClaudeAuthenticationOptions 
     || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60000) {
     return 'InvalidOptions'
   }
-  return execute(command, [...args, 'auth', 'status', '--json'], {
-    env: environment,
-    cwd: environment.HOME ?? homedir(),
+  // A proxy in the person's own settings would give this question a network again.
+  return execute(command, [...args, '--setting-sources', '', 'auth', 'status', '--json'], {
+    env: withoutNetwork(environment),
+    cwd: claudeStartFolder(environment),
     encoding: 'utf8',
     timeout,
     maxBuffer: 16384,

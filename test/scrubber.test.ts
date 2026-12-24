@@ -23,6 +23,19 @@ describe('redactSecrets', () => {
     expect(out).not.toContain('supersecretvalue123')
   })
 
+  it('reads a long text that looks like many Codex tokens in a moment', () => {
+    const start = Date.now()
+    redactSecrets('rt_-'.repeat(100_000))
+    expect(Date.now() - start).toBeLessThan(1_000)
+  })
+
+  it('redacts a refresh token of Codex, and keeps names in code', () => {
+    const token = ['rt', 'Ab3dEf6hIj9kLmN2pQrS5tUv.WxY-z8'].join('_')
+    expect(redactSecrets(`"refresh_token":"${token}"`)).toBe('"refresh_token":"rt_***"')
+    for (const name of ['rt_mutex_slowlock_block_on_pi', 'rt_sigtimedwait_time64_v2', 'RT_CORE_DISPATCH_TABLE_V2'])
+      expect(redactSecrets(`call ${name}()`)).toBe(`call ${name}()`)
+  })
+
   it('redacts Anthropic, OpenAI, Bearer, JWT, PEM keys, and structured secret fields', () => {
     const pemKey = [
       '-----BEGIN RSA PRIVATE KEY-----',
