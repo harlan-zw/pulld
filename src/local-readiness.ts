@@ -11,6 +11,7 @@ import { closeSync, existsSync, fstatSync, openSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
+import { renewClaudeLogin } from './claude-readiness.ts'
 import { codexHome } from './drivers/codex-login.ts'
 import { CODEX_KEY_READS_NOTHING, CODEX_SIGNED_OUT } from './drivers/codex.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
@@ -130,8 +131,8 @@ interface LocalDriverOptions {
   access: ProviderAccess
   /** The command that a person typed, for messages that name the next one. */
   reviewCommand?: string
-  /** What is wrong with Claude Code, or nothing. Only there when the person uses it and its login is allowed. */
-  claude?: Promise<Result<void, SetupProblem>>
+  /** Asks what is wrong with Claude Code, or nothing. Only there when the person uses it and its login is allowed. */
+  claude?: () => Promise<Result<void, SetupProblem>>
   /** True when OLLAMA_HOST is there, but nothing answers and nobody named a model. */
   ignoreOllama?: boolean
 }
@@ -242,7 +243,7 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
     const detail = providerRequirement(driver.id, options)
     const { claude } = options
     if (!detail && driver.id === 'claude' && claude) {
-      return { ...driver, probe: () => claude.then(checked => checked._tag === 'Ok'
+      return { ...driver, probe: () => claude().then(checked => checked._tag === 'Ok'
         ? { kind: 'claude', id: 'claude', ready: true, detail: 'Authenticated.' }
         : { kind: 'claude', id: 'claude', ready: false, detail: checked.error.detail }) }
     }
@@ -338,7 +339,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
     return signedOut
   // Fixing Claude Code is the shortest way to a review, so name that first when it is installed.
   const usesClaude = requested === 'claude' || (requested === 'auto' && options.profile?.driverOrder.includes('claude') !== false)
-  const claude = usesClaude ? await options.claude : undefined
+  const claude = usesClaude ? await options.claude?.() : undefined
   if (claude?._tag === 'Err') {
     const failure = describe(claude.error)
     const next = `${failure.next}\n\n${useInstead}`
@@ -379,19 +380,36 @@ function inOrder(drivers: readonly AgentDriver[], statuses: readonly DaemonDrive
   return drivers.flatMap(({ id }) => statuses.find(({ kind }) => kind === id) ?? [])
 }
 
-/** Asks the Claude Code of this person what is wrong with it. Undefined when nothing shows that they use it. */
-function askClaude(options: LocalDriverOptions & { needsOwnReview?: boolean }): Promise<Result<void, SetupProblem>> | undefined {
+/** Asks the Claude Code of this person what is wrong with it. */
+async function askClaude(options: ProbeOptions): Promise<Result<void, SetupProblem>> {
   const { env, platform, sandboxed, needsOwnReview } = options
-  if (!findProgram('claude', env.PATH)) {
-    const missing = explainMissingClaude(env)
-    return missing && Promise.resolve(err(missing))
+  if (onSeatbelt(options)) {
+    const login = await checkMacLogin(env)
+    return login._tag === 'Ok' && needsOwnReview ? checkOwnReview(env) : login
   }
-  return onSeatbelt(options)
-    ? checkMacLogin(env).then(login => login._tag === 'Ok' && needsOwnReview ? checkOwnReview(env) : login)
-    : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, needsOwnReview)
+  const login = sandboxed ? findClaudeLogin(env, platform) : undefined
+  if (login?._tag !== 'Err')
+    await renewClaudeLogin(options)
+  // The renewal goes on after a stop. A question beside it could renew the same old login, and lose it.
+  if (options.signal?.aborted)
+    return err({ detail: 'The review was stopped.', command: 'claude auth status' })
+  return checkClaude(env, login, undefined, needsOwnReview)
 }
 
-export async function probeLocalReview(options: LocalDriverOptions & {
+/**
+ * The question for Claude Code, and undefined when nothing shows that the person uses it. It starts at the first use,
+ * because it can talk to Anthropic, and a review on a local model must not do that.
+ */
+function claudeQuestion(options: ProbeOptions): LocalDriverOptions['claude'] {
+  const isInstalled = findProgram('claude', options.env.PATH) !== undefined
+  const missing = isInstalled ? undefined : explainMissingClaude(options.env)
+  if (!isInstalled && !missing)
+    return undefined
+  let answer: Promise<Result<void, SetupProblem>> | undefined
+  return () => answer ??= missing ? Promise.resolve(err(missing)) : askClaude(options)
+}
+
+type ProbeOptions = LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
   requested?: AgentBackend
@@ -402,7 +420,11 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   /** Set when a review on Claude would use Claude Code's own review command. */
   needsOwnReview?: boolean
   signal?: AbortSignal
-}): Promise<{
+  /** Gets a line when Claude Code needs long for the login. */
+  onProgress?: ((line: string) => void) | undefined
+}
+
+export async function probeLocalReview(options: ProbeOptions): Promise<{
   statuses: DaemonDriverStatus[]
   selection: Result<AgentDriver, ReadinessFailure>
   /** Says that another company than usual gets the code. Show it before anything is sent. */
@@ -410,7 +432,7 @@ export async function probeLocalReview(options: LocalDriverOptions & {
 }> {
   const { access, env, profile, repositoryAgent, sandboxed, signal } = options
   // The caller's own drivers do not ask Claude Code, so nobody would wait for its answer.
-  const claude = options.drivers || access.planLogin._tag === 'Refused' ? undefined : askClaude(options)
+  const claude = options.drivers || access.planLogin._tag === 'Refused' ? undefined : claudeQuestion(options)
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => ['planLogin', 'chatGptLogin'].includes(providerCredential(kind, env, sandboxed))
   const requested = options.requested
