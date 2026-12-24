@@ -181,7 +181,7 @@ describe.runIf(canCloseFiles())('a review with closed files', () => {
     expect(['.cache', '.local/state'].map(path => existsSync(join(folder, 'home', path, 'opencode/planted')))).toEqual([!withoutLogin, !withoutLogin])
   })
 
-  it('renews an old Claude login before the review, and finishes that when somebody cancels the job', async () => {
+  it('renews an old Claude login once before two reviews, and finishes that when somebody cancels them', async () => {
     const home = join(folder, 'home')
     await mkdir(join(home, '.claude'), { recursive: true })
     await writeFile(join(home, '.claude/.credentials.json'), 'old', { mode: 0o600 })
@@ -195,7 +195,7 @@ else process.stdin.on('data', text => String(text) === '/cost' && setTimeout(() 
 `, { mode: 0o755 })
     const controller = new AbortController()
     const driver = createClaudeDriver({ binary: program, env: { PATH: '/usr/bin:/bin', HOME: home } })
-    const running = driver.run({
+    const review: Parameters<typeof driver.run>[0] = {
       job: { id: 'j', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40) }, trigger: 'pr_review', trustTier: 'trusted', backend: 'claude', prompt: 'x', allowedOutputs: ['post_review'], limits: { timeoutSec: 20 } },
       trustTier: 'untrusted',
       round: 1,
@@ -204,9 +204,11 @@ else process.stdin.on('data', text => String(text) === '/cost' && setTimeout(() 
       sandbox: { workspaceDir: folder, agentConfigDir: join(folder, 'agent-config'), mcps: {}, closesFiles: true },
       signal: controller.signal,
       onEvent: () => {},
-    })
+    }
+    const running = Promise.all([driver.run(review), driver.run(review)])
     setTimeout(() => controller.abort(), 200)
-    expect(await running).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('cancelled') } })
+    const cancelled = { _tag: 'Err', error: { message: expect.stringContaining('cancelled') } }
+    expect(await running).toMatchObject([cancelled, cancelled])
     const login = () => readFile(join(home, '.claude/.credentials.json'), 'utf8')
     expect(await login()).toBe('old')
     // The daemon waits for this before it ends, because systemd then kills what is left.
