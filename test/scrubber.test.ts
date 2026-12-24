@@ -1,6 +1,6 @@
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
-import { redactSecrets, scrubProposal, truncateOutput } from '../src/scrubber.ts'
+import { proxyLogins, redactSecrets, scrubProposal, truncateOutput } from '../src/scrubber.ts'
 
 describe('redactSecrets', () => {
   it('redacts GitHub personal, OAuth, installation, and fine-grained tokens', () => {
@@ -21,6 +21,19 @@ describe('redactSecrets', () => {
     expect(out).toContain('https://x-access-token:***@github.com/org/repo.git')
     expect(out).not.toContain('1234567890abcdef')
     expect(out).not.toContain('supersecretvalue123')
+  })
+
+  it('reads a long text that looks like many Codex tokens in a moment', () => {
+    const start = Date.now()
+    redactSecrets('rt_-'.repeat(100_000))
+    expect(Date.now() - start).toBeLessThan(1_000)
+  })
+
+  it('redacts a refresh token of Codex, and keeps names in code', () => {
+    const token = ['rt', 'Ab3dEf6hIj9kLmN2pQrS5tUv.WxY-z8'].join('_')
+    expect(redactSecrets(`"refresh_token":"${token}"`)).toBe('"refresh_token":"rt_***"')
+    for (const name of ['rt_mutex_slowlock_block_on_pi', 'rt_sigtimedwait_time64_v2', 'RT_CORE_DISPATCH_TABLE_V2'])
+      expect(redactSecrets(`call ${name}()`)).toBe(`call ${name}()`)
   })
 
   it('redacts Anthropic, OpenAI, Bearer, JWT, PEM keys, and structured secret fields', () => {
@@ -57,6 +70,12 @@ describe('redactSecrets', () => {
     expect(out).not.toContain('SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c')
     expect(out).not.toContain('MIIEowIBAAKCAQEA')
     expect(out).not.toContain('my_super_secret_client_value_123')
+  })
+
+  it('finds a token inside a longer word', () => {
+    const token = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpM'
+    expect(redactSecrets(`www.eyJ-key-${token}-.x`)).toBe('www.[REDACTED_JWT]-.x')
+    expect(redactSecrets('x-access-token:a x-access-token:b:x-access-token:c@github.com')).toBe('x-access-token:a x-access-token:***@github.com')
   })
 
   it('redacts host-specific privateDetails case-insensitively and ignores very short entries', () => {
@@ -390,6 +409,25 @@ describe('scrubProposal', () => {
       summary: 'Token ghp_*** failed on [REDACTED_PRIVATE] ',
       details: 'Bearer *** and sk-ant-***',
     })
+  })
+})
+
+describe('proxyLogins', () => {
+  const hide = (proxy: string, text: string): string => redactSecrets(text, { privateDetails: proxyLogins({ https_proxy: proxy }) })
+
+  it.each([
+    ['http://ana:password@proxy.local', 'http://ana:password@proxy.local', 'http://[REDACTED_PRIVATE]@proxy.local'],
+    ['http://ana:p%40ss@proxy.local', 'ana:p@ss and ana:p%40ss', '[REDACTED_PRIVATE] and [REDACTED_PRIVATE]'],
+    ['http://f3a9c1d27b6e@proxy.local', 'The token is f3a9c1d27b6e.', 'The token is [REDACTED_PRIVATE].'],
+    ['http://f3a9c1d27b6e:@proxy.local', 'The token is f3a9c1d27b6e.', 'The token is [REDACTED_PRIVATE].'],
+    ['ana@proxy.local:3128', 'http://ana@proxy.local:3128', 'http://[REDACTED_PRIVATE]'],
+  ])('hides the login of %s', (proxy, text, expected) => {
+    expect(hide(proxy, text)).toBe(expected)
+  })
+
+  it.each(['http://proxy.local:3128', 'http://ana@proxy.local', 'http://ana:password@proxy.local', 'not a url', ''])('leaves ordinary text alone with %j', (proxy) => {
+    const text = 'const ana = await login("password") // postgres://postgres:postgres@localhost/app'
+    expect(hide(proxy, text)).toBe(text)
   })
 })
 

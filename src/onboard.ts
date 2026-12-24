@@ -55,6 +55,10 @@ export function normalizeOnboardMonitors(
 export interface OnboardExecOptions {
   input?: string
   cwd?: string
+  /** How much of stdout to keep. A large diff needs more than the default. */
+  maxOutputChars?: number
+  /** Stops the program after this time. */
+  timeoutMs?: number
 }
 
 export interface OnboardExecResult {

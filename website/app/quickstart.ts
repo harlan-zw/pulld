@@ -1,6 +1,6 @@
 export const reviewCommand = 'npx pulldemon review'
 /** Ollama's own address. The person replaces the model name. */
-export const firstReviewCommands = [
+export const localModelCommands = [
   'export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434',
   'export PULLD_HTTP_MODEL=qwen2.5-coder:32b',
   reviewCommand,
@@ -20,8 +20,8 @@ export const automaticReviewSteps = [
   },
   {
     title: 'Start the review service',
-    command: 'npx pulldemon init --mode review-only\nnpx pulldemon service install',
-    detail: 'For a fresh profile, add your provider variables to ~/.config/pulld/daemon.env before installing the service.',
+    command: 'npm install --global pulldemon\npulldemon init --mode review-only\npulldemon service install',
+    detail: 'Install Pulldemon first, so that the service has a fixed copy. For a fresh profile, add your provider variables to ~/.config/pulld/daemon.env before installing the service.',
   },
   {
     title: 'Preview the repository changes',
