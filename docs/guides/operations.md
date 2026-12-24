@@ -21,6 +21,7 @@ If no daemon can run a required security pass, the check fails and reports `inco
 Check `review-retryable` before requesting a new review on the latest commit.
 
 A **partial review** did not cover the whole change. It happens when the diff is too large, lacks a changed file or cannot be read, or when the security pass cannot finish.
+It also happens when part of the reviewer's answer cannot be read. The comment then lists each part, and you can run the review again.
 The comment shows the findings and names each file that did not fit in the diff.
 Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
 A partial review never reads as Ready and never adds `pulld:ready`. Its check fails, unless a [plan limit](#when-the-plan-limit-is-reached) is the only cause.
@@ -62,6 +63,7 @@ The review still counts as unfinished: `review-status` is `incomplete` and `revi
 The check stays red, and the comment says why, when:
 
 - An earlier review found a problem that blocks the merge. The comment keeps that problem and adds a note.
+- The last review of the same commit was only partial. The comment keeps it and adds a note.
 - `.pulld.yaml` sets `classifierMode: enforce`.
 - Pulldemon cannot read the policy or the earlier review.
 - The provider did not confirm the limit. A crash whose log mentions a limit is not a limit, and a limit for one minute is not a used-up plan. A daemon from before this release cannot confirm one.
@@ -231,7 +233,7 @@ Provider and revision totals describe the same starts. Do not add the two sets o
 
 Pulldemon separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
 
-- **`lanes.review`**: Fast, read-only pull request reviews (`allowMcps: false`, `skills: []`).
+- **`lanes.review`**: Fast pull request reviews. The agent only reads. It gets no shell and no MCP server, and the daemon [does not use Codex here](sandbox.md#what-each-job-may-do).
 - **`lanes.patch`**: Verified fixes, repairs, and monitor pull requests with concurrency limits, daily job caps, degraded-priority gates, and optional opt-in craft skills.
 
 ```yaml
@@ -246,7 +248,6 @@ driverOrder:
 lanes:
   review:
     maxConcurrency: 2
-    allowMcps: false
     skills: []
   patch:
     maxConcurrency: 1
@@ -314,6 +315,8 @@ claude auth login
 codex login
 pulld auth
 ```
+
+If you run the daemon with the unit or the container of the [sandbox guide](sandbox.md#sign-in-again), it has its own login. Then use the commands there.
 
 Restart `pulld-bridge.service` after updating `~/.config/pulld/profile.yaml` or upgrading the installed `pulldemon` package.
 

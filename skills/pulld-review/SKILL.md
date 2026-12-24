@@ -25,13 +25,14 @@ If the user requests a preview only, skip the CLI.
 
 ## Run Pulldemon
 
-Use Node.js 24+ and Bubblewrap on Linux or Seatbelt on macOS.
+Use Node.js 24+ and Bubblewrap on Linux.
+On a Mac, skip the CLI and offer a chat preview. Reviews do not work there yet, even when `doctor` reports a ready sandbox.
 Check readiness with `npx pulldemon doctor --json`.
 Inspect the `node`, `drivers` and `sandbox` checks. A local review needs no relay.
 
 If setup is missing, explain the first remedy and offer a chat preview.
 If the user already requested that fallback, proceed directly.
-Sandboxed Codex and OpenCode need a local provider key.
+Sandboxed OpenCode needs a local provider key. Codex does too, but from 0.29.0 it can review your own changes with your ChatGPT login on Linux.
 From 0.28.1, OpenCode also needs a model in `PULLD_OPENCODE_MODEL`, such as `openai/gpt-5.5`. Never request credentials in chat.
 
 Identify the selected agent provider. It receives the diff and review context and may charge for usage.

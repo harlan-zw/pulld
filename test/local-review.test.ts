@@ -44,6 +44,15 @@ function encodeBase64Content(text: string): string {
   })
 }
 
+/** Answers `gh api graphql` for a pull request without comments. Returns the body that the review posts. */
+function answerCommentCall(input: string | undefined, headSha: string, url: string) {
+  const { query, variables } = JSON.parse(input ?? '{}') as { query: string, variables: { body?: string } }
+  const data = query.startsWith('mutation')
+    ? { addComment: { commentEdge: { node: { url } } } }
+    : { repository: { pullRequest: { id: 'PR_1', state: 'OPEN', headRefOid: headSha, baseRefName: 'main', comments: { nodes: [], pageInfo: { hasPreviousPage: false } } } } }
+  return { body: variables.body ?? '', answer: { exitCode: 0, stdout: JSON.stringify({ data }), stderr: '' } }
+}
+
 describe('local-first pulld review helpers', () => {
   it('parses local diff, PR numbers, PR URLs, and git refs cleanly', () => {
     expect(parseReviewTarget(undefined)).toEqual({ _tag: 'LocalDiff' })
@@ -55,6 +64,8 @@ describe('local-first pulld review helpers', () => {
       repository: 'acme/app',
       hostname: 'github.com',
     })
+    for (const user of ['github.com', 'github.com:80', ':secret'])
+      expect(parseReviewTarget(`https://${user}@git.example.org/acme/app/pull/77`)).toMatchObject({ _tag: 'GitRef' })
     expect(parseReviewTarget('origin/main..HEAD')).toEqual({ _tag: 'GitRef', ref: 'origin/main..HEAD' })
   })
 
@@ -328,7 +339,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(sandboxedRefusal._tag).toBe('Err')
     if (sandboxedRefusal._tag === 'Err')
-      expect(sandboxedRefusal.error.message).toContain('--unsafe-no-sandbox')
+      expect(sandboxedRefusal.error.message).toMatch(/^Can't review yet\. (?!.*unsafe)/s)
     expect(driverInvokedWithoutSandbox).toBe(false)
 
     // 1. Driver emits prose only with no structured post_review -> fail closed (Err).
@@ -588,7 +599,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(starts).toBe(expectedStarts)
   })
 
-  it('pins PR compare diff to baseSha...headSha, scrubs secrets before --post, and fails closed if PR head moves', async () => {
+  it('pins PR compare diff to baseSha...headSha, scrubs secrets before --post, and posts nothing if PR head moves', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-pr-'))
     tempDirs.push(dir)
 
@@ -611,8 +622,8 @@ describe('local-first pulld review execution and security hardening', () => {
             merge_commit_sha: sha,
             title: 'docs: fix typo',
             body: 'Fixes a typo in README.',
-            base: { ref: 'main', sha: BASE_SHA },
-            head: { ref: 'docs-fix', sha },
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'docs-fix', sha, repo: { full_name: 'acme/app' } },
           }),
           stderr: '',
         }
@@ -663,9 +674,10 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: encodeBase64Content('preset: balanced\n'), stderr: '' }
         return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
       }
-      if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'comment') {
-        postedBody = opts?.input ?? ''
-        return { exitCode: 0, stdout: 'https://github.com/acme/app/pull/42#issuecomment-99\n', stderr: '' }
+      if (cmd === 'gh' && args[1] === 'graphql') {
+        const call = answerCommentCall(opts?.input, moveHeadOnSecondFetch ? MOVED_HEAD_SHA : HEAD_SHA, 'https://github.com/acme/app/pull/42#issuecomment-99')
+        postedBody = call.body
+        return call.answer
       }
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
@@ -710,7 +722,8 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(res.value.ciStatus).toBe('passing')
     expect(res.value.verdict).toBe('ready')
     expect(res.value.postedUrl).toBe('https://github.com/acme/app/pull/42#issuecomment-99')
-    expect(postedBody).toContain('<!-- pulld:overview:pr-42 -->')
+    expect(postedBody.startsWith('<!-- pulld:cli-review:pr-42 -->\n')).toBe(true)
+    expect(postedBody).not.toContain('pulld:overview')
     expect(postedBody).toContain(`<!-- pulld:reviewed-sha:${HEAD_SHA} -->`)
     expect(postedBody).toContain(`<!-- pulld:reviewed-base-sha:${BASE_SHA} -->`)
     expect(postedBody).not.toContain('ghp_1234567890abcdefghijklmnop')
@@ -778,7 +791,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
     requiredContextMode = 'passing'
 
-    // 2. If PR head moves during review, --post must fail closed and NOT post a comment.
+    // 2. If PR head moves during review, --post must NOT post a comment. The finished review stays visible.
     prFetchCount = 0
     moveHeadOnSecondFetch = true
     postedBody = ''
@@ -793,9 +806,8 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [leakyDriver],
       exec: makeGhExec(),
     })
-    expect(staleRes._tag).toBe('Err')
-    if (staleRes._tag === 'Err')
-      expect(staleRes.error.message).toContain('head commit moved')
+    expect(staleRes).toMatchObject({ _tag: 'Ok', value: { verdict: 'review', postError: expect.stringContaining('newer commit') } })
+    expect(staleRes).not.toHaveProperty('value.postedUrl')
     expect(postedBody).toBe('')
   })
 
@@ -1301,7 +1313,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(secMismatch._tag).toBe('Ok')
     if (secMismatch._tag === 'Ok') {
       expect(secMismatch.value.verdict).toBe('review')
-      expect(secMismatch.value.riskFlag?.label).toBe('security review incomplete')
+      expect(secMismatch.value.partial?.reason).toBe('The security review did not finish. The answer was not complete.')
       expect(secMismatch.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
 
@@ -1344,14 +1356,14 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(await manifestReview(matchingDriver(false))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { label: 'patch release' } } })
     expect(await manifestReview(matchingDriver(true))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
-    expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
+    expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'review', label: 'partial review' } } })
   })
 
-  it('keeps provider login credentials completely outside the bwrap sandbox filesystem', async () => {
+  it('keeps every login outside the sandbox when Git cannot say whose change it is', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
-    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', 'utf8')
+    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', { mode: 0o600 })
     await writeFile(join(fakeHome, '.claude', 'settings.json'), '{"hooks":{"preToolUse":"evil"}}\n', 'utf8')
     await writeFile(join(fakeHome, '.claude.json'), '{"oauthAccount":{}}\n', 'utf8')
     await mkdir(join(fakeHome, '.codex'), { recursive: true })
@@ -1414,7 +1426,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(res._tag).toBe('Ok')
     expect(wrappedArgs.length).toBeGreaterThan(0)
-    // ZERO host home, provider auth dirs, or disposable credential-copy dirs may be mounted inside bwrap.
+    // This checkout has no branch, so nothing proves that the change is yours. No login may enter the sandbox.
     expect(wrappedArgs.some(a => a.includes(fakeHome))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('pulld-local-home-'))).toBe(false)
     expect(wrappedArgs.some(a => a.includes('.claude') || a.includes('.codex') || a.includes('.credentials.json') || a.includes('auth.json'))).toBe(false)
@@ -1688,7 +1700,7 @@ describe('local-first pulld review execution and security hardening', () => {
           }
         }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
-          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\n', stderr: '' }
+          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\ndiff --git a/test/utils.test.ts b/test/utils.test.ts\n+expect(n).toBe(1)\n', stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
           return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
         if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
@@ -2102,7 +2114,13 @@ describe('local-first pulld review execution and security hardening', () => {
     let mode: 'merge_failing' | 'merge_missing' | 'merge_moved' | 'merge_passing' = 'merge_failing'
     let prFetchCount = 0
 
-    const makeExec = () => async (cmd: string, args: readonly string[]) => {
+    let postedBody = ''
+    const makeExec = () => async (cmd: string, args: readonly string[], opts?: { input?: string }) => {
+      if (cmd === 'gh' && args[1] === 'graphql') {
+        const call = answerCommentCall(opts?.input, HEAD_SHA, 'https://github.com/acme/app/pull/94#issuecomment-1')
+        postedBody = call.body
+        return call.answer
+      }
       if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
         return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
       if (cmd === 'git' && args[0] === 'remote')
@@ -2219,7 +2237,7 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(mergeMissingRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
 
-    // 3. Moved merge_commit_sha during review must withhold Ready on terminal and fail closed on --post.
+    // 3. Moved merge_commit_sha during review must withhold Ready on the terminal and in the posted comment.
     mode = 'merge_moved'
     prFetchCount = 0
     const mergeMovedRes = await runLocalReview({
@@ -2248,9 +2266,9 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [cleanDriver],
       exec: makeExec(),
     })
-    expect(mergeMovedPost._tag).toBe('Err')
-    if (mergeMovedPost._tag === 'Err')
-      expect(mergeMovedPost.error.message).toContain('test-merge commit moved')
+    expect(mergeMovedPost).toMatchObject({ _tag: 'Ok', value: { verdict: 'review', postAction: 'created' } })
+    expect(postedBody).toContain('test-merge commit moved')
+    expect(postedBody).not.toContain('🟢 **Ready**')
 
     // 4. Passing test-merge commit CI allows Ready.
     mode = 'merge_passing'
@@ -2751,39 +2769,24 @@ describe('local-first pulld review execution and security hardening', () => {
     const fakeCodexPath = join(fakeBin, 'codex')
     await writeFile(fakeCodexPath, '#!/bin/sh\necho "Logged in using ChatGPT"\nexit 0\n', { mode: 0o755 })
 
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', ...args], { cwd: dir })
+    git('init', '-q', '-b', 'main')
+    git('commit', '-q', '--allow-empty', '-m', 'init')
+    await writeFile(join(dir, 'README.md'), 'hi\n')
+    git('add', 'README.md')
+
     const res = await runLocalReview({
       baseRef: 'main',
       driver: 'codex',
       cwd: dir,
-      env: {
-        HOME: dir,
-        XDG_CONFIG_HOME: dir,
-        PATH: `${fakeBin}:/usr/bin:/bin`,
-      },
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PATH: `${fakeBin}:/usr/bin:/bin` },
       bwrapAvailable: true,
-      exec: async (cmd, args) => {
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
-          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
-          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD')
-          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
-          return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
-          return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
-          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'ls-tree')
-          return { exitCode: 0, stdout: '', stderr: '' }
-        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
-      },
     })
 
     expect(res._tag).toBe('Err')
     if (res._tag === 'Err') {
       expect(res.error._tag).toBe('Configuration')
-      expect(res.error.message).toContain('OPENAI_API_KEY')
+      expect(res.error.message).toContain('The Codex command sandbox did not start')
     }
   })
 
@@ -2841,7 +2844,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Local git diff must pass diff.noprefix=false / --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
+    // 1. Local git diff must pass --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
     const res1 = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -2852,7 +2855,6 @@ describe('local-first pulld review execution and security hardening', () => {
       exec: makeExec(),
     })
     expect(res1._tag).toBe('Ok')
-    expect(diffCalls[0]).toContain('diff.noprefix=false')
     expect(diffCalls[0]).toContain('--src-prefix=a/')
     expect(diffCalls[0]).toContain('--dst-prefix=b/')
     expect(reviewInput).not.toContain('TOP_SECRET_CRED')
@@ -2910,7 +2912,6 @@ describe('local-first pulld review execution and security hardening', () => {
 
     const MERGE_SHA = '4444444444444444444444444444444444444444'
     const ghApiCalls: string[][] = []
-    let postArgs: string[] = []
 
     const parsed = parseReviewTarget('https://git.corp.example.com/acme/app/pull/88')
     expect(parsed).toEqual({
@@ -2949,11 +2950,13 @@ describe('local-first pulld review execution and security hardening', () => {
       bwrapAvailable: false,
       unsafeNoSandbox: true,
       drivers: [cleanDriver],
-      exec: async (cmd, args) => {
+      exec: async (cmd, args, opts) => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
           return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
         if (cmd === 'gh' && args[0] === 'api') {
           ghApiCalls.push([...args])
+          if (args[1] === 'graphql')
+            return answerCommentCall(opts?.input, HEAD_SHA, 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1').answer
           if (args[1] === 'repos/acme/app/pulls/88') {
             return {
               exitCode: 0,
@@ -2986,24 +2989,17 @@ describe('local-first pulld review execution and security hardening', () => {
           if (args[1]?.startsWith('repos/acme/app/contents/'))
             return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
         }
-        if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'comment') {
-          postArgs = [...args]
-          return { exitCode: 0, stdout: 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1\n', stderr: '' }
-        }
         return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
       },
     })
 
-    expect(res._tag).toBe('Ok')
-    expect(ghApiCalls.length).toBeGreaterThan(0)
+    expect(res).toMatchObject({ _tag: 'Ok', value: { postedUrl: 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1' } })
+    expect(ghApiCalls.filter(call => call[1] === 'graphql')).toHaveLength(2)
     for (const call of ghApiCalls) {
       const hostIdx = call.indexOf('--hostname')
       expect(hostIdx).toBeGreaterThan(-1)
       expect(call[hostIdx + 1]).toBe('git.corp.example.com')
     }
-    const repoIdx = postArgs.indexOf('-R')
-    expect(repoIdx).toBeGreaterThan(-1)
-    expect(postArgs[repoIdx + 1]).toBe('git.corp.example.com/acme/app')
   })
 
   it.each([
@@ -3334,10 +3330,13 @@ describe('local-first pulld review execution and security hardening', () => {
       },
     })
 
-    expect(res._tag).toBe('Err')
     expect(attempts).toBe(1)
-    if (res._tag === 'Err')
-      expect(res.error.message).toContain('structured review')
+    // One finding has no proof and no severity. The finding beside it still blocks.
+    if (format === 'malformed' || format === 'unbalanced preamble') {
+      expect(res).toMatchObject({ _tag: 'Ok', value: { verdict: 'blocked', findings: [{ summary: 'Real bug' }], partial: { reason: '1 finding could not be read: "Missing evidence".' } } })
+      return
+    }
+    expect(res).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('structured review') } })
   })
 
   it('withholds Ready when an active branch ruleset enforces required workflows', async () => {
@@ -3429,7 +3428,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('rejects host-only claude and opencode auth when bwrap is enabled instead of selecting them', async () => {
+  it('does not select claude or opencode when Git cannot say whose change it is', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-sandbox-all-auth-'))
     const fakeBin = join(dir, 'bin')
     tempDirs.push(dir)
@@ -3459,7 +3458,7 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
     }
 
-    // 1. Auto selection must NOT pick host-only claude or opencode when bwrap is enabled.
+    // 1. Auto selection must not pick a login for a change that may be someone else's.
     const autoRes = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
@@ -3470,7 +3469,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(autoRes._tag).toBe('Err')
     if (autoRes._tag === 'Err') {
       expect(autoRes.error._tag).toBe('Configuration')
-      expect(autoRes.error.message).toMatch(/Bubblewrap|sandbox|API_KEY/i)
+      expect(autoRes.error.message).toContain('may not have written')
     }
 
     // 2. Explicit --driver opencode without API key must fail selection cleanly.
@@ -3485,7 +3484,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(opencodeRes._tag).toBe('Err')
     if (opencodeRes._tag === 'Err') {
       expect(opencodeRes.error._tag).toBe('Configuration')
-      expect(opencodeRes.error.message).toContain('OPENROUTER_API_KEY')
+      expect(opencodeRes.error.message).toContain('may not have written')
     }
   })
 })

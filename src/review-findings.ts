@@ -1,3 +1,6 @@
+import type { ReviewFindingProposal } from './protocol.ts'
+import { markPartialReview, renameCopiedNotice } from './partial-review.ts'
+import { containsVerdict, droppedReviewFields } from './proposal-payload.ts'
 import { parseSafeOutputProposal } from './protocol.ts'
 import { redactSecrets } from './scrubber.ts'
 import { isPlainObject } from './types.ts'
@@ -5,7 +8,8 @@ import { isPlainObject } from './types.ts'
 const LIMITS = { summary: 200, proof: 2_000, fix: 1_000 } as const
 const KNOWN_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence', 'path', 'line', 'side', 'fix', 'suggestion', 'scope', 'quote'])
 const REQUIRED_FIELDS = new Set(['summary', 'proof', 'severity', 'confidence'])
-// A finding says the same without these. Any other unknown field can hold a verdict or a second problem.
+// A finding says the same without these. Any other unknown field can hold a verdict or a second problem,
+// so the finding stays, the reader sees the text of the field, and the review becomes partial.
 const POSITION_FIELDS = new Set(['endLine', 'end_line', 'column', 'endColumn', 'end_column', 'startColumn', 'start_column'])
 
 function isValid(finding: Record<string, unknown>): boolean {
@@ -30,6 +34,53 @@ function cutText(text: string, limit: number): string | undefined {
   return end > 0 ? `${safe.slice(0, end).trimEnd()}…` : undefined
 }
 
+/** A field as the reader of a partial review sees it, on one line. The cut never leaves half a secret. */
+export function fieldText(key: string, value: unknown): string {
+  const text = cutText((typeof value === 'string' ? value : JSON.stringify(value)).replace(/\s+/g, ' ').trim(), 160)
+  // The caller ends the sentence.
+  return `${cutText(key, 40) ?? 'a long name'}: ${text?.replace(/[.\s]+$/, '') ?? 'a long text'}`
+}
+
+function shortTitle(title: string): string {
+  const text = cutText(title.replace(/\s+/g, ' ').trim(), 120)
+  return text ? `"${text}"` : 'a long title'
+}
+
+/** Names a finding that we cannot read. Its raw text is better than only a count. */
+function rawTitle(raw: unknown): string {
+  const { summary, title } = isPlainObject(raw) ? raw : { summary: raw }
+  const name = [summary, title].find(value => typeof value === 'string' && value.trim())
+  // The spaces give a long text a place to cut.
+  return shortTitle(typeof name === 'string' ? name : JSON.stringify(raw).replaceAll(',"', ', "'))
+}
+
+const SEVERITIES = ['critical', 'high', 'medium', 'low']
+const ALARM_WORDS = /critical|severe|urgent|block|must|reject|request.?changes|do not merge|\bhigh\b|\bP[01]\b/i
+const MAX_NAMED = 10
+// A finding holds the reason, so all of it must fit in 2,000 characters.
+const REASON_LIMIT = 1_500
+
+interface Unread {
+  text: string
+  /** The lowest number comes first, so a long list never hides the text that can block. */
+  order: number
+}
+
+function unreadText(text: string, severity: unknown, raw: unknown): Unread {
+  const rank = SEVERITIES.indexOf(String(severity).toLowerCase())
+  return { text, order: (ALARM_WORDS.test(JSON.stringify(raw)) ? 0 : 10) + (rank < 0 ? SEVERITIES.length : rank) }
+}
+
+function nameFirst(unread: Unread[]): { texts: string[], more: number } {
+  const texts = unread.toSorted((a, b) => a.order - b.order).map(({ text }) => text)
+  return { texts: texts.slice(0, MAX_NAMED), more: Math.max(0, texts.length - MAX_NAMED) }
+}
+
+function titleList(unread: Unread[]): string {
+  const { texts, more } = nameFirst(unread)
+  return `${texts.join(', ')}${more > 0 ? ` and ${more} more` : ''}`
+}
+
 /** Reads the other names and spellings that agents use for the place of a finding. Line 0 means the whole file. */
 function readPlace(finding: Record<string, unknown>): void {
   if (finding.line === 0)
@@ -46,11 +97,12 @@ function readPlace(finding: Record<string, unknown>): void {
     finding.side = finding.side.trim().toUpperCase()
 }
 
-/** Returns the finding without its small faults, or undefined when only a person can say what it means. */
-function repairFinding(raw: unknown, lost: Set<string>): Record<string, unknown> | undefined {
+/** Returns the finding without its small faults and unknown fields, or undefined when only a person can say what it means. */
+function repairFinding(raw: unknown, lost: Set<string>, unread: Unread[]): Record<string, unknown> | undefined {
   if (!isPlainObject(raw))
     return undefined
   const finding = { ...raw }
+  const unknown: [string, unknown][] = []
   readPlace(finding)
   for (const [key, value] of Object.entries(finding)) {
     if (isEmpty(value) && !REQUIRED_FIELDS.has(key))
@@ -58,8 +110,10 @@ function repairFinding(raw: unknown, lost: Set<string>): Record<string, unknown>
     else if (POSITION_FIELDS.has(key) && typeof value === 'number')
       delete finding[key]
     else if (!KNOWN_FIELDS.has(key))
-      return undefined
+      unknown.push([key, value])
   }
+  for (const [key] of unknown)
+    delete finding[key]
 
   for (const [key, name] of [['summary', 'a long title'], ['proof', 'a long proof'], ['fix', 'a long fix']] as const) {
     const value = finding[key]
@@ -85,6 +139,10 @@ function repairFinding(raw: unknown, lost: Set<string>): Record<string, unknown>
     if (name)
       lost.add(name)
   }
+  if (unknown.length > 0) {
+    const text = `In ${shortTitle(String(finding.summary))}, this could not be read: ${unknown.map(([key, value]) => fieldText(key, value)).join(', ')}.`
+    unread.push(unreadText(text, finding.severity, unknown))
+  }
   return finding
 }
 
@@ -103,25 +161,86 @@ function separateTitles(findings: Record<string, unknown>[], raw: readonly unkno
   })
 }
 
+const MAX_FINDINGS = 100
+// The parser refuses a review when one of these is wrong.
+const REVIEW_FIELDS = new Set(['type', 'prNumber', 'event', 'body', 'comments', 'findings'])
+const EVENTS = ['APPROVE', 'COMMENT', 'REQUEST_CHANGES'] as const
+
+/** Leaves out the optional review fields that we cannot read, and returns their text. */
+function removeUnreadableFields(review: Record<string, unknown>): string[] {
+  return Object.entries(review).flatMap(([key, value]) => {
+    if (REVIEW_FIELDS.has(key) || isEmpty(value) || containsVerdict(value))
+      return []
+    const parsed = parseSafeOutputProposal({ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [], [key]: value })
+    if (parsed._tag === 'Ok' && !droppedReviewFields({ [key]: value }, parsed.value))
+      return []
+    delete review[key]
+    return [fieldText(key, value)]
+  })
+}
+
+/** The protocol allows 100 findings, and the partial notice is one of them. The least severe ones make room, and the reason names them. */
+export function leaveRoomForNotice<T extends { summary?: unknown, severity?: unknown }>(findings: readonly T[]): { shown: T[], reason?: string } {
+  const bySeverity = findings.toSorted((a, b) => SEVERITIES.indexOf(String(a.severity)) - SEVERITIES.indexOf(String(b.severity)))
+  const surplus = new Set(bySeverity.slice(MAX_FINDINGS - 1))
+  if (surplus.size === 0)
+    return { shown: [...findings] }
+  const titles = titleList([...surplus].map(finding => unreadText(shortTitle(String(finding.summary)), finding.severity, finding.severity)))
+  return {
+    shown: findings.filter(finding => !surplus.has(finding)),
+    reason: `${surplus.size === 1 ? '1 finding is' : `${surplus.size} findings are`} not shown, because the limit is ${MAX_FINDINGS - 1}: ${titles}.`,
+  }
+}
+
 /**
- * Removes small faults from the findings of a raw review, so that one of them does not cost the whole review.
- * The review body names every text that the reader does not see.
- * When a finding has any other fault, the review stays as it is, and the parser refuses it.
+ * Removes small faults from a raw review, so that one of them does not cost the whole review.
+ * - The review body names every text that the reader does not see.
+ * - With `allowPartial`, a finding or a field that we cannot read is left out and named, and the review is marked as partial.
+ * - Any other review stays as it is, and the parser refuses it.
  */
-export function repairReviewFindings(proposal: unknown): unknown {
+export function repairReview(proposal: unknown, allowPartial = false): unknown {
   if (!isPlainObject(proposal) || proposal.type !== 'post_review' || !Array.isArray(proposal.findings))
     return proposal
+  const review = { ...proposal }
   const lost = new Set<string>()
+  const unread: Unread[] = []
   const findings: Record<string, unknown>[] = []
+  const sources: unknown[] = []
+  const leftOut: Unread[] = []
   for (const raw of proposal.findings) {
-    const finding = repairFinding(raw, lost)
-    if (!finding)
-      return proposal
-    findings.push(finding)
+    const finding = repairFinding(raw, lost, unread)
+    if (finding) {
+      findings.push(finding)
+      sources.push(raw)
+    }
+    else {
+      leftOut.push(unreadText(rawTitle(raw), isPlainObject(raw) ? raw.severity : undefined, raw))
+    }
   }
-  separateTitles(findings, proposal.findings)
-  if (lost.size === 0 || (proposal.body !== undefined && typeof proposal.body !== 'string'))
-    return { ...proposal, findings }
-  const note = `Pulldemon could not show all of this review. It cut or left out ${[...lost].join(' and ')}.`
-  return { ...proposal, body: proposal.body?.trim() ? `${proposal.body.trim()} ${note}` : note, findings }
+  separateTitles(findings, sources)
+  if (allowPartial)
+    findings.forEach(finding => finding.summary = renameCopiedNotice(String(finding.summary)))
+  review.findings = findings
+  if (lost.size > 0 && (review.body === undefined || typeof review.body === 'string')) {
+    const note = `Pulldemon could not show all of this review. It cut or left out ${[...lost].join(' and ')}.`
+    // The comment cuts a long summary, so the note comes first.
+    review.body = review.body?.trim() ? `${note} ${review.body.trim()}` : note
+  }
+
+  const fields = allowPartial ? removeUnreadableFields(review) : []
+  if (leftOut.length + unread.length + fields.length === 0 && findings.length <= MAX_FINDINGS)
+    return review
+  const event = EVENTS.find(event => event === proposal.event)
+  if (!allowPartial || !event)
+    return proposal
+  const { shown, reason: notShown } = leaveRoomForNotice(findings)
+  const { texts, more } = nameFirst(unread)
+  const reasons = [
+    ...(leftOut.length > 0 ? [`${leftOut.length === 1 ? '1 finding' : `${leftOut.length} findings`} could not be read: ${titleList(leftOut)}.`] : []),
+    ...(notShown ? [notShown] : []),
+    ...(fields.length > 0 ? [`${fields.length === 1 ? 'A part' : 'Some parts'} of the review could not be read: ${fields.join(', ')}.`] : []),
+    ...texts,
+    ...(more > 0 ? [`${more} more ${more === 1 ? 'finding has' : 'findings have'} a field that could not be read.`] : []),
+  ]
+  return markPartialReview({ ...review, event, findings: shown as unknown as ReviewFindingProposal[] }, cutText(reasons.join('\n'), REASON_LIMIT)!)
 }

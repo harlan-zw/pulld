@@ -3,7 +3,7 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -102,6 +102,9 @@ describe('isPermittedHostPath', () => {
       '/etc',
       '/var',
       '/etc/passwd',
+      '/private/etc/ssh',
+      '/private/var/db/mds',
+      '/Users',
       '/proc/self/environ',
       homedir(),
       '~',
@@ -291,6 +294,26 @@ describe('createPathGuardHookScript', () => {
       await rm(tempDir, { recursive: true, force: true })
     }
   })
+
+  it('lets Claude read the change when the temporary folder is a link, as on every Mac', async () => {
+    const root = await mkdtemp(join(realpathSync(tmpdir()), 'pulld-guard-link-'))
+    await mkdir(join(root, 'real'))
+    await symlink(join(root, 'real'), join(root, 'link'))
+    const prepared = await prepareJobSandbox({ job: makeJob(), profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'none', baseTempDir: join(root, 'link') })
+    if (prepared._tag === 'Err')
+      throw new Error(prepared.error.message)
+    try {
+      const { workspaceDir, guardScriptPath } = prepared.value.paths
+      // Claude Code names each file by its real place.
+      const read = (path: string) => runGuardScript(guardScriptPath!, { tool_name: 'Read', tool_input: { file_path: path } })
+      expect(await read(join(await realpath(workspaceDir), 'code.ts'))).toMatchObject({ code: 0 })
+      expect(await read(join(root, 'real/other.ts'))).toMatchObject({ code: 2 })
+    }
+    finally {
+      await prepared.value.cleanup()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('buildBwrapCommand', () => {
@@ -403,6 +426,11 @@ describe('buildBwrapCommand', () => {
     finally {
       await rm(tempRoot, { recursive: true, force: true })
     }
+  })
+
+  it('drops relative PATH entries, which point into the reviewed change', () => {
+    const wrapped = buildBwrapCommand({ workspaceDir: '/tmp/ws', agentConfigDir: '/tmp/cfg', trustTier: 'untrusted' }, 'sh', [], { PATH: 'node_modules/.bin:/usr/bin::./bin:/bin' })
+    expect(wrapped.env.PATH).toBe('/usr/bin:/bin')
   })
 
   it('binds PULLD_TOOL_SOCKET read-write and resolves symlinked pulld targets in PATH inside bwrap', async () => {
@@ -691,7 +719,38 @@ describe('inspectTarArchiveSafety', () => {
   })
 })
 
+it('starts the sandbox program from an absolute folder', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'pulld-probe-'))
+  try {
+    await mkdir(join(folder, 'bin'))
+    await writeFile(join(folder, 'bin/bwrap'), `#!/bin/sh\ntouch ${join(folder, 'started')}\n`, { mode: 0o755 })
+    const sandbox = JSON.stringify(new URL('../src/sandbox.ts', import.meta.url).href)
+    await execFileAsync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `const { detectSandboxBackend } = await import(${sandbox}); detectSandboxBackend({ platform: 'linux' })`], {
+      cwd: folder,
+      env: { ...process.env, PATH: `./bin:${process.env.PATH}` },
+    })
+    expect(existsSync(join(folder, 'started'))).toBe(false)
+  }
+  finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
 describe('prepareJobSandbox', () => {
+  it.each([
+    ['an agent that has a shell', { sandboxBackend: 'bwrap', trustTier: 'trusted' }],
+    ['a Mac sandbox', { sandboxBackend: 'seatbelt', trustTier: 'untrusted' }],
+    ['no sandbox', { sandboxBackend: 'none', trustTier: 'untrusted' }],
+  ] as const)('refuses a login file for %s', async (_name, { sandboxBackend, trustTier }) => {
+    const prepared = await prepareJobSandbox({
+      job: makeJob({ trustTier }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend,
+      loginFile: '/home/ana/.claude/.credentials.json',
+    })
+    expect(prepared).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('login') } })
+  })
+
   it('prepares a job when the running Node.js file is gone, and names no home folder', async () => {
     const execPath = process.execPath
     process.execPath = join(homedir(), 'removed-node')
@@ -793,7 +852,7 @@ describe('prepareJobSandbox', () => {
 
       // Trusted job receives permitted rules & skills (skipping forbidden ones) and allowlisted MCPs
       const trustedResult = await prepareJobSandbox({
-        job: makeJob({ trustTier: 'trusted' }),
+        job: makeJob({ trustTier: 'trusted', trigger: 'repair' }),
         profile,
         bwrapAvailable: false,
       })
@@ -1006,10 +1065,10 @@ describe('prepareJobSandbox', () => {
       homeDir: hostHome,
     })
     expect(profile).toContain('(version 1)')
-    // Must restrict signals to same-sandbox/self so jobs cannot signal the daemon or sibling jobs
-    expect(profile).toContain('(deny signal)')
+    // Closed unless named, so a new macOS service starts closed. Jobs cannot signal the daemon or sibling jobs.
+    expect(profile).toContain('(deny default)')
+    expect(profile).not.toContain('(allow default)')
     expect(profile).toContain('(allow signal (target same-sandbox))')
-    expect(profile).toContain('(allow signal (target self))')
     // Must deny ALL file reads globally first before selectively allowing only scoped paths
     const globalDenyReadIdx = profile.indexOf('(deny file-read*)')
     const allowReadIdx = profile.indexOf('(allow file-read*')
@@ -1100,8 +1159,8 @@ describe('prepareJobSandbox', () => {
     }
 
     const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' }, jobTmpDir)
-    expect(seatbeltCmd.command).toBe('sandbox-exec')
-    expect(seatbeltCmd.args).toEqual(['-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
+    expect(seatbeltCmd.command).toBe('/usr/bin/sandbox-exec')
+    expect(seatbeltCmd.args).toEqual(['-D', 'PROGRAM=/usr/bin/true', '-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
     expect(seatbeltCmd.env.TMPDIR).toBe(jobTmpDir)
 
     const hostSocketFile = join(await mkdtemp(join(tmpdir(), 'pulld-docker-sock-')), 'tool-broker.sock')
@@ -1266,7 +1325,7 @@ describe('prepareJobSandbox', () => {
 
     expect(detectSandboxBackend({
       platform: 'darwin',
-      probeExec: cmd => cmd === 'sandbox-exec',
+      probeExec: cmd => cmd === '/usr/bin/sandbox-exec',
     })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
 
     const failedClosed = detectSandboxBackend({
@@ -1296,7 +1355,7 @@ describe('prepareJobSandbox', () => {
 
     expect(detectSandboxBackend({
       platform: 'darwin',
-      probeExec: cmd => cmd === 'sandbox-exec',
+      probeExec: cmd => cmd === '/usr/bin/sandbox-exec',
       outerSandbox: true,
     })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
 
@@ -1333,9 +1392,19 @@ describe('prepareJobSandbox', () => {
     })._tag).toBe('Err')
   })
 
+  it('lets a Mac sandbox read the tool folders of the settings that the daemon got', async () => {
+    const tools = await mkdtemp(join(tmpdir(), 'pulld-tools-'))
+    const sandbox = await prepareJobSandbox({ job: makeJob(), profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', hostEnv: { HOME: tools, PNPM_HOME: tools, PATH: tools } })
+    if (sandbox._tag === 'Err')
+      throw new Error(sandbox.error.message)
+    expect(await readFile(join(sandbox.value.paths.agentConfigDir, 'seatbelt.sb'), 'utf8')).toContain(tools)
+    await sandbox.value.cleanup()
+    await rm(tools, { recursive: true, force: true })
+  })
+
   it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {
     const sb = await prepareJobSandbox({
-      job: makeJob({ id: 'job-seatbelt-retry', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      job: makeJob({ id: 'job-seatbelt-retry' }),
       profile: DEFAULT_DAEMON_PROFILE,
       sandboxBackend: 'seatbelt',
     })
@@ -1507,8 +1576,10 @@ describe('prepareJobSandbox', () => {
       if (result._tag === 'Err')
         throw new Error(result.error.message)
       const { workspaceDir } = result.value
+      // A Mac's disk ignores case, so `Agents.md` would find the base's own `AGENTS.md`. Compare exact names.
+      const names = await readdir(workspaceDir, { recursive: true })
       for (const path of hostile.filter(path => path !== 'AGENTS.md'))
-        expect(existsSync(join(workspaceDir, path)), path).toBe(false)
+        expect(names, path).not.toContain(path)
       expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('BASE [style](docs/style.md)\n')
       expect(existsSync(join(workspaceDir, 'packages/a/index.ts'))).toBe(true)
       expect(existsSync(join(workspaceDir, 'docs/agent-guide.md'))).toBe(true)
