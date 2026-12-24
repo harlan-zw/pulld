@@ -31,23 +31,6 @@ export async function canPush(login: string, repository: { repoPath: string, git
 }
 
 /**
- * An App says what its owner lets it say. So its text counts like the text of its owner, and GitHub names that owner.
- * This keeps out Apps of companies that copy text by strangers, such as release notes, also when they can push.
- */
-async function belongsToInsider(app: string, repository: { owner: string, repoPath: string, github: Pick<GitHubRestHelper, 'request'> }): Promise<Result<boolean>> {
-  const read = await repository.github.request('read', `/apps/${encodeURIComponent(app)}`)
-  // GitHub shows a private App only to its owner.
-  if (read._tag === 'Err')
-    return read.error.status === 404 ? ok(false) : read
-  const owner = githubObject(githubObject(read.value.data)?.owner)
-  if (typeof owner?.login !== 'string')
-    return ok(false)
-  if (owner.login.toLowerCase() === repository.owner.toLowerCase())
-    return ok(true)
-  return owner.type === 'User' ? canPush(owner.login, repository) : ok(false)
-}
-
-/**
  * True when GitHub says that the author of this issue or pull request belongs to the repository.
  * Pass the object that GitHub sent. Nothing that the author wrote counts.
  */
@@ -59,10 +42,7 @@ export async function isInsideAuthor(item: Record<string, unknown>, repository: 
 }): Promise<Result<boolean>> {
   const user = githubObject(item.user)
   const login = typeof user?.login === 'string' ? user.login.trim() : ''
-  const app = /^([\w-]+)\[bot\]$/.exec(login)?.[1]
-  if (user?.type === 'Bot' && app && repository.github)
-    return belongsToInsider(app, { ...repository, github: repository.github })
-  if (!login || user?.type === 'Bot' || login.endsWith('[bot]'))
+  if (!login || user?.type === 'Bot' || /\[bot\]$/i.test(login))
     return ok(false)
   if (login.toLowerCase() === repository.owner.toLowerCase() || isTrustedMaintainerAuthor(item))
     return ok(true)
@@ -74,4 +54,29 @@ export async function isInsideAuthor(item: Record<string, unknown>, repository: 
 export async function isKnownInsideAuthor(...args: Parameters<typeof isInsideAuthor>): Promise<boolean> {
   const inside = await isInsideAuthor(...args)
   return inside._tag === 'Ok' && inside.value
+}
+
+/**
+ * True when GitHub says that this author is an App of the owner, or of a person who can push. Use it only to let a
+ * review read the title and description of a pull request. An App can copy words by strangers, so for everything that
+ * starts a job, or gives it more rights, `isInsideAuthor` keeps every App outside.
+ */
+export async function isOwnApp(author: unknown, repository: { owner: string, repoPath: string, github?: Pick<GitHubRestHelper, 'request'> | undefined }): Promise<boolean> {
+  const { owner, repoPath, github } = repository
+  const user = githubObject(author)
+  const app = typeof user?.login === 'string' ? /^([\w-]+)\[bot\]$/.exec(user.login)?.[1] : undefined
+  if (user?.type !== 'Bot' || !app || !github)
+    return false
+  // GitHub shows a private App only to its owner, so that one stays outside.
+  const read = await github.request('read', `/apps/${encodeURIComponent(app)}`)
+  const appOwner = read._tag === 'Ok' ? githubObject(githubObject(read.value.data)?.owner) : undefined
+  if (typeof appOwner?.login !== 'string')
+    return false
+  if (appOwner.login.toLowerCase() === owner.toLowerCase())
+    return true
+  // The App of a company copies text by strangers, such as release notes, also when it can push.
+  if (appOwner.type !== 'User')
+    return false
+  const pushes = await canPush(appOwner.login, { repoPath, github })
+  return pushes._tag === 'Ok' && pushes.value
 }

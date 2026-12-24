@@ -126,7 +126,7 @@ import { detectCheckedControls } from './interactive-controls.ts'
 import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { machineEnv, withMachinePrograms } from './machine-program.ts'
-import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
+import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor, isOwnApp } from './outside-authors.ts'
 import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
@@ -1895,6 +1895,19 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
   }
 
+  const leaveOutText = (): void => {
+    const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson ?? {}
+    effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
+    // A deleted account has no login.
+    const login = String(githubObject(payloadPr?.user)?.login ?? '').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    leftOutNote = `The title and description were left out, because ${login ? `${login} is not in \`outsideAuthors\`` : 'the author is outside the repository'}`
+    textLeftOut = `Title and description left out · ${login ? `${login} is not in outsideAuthors` : 'the author is outside the repository'}`
+    log(`[pulld] system: ${textLeftOut}.`)
+    if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
+      log(`[pulld] system: Warning: outsideAuthors lists this account without [bot]. Write ${login}.`)
+  }
+  // An own App can copy words by strangers. A review reads its text, and a job that can write never does.
+  let isTextByOwnApp = false
   if (
     payloadPr && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target')
     && (effectiveContextJson?.prTitle !== undefined || effectiveContextJson?.prBody !== undefined)
@@ -1903,15 +1916,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // A label from a maintainer asks for this pull request, so its text comes with it.
     && !(eventAction === 'labeled' && await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper))
   ) {
-    const { prTitle: _title, prBody: _body, ...context } = effectiveContextJson
-    effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
-    // A deleted account has no login.
-    const login = String(githubObject(payloadPr.user)?.login ?? '').replace(/[^\w[\]-]/g, '').slice(0, 64)
-    leftOutNote = `The title and description were left out, because ${login ? `${login} is not in \`outsideAuthors\`` : 'the author is outside the repository'}`
-    textLeftOut = `Title and description left out · ${login ? `${login} is not in outsideAuthors` : 'the author is outside the repository'}`
-    log(`[pulld] system: ${textLeftOut}.`)
-    if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
-      log(`[pulld] system: Warning: outsideAuthors lists this account without [bot]. Write ${login}.`)
+    isTextByOwnApp = await isOwnApp(payloadPr.user, authorSource)
+    if (!isTextByOwnApp)
+      leaveOutText()
   }
 
   const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
@@ -2276,6 +2283,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   // Keep PR reviews strictly read-only even when the workflow allowlist includes propose_patch for Repair handoff.
   if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
     allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
+  if (isTextByOwnApp && (trigger !== 'pr_review' || !allowedOutputs.includes('post_review')))
+    leaveOutText()
   let effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
@@ -5989,8 +5998,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(verifyForAutoRepair ? { verifyCommand: verifyForAutoRepair } : {}),
       })
       const repairContextJson: JsonObject = {
-        ...(typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
-        ...(typeof effectiveContextJson?.prBody === 'string' ? { prBody: effectiveContextJson.prBody } : {}),
+        ...(!isTextByOwnApp && typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
+        ...(!isTextByOwnApp && typeof effectiveContextJson?.prBody === 'string' ? { prBody: effectiveContextJson.prBody } : {}),
         ...(typeof effectiveContextJson?.diffStat === 'string' ? { diffStat: effectiveContextJson.diffStat } : {}),
         ...(typeof effectiveContextJson?.diff === 'string' ? { diff: effectiveContextJson.diff } : {}),
         autoRepair: {
