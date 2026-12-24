@@ -1,0 +1,5 @@
+preset: balanced
+optionalChecks:
+  - preview
+gate:
+  skipProseOnly: true
