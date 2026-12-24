@@ -53,6 +53,9 @@ export default defineNuxtConfig({
 
   ui: { prose: false, content: false },
 
+  // GitHub's parser imports a JSON file without saying so, which Node does not accept.
+  build: { transpile: ['@actions/workflow-parser', '@actions/expressions'] },
+
   // Every icon ships with the site. The browser never asks another server for one.
   icon: { fallbackToApi: false, clientBundle: { scan: true } },
 

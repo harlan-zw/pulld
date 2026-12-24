@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import type { Correction } from '~/workflow-checker/check'
 import { useClipboard } from '@vueuse/core'
-import PlainText from './_PlainText.vue'
 
 const { correction, original } = defineProps<{ correction: Correction, original: string }>()
 

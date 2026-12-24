@@ -1,27 +1,32 @@
 <script setup lang="ts">
-import type { MomentAnswer } from '~/workflow-checker/moments'
-import type { SetupAnswer } from '~/workflow-checker/setup'
-import { checkWorkflow } from '~/workflow-checker/check'
+import type { Answer, QuestionId, Report } from '~/workflow-checker/check'
 import { EXAMPLE } from '~/workflow-checker/example'
-import { CHECKED_ON, SOURCES } from '~/workflow-checker/sources'
+import { ACTION_VERSION, NOT_CHECKED, READ_ON, SOURCES } from '~/workflow-checker/facts'
 import AnswerRow from './_AnswerRow.vue'
 import CorrectedFile from './_CorrectedFile.vue'
-import PlainText from './_PlainText.vue'
 
 useSeoMeta({
   title: 'Claude Code review workflow checker for GitHub Actions',
-  description: 'Paste the GitHub Actions file that runs Claude. See if it reviews once or on every push, what happens with forks and drafts, and who pays. Get a corrected file.',
+  description: 'Paste the GitHub Actions file that runs Claude. See if it runs when a pull request opens, on each push and on drafts, and if its review shows up.',
 })
 defineOgImage('Page', { title: 'What does your Claude workflow do?' })
 
 const text = ref(EXAMPLE)
 const settled = refDebounced(text, 200)
-const report = computed(() => checkWorkflow(settled.value))
-/** Problems that need a decision, so the corrected file still has them. */
-const unsolved = computed(() => {
-  const corrected = report.value.status === 'checked' && report.value.correction ? checkWorkflow(report.value.correction.text) : undefined
-  return corrected?.status === 'checked' ? corrected.setup.filter(({ level }) => level === 'broken').map(({ topic }) => topic.toLowerCase()).join(', ') : ''
+// GitHub's parser is large. A link to this page then costs other pages nothing.
+const { checkWorkflow } = await import('~/workflow-checker/check')
+const report = shallowRef<Report | { status: 'failed' }>(await checkWorkflow(EXAMPLE))
+
+watch(settled, async (file) => {
+  const next = await checkWorkflow(file).catch((error: unknown) => {
+    console.error(error)
+    return { status: 'failed' as const }
+  })
+  // A newer paste can be ready first.
+  if (file === settled.value)
+    report.value = next
 })
+
 const isExample = computed(() => settled.value === EXAMPLE)
 const input = useTemplateRef('input')
 
@@ -36,29 +41,26 @@ function startOver() {
   input.value?.focus()
 }
 
-function momentMark({ outcome, isGap }: MomentAnswer) {
-  if (isGap)
-    return 'change'
-  return outcome === 'runs' ? 'yes' : outcome === 'maybe' ? 'unknown' : 'no'
+const QUESTIONS: Record<QuestionId, string> = {
+  opened: 'Does Claude run when a pull request opens?',
+  pushed: 'Does it run again on a push?',
+  draft: 'Does it run on a draft?',
+  posted: 'Does the review show up on the pull request?',
 }
 
-function setupMark({ level }: SetupAnswer) {
-  return level === 'good' ? 'yes' : level
+function markOf({ id, truth }: Answer) {
+  return id === 'posted' && truth === 'no' ? 'problem' : truth
 }
 
-const PROBLEMS = {
-  'commented-out': 'Every line in this file is a comment, so it does nothing.',
-  'not-a-workflow': 'This does not look like a GitHub Actions workflow. We need the whole file, with `on:` and `jobs:`.',
-  'no-claude': 'We found no step that runs Claude in this file. If a script or a local action starts Claude, we cannot see it.',
+function listOf(names: string[]): string {
+  return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
 }
 
 const MISTAKES = [
-  { title: 'The review never shows up', text: 'Anthropic’s review plugin posts only when its prompt has `--comment`. Without it, the run turns green and the review stays in the log.' },
+  { title: 'The review never shows up', text: 'Anthropic’s review plugin posts only when its prompt has `--comment`. Without it, the run turns green, the review stays in the log, and each push pays for a full review.' },
   { title: 'Clean reviews show up, findings do not', text: 'The action turns on comments on lines only when `claude_args` names that tool.' },
   { title: 'Claude cannot log in to GitHub', text: 'The job needs `id-token: write`, unless you give Claude another GitHub token.' },
   { title: 'A draft never gets its review', text: 'The file skips drafts, but `ready_for_review` is not in its list of types.' },
-  { title: 'One updated comment does not work', text: '`use_sticky_comment` needs `track_progress: true`. Without it, the action ignores the setting.' },
-  { title: 'Old settings do nothing', text: '`direct_prompt`, `model` and `max_turns` were settings of the beta. Version 1 ignores them.' },
 ]
 </script>
 
@@ -113,18 +115,43 @@ const MISTAKES = [
           <p v-if="report.status === 'empty'" class="text-lg text-ink-muted">
             Paste a file to see the answer.
           </p>
-          <p v-else-if="report.status === 'invalid'" class="text-xl font-extrabold tracking-tight">
-            This file has a mistake{{ report.line ? ` on line ${report.line}` : '' }}, so GitHub does not run it. <PlainText :text="report.message" />
-          </p>
-          <p v-else-if="report.status === 'elsewhere'" class="text-xl font-extrabold tracking-tight">
-            This file calls <PlainText :text="`\`${report.file}\``" />. Paste that file to see what Claude does.
-          </p>
-          <p v-else-if="report.status !== 'checked'" class="text-xl font-extrabold tracking-tight">
-            <PlainText :text="PROBLEMS[report.status]" />
-          </p>
-          <h2 v-else class="pulld-section-h2 text-[1.75rem]! sm:text-[2.1rem]!">
-            <PlainText :text="report.summary" />
-          </h2>
+          <template v-else>
+            <h2 class="pulld-section-h2 text-[1.75rem]! sm:text-[2.1rem]!">
+              <template v-if="report.status === 'checked'">
+                {{ report.summary }}
+              </template>
+              <template v-else-if="report.status === 'refused'">
+                GitHub’s rules do not accept {{ report.line ? `line ${report.line}` : 'this file' }}.
+              </template>
+              <template v-else-if="report.status === 'idle'">
+                No new or changed pull request starts this file.
+              </template>
+              <template v-else-if="report.status === 'no-claude'">
+                We do not find Claude’s action here.
+              </template>
+              <template v-else>
+                We could not read this file.
+              </template>
+            </h2>
+            <div v-if="report.status !== 'checked'" class="mt-3 space-y-3 text-lg leading-normal text-ink/85">
+              <template v-if="report.status === 'refused'">
+                <p>GitHub’s parser says: “{{ report.message }}”.</p>
+                <p>Correct that first. We use the <a :href="SOURCES.parser.href" class="font-semibold underline decoration-ink/30 underline-offset-4 hover:text-vermilion-aa">parser that GitHub publishes</a>, version 0.3.62. A new setting can be missing from it.</p>
+              </template>
+              <p v-else-if="report.status === 'idle'">
+                It listens to <PlainText :text="listOf(report.events)" />.
+              </p>
+              <template v-else-if="report.status === 'no-claude'">
+                <p>We read only <PlainText text="`anthropics/claude-code-action`" />, and not scripts, local actions or copies of it.</p>
+                <p v-if="report.files.length > 0">
+                  Claude can be in a file that this one calls: <PlainText :text="listOf(report.files.map(name => `\`${name}\``))" />. Paste that file instead.
+                </p>
+              </template>
+              <p v-else>
+                That is our mistake, not yours. <a href="https://github.com/harlan-zw/pulld/issues" class="font-semibold underline decoration-ink/30 underline-offset-4 hover:text-vermilion-aa">Tell us</a>, but leave out anything secret.
+              </p>
+            </div>
+          </template>
         </div>
 
         <template v-if="report.status === 'checked'">
@@ -133,41 +160,18 @@ const MISTAKES = [
             <UIcon name="i-lucide-arrow-down" class="size-4" aria-hidden="true" />
           </a>
 
-          <section v-if="report.moments" class="mt-6" aria-labelledby="moments">
-            <h3 id="moments" class="border-b-2 border-ink pb-2 text-lg font-extrabold tracking-tight">
-              What happens
+          <section class="mt-6" aria-labelledby="answers">
+            <h3 id="answers" class="border-b-2 border-ink pb-2 text-lg font-extrabold tracking-tight">
+              When your team works on a branch of your repo
             </h3>
             <dl>
               <AnswerRow
-                v-for="moment in report.moments"
-                :key="moment.id"
-                :topic="moment.question"
-                :text="moment.text"
-                :source="moment.source"
-                :mark="momentMark(moment)"
-              />
-              <AnswerRow
-                v-if="report.followUp"
-                topic="Does Claude check that a problem is fixed?"
-                :text="report.followUp.text"
-                :source="report.followUp.source"
-                :mark="report.followUp.isGap ? 'change' : 'unknown'"
-              />
-            </dl>
-          </section>
-
-          <section class="mt-9" aria-labelledby="setup">
-            <h3 id="setup" class="border-b-2 border-ink pb-2 text-lg font-extrabold tracking-tight">
-              How it is set up
-            </h3>
-            <dl>
-              <AnswerRow
-                v-for="answer in report.setup"
+                v-for="answer in report.answers"
                 :key="answer.id"
-                :topic="answer.topic"
+                :topic="QUESTIONS[answer.id]"
                 :text="answer.text"
                 :source="answer.source"
-                :mark="setupMark(answer)"
+                :mark="markOf(answer)"
               />
             </dl>
           </section>
@@ -177,14 +181,28 @@ const MISTAKES = [
               Corrected file
             </h3>
             <CorrectedFile :correction="report.correction" :original="settled" />
-            <p v-if="unsolved" class="mt-4 leading-normal font-bold">
-              Still yours to fix: {{ unsolved }}.
-            </p>
-            <p v-else class="mt-4 leading-normal text-ink-muted">
-              We change only what the file gets wrong. When Claude runs, and what it looks for, stays your choice.
-            </p>
           </section>
         </template>
+
+        <section v-if="report.status === 'checked' || report.status === 'idle'" class="mt-9" aria-labelledby="not-checked">
+          <h3 id="not-checked" class="border-b-2 border-ink pb-2 text-lg font-extrabold tracking-tight">
+            Not checked in your file
+          </h3>
+          <dl>
+            <div v-for="fact in NOT_CHECKED" :key="fact.topic" class="border-b border-ink/15 py-3">
+              <dt class="font-bold">
+                {{ fact.topic }}
+              </dt>
+              <dd class="mt-0.5 leading-normal text-ink/85">
+                <PlainText :text="fact.text" />
+                <a :href="SOURCES[fact.source].href" class="ml-1.5 text-sm font-semibold text-ink-muted underline decoration-ink/30 underline-offset-4 hover:text-ink">{{ SOURCES[fact.source].title }}</a>
+              </dd>
+            </div>
+          </dl>
+          <p class="mt-3 text-sm leading-normal text-ink-muted">
+            We read version {{ ACTION_VERSION.slice(1) }} of Claude’s action on {{ READ_ON }}. It changes often.
+          </p>
+        </section>
       </div>
     </div>
 
@@ -211,9 +229,9 @@ const MISTAKES = [
           <UIcon name="i-lucide-chevron-down" class="size-5 shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
         </summary>
         <ul class="list-disc space-y-2 pb-6 pl-5 leading-normal text-ink/85 marker:text-ink-muted">
-          <li>Whether your secrets exist, and whether they still work.</li>
+          <li>Whether your secrets exist, and whether your logins still work. We count on both.</li>
+          <li>Whether your runner starts, and whether the steps and jobs before Claude succeed. We count on that too.</li>
           <li>Repository settings, such as who may run workflows.</li>
-          <li>Prompts, scripts and rules in other files.</li>
           <li>How good the reviews are. Claude follows a prompt, and it can still act differently.</li>
         </ul>
       </details>
@@ -223,13 +241,16 @@ const MISTAKES = [
           <UIcon name="i-lucide-chevron-down" class="size-5 shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
         </summary>
         <p class="leading-normal text-ink/85">
-          We read these pages on {{ CHECKED_ON }}. Then we ran the checker on 352 public workflow files and compared it with the code that GitHub publishes for <a href="https://github.com/actions/languageservices" class="font-semibold underline decoration-ink/30 underline-offset-4 hover:text-vermilion-aa">reading workflow files</a>. When a file leaves something open, the answer is “Perhaps”, with the reason.
+          We read these pages on {{ READ_ON }}: version {{ ACTION_VERSION.slice(1) }} of Claude’s action, the review plugin, and GitHub’s docs. GitHub’s own parser reads your file. An answer is “Yes” or “No” only when we know every part that it depends on. Otherwise it is “Perhaps”, and it names the part.
         </p>
-        <ul class="columns-1 gap-8 pt-3 pb-6 sm:columns-2">
+        <ul class="columns-1 gap-8 py-3 sm:columns-2">
           <li v-for="source in SOURCES" :key="source.href">
             <a :href="source.href" class="inline-flex min-h-9 items-center font-semibold underline decoration-ink/30 underline-offset-4 hover:text-vermilion-aa">{{ source.title }}</a>
           </li>
         </ul>
+        <p class="pb-6 leading-normal text-ink/85">
+          The parser is open source. <a href="/third-party-notices.txt" class="font-semibold underline decoration-ink/30 underline-offset-4 hover:text-vermilion-aa">Read its licences</a>.
+        </p>
       </details>
     </div>
 
