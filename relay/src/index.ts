@@ -3244,9 +3244,10 @@ export class BridgeRelay extends DurableObject<Env> {
     let state = (current?.state ?? 'queued') as JobState
 
     const dispatchableDaemons = this.listAuthenticatedDaemons().filter(daemon => !daemon.attachment.draining)
-    const connectedWorkers = dispatchableDaemons.filter(daemon =>
-      daemonMatchesSpecRouting(daemon.attachment, spec),
-    ).length
+    const matchingDaemons = dispatchableDaemons.filter(daemon => daemonMatchesSpecRouting(daemon.attachment, spec))
+    const connectedWorkers = matchingDaemons.length
+    const jobLane = resolveJobLane(spec)
+    const pausedWorkers = matchingDaemons.filter(daemon => daemon.attachment.pausedLanes?.includes(jobLane)).length
     const incompatibleWorkers = connectedWorkers === 0
       ? dispatchableDaemons.filter(daemon =>
         daemonHasAnyReadyDriver(daemon.attachment.drivers),
@@ -3289,6 +3290,7 @@ export class BridgeRelay extends DurableObject<Env> {
       jobId: spec.id,
       state,
       connectedWorkers,
+      ...(pausedWorkers > 0 ? { pausedWorkers } : {}),
       ...(incompatibleWorkers > 0 ? { incompatibleWorkers } : {}),
       ...(fallbackUsed ? { fallback: true } : {}),
       trustTier: spec.trustTier,

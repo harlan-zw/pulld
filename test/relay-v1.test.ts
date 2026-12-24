@@ -562,6 +562,25 @@ describe('cloudflare DO Relay v1', () => {
     expect(current.pauseReason).toBeUndefined()
   })
 
+  it('counts the matching daemons that paused the lane of a queued job', async () => {
+    const h = await createRelayHarness()
+    const paused = await h.connectDaemon({ daemonId: 'daemon-paused', pausedLanes: ['review'] })
+    const register = async (id: string) => {
+      const res = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({ id })),
+      })
+      expect(res.status).toBe(201)
+      return await res.json() as { state: string, connectedWorkers: number, pausedWorkers?: number }
+    }
+
+    expect(await register('job_paused_01')).toMatchObject({ state: 'queued', connectedWorkers: 1, pausedWorkers: 1 })
+
+    await paused.send({ _tag: 'DaemonLanes', pausedLanes: ['patch'] })
+    expect((await register('job_paused_02')).pausedWorkers).toBeUndefined()
+  })
+
   it('reports connectedWorkers === 0 for auto jobs when connected daemons have no ready drivers', async () => {
     const h = await createRelayHarness()
     await h.connectDaemon({
