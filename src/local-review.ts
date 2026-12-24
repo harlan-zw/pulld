@@ -2241,6 +2241,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
+    onProgress: options.onProgress,
   })
   if (selection._tag === 'Err')
     return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
@@ -2436,15 +2437,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const provider = PROVIDER_LABELS[selectedDriver.id]
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
-    const renewLogin = async (): Promise<void> => {
-      const slow = setTimeout(() => options.onProgress?.('Renewing your Claude login. This can take up to a minute.'), 2000)
-      await renewClaudeLogin({ env, signal: effectiveSignal })
-      clearTimeout(slow)
-    }
+    const renewLogin = (): Promise<void> => renewClaudeLogin({ env, signal: effectiveSignal, onProgress: options.onProgress })
+    // The question for the login renewed it just before the first turn.
+    let isRenewed = round === 1
     const attempt = async (): Promise<Result<ReviewTurn>> => {
       // A stop during a renewal would sign the person out, so do it before the review and not inside it.
-      if (renewsLogin)
+      if (renewsLogin && !isRenewed)
         await renewLogin()
+      isRenewed = false
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
