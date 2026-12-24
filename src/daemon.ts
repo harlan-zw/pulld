@@ -2061,9 +2061,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, agentTrustTier)
       const buildJobSystemPrompt = async ({ paths, sandboxBackend }: PreparedSandbox): Promise<string> => {
         const displayRoot = sandboxBackend === 'docker' ? DOCKER_GUEST_AGENT_CONFIG_DIR : undefined
-        const operatorRules = job.trustTier === 'trusted'
-          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(paths.agentConfigDir, displayRoot))
-          : ''
+        const operator = job.trustTier === 'trusted'
+          ? await loadOperatorSandboxContext(paths.agentConfigDir, displayRoot)
+          : { rules: [], skills: [] }
+        // A review that writes no description has no use for general skills, and reading one costs time and money.
+        const usesSkills = job.trigger !== 'pr_review'
+          || effectiveProfile.lanes?.review?.skills !== undefined
+          || clampedOutputs.some(output => output === 'update_pr' || output === 'propose_patch')
+        const operatorRules = formatOperatorContextPrompt(usesSkills ? operator : { ...operator, skills: [] })
         // A driver escapes the user prompt only, and an agent program can read an @ here as a file name too.
         const rules = await readBaseRules(job, paths.workspaceDir)
         // A program with write access reads the files of the project by itself, so nobody knows them.

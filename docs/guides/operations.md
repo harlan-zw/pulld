@@ -273,6 +273,9 @@ lanes:
     skills: []
 ```
 
+A review reads the top-level `skills` only when it can also write the title or description of the pull request.
+To give every review a skill, list it in `lanes.review.skills`.
+
 Default lane budgets by `pulld init --mode`:
 
 | Mode | `lanes.review` | `lanes.patch` |

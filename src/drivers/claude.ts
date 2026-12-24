@@ -283,8 +283,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ? 'WebFetch,WebSearch'
       : 'Bash,Edit,Write,WebFetch,WebSearch'
 
+    // Claude reads only the project folder without this. The folder holds nothing but the skills of the operator.
+    const skillsDir = join(ctx.sandbox.agentConfigDir, 'skills')
+
     const args: string[] = [
       '--print',
+      ...(ctx.job.trustTier === 'trusted' && existsSync(skillsDir) ? ['--add-dir', skillsDir] : []),
       '--output-format',
       'stream-json',
       '--verbose',

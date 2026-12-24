@@ -1044,6 +1044,25 @@ describe('claude driver', () => {
     expect(Object.fromEntries(Object.entries(calls[0]!.options.env!).filter(([name]) => /PROMPT_CACH/.test(name)))).toEqual(expected)
   })
 
+  it.each([['a job that has skills', true], ['a job without skills', false]])('lets Claude open the skills of the operator in %s', async (_name, hasSkills) => {
+    const agentConfigDir = await mkdtemp(join(tmpdir(), 'pulld-skills-'))
+    const skills = join(agentConfigDir, 'skills')
+    if (hasSkills)
+      await mkdir(skills)
+    try {
+      const { spawn, calls } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+      await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } }).run(makeContext({ job: makeJob({ trustTier: 'trusted' }), sandbox: { workspaceDir: '/tmp/ws', agentConfigDir, mcps: {} } }).ctx)
+      const { args } = calls[0]!
+      expect(args.includes('--add-dir')).toBe(hasSkills)
+      // The option takes every word after it, so another option must follow.
+      if (hasSkills)
+        expect(args.slice(args.indexOf('--add-dir') + 1).slice(0, 2)).toEqual([skills, expect.stringMatching(/^--/)])
+    }
+    finally {
+      await rm(agentConfigDir, { recursive: true, force: true })
+    }
+  })
+
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
     const { spawn, calls } = createMockSpawn([
       {
