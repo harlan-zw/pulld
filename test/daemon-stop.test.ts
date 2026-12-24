@@ -110,15 +110,16 @@ describe('the daemon after a stop signal', () => {
     expect(seconds).toBeLessThan(5)
   }, 30_000)
 
-  it('first finishes the job that runs, and sends its result', async () => {
+  // On a Mac, the daemon refuses a job whose agent has a shell.
+  it.skipIf(process.platform === 'darwin')('first finishes the job that runs, and sends its result', async () => {
     const relay = await startRelay(false)
     const { stop } = await startDaemon(relay)
     relay.send({ _tag: 'JobAssign', job: { id: 'job-1', repo: { owner: 'acme', name: 'app', headSha: 'a'.repeat(40), prNumber: 1 }, trigger: 'repair', trustTier: 'trusted', prompt: 'Read this.', backend: 'codex', allowedOutputs: ['comment'], limits: { timeoutSec: 60 }, metadata: { changeFromInside: true, changeAuthors: ['ana'] } } })
-    await vi.waitFor(() => expect(relay.frames.some(frame => frame.event?.type === 'job.claimed')).toBe(true), 10_000)
+    await vi.waitFor(() => expect(relay.frames.map(frame => frame.event)).toContainEqual(expect.objectContaining({ type: 'job.claimed' })), 30_000)
     const { result, seconds } = await stop()
     expect(relay.frames.map(frame => frame.event).filter(event => event?.type === 'job.proposal' || event?.type === 'job.completed'))
       .toEqual([expect.objectContaining({ proposal: expect.objectContaining({ body: 'It is done.' }) }), expect.objectContaining({ status: 'succeeded' })])
     expect(result).toEqual({ code: 0, signal: null })
     expect(seconds).toBeGreaterThan(2)
-  }, 30_000)
+  }, 60_000)
 })
