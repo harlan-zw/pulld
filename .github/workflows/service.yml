@@ -35,7 +35,7 @@ jobs:
         manager: [npm, pnpm]
     name: ${{ matrix.os }}, ${{ matrix.manager }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,10 +45,13 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: pnpm install --frozen-lockfile
+      - id: install-dependencies
+        run: pnpm install --frozen-lockfile
       - name: Install Bubblewrap
+        id: install-bubblewrap
         run: sudo apt-get update --quiet && sudo apt-get install --yes --no-install-recommends bubblewrap
       - name: Build the package
+        id: build-the-package
         run: |
           npm version --no-git-tag-version 99.0.0-test
           pnpm build
@@ -56,6 +59,7 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install the pnpm that people have
+        id: install-pnpm
         if: matrix.manager == 'pnpm'
         run: |
           npm install --silent --prefix "$RUNNER_TEMP/pnpm" pnpm@11
@@ -64,7 +68,17 @@ jobs:
           echo "PNPM_HOME=$HOME/.local/share/pnpm" >> "$GITHUB_ENV"
           echo "PNPM_PROGRAM=$RUNNER_TEMP/pnpm/node_modules/pnpm/bin/pnpm.mjs" >> "$GITHUB_ENV"
       - name: Set up, restart and update the service
+        id: test-the-service
+        timeout-minutes: 8
         run: pnpm test:run test/service.real.test.ts --reporter=verbose
         env:
           PACKAGE_MANAGER: ${{ matrix.manager }}
           PULLD_TEST_SERVICE: throwaway-machine
+      - name: Name the system and the step that failed
+        if: failure()
+        env:
+          MACHINE: ${{ matrix.os }} with ${{ matrix.manager }}
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          step=$(cat "$RUNNER_TEMP/service-step.txt" 2>/dev/null || jq -r '[to_entries[] | select(.value.outcome == "failure") | .key][0] // "the setup of the machine"' <<< "$STEPS")
+          echo "::error title=The background service failed::$MACHINE, at: $step. To try again, choose \"Re-run failed jobs\"."

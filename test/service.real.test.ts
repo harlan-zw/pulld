@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
@@ -20,8 +20,16 @@ const unit = join(settings, 'systemd/user/pulld-daemon.service')
 const secrets = join(settings, 'pulld/daemon.env')
 const manager = process.env.PACKAGE_MANAGER ?? 'npm'
 
+/** The workflow shows the last step in one line when a test fails, or when it takes too long. */
+let hasFailed = false
+function noteStep(step: string) {
+  if (!hasFailed)
+    writeFileSync(join(process.env.RUNNER_TEMP!, 'service-step.txt'), step)
+}
+
 /** Runs a command as a person does, and shows it in the log. It never blocks the stand-ins in this process. */
 async function run(command: string): Promise<{ code: number | null, text: string, seconds: number }> {
+  noteStep(command)
   const start = Date.now()
   const program = spawn('bash', ['-c', command], { cwd: homedir(), env: { ...process.env, SYSTEMD_PAGER: '' } })
   let text = ''
@@ -77,14 +85,18 @@ describe.runIf(enabled)(`the background service with ${manager}`, () => {
     await writeFile(join(homedir(), '.local/bin/codex'), fakeCodex(12, `ran in a sandbox: $([ -e ${homedir()}/made-by-the-person ] && echo no || echo yes)`), { mode: 0o755 })
   }, 60_000)
 
-  afterEach(async () => {
+  afterEach(async ({ task }) => {
+    hasFailed ||= task.result?.state === 'fail'
     await run('pulldemon service logs --lines 20')
     await run('pulldemon service uninstall')
     relay.close()
   }, 60_000)
 
   const lastEvent = (type: string) => relay.frames.map(frame => frame.event).filter(event => event?.type === type).at(-1)
-  const waitForEvent = (type: string, timeout = 60_000) => vi.waitFor(() => expect(lastEvent(type)).toBeDefined(), timeout)
+  const waitForEvent = (type: string, timeout = 60_000) => {
+    noteStep(`the daemon sends ${type}`)
+    return vi.waitFor(() => expect(lastEvent(type)).toBeDefined(), timeout)
+  }
 
   it('starts, works, and keeps a job that runs during a restart', async () => {
     await add(built())
