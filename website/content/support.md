@@ -17,6 +17,7 @@ Each review summary links to Pulldemon once. The key removes our name, our logo 
 Every feature works without a key.
 
 - You pay US$49 once, plus tax where it applies. The key has no end date.
+- One key covers one person or one company, for all their repositories.
 - The line "Automated review" stays, so that readers know a machine wrote it.
 - It does not pay for your AI provider.
 - It does not add your own name or logo.
