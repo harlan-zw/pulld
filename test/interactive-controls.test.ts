@@ -134,12 +134,12 @@ describe('renderWorkingStatusComment', () => {
       prNumber: 12,
       lastReviewedSha: SHA,
       previousReview,
-      status: { result: 'deferred', state: 'paused' },
+      status: { result: 'deferred', state: 'paused', blocks: true },
       retry: { headSha: 'c'.repeat(40), baseSha: 'b'.repeat(40), baseRef: 'main', reason: 'deferred' },
     })
     expect(extractReviewedSha(rendered)).toBe(SHA)
     expect(readFinishedReview(rendered)).toEqual(previousReview)
-    expect(rendered).toContain('This review will not block your merge, but the last one found a problem to fix.')
+    expect(rendered).toContain('The review check fails until a review finishes. The last review found a problem to fix.')
   })
 
   it('says what it reads, and never that this commit is reviewed', () => {

@@ -122,7 +122,6 @@ function makeRelayFetch() {
 describe('pulld action v1', () => {
   it.each([
     'empty',
-    'unstructured',
     'different PR',
     'failed',
     'diagnostic',
@@ -232,7 +231,7 @@ describe('pulld action v1', () => {
               },
             })
           }
-          if (scenario === 'unstructured' || scenario === 'different PR') {
+          if (scenario === 'different PR') {
             sock.receive({
               _tag: 'RelayEvent',
               event: {
@@ -246,7 +245,8 @@ describe('pulld action v1', () => {
                   event: 'COMMENT',
                   body: 'Looks good',
                   comments: [],
-                  ...(scenario === 'different PR' ? { prNumber: 43, findings: [] } : { prNumber: 42 }),
+                  prNumber: 43,
+                  findings: [],
                 },
               },
             })
@@ -411,7 +411,7 @@ describe('pulld action v1', () => {
     ['clean', 'merge changed while reading', 'needs-review'],
     ['untrusted comment', 'passed', null],
     ['repair', 'passed', null],
-    ['publish failed', 'passed', null],
+    ['publish failed', 'passed', 'needs-review'],
     ['already reviewed', 'failed', 'blocked'],
     ['skipped', 'passed', null],
     ['new head', 'passed', 'working'],
@@ -2644,7 +2644,8 @@ describe('pulld action v1', () => {
     if (res._tag === 'Ok') {
       expect(res.value.status).toBe('neutral')
       expect(res.value.neutralReason).toBe('daemon_offline')
-      expect(res.value.shouldFail).toBe(false)
+      // Without a GitHub App, the job is the only place that can say it.
+      expect(res.value.shouldFail).toBe(true)
     }
 
     // 1. Placeholder was first patched to Reviewing (with run link + Previous headline), then cleaned up to Waiting on offline!
@@ -2656,7 +2657,7 @@ describe('pulld action v1', () => {
     expect(patchedBodies[1]).toContain('⚪ **Not reviewed yet. The machine that runs reviews here is offline.**')
     expect(patchedBodies[1]).toContain('start Pulldemon on that machine. Then [run it again](https://github.com/harlan-zw/pulld/actions/runs/999).')
     expect(patchedBodies[1]).toContain(`<!-- pulld:reviewed-sha:${reviewedSha} -->`)
-    expect(patchedBodies[1]).toContain('This review will not block your merge, but the last one found a problem to fix.')
+    expect(patchedBodies[1]).toContain('The review check fails until a review finishes. The last review found a problem to fix.')
 
     // 2. Prompt and .pulld-context.json received incremental review diff since reviewedSha
     expect(submittedMetadata?.incremental).toBe(true)
@@ -7355,15 +7356,15 @@ describe('pulld action v1', () => {
       status: 'completed',
       conclusion: 'failure',
       output: {
-        title: 'Not reviewed. The review stopped before it finished.',
+        title: 'Please run the review again. A part of it is missing.',
       },
     })
     const malformedSummary = String((malformedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
-    expect(malformedSummary).toContain('Malformed pulld-proposals JSON; raw output suppressed from PR comments')
+    expect(malformedSummary).toContain('Another part of the answer could not be read.')
 
     const standalone = '{"type":"post_review","prNumber":92,"event":"REQUEST_CHANGES","comments":[],"findings":[]}'
     await runMalformed(standalone)
-    expect(malformedCheckPatches[1]).toMatchObject({ conclusion: 'failure', output: { title: 'Not reviewed. The review stopped before it finished.' } })
+    expect(malformedCheckPatches[1]).toMatchObject({ conclusion: 'failure', output: { title: 'Please run the review again. A part of it is missing.' } })
     expect(malformedCommentPosts.some(body => body.includes(standalone))).toBe(false)
 
     // Case 2: pr_review with protected path riskFlag (Delicate) + worth 4 (V80) -> the first line of the comment + telemetry
@@ -7704,6 +7705,7 @@ describe('pulld action v1', () => {
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
       trigger: 'pr_review',
+      prNumber: 10,
       trustTier: 'untrusted',
       prompt: 'Review fork PR.',
       allowedOutputs: ['post_review'],

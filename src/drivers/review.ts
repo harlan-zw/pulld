@@ -4,6 +4,7 @@ import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
+import { hasAnswer } from '../partial-review.ts'
 import { containsNestedProposals } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
 import { markLostText, readReviewAnswer } from '../review-answer.ts'
@@ -59,7 +60,7 @@ function isEmptyResponseText(raw: string, logSummary = false): boolean {
   return /^\{\s*"proposals"\s*:\s*\[\s*\]\s*\}$/.test(fence?.[2]?.trim() ?? text)
 }
 
-function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean, allowPartialReview = false): ReviewResponse {
+function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean, allowPartialReview = false, allowText = false): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'report_harness_issue' || allowed.includes(p.type))
   if (turn.proposals.some(containsNestedProposals))
     return { _tag: 'Rejected', reason: 'Return one structured review. Do not embed proposals in comments.', proposals }
@@ -77,7 +78,7 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   const review = proposals.find(p => p.type === 'post_review')
   if (!review && !streamedFeedback && isEmptyResponseText(text) && turn.proposals.every(p => p.type === 'report_harness_issue'))
     return { _tag: 'Incomplete', reason: 'Return one post_review proposal. An empty proposals array cannot complete the review.', proposals }
-  const reason = reviewConflict(text, proposals, prNumber, allowPartialReview)
+  const reason = reviewConflict(text, proposals, prNumber, allowPartialReview, allowText)
   if (reason || !review)
     return { _tag: 'Rejected', reason: reason ?? 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
   const complete = allowPartialReview ? keepLostText(proposals, text, allowed) : proposals
@@ -90,8 +91,11 @@ export function keepLostText(proposals: SafeOutputProposal[], text: string, allo
   return answer ? proposals.map(proposal => proposal.type === 'post_review' ? markLostText(proposal, answer, allowed) : proposal) : proposals
 }
 
-/** A patch verification round can omit the verdict. Any supplied verdict must be unambiguous. */
-export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number, allowPartialReview = false): string | undefined {
+/**
+ * A patch verification round can omit the verdict. Any supplied verdict must be unambiguous.
+ * With `allowText`, a review can give its text without a list of problems. The publisher names the list as missing.
+ */
+export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number, allowPartialReview = false, allowText = false): string | undefined {
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
   const candidates = readReviewAnswer(text, false, allowPartialReview)?.reviews ?? null
@@ -99,7 +103,7 @@ export function reviewConflict(text: string, proposals: readonly SafeOutputPropo
     return 'The structured review was cut off or malformed. Inspect the review before continuing.'
   if (!review && !candidates.length)
     return undefined
-  if (!review || review.prNumber !== prNumber || !Array.isArray(review.findings))
+  if (!review || review.prNumber !== prNumber || !(allowText ? hasAnswer(review) : Array.isArray(review.findings)))
     return 'Expected one structured review for this PR with a findings array. Inspect the partial answer.'
   // Drivers may have scrubbed the typed proposal already. Compare both after the same normalization.
   const candidate = candidates[0]
@@ -134,8 +138,11 @@ async function readReviewPatches(context: DriverRunContext): Promise<DiffIndex[]
 
 /** Points every finding at a real source line. The quote is not needed after this step. */
 async function locateFindings(review: Review, patches: readonly DiffIndex[], context: DriverRunContext): Promise<Review> {
+  // An empty list would claim that nothing was found.
+  if (!review.findings)
+    return review
   let unconfirmed = 0
-  const findings = await Promise.all((review.findings ?? []).map(async (finding) => {
+  const findings = await Promise.all(review.findings.map(async (finding) => {
     const { quote: _quote, line: cited, ...rest } = finding
     let line = cited
     if (patches.length > 0 && finding.path !== undefined) {
@@ -167,6 +174,8 @@ export async function runReviewTurn(
   options: {
     freshContext: () => Promise<Result<DriverRunContext>>
     localBranch?: boolean
+    /** The publisher can show a review that has text and no list of problems. */
+    allowText?: boolean
     onRetry?: () => void
     onDiscard?: (proposals: SafeOutputProposal[]) => Promise<Result<void>>
   },
@@ -202,7 +211,7 @@ export async function runReviewTurn(
     const turn = result.value
     usage = mergeUsage(usage, turn.usage)
     const allowed = context.job.allowedOutputs
-    const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback, context.allowPartialReview)
+    const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback, context.allowPartialReview, options.allowText)
     if (response._tag === 'Complete') {
       const review = await locateFindings(response.review, patches, context)
       const proposals = response.proposals.map(p => p === response.review ? review : p)

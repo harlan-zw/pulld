@@ -1,8 +1,10 @@
+import type { EndedAs, PullRequestFacts, ReviewEnding } from './core/ending.ts'
 import type { GitHubRestHelper } from './github.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { WorkingReviewComment, WorkingStatus } from './review-format.ts'
 import type { Result } from './types.ts'
 import { stopOwnAutoMerge } from './action/plan-limit.ts'
+import { canMergeAlone, endReview } from './core/ending.ts'
 import { notReviewedHeadline, renderNotReviewed } from './core/render.ts'
 import { instructionLines } from './github-commands.ts'
 import { neutralizeGitHubMarkdown } from './markdown-neutralize.ts'
@@ -71,21 +73,26 @@ export function changesOnlyDocs(files: readonly PullRequestFile[], floor: Pick<M
     && files.every(file => [file.path, file.previousFilename ?? file.path].every(path => isProsePath(path) && !READ_BY_PROGRAMS.test(path)))
 }
 
-/** Says on the pull request that nobody reviewed this commit. `blocks` tells if the check must hold the merge. */
-export async function publishSkip({ github, repoPath, overviewId, ownLogin, reason, skippedFor, isBlocked, ...comment }: WorkingReviewComment & Pick<WorkingStatus, 'reason' | 'skippedFor'> & {
+/** Says on the pull request that nobody reviewed this commit. The ending tells if that holds the merge. */
+export async function publishSkip({ github, repoPath, overviewId, readOwnLogin, reason, because, openBlocker, hasCheck, ...comment }: WorkingReviewComment & Pick<WorkingStatus, 'reason'> & {
   github: Pick<GitHubRestHelper, 'request'>
   repoPath: string
   /** Our comment, when there is one. */
   overviewId: number | undefined
-  ownLogin: string | undefined
-  /** An earlier review found a problem that is still open. */
-  isBlocked: boolean
-}): Promise<Result<{ blocks: boolean, title: string, summary: string }>> {
+  readOwnLogin: () => Promise<string | undefined>
+  because: EndedAs<'skipped'>['because']
+} & Pick<PullRequestFacts, 'openBlocker' | 'hasCheck'>): Promise<Result<{ ending: ReviewEnding, title: string, summary: string }>> {
   const { prNumber, previousReview, repository, headSha, runUrl } = comment
-  // A grey check lets GitHub merge, so an auto-merge that we turned on for an earlier commit must end here.
-  const isStopped = await stopOwnAutoMerge({ github, repoPath, prNumber, ownLogin })
-  const blocks = isBlocked || !isStopped
-  const status: WorkingStatus = { result: 'skipped', state: 'declined', ...(reason ? { reason } : {}), ...(skippedFor ? { skippedFor } : {}), blocks, autoMergeMayBeOn: !isStopped }
+  const autoMerge = await stopOwnAutoMerge({ github, repoPath, prNumber, headSha, readOwnLogin })
+  const ending = endReview({ reviewer: 'was not asked', because }, { openBlocker, hasCheck, autoMerge })
+  const status: WorkingStatus = {
+    result: 'skipped',
+    state: 'declined',
+    ...(reason ? { reason } : {}),
+    ...(because === 'only docs' ? { skippedFor: 'docs' } : {}),
+    blocks: ending.check === 'red',
+    autoMergeMayBeOn: canMergeAlone(autoMerge),
+  }
   const written = await github.request('comment', overviewId === undefined ? `${repoPath}/issues/${prNumber}/comments` : `${repoPath}/issues/comments/${overviewId}`, {
     method: overviewId === undefined ? 'POST' : 'PATCH',
     body: { body: renderWorkingStatusComment({ ...comment, status }) },
@@ -93,5 +100,5 @@ export async function publishSkip({ github, repoPath, overviewId, ownLogin, reas
   if (written._tag === 'Err')
     return written
   const text = renderNotReviewed({ ...status, ...(repository ? { repository } : {}), ...(headSha ? { headSha } : {}), ...(runUrl ? { runUrl } : {}), ...(previousReview ? { last: previousReview } : {}) }, '')
-  return ok({ blocks, title: notReviewedHeadline(status), summary: text.slice(text.indexOf('\n')).trim() })
+  return ok({ ending, title: notReviewedHeadline(status), summary: text.slice(text.indexOf('\n')).trim() })
 }

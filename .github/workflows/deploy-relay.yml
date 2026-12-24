@@ -14,6 +14,7 @@ on:
       - src/agent-files.ts
       - src/core/checks.ts
       - src/core/closing.ts
+      - src/core/ending.ts
       - src/core/memory.ts
       - src/core/render.ts
       - src/core/reply.ts
@@ -78,6 +79,7 @@ on:
       - src/agent-files.ts
       - src/core/checks.ts
       - src/core/closing.ts
+      - src/core/ending.ts
       - src/core/memory.ts
       - src/core/render.ts
       - src/core/reply.ts

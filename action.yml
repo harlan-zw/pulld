@@ -59,7 +59,7 @@ inputs:
     required: false
     default: '2'
   wait-for-daemon-sec:
-    description: Seconds to wait for an online daemon before exiting neutrally.
+    description: Seconds to wait for an online daemon.
     required: false
     default: '30'
   priority:

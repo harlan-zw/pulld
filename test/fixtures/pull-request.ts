@@ -34,9 +34,12 @@ export function reviewed(findings: ReviewFindingProposal[], { unread, veto, auto
   ]
 }
 
+/** `busy`: a machine is there and takes nothing. `offline`: there is none. `no fit`: the one that is there may not take this job. */
+export type NoAnswer = 'busy' | 'offline' | 'no fit' | 'connection lost'
+
 export interface Scenario {
   /** What the daemon sends in each job, in order. The last entry repeats. A function can read the job first. */
-  jobs: (JobEventPayload[] | ((job: JobSpec) => JobEventPayload[]))[]
+  jobs: (NoAnswer | JobEventPayload[] | ((job: JobSpec) => JobEventPayload[]))[]
   /** Commit of an earlier review, and whether it blocks. */
   earlier?: { commit: string, blocks: boolean }
   /** Changes the earlier comment before the new review starts. */
@@ -77,12 +80,24 @@ export interface Scenario {
   askedBy?: 'command' | 'label' | 'button' | 'restart' | undefined
   /** The patch of the one file. */
   patch?: string
+  /** The repository has no GitHub App, so the job is all that GitHub shows beside the comment. */
+  withoutApp?: boolean
+  /** The review service answers a new job with this. */
+  service?: () => Response | undefined
+  /** GitHub does not list the changed files. */
+  unlistedFiles?: boolean
+  /** GitHub does not show `.pulld.yaml`. */
+  unreadableSettings?: boolean
+  /** GitHub takes no comment that shows a finished review. */
+  refusesReview?: boolean
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier, withoutApp, service, unlistedFiles, unreadableSettings, refusesReview }: Scenario) {
   const hasCi = largeDiff !== undefined || checks !== undefined
-  const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
+  const author = withoutApp
+    ? { user: { login: 'github-actions[bot]', type: 'Bot' } }
+    : { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
     comment: earlier
       ? edit(renderCanonicalReviewComment({
@@ -127,7 +142,9 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   }
   // GitHub counts how often a person started the same run.
   const start: typeof runAction = askedBy === 'restart' ? options => runActionFromEnv({ GITHUB_RUN_ATTEMPT: '2' }, options) : runAction
+  const noAnswer = jobs.find(job => typeof job === 'string')
   const result = await start({
+    ...(noAnswer ? { waitForDaemonSec: 0, queueWaitSec: 0, maxReconnects: 0 } : {}),
     relayUrl: 'https://relay.example.com',
     repository: 'acme/app',
     headSha: HEAD,
@@ -147,12 +164,16 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     reportReview: true,
     onLog: line => logged.push(line),
     ...(botName ? { identity: { actorLogin: botName } } : {}),
-    appAuth: {
-      appId: 42,
-      token: async () => ok({ token: 'ghs_app_token', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }),
-      identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
-      invalidate: () => {},
-    },
+    ...(withoutApp
+      ? { githubToken: 'ghs_job_token' }
+      : {
+          appAuth: {
+            appId: 42,
+            token: async () => ok({ token: 'ghs_app_token', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }),
+            identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+            invalidate: () => {},
+          },
+        }),
     fetch: async (input, init) => {
       const path = new URL(String(input instanceof Request ? input.url : input)).pathname.replace('/repos/acme/app', '')
       const method = init?.method ?? 'GET'
@@ -167,7 +188,8 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         job = body
         started++
         readsPartialReview &&= body.readsPartialReview === true
-        return Response.json({ id: jobId, connectedWorkers: 1 }, { status: 201 })
+        const answer = jobs[Math.min(started, jobs.length) - 1]
+        return service?.() ?? Response.json({ id: jobId, connectedWorkers: answer === 'offline' || answer === 'no fit' ? 0 : 1, ...(answer === 'no fit' ? { incompatibleWorkers: 1 } : {}) }, { status: 201 })
       }
       if (path === '/graphql') {
         if (body.query.includes('enablePullRequestAutoMerge')) {
@@ -179,7 +201,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         return Response.json({ data: { disablePullRequestAutoMerge: { pullRequest: { autoMergeRequest: null } } } })
       }
       if (path === '/contents/.pulld.yaml') {
-        return policy === null
+        return policy === null || unreadableSettings
           ? Response.json({}, { status: 500 })
           : Response.json({ type: 'file', encoding: 'base64', size: policy.length, content: Buffer.from(policy).toString('base64') })
       }
@@ -203,8 +225,12 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         return Response.json({ owner: opener.appOwner })
       if (path === '/pulls/7')
         return Response.json(pull())
+      if (path === '/pulls/7/files' && unlistedFiles)
+        return Response.json({}, { status: 500 })
       if (path === '/pulls/7/files')
         return Response.json([{ filename: file, status: 'modified', additions: 1, deletions: 1, patch }])
+      if (refusesReview && body.body?.includes('Automated review') && !/\*\*(?:Reviewing now|Not reviewed|Please read this review in the logs)/.test(body.body))
+        return Response.json({}, { status: 422 })
       if ((path === '/issues/7/comments' && method === 'POST') || (path === '/issues/comments/91' && method === 'PATCH'))
         seen.comment = body.body
       if (path === '/issues/7/comments' && method === 'POST')
@@ -221,7 +247,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         seen.labels.delete(decodeURIComponent(path.split('/').at(-1)!))
       if (path.startsWith('/check-runs')) {
         seen.check = body.conclusion ?? seen.check
-        seen.checkText = [body.output?.title, body.output?.summary].filter(Boolean).join('\n')
+        seen.checkText = [body.output?.title, body.output?.summary, body.output?.text].filter(Boolean).join('\n')
         return Response.json({ id: 5 }, { status: 201 })
       }
       if (hasCi && path.startsWith('/rules/') && required.length > 0)
@@ -237,16 +263,17 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         addEventListener: (type, listener) => listeners.set(type, listener),
       }
       const answer = jobs[Math.min(started, jobs.length) - 1]!
-      const events: JobEventPayload[] = [{ type: 'job.claimed', daemonId: 'd1', backend: 'claude', ...claim }, ...typeof answer === 'function' ? answer(job!) : answer]
+      const events: JobEventPayload[] = typeof answer === 'string' ? [] : [{ type: 'job.claimed', daemonId: 'd1', backend: 'claude', ...claim }, ...typeof answer === 'function' ? answer(job!) : answer]
       queueMicrotask(() => {
         listeners.get('open')?.({})
+        if (answer === 'connection lost')
+          listeners.get('close')?.({})
         events.forEach((event, index) => listeners.get('message')?.({ data: JSON.stringify({ _tag: 'RelayEvent', event: { ...event, seq: index + 1, ts: index + 1, jobId } }) }))
       })
       return socket
     },
   }).finally(() => rm(workspaceDir, { recursive: true, force: true }))
-  if (result._tag === 'Err')
-    throw new Error(result.error.message)
-  const value: ActionRunResult = result.value
-  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, job, logged, readsPartialReview }
+  const value: ActionRunResult | undefined = result._tag === 'Ok' ? result.value : undefined
+  // The job ends red after an error too.
+  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value?.shouldFail ?? true, error: result._tag === 'Err' ? result.error.message : undefined, started, job, logged, readsPartialReview }
 }

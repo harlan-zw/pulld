@@ -6448,6 +6448,16 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       expect(await answer(content)).toMatchObject({ _tag: 'Err' })
     })
 
+    it('passes on a text without a list of problems, when the publisher can show it', async () => {
+      const { findings: _findings, ...text } = review
+      expect(await answer(fence([text]), { readsPartialReview: true })).toMatchObject({ _tag: 'Ok', value: { proposals: [text] } })
+      expect(await answer(fence([text]))).toMatchObject({ _tag: 'Err' })
+      const comment = { type: 'comment', body: 'Do not merge.' }
+      const both = await answer(fence([text, comment]), { readsPartialReview: true })
+      expect(both).toMatchObject({ _tag: 'Ok', value: { proposals: [{ body: 'ok\n\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' }] } })
+      expect(both).not.toHaveProperty('value.proposals.0.findings')
+    })
+
     it('shows a text beside the review that has no place in it', async () => {
       const comment = { type: 'comment', target: 'pr', number: 42, body: 'Do not merge. Auth is bypassed.' }
       const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, 'The reviewer also wrote text that has no place in this review: comment: Do not merge. Auth is bypassed.')
@@ -6856,7 +6866,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       await h.flushWaitUntil('default')
     }
 
-    // 2. PR #140: post_review missing explicit `findings` array is rejected -> Review incomplete (failure), no comment posted
+    // 2. PR #140: a post_review without the `findings` array shows its text as a partial review, and the check fails.
     await sendWh('pull_request', 'deliv-r9-pr140', {
       action: 'opened',
       installation: { id: 999 },
@@ -6880,10 +6890,11 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await daemon.send({ _tag: 'DaemonEvent', jobId: job140.job.id, event: { type: 'job.completed', status: 'succeeded' } })
     await h.flushWaitUntil('default')
 
-    expect(commentsByPath['/repos/harlan-zw/pulld/issues/140/comments']).toBeUndefined()
+    expect(commentsByPath['/repos/harlan-zw/pulld/issues/140/comments']).toContain('The reviewer gave no list of problems.')
+    expect(commentsByPath['/repos/harlan-zw/pulld/issues/140/comments']).toContain('No findings key')
     expect(checkPatches[check140Id]).toMatchObject({
-      conclusion: 'failure',
-      output: expect.objectContaining({ title: '🔴 Review incomplete' }),
+      conclusion: 'action_required',
+      output: expect.objectContaining({ title: 'Please run the review again. A part of it is missing.' }),
     })
 
     // 3. PR #141: REQUEST_CHANGES with `findings: []` renders `🟠 **Blocked**` (never Ready), and check_suite.completed keeps `pulld:blocked`!

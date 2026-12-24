@@ -1,8 +1,9 @@
 import type { JobSpec, PriorCheck, ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
-import type { StoredProblem } from './result.ts'
+import type { ReviewResult, StoredProblem } from './result.ts'
 import { isPartialReview } from '../partial-review.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { findingFingerprint, numberId } from '../review-format.ts'
+import { blocksMerge } from './result.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 
@@ -200,6 +201,20 @@ function rememberedOf({ threads, unsure, memory }: StoredProblem): Pick<StoredPr
 /** What the next review must look at again. */
 export function openProblems(problems: readonly StoredProblem[], dismissed?: ReadonlySet<string>): StoredProblem[] {
   return problems.filter(problem => problem.state !== 'fixed' && !dismissed?.has(problem.id))
+}
+
+/** True while an earlier review blocks the merge. A new check or a person can clear each problem, and nothing else can. */
+export function hasOpenBlocker({ review, problems, lostBlockers, dismissed }: {
+  review: ReviewResult | undefined
+  problems: readonly StoredProblem[]
+  lostBlockers: number
+  dismissed: ReadonlySet<string>
+}): boolean {
+  if (lostBlockers > 0 || openProblems(problems, dismissed).some(isBlockingFinding))
+    return true
+  // A request for changes can come without a problem. Then there is nothing that a person could have closed.
+  const blockers = (review?.problems ?? []).filter(problem => problem.state !== 'fixed' && isBlockingFinding(problem))
+  return blocksMerge(review) && !(blockers.length > 0 && blockers.every(({ id }) => dismissed.has(id)))
 }
 
 /** What the reviewer gets to know about an earlier problem. */

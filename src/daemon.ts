@@ -2174,6 +2174,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         const context = makeContext(round, activeModel)
         if (requiresReview && job.repo.prNumber !== undefined) {
           return runReviewTurn(driver, context, job.repo.prNumber, {
+            allowText: allowPartialReview,
             onRetry: () => { reviewRetried = true },
             freshContext: async () => {
               const fresh = await prepareSandbox(driver.id)
@@ -2447,7 +2448,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
 
         if (requiresReview && round > 1 && job.repo.prNumber !== undefined) {
-          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber, allowPartialReview)
+          const conflict = reviewConflict(trimmedFinalText, effectiveProposals, job.repo.prNumber, allowPartialReview, allowPartialReview)
           if (conflict) {
             finishWithStatus('failed', conflict, totalUsage)
             return
@@ -2455,7 +2456,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (allowPartialReview)
             effectiveProposals = keepLostText(effectiveProposals, trimmedFinalText, clampedOutputs)
         }
-        effectiveProposals = withoutActions(effectiveProposals)
+        effectiveProposals = withoutActions(effectiveProposals, requiresReview)
         for (const proposal of effectiveProposals) {
           const reason = proposal.type === 'post_review' ? takePartialMark(proposal).reason : undefined
           if (reason) {

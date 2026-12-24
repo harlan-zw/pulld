@@ -21,11 +21,13 @@ If no daemon can run a required security pass, the check fails and reports `inco
 Check `review-retryable` before requesting a new review on the latest commit.
 
 A **partial review** did not cover the whole change. It happens when the diff is too large, lacks a changed file or cannot be read, or when the security pass cannot finish.
-It also happens when part of the reviewer's answer cannot be read. The comment then lists each part, and you can run the review again.
+It also happens when part of the reviewer's answer cannot be read, when the answer has text and no list of problems, or when the run stops after the answer.
+The comment then lists each part, and you can run the review again.
 The comment shows the findings and names each file that did not fit in the diff.
 Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
 A partial review never reads as Ready and never adds `pulld:ready`. Its check fails, unless a [plan limit](#when-the-plan-limit-is-reached) is the only cause.
 To get a complete review of a large change, split the pull request.
+If GitHub does not take the comment, the check `pulld / review`, the job summary and the job log show the review.
 If an earlier review blocked the pull request, a partial review keeps `pulld:blocked` and says that it does not clear the earlier result.
 
 Pulldemon leaves one built file, `dist/action.mjs`, out of the diff. The comment then says `Not read: dist/action.mjs (built file)`.
@@ -60,6 +62,28 @@ if: >-
 For a composite action step with `id: review`, use `steps.review.outputs` instead.
 Check the status first. GitHub can treat an empty value as zero in numeric comparisons.
 These outputs leave the repository's approval and merge rules unchanged.
+
+### When nobody reviews the change
+
+A run has one ending. The comment, the check, the label, auto-merge, the job and the outputs all follow it.
+
+| What happened | Check `pulld / review` | Job with a GitHub App | Job without one |
+| --- | --- | --- | --- |
+| No daemon is free or online, or somebody cancelled the run | grey | passes | **fails** |
+| A confirmed [plan limit](#when-the-plan-limit-is-reached), a pause or a daily budget that is used up | grey | passes | passes, with a warning |
+| The author asked for no review, or only documentation changed | grey | passes | passes |
+| The pull request is closed, or it has a newer commit | grey | passes | passes |
+| The review failed or could not start | red or grey | **fails** | **fails** |
+
+GitHub Actions has no grey result for a job. Without a GitHub App there is no check of ours, so only a failed job can say that a review is still due.
+A limit, a pause and a budget are choices of the owner, so they fail nothing. The comment says that nobody reviewed the commit.
+To start the review again, use **Re-run failed jobs** in GitHub.
+
+While an earlier review holds a problem that nobody fixed or closed, every ending in this table is red and keeps the label `pulld:blocked`.
+Only a complete review or a person can clear it.
+
+Pulldemon also turns off the auto-merge that it turned on itself, unless the newest commit has a complete review that is ready.
+It leaves auto-merge alone when a person turned it on.
 
 ### When the plan limit is reached
 

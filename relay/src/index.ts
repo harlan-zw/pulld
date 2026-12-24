@@ -21,7 +21,7 @@ import type {
   ToolRequestFrame,
   TrustTier,
 } from '../../src/protocol.ts'
-import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
+import type { JsonObject, JsonValue, Result, TaskFailure } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
 import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
@@ -5138,6 +5138,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const autoMergePaused = this.isAutoMergePausedForRepo(row.repo)
 
     let failedReason: string | undefined
+    let review: TaskFailure['review']
     let retryable = false
     try {
       const pubRes = await publishWebhookJobOutputs({
@@ -5163,6 +5164,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
       failedReason = pubRes.error.message
+      review = pubRes.error.review
       retryable = pubRes.error._tag !== 'Configuration' && pubRes.error._tag !== 'Authorization'
     }
     catch (error: unknown) {
@@ -5186,12 +5188,14 @@ export class BridgeRelay extends DurableObject<Env> {
       'UPDATE webhook_jobs SET published = 0, publish_state = \'failed\', next_publish_at = NULL WHERE job_id = ?',
       row.job_id,
     )
-    if (row.check_run_id !== null) {
+    // The check has the result already when our comment is out and only something beside it failed.
+    if (row.check_run_id !== null && !review?.output) {
       await completeReviewCheckRun({
         repo: row.repo,
         checkRunId: row.check_run_id,
         conclusion: 'failure',
-        title: '🔴 Review publish failed',
+        title: review ? 'Please read this review below.' : '🔴 Review publish failed',
+        ...(review ? { text: review.body } : {}),
         summary: `Could not publish review outputs after ${attempt} attempt(s). Re-run the check run to retry. (${failedReason ?? 'unknown error'})`,
         appAuth,
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),

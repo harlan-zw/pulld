@@ -1,5 +1,5 @@
 import type { SafeOutputProposal } from '../src/protocol.ts'
-import { expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { publishWebhookJobOutputs } from '../relay/src/webhook.ts'
 import { markPartialReview } from '../src/partial-review.ts'
 import { extractReviewedSha, findingFingerprint, formatDismissedMarker, readReviewResult, renderCanonicalReviewComment, renderInlineFindingComment } from '../src/review-format.ts'
@@ -14,11 +14,11 @@ const slow = { summary: 'Slow query', proof: 'It scans the table.', severity: 'm
 const review = (findings: Review['findings'] = []): Review => ({ type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], value: 90, visionFit: 'Aligned', scopeFit: 'Focused', findings })
 
 /** The relay publishes a review as the GitHub App. An earlier review found a problem, and its thread is still open. */
-async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checksEarlier = true, isLargeChange = false, checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }], required = [], record = {} }: { record?: object, notes?: string[], checksEarlier?: boolean, isLargeChange?: boolean, checks?: { name: string, status: string, conclusion: string | null }[], required?: string[] } = {}) {
+async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checksEarlier = true, isLargeChange = false, checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }], required = [], record = {}, status = 'succeeded', merges = false, refuses = false }: { record?: object, notes?: string[], checksEarlier?: boolean, isLargeChange?: boolean, checks?: { name: string, status: string, conclusion: string | null }[], required?: string[], status?: 'succeeded' | 'failed' | 'cancelled', merges?: boolean, refuses?: boolean } = {}) {
   const author = { user: { login: 'pulld-test[bot]', type: 'Bot' }, performed_via_github_app: { id: 123 } }
   const overview = renderCanonicalReviewComment({ repository: 'acme/repo', prNumber: 12, headSha: oldSha, baseRef: 'main', reviewedBaseSha: baseSha, findings: [auth] })
   const thread = renderInlineFindingComment(auth, { headSha: oldSha })
-  const seen = { comment: '', threadChanged: false, threadClosed: false, merged: false, labels: [earlier ? 'pulld:blocked' : 'pulld:ready'], check: undefined as { conclusion?: string, output?: { title: string, summary: string } } | undefined }
+  const seen = { comment: '', threadChanged: false, threadClosed: false, merged: false, merges, labels: [earlier ? 'pulld:blocked' : 'pulld:ready'], check: undefined as { conclusion?: string, output?: { title: string, summary: string, text?: string } } | undefined }
   const repo = { full_name: 'acme/repo' }
   const path = earlier ? 'src/a.ts' : 'docs/fees.md'
   const file = { filename: path, path, status: 'modified', previousFilename: null, additions: 1, deletions: 1 }
@@ -26,7 +26,7 @@ async function publish(proposals: SafeOutputProposal[], earlier = true, { notes 
     record: { trustedPolicyYaml: 'preset: rapid\nautoMerge: true\n', nestedPolicies: [], jobId: 'j', repo: 'acme/repo', prNumber: 12, checkRunId: 42, headSha, baseSha, baseRef: 'main', isFork: false, allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'], changedFiles: [file], isLargeChange, securityPassCompleted: true, ...record } as never,
     proposals,
     checksEarlier,
-    status: 'succeeded',
+    status,
     autoMergePaused: false,
     appAuth: { appId: 123, token: async () => ok({ token: 't', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }), identity: async () => ok({ id: 123, slug: 'pulld-test' }), invalidate: () => {} },
     fetch: async (input, init) => {
@@ -36,17 +36,23 @@ async function publish(proposals: SafeOutputProposal[], earlier = true, { notes 
       if (path === '/graphql') {
         seen.threadClosed ||= String(body.query).includes('resolveReviewThread')
         seen.merged ||= String(body.query).includes('enablePullRequestAutoMerge')
+        if (String(body.query).includes('disablePullRequestAutoMerge')) {
+          seen.merges = false
+          return Response.json({ data: { disablePullRequestAutoMerge: { pullRequest: { autoMergeRequest: null } } } })
+        }
         const nodes = earlier ? [{ id: 'T', isResolved: false, comments: { nodes: [{ databaseId: 900, body: thread, author: { __typename: 'Bot', login: 'pulld-test' } }] } }] : []
         return Response.json({ data: { resolveReviewThread: { thread: { id: 'T', isResolved: true } }, repository: { pullRequest: { reviewThreads: { nodes } } } } })
       }
       if (path === '/pulls/12')
-        return Response.json({ state: 'open', number: 12, node_id: 'PR', head: { sha: headSha, repo }, base: { ref: 'main', sha: baseSha, repo }, labels: seen.labels.map(name => ({ name })) })
+        return Response.json({ state: 'open', number: 12, node_id: 'PR', head: { sha: headSha, repo }, base: { ref: 'main', sha: baseSha, repo }, labels: seen.labels.map(name => ({ name })), auto_merge: seen.merges ? { enabled_by: { login: 'pulld-test[bot]', type: 'Bot' } } : null })
       if (path === '/pulls/12/files')
         return Response.json([file])
       if (path === '/issues/12/comments' && method === 'GET')
         return Response.json([...earlier ? [overview] : [], ...notes].map((body, index) => ({ id: 91 + index, body, ...author })))
       if (path === '/pulls/12/comments')
         return Response.json(earlier ? [{ id: 900, body: thread, path: 'src/a.ts', line: 40, ...author }] : [])
+      if (/^\/issues\/(?:12\/comments|comments\/91)$/.test(path) && refuses)
+        return Response.json({}, { status: 422 })
       if (/^\/issues\/(?:12\/comments|comments\/91)$/.test(path))
         seen.comment = body.body
       seen.threadChanged ||= path === '/pulls/comments/900'
@@ -165,7 +171,7 @@ it('never calls a large change Ready, and never merges it', async () => {
 
 it.each([
   ['a failed check', [review()], [{ name: 'ci', status: 'completed', conclusion: 'failure' }], 'pulld:blocked', 'large change', '`ci` failed on this commit'],
-  ['a review without its findings', [review(), { ...review(), findings: undefined }], undefined, 'pulld:needs-review', 'incomplete review output', 'A part of the answer could not be read.'],
+  ['a review without its findings', [review(), { ...review(), findings: undefined }], undefined, 'pulld:needs-review', 'partial review', 'Another part of the answer could not be read.'],
 ])('does not hide %s behind a large change', async (_name, proposals, checks, label, flag, text) => {
   const seen = await publish(proposals as SafeOutputProposal[], false, { isLargeChange: true, ...(checks ? { checks } : {}) })
   expect(seen).toMatchObject({ merged: false, labels: [label] })
@@ -221,4 +227,44 @@ it.each([
   expect(held.comment).toContain('🟡')
   expect(held).toMatchObject({ merged: false })
   expect(held.labels).not.toContain('pulld:ready')
+})
+
+describe('the rules of every ending, in the App', () => {
+  const { findings: _findings, ...rest } = review()
+  const text: SafeOutputProposal = { ...rest, body: 'The fee is added twice.' }
+
+  it.each<[string, SafeOutputProposal[], Parameters<typeof publish>[2], string]>([
+    ['a text without a list of problems', [text], {}, 'The reviewer gave no list of problems.'],
+    ['a text beside a list', [review([slow]), text], {}, 'A part of the answer has no list of problems. It wrote: The fee is added twice.'],
+    ['an answer before the run failed', [review([slow])], { status: 'failed' }, 'The run stopped after this answer.'],
+    ['an answer before somebody cancelled the run', [review([slow])], { status: 'cancelled' }, 'The run stopped after this answer.'],
+  ])('shows %s, and never merges after it', async (_name, proposals, options, line) => {
+    const seen = await publish([...proposals, { type: 'enable_auto_merge', prNumber: 12 }], false, options)
+    expect(seen.comment).toContain(line)
+    expect(seen.comment).toContain(proposals[0] === text ? 'The fee is added twice.' : 'Slow query')
+    expect(seen).toMatchObject({ merged: false, labels: ['pulld:needs-review'], check: { conclusion: 'action_required', output: { title: 'Please run the review again. A part of it is missing.' } } })
+  })
+
+  it('shows the review in the check when GitHub takes no comment', async () => {
+    const { check } = await publish([review([auth])], false, { refuses: true })
+    expect(check).toMatchObject({ conclusion: 'action_required', output: { title: 'Please read this review below.' } })
+    expect(check!.output!.text).toMatch(/^🔴 \*\*Fix 1 problem before you merge\.\*\*\n\n\*\*Auth is bypassed\.\*\*/)
+  })
+
+  it.each<[string, SafeOutputProposal[], Parameters<typeof publish>[2]]>([
+    ['a problem', [review([auth])], {}],
+    ['a missing part', [markPartialReview(review(), 'A part of the review could not be read: value.')], {}],
+    ['a run that failed', [], { status: 'failed' }],
+  ])('turns off its own auto-merge after %s', async (_name, proposals, options) => {
+    expect(await publish(proposals, false, { ...options, merges: true })).toMatchObject({ merges: false })
+  })
+
+  it('keeps its auto-merge after a ready review', async () => {
+    expect(await publish([review()], false, { merges: true })).toMatchObject({ merges: true, check: { conclusion: 'success' } })
+  })
+
+  it.each(['failed', 'cancelled'] as const)('is never green without a review, and keeps the label of an open blocker (%s)', async (status) => {
+    const seen = await publish([], true, { status })
+    expect(seen).toMatchObject({ comment: '', labels: ['pulld:blocked'], check: { conclusion: status === 'failed' ? 'failure' : 'cancelled' } })
+  })
 })

@@ -73,7 +73,8 @@ jobs:
 ```
 
 Pulldemon reads `vars.PULLD_RELAY_URL` automatically.
-If `PULLD_RELAY_URL` is unset or no daemon is online, the job exits neutrally.
+If `PULLD_RELAY_URL` is unset, the job does nothing and passes.
+If no daemon is online, see [what the check and the job show](operations.md#when-nobody-reviews-the-change).
 Customize review roles, ignored paths, and merge gates in `.pulld.yaml` without editing the GitHub Actions workflow.
 
 ## Reusable GitHub Actions workflows

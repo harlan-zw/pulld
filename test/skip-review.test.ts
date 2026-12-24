@@ -176,11 +176,11 @@ describe('a pull request that gets its review anyway', () => {
     expect(seen.comment).toContain('The author asked to skip this review. The settings of this repository do not allow that.')
   })
 
-  it('reviews when it cannot read the settings, and never ends grey when it cannot read the earlier result', async () => {
+  it('reviews when it cannot read the settings, and never ends green when it cannot read the earlier result', async () => {
     const seen = await run({ policy: 'allowSkipReview: maybe\n' })
     expect(seen.started).toBe(1)
     expect(seen.comment).toContain('We could not check if this repository allows that.')
-    await expect(run({ commentsFail: true })).rejects.toThrow('GitHub returned HTTP 403.')
+    expect(await run({ commentsFail: true })).toMatchObject({ jobFails: true, error: 'GitHub returned HTTP 403.' })
   })
 
   it.each(['command', 'label', 'button'] as const)('reviews when a person asks with a %s', async (askedBy) => {
