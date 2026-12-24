@@ -87,6 +87,8 @@ export interface RepoPulldConfig {
   optionalChecks?: string[]
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
+  /** Settings that no code reads, such as `gate.directionMode`. They change nothing, and the owner should know. */
+  unknownSettings?: string[]
   /** Ancestor `.pulld.yaml` paths merged to produce this effective configuration. */
   sourcePolicyFiles?: string[]
 }
@@ -142,6 +144,71 @@ export function defaultRepoPulldConfig(): RepoPulldConfig {
   return {
     policy: BUILTIN_REVIEW_POLICIES.balanced,
   }
+}
+
+interface KnownSettings { [name: string]: true | KnownSettings }
+const MERGE_RISK: KnownSettings = { sensitivePaths: { add: true }, ignorePaths: true, containedPaths: true }
+/** Every setting that code reads. `version` changes nothing, but nobody expects that it does. */
+const KNOWN_SETTINGS: KnownSettings = {
+  ...Object.fromEntries([
+    'version',
+    'preset',
+    'verify',
+    'reviewPrompt',
+    'inlineFollowUps',
+    'allowPushToPrBranch',
+    'autoRepair',
+    'autoMerge',
+    'autoMergeLabel',
+    'agent',
+    'model',
+    'protectedPaths',
+    'ignorePaths',
+    'aiPolicyUrl',
+    'classifierMode',
+    'nested',
+    'breakGlassLabels',
+    'reuseApprovalOnSameIntent',
+    'allowSkipReview',
+    'outsideAuthors',
+    'optionalChecks',
+    'licenseKey',
+    // An unknown name in here is an error already.
+    'prConformance',
+  ].map(name => [name, true as const])),
+  sensitivePaths: { add: true },
+  labels: { ready: true, spec: true, needsInfo: true, autoMerge: true },
+  review: { roles: true, ignorePaths: true, mergeRisk: MERGE_RISK },
+  mergeRisk: MERGE_RISK,
+  reviewers: { set: true, add: true },
+  policy: {
+    fastMerge: { minEase: true, minConfidence: true, allowSanityProof: true, docsAndDepsOnly: true, requireTestChange: true },
+    sensitivePaths: { add: true },
+    ignorePaths: true,
+    containedPaths: true,
+    repairMaxRounds: true,
+  },
+  systemProfile: { productType: true, description: true, highCostFailureModes: true, invariants: true },
+  gate: { enabled: true, skipProseOnly: true },
+}
+
+function findUnknownSettings(raw: Record<string, unknown>, known = KNOWN_SETTINGS, prefix = ''): string[] {
+  return Object.entries(raw).flatMap(([name, value]) => {
+    const inside = Object.hasOwn(known, name) ? known[name]! : undefined
+    if (inside === undefined)
+      return [prefix + name.replaceAll(/[^\w-]/g, '?').slice(0, 60)]
+    return inside !== true && isPlainObject(value) ? findUnknownSettings(value, inside, `${prefix}${name}.`) : []
+  })
+}
+
+const MAX_NAMED_SETTINGS = 20
+
+/** One sentence for the log and for `pulldemon doctor`, or nothing when every setting works. */
+export function describeUnknownSettings(names: readonly string[] | undefined): string | undefined {
+  if (!names?.length)
+    return
+  const more = names.length - MAX_NAMED_SETTINGS
+  return `Pulldemon does not know ${names.length === 1 ? 'this setting' : 'these settings'} in .pulld.yaml, so ${names.length === 1 ? 'it does' : 'they do'} nothing: ${names.slice(0, MAX_NAMED_SETTINGS).join(', ')}${more > 0 ? ` and ${more} more` : ''}.`
 }
 
 /** Parses `.pulld.yaml` text into a validated `RepoPulldConfig`, defaulting to `balanced` when empty. */
@@ -409,8 +476,10 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     licenseKey = raw.licenseKey.trim()
   }
 
+  const unknownSettings = findUnknownSettings(raw)
   return ok({
     policy: policyResult.value,
+    ...(unknownSettings.length > 0 ? { unknownSettings } : {}),
     ...(verify !== undefined ? { verify } : {}),
     ...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
@@ -883,6 +952,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
     return ok(rootConfig)
 
   const parsedByDir = new Map<string, RepoPulldConfig>()
+  const unknownSettings = [...parsedRoot.unknownSettings ?? []]
   for (const dir of ancestorDirs) {
     const relPath = `${dir}/${PULLD_CONFIG_FILENAME}`
     const layerFile = await readLayer(relPath)
@@ -896,6 +966,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
         ...parsed.value,
         sourcePolicyFiles: [relPath],
       })
+      unknownSettings.push(...(parsed.value.unknownSettings ?? []).map(name => `${name} (${relPath})`))
     }
   }
 
@@ -936,6 +1007,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
   return ok({
     ...combined,
     ...(rootConfig.optionalChecks ? { optionalChecks: rootConfig.optionalChecks } : {}),
+    ...(unknownSettings.length > 0 ? { unknownSettings } : {}),
     policy: {
       ...combined.policy,
       mergeRisk: {

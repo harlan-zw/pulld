@@ -169,6 +169,8 @@ Supported `.pulld.yaml` fields:
 | `allowSkipReview` | Set `false` to review every pull request, also when its author writes [`[skip review]`](../review-a-pull-request.md#skip-the-review-of-one-pull-request). In a subfolder, `false` counts for the files in it. Defaults to `true`. |
 | `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
 
+If the file has a setting that Pulldemon does not know, the review still runs. The log of the run and `npx pulldemon doctor` name it.
+
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
 
 ### Checks that do not count

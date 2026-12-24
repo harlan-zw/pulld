@@ -188,6 +188,7 @@ import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
   defaultRepoPulldConfig,
+  describeUnknownSettings,
   gitHubPolicyReader,
   loadEffectiveRepoPulldConfig,
   loadEffectiveRepoPulldConfigFromReader,
@@ -2758,6 +2759,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
   }
+
+  // The security pass and a repair read the same settings again.
+  const unknownSettings = options.isSecurityPass || options.requirePatchTargetPrNumber !== undefined ? undefined : describeUnknownSettings(repoConfig.unknownSettings)
+  if (unknownSettings)
+    log(`[pulld] system: Warning: ${unknownSettings}`)
 
   // Route issue triage and scheduled ci-review scans through modelTier instead of defaulting every non-PR job to flagship.
   if (!effectiveModel && effectiveModelTier === undefined) {

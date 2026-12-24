@@ -99,6 +99,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   let jobId = ''
   let job: JobSpec | undefined
   let started = 0
+  const logged: string[] = []
   let readsPartialReview = true
   const repository = { full_name: 'acme/app' }
   const pull = (body = description): JsonObject => ({
@@ -139,7 +140,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
     relayToken: 'static-client-token',
     skipSnapshot: largeDiff === undefined,
     reportReview: true,
-    onLog: () => {},
+    onLog: line => logged.push(line),
     ...(botName ? { identity: { actorLogin: botName } } : {}),
     appAuth: {
       appId: 42,
@@ -242,5 +243,5 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   if (result._tag === 'Err')
     throw new Error(result.error.message)
   const value: ActionRunResult = result.value
-  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, job, readsPartialReview }
+  return { ...seen, labels: [...seen.labels], outputs: reviewOutputs(result), jobFails: value.shouldFail, started, job, logged, readsPartialReview }
 }

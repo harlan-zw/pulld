@@ -8,7 +8,7 @@ import { readFinishedReview, readReviewResult } from '../src/review-format.ts'
 import { changesOnlyDocs } from '../src/skip-review.ts'
 import { ok } from '../src/types.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
-import { HEAD, reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
+import { HEAD, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 
 const OLD = '1'.repeat(40)
 const AT = `[\`${HEAD.slice(0, 7)}\`](https://github.com/acme/app/commit/${HEAD})`
@@ -134,6 +134,12 @@ describe('a pull request that changes only documentation', () => {
     const seen = await run({ earlier: { commit: HEAD, blocks: false } })
     expect(seen).toMatchObject({ started: 0, newComments: 0 })
     expect(readReviewResult(seen.comment)?.result).toBe('ready')
+  })
+
+  it('warns once about a setting that nobody reads, and reviews anyway', async () => {
+    const seen = await run({ path: 'src/a.ts', policy: `${TWO_PASSES}gate:\n  directionMode: live\n` })
+    expect(seen).toMatchObject({ started: 2, jobFails: false })
+    expect(seen.logged.filter(line => line.includes('does not know'))).toEqual(['[pulld] system: Warning: Pulldemon does not know this setting in .pulld.yaml, so it does nothing: gate.directionMode.'])
   })
 
   it('gets a review while an earlier problem is open', async () => {
