@@ -308,6 +308,9 @@ driverOrder:
 
 When a provider returns a capacity or rate-limit error on turn 1, the daemon places it on a 15-minute cooldown and retries the job on the next ready provider.
 
+This is only for the background service, which moves to the next provider by itself. `pulldemon review` stops and asks when your Claude Code is not ready.
+To use Codex in a local review, add `--driver codex` for one review, or put `codex` first in `driverOrder` for all of them. The background service follows the same order.
+
 If a local CLI login expires, re-authenticate on the daemon host as the daemon user:
 
 ```bash

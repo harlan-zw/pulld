@@ -5,6 +5,7 @@ import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, 
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
+import { claudeStartFolder as startFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { parseJsonSafely } from '../proposal-payload.ts'
 import { findProgram } from '../sandbox.ts'
@@ -76,11 +77,12 @@ interface CodexOutput {
   stderr: string
 }
 
-/** Runs a Codex command that needs no login. An empty Codex folder keeps the person's own settings out of the answer. */
+/** Runs a Codex command that needs no login. An empty Codex folder and a start outside the project keep all settings out of the answer. */
 async function runWithoutLogin({ binary, env }: CodexCommand, args: string[], signal?: AbortSignal): Promise<CodexOutput> {
   const emptyHome = await mkdtemp(join(tmpdir(), 'pulld-codex-'))
   return new Promise<CodexOutput>((done) => {
     execFile(binary, args, {
+      cwd: startFolder(env),
       env: { ...env, CODEX_HOME: emptyHome },
       timeout: CHECK_TIMEOUT_MS,
       ...(signal ? { signal } : {}),
@@ -129,6 +131,7 @@ async function findCodexFiles({ binary, env }: CodexCommand, signal?: AbortSigna
     let program: string | undefined
     let errors = ''
     const child = execFile(binary, ['sandbox', '-P', ':read-only', '--', 'sh', '-c', 'echo started; read -r _'], {
+      cwd: startFolder(env),
       env: { ...env, CODEX_HOME: emptyHome },
       timeout: CHECK_TIMEOUT_MS,
       ...(signal ? { signal } : {}),

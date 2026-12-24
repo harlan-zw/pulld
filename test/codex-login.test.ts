@@ -11,7 +11,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { createCodexDriver } from '../src/drivers/codex.ts'
 import { runDoctor, runLocalReview } from '../src/index.ts'
-import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 
 const canRunBwrap = spawnSync('bwrap', ['--unshare-net', '--ro-bind', '/', '/', 'true']).status === 0
 const realCodex = process.env.PULLD_TEST_CODEX ?? spawnSync('sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim()
@@ -36,6 +35,7 @@ function fakeCodex(sandbox: CommandSandbox, turn: string): string {
     'cannot start': 'echo "bwrap: No permissions to create a new namespace" >&2; exit 1',
   }[sandbox]
   return `#!/bin/sh
+[ "$1" = exec ] || pwd >> "$HOME/start-folders"
 case "$1" in
   login) if [ -e "$HOME/.codex/auth.json" ]; then echo "Logged in using ChatGPT"; exit 0; else echo "Not logged in" >&2; exit 1; fi ;;
   --version) echo "codex-cli 0.180.0" ;;
@@ -209,14 +209,20 @@ esac
       await mkdir(join(home, '.claude'))
       await writeFile(join(home, '.claude/.credentials.json'), login, { mode: 0o600 })
     }
-    const message = [
+    const profilePath = join(home, '.config/pulld/profile.yaml')
+    const setting = 'driverOrder: [codex, claude, agy, opencode, http]'
+    const always = `To always use Codex first, set this in ${profilePath}:\n  ${setting}`
+    const explain = (...more: string[]) => [
       `Can't review yet. ${cause}`,
       `Run this, then try again:\n  ${fix}`,
       'To use your ChatGPT login instead, run:\n  npx pulldemon review --base main --driver codex\nYour code then goes to OpenAI, on your own plan.',
+      ...more,
       'No code was sent. No files changed.',
     ].join('\n\n')
-    for (const driver of [undefined, 'claude'])
-      expect(await run({ driver })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message } })
+    const message = explain(always)
+    expect(await run({ driver: undefined })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message } })
+    // The person named Claude for this review, so the order is not what stops it.
+    expect(await run({ driver: 'claude' })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: explain() } })
     // A script cannot choose either, so it stops with the same words.
     const printed: string[] = []
     const print = (text: string) => printed.push(text)
@@ -226,9 +232,41 @@ esac
     const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: cause, remedy: expect.stringContaining(`\n  ${fix}\n\nTo use your ChatGPT login instead, run:\n  npx pulldemon review --driver codex\n`) })
     expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: false, detail: cause })
-    // The person's own order puts Codex first, so this is their choice.
-    for (const choice of [{ driver: 'codex' }, { driver: undefined, profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex', 'claude'] } }])
-      expect(await run(choice)).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
+    // Both ways in the message work.
+    expect(await run()).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
+    await mkdir(dirname(profilePath), { recursive: true })
+    await writeFile(profilePath, `${setting}\n`)
+    expect(await run({ driver: undefined })).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
+    // An older version of our own setup wrote this order by itself, so it is not a choice.
+    await writeFile(profilePath, 'driverOrder: [claude, codex]\n')
+    expect(await run({ driver: undefined })).toMatchObject({ _tag: 'Err', error: { message: explain(always.replace(', agy, opencode, http', '')) } })
+  })
+
+  it('shows the other ways when Claude Code is gone but its login file is still there', async () => {
+    const { home, env, run } = await signedIn({ login: false })
+    await mkdir(join(home, '.claude'))
+    await writeFile(join(home, '.claude/.credentials.json'), 'fixture', { mode: 0o600 })
+    const review = await run({ driver: undefined })
+    const steps = [
+      'Can\'t review yet. Claude Code is not on your PATH.\n\nRun this, then try again:\n  curl -fsSL https://claude.ai/install.sh | bash\n\nOr use one of these:\n',
+      // Codex is installed here, but it is signed out.
+      '\n  Your ChatGPT plan\n    Run:\n    codex login\n    npx pulldemon review --base main --driver codex\n',
+      '\n    npx pulldemon review --base main --driver http\n',
+    ]
+    for (const step of steps)
+      expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(step) } })
+    const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', remedy: expect.stringContaining('Or use one of these:') })
+    // Without Codex, the way to it starts with the install.
+    await rm(join(home, 'bin/codex'))
+    expect(await run({ driver: undefined, env: { ...env, PATH: '/usr/bin:/bin' } })).toMatchObject({ error: { message: expect.stringMatching(/Install Codex from .* Then run:\n {4}codex login\n {4}npx pulldemon review --base main --driver codex\n/) } })
+  })
+
+  it.skipIf(!canRunBwrap)('asks Codex its questions from a private folder, never from the project', async () => {
+    const { home, run } = await signedIn()
+    expect(await run()).toMatchObject({ _tag: 'Ok' })
+    const folders = (await readFile(join(home, 'start-folders'), 'utf8')).trim().split('\n')
+    expect([...new Set(folders)]).toEqual([join(home, '.cache/pulldemon/start')])
   })
 
   it.skipIf(!canRunBwrap)('says that your code goes to OpenAI before it starts, when you have no Claude Code', async () => {
