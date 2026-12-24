@@ -288,7 +288,8 @@ describe('phase 1 red-team security suite', () => {
   it('attack 7: isolates verifyCommand in bwrap PID namespace so /proc/$PPID/environ is hidden', async () => {
     const workspaceDir = '/home/runner/work/pulld/pulld'
     const isolated = buildVerifyInvocation('pnpm test:run', workspaceDir, true)
-    expect(isolated.command).toBe('bwrap')
+    // On a GitHub runner this is the real project folder, and then the name has its folder.
+    expect(isolated.command).toMatch(/^(?:\/usr\/bin\/)?bwrap$/)
     expect(isolated.args).toContain('--die-with-parent')
     expect(isolated.args).toContain('--unshare-pid')
     expect(isolated.args).toContain('--unshare-ipc')

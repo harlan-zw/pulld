@@ -91,6 +91,8 @@ import { createProgressPrinter } from './review-progress.ts'
 import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   checkServiceCopy,
+  describeOutcome,
+  explainOldServiceFile,
   formatServiceInstallText,
   getDaemonServiceStatus,
   installDaemonService,
@@ -150,6 +152,8 @@ export interface CliDeps {
   /** The path that the person started. */
   startedFrom?: string
   wait?: (ms: number) => Promise<unknown>
+  /** The daemon stopped, and no job of it is left. */
+  onDaemonStopped?: () => void
   prompt?: RelayDeployPromptFn
   now?: () => number
 }
@@ -618,6 +622,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
     ...(deps.pulldBin ? { pulldBin: deps.pulldBin } : {}),
     ...(deps.nodeBin ? { nodeBin: deps.nodeBin } : {}),
+    ...(deps.wait ? { wait: deps.wait } : {}),
   }
 
   if (args[0] === 'service') {
@@ -666,6 +671,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           stdout(`${res.value.action === 'dry_run' ? 'Dry run for pulld service uninstall' : 'Uninstalled pulld daemon service'} (${res.value.manager})\n`)
           for (const filePath of res.value.removedFiles)
             stdout(`  ${res.value.action === 'dry_run' ? 'would remove' : 'removed'} ${filePath}\n`)
+          for (const line of describeOutcome(res.value.outcome))
+            stdout(`${line}\n`)
         }
         return 0
       }
@@ -694,7 +701,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         if (parsedService.value.json)
           stdout(`${JSON.stringify(res.value)}\n`)
         else
-          stdout(`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}\n`)
+          stdout(`${[`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}`, ...describeOutcome(res.value.outcome)].join('\n')}\n`)
         if (res.value.problem)
           stderr(`${res.value.problem}\n`)
         return 0
@@ -1048,6 +1055,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY, columns: process.stderr.columns })
       const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
+        onNotice: line => stderr(`${line}\n`),
         ...(progress ? { onProgress: progress.print } : {}),
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
@@ -1236,7 +1244,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
       // The profile also drives the background service, which cannot use a login yet.
       const planLogin: AccessDecision = { _tag: 'Refused', reason: 'In its default sandbox, the background service cannot use a login. It needs an API key or a local model.' }
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin } })
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin, chatGptLogin: planLogin } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()
@@ -1386,8 +1394,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
-      if (sandboxRes._tag === 'Err')
-        return emitError(sandboxRes.error, command.json)
+      if (sandboxRes._tag === 'Err') {
+        const oldFile = await explainOldServiceFile(serviceDeps)
+        return emitError(oldFile ? { _tag: 'Configuration', message: `The daemon did not start. ${oldFile}` } : sandboxRes.error, command.json)
+      }
 
       const sandboxBackend = sandboxRes.value
       const drivers = createDefaultDrivers({
@@ -1455,6 +1465,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         process.on('SIGINT', onSigInt)
         process.on('SIGTERM', onSigTerm)
       })
+      if (daemon.activeJobIds().length === 0)
+        deps.onDaemonStopped?.()
       return 0
     }
 
@@ -2114,6 +2126,8 @@ function currentFolder(): string | undefined {
   }
 }
 
+const RELAY_CLOSE_WAIT_MS = 2000
+
 export async function runCliMain(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   // First, so that everything below uses the machine's own programs.
   const onlyInProject = keepMachineFolders(process.env, currentFolder())
@@ -2143,6 +2157,9 @@ export async function runCliMain(argv: readonly string[] = process.argv.slice(2)
         answered = true
         process.stdout.write(text)
       },
+      // A relay that is gone, or that never answers the close, keeps the connection open, and with it this process.
+      // The WebSocket of Node.js cannot drop it. The timer does not hold a process that ends by itself.
+      onDaemonStopped: () => void setTimeout(() => process.exit(), RELAY_CLOSE_WAIT_MS).unref(),
     })
     if (command === 'review' && process.exitCode === 1 && !answered)
       explainPrograms()
