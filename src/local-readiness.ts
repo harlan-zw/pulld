@@ -350,7 +350,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
       detail: requested === 'auto'
         ? 'No configured agent provider is ready for a local review.'
         : requested === 'http' && !problem ? 'You did not set up a local model.' : unavailable,
-      remedy: `Run "pulld review --driver ${alternative.kind}" or update your profile.`,
+      remedy: `Run "npx pulldemon review --driver ${alternative.kind}" or update your profile.`,
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
@@ -371,7 +371,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
-    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${keyAgent(options) === 'opencode' ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${keyAgent(options) === 'opencode' ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "npx pulldemon review --driver http".`,
     next: otherWays(options, reviewCommand),
   }
 }

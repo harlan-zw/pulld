@@ -140,7 +140,7 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
 /** One line for the status, in the time zone of this machine. Rounds up, because the lane is still paused before that. */
 export function describePause(lane: ExecutionLane, pause: LanePause, now: number = Date.now()): string {
   if (pause.by === 'person')
-    return `Paused until you run "pulld resume ${lane}".`
+    return `Paused until you run "npx pulldemon resume ${lane}".`
   const until = new Date(Math.ceil(pause.until / 60_000) * 60_000)
   const time = `${String(until.getHours()).padStart(2, '0')}:${String(until.getMinutes()).padStart(2, '0')}`
   const day = until.toDateString() === new Date(now).toDateString() ? '' : `${until.getDate()} ${MONTHS[until.getMonth()]} `
