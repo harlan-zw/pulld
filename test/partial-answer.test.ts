@@ -13,7 +13,7 @@ it.each<[string, Scenario]>([
 ])('never calls a review Ready when part of %s could not be read', async (name, scenario) => {
   const seen = await reviewPullRequest(scenario)
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'], started: scenario.jobs.length })
-  expect(seen.comment).toContain('🟡 **Please run the review again. Part of its answer was lost.**')
+  expect(seen.comment).toContain('🟡 **Please run the review again. A part of it is missing.**')
   expect(seen.comment).toContain('1 finding could not be read: "Auth is bypassed".\n')
   // The notice is about the review, not about the code, so nobody can dismiss it.
   expect(seen.comment).not.toContain('Part of this review could not be read')
@@ -28,7 +28,7 @@ it('still blocks on the findings that could be read', async () => {
   const seen = await reviewPullRequest({ jobs: [reviewed([finding('Login check is skipped')], { unread })] })
   expect(seen).toMatchObject({ check: 'failure', labels: ['pulld:blocked'] })
   expect(seen.comment).toContain('🔴 **Fix 1 problem before you merge.**')
-  expect(seen.comment).toContain('Part of the answer was lost, so run the review again. 1 finding could not be read')
+  expect(seen.comment).toContain('A part of this review is missing, so run it again. 1 finding could not be read')
   expect(seen.comment).toContain('Login check is skipped')
 })
 
@@ -51,7 +51,7 @@ it('shows each missing part on its own line, and none of it as a mention or a li
   const long = 'long text '.repeat(30)
   const parts = Array.from({ length: 12 }, (_, i) => `Part ${i + 1} could not be read: ${i === 0 ? long : ''}@octocat fixes #1.`)
   const { comment } = await reviewPullRequest({ jobs: [reviewed([], { unread: parts.join('\n') })] })
-  expect(comment).toContain('**Please run the review again. Part of its answer was lost.**')
+  expect(comment).toContain('**Please run the review again. A part of it is missing.**')
   const lines = comment.split('\n').filter(line => /^- Part \d+ could not be read/.test(line))
   expect(lines).toHaveLength(10)
   expect(comment).toContain('\n- 2 more parts are not shown.\n')
@@ -75,7 +75,7 @@ it('stays red when the next review of the same commit reaches a plan limit', asy
     const seen = await reviewPullRequest({ jobs, policy: jobs.length > 1 ? TWO_PASSES : 'preset: balanced\n', earlier: { commit: HEAD, blocks: false }, edit: () => comment })
     expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'] })
     expect(seen.comment).toContain('review check fails until a review finishes.')
-    expect(seen.comment).toMatch(jobs.length > 1 ? /The security check did not finish\./ : /Part of its answer was lost\.|The security check did not finish\./)
+    expect(seen.comment).toMatch(jobs.length > 1 ? /The security check did not finish\./ : /A part of it is missing\.|The security check did not finish\./)
     comment = seen.comment
   }
   // The limit says nothing about a new commit.

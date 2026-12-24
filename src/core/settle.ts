@@ -41,9 +41,8 @@ function isNearby(problem: StoredProblem, finding: ReviewFindingProposal): boole
 
 /**
  * Finds the earlier problem that each new finding is. The words must be the same, and the place must fit.
- * One file can have the same fault twice, so the closest pair goes first. A match far away needs the reviewer:
- * it said where the problem is now, or that the old place is repaired. A reviewer that knows no such question only
- * moves a problem when its title is there once.
+ * One file can have the same fault twice, so the closest pair goes first. A match far away needs the reviewer to say
+ * where the problem is now. A reviewer that knows no such question only moves a problem when its title is there once.
  */
 function matchProblems(raised: readonly ReviewFindingProposal[], before: readonly StoredProblem[], checks: readonly PriorCheck[] | undefined): Map<ReviewFindingProposal, StoredProblem> {
   const matches = new Map<ReviewFindingProposal, StoredProblem>()
@@ -54,7 +53,7 @@ function matchProblems(raised: readonly ReviewFindingProposal[], before: readonl
   const pairs = raised.flatMap(finding => before.flatMap((problem) => {
     if (finding.id !== undefined ? finding.id !== problem.id : !sameWords(problem, finding))
       return []
-    const { line } = readAnswer(problem, checks) ?? {}
+    const { line } = readAnswer(problem, checks, before) ?? {}
     const far = Math.min(distance(problem, finding), distance({ line }, finding))
     const fits = finding.id !== undefined || problem.line === undefined || finding.line === undefined || far <= NEARBY_LINES || once(finding)
     return fits ? [{ finding, problem, far, fixed: problem.state === 'fixed' ? 1 : 0 }] : []
@@ -80,10 +79,11 @@ function castsDoubt(problem: StoredProblem, finding: ReviewFindingProposal): boo
 const CARE = ['still there', 'cannot tell', 'gone'] as const
 
 /** Several passes can answer about one problem, or one pass twice. The most careful answer wins. */
-function readAnswer(problem: StoredProblem, checks: readonly PriorCheck[] | undefined): Omit<PriorCheck, 'id'> | undefined {
+function readAnswer(problem: StoredProblem, checks: readonly PriorCheck[] | undefined, before: readonly StoredProblem[]): Omit<PriorCheck, 'id'> | undefined {
   if (!checks)
     return
-  const answers = checks.filter(({ id }) => id === problem.id)
+  // An id can be short. One that fits two problems is no answer.
+  const answers = checks.filter(({ id }) => problem.id.startsWith(id) && before.filter(other => other.id.startsWith(id)).length === 1)
   return CARE.flatMap(answer => answers.find(check => check.answer === answer) ?? [])[0] ?? { answer: 'cannot tell' }
 }
 
@@ -124,13 +124,23 @@ export function settleProblems(input: {
       left.delete(problem)
     return { ...withFirstRating(finding, problem), id: problem?.id ?? numberId(findingFingerprint(finding), used) }
   })
+  // Only the reviewer can say that a new finding is an old problem in other words. Then it shows once, with its first id.
+  for (const problem of left) {
+    const { answer, sameAs } = readAnswer(problem, input.checks, input.before) ?? {}
+    const twin = answer === 'still there' && sameAs ? open.findIndex((finding, index) => unknown.includes(input.raised[index]!) && finding.path === problem.path && finding.id.startsWith(sameAs)) : -1
+    if (twin < 0)
+      continue
+    unknown.splice(unknown.indexOf(input.raised[twin]!), 1)
+    open[twin] = { ...withFirstRating(open[twin]!, problem), id: problem.id }
+    left.delete(problem)
+  }
   const closed: StoredProblem[] = []
   for (const problem of left) {
     if (problem.state === 'fixed') {
       closed.push(problem)
       continue
     }
-    const { answer, line } = readAnswer(problem, input.checks) ?? {}
+    const { answer, line } = readAnswer(problem, input.checks, input.before) ?? {}
     const doubtful = input.partial || (problem.path !== undefined && input.unread?.includes(problem.path)) || unknown.some(finding => castsDoubt(problem, finding))
     if (answer === 'gone' && !doubtful)
       closed.push({ ...problem, state: 'fixed', ...(input.headSha ? { commit: input.headSha } : {}) })
@@ -182,8 +192,8 @@ export function priorFindingContext(problem: StoredProblem) {
 export function withOpenProblems(review: Review, before: readonly StoredProblem[], options: { unread?: readonly string[] | undefined, dismissed?: ReadonlySet<string> } = {}): Review {
   if (!review.findings)
     return review
-  const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed })
-  return { ...review, findings: open }
+  const { open, raised } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed })
+  return { ...review, findings: open.map((finding, index) => index < raised ? finding : { ...finding, carried: true as const }) }
 }
 
 /** What the three answers mean. The same for our own problems and for those of others. */
@@ -200,3 +210,6 @@ export const PRIOR_CHECK_INSTRUCTION = [
   // This exact text was tried on 47 problems with known answers. Try it again after a change.
   ...CHECK_RULES.map(rule => rule.startsWith('"still there"') ? `${rule} Report it in findings too, with the same summary.` : rule),
 ].join('\n')
+
+/** Goes to the end of the prompt when the context holds `priorFindings`. */
+export const EARLIER_PROBLEMS_PROMPT = `Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.\n${PRIOR_CHECK_INSTRUCTION}`

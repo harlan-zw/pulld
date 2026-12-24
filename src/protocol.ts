@@ -164,6 +164,11 @@ export interface JobSpec {
   priority?: number
   idempotencyKey?: string
   metadata?: JsonObject
+  /**
+   * Set by a publisher that reads the mark of a partial review. An older one calls an open problem fixed when a review
+   * leaves it out, so without this nobody sends one. It is not in `metadata`, because a person can set that for an older Action.
+   */
+  readsPartialReview?: true
 }
 
 export interface ReviewCommentItem {
@@ -175,9 +180,12 @@ export interface ReviewCommentItem {
 
 /** What the reviewer saw when it looked for one earlier problem in the newest commit. */
 export interface PriorCheck {
+  /** The id of the problem, or its first characters. */
   id: string
   answer: 'gone' | 'still there' | 'cannot tell'
   line?: number
+  /** The new finding that says the same in other words, when the reviewer saw both. */
+  sameAs?: string
 }
 
 /** The same question about a thread that another reviewer or a person opened. */
@@ -192,6 +200,8 @@ export interface ThreadCheck {
 export interface ReviewFindingProposal {
   /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
   id?: string
+  /** An earlier problem that is still open, and that this review did not raise. Only our own code sets it. */
+  carried?: true
   summary: string
   proof: string
   fix?: string
@@ -640,11 +650,16 @@ export function parsePriorChecks(raw: unknown): PriorCheck[] | undefined {
 }
 
 function parsePriorCheck(raw: unknown): PriorCheck | undefined {
-  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{64}$/i.test(raw.id))
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{8,64}$/i.test(raw.id))
     return
   if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
     return
-  return { id: raw.id.toLowerCase(), answer: raw.answer, ...(isPositiveInt(raw.line) ? { line: raw.line } : {}) }
+  return {
+    id: raw.id.toLowerCase(),
+    answer: raw.answer,
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+    ...(typeof raw.sameAs === 'string' && /^[a-f\d]{8,64}$/i.test(raw.sameAs) ? { sameAs: raw.sameAs.toLowerCase() } : {}),
+  }
 }
 
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
@@ -1635,6 +1650,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.priority !== undefined ? { priority: raw.priority } : {}),
     ...(raw.idempotencyKey !== undefined ? { idempotencyKey: raw.idempotencyKey } : {}),
     ...(raw.metadata !== undefined ? { metadata: raw.metadata as JsonObject } : {}),
+    ...(raw.readsPartialReview === true ? { readsPartialReview: true } : {}),
   })
 }
 

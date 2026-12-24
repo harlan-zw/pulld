@@ -1,6 +1,6 @@
 🟡 **Please check 1 earlier problem. This review did not read everything.**
 
-Not checked on this commit: Anyone who can push a branch here can use the App's signing key.
+This still blocks the merge. Not checked on this commit: Anyone who can push a branch here can use the App's signing key.
 
 Read part of this change at [`cd83b57`](https://github.com/harlan-zw/pulld/commit/cd83b57818cb599f8a92ddc7f9ca7f3e5f72c682). The diff is too large to review in full. Not read: `src/fees.ts`. Tests not run.
 

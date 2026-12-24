@@ -179,7 +179,7 @@ describe('the diff of review --pr', () => {
     const { patch, review: result } = await reviewPullRequest({ 'dist/action.mjs': '+minified()\n', 'src/money.ts': money })
     expect(patch).not.toContain('minified()')
     expect(result.outcome).toBe('look')
-    expect(result.renderedMarkdown).toContain('**Please check that `dist/action.mjs` matches the code. No problems found.**')
+    expect(result.renderedMarkdown).toContain('**Please check that `dist/action.mjs` matches the code. No problems found in the rest.**')
     expect(result.renderedMarkdown).toContain('Not read: `dist/action.mjs`. Built files are not read.')
   })
 
@@ -206,8 +206,10 @@ describe('the diff of review --pr', () => {
   })
 
   it('shows no part of a private key when the limit cuts it', async () => {
-    const { patch } = await reviewPullRequest({ 'notes.txt': `+start\n+-----BEGIN PRIVATE KEY-----\n${'+MIIEvAIBADANBgkqhkiG9w0BAQ\n'.repeat(20_000)}+-----END PRIVATE KEY-----\n` })
+    const { patch } = await reviewPullRequest({ 'notes.txt': `+start\n${'+text\n'.repeat(87_000)}+-----BEGIN PRIVATE KEY-----\n${'+MIIEvAIBADANBgkqhkiG9w0BAQ\n'.repeat(400)}+-----END PRIVATE KEY-----\n` })
     expect(patch).toContain('+start')
+    expect(patch).toContain('[REDACTED_PRIVATE_KEY]')
     expect(patch).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQ')
+    expect(patch).not.toContain('END PRIVATE KEY')
   })
 })

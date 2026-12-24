@@ -45,7 +45,7 @@ export function renderReviewComment(options: SafePublisherOptions, proposal: Rev
     closed: settled.closed.map(problem => ({ ...problem, summary: clean(problem.summary) })),
     // GitHub can refuse an inline comment, so the notes of an old release stay here too.
     ...(proposal.findings ? {} : { prose: [clean(proposal.body), proposal.comments.map(note => `- \`${note.path}:${note.line}\` ${clean(note.body)}`).join('\n')].filter(Boolean).join('\n\n') }),
-    ...(facts.leftOut ? { leftOut: facts.leftOut } : {}),
+    ...(facts.leftOut ? { textLeftOut: facts.leftOut } : {}),
     suggestUpdate: input.suggestUpdate,
     ...(settled.lostBlockers > 0 ? { lostBlockers: settled.lostBlockers } : {}),
     ...(files > 0 ? { files } : {}),
@@ -58,7 +58,7 @@ export function renderReviewComment(options: SafePublisherOptions, proposal: Rev
     ...(lost.length > 0 ? { lostAnswer: lost } : {}),
     // Without the diff, only the paths can tell that a person must look.
     ...(diffText === undefined && riskFlag?.kind === 'delicate' ? { caution: describeCaution(riskFlag.reason) } : {}),
-    ...(partial?.previousBlocked ? { uncleared: true } : {}),
+    ...(partial?.previousBlocked ? { notCleared: true } : {}),
     ...(options.autoMergeEnabled ? { autoMerge: true } : {}),
   })
   // The label says already that a machine wrote it.

@@ -1,8 +1,8 @@
-import type { ReportedChecks } from './render.ts'
+import type { CleanResult, ReportedChecks } from './render.ts'
 import { CHECKS_COVERAGE_SPOT, CHECKS_RUNNING, CHECKS_UNFINISHED, checksHeadline, describeFailedCheck } from './render.ts'
 import { formatResultMarker, readResultMarker } from './result.ts'
 
-const HEADLINE_SPOT = /<!-- pulld:checks:(found|left):(\d+) -->$/
+const HEADLINE_SPOT = /<!-- pulld:checks:(found|important|new|left):(\d+) -->$/
 
 /**
  * Finds the places in a comment that wait for the checks. The hidden result decides, never the words.
@@ -22,7 +22,7 @@ function findWaiting(body: string) {
   if (first < 0)
     return { stored, lines, marker, coverage, read }
   const [spot, kind, notes] = HEADLINE_SPOT.exec(lines[first]!)!
-  const result = { fixed: kind === 'left', notes: Number(notes) }
+  const result: CleanResult = { kind: kind as CleanResult['kind'], notes: Number(notes) }
   const ours = (['running', 'unfinished'] as const).map(state => `🟡 **${checksHeadline(result, state)}**${spot}`)
   return ours.includes(lines[first]!) ? { stored, lines, marker, coverage, read, headline: { at: first, spot, result } } : undefined
 }

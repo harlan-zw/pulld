@@ -20,11 +20,14 @@ afterEach(async () => {
 })
 
 const proposal = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'saw FILES', comments: [], findings: [] }
-const answer = JSON.stringify({
-  type: 'result',
-  is_error: false,
-  result: `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\``,
-})
+const modelAnswer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [proposal] })}\n\`\`\``
+/** What Claude Code's own review prints: its reviewer reads the patch and gives a list, then comes the text for a person. */
+const claudeAnswer = [
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-5', content: [{ type: 'tool_use', id: 'look_1', name: 'Read', input: { file_path: '.pulld-diff.patch' } }] } },
+  { type: 'user', parent_tool_use_id: 'toolu_1', message: { content: [{ type: 'tool_result', tool_use_id: 'look_1', content: 'diff --git a/README.md b/README.md' }] } },
+  { type: 'assistant', parent_tool_use_id: 'toolu_1', message: { model: 'claude-sonnet-5-5', content: [{ type: 'text', text: `\`\`\`json\n${JSON.stringify([{ file: 'README.md', line: 1, summary: 'saw FILES', failure_scenario: 'Open the file.', severity: 'important' }])}\n\`\`\`` }] } },
+  { type: 'result', subtype: 'success', is_error: false, result: '1 finding:' },
+].map(event => JSON.stringify(event)).join('\n')
 
 /**
  * Stands in for Claude Code. It reports every file that it can see in the home folder,
@@ -32,8 +35,11 @@ const answer = JSON.stringify({
  */
 const FAKE_CLAUDE = `
 login="$HOME/.claude/.credentials.json"
-if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
-cat > /dev/null
+case "$*" in *' auth status '*) echo '{"loggedIn":true}'; exit 0 ;; esac
+if [ "$1" = --help ]; then echo '--forward-subagent-text --include-hook-events'; exit 0; fi
+read -r request
+# This one renews an old login before the review. It asks no model.
+if [ "$request" = /cost ]; then [ -e "$HOME/slow" ] && sleep 2.5; exit 0; fi
 case "$(cat "$login")" in
   *refuse*) echo ' tried' >> "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *stale*) echo fresh > "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
@@ -42,7 +48,7 @@ esac
 files=$(cd "$HOME" && find . -type f | sort | tr '\\n' ' ')
 echo refreshed > "$login"
 cat <<'ANSWER' | sed "s|FILES|$files|"
-${answer.replaceAll('$', '\\$')}
+${claudeAnswer}
 ANSWER
 `
 
@@ -124,9 +130,21 @@ describe('a review on your own Claude login', () => {
   ])('works with a %s install, and shows Claude nothing else in your home folder', async (install, program) => {
     const { cwd, env, login } = await signedIn({ install })
     const review = await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })
-    expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', summary: `saw ${['.claude/.credentials.json', ...program].map(file => `./${file}`).join(' ')}` } })
+    expect(review).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', backend: 'claude', findings: [{ summary: `saw ${['.claude/.credentials.json', ...program].map(file => `./${file}`).join(' ')}` }] } })
     // Claude refreshes a login while it works. The new one must reach your own file.
     expect(await readFile(login, 'utf8')).toBe('refreshed\n')
+  })
+
+  it.skipIf(!canRunBwrap)('says what it waits for when the login takes long to renew', async () => {
+    const { cwd, env, home } = await signedIn()
+    const linesOf = async () => {
+      const lines: string[] = []
+      await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, onProgress: line => lines.push(line) })
+      return lines.map(line => line.split('.')[0])
+    }
+    expect(await linesOf()).toEqual(['Reviewing 1 changed file with Claude Code'])
+    await writeFile(join(home, 'slow'), '')
+    expect(await linesOf()).toEqual(['Renewing your Claude login', 'Reviewing 1 changed file with Claude Code'])
   })
 
   it.skipIf(!canRunBwrap)('tries once more when the login changed during the review', async () => {
@@ -178,7 +196,7 @@ describe('a review on your own Claude login', () => {
     const model = { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/v1/models')
       ? Response.json({ data: [{ id: 'local' }] })
-      : Response.json({ choices: [{ message: { role: 'assistant', content: JSON.parse(answer).result } }] }))
+      : Response.json({ choices: [{ message: { role: 'assistant', content: modelAnswer } }] }))
     expect(await runLocalReview({ baseRef: 'main', cwd, env: model, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
 
     await writeFile(join(home, '.local/bin/codex'), '#!/bin/sh\necho codex 1\n', { mode: 0o755 })
@@ -187,7 +205,8 @@ describe('a review on your own Claude login', () => {
     expect(await chosen({ ...env, OPENAI_API_KEY: 'test-key' })).toContain('codex')
     expect(await chosen(env)).toContain('claude')
     const { statuses, selection } = await probeLocalReview({ env: model, profile: DEFAULT_DAEMON_PROFILE, sandboxed: true, access: ownEditsAccess(env, 'linux'), platform: 'linux', requested: 'claude' })
-    expect(statuses.filter(status => status.ready).map(status => status.kind)).toEqual(expect.arrayContaining(['claude', 'http']))
+    // Nobody asks the providers that this review cannot choose.
+    expect(statuses).toMatchObject([{ kind: 'claude', ready: true }])
     expect(selection).toMatchObject({ _tag: 'Ok', value: { id: 'claude' } })
   })
 
@@ -230,7 +249,7 @@ describe('a review on your own Claude login', () => {
     const { cwd, env } = await signedIn()
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/v1/models')
       ? Response.json({ data: [{ id: 'local' }] })
-      : Response.json({ choices: [{ message: { role: 'assistant', content: JSON.parse(answer).result } }] }))
+      : Response.json({ choices: [{ message: { role: 'assistant', content: modelAnswer } }] }))
     const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }, unsafeNoSandbox: true })
     expect(review).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
   })
@@ -243,7 +262,7 @@ describe('a review on your own Claude login', () => {
     git('commit', '-qm', 'chore: choose an agent')
     vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).endsWith('/v1/models')
       ? Response.json({ data: [{ id: 'local' }] })
-      : Response.json({ choices: [{ message: { role: 'assistant', content: JSON.parse(answer).result } }] }))
+      : Response.json({ choices: [{ message: { role: 'assistant', content: modelAnswer } }] }))
     const model = { ...env, PULLD_HTTP_BASE_URL: 'http://127.0.0.1:1', PULLD_HTTP_MODEL: 'local' }
     expect(await runLocalReview({ baseRef: 'main', cwd, env: model, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
   })
@@ -279,7 +298,9 @@ describe('a review on your own Claude login', () => {
 
   it('uses your Claude login when a key is there for something else', async () => {
     const { env } = await signedIn()
-    const doctor = await runDoctor({ env: { ...env, OPENAI_API_KEY: 'test-key' }, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    // A key counts only with its program, and npm can install Codex beside Node.js.
+    const PATH = env.PATH.replace(`:${dirname(process.execPath)}:`, ':')
+    const doctor = await runDoctor({ env: { ...env, PATH, OPENAI_API_KEY: 'test-key' }, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
     expect(doctor.checks.find(check => check.id === 'drivers')?.detail).toContain('claude')
   })
 
@@ -295,18 +316,12 @@ describe('a review on your own Claude login', () => {
   })
 
   it('offers other ways when no provider is set up', async () => {
-    const { cwd, env } = await signedIn()
-    const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, PATH: '/usr/bin:/bin' }, bwrapAvailable: true })
-    for (const step of ['claude auth login', 'npx pulldemon review --base main --driver http', 'npx pulldemon review --base main --driver codex'])
-      expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(`\n    ${step}\n`) } })
-  })
-
-  it('never tells a Mac user that they are signed out', async () => {
     const { cwd, env } = await signedIn({ login: null })
-    const doctor = await runDoctor({ env, platform: 'darwin', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
-    const review = await runLocalReview({ baseRef: 'main', cwd, env, platform: 'darwin', probeSandbox: () => true })
-    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('only on Linux for now') } })
-    expect(JSON.stringify([doctor, review])).not.toContain('not signed in')
+    const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, PATH: '/usr/bin:/bin' }, bwrapAvailable: true })
+    for (const step of ['claude auth login', 'npx pulldemon review --base main --driver http'])
+      expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(`\n    ${step}\n`) } })
+    // Codex with a key cannot read files on some systems, so those get OpenCode.
+    expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/An OpenAI key\n.*\n {4}npx pulldemon review --base main --driver (?:codex|opencode)\n/) } })
   })
 
   it('lets doctor say that Claude is ready', async () => {

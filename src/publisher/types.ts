@@ -96,6 +96,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   partial?: PartialReview
   /** The release that reviewed cannot answer whether an earlier problem is gone. */
   outdatedReviewer?: boolean
+  /** Set when the caller did not read the earlier review, so the publisher keeps a blocker that `partial` does not clear. */
+  keepEarlierBlocker?: boolean
   /** Names the files that a rule left out of the review. */
   notRead?: string
   facts?: ReviewFacts

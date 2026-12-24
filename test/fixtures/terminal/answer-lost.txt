@@ -9,8 +9,8 @@ Fix 1 problem before you push.
   Fix: Keep the key in a trusted publisher. Give pull requests a short-lived
   key for this repository only.
 
-Part of the answer was lost, so run the review again. One finding could not
-be read: "The key is printed in the log".
+A part of this review is missing, so run it again. One finding could not be
+read: "The key is printed in the log".
 
 Read the changed file since main. Tests not run.
 Next: fix it, then review again:
