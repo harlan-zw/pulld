@@ -1,6 +1,6 @@
 # Review a pull request
 
-Review any pull request that you can open, on a public or private repository. Pulldemon posts nothing until you ask.
+Review a pull request on a public or private repository. Pulldemon posts nothing until you ask.
 
 ## Before you start
 
@@ -27,6 +27,8 @@ You can also paste the address of the pull request.
 npx pulldemon review https://github.com/owner/repo/pull/123
 ```
 
+If your company has its own GitHub server and you use `GH_ENTERPRISE_TOKEN`, paste the address, or set `GH_HOST` to the name of the server.
+
 If you have already checked out another person's branch, install Pulldemon once, and start it without `npx`:
 
 ```bash
@@ -44,6 +46,18 @@ A very large repository gets a review of the diff alone. Pulldemon tells you so,
 - 25,000 files and folders, or 256 MB of files
 - 25 MB after packing
 
+## Whose pull request is it?
+
+From 0.29.0, you can review your own pull requests with your Claude or ChatGPT login. A model on your machine can review any pull request.
+
+| Who opened it | Claude or ChatGPT login | API key | Model on your machine |
+| --- | --- | --- | --- |
+| You, from a branch of the same repository | Yes | Yes | Yes |
+| A teammate or a bot | No | After you turn it on | Yes |
+| Anyone, from a fork | Never | After you turn it on | Yes |
+
+[Choose whose changes you review](guides/whose-changes.md) shows the settings, and how Pulldemon knows whose change it is.
+
 ## Post the result
 
 ```bash
@@ -58,8 +72,10 @@ If the pull request closes, gets a new commit or changes its base branch during 
 
 ## Set your own rules
 
-Add a `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` file to the repository. Pulldemon gives it to the model with each review.
-It reads the rules from the branch you merge into. In a review from your terminal, a pull request cannot change its own rules.
+Add a `CLAUDE.md`, and Claude looks for it. Other models get your `REVIEW.md`, `AGENTS.md` or `CLAUDE.md` with each review.
+To give Claude your own instructions, set `reviewPrompt` in `.pulld.yaml`. Claude then follows them in place of its own `/code-review`.
+
+Pulldemon reads the rules from the branch you merge into. In a review from your terminal, a pull request cannot change its own rules.
 
 `.pulld.yaml` holds the other settings. See [Configure workflows](guides/workflows.md).
 
