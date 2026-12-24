@@ -1032,6 +1032,20 @@ describe('claude driver', () => {
     expect(calls[0]!.options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
   })
 
+  it.each([
+    ['its owner chose no sandbox', {}, 'Edit,Write,Bash'],
+    ['the service has its own logins', { PULLD_OUTER_SANDBOX: '1', PULLD_OWN_LOGINS: '1' }, 'Edit,Write,Bash'],
+    ['the service shares the login of its owner', { PULLD_OUTER_SANDBOX: '1' }, undefined],
+  ])('lets Claude change files in a repair when %s', async (_name, env, allowed) => {
+    const { spawn, calls } = createMockSpawn([{ pid: 11300, exitCode: 0, stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, session_id: 's', result: VALID_COMMENT_BLOCK })}\n`] }])
+    const folder = await mkdtemp(join(tmpdir(), 'pulld-tools-'))
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['comment', 'propose_patch'] }), trustTier: 'trusted', sandbox: { workspaceDir: folder, agentConfigDir: folder, mcps: {} } })
+    await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: folder, ...env }, checkAuth: async () => ok({ authenticated: true }), renewLogin: async () => {} }).run(ctx)
+    const { args } = calls[0]!
+    expect(args.includes('--allowedTools') ? args[args.indexOf('--allowedTools') + 1] : undefined).toBe(allowed)
+    await rm(folder, { recursive: true, force: true })
+  })
+
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
     const { spawn, calls } = createMockSpawn([
       {
@@ -1073,7 +1087,8 @@ describe('claude driver', () => {
     expect(call.args).toContain('/tmp/strict-mcp.json')
     const allowedToolsIdx = call.args.indexOf('--allowedTools')
     expect(allowedToolsIdx).toBeGreaterThan(-1)
-    expect(call.args[allowedToolsIdx + 1]).toBe('mcp__dev__*')
+    // Claude refuses a tool that it only offers. Nobody is there to answer its question.
+    expect(call.args[allowedToolsIdx + 1]).toBe('Edit,Write,Bash,mcp__dev__*')
     expect(call.options.env?.WRAPPED).toBe('1')
 
     const { ctx: abortCtx, controller } = makeContext({ job, trustTier: 'trusted' })

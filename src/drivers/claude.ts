@@ -11,7 +11,7 @@ import { checkClaudeAuthentication, renewClaudeLogin } from '../claude-readiness
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
-import { hasOwnLogins } from '../service-logins.ts'
+import { hasOwnLogins, isInOuterSandbox } from '../service-logins.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
@@ -340,9 +340,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     ]
 
     if (ctx.trustTier === 'trusted') {
-      const mcpNames = Object.keys(ctx.sandbox.mcps)
-      if (mcpNames.length > 0)
-        args.push('--allowedTools', mcpNames.map(name => `mcp__${name}__*`).join(','))
+      // `--tools` only offers a tool. With `--print` nobody can answer a question, so Claude refuses each use that nothing allows.
+      // A shell could write a hook into a folder that the service shares with its owner, so there Claude only suggests a patch.
+      const sharesLogin = isInOuterSandbox(baseEnv) && !hasOwnLogins(baseEnv)
+      const allowed = [...(sharesLogin ? [] : ['Edit', 'Write', 'Bash']), ...Object.keys(ctx.sandbox.mcps).map(name => `mcp__${name}__*`)]
+      if (allowed.length > 0)
+        args.push('--allowedTools', allowed.join(','))
     }
 
     if (model && model.trim().length > 0)
