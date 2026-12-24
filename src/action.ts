@@ -80,6 +80,7 @@ import {
   gitHubPolicyReader,
   inspectBotPrComments,
   isWorkspaceCheckedOutAtSha,
+  LARGE_PR_DIFF_CHARS,
   loadStateIssue,
   toStateIssueJson,
   verifyPendingCiBlockedByGitHub,
@@ -189,6 +190,7 @@ import { fitReviewDiff, isGeneratedPath, readingOrder } from './review-diff.ts'
 import {
   commitLink,
   describePartialReview,
+  describeUnprovenRead,
   describeUnreadFiles,
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
@@ -3443,7 +3445,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(metadataFit?.omittedFiles ?? []),
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
   ], isGenerated)
-  const notRead = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
+  const unreadFiles = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
+  const isLargeChange = (diffText ?? baseMetadata?.prDiff?.toString() ?? '').length > LARGE_PR_DIFF_CHARS
+  const notRead = [unreadFiles, isLargeChange ? describeUnprovenRead('reviewer', []) : undefined].filter(Boolean).join(' ') || undefined
   const securityDiffDelivered = willUploadSnapshot
     ? snapshotHasPinnedDiff
     : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
@@ -5132,9 +5136,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
     return typeof login === 'string' ? login : 'github-actions[bot]'
   }
+  /** False when auto-merge may still be on without a person behind it. */
+  const stopAutoMerge = async (): Promise<boolean> => options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
+    || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
   const readPlanLimit = async (result: string, reported: typeof limit): Promise<PlanLimit> => {
-    const merges = options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
-      || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
+    const merges = await stopAutoMerge()
     // The label was set by the last finished review, so it still counts when the comments cannot be read.
     const blocked = blocksMerge(previousReview) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
@@ -5500,16 +5506,19 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
-    // A file that nobody read can run code, so a person must look before the merge.
+    // Code that nobody read can run, so a person must look before the merge.
     const governance: typeof decided = notRead && postReviewProposal
       ? {
           ...decided,
           autoMergeAllowed: false,
           autoMergeDenyReason: decided.autoMergeDenyReason ?? notRead,
-          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: 'file not read' } }),
+          ...(decided.riskFlag || decided.blockingCount > 0 || decided.changesRequested ? {} : { riskFlag: { kind: 'review' as const, label: unreadFiles ? 'file not read' : 'large change' } }),
         }
       : decided
     postReviewGovernance = governance
+    // Pulldemon can have turned on auto-merge for an earlier and smaller commit.
+    if (isLargeChange && postReviewProposal && !await stopAutoMerge())
+      autoMergeUnsafeStateReason = 'Could not confirm that auto-merge is off. Turn it off before you merge.'
 
     // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
     // fail the check run and withhold post_review (no Ready verdict or reviewed-SHA marker) and auto-merge.

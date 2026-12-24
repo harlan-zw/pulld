@@ -148,6 +148,11 @@ export function describePartialReview(partial: PartialReview): string {
   return `${cleanLongLine(partial.reason).replace(/[.\s]+$/, '')}.${files.length > 0 ? ` Left out: ${listed}${more}.` : ''}`
 }
 
+/** Says that nothing proves a full look at a large change. `files` are the ones with a line that we did not see. */
+export function describeUnprovenRead(reader: 'reviewer' | 'security check', _files: readonly string[]): string {
+  return `Large change: we could not confirm that the ${reader} read all of it.`
+}
+
 const MAX_LISTED_UNREAD_PARTS = 10
 
 /** Names each part of the answer that nobody could read, one on each line. */
