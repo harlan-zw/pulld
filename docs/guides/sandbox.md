@@ -41,25 +41,21 @@ pulld init --relay https://pulld-relay.<your-subdomain>.workers.dev
 ### Sign in for the daemon
 
 The daemon has its own login, in folders of its own. Your `~/.claude` and `~/.codex` stay out of the sandbox.
-Make the folders first, also if you use only one of the programs:
+Sign in once with each program that the daemon may use:
+
+```bash
+pulldemon service login claude
+pulldemon service login codex
+```
+
+This opens the normal sign-in of the program, and saves the login in `~/.local/share/pulld/agents`.
+If you use neither program, make the two empty folders. The unit needs them:
 
 ```bash
 install -d -m 700 ~/.local/share/pulld ~/.local/share/pulld/agents/claude ~/.local/share/pulld/agents/codex
 ```
 
-Then sign in once with each program that the daemon may use. For Claude Code:
-
-```bash
-CLAUDE_CONFIG_DIR=~/.local/share/pulld/agents/claude claude auth login
-```
-
-For Codex:
-
-```bash
-CODEX_HOME=~/.local/share/pulld/agents/codex codex login
-```
-
-Claude Code and Codex renew this login by themselves. It is separate from your own login, so the two never overwrite each other.
+The daemon keeps this login fresh. It is separate from your own login, so the two never overwrite each other.
 Your own settings, such as a model in `~/.codex/config.toml`, do not reach the daemon.
 
 **Use these folders only for the sign-in. Do not start Claude Code or Codex with them.**
@@ -97,41 +93,37 @@ PULLD_DAEMON_TOKEN=<your-daemon-token>
 
 ### Sign in again
 
-If a login has ended, stop the daemon and start with a new folder. For Claude Code:
+If a login has ended, sign in again. For Claude Code:
 
 ```bash
-systemctl --user stop pulld-daemon.service
-rm -rf ~/.local/share/pulld/agents/claude
-install -d -m 700 ~/.local/share/pulld/agents/claude
+pulldemon service login claude
 ```
 
-Sign in as you did the first time:
-
-```bash
-CLAUDE_CONFIG_DIR=~/.local/share/pulld/agents/claude claude auth login
-```
-
-Then start the daemon:
-
-```bash
-systemctl --user start pulld-daemon.service
-```
-
-For Codex, do the same with `agents/codex` and the line for Codex. If you use Docker, stop and start the container instead of the unit.
+For Codex, use `pulldemon service login codex`. The next job uses the new login. If the daemon had no login for that program before, restart it with `systemctl --user restart pulld-daemon.service`.
 
 ### If you copied this unit before
 
-The new example keeps your own Claude and Codex folders out of the sandbox. If you copied the old one, replace it:
+The new example keeps your own Claude and Codex folders out of the sandbox, and each repair gets a home folder of its own. If you copied an older one, replace it:
 
-1. Update Pulldemon to 0.29.0 or later. An older version does not know `--secrets-file` and restarts again and again.
-2. Make the folders and [sign in for the daemon](#sign-in-for-the-daemon).
+1. Update Pulldemon to 0.29.1 or later.
+2. [Sign in for the daemon](#sign-in-for-the-daemon).
 3. [Copy the unit again](#install-and-enable-the-unit), and repeat your own changes to it.
 4. Restart it with `systemctl --user daemon-reload` and `systemctl --user restart pulld-daemon.service`.
 
 ### What each job may do
 
-Jobs in this setup share one home folder, and what a job leaves in the two login folders stays there after a restart.
-**Use repairs only for repositories that you trust equally.**
+Each job with Claude Code, Codex or OpenCode gets a home folder and a settings folder of its own. The next job never sees them.
+So a repair cannot leave a setting, a hook, a plugin, a skill or an instruction file for a later job.
+The line `Environment=PULLD_OWN_LOGINS=1` in the unit turns this on. Use it only when the two login folders belong to the daemon alone, as in this guide.
+
+A repair has a shell, so some limits stay:
+
+- **It can read the login of its own program.** This is the login of the daemon, not your own. A repair with Codex can also change that login, because Codex saves a renewed login there.
+- **The other files of the sandbox need util-linux 2.40 or later,** such as in Ubuntu 26.04 or Debian 13, and a Linux kernel with Landlock. On an older system, a repair can still open the login of the other program and the files of a job that runs at the same time.
+- **Antigravity uses one folder for all jobs.** Do not add it to this unit.
+- **Node.js through mise:** a repair may not find it, because the mise shims read your home folder. Put the folder of the real Node.js on `PATH`.
+
+**Use repairs only for repositories that you trust.**
 
 - **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
 - **An answer to a comment only reads too.** So does each job for a change from outside the repository, also a repair that you ask for.
@@ -139,16 +131,16 @@ Jobs in this setup share one home folder, and what a job leaves in the two login
 
 Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
 For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
-With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
+With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews.
 With `pulldemon service install`, `pulldemon status` shows which programs are not for reviews.
 
 In a sandbox for each job, a review with Claude Code gets your Claude login file to read, and nothing else from your home folder. It cannot change the file. Claude Code outside the sandbox renews it before each review. A repair gets no login, because it has a shell.
 
-With `PULLD_OUTER_SANDBOX=1`, all jobs share one home folder and one temporary folder. A review then starts with all other files closed.
+With `PULLD_OUTER_SANDBOX=1`, all jobs run in one sandbox. A review then starts with all other files closed.
 The agent program can open the project, the system folders and its own login. It cannot open the login of another program, the profile, or the files of another job.
 Claude Code also cannot open your earlier sessions. OpenCode and Antigravity can, because they keep them beside the login.
 The program can still see the command lines of other processes.
-This needs util-linux 2.40 or later, such as in Ubuntu 26.04 or Debian 13, and a Linux kernel with Landlock. `pulldemon status` says if it works on your machine.
+This also needs util-linux 2.40 and Landlock. The log of the daemon says if it works on your machine.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 
@@ -229,6 +221,7 @@ docker run --rm -it \
   -e CLAUDE_CONFIG_DIR=/home/pulld/.claude \
   -v "$HOME/.local/share/pulld/agents/claude:/home/pulld/.claude" \
   -v "$HOME/.local/share/pulld/agents/codex:/home/pulld/.codex" \
+  -e PULLD_OWN_LOGINS=1 \
   pulld-daemon:latest \
   start --profile /home/pulld/.config/pulld/profile.yaml
 ```
@@ -245,7 +238,7 @@ Never mount host `~/.claude`, `~/.codex`, `~/.ssh`, `~/.config/gh`, repositories
 ## Troubleshooting
 
 - **`bwrap: setting up uid map: Permission denied`:** Confirm `NoNewPrivileges=yes` is omitted in the systemd unit. On Ubuntu 24.04, also [turn on the rule for Bubblewrap](../limits-and-failures.md#ubuntu-2404-blocks-the-sandbox).
-- **`bwrap: Can't find source path …/agents/claude`:** One of the two login folders is missing. [Sign in again](#sign-in-again) for that program. If you do not use it, make only its folder.
+- **`bwrap: Can't find source path …/agents/claude`:** One of the two login folders is missing. `pulldemon service login` makes both. Without a login, [make only the folders](#sign-in-for-the-daemon).
 - **A job waits and never starts, and the log says nothing:** The daemon may have no login. Look for the login files:
 
   ```bash
@@ -253,7 +246,7 @@ Never mount host `~/.claude`, `~/.codex`, `~/.ssh`, `~/.config/gh`, repositories
   ```
 
   If the file of your program is missing, [sign in again](#sign-in-again).
-- **`Claude authentication failed. Run claude auth login, then retry.`** or **`Codex authentication failed. Run codex login, then retry.`:** The login of the daemon has ended. These commands alone sign in you, not the daemon. [Sign in again](#sign-in-again) for the daemon instead.
+- **`Claude authentication failed. Run claude auth login, then retry.`** or **`Codex authentication failed. Run codex login, then retry.`:** The login of the daemon has ended. These commands sign in you, not the daemon. [Sign in again](#sign-in-again) for the daemon instead.
 - **`bwrap: execvp pulld: No such file or directory`:** Add `--ro-bind` for the directory containing your `node` and `pulld` binaries and include it in `Environment=PATH=...`.
 - **Auth permission errors in Docker:** Match container UID and GID to your host user (`id -u` and `id -g`) so the container can refresh CLI auth files.
 - **DNS resolution failures inside `bwrap`:** Keep `--ro-bind-try /run/systemd/resolve /run/systemd/resolve` and `--ro-bind /etc /etc` so `/etc/resolv.conf` remains readable.

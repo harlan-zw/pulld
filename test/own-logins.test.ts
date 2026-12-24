@@ -155,7 +155,8 @@ describe.runIf(process.platform === 'linux')('pulldemon service login', () => {
     expect(await signIn(program, script)).toMatchObject({ code: 0, text: expect.stringContaining('The service now has its own') })
     expect(await readFile(join(agents(), program, file), 'utf8')).toBe('new\n')
     expect((await stat(join(agents(), program, file))).mode & 0o777).toBe(0o600)
-    expect(await readdir(agents())).toEqual([program])
+    // The example unit mounts both folders, and does not start when one is missing.
+    expect(await readdir(agents())).toEqual(['claude', 'codex'])
     expect(await readFile(join(agents(), program, 'config.toml'), 'utf8')).toBe('planted')
   })
 
@@ -164,7 +165,7 @@ describe.runIf(process.platform === 'linux')('pulldemon service login', () => {
     await writeFile(join(agents(), 'claude/.credentials.json'), 'old')
     expect(await signIn('claude', 'echo half > "$CLAUDE_CONFIG_DIR/.credentials.json"; exit 1')).toMatchObject({ code: 1, text: expect.stringContaining('The service keeps the login that it had.') })
     expect(await readFile(join(agents(), 'claude/.credentials.json'), 'utf8')).toBe('old')
-    expect(await readdir(agents())).toEqual(['claude'])
+    expect(await readdir(agents())).toEqual(['claude', 'codex'])
   })
 
   it('says how to use it for another program', async () => {

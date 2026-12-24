@@ -52,7 +52,9 @@ export async function signInForService(program: LoginProgram, { env, platform = 
   if (platform !== 'linux')
     return err({ _tag: 'Configuration', message: 'A service has its own login only on Linux. Other systems keep it outside of any folder.' })
   const folder = serviceLoginFolder(program, env)
-  await mkdir(folder, { recursive: true, mode: 0o700 })
+  // The example unit for an outer sandbox mounts the folder of each program.
+  for (const each of Object.keys(PROGRAMS).filter(isLoginProgram))
+    await mkdir(serviceLoginFolder(each, env), { recursive: true, mode: 0o700 })
   const signIn = await mkdtemp(join(dirname(folder), '.sign-in-'))
   try {
     const failure = await new Promise<string | undefined>((resolve) => {
