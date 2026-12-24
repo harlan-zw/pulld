@@ -79,7 +79,6 @@ import {
   fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
-  gitHubPolicyReader,
   inspectBotPrComments,
   isWorkspaceCheckedOutAtSha,
   loadStateIssue,
@@ -184,6 +183,7 @@ import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
   defaultRepoPulldConfig,
+  gitHubPolicyReader,
   loadEffectiveRepoPulldConfig,
   loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
@@ -385,8 +385,8 @@ function describeStoppedSecurityCheck(limit: PlanLimit | undefined, reason: Revi
 }
 
 /** The label asks a person to look when no check passed, so the text must not be green either. */
-function describeCi({ ci, checks }: Awaited<ReturnType<typeof readReviewCi>>): ReportedChecks {
-  return checks ?? { state: ci === 'passed' ? 'skipped' : ci === 'unverified' ? 'unread' : 'none' }
+function describeCi({ ci, checks, optional }: Awaited<ReturnType<typeof readReviewCi>>): ReportedChecks {
+  return checks ?? { state: ci === 'passed' ? 'skipped' : ci === 'unverified' ? 'unread' : 'none', ...(optional?.length ? { optional } : {}) }
 }
 const UNREAD_PULL_REQUEST = 'The pull request could not be read again before the review.'
 /** Why a machine put a review off, in the words of the comment. */
@@ -1577,6 +1577,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
               prNumber: effectivePrNumber,
               trust: options.statusReviewAppId ? { appId: options.statusReviewAppId } : getTrustOptions(),
               runUrl: safeRunUrl,
+              optionalChecks: repoPolicyTrusted ? repoConfig.optionalChecks : undefined,
             })
           }
           const replyBody = renderDeterministicCommandReply(command._tag, {
@@ -3033,6 +3034,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         runUrl: safeRunUrl,
         trust: trustOptions,
         autoMergeLabel: effectiveAutoMergeLabel,
+        optionalChecks: repoConfig.optionalChecks,
         log,
         signal: options.signal,
       })
@@ -5800,7 +5802,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
       ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
-        ? describeCi(await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository }, explicitPolicyBaseBranch, undefined, checkRunId))
+        ? describeCi(await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository, optionalChecks: repoConfig.optionalChecks }, explicitPolicyBaseBranch, undefined, checkRunId))
         : undefined,
     }
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha

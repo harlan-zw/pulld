@@ -22,7 +22,7 @@ import {
   fetchTrustedDefaultBranchRules,
   TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
-import { reportChecks } from '../../src/core/checks.ts'
+import { leaveOutOptional, reportChecks } from '../../src/core/checks.ts'
 import { blocksMerge } from '../../src/core/result.ts'
 import { EARLIER_PROBLEMS_PROMPT, openProblems, priorFindingContext } from '../../src/core/settle.ts'
 import { updateChecks, waitsForChecks } from '../../src/core/update-checks.ts'
@@ -52,7 +52,7 @@ import {
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
 import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
-import { loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
+import { gitHubPolicyReader, loadEffectiveRepoPulldConfigFromReader, parseRepoPulldConfigYaml, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import { reviewContext } from '../../src/review-context.ts'
 import {
   describeUnprovenRead,
@@ -736,6 +736,7 @@ interface EffectiveWebhookPolicy {
   autoMergeEnabled: boolean
   policy: ReviewPolicy
   protectedPaths: string[]
+  optionalChecks?: string[]
   licenseKey?: string
 }
 
@@ -770,6 +771,7 @@ async function resolveEffectiveWebhookPolicy(
     sourcePolicyFiles: resolved.value.sourcePolicyFiles ?? [],
     policy: resolved.value.policy,
     protectedPaths: [...(resolved.value.protectedPaths ?? [])],
+    ...(resolved.value.optionalChecks ? { optionalChecks: resolved.value.optionalChecks } : {}),
     ...(resolved.value.licenseKey ? { licenseKey: resolved.value.licenseKey } : {}),
   }
 }
@@ -2003,6 +2005,27 @@ function combineReviewProposals(proposals: readonly PostReviewProposal[]): PostR
   }
 }
 
+type PrCiEvidence = Awaited<ReturnType<typeof fetchPrCiEvidenceWorker>>
+
+/** What the checks say to a person, without the optional ones, and if every check passed. Only the last answer may turn on auto-merge. */
+function judgeCi(
+  evidence: PrCiEvidence,
+  requiredContexts: AdvisoryRequiredContextsRead,
+  optionalChecks: readonly string[] | undefined,
+  exempt: Pick<Parameters<typeof evaluateHeadCiStatus>[0], 'exemptCheckRunId' | 'exemptCheckRunAppId'> = {},
+) {
+  const evaluate = (checks: Pick<PrCiEvidence, 'checkRuns' | 'commitStatuses'>) =>
+    evaluateHeadCiStatus({ ...checks, requiredContexts, readComplete: evidence.readComplete, ...exempt })
+  const counted = leaveOutOptional(evidence, optionalChecks, requiredContexts)
+  const ci = evaluate(counted)
+  const all = counted.optional.length > 0 ? evaluate(evidence) : ci
+  const isKnown = evidence.readComplete && requiredContexts._tag === 'Known'
+  const ciStatus = ci.status === 'failed'
+    ? 'failing' as const
+    : !isKnown || ci.status === 'pending' ? 'pending' as const : ci.hasExternalCi ? 'passing' as const : 'missing' as const
+  return { ci, ciStatus, everyCheckPassed: isKnown && all.status === 'passed' && all.hasExternalCi, evidence: { ...counted, readComplete: evidence.readComplete } }
+}
+
 async function evaluateFreshPrRevisionAndCi(options: {
   repoPath: string
   prNumber: number
@@ -2014,14 +2037,12 @@ async function evaluateFreshPrRevisionAndCi(options: {
   exemptCheckRunAppId?: number
   reviewCheckRunId?: number
   reviewCheckAppId?: number
+  optionalChecks: readonly string[] | undefined
   github: GitHubRestHelper
 }): Promise<
   | { _tag: 'Stale' }
-  | {
+  | ReturnType<typeof judgeCi> & {
     _tag: 'Current'
-    ciStatus: 'passing' | 'failing' | 'missing' | 'pending'
-    ci: ReturnType<typeof evaluateHeadCiStatus>
-    evidence: Awaited<ReturnType<typeof fetchPrCiEvidenceWorker>>
     requiredContexts: AdvisoryRequiredContextsRead
     readComplete: boolean
   }
@@ -2045,29 +2066,13 @@ async function evaluateFreshPrRevisionAndCi(options: {
       ...(options.reviewCheckAppId !== undefined ? { reviewCheckAppId: options.reviewCheckAppId } : {}),
     }),
   ])
-  const ci = evaluateHeadCiStatus({
-    checkRuns: headEvidence.checkRuns,
-    commitStatuses: headEvidence.commitStatuses,
-    requiredContexts,
-    readComplete: headEvidence.readComplete,
-    ...(options.exemptCheckRunId !== undefined ? { exemptCheckRunId: options.exemptCheckRunId } : {}),
-    ...(options.exemptCheckRunAppId !== undefined ? { exemptCheckRunAppId: options.exemptCheckRunAppId } : {}),
-  })
-  let ciStatus: 'passing' | 'failing' | 'missing' | 'pending'
-  if (ci.status === 'failed')
-    ciStatus = 'failing'
-  else if (!headEvidence.readComplete || requiredContexts._tag === 'Unknown' || ci.status === 'pending')
-    ciStatus = 'pending'
-  else if (ci.status === 'passed' && ci.hasExternalCi)
-    ciStatus = 'passing'
-  else
-    ciStatus = 'missing'
 
   return {
     _tag: 'Current',
-    ciStatus,
-    ci,
-    evidence: headEvidence,
+    ...judgeCi(headEvidence, requiredContexts, options.optionalChecks, {
+      ...(options.exemptCheckRunId !== undefined ? { exemptCheckRunId: options.exemptCheckRunId } : {}),
+      ...(options.exemptCheckRunAppId !== undefined ? { exemptCheckRunAppId: options.exemptCheckRunAppId } : {}),
+    }),
     requiredContexts,
     readComplete: headEvidence.readComplete,
   }
@@ -2314,7 +2319,7 @@ export async function publishWebhookJobOutputs(options: {
   let preCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = 'pending'
   let preCiChecked = false
   /** What GitHub said about each check. The status alone is too careful for a person: "pending" can also mean that there is no check. */
-  let checkEvidence: Awaited<ReturnType<typeof fetchPrCiEvidenceWorker>> | undefined
+  let checkEvidence: ReturnType<typeof judgeCi>['evidence'] | undefined
   let writeFailure: TaskFailure | undefined
   const deferredAutoMerge: Array<Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>> = []
 
@@ -2347,29 +2352,12 @@ export async function publishWebhookJobOutputs(options: {
     ])
     // Exempt ONLY the exact in-progress review check run by checkRunId (and appId) during preflight CI,
     // never by name string so another app's required check can never be silently exempted.
-    const preCi = evaluateHeadCiStatus({
-      checkRuns: preHeadEvidence.checkRuns,
-      commitStatuses: preHeadEvidence.commitStatuses,
-      requiredContexts: preRequiredContexts,
-      readComplete: preHeadEvidence.readComplete,
-      ...(options.record.checkRunId !== undefined
-        ? { exemptCheckRunId: options.record.checkRunId, exemptCheckRunAppId: options.appAuth.appId }
-        : {}),
-    })
+    const preCi = judgeCi(preHeadEvidence, preRequiredContexts, effectivePolicy.optionalChecks, options.record.checkRunId !== undefined
+      ? { exemptCheckRunId: options.record.checkRunId, exemptCheckRunAppId: options.appAuth.appId }
+      : {})
     preCiChecked = true
-    checkEvidence = preHeadEvidence
-    if (preCi.status === 'failed') {
-      preCiStatus = 'failing'
-    }
-    else if (!preHeadEvidence.readComplete || preRequiredContexts._tag === 'Unknown' || preCi.status === 'pending') {
-      preCiStatus = 'pending'
-    }
-    else if (preCi.status === 'passed' && preCi.hasExternalCi) {
-      preCiStatus = 'passing'
-    }
-    else {
-      preCiStatus = 'missing'
-    }
+    checkEvidence = preCi.evidence
+    preCiStatus = preCi.ciStatus
   }
 
   const evaluateProposalAssessment = (
@@ -2555,6 +2543,7 @@ export async function publishWebhookJobOutputs(options: {
       ) {
         const fresh = await evaluateFreshPrRevisionAndCi({
           repoPath,
+          optionalChecks: effectivePolicy.optionalChecks,
           prNumber: options.record.prNumber,
           expectedHeadSha: options.record.headSha,
           expectedBaseRef: options.record.baseRef,
@@ -2614,7 +2603,7 @@ export async function publishWebhookJobOutputs(options: {
                 ...(securityPassPending ? { security: { state: 'not run' as const, cause: `${/`[^`]+`/.test(floor.reasons[0] ?? '') ? `A change to ${/`[^`]+`/.exec(floor.reasons[0]!)![0]}` : 'This change'} needs one, and the App does not run it. So the review check does not pass.` } } : {}),
                 ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
                 // The label asks a person to look, or waits, when no check passed. So the text is not green either.
-                ...(checkEvidence ? { checks: checks ?? { state: checkEvidence.readComplete ? 'none' as const : 'unread' as const } } : {}),
+                ...(checkEvidence ? { checks: checks ?? { state: checkEvidence.readComplete ? 'none' as const : 'unread' as const, ...(checkEvidence.optional.length > 0 ? { optional: checkEvidence.optional } : {}) } } : {}),
               },
               ...(partial ? { partial, keepEarlierBlocker: true } : {}),
             },
@@ -2713,6 +2702,7 @@ export async function publishWebhookJobOutputs(options: {
     ) {
       const freshForCheck = await evaluateFreshPrRevisionAndCi({
         repoPath,
+        optionalChecks: effectivePolicy.optionalChecks,
         prNumber: options.record.prNumber,
         expectedHeadSha: options.record.headSha,
         expectedBaseRef: options.record.baseRef,
@@ -2799,6 +2789,7 @@ export async function publishWebhookJobOutputs(options: {
   if (shouldEvaluatePostReviewCi) {
     const freshPostReview = await evaluateFreshPrRevisionAndCi({
       repoPath,
+      optionalChecks: effectivePolicy.optionalChecks,
       prNumber: options.record.prNumber!,
       expectedHeadSha: options.record.headSha!,
       expectedBaseRef: options.record.baseRef!,
@@ -2820,7 +2811,7 @@ export async function publishWebhookJobOutputs(options: {
       return ok(published)
     }
 
-    const { ci, requiredContexts, readComplete, ciStatus: liveCiStatus } = freshPostReview
+    const { ci, everyCheckPassed, requiredContexts, readComplete, ciStatus: liveCiStatus } = freshPostReview
     const finalAssessment = evaluateProposalAssessment(primaryReviewProposal!, liveCiStatus)
 
     let readyRevisionAndCiStillCurrent = false
@@ -2852,6 +2843,7 @@ export async function publishWebhookJobOutputs(options: {
       else if (ci.status === 'passed' && finalAssessment.verdict === 'Fast' && finalAssessment.fastEligible) {
         const recheckForReady = await evaluateFreshPrRevisionAndCi({
           repoPath,
+          optionalChecks: effectivePolicy.optionalChecks,
           prNumber: options.record.prNumber!,
           expectedHeadSha: options.record.headSha!,
           expectedBaseRef: options.record.baseRef!,
@@ -2874,7 +2866,7 @@ export async function publishWebhookJobOutputs(options: {
           nextLabel = recheckForReady.ciStatus === 'failing' ? 'pulld:blocked' : 'pulld:working'
         }
         else {
-          readyRevisionAndCiStillCurrent = true
+          readyRevisionAndCiStillCurrent = recheckForReady.everyCheckPassed
           nextLabel = 'pulld:ready'
         }
       }
@@ -2913,10 +2905,7 @@ export async function publishWebhookJobOutputs(options: {
       && !options.autoMergePaused
       && effectivePolicy.valid
       && effectivePolicy.autoMergeEnabled
-      && ci.status === 'passed'
-      && ci.hasExternalCi
-      && readComplete
-      && requiredContexts._tag === 'Known'
+      && everyCheckPassed
       && finalAssessment.verdict === 'Fast'
       && finalAssessment.fastEligible
     ) {
@@ -2924,6 +2913,7 @@ export async function publishWebhookJobOutputs(options: {
       if (!canEnableAutoMerge) {
         const freshForAutoMerge = await evaluateFreshPrRevisionAndCi({
           repoPath,
+          optionalChecks: effectivePolicy.optionalChecks,
           prNumber: options.record.prNumber!,
           expectedHeadSha: options.record.headSha!,
           expectedBaseRef: options.record.baseRef!,
@@ -2934,7 +2924,7 @@ export async function publishWebhookJobOutputs(options: {
             : {}),
           github,
         })
-        canEnableAutoMerge = freshForAutoMerge._tag === 'Current' && freshForAutoMerge.ciStatus === 'passing'
+        canEnableAutoMerge = freshForAutoMerge._tag === 'Current' && freshForAutoMerge.everyCheckPassed
       }
 
       if (canEnableAutoMerge) {
@@ -3054,20 +3044,22 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     }
 
     const readComplete = combinedEvidence.readComplete
-    const ci = evaluateHeadCiStatus({
-      checkRuns: combinedEvidence.checkRuns,
-      commitStatuses: combinedEvidence.commitStatuses,
-      requiredContexts,
-      readComplete,
-    })
+    let judged = judgeCi(combinedEvidence, requiredContexts, undefined)
+    // The list matters only when a check did not pass.
+    if (!judged.everyCheckPassed && liveBaseSha !== undefined) {
+      const config = await loadEffectiveRepoPulldConfigFromReader([], gitHubPolicyReader(github, repoPath, liveBaseSha))
+      if (config._tag === 'Err' && config.error._tag === 'Transient')
+        return config
+      judged = judgeCi(combinedEvidence, requiredContexts, config._tag === 'Ok' ? config.value.optionalChecks : undefined)
+    }
+    const { ci } = judged
 
     // The comment waited for these checks, so it says what they said. No reviewer runs again.
     if (waiting) {
-      const { checkRuns, commitStatuses } = combinedEvidence
-      const others = checkRuns.filter(run => run.appId !== options.appAuth.appId)
-      const checks = ci.status === 'failed'
-        ? reportChecks('failing', { checkRuns: others, commitStatuses })
-        : ci.status === 'passed' && ci.hasExternalCi && readComplete && requiredContexts._tag === 'Known' ? reportChecks('passing', { checkRuns: others, commitStatuses }) : undefined
+      const { ciStatus, evidence } = judged
+      const checks = ciStatus === 'failing' || ciStatus === 'passing'
+        ? reportChecks(ciStatus, { ...evidence, checkRuns: evidence.checkRuns.filter(run => run.appId !== options.appAuth.appId) })
+        : undefined
       const next = checks && updateChecks(waiting.body, checks)
       const commentPath = `${repoPath}/issues/comments/${waiting.id}`
       if (next) {

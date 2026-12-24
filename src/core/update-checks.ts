@@ -1,5 +1,5 @@
 import type { CleanResult, ReportedChecks } from './render.ts'
-import { CHECKS_COVERAGE_SPOT, CHECKS_RUNNING, CHECKS_UNFINISHED, checksHeadline, describeFailedCheck } from './render.ts'
+import { CHECKS_COVERAGE_SPOT, CHECKS_RUNNING, CHECKS_UNFINISHED, checksHeadline, describeFailedCheck, describeOptionalChecks, OPTIONAL_CHECKS_SPOT } from './render.ts'
 import { formatResultMarker, readResultMarker, rememberChecks } from './result.ts'
 
 const HEADLINE_SPOT = /<!-- pulld:checks:(found|important|new|left):(\d+) -->$/
@@ -46,18 +46,19 @@ export function updateChecks(body: string, checks: ReportedChecks): string | und
   const old = lines.findIndex(line => FAILED_LINE.test(line))
   if (stored.checks === 'failed' && old >= 0 && old < waiting.coverage)
     lines.splice(old, 2)
+  const optional = lines.findIndex(line => line.endsWith(OPTIONAL_CHECKS_SPOT))
+  if (optional >= 0)
+    lines.splice(optional, 2)
   const coverage = lines.findIndex(line => line.includes(CHECKS_COVERAGE_SPOT))
   lines[coverage] = `${read}${checks.state === 'failed' ? CHECKS_COVERAGE_SPOT : ''}${checks.state === 'passed' ? ' Checks passed.' : checks.state === 'skipped' ? ' Tests not run.' : ''}`
   if (headline)
     lines[headline.at] = `${checks.state === 'failed' ? '🟡' : '🟢'} **${checksHeadline(headline.result, checks.state)}**${checks.state === 'failed' ? headline.spot : ''}`
   const { checks: _checks, ...result } = stored
   lines[marker] = formatResultMarker({ ...result, ...rememberChecks(checks.state) })
-  const failed = describeFailedCheck(checks)
-  if (failed) {
-    // The coverage ends its paragraph. The failed check goes above that paragraph.
-    const start = lines.lastIndexOf('', coverage) + 1
-    lines.splice(start, 0, failed, '')
-  }
+  // The coverage ends its paragraph. The checks that did not pass go above that paragraph.
+  const start = lines.lastIndexOf('', coverage) + 1
+  const notPassed = [describeFailedCheck(checks), checks.optional?.length && `${describeOptionalChecks(checks)}${OPTIONAL_CHECKS_SPOT}`].filter(Boolean) as string[]
+  lines.splice(start, 0, ...notPassed.flatMap(line => [line, '']))
   const written = lines.join('\n')
   return written === body ? undefined : written
 }

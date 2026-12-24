@@ -140,10 +140,25 @@ Supported `.pulld.yaml` fields:
 | `mergeRisk.sensitivePaths` | Glob patterns that elevate merge risk and require flagship review. |
 | `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. The reviewer still reads these files when they fit, after the other files. |
 | `protectedPaths` | Glob patterns that block agent patch proposals. |
+| `optionalChecks` | Exact names of checks that you do not wait for, such as a preview. See [Checks that do not count](#checks-that-do-not-count). |
 | `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
 | `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
 
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
+
+### Checks that do not count
+
+A red or unfinished check normally keeps a review from being green. List the checks that you do not wait for:
+
+```yaml
+optionalChecks:
+  - Vercel
+```
+
+- The first line of the review, our check and the label no longer wait for them. The comment still names each one that did not pass.
+- They still block auto-merge.
+- A check that GitHub requires always counts, also when it is in the list.
+- A name must match exactly. Only the `.pulld.yaml` in the root folder can set the list.
 
 ### Mark costly files
 

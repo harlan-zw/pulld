@@ -1,4 +1,5 @@
-import { expect, it } from 'vitest'
+import { Buffer } from 'node:buffer'
+import { describe, expect, it } from 'vitest'
 import { handleCheckSuiteCompletedWebhook } from '../relay/src/webhook.ts'
 import { renderReview } from '../src/core/render.ts'
 import { canonicalReview, readReviewResult } from '../src/review-format.ts'
@@ -9,7 +10,7 @@ const headSha = 'a'.repeat(40)
 const base = { ref: 'main', sha: 'b'.repeat(40) }
 
 /** One pull request with our finished comment. `conclusion` is the result of its only check. */
-async function finishChecks(options: { conclusion: string | null, riskFlag?: boolean, meanwhile?: string, refuse?: boolean }) {
+async function finishChecks(options: { conclusion: string | null, riskFlag?: boolean, meanwhile?: string, refuse?: boolean, optional?: { name: string, status: string, conclusion: string | null }, policy?: string | number }) {
   const { header } = canonicalReview({ repository, prNumber: 7, headSha, baseRef: base.ref, reviewedBaseSha: base.sha, findings: [], memory: { checks: 'running' }, ...(options.riskFlag ? { riskFlag: { kind: 'review', label: 'fork PR' } } : {}) })
   const comment = { id: 91, body: `${header}\n${renderReview({ repository, headSha, problems: [], possible: [], notes: [], files: 2, checks: { state: 'running' } }, '<sub>Automated review</sub>')}`, user: { login: 'pulld-bot[bot]' }, performed_via_github_app: { id: 88 } }
   const labels: string[] = []
@@ -48,10 +49,15 @@ async function finishChecks(options: { conclusion: string | null, riskFlag?: boo
         return Response.json({ check_runs: [
           { id: 1, name: 'Pulld / Review', status: 'completed', conclusion: 'neutral', app: { id: 88 } },
           { id: 2, name: 'test', status: options.conclusion ? 'completed' : 'in_progress', conclusion: options.conclusion },
+          ...(options.optional ? [{ id: 3, ...options.optional }] : []),
         ] })
       }
       if (path.endsWith('/status'))
         return Response.json({ statuses: [] })
+      if (path === '/contents/.pulld.yaml' && typeof options.policy === 'number')
+        return Response.json({}, { status: options.policy })
+      if (path === '/contents/.pulld.yaml' && typeof options.policy === 'string')
+        return Response.json({ type: 'file', encoding: 'base64', size: options.policy.length, content: Buffer.from(options.policy).toString('base64') })
       return Response.json({}, { status: 404 })
     },
   })
@@ -87,4 +93,31 @@ it('sets the label first, and asks for another try when GitHub refuses the comme
   const { result, labels } = await finishChecks({ conclusion: 'failure', refuse: true })
   expect(labels).toEqual(['pulld:blocked'])
   expect(result._tag).toBe('Err')
+})
+
+describe('with an optional check that is red', () => {
+  const optional = { name: 'Vercel', status: 'completed', conclusion: 'failure' }
+
+  it('takes the result of the other checks, and shows the red one', async () => {
+    const { body, labels } = await finishChecks({ conclusion: 'success', optional, policy: 'optionalChecks: [Vercel]\n' })
+    expect(body).toContain('🟢 **No problems found.**')
+    expect(body).toContain('`Vercel` failed')
+    expect(labels).toEqual(['pulld:ready'])
+  })
+
+  it('still names a red check that counts', async () => {
+    const { body, labels } = await finishChecks({ conclusion: 'failure', optional, policy: 'optionalChecks: [Vercel]\n' })
+    expect(body).toContain('`test` failed on this commit.')
+    expect(labels).toEqual(['pulld:blocked'])
+  })
+
+  it.each([['a repository without the list', 'preset: balanced\n'], ['a file that nobody can parse', 'optionalChecks: {'], ['a required check in the list', 'optionalChecks: [test]\n']])('counts it with %s', async (_, policy) => {
+    const { labels } = await finishChecks({ conclusion: 'success', optional, policy })
+    expect(labels).toEqual(['pulld:blocked'])
+  })
+
+  it('asks for another try when GitHub does not show the list', async () => {
+    const { result, labels, edits } = await finishChecks({ conclusion: 'success', optional, policy: 502 })
+    expect([result._tag, labels, edits]).toEqual(['Err', [], 0])
+  })
 })

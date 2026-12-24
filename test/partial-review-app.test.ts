@@ -14,7 +14,7 @@ const slow = { summary: 'Slow query', proof: 'It scans the table.', severity: 'm
 const review = (findings: Review['findings'] = []): Review => ({ type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], value: 90, visionFit: 'Aligned', scopeFit: 'Focused', findings })
 
 /** The relay publishes a review as the GitHub App. An earlier review found a problem, and its thread is still open. */
-async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checksEarlier = true, isLargeChange = false, checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }], record = {} }: { record?: object, notes?: string[], checksEarlier?: boolean, isLargeChange?: boolean, checks?: { name: string, status: string, conclusion: string | null }[] } = {}) {
+async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checksEarlier = true, isLargeChange = false, checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }], required = [], record = {} }: { record?: object, notes?: string[], checksEarlier?: boolean, isLargeChange?: boolean, checks?: { name: string, status: string, conclusion: string | null }[], required?: string[] } = {}) {
   const author = { user: { login: 'pulld-test[bot]', type: 'Bot' }, performed_via_github_app: { id: 123 } }
   const overview = renderCanonicalReviewComment({ repository: 'acme/repo', prNumber: 12, headSha: oldSha, baseRef: 'main', reviewedBaseSha: baseSha, findings: [auth] })
   const thread = renderInlineFindingComment(auth, { headSha: oldSha })
@@ -61,7 +61,7 @@ async function publish(proposals: SafeOutputProposal[], earlier = true, { notes 
       if (path.endsWith('/status'))
         return Response.json({ state: 'success', statuses: [], total_count: 0 })
       if (path.includes('/rules/'))
-        return Response.json([])
+        return Response.json(required.length > 0 ? [{ type: 'required_status_checks', parameters: { required_status_checks: required.map(context => ({ context })) } }] : [])
       return Response.json({ id: 42, protected: false })
     },
   })
@@ -199,4 +199,24 @@ it.each<[string, SafeOutputProposal[], boolean, Parameters<typeof publish>[2]]>(
   expect(contradictions({ comment, labels, title: check!.output!.title })).toEqual([])
   // GitHub counts "neutral" as passed. Only a problem or a missing part may hold the merge.
   expect(check!.conclusion === 'success').toBe(labels[0] === 'pulld:ready')
+})
+
+it.each([
+  ['a red optional check', { name: 'Vercel', status: 'completed', conclusion: 'failure' }, '`Vercel` failed'],
+  ['an unfinished optional check', { name: 'Vercel', status: 'in_progress', conclusion: null }, '`Vercel` had not finished'],
+])('does not count %s, shows it, and still does not merge by itself', async (_, optional, line) => {
+  const checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }, optional]
+  const merge: SafeOutputProposal = { type: 'enable_auto_merge', prNumber: 12 }
+  const trustedPolicyYaml = 'preset: rapid\nautoMerge: true\noptionalChecks: [Vercel]\n'
+  const seen = await publish([review(), merge], false, { checks, record: { trustedPolicyYaml } })
+  expect(seen.comment).toContain('🟢 **No problems found.**')
+  expect(seen.comment).toContain(line)
+  expect(seen).toMatchObject({ labels: ['pulld:ready'], merged: false, check: { conclusion: 'success' } })
+  expect(contradictions({ ...seen, title: seen.check!.output!.title })).toEqual([])
+
+  // GitHub requires it, so the list does not help.
+  const held = await publish([review(), merge], false, { checks, required: ['Vercel'], record: { trustedPolicyYaml } })
+  expect(held.comment).toContain('🟡')
+  expect(held).toMatchObject({ merged: false })
+  expect(held.labels).not.toContain('pulld:ready')
 })

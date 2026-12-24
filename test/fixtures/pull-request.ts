@@ -50,7 +50,11 @@ export interface Scenario {
   /** Gives the agent a file with this diff, as a real run does, and a passed CI. Without it, the diff is small and part of the job. */
   diff?: string
   /** What GitHub says about the checks of this commit. An empty list is a repository without CI. */
-  checks?: { name: string, status: string, conclusion: string | null }[]
+  checks?: { name: string, status: string, conclusion: string | null, details_url?: string }[]
+  /** Commit statuses beside the checks, as Vercel writes them. */
+  statuses?: { context: string, state: string }[]
+  /** Names of checks that GitHub requires on the base branch. */
+  required?: string[]
   /** GitHub refuses to show the checks. */
   unreadableChecks?: boolean
   /** The one file that changes. */
@@ -62,7 +66,7 @@ export interface Scenario {
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge }: Scenario) {
   const hasCi = largeDiff !== undefined || checks !== undefined
   const author = { user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42 } }
   const seen = {
@@ -161,7 +165,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       if (hasCi && path === '/branches/main')
         return Response.json({ protected: false })
       if (hasCi && /^\/commits\/\w+\/status$/.test(path))
-        return Response.json({ state: 'success', statuses: [], total_count: 0 })
+        return Response.json({ state: 'success', statuses, total_count: statuses.length })
       if (hasCi && /^\/commits\/\w+\/check-runs$/.test(path)) {
         if (unreadableChecks)
           return Response.json({}, { status: 403 })
@@ -189,6 +193,8 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         seen.checkText = [body.output?.title, body.output?.summary].filter(Boolean).join('\n')
         return Response.json({ id: 5 }, { status: 201 })
       }
+      if (hasCi && path.startsWith('/rules/') && required.length > 0)
+        return Response.json([{ type: 'required_status_checks', parameters: { required_status_checks: required.map(context => ({ context })) } }])
       return Response.json(/\/(?:comments|reviews)$/.test(path) || (hasCi && path.startsWith('/rules/')) ? [] : {})
     },
     createWebSocket: () => {
