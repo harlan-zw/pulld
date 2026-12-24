@@ -49,6 +49,18 @@ function describeSandbox({ detail, command, note }: SandboxProblem): ReadinessFa
   return { detail, remedy: next, next }
 }
 
+/**
+ * The same help for a daemon that did not start. Its owner may have no terminal in that place.
+ * `reinstall` is the command that writes our service file again, when the daemon runs in that service.
+ */
+export function explainSandboxToDaemon(problem: SandboxProblem, reinstall?: string): string {
+  const { detail, remedy, next = remedy } = describeSandbox(problem)
+  const steps = problem.inContainer
+    ? ['Start the daemon on the machine itself, outside the container.', 'Does the container hide your own files and logins? Then you can set PULLD_OUTER_SANDBOX=1 instead. Pulldemon then starts no sandbox of its own.']
+    : [next, ...(reinstall && problem.changesPath ? [`The service has a PATH of its own, so then run:\n  ${reinstall}`] : [])]
+  return [detail, ...steps].join('\n\n')
+}
+
 /** Explains why a review did not start. The first line is the cause, and the next step is a command. */
 export function formatCannotReview(failure: ReadinessFailure): string {
   return `Can't review yet. ${failure.detail}\n\n${failure.next ?? failure.remedy}\n\nNo code was sent. No files changed.`

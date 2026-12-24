@@ -1,5 +1,6 @@
 import type { OnboardExecFn, OnboardExecOptions, OnboardRepoResult } from '../src/cli.ts'
 import type { GitHubAppAuth } from '../src/github-auth.ts'
+import type { SandboxProblem } from '../src/sandbox-help.ts'
 import type { ServiceFs } from '../src/service.ts'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -1123,6 +1124,7 @@ describe('cli onboard command', () => {
         env: {},
         platform: 'linux',
         probeSandbox: () => false,
+        explainSandbox: () => ({ detail: 'Bubblewrap is installed, but something blocks it.', command: 'fix it' }),
         stdout: () => {},
         stderr: (chunk) => {
           errOut += chunk
@@ -1130,8 +1132,39 @@ describe('cli onboard command', () => {
       },
     )
     expect(failCode).toBe(1)
-    expect(errOut).toContain('No OS sandbox is available. Run "pulldemon doctor"')
+    // Bubblewrap can be there and still not start, so the daemon says what really failed.
+    expect(errOut).toContain('The daemon did not start. Bubblewrap is installed, but something blocks it.\n\nRun this, then try again:\n  fix it')
     expect(errOut).not.toContain('unsafe')
+
+    // Our service file asks for Bubblewrap by name. In a container, the setting of its owner counts there too.
+    const startBlocked = async (args: string[], env: Record<string, string>, problem: SandboxProblem, unit = 'app-terminal.scope') => {
+      let text = ''
+      await runCli(['start', '--relay', 'https://relay.example.dev', '--token', 'secret', ...args], {
+        env,
+        platform: 'linux',
+        pulldBin: '/usr/local/lib/node_modules/pulldemon/bin/pulld.mjs',
+        nodeBin: '/usr/local/bin/node',
+        probeSandbox: () => false,
+        explainSandbox: () => problem,
+        serviceFs: { exists: () => true, readFile: async (path: string) => path === '/proc/self/cgroup' ? `0::/user.slice/app.slice/${unit}\n` : '[Unit]\nDescription=Pulld local agent daemon (laptop)\n' } as unknown as ServiceFs,
+        stdout: (chunk) => {
+          // Here the daemon would go on and connect.
+          if (chunk.includes('sandbox isolation'))
+            throw new Error(chunk)
+        },
+        stderr: chunk => void (text += chunk),
+      }).catch((error: Error) => text += error.message)
+      return text
+    }
+    const container = { detail: 'It cannot start here.', note: 'Open a terminal outside.', inContainer: true } as const
+    for (const args of [[], ['--sandbox', 'bwrap']]) {
+      expect(await startBlocked(args, {}, container)).toBe('The daemon did not start. It cannot start here.\n\nStart the daemon on the machine itself, outside the container.\n\nDoes the container hide your own files and logins? Then you can set PULLD_OUTER_SANDBOX=1 instead. Pulldemon then starts no sandbox of its own.\n')
+      expect(await startBlocked(args, { PULLD_OUTER_SANDBOX: '1' }, container)).toContain('delegated (outer sandbox)')
+    }
+    // On a normal machine, a person who asked for Bubblewrap never loses it.
+    const otherCopy = { detail: 'AppArmor blocks this copy.', note: 'Put /usr/bin first in your PATH, and try again.', changesPath: true } as const
+    expect(await startBlocked(['--sandbox', 'bwrap'], { PULLD_OUTER_SANDBOX: '1' }, otherCopy)).toBe('The daemon did not start. AppArmor blocks this copy.\n\nPut /usr/bin first in your PATH, and try again.\n')
+    expect(await startBlocked([], {}, otherCopy, 'pulld-daemon.service')).toContain('and try again.\n\nThe service has a PATH of its own, so then run:\n  pulldemon service install --force\n')
 
     // A service file of an older version stops the sandbox, so the text names the one command for it.
     const group = (unit: string) => `0::/user.slice/user-1000.slice/user@1000.service/app.slice/${unit}\n`

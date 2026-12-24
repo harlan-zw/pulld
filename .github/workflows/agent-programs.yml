@@ -4,11 +4,16 @@ name: Agent programs
 on:
   schedule:
     - cron: '23 17 * * *'
+  pull_request:
+    paths:
+      - .github/workflows/agent-programs.yml
+      - scripts/check-agent-config.ts
+      - scripts/agent-config/**
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: agent-programs
+  group: agent-programs-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   check:
