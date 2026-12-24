@@ -1025,6 +1025,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.platform ? { platform: deps.platform } : {}),
         ...(deps.drivers ? { drivers: deps.drivers } : {}),
         ...(deps.checkSandbox ? { checkSandbox: deps.checkSandbox } : {}),
+        ...(command.json ? {} : { onProgress: line => stderr(`${line}\n`) }),
         fetch: fetchFn,
       })
       if (command.json)

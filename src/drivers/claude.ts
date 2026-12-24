@@ -12,7 +12,7 @@ import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
-import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
+import { hideHomeFolder, isContentPolicyRefusal, isRequestLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
 
@@ -211,7 +211,7 @@ function parseLimitReset(resetsAt: unknown): string | undefined {
   return wait > 0 && wait < MAX_LIMIT_WINDOW_MS ? new Date(resetsAt * 1000).toISOString() : undefined
 }
 
-const isLimitNotice = (text: string): boolean => /(?:hit|reached) your .{0,60}limit/i.test(text) && !isMinuteLimit(text)
+const isLimitNotice = (text: string): boolean => /(?:hit|reached) your .{0,60}limit/i.test(text) && !isRequestLimit(text)
 
 function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retryAt?: string }): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
@@ -405,7 +405,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         // Claude sends quota notices as synthetic assistant text before the final result.
         if (parsed.error === 'rate_limit' && parsed.message.model === '<synthetic>') {
           isError = true
-          limitConfirmed = !isMinuteLimit(JSON.stringify(parsed.message.content))
+          limitConfirmed = !isRequestLimit(JSON.stringify(parsed.message.content))
           errorLines.push('Claude rate limit')
           return
         }

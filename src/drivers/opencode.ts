@@ -9,7 +9,7 @@ import { claudeStartFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { refuseOpenCode } from '../job-refusal.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
+import { isContentPolicyRefusal, isRequestLimit } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
 import { describeProjectFolder, prepareStart, readOnlyProjectRule, relativeToProject, separateHome } from './start-folder.ts'
 
@@ -404,7 +404,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
           errorLines.push(message.trim())
         // OpenCode calls a used-up plan `provider.quota`. It also uses that name when a provider's own words say "quota" for one minute.
         limitConfirmed = isPlainObject(parsed.error) && parsed.error.type === 'provider.quota' && parsed.error.status === 429
-          && !isMinuteLimit(JSON.stringify(parsed.error))
+          && !isRequestLimit(JSON.stringify(parsed.error))
       }
     }
 

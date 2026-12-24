@@ -2989,7 +2989,7 @@ describe('driver registry & failover selection', () => {
   })
 })
 
-describe('a limit for one minute', () => {
+describe('a limit that is not the plan', () => {
   const gemini = (metric: string, quotaId: string) => ({
     message: `You exceeded your current quota, please check your plan and billing details. * Quota exceeded for metric: generativelanguage.googleapis.com/${metric}, limit: 250000. Please retry in 41.2s.`,
     details: [{ violations: [{ quotaId }] }],
@@ -3012,6 +3012,11 @@ describe('a limit for one minute', () => {
       gemini('generate_content_free_tier_requests', 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'),
       { message: 'This request would exceed your organization\'s rate limit of 30,000 input tokens per minute.' },
       { message: 'Rate limit reached for gpt-5 on tokens per min (TPM): Limit 30000, Used 1000, Requested 29500.' },
+      // Words of Claude Code 2.1.357.
+      { message: 'Server is temporarily limiting requests (not your usage limit).' },
+      { message: 'Extra usage is required for long context requests.' },
+      { message: 'Usage credits required for 1M context' },
+      { message: 'This request exceeds the token rate limit of your organization.' },
     ]) {
       const result = await run(error)
       expect(result._tag).toBe('Err')
