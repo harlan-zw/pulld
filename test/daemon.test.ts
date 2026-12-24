@@ -2714,6 +2714,105 @@ describe('startPulldDaemon', () => {
     await stopping
   })
 
+  it.runIf(process.platform === 'linux').each([
+    ['a review', { trigger: 'pr_review', trustTier: 'trusted', allowedOutputs: ['post_review'] }, true],
+    ['a repair, because it has a shell', { trigger: 'repair', trustTier: 'trusted', allowedOutputs: ['comment', 'propose_patch'] }, false],
+  ] as const)('gives Claude the one login file in a sandbox for each job only when it cannot start a shell: %s', async (_name, job, hasLogin) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const home = await mkdtemp(join(tmpdir(), 'pulld-login-'))
+    const login = join(home, '.claude/.credentials.json')
+    await mkdir(join(home, '.claude'))
+    await writeFile(login, 'made up', { mode: 0o600 })
+    const sandboxes: DriverRunContext['sandbox'][] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-one-login',
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'bwrap',
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async (ctx) => {
+          sandboxes.push(ctx.sandbox)
+          return ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env: { ...process.env, HOME: home },
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ ...job, allowedOutputs: [...job.allowedOutputs], backend: 'auto', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(sandboxes.map(sandbox => [sandbox.loginFile, sandbox.loginIsReadOnly])).toEqual(hasLogin ? [[login, true]] : [])
+      if (hasLogin)
+        expect(sandboxes[0]!.wrapCommand!('claude', [], { PATH: '/usr/bin:/bin' }).args.filter(arg => arg.startsWith(home))).toEqual([login, login])
+      // To sign in again would not help, so the answer names what does.
+      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject(hasLogin
+        ? { status: 'succeeded' }
+        : { status: 'failed', message: 'This job has a shell, so it gets no Claude login. Use Codex or OpenCode with an API key, or a local model.' })
+    }
+    finally {
+      await handle.stop()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ['tells the relay', true],
+    ['takes the next job', false],
+  ])('sees a Claude login that a person makes after the start, and %s', async (_name, isIdle) => {
+    const ws = new MockWebSocket('ws://localhost')
+    let signedIn = false
+    let probes = 0
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-late-login',
+      profile: DEFAULT_DAEMON_PROFILE,
+      recheckIntervalMs: isIdle ? 20 : 60_000,
+      drivers: [{
+        id: 'claude',
+        probe: async () => {
+          probes++
+          return { kind: 'claude', id: 'claude', ready: signedIn }
+        },
+        run: async () => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }] }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      env: {},
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    const hellos = () => ws.sentFrames.flatMap(f => f._tag === 'DaemonHello' ? [f] : [])
+    try {
+      ws.open()
+      await waitFor(() => hellos().length === 1)
+      expect(hellos()[0]).toMatchObject({ drivers: [{ ready: false }], priority: -1 })
+      signedIn = true
+      if (isIdle) {
+        // Without this, the relay never sends a job, because it knows no program that is ready.
+        await waitFor(() => hellos().length === 2)
+        expect(hellos()[1]).toMatchObject({ drivers: [{ ready: true }], priority: 0 })
+        // The relay fails each running job that a list leaves out, so this one has no list.
+        expect(hellos()[1]).not.toHaveProperty('activeJobIds')
+        const before = probes
+        await new Promise(resolve => setTimeout(resolve, 100))
+        expect(probes).toBe(before)
+      }
+      else {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ backend: 'auto', allowedOutputs: ['post_review'] }) })
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+        expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject({ status: 'succeeded' })
+      }
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('shows only a whole sentence of its own in a public comment', () => {
     const job = makeJob({ backend: 'codex', model: 'gpt-5.5', allowedOutputs: ['post_review'] })
     const refusals = createRefusals(job, 'untrusted')
@@ -3748,8 +3847,8 @@ describe('startPulldDaemon', () => {
     const sockets: MockWebSocket[] = []
 
     const driver: AgentDriver = {
-      id: 'claude',
-      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
       run: async (ctx: DriverRunContext) => {
         expect(ctx.sandbox.gitBaseline).toBeDefined()
         expect(existsSync(join(ctx.sandbox.workspaceDir, '.git'))).toBe(false)
@@ -3802,6 +3901,7 @@ describe('startPulldDaemon', () => {
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
+          backend: 'codex',
           id: 'job-autodiff-v1',
           trustTier: 'trusted',
           allowedOutputs: ['propose_patch'],
@@ -3827,6 +3927,7 @@ describe('startPulldDaemon', () => {
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
+          backend: 'codex',
           id: 'job-autodiff-01',
           trustTier: 'trusted',
           allowedOutputs: ['propose_patch'],
@@ -5226,8 +5327,8 @@ describe('startPulldDaemon', () => {
     let capturedSystemPrompt = ''
     const sockets: MockWebSocket[] = []
     const driver: AgentDriver = {
-      id: 'claude',
-      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
       run: async (ctx) => {
         capturedSystemPrompt = ctx.systemPrompt
         return ok({ sessionId: 's-docker-skill', finalText: 'ok', proposals: [] })
@@ -5262,6 +5363,7 @@ describe('startPulldDaemon', () => {
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
+          backend: 'codex',
           id: 'job-docker-skill-1',
           trustTier: 'trusted',
           allowedOutputs: ['comment'],

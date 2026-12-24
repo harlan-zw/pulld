@@ -37,6 +37,8 @@ export interface DriverSandboxPaths {
   guardNodePath?: string
   /** The person's own login file, when it is mounted. The agent's tools must never read it. */
   loginFile?: string
+  /** True when the login file is there only to read. Claude outside the sandbox renews it before the review. */
+  loginIsReadOnly?: boolean
   /** How Claude Code finds the person's own login on macOS. The agent's tools must never reach it. */
   macLogin?: MacLogin
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */

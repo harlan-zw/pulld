@@ -35,6 +35,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
+import { claudeReviewFolders } from './claude-environment.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
 import { isGitFolder, isGitHeadFile, removeNestedRepositories, withExplicitGitFolders } from './git-folders.ts'
 import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
@@ -590,6 +591,8 @@ export interface BwrapOptions {
   writableAuthDirs?: ReadonlyArray<string>
   /** The person's own login file. Only this file is mounted, never the folder around it. */
   loginFile?: string
+  /** Mounts the login to read only, and opens the folders of `claudeReviewFolders` to write. */
+  loginIsReadOnly?: boolean
   unshareNet?: boolean
 }
 
@@ -934,8 +937,13 @@ export function buildBwrapCommand(
     bwrapArgs.push('--ro-bind', linked.files, linked.files)
 
   // Writable, because a CLI that cannot save a refreshed login sends the old refresh token again.
-  if (loginFile)
+  if (loginFile && !options.loginIsReadOnly)
     bwrapArgs.push('--bind', loginFile, loginFile)
+  if (loginFile && options.loginIsReadOnly) {
+    bwrapArgs.push('--ro-bind', loginFile, loginFile)
+    for (const folder of claudeReviewFolders(resolvedAgentConfig).write.filter(folder => existsSync(folder)))
+      bwrapArgs.push('--bind', folder, folder)
+  }
 
   const nextEnv: Record<string, string> = { ...env }
   const pnpmHome = nextEnv.PNPM_HOME?.trim()
@@ -1906,6 +1914,8 @@ export interface PrepareSandboxOptions {
   closesFiles?: boolean
   /** The person's own login file. Pass it only when `decideProviderAccess` allows a plan login. */
   loginFile?: string
+  /** For a caller that renews the login outside the sandbox. */
+  loginIsReadOnly?: boolean
   /** The person's own Claude login on macOS. The same rule applies. */
   macLogin?: MacLogin
   baseTempDir?: string
@@ -2221,7 +2231,7 @@ export async function prepareJobSandbox(
     })
   }
   // An agent with a shell could read the login. Only Bubblewrap can mount the file alone.
-  if (options.loginFile && (effectiveBackend !== 'bwrap' || options.job.trustTier !== 'untrusted')) {
+  if (options.loginFile && (effectiveBackend !== 'bwrap' || resolveAgentTrustTier(options.job) !== 'untrusted')) {
     return err({
       _tag: 'Configuration',
       message: 'Your own login can enter only a Bubblewrap sandbox whose agent has no shell.',
@@ -2427,7 +2437,7 @@ export async function prepareJobSandbox(
           sessionDir,
           trustTier: options.job.trustTier,
           ...(runningNode ? { extraRoBinds: [{ host: runningNode, guest: BWRAP_GUARD_NODE_PATH }] } : {}),
-          ...(options.loginFile ? { loginFile: options.loginFile } : {}),
+          ...(options.loginFile ? { loginFile: options.loginFile, loginIsReadOnly: options.loginIsReadOnly === true } : {}),
         }, command, args, env)
     }
     else if (effectiveBackend === 'seatbelt') {
@@ -2492,7 +2502,7 @@ export async function prepareJobSandbox(
       ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
       ...(guardNodePath ? { guardNodePath } : {}),
-      ...(options.loginFile ? { loginFile: options.loginFile } : {}),
+      ...(options.loginFile ? { loginFile: options.loginFile, loginIsReadOnly: options.loginIsReadOnly === true } : {}),
       ...(options.macLogin ? { macLogin: options.macLogin } : {}),
       mcpConfigPath,
       mcps,

@@ -33,6 +33,7 @@ export function createRefusals(job: Job, agentTier: TrustTier): {
   program: (name: string, inOuterSandbox: boolean) => string
   model: (program: string) => string
   all: () => string
+  noLogin: () => string
   mac: (onlyClaude: boolean) => string
 } {
   const isReview = job.trigger === 'pr_review' || job.allowedOutputs.includes('post_review')
@@ -43,6 +44,7 @@ export function createRefusals(job: Job, agentTier: TrustTier): {
     program: (name, inOuterSandbox) => `This daemon cannot use ${name} for ${work}${inOuterSandbox ? ' with PULLD_OUTER_SANDBOX=1' : ''}. ${next}`,
     model: program => `This daemon cannot use this model for ${work}, because it runs in ${program}. ${next}`,
     all: () => `This daemon cannot do ${work} with the programs that are ready. ${ENABLE}`,
+    noLogin: () => `This job has a shell, so it gets no Claude login. ${job.backend === 'auto' && !job.model?.trim() ? '' : `${next} `}Use Codex or OpenCode with an API key, or a local model.`,
     mac: (onlyClaude) => {
       // A Docker sandbox has no Claude login either, and no program with a shell may do a review.
       const [reason, step] = agentTier === 'untrusted'
@@ -59,6 +61,7 @@ function listRefusals(job: Job): string[] {
     return [
       refusals.codex(),
       refusals.all(),
+      refusals.noLogin(),
       ...[true, false].flatMap(flag => [refusals.program(job.backend, flag), refusals.mac(flag)]),
       ...[...VALID_CONCRETE_BACKENDS].map(refusals.model),
     ]

@@ -43,7 +43,7 @@ import {
 } from './drivers/proposals.ts'
 import { keepLostText, mergeUsage, reviewConflict, runReviewTurn } from './drivers/review.ts'
 import { chooseAnotherProgram, createRefusals } from './job-refusal.ts'
-import { providerCredential } from './local-readiness.ts'
+import { findClaudeLogin, providerCredential } from './local-readiness.ts'
 import { openCodeModelRemedy, PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { isPartialReview, takePartialMark, withoutActions } from './partial-review.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
@@ -116,6 +116,8 @@ export interface PulldDaemonOptions {
   toolCallTimeoutMs?: number
   reconnectGraceMs?: number
   drainTimeoutMs?: number
+  /** How often the daemon looks for a new Claude login while there is none. */
+  recheckIntervalMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => WebSocket
   onLog?: (line: string) => void
@@ -144,6 +146,8 @@ export interface DaemonControlDriverStatus {
   reviews: boolean
   /** False when the program can only use the plan login of the owner, which is not for changes from outside the repository. */
   outsideChanges: boolean
+  /** False when a sandbox for each job hides the login from a program with a shell. */
+  repairs: boolean
 }
 
 export interface DaemonControlRecentJob {
@@ -1490,12 +1494,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const access = decideDaemonAccess(job, effectiveProfile)
     return id !== 'http' && access.planLogin._tag === 'Refused' && (!hidesLogins(job) || access[providerCredential(id, env, true)]._tag === 'Refused')
   }
+  /** In a sandbox for each job, only a program without a shell gets the Claude login. Claude Code takes no key here. */
+  const lacksClaudeLogin = (id: ConcreteAgentBackend, job: JobSpec): boolean => id === 'claude' && hasOwnSandbox && resolveAgentTrustTier(job) === 'trusted'
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
-    return (tiers !== undefined && !tiers.includes(agentTier)) || lacksPermission(id, job)
+    return (tiers !== undefined && !tiers.includes(agentTier)) || lacksPermission(id, job) || lacksClaudeLogin(id, job)
   }
 
   /** OpenCode refuses a job without a usable model, so another program should get it. */
@@ -1866,6 +1872,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
+      await findNewClaudeLogin()
       let activeDriver = await selectDriver(job, {
         driverOrder: laneProfile.driverOrder,
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
@@ -1911,6 +1918,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             ].filter(Boolean)
             finishWithStatus('cancelled', `[pulld:deferred:outside_change] ${[isReview ? 'Not reviewed.' : 'Not started.', planLogin.reason, ...steps].join(' ')}`)
           }
+        }
+        else if (candidates.some(({ kind }) => lacksClaudeLogin(kind, job))) {
+          finishWithStatus('failed', refusals.noLogin())
         }
         else if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus('failed', refusals.codex())
@@ -2037,9 +2047,19 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
-      const prepareSandbox = (agent: ConcreteAgentBackend) => prepareJobSandbox({
+      /** A sandbox of its own hides the home folder, so a review with Claude gets the one login file. A program with a shell gets none. */
+      const findLoginFor = (agent: ConcreteAgentBackend): string | undefined => {
+        if (agent !== 'claude' || options.sandboxBackend !== 'bwrap' || agentTrustTier !== 'untrusted' || planLogin._tag === 'Refused')
+          return undefined
+        const login = findClaudeLogin(env)
+        if (login._tag === 'Err')
+          log(`${login.error.detail} Run: ${login.error.command}`)
+        return login._tag === 'Ok' ? login.value : undefined
+      }
+      const prepareSandbox = (agent: ConcreteAgentBackend, loginFile = findLoginFor(agent)) => prepareJobSandbox({
         job,
         agent,
+        ...(loginFile ? { loginFile, loginIsReadOnly: true } : {}),
         profile: effectiveProfile,
         ...(snapshotArchive ? { snapshotArchive } : {}),
         ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
@@ -2665,6 +2685,72 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }, delayMs)
   }
 
+  /** Tells the relay which programs are ready. The relay takes a second message on the same connection as news. */
+  const announce = (statuses: DaemonDriverStatus[], isAgain = false): void => {
+    const reportedActiveJobIds = [...new Set([
+      ...activeJobs.keys(),
+      ...pendingOutboundFrames
+        .filter((frame): frame is Extract<DaemonToRelayFrame, { jobId: string }> => 'jobId' in frame)
+        .map(frame => frame.jobId),
+    ])]
+    const reportedActiveJobTokens: Record<string, string> = {}
+    for (const [activeId, activeEntry] of activeJobs) {
+      if (activeEntry.assignmentToken)
+        reportedActiveJobTokens[activeId] = activeEntry.assignmentToken
+    }
+    for (const pendingFrame of pendingOutboundFrames) {
+      if (pendingFrame._tag === 'DaemonEvent' && pendingFrame.assignmentToken && !reportedActiveJobTokens[pendingFrame.jobId])
+        reportedActiveJobTokens[pendingFrame.jobId] = pendingFrame.assignmentToken
+    }
+    const laneLimits = effectiveProfile.lanes !== undefined
+      ? {
+          review: resolveLaneProfile(effectiveProfile, 'review').maxConcurrency,
+          patch: resolveLaneProfile(effectiveProfile, 'patch').maxConcurrency,
+        }
+      : undefined
+    // Another daemon in the pool should get the reviews first. The relay does not know what a program may do.
+    const canReview = statuses.some(status => status.ready && (status.trustTiers?.includes('untrusted') ?? true))
+    if (!canReview && !toldNoReviews && statuses.some(status => status.ready)) {
+      toldNoReviews = true
+      log('Reviews need Claude Code, OpenCode or a local model. The programs that are ready can only do repairs.')
+    }
+    sendFrame({
+      _tag: 'DaemonHello',
+      version: PROTOCOL_VERSION,
+      token: options.token,
+      daemonId,
+      instanceId,
+      hostname: host,
+      maxConcurrency: effectiveProfile.concurrency,
+      drivers: statuses,
+      // The relay keeps an earlier priority, and it fails each running job that a list leaves out.
+      ...(isAgain ? { priority: canReview ? 0 : -1 } : canReview ? {} : { priority: -1 }),
+      ...(isAgain ? {} : { activeJobIds: reportedActiveJobIds, ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}) }),
+      ...(draining ? { draining: true } : {}),
+      ...(laneLimits !== undefined ? { laneLimits } : {}),
+      pausedLanes: pausedLaneList(),
+      ...(lanePauseReason !== undefined ? { pauseReason: lanePauseReason } : {}),
+    })
+  }
+
+  /** Finds a login that a person made since the last look. It asks no model. */
+  const findNewClaudeLogin = async (): Promise<void> => {
+    const claude = options.drivers.find(({ id }) => id === 'claude')
+    const isMissing = () => driverStatuses.get('claude')?.ready === false && !stopped
+    if (!claude || !isMissing())
+      return
+    // A probe that fails means the same as before: no login yet. The next look asks again.
+    const probed = await claude.probe().catch(() => undefined)
+    if (!probed?.ready || !isMissing())
+      return
+    const statuses = await probeAllDrivers()
+    log('Claude Code is signed in now.')
+    if (helloSent)
+      announce(statuses, true)
+  }
+  const recheckTimer = setInterval(() => void findNewClaudeLogin(), options.recheckIntervalMs ?? 30_000)
+  recheckTimer.unref()
+
   const connect = (): void => {
     if (stopped)
       return
@@ -2680,50 +2766,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       void probeAllDrivers().then((statuses) => {
         if (stopped || currentWs !== ws)
           return
-        const reportedActiveJobIds = [...new Set([
-          ...activeJobs.keys(),
-          ...pendingOutboundFrames
-            .filter((frame): frame is Extract<DaemonToRelayFrame, { jobId: string }> => 'jobId' in frame)
-            .map(frame => frame.jobId),
-        ])]
-        const reportedActiveJobTokens: Record<string, string> = {}
-        for (const [activeId, activeEntry] of activeJobs) {
-          if (activeEntry.assignmentToken)
-            reportedActiveJobTokens[activeId] = activeEntry.assignmentToken
-        }
-        for (const pendingFrame of pendingOutboundFrames) {
-          if (pendingFrame._tag === 'DaemonEvent' && pendingFrame.assignmentToken && !reportedActiveJobTokens[pendingFrame.jobId])
-            reportedActiveJobTokens[pendingFrame.jobId] = pendingFrame.assignmentToken
-        }
-        const laneLimits = effectiveProfile.lanes !== undefined
-          ? {
-              review: resolveLaneProfile(effectiveProfile, 'review').maxConcurrency,
-              patch: resolveLaneProfile(effectiveProfile, 'patch').maxConcurrency,
-            }
-          : undefined
-        // Another daemon in the pool should get the reviews first. The relay does not know what a program may do.
-        const canReview = statuses.some(status => status.ready && (status.trustTiers?.includes('untrusted') ?? true))
-        if (!canReview && !toldNoReviews && statuses.some(status => status.ready)) {
-          toldNoReviews = true
-          log('Reviews need Claude Code, OpenCode or a local model. The programs that are ready can only do repairs.')
-        }
-        sendFrame({
-          _tag: 'DaemonHello',
-          version: PROTOCOL_VERSION,
-          token: options.token,
-          daemonId,
-          instanceId,
-          hostname: host,
-          maxConcurrency: effectiveProfile.concurrency,
-          drivers: statuses,
-          ...(canReview ? {} : { priority: -1 }),
-          activeJobIds: reportedActiveJobIds,
-          ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
-          ...(draining ? { draining: true } : {}),
-          ...(laneLimits !== undefined ? { laneLimits } : {}),
-          pausedLanes: pausedLaneList(),
-          ...(lanePauseReason !== undefined ? { pauseReason: lanePauseReason } : {}),
-        })
+        announce(statuses)
         helloSent = true
         flushPendingOutboundFrames()
       })
@@ -2826,6 +2869,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           cooldownRemainingSec,
           reviews: st?.trustTiers?.includes('untrusted') ?? true,
           outsideChanges: id === 'http' || providerCredential(id, env, true) !== 'planLogin',
+          repairs: !(id === 'claude' && hasOwnSandbox),
         }
       })
     return {
@@ -3086,6 +3130,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       forceAbortTrigger = null
       stopped = true
+      clearInterval(recheckTimer)
       await controlReady
       await closeControlServer()
       clearContainerCleanupRetryTimer()

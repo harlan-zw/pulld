@@ -212,7 +212,8 @@ function formatDaemonStatusCard(
       ? local.drivers.map((d) => {
           if (!d.ready)
             return `${d.id} (unavailable)`
-          const limit = d.reviews === false ? ', not for reviews' : d.outsideChanges === false ? ', not for changes from outside' : ''
+          const limits = [...(d.repairs === false ? ['repairs'] : []), d.reviews === false ? 'reviews' : d.outsideChanges === false ? 'changes from outside' : ''].filter(Boolean)
+          const limit = limits.length > 0 ? `, not for ${limits.join(' or ')}` : ''
           return `${d.id} (${d.cooldownRemainingSec > 0 ? `cooldown ${d.cooldownRemainingSec}s` : 'ready'}${limit})`
         }).join(', ')
       : 'none'
@@ -1219,9 +1220,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'Init': {
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-      // The profile also drives the background service, which cannot use a login yet.
-      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'In its default sandbox, the background service cannot use a login. It needs an API key or a local model.' }
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), planLogin, chatGptLogin: planLogin } })
+      // The profile also drives the background service. Only on Linux can it give a review the one Claude login.
+      const refused: AccessDecision = { _tag: 'Refused', reason: 'On this system, the background service cannot use a login. It needs an API key or a local model.' }
+      const isLinux = (deps.platform ?? process.platform) === 'linux'
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), chatGptLogin: refused, ...(isLinux ? {} : { planLogin: refused }) } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()

@@ -6,7 +6,7 @@ import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, symlink } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
+import { claudeEnvironment, claudeLoginPath, claudeReviewFolders } from '../claude-environment.ts'
 import { checkClaudeAuthentication, renewClaudeLogin } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
@@ -16,7 +16,7 @@ import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUn
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
-import { closeOtherFiles, startFolder } from './start-folder.ts'
+import { closeOtherFiles } from './start-folder.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
@@ -133,21 +133,15 @@ async function findGuardCommand(
   return err({ _tag: 'Configuration', message: `The path guard did not refuse a forbidden path, so Claude was not started. ${failures.join(' ') || 'No Node.js was found to run it.'}` })
 }
 
-/** The folders where Claude writes. The folder around them stays closed, so Claude cannot replace the login. */
-const CLAUDE_FOLDERS = ['projects', 'sessions', 'plugins', 'backups', 'debug', 'plans', 'todos', 'shell-snapshots']
-
-/** Gives Claude a config folder of its own, with a link to the login. Claude on this machine renews the login, never the review. */
-async function prepareConfigFolder(ctx: DriverRunContext, login: string): Promise<{ folder: string, link: string, write: string[] }> {
-  const folder = join(startFolder(ctx), 'claude')
-  const link = join(folder, '.credentials.json')
-  const write = [...CLAUDE_FOLDERS.map(name => join(folder, name)), join(startFolder(ctx), 'tmp')]
-  await Promise.all(write.map(path => mkdir(path, { recursive: true, mode: 0o700 })))
-  // The next turn of the same job finds the link.
-  await symlink(login, link).catch((error: NodeJS.ErrnoException) => {
+/** Makes the config folder of a review. The next turn of the same job finds it again. */
+async function prepareReviewFolders(ctx: DriverRunContext, login: string): Promise<ReturnType<typeof claudeReviewFolders>> {
+  const folders = claudeReviewFolders(ctx.sandbox.agentConfigDir)
+  await Promise.all(folders.write.map(path => mkdir(path, { recursive: true, mode: 0o700 })))
+  await symlink(login, folders.link).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'EEXIST')
       throw error
   })
-  return { folder, link, write }
+  return folders
 }
 
 function buildSettingsJson(loginFiles: readonly string[], guardCommand: string | undefined): string {
@@ -351,8 +345,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       args.push('--append-system-prompt', ctx.systemPrompt)
 
     const login = ctx.sandbox.loginFile ?? claudeLoginPath(baseEnv)
-    let own: Awaited<ReturnType<typeof prepareConfigFolder>> | undefined
-    if (ctx.sandbox.closesFiles) {
+    let own: ReturnType<typeof claudeReviewFolders> | undefined
+    if (ctx.sandbox.closesFiles || ctx.sandbox.loginIsReadOnly) {
       // The review can only read the login, so renew one that is too old before it starts.
       await renewBeforeJob(ctx.signal)
       if (ctx.signal.aborted)
@@ -360,12 +354,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       const auth = await checkAuth({ command: binary, env: baseEnv })
       if (auth._tag === 'Err' && auth.error._tag === 'Authorization')
         return err({ _tag: 'Authorization', message: 'Claude authentication failed. Run claude auth login, then retry.' })
-      own = await prepareConfigFolder(ctx, login)
+      own = await prepareReviewFolders(ctx, login)
     }
 
     const env = withExplicitGitFolders({
       ...toStringEnv(claudeEnvironment(baseEnv)),
-      ...(own ? { HOME: startFolder(ctx), CLAUDE_CONFIG_DIR: own.folder, TMPDIR: join(startFolder(ctx), 'tmp') } : {}),
+      ...(own ? { HOME: own.home, CLAUDE_CONFIG_DIR: own.config, TMPDIR: own.tmp } : {}),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
