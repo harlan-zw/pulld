@@ -1041,6 +1041,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const progress = command.json ? undefined : createProgressPrinter(stderr, { isTerminal: !deps.stderr && process.stderr.isTTY, columns: process.stderr.columns })
       const { result: reviewRes, stoppedBy } = await runUntilStopped(signal => runLocalReview({
         signal,
+        onNotice: line => stderr(`${line}\n`),
         ...(progress ? { onProgress: progress.print } : {}),
         ...(command.target ? { target: command.target } : {}),
         ...(command.baseRef ? { baseRef: command.baseRef } : {}),
@@ -1073,7 +1074,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stderr(`${plainText(warning)}\n`)
 
       if (command.json) {
-        stdout(`${plainJson(reviewRes.value)}\n`)
+        stdout(`${plainJson({ ...reviewRes.value, reading: undefined })}\n`)
       }
       else {
         stdout(formatLocalReviewTerminalOutput(reviewRes.value))
@@ -1228,9 +1229,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
       // The profile also drives the background service. Only on Linux can it give a review the one Claude login.
-      const planLogin: AccessDecision = { _tag: 'Refused', reason: 'On this system, the background service cannot use a login. It needs an API key or a local model.' }
+      const refused: AccessDecision = { _tag: 'Refused', reason: 'On this system, the background service cannot use a login. It needs an API key or a local model.' }
       const isLinux = (deps.platform ?? process.platform) === 'linux'
-      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), ...(isLinux ? {} : { planLogin }) } })
+      const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), chatGptLogin: refused, ...(isLinux ? {} : { planLogin: refused }) } })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const homeDir = env.HOME?.trim() || homedir()
