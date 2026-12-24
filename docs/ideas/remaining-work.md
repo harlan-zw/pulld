@@ -1,6 +1,6 @@
 # Remaining work
 
-Written on 24 December 2026, after the release of 0.29.0. Updated after the release of 0.30.1.
+Written on 24 December 2026, after the release of 0.29.0. Updated after the release of 0.30.2.
 
 Steps 1 to 4 are done: 0.29.1, the website, the clear comments of 0.30.0, and `v0`.
 Work from the top. Add a new idea to this page, and build it later.
@@ -16,11 +16,7 @@ GitHub shows the state of each pull request.
 | | [#327](https://github.com/harlan-zw/pulld/pull/327), [#315](https://github.com/harlan-zw/pulld/pull/315) | The daemon starts again by itself after a plan limit. A daily test finds a new agent program that breaks a rule. |
 | 2. Website | [#239](https://github.com/harlan-zw/pulld/pull/239), [#234](https://github.com/harlan-zw/pulld/pull/234), [#245](https://github.com/harlan-zw/pulld/pull/245), [#251](https://github.com/harlan-zw/pulld/pull/251), [#352](https://github.com/harlan-zw/pulld/pull/352) | A new first page, support, security, a comparison and a guide for Claude reviews. |
 | 3. Clear comments | [#250](https://github.com/harlan-zw/pulld/pull/250), [#257](https://github.com/harlan-zw/pulld/pull/257), [#276](https://github.com/harlan-zw/pulld/pull/276), [#277](https://github.com/harlan-zw/pulld/pull/277), [#280](https://github.com/harlan-zw/pulld/pull/280), [#290](https://github.com/harlan-zw/pulld/pull/290), [#293](https://github.com/harlan-zw/pulld/pull/293), [#303](https://github.com/harlan-zw/pulld/pull/303), [#321](https://github.com/harlan-zw/pulld/pull/321) | One comment in plain words. "Fixed" appears only after a check on the new commit. |
-| 4. `v0` moves to 0.30.1 | [#368](https://github.com/harlan-zw/pulld/pull/368), [#369](https://github.com/harlan-zw/pulld/pull/369), [#371](https://github.com/harlan-zw/pulld/pull/371) | A fixed pull request stays green, also with an older daemon. |
-
-## Release together
-
-- [#328](https://github.com/harlan-zw/pulld/pull/328) and [#372](https://github.com/harlan-zw/pulld/pull/372) belong together: the reviewer reads what your own App writes, and no job that can write or merge gets those words. Never release the first one without the second one.
+| 4. `v0` moves to 0.30.1, then to 0.30.2 | [#368](https://github.com/harlan-zw/pulld/pull/368), [#369](https://github.com/harlan-zw/pulld/pull/369), [#371](https://github.com/harlan-zw/pulld/pull/371), [#328](https://github.com/harlan-zw/pulld/pull/328), [#372](https://github.com/harlan-zw/pulld/pull/372) | A fixed pull request stays green, also with an older daemon. A review reads what your own App writes, and a job that can write or merge gets no words from outside. |
 
 ## Before `v0` moves again
 
@@ -95,6 +91,7 @@ Build these only when people ask for them. The pull requests stay open.
 ## Tests that can fail by chance
 
 - `test/earlier-check.test.ts` forbids the text `161` in a comment. A commit number can hold it.
+- `test/machine-folders.test.ts` needs up to 9 of its 15 seconds on a hosted Mac, and more on a slow one.
 - `test/daemon-start.test.ts` looks through all programs of the machine for a fixed, made-up token.
 
 ## Not tested yet
