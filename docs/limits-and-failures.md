@@ -18,12 +18,13 @@ What Pulldemon does not do, and what to try when a review fails.
 
 | Limit | What happens |
 | --- | --- |
-| A diff over 120,000 characters | Pulldemon marks the review incomplete |
-| A diff over 512 KB | The review also names the files that it left out |
+| A diff over 120,000 characters | The review is complete only when Pulldemon saw that Claude read every line. Else it says so, and names the files. Codex does not show what it read |
+| A diff over 512 KB | Pulldemon marks the review incomplete, and names the files that it left out |
 | A diff over 64,000 characters, with a local model | Pulldemon refuses it. Review a smaller change |
 | A rule file over 4,000 characters | The model reads the first 4,000 |
 | A first pass over its time limit | Pulldemon stops it. If Claude's own review had listed problems by then, you see them as a partial review |
 | A security pass over the same limit | You see a partial review. Only some changes get this second pass |
+| A security pass on a change that is already blocked | It does not run, and the review says so. It runs when the problems are fixed |
 
 The time limit is 5 minutes, plus 1 minute for each 100 changed lines, up to 30 minutes.
 An incomplete or partial review never says **Ready**.
