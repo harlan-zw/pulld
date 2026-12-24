@@ -10,6 +10,7 @@ What Pulldemon does not do, and what to try when a review fails.
 - It cannot review while your machine is off.
 - From 0.29.0, it can use your Claude or ChatGPT login. It does that only for [your own changes](guides/whose-changes.md), never for a fork.
 - A real Claude login on a real Mac is not tested yet. [On a Mac](first-review.md#on-a-mac) has the details. Codex and Antigravity do not work there.
+- On a Mac, a proxy that your company sets for Claude Code could still sign you out of it. We could not test that yet. If it happens, run `claude auth login`.
 - On Windows, reviews need WSL2.
 
 ## Size limits
