@@ -120,15 +120,17 @@ describe('why Claude Code is not ready', () => {
       resume: async () => ({ _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message: 'unused' } }),
     }
     expect(await refusal({ drivers: [slow] })).toBe('Time ran out after 6 minutes, before Claude Code listed any problem.\n\nTry again, or review a smaller change:\n  npx pulldemon review --base main\n\nNo files changed.')
+    // Without the agent that the person chose, the same command could send the code to another company.
+    expect(await refusal({ drivers: [slow], driver: 'claude', model: 'opus 4' })).toContain('  npx pulldemon review --base main --driver claude --model \'opus 4\'\n')
   })
 
   it('keeps what you typed in the next command', async () => {
-    const { refusal } = await machine(null)
+    const { refusal } = await machine(null, { login: false })
     expect(await refusal({ preset: 'strict' })).toContain('    npx pulldemon review --base main --preset strict --driver http')
   })
 
   it('quotes a branch name that a terminal could run', async () => {
-    const { cwd, refusal } = await machine(null)
+    const { cwd, refusal } = await machine(null, { login: false })
     execFileSync('git', ['-C', cwd, 'branch', 'a;id>b'])
     expect(await refusal({ baseRef: 'a;id>b' })).toContain('npx pulldemon review --base \'a;id>b\' --driver http')
     expect(await refusal({ baseRef: 'HEAD~0' })).toContain('npx pulldemon review --base HEAD~0 --driver http')
