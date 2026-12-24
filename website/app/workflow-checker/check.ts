@@ -27,7 +27,7 @@ export type Report
   = | { status: 'empty' }
     /** GitHub's published rules do not accept a line, so we answer nothing. */
     | { status: 'refused', message: string, line: number | undefined }
-    /** Nothing in the file is Claude's action. Other files that it calls are named. */
+    /** Nothing in the file is Claude's action. Other workflow files that it calls are named. */
     | { status: 'no-claude', files: string[] }
     /** No pull request event starts the file. */
     | { status: 'idle', events: string[] }
