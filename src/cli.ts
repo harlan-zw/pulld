@@ -1218,7 +1218,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
       // The profile also drives the background service. Only on Linux can it give a review the one Claude login.
-      const refused: AccessDecision = { _tag: 'Refused', reason: 'On this system, the background service cannot use this login. It needs an API key or a local model.' }
+      const refused: AccessDecision = { _tag: 'Refused', reason: 'On this system, the background service cannot use a login. It needs an API key or a local model.' }
       const isLinux = (deps.platform ?? process.platform) === 'linux'
       const drivers = deps.drivers ?? createLocalReviewDrivers({ env, sandboxed: true, access: { ...ownEditsAccess(env, deps.platform), chatGptLogin: refused, ...(isLinux ? {} : { planLogin: refused }) } })
       const rawStatuses = await probeAllDrivers(drivers)
