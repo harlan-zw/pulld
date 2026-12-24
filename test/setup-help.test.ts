@@ -125,12 +125,12 @@ describe('why Claude Code is not ready', () => {
   })
 
   it('keeps what you typed in the next command', async () => {
-    const { refusal } = await machine(null)
+    const { refusal } = await machine(null, { login: false })
     expect(await refusal({ preset: 'strict' })).toContain('    npx pulldemon review --base main --preset strict --driver http')
   })
 
   it('quotes a branch name that a terminal could run', async () => {
-    const { cwd, refusal } = await machine(null)
+    const { cwd, refusal } = await machine(null, { login: false })
     execFileSync('git', ['-C', cwd, 'branch', 'a;id>b'])
     expect(await refusal({ baseRef: 'a;id>b' })).toContain('npx pulldemon review --base \'a;id>b\' --driver http')
     expect(await refusal({ baseRef: 'HEAD~0' })).toContain('npx pulldemon review --base HEAD~0 --driver http')
