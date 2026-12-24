@@ -27,15 +27,15 @@ function git(cwd: string, ...args: string[]) {
 }
 
 let root: string
-// A package manager puts folders of this project first.
-const machinePath = (process.env.PATH ?? '').split(delimiter).filter(folder => isAbsolute(folder) && !folder.includes('node_modules')).join(delimiter)
+// A package manager puts folders of this project first, and some machines name folders that do not exist.
+const machinePath = (process.env.PATH ?? '').split(delimiter).filter(folder => isAbsolute(folder) && !folder.includes('node_modules') && existsSync(folder)).join(delimiter)
 
 beforeEach(async () => {
   root = await realpath(await mkdtemp(join(tmpdir(), 'pulld-project-git-')))
   vi.stubEnv('PATH', machinePath)
   vi.stubEnv('GIT_TRACE2_EVENT', join(root, 'trace'))
-  // A GitHub runner sets these for the whole job.
-  for (const name of ['GITHUB_SERVER_URL', 'GITHUB_API_URL', 'GITHUB_WORKSPACE', 'GITHUB_ACTIONS'])
+  // A GitHub runner sets these for the whole job, and pnpm the last one.
+  for (const name of ['GITHUB_SERVER_URL', 'GITHUB_API_URL', 'GITHUB_WORKSPACE', 'GITHUB_ACTIONS', 'PNPM_HOME'])
     vi.stubEnv(name, undefined)
 })
 
