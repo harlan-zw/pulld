@@ -52,6 +52,11 @@ const UNTRUSTED_SETTINGS = [
   'web_search="disabled"',
 ]
 
+/** Codex needs these to reach the model. The commands that it runs do not. */
+const PRIVATE_VARIABLES = ['CODEX_API_KEY', 'OPENAI_API_KEY']
+/** The address of a proxy can hold a password. Only commands that may use the network need it. */
+const PROXY_VARIABLES = '*_PROXY'
+
 const CODEX_ENV_ALLOWLIST = new Set([
   'HOME',
   'PATH',
@@ -380,6 +385,12 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           '-C',
           ctx.sandbox.workspaceDir,
         ]
+
+    // The settings of a review on the person's own login already leave only the basic variables.
+    if (!login) {
+      const hidden = sandboxMode === 'danger-full-access' ? PRIVATE_VARIABLES : [...PRIVATE_VARIABLES, PROXY_VARIABLES]
+      args.push('-c', `shell_environment_policy.exclude=${JSON.stringify(hidden)}`)
+    }
 
     // A saved rule of the person can let a command out of the Codex sandbox. Codex accepts each of these flags once.
     if (login || ctx.trustTier !== 'trusted') {
