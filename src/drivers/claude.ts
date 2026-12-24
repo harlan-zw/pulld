@@ -17,7 +17,7 @@ import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUn
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
-import { closeOtherFiles, homeFolders } from './start-folder.ts'
+import { closeOtherFiles, findStartCommand, homeFolders } from './start-folder.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
@@ -346,8 +346,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       own = await prepareReviewFolders(ctx, login)
     }
 
+    const outsideEnv = toStringEnv(claudeEnvironment(baseEnv))
     const env = withExplicitGitFolders({
-      ...toStringEnv(claudeEnvironment(baseEnv)),
+      ...outsideEnv,
       ...(own ? { ...homeFolders(own.home), CLAUDE_CONFIG_DIR: own.config, TMPDIR: own.tmp, CLAUDE_CODE_TMPDIR: own.tmp } : {}),
       ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
@@ -370,8 +371,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
       : own && ctx.sandbox.closesFiles
-        ? { ...closeOtherFiles(ctx, binary, args, env, { login, write: own.write, work: ctx.trustTier === 'trusted' ? [ctx.sandbox.workspaceDir, own.home, own.tmp] : [], ...(ctx.sandbox.guardNodePath ? { guardNodePath: ctx.sandbox.guardNodePath } : {}) }), env }
-        : { command: binary, args, env }
+        ? { ...await closeOtherFiles(ctx, binary, args, env, { login, write: own.write, work: ctx.trustTier === 'trusted' ? [ctx.sandbox.workspaceDir, own.home, own.tmp] : [], outsideEnv, ...(ctx.sandbox.guardNodePath ? { guardNodePath: ctx.sandbox.guardNodePath } : {}) }), env }
+        : own
+          ? { command: await findStartCommand(binary, outsideEnv), args, env }
+          : { command: binary, args, env }
 
     let sessionId: string | undefined = resumeSessionId
     let resultText: string | undefined

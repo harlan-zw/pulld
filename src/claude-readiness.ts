@@ -1,6 +1,8 @@
 import type { JsonValue, Result } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
-import { homedir, tmpdir } from 'node:os'
+import { mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { claudeEnvironment } from './claude-environment.ts'
 import { err, ok } from './types.ts'
@@ -26,6 +28,23 @@ function readLoggedIn(stdout: unknown): boolean | undefined {
   catch {
     // Anything but JSON is not an answer. The caller reports that.
     return undefined
+  }
+}
+
+/**
+ * The working folder for Claude Code when it runs outside the sandbox. It reads files from there and from the folders
+ * above, so nobody else may write to any of them. It stays, because a renewal can go on after Pulldemon ended.
+ */
+export function claudeStartFolder(env: NodeJS.ProcessEnv): string {
+  const home = env.HOME?.trim() || homedir()
+  const folder = join(env.XDG_CACHE_HOME?.trim() || join(home, '.cache'), 'pulldemon/start')
+  try {
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
+    return folder
+  }
+  catch {
+    // A home folder that nobody can write to holds no files of a stranger either.
+    return home
   }
 }
 
@@ -64,7 +83,7 @@ export function renewClaudeLogin({ command = 'claude', env, signal }: { command?
     const child = spawn(command, args, {
       // Never set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here. With it, Claude ends without waiting for the new login.
       env: claudeEnvironment(env),
-      cwd: tmpdir(),
+      cwd: claudeStartFolder(env),
       detached: true,
       stdio: ['pipe', 'ignore', 'ignore'],
     })
@@ -96,9 +115,10 @@ export async function readClaudeLoginState(options: ClaudeAuthenticationOptions 
     || !Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60000) {
     return 'InvalidOptions'
   }
-  return execute(command, [...args, 'auth', 'status', '--json'], {
+  // A proxy in the person's own settings would give this question a network again.
+  return execute(command, [...args, '--setting-sources', '', 'auth', 'status', '--json'], {
     env: withoutNetwork(environment),
-    cwd: environment.HOME ?? homedir(),
+    cwd: claudeStartFolder(environment),
     encoding: 'utf8',
     timeout,
     maxBuffer: 16384,
