@@ -5,6 +5,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { claudeStartFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
@@ -645,6 +646,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
         try {
           child = spawnProcess(binary, ['--version'], {
             env,
+            cwd: claudeStartFolder(env),
             detached: true,
             stdio: ['ignore', 'pipe', 'pipe'],
           })

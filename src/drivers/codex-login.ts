@@ -5,6 +5,7 @@ import { closeSync, constants, existsSync, openSync, readdirSync, readFileSync, 
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
+import { claudeStartFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { parseJsonSafely } from '../proposal-payload.ts'
 import { findProgram } from '../sandbox.ts'
@@ -82,6 +83,7 @@ async function runWithoutLogin({ binary, env }: CodexCommand, args: string[], si
   return new Promise<CodexOutput>((done) => {
     execFile(binary, args, {
       env: { ...env, CODEX_HOME: emptyHome },
+      cwd: claudeStartFolder(env),
       timeout: CHECK_TIMEOUT_MS,
       ...(signal ? { signal } : {}),
     }, (error, stdout, stderr) => done({
@@ -130,6 +132,7 @@ async function findCodexFiles({ binary, env }: CodexCommand, signal?: AbortSigna
     let errors = ''
     const child = execFile(binary, ['sandbox', '-P', ':read-only', '--', 'sh', '-c', 'echo started; read -r _'], {
       env: { ...env, CODEX_HOME: emptyHome },
+      cwd: claudeStartFolder(env),
       timeout: CHECK_TIMEOUT_MS,
       ...(signal ? { signal } : {}),
     }, () => {

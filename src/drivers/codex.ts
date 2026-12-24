@@ -8,6 +8,7 @@ import { execFile, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { claudeStartFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
@@ -739,6 +740,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
         try {
           child = spawnProcess(binary, sandboxed ? ['--version'] : ['login', 'status'], {
             env,
+            cwd: claudeStartFolder(env),
             detached: true,
             stdio: ['ignore', 'pipe', 'pipe'],
           })
