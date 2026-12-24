@@ -134,7 +134,7 @@ import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { machineEnv, withMachinePrograms } from './machine-program.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor, isOwnApp } from './outside-authors.ts'
-import { markPartialReview, readUnreadParts, takePartialMark } from './partial-review.ts'
+import { hasAnswer, markPartialReview, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -5206,8 +5206,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const requiresReview = requiresReviewVerdict(trigger, jobSpec.allowedOutputs)
   const reviews = finalProposals.filter((proposal): proposal is PostReview => proposal.type === 'post_review')
   /** A person can read these, also when they list no problems. An older daemon can send one for each pass. */
-  const answers = reviews.filter(review => (review.prNumber === effectivePrNumber || (effectivePrNumber === undefined && options.dryRun))
-    && (review.findings !== undefined || review.body.trim() !== '' || review.comments.length > 0))
+  const answers = reviews.filter(review => hasAnswer(review) && (review.prNumber === effectivePrNumber || (effectivePrNumber === undefined && options.dryRun)))
   /** What the job itself leaves in every result. */
   const jobFacts = () => ({
     jobId: effectiveJobId,

@@ -28,6 +28,8 @@ export type Missing
     | { part: 'answer', why: string }
     /** The separate security check. `reason` is set when no machine could do it. */
     | { part: 'security check', why: string, reason?: ReviewCapacityReason | undefined, isConfirmed?: boolean | undefined, retryAt?: string | undefined }
+    /** Nobody could confirm that this is the newest commit. */
+    | { part: 'commit', why: string }
     /** GitHub did not take our comment. The logs and our check show the review. */
     | { part: 'comment', why: string }
 

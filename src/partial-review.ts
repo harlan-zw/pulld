@@ -39,6 +39,11 @@ export function renameCopiedNotice(summary: string): string {
   return [NOTICE, NOTICE_WITH_VETO].includes(summary) ? `From the reviewer: ${summary}` : summary
 }
 
+/** True when a person can read this review, also when it lists no problems. */
+export function hasAnswer({ findings, body, comments }: Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'findings' | 'body' | 'comments'>): boolean {
+  return Array.isArray(findings) || body.trim() !== '' || comments.length > 0
+}
+
 export function isPartialReview(findings: Review['findings']): boolean {
   return findNotice(findings) !== undefined
 }
