@@ -4,9 +4,11 @@ Get a review on every pull request, posted by GitHub Actions and written by the 
 
 [Review a local change](../first-review.md) first, so that you know your provider works.
 
+On a Mac, the background service cannot use a Claude login, Codex or Antigravity. It needs OpenCode with an API key, or a model on your machine. We have not tested this service on a Mac.
+
 For automatic reviews, use a public repository you own personally.
 Run these commands from its checkout with the same provider settings as your local review.
-For private or organization repositories, [deploy your own relay](../../relay/README.md).
+For private or organization repositories, [run your own relay](self-host.md).
 
 ## 1. Set up your machine
 
@@ -24,11 +26,13 @@ Login saves daemon credentials in `~/.config/pulld/daemon.env` and a snapshot ke
 Keep both files private.
 
 On a fresh setup, `init --mode review-only` writes `~/.config/pulld/profile.yaml` with the patch lane paused.
-If you already have a profile, check its [lane settings](../../README.md#execution-lanes-and-capacity-controls).
+If you already have a profile, check its [lane settings](operations.md#set-lanes-and-capacity).
 Plain `init` now writes only the profile.
 For the full workflow, use `init --with-workflow` instead.
 
 ## 2. Start the service
+
+The service needs an API key or a model on your machine. In its default sandbox, it cannot use your Claude or ChatGPT login.
 
 Add your provider settings to `~/.config/pulld/daemon.env` before installing the service.
 Keep the existing login entries and file permissions (`0600`).
@@ -39,13 +43,17 @@ PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
 PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
+Install Pulldemon first, so that the service has a fixed copy.
+If npm stops with `EACCES`, follow [npm's own guide](https://docs.npmjs.com/resolving-eacces-permissions-errors-when-installing-packages-globally).
+
 ```bash
-npx pulldemon service install
-npx pulldemon status
+npm install --global pulldemon
+pulldemon service install
+pulldemon status
 ```
 
 Check that the daemon connects to the relay and your provider is ready.
-The service uses `systemd --user` on Linux or `launchd` on macOS.
+The service uses `systemd --user` on Linux.
 Keep this machine and your provider online for automatic reviews.
 
 ## 3. Preview and apply the workflow
@@ -142,6 +150,27 @@ If GitHub limits read access, Pulldemon reports what it could verify.
 When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
 
 Use `@your-app configuration` for repository settings. On an issue, `@your-app status` still shows settings.
+
+## Update your service copy
+
+The service keeps its copy until you update it.
+
+```bash
+npm install --global pulldemon@latest
+pulldemon service restart
+```
+
+If you set up the service with a version before 0.29.0, update Pulldemon, and then run `pulldemon service install --force` once.
+
+If you set up the service with `npx` or pnpm, it does not start the new copy. After every update of the package, run this command. It also restarts the service:
+
+```bash
+pulldemon service install --force
+```
+
+Add the options that you used the first time, such as `--with-catchup`.
+
+For the first day after a release, pnpm 11 and newer can install an older version. To get the new one at once, name it: `pnpm add --global pulldemon@0.29.0`.
 
 ## Next steps
 

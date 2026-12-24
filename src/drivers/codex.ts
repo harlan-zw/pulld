@@ -2,15 +2,22 @@ import type { ChildProcess } from 'node:child_process'
 import type { McpServerConfig } from '../profile.ts'
 import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
-import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
-import { spawn } from 'node:child_process'
-import { mkdir } from 'node:fs/promises'
+import type { CodexCommand, CodexLock } from './codex-login.ts'
+import type { AgentDriver, DriverRunContext, DriverSandboxPaths, DriverTurnResult, VerifyFeedback } from './types.ts'
+import { execFile, spawn } from 'node:child_process'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { isContentPolicyRefusal } from './errors.ts'
+import { CODEX_TOO_OLD, endWithParent, holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
+import { isOffline } from './codex-network.ts'
+import { isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
+
+export type WrapProbe = (folder: string, ...command: Parameters<NonNullable<DriverSandboxPaths['wrapCommand']>>) => ReturnType<NonNullable<DriverSandboxPaths['wrapCommand']>>
 
 export interface CodexDriverOptions {
   binary?: string
@@ -18,11 +25,31 @@ export interface CodexDriverOptions {
   spawn?: typeof spawn
   /** True when the daemon runs jobs inside a per-job OS sandbox (where operator ~/.codex/auth.json is never mounted or copied). */
   sandboxed?: boolean
+  /** True only when `decideProviderAccess` allows the person's own login, and there is no API key. */
+  planLogin?: boolean
+  /** Puts a command into the sandbox that a review would get, with this folder, so the probe tests what the review needs. */
+  wrapProbe?: WrapProbe
+  networkPatienceMs?: number
 }
 
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const PROBE_TIMEOUT_MS = 10_000
+/** How long Codex may be silent on a computer without a network, before the review says so. */
+const NETWORK_PATIENCE_MS = 25_000
+export const CODEX_SIGNED_OUT = 'Codex is not signed in.'
+export const CODEX_KEY_READS_NOTHING = 'With an API key, Codex cannot read files on this system, because its own sandbox does not start inside the Pulldemon sandbox.'
+
+/** An untrusted job uses only our instructions and settings. Newer versions of Codex stop at a setting that they do not know. */
+const UNTRUSTED_SETTINGS = [
+  'project_doc_max_bytes=0',
+  'skills.include_instructions=false',
+  'skills.bundled.enabled=false',
+  'features.hooks=false',
+  'features.plugins=false',
+  'features.apps=false',
+  'web_search="disabled"',
+]
 
 const CODEX_ENV_ALLOWLIST = new Set([
   'HOME',
@@ -137,8 +164,31 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined): Result<never, TaskFailure> {
+interface CodexError {
+  message: string
+  code: string
+}
+
+function readCodexError(event: Record<string, unknown>): CodexError {
+  const error = isPlainObject(event.error) ? event.error : typeof event.error === 'string' ? { message: event.error } : event
+  const read = (value: unknown): string => typeof value === 'string' ? value.trim() : ''
+  return { message: read(event.message) || read(error.message), code: read(error.code) }
+}
+
+/** Reads only the error that Codex reports for the turn. A request that is too large fails again after any wait. */
+function isCodexLimit(message: string, code: unknown): boolean {
+  return /^You(?:['’]ve)? (?:hit|reached) your\b/.test(message)
+    || (typeof code === 'string' && /^(?:usage_limit_reached|insufficient_quota|rate_limit_exceeded)$/.test(code) && !isMinuteLimit(message))
+}
+
+function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined, limitConfirmed: boolean): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  const limited = (): Result<never, TaskFailure> => {
+    const retryAt = readCodexRetryTime(diagnostic)
+    return err({ _tag: 'Capacity', message: 'Codex reached its usage limit. Retry after capacity returns.', ...(limitConfirmed ? { limitConfirmed } : {}), ...(retryAt ? { retryAt } : {}), ...withUsage })
+  }
+  if (limitConfirmed)
+    return limited()
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Codex refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
@@ -148,7 +198,7 @@ function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyN
     return err({ _tag: 'Authorization', message, ...withUsage })
   }
   if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|\b429\b/i.test(diagnostic))
-    return err({ _tag: 'Capacity', message: 'Codex reached its usage limit. Retry after capacity returns.', ...withUsage })
+    return limited()
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
     return err({ _tag: 'Transient', message: 'Codex could not complete the request. Retry the run.', ...withUsage })
   if (/unknown (?:option|flag|model)|invalid (?:option|flag|model|argument)|unrecognized option|unexpected argument|model.*(?:unavailable|not found|not exist)/i.test(diagnostic))
@@ -175,6 +225,11 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals, fallbackT
     if (fallbackToChild && error instanceof Error && (error as NodeJS.ErrnoException).code === 'ESRCH' && typeof child.kill === 'function')
       child.kill(signal)
   }
+}
+
+/** Codex adds the whole text of an installed skill when a prompt holds "$" and its name. A pull request must not choose one. */
+function hideSkillNames(prompt: string): string {
+  return prompt.replace(/\$(?=[a-z])/gi, '$\u200B')
 }
 
 function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
@@ -241,16 +296,38 @@ function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' |
   return null
 }
 
+const COMMAND_TEST = ['sandbox', '-P', ':read-only', '--', 'true']
+
+/**
+ * Codex reads files with commands, and it starts a sandbox for each one. Ubuntu refuses that sandbox inside ours,
+ * so Codex would answer without reading a file. Only that refusal counts here. An older Codex may not know this test.
+ */
+function findCommandRefusal(wrapped: CodexCommand & { args: string[] }, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+  return new Promise((done) => {
+    execFile(wrapped.binary, wrapped.args, { cwd, env: wrapped.env, timeout: PROBE_TIMEOUT_MS, ...(signal ? { signal } : {}) }, (error, _stdout, stderr) =>
+      done(error ? stderr.split('\n').find(line => line.startsWith('bwrap: ')) : undefined))
+  })
+}
+
+/** `codex login status` also fails when Codex cannot start. */
+function explainNoLogin(output: string): string {
+  const lines = output.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('WARNING:'))
+  return lines.length === 0 || lines.some(line => /not logged in/i.test(line)) ? CODEX_SIGNED_OUT : `Codex cannot start. ${lines[0]!.slice(0, 300)}`
+}
+
 export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver {
   const binary = options.binary ?? 'codex'
   const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawn ?? spawn
   const sandboxed = options.sandboxed === true
+  const planLogin = options.planLogin === true
 
   const executeTurn = async (
     ctx: DriverRunContext,
     prompt: string,
     resumeSessionId?: string,
+    /** Settings that confine Codex commands during a review on the person's own login, and the lock on that login. */
+    login?: { flags: readonly string[], lock: CodexLock },
   ): Promise<Result<DriverTurnResult, TaskFailure>> => {
     if (ctx.signal.aborted)
       return err({ _tag: 'Permanent', message: 'Codex turn was cancelled before starting.' })
@@ -265,23 +342,29 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       ? (inOuterSandbox ? 'danger-full-access' : 'workspace-write')
       : 'read-only'
 
+    // Codex keeps the login on the host, so our own sandbox does not wrap it.
+    const wrapCommand = login ? undefined : ctx.sandbox.wrapCommand
     const sanitizedEnv = sanitizeCodexEnv(baseEnv)
     const keyName = sanitizedEnv.CODEX_API_KEY?.trim() ? 'CODEX_API_KEY' : 'OPENAI_API_KEY'
     const apiKey = sanitizedEnv[keyName]?.trim()
     // codex exec reads CODEX_API_KEY when the sandbox has no host login.
-    if (ctx.sandbox.wrapCommand && apiKey) {
+    if (wrapCommand && apiKey) {
       sanitizedEnv.CODEX_API_KEY = apiKey
+      delete sanitizedEnv.OPENAI_API_KEY
+    }
+    if (login) {
+      delete sanitizedEnv.CODEX_API_KEY
       delete sanitizedEnv.OPENAI_API_KEY
     }
     // Never copy operator ~/.codex/auth.json into agent-writable job sandboxes.
     // Multi-round sandboxed session persistence is enabled only for trusted jobs using
     // job-scoped API-key auth (OPENAI_API_KEY / CODEX_API_KEY); untrusted jobs and OAuth
     // logins without an API key stay --ephemeral.
-    const useSandboxedSessionDir = Boolean(ctx.sandbox.wrapCommand)
+    const useSandboxedSessionDir = Boolean(wrapCommand)
       && ctx.trustTier === 'trusted'
       && Boolean(ctx.sandbox.sessionDir)
       && Boolean(apiKey)
-    const canPersistSession = !ctx.sandbox.wrapCommand || useSandboxedSessionDir
+    const canPersistSession = !login && (!wrapCommand || useSandboxedSessionDir)
     const canResumeVerify = canPersistSession
       && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
       && ctx.job.allowedOutputs.includes('propose_patch')
@@ -289,8 +372,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       ? ['exec', 'resume', resumeSessionId.trim(), '--json', '--skip-git-repo-check']
       : [
           'exec',
-          '-s',
-          sandboxMode,
+          ...(login?.flags ?? ['-s', sandboxMode]),
           ...(canResumeVerify ? [] : ['--ephemeral']),
           '--json',
           '--skip-git-repo-check',
@@ -298,8 +380,15 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.sandbox.workspaceDir,
         ]
 
-    if (ctx.trustTier !== 'trusted')
-      args.push('--ignore-user-config')
+    // A saved rule of the person can let a command out of the Codex sandbox. Codex accepts each of these flags once.
+    if (login || ctx.trustTier !== 'trusted') {
+      args.push('--ignore-user-config', '--ignore-rules')
+      for (const setting of [...UNTRUSTED_SETTINGS, `projects.${JSON.stringify(ctx.sandbox.workspaceDir)}.trust_level="untrusted"`])
+        args.push('-c', setting)
+    }
+    // An older version ignores a safety setting that it does not know. With this flag it stops.
+    if (login)
+      args.push('--strict-config')
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
@@ -328,7 +417,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       if (writeAgentConfigRes._tag === 'Err')
         return writeAgentConfigRes
 
-      if (ctx.sandbox.wrapCommand && ctx.sandbox.sessionDir) {
+      if (wrapCommand && ctx.sandbox.sessionDir) {
         codexHomeDir = ctx.sandbox.sessionDir
       }
       else {
@@ -352,21 +441,38 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     args.push('-')
 
-    const env: Record<string, string> = {
+    const env = withExplicitGitFolders({
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
       ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
+    })
+    const wrapped = wrapCommand
+      ? wrapCommand(binary, args, env)
+      : { ...(login ? endWithParent(binary, args, env.PATH) : { command: binary, args }), env }
+
+    if (wrapCommand && sandboxMode !== 'danger-full-access') {
+      const test = wrapCommand(binary, COMMAND_TEST, env)
+      const refusal = await findCommandRefusal({ binary: test.command, args: test.args, env: test.env }, ctx.sandbox.workspaceDir, ctx.signal)
+      if (refusal) {
+        ctx.onEvent({ type: 'agent.log', stream: 'system', summary: truncateSummary(refusal) })
+        return err({
+          _tag: 'Configuration',
+          message: `Codex could not read any files, so nothing was reviewed. ${CODEX_KEY_READS_NOTHING} Use Claude Code or a local model.`,
+        })
+      }
     }
-    const wrapped = ctx.sandbox.wrapCommand
-      ? ctx.sandbox.wrapCommand(binary, args, env)
-      : { command: binary, args, env }
 
     let sessionId: string | undefined = resumeSessionId
     let turnMessage: string | undefined
     const assistantMessages: string[] = []
     let usage: Usage | undefined
-    let isError = false
-    const errorLines: string[] = []
+    let failure: CodexError | undefined
+    let lastError: CodexError | undefined
+    let turnCompleted = false
+    let sawProgress = false
+    const answered = new AbortController()
+    let lostConnection = false
+    const itemErrors: string[] = []
 
     const handleJsonlLine = (rawLine: string): void => {
       const trimmed = rawLine.trim()
@@ -396,17 +502,22 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
       if ((parsed.type === 'item.started' || parsed.type === 'item.completed') && isPlainObject(parsed.item)) {
         const item = parsed.item
+        if (item.type !== 'error') {
+          sawProgress = true
+          answered.abort()
+        }
         const described = describeCodexItem(item)
         if (described)
           ctx.onEvent({ type: 'agent.log', stream: described.stream, summary: described.summary })
         if (parsed.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string')
           assistantMessages.push(item.text)
         else if (parsed.type === 'item.completed' && item.type === 'error' && typeof item.message === 'string' && item.message.trim().length > 0)
-          errorLines.push(item.message.trim())
+          itemErrors.push(item.message.trim())
         return
       }
 
       if (parsed.type === 'turn.completed') {
+        turnCompleted = true
         const parsedUsage = parseCodexUsage(parsed)
         if (parsedUsage)
           usage = parsedUsage
@@ -425,26 +536,22 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
         return
       }
 
-      if (parsed.type === 'turn.failed' || parsed.type === 'error') {
-        isError = true
-        if (typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
-          errorLines.push(parsed.message.trim())
-        }
-        else if (isPlainObject(parsed.error)) {
-          if (typeof parsed.error.message === 'string' && parsed.error.message.trim().length > 0)
-            errorLines.push(parsed.error.message.trim())
-          if (typeof parsed.error.code === 'string' && parsed.error.code.trim().length > 0)
-            errorLines.push(parsed.error.code.trim())
-        }
-        else if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
-          errorLines.push(parsed.error.trim())
-        }
+      if (parsed.type === 'turn.failed') {
+        failure = readCodexError(parsed)
+      }
+      else if (parsed.type === 'error') {
+        // Codex also reports each new attempt as an error, and the review can still finish after that.
+        const error = readCodexError(parsed)
+        if (/^Reconnecting\b/.test(error.message))
+          lostConnection = true
+        else
+          lastError = error
       }
     }
 
     type StreamOutcome
       = | { _tag: 'Completed', exitCode: number | null, stderr: string }
-        | { _tag: 'Stopped', reason: 'cancelled' | 'timeout' }
+        | { _tag: 'Stopped', reason: 'cancelled' | 'timeout' | 'offline' }
         | { _tag: 'Unavailable', message: string }
 
     const outcome = await new Promise<StreamOutcome>((resolveOutcome) => {
@@ -454,7 +561,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           cwd: ctx.sandbox.workspaceDir,
           env: wrapped.env,
           detached: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe', ...(login ? [login.lock.file] : [])],
         })
       }
       catch {
@@ -468,7 +575,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       const decoder = new TextDecoder('utf-8')
       let lineBuffer = ''
       let stderrText = ''
-      let stopped: 'cancelled' | 'timeout' | null = null
+      let stopped: 'cancelled' | 'timeout' | 'offline' | null = null
       let settled = false
       let killTimer: ReturnType<typeof setTimeout> | undefined
       let finishTimer: ReturnType<typeof setTimeout> | undefined
@@ -478,13 +585,15 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           return
         settled = true
         clearTimeout(timeoutTimer)
+        clearTimeout(quietTimer)
+        answered.abort()
         clearTimeout(killTimer)
         clearTimeout(finishTimer)
         ctx.signal.removeEventListener('abort', onAbort)
         resolveOutcome(result)
       }
 
-      const stop = (reason: 'cancelled' | 'timeout'): void => {
+      const stop = (reason: 'cancelled' | 'timeout' | 'offline'): void => {
         if (stopped || settled)
           return
         stopped = reason
@@ -502,6 +611,13 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
       const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
       timeoutTimer.unref()
+      // Codex answers in a few seconds on most networks, so ask only when it is silent for longer.
+      const patience = options.networkPatienceMs ?? NETWORK_PATIENCE_MS
+      const quietTimer = setTimeout(() => {
+        if (login && !sawProgress)
+          isOffline(env, patience * 0.8, answered.signal).then(offline => offline && stop('offline'))
+      }, patience * 0.2)
+      quietTimer.unref()
       ctx.signal.addEventListener('abort', onAbort, { once: true })
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -556,15 +672,22 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     if (outcome._tag === 'Unavailable')
       return err({ _tag: 'Configuration', message: outcome.message })
+    const cannotConnect: TaskFailure = { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' }
     if (outcome._tag === 'Stopped') {
-      return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'Codex turn timed out.' })
-        : err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
+      if (outcome.reason === 'cancelled')
+        return err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
+      return err(outcome.reason === 'offline' || (lostConnection && !sawProgress) ? cannotConnect : { _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
     }
 
-    if (outcome.exitCode !== 0 || isError) {
-      const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyCodexFailure(diagnostic, usage, ctx.sandbox.wrapCommand ? keyName : undefined)
+    const brokeOff = lastError !== undefined && !turnCompleted && assistantMessages.length === 0
+    if (outcome.exitCode !== 0 || failure || brokeOff) {
+      if (login && /unknown configuration field|unexpected argument/i.test(outcome.stderr))
+        return err({ _tag: 'Configuration', message: CODEX_TOO_OLD })
+      const errors = [failure, lastError].filter(error => error !== undefined)
+      const diagnostic = [...new Set([...errors.flatMap(({ message, code }) => [message, code]), ...itemErrors, outcome.stderr])].filter(Boolean).join('\n')
+      const failed = classifyCodexFailure(diagnostic, usage, wrapCommand ? keyName : undefined, errors.some(({ message, code }) => isCodexLimit(message, code)))
+      const knowsWhy = failed._tag === 'Err' && !['Transient', 'Permanent'].includes(failed.error._tag)
+      return lostConnection && !sawProgress && !knowsWhy ? err({ ...cannotConnect, ...(usage ? { usage } : {}) }) : failed
     }
 
     return finishAssistantTurn(ctx, {
@@ -572,6 +695,40 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       finalText: (turnMessage ?? assistantMessages.at(-1) ?? '').trim(),
       ...(usage !== undefined ? { usage } : {}),
     }, assistantMessages)
+  }
+
+  const loginCommand = (): CodexCommand => ({ binary, env: sanitizeCodexEnv(baseEnv) })
+
+  const executeLoginTurn = async (ctx: DriverRunContext, prompt: string): Promise<Result<DriverTurnResult, TaskFailure>> => {
+    if (ctx.trustTier === 'trusted')
+      return err({ _tag: 'Configuration', message: 'Your own Codex login can only review. This job may change files.' })
+    const command = loginCommand()
+    const prepared = await prepareCodexLogin(command, ctx.sandbox.workspaceDir, ctx.signal)
+    if (prepared._tag === 'Err')
+      return prepared
+    const held = await holdCodexLogin(command.env, ctx.signal, () => {
+      ctx.onEvent({ type: 'agent.log', stream: 'system', summary: 'Another review is using your Codex login. This one starts when that one ends.' })
+    })
+    if (held._tag === 'Err')
+      return held
+    return executeTurn(ctx, prompt, undefined, { flags: prepared.value.flags, lock: held.value }).finally(held.value.release)
+  }
+
+  const probeKey = async (wrap: WrapProbe, env: Record<string, string>, signal?: AbortSignal): Promise<DaemonDriverStatus> => {
+    const folder = await mkdtemp(join(tmpdir(), 'pulld-codex-probe-'))
+    const test = wrap(folder, binary, COMMAND_TEST, env)
+    const refusal = await findCommandRefusal({ binary: test.command, args: test.args, env: test.env }, folder, signal)
+      .finally(() => rm(folder, { recursive: true, force: true }))
+    return { kind: 'codex', id: 'codex', ready: !refusal, detail: refusal ? CODEX_KEY_READS_NOTHING : 'Codex CLI and API key configured. Review verifies access.' }
+  }
+
+  const probeLogin = async (signal?: AbortSignal): Promise<DaemonDriverStatus> => {
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-codex-probe-'))
+    const prepared = await prepareCodexLogin(loginCommand(), workspaceDir, signal)
+      .finally(() => rm(workspaceDir, { recursive: true, force: true }))
+    return prepared._tag === 'Ok'
+      ? { kind: 'codex', id: 'codex', ready: true, detail: 'Signed in. Its command sandbox works.' }
+      : { kind: 'codex', id: 'codex', ready: false, detail: prepared.error.message }
   }
 
   return {
@@ -621,6 +778,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           resolveStatus(status)
         }
 
+        const failProbe = (error: unknown): void => settle({ kind: 'codex', id: 'codex', ready: false, detail: `Codex probe failed: ${error instanceof Error ? error.message : String(error)}` })
+
         const onAbort = (): void => {
           killProcessGroup(child, 'SIGKILL')
           settle({ kind: 'codex', id: 'codex', ready: false, detail: 'Probe cancelled.' })
@@ -646,13 +805,22 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           settle({ kind: 'codex', id: 'codex', ready: false, detail })
         })
         child.on('close', (exitCode) => {
-          if (sandboxed) {
+          if (sandboxed && exitCode === 0 && options.wrapProbe) {
+            probeKey(options.wrapProbe, env, signal).then(settle, failProbe)
+          }
+          else if (sandboxed) {
             settle({
               kind: 'codex',
               id: 'codex',
               ready: exitCode === 0,
               detail: exitCode === 0 ? 'Codex CLI and API key configured. Review verifies access.' : 'Codex version check failed.',
             })
+          }
+          else if (planLogin) {
+            if (exitCode === 0)
+              probeLogin(signal).then(settle, failProbe)
+            else
+              settle({ kind: 'codex', id: 'codex', ready: false, detail: explainNoLogin(stderr || stdout) })
           }
           else if (exitCode === 0) {
             settle({ kind: 'codex', id: 'codex', ready: true, detail: stdout.trim().slice(0, 256) || 'Authenticated.' })
@@ -665,14 +833,18 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       })
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      return executeTurn(ctx, buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt))
+      const combined = buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt)
+      const prompt = ctx.trustTier === 'trusted' ? combined : hideSkillNames(combined)
+      return planLogin ? executeLoginTurn(ctx, prompt) : executeTurn(ctx, prompt)
     },
     resume(
       ctx: DriverRunContext,
       sessionId: string,
       feedback: VerifyFeedback,
     ): Promise<Result<DriverTurnResult, TaskFailure>> {
-      return executeTurn(ctx, formatVerifyFeedbackPrompt(feedback), sessionId)
+      return planLogin
+        ? Promise.resolve(err({ _tag: 'Configuration', message: 'A review on your own Codex login cannot be resumed.' }))
+        : executeTurn(ctx, formatVerifyFeedbackPrompt(feedback), sessionId)
     },
   }
 }

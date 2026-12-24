@@ -30,7 +30,8 @@ The relay does not store your GitHub password or access token.
 
 ## When you visit this website
 
-- We load no analytics and no adverts, and we set no cookies.
+- We set no cookies and load no adverts.
+- Cloudflare adds its [Web Analytics](https://developers.cloudflare.com/web-analytics/about/) script to each page. It counts visits and measures how fast a page loads. We see totals, such as visits by page, country, browser and the site that sent you. Cloudflare says that it does not collect personal data for this.
 - Your browser stores the page colors and your scroll position.
 - If you answer "How did your first review go?", we count the choice. We do not record who made it.
 - The price section asks our relay for the current checkout link.

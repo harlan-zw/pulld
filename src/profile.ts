@@ -1,9 +1,12 @@
 import type { AgentBackend, ConcreteAgentBackend, ExecutionLane, JobSpec, SafeOutputProposal } from './protocol.ts'
+import type { KeyScope } from './trust.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { isAgentFile } from './agent-files.ts'
 import { resolveJobLane, VALID_BACKENDS, VALID_CONCRETE_BACKENDS, VALID_EXECUTION_LANES } from './protocol.ts'
+import { KEY_SCOPES } from './trust.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export { resolveJobLane, VALID_EXECUTION_LANES }
@@ -66,6 +69,12 @@ export interface DaemonProfile {
   models: Partial<Record<ConcreteAgentBackend, string>>
   /** Optional host-specific paths or hostnames scrubbed from all outbound logs/proposals. */
   privateDetails: string[]
+  /** GitHub accounts whose pull requests count as yours, such as your own agent. */
+  mine?: string[]
+  /** Also trusts `mine` on public repositories. Off by default, because strangers can steer an agent there. */
+  mineOnPublicRepos?: boolean
+  /** Whose changes your API keys may review, besides your own. Default: nobody. */
+  allowKeyFor?: KeyScope[]
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
   /** Optional host machine operating mode (`laptop` or `server`). */
@@ -132,11 +141,11 @@ export const DEFAULT_DAEMON_PROFILE: DaemonProfile = {
 }
 
 /**
- * Paths blocked from agent patches by default (ported from harlan-github-agent).
+ * Paths blocked from agent patches by default (ported from harlan-github-agent), beside every agent file.
  * Prevents prompt-injected patches from altering CI workflows, agent instructions, or repo policy.
  */
-const BEHAVIOUR_PATTERN = /(?:^|\/)(?:SKILL\.md|AGENTS\.md|CLAUDE\.md|GEMINI\.md|VISION\.md|GLOSSARY\.md|COPY\.md|DESIGN\.md|REVIEW\.md)$|(?:^|\/)(?:\.github|\.claude|\.codex[^/]*|\.agents|\.pulld|agent-context)(?:\/|$)/i
-const REPOSITORY_POLICY_PATTERN = /^(?:docs\/)?CODEOWNERS$|(?:^|\/)\.gitattributes$|^\.gitmodules$|(?:^|\/)\.pulld\.ya?ml$/i
+const BEHAVIOUR_PATTERN = /(?:^|\/)(?:SKILL\.md|VISION\.md|GLOSSARY\.md|COPY\.md|DESIGN\.md|REVIEW\.md)$|(?:^|\/)(?:\.github|\.codex[^/]*|\.pulld|agent-context)(?:\/|$)/i
+const REPOSITORY_POLICY_PATTERN = /^(?:docs\/)?CODEOWNERS$|(?:^|\/)\.gitattributes$|^\.gitmodules$|(?:^|\/)\.lfsconfig$|(?:^|\/)\.pulld\.ya?ml$/i
 const PACKAGE_SUPPLY_CHAIN_PATTERN = /(?:^|\/)(?:\.pnpmfile\.[^/]+|\.npmrc|[^/]*\.patch|package\.(?:ya?ml|json5))$|(?:^|\/)patches(?:\/|$)/i
 const GIT_INTERNALS_PATTERN = /(?:^|\/)\.git(?:\/|$)/
 
@@ -183,7 +192,8 @@ export function isProtectedPath(filePath: string, extraPatterns: readonly string
   if (GIT_INTERNALS_PATTERN.test(normalized))
     return true
   if (
-    BEHAVIOUR_PATTERN.test(normalized)
+    isAgentFile(normalized)
+    || BEHAVIOUR_PATTERN.test(normalized)
     || REPOSITORY_POLICY_PATTERN.test(normalized)
     || PACKAGE_SUPPLY_CHAIN_PATTERN.test(normalized)
   ) {
@@ -301,6 +311,10 @@ export function mergeDaemonProfile(base: DaemonProfile, override?: Partial<Daemo
     concurrency: override.concurrency ?? base.concurrency,
     models: { ...base.models, ...override.models },
     privateDetails: [...new Set([...base.privateDetails, ...(override.privateDetails ?? [])])],
+    // Trust settings are personal. An override can come from a plugin, so it never changes them.
+    ...(base.mine !== undefined ? { mine: base.mine } : {}),
+    ...(base.mineOnPublicRepos !== undefined ? { mineOnPublicRepos: base.mineOnPublicRepos } : {}),
+    ...(base.allowKeyFor !== undefined ? { allowKeyFor: base.allowKeyFor } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),
@@ -458,6 +472,16 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
   const privateDetails = readStringArrayField(raw.privateDetails, 'privateDetails')
   if (privateDetails._tag === 'Err')
     return privateDetails
+  const mine = readStringArrayField(raw.mine, 'mine')
+  if (mine._tag === 'Err')
+    return mine
+  if (raw.mineOnPublicRepos !== undefined && typeof raw.mineOnPublicRepos !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'mineOnPublicRepos must be true or false.' })
+  const allowKeyFor = readStringArrayField(raw.allowKeyFor, 'allowKeyFor')
+  if (allowKeyFor._tag === 'Err')
+    return allowKeyFor
+  if (allowKeyFor.value.some(scope => !KEY_SCOPES.includes(scope as KeyScope)))
+    return err({ _tag: 'Configuration', message: `allowKeyFor entries must be ${KEY_SCOPES.join(', ')}.` })
 
   const mcps: Record<string, McpServerConfig> = {}
   if (raw.mcps !== undefined) {
@@ -604,6 +628,9 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     concurrency,
     models,
     privateDetails: privateDetails.value,
+    ...(raw.mine !== undefined ? { mine: mine.value } : {}),
+    ...(raw.mineOnPublicRepos !== undefined ? { mineOnPublicRepos: raw.mineOnPublicRepos } : {}),
+    ...(raw.allowKeyFor !== undefined ? { allowKeyFor: allowKeyFor.value as KeyScope[] } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),

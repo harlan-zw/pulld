@@ -1,6 +1,8 @@
+import type { ReviewResult } from './core/result.ts'
 import type { GitHubRestHelper } from './github.ts'
 import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { Result, TaskFailure } from './types.ts'
+import { readResultMarker } from './core/result.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
 import { isTrustedBotAuthor, isTrustedStateAuthor } from './publisher/types.ts'
@@ -571,56 +573,72 @@ interface ParsedPulldOverviewTelemetry {
   observeShadow?: ObserveShadowDelta
 }
 
-function parsePulldOverviewTelemetry(body: string): ParsedPulldOverviewTelemetry {
-  let verdict: OutcomeRecord['reviewVerdict'] = 'Unknown'
-  const blockedBySet = new Set<string>()
-  const headlineMatch = /\*\*(Ready|Fast|Review|Delicate|Blocked|Pending)\*\*([^\r\n]*)/i.exec(body)
-  if (headlineMatch) {
-    const rawVerdict = headlineMatch[1]!.toLowerCase()
-    if (rawVerdict === 'ready')
-      verdict = 'Ready'
-    else if (rawVerdict === 'fast')
-      verdict = 'Fast'
-    else if (rawVerdict === 'review')
-      verdict = 'Review'
-    else if (rawVerdict === 'delicate')
-      verdict = 'Delicate'
+type ReviewEvidence = Pick<ParsedPulldOverviewTelemetry, 'verdict' | 'mergeRisk'> & { blockedBy: Set<string> }
 
-    const suffixLower = (headlineMatch[2] ?? '').toLowerCase()
-    for (const label of KNOWN_BLOCKER_LABELS) {
-      if (suffixLower.includes(label.toLowerCase()))
-        blockedBySet.add(label)
-    }
+function addBlockerLabels(text: string, blockedBy: Set<string>): void {
+  for (const label of KNOWN_BLOCKER_LABELS) {
+    if (text.toLowerCase().includes(label.toLowerCase()))
+      blockedBy.add(label)
   }
+}
 
-  const repairLineage = extractRepairLineage(body)
-  const pulldRounds = repairLineage.repairRound + 1
+function addRiskReasons(reasons: readonly string[], blockedBy: Set<string>): void {
+  for (const reason of reasons) {
+    const category = classifyRiskFloorBlockerReason(reason)
+    if (category)
+      blockedBy.add(category)
+  }
+}
+
+function storedEvidence(review: ReviewResult): ReviewEvidence {
+  const blockedBy = new Set<string>()
+  addBlockerLabels(review.flag ?? '', blockedBy)
+  if (review.risk !== 'Contained')
+    addRiskReasons(review.riskReasons ?? [], blockedBy)
+  return {
+    verdict: review.result === 'ready' ? 'Ready' : review.result === 'review' ? 'Review' : review.result === 'delicate' ? 'Delicate' : 'Unknown',
+    mergeRisk: review.risk ?? 'Unknown',
+    blockedBy,
+  }
+}
+
+/** Comments from releases before the stored result. */
+function visibleEvidence(body: string): ReviewEvidence {
+  const blockedBy = new Set<string>()
+  const headline = /\*\*(Ready|Fast|Review|Delicate|Blocked|Pending)\*\*([^\r\n]*)/i.exec(body)
+  addBlockerLabels(headline?.[2] ?? '', blockedBy)
+  const word = headline?.[1]?.toLowerCase()
 
   let mergeRisk: OutcomeRecord['mergeRisk'] = 'Unknown'
-  const floorLineMatch = /\*\*Risk floor:\*\*\s*`(Contained|Reviewable|Sensitive)`([^\r\n]*)/i.exec(body)
-  if (floorLineMatch?.[1]) {
-    const normalized = floorLineMatch[1].toLowerCase()
+  const floor = /\*\*Risk floor:\*\*\s*`(Contained|Reviewable|Sensitive)`([^\r\n]*)/i.exec(body)
+  if (floor?.[1]) {
+    const normalized = floor[1].toLowerCase()
     mergeRisk = normalized === 'contained' ? 'Contained' : normalized === 'reviewable' ? 'Reviewable' : 'Sensitive'
-    const floorSuffix = floorLineMatch[2] ?? ''
+    const suffix = floor[2] ?? ''
     if (mergeRisk !== 'Contained') {
-      const parenMatch = /\(([^)]+)\)/.exec(floorSuffix)
-      if (parenMatch?.[1]) {
-        for (const segment of parenMatch[1].split(';')) {
-          const category = classifyRiskFloorBlockerReason(segment)
-          if (category)
-            blockedBySet.add(category)
-        }
+      const reasons = /\(([^)]+)\)/.exec(suffix)?.[1]
+      if (reasons) {
+        addRiskReasons(reasons.split(';'), blockedBy)
       }
       else {
-        const floorLower = floorSuffix.toLowerCase()
-        if (floorLower.includes('protected path'))
-          blockedBySet.add('protected path')
-        if (floorLower.includes('sensitive path'))
-          blockedBySet.add('sensitive path')
+        if (/protected path/i.test(suffix))
+          blockedBy.add('protected path')
+        if (/sensitive path/i.test(suffix))
+          blockedBy.add('sensitive path')
       }
     }
   }
-  const blockedBy = [...blockedBySet]
+  return {
+    verdict: word === 'ready' ? 'Ready' : word === 'fast' ? 'Fast' : word === 'review' ? 'Review' : word === 'delicate' ? 'Delicate' : 'Unknown',
+    mergeRisk,
+    blockedBy,
+  }
+}
+
+function parsePulldOverviewTelemetry(body: string): ParsedPulldOverviewTelemetry {
+  const stored = readResultMarker(body)
+  const { verdict, mergeRisk, blockedBy } = stored ? storedEvidence(stored) : visibleEvidence(body)
+  const pulldRounds = extractRepairLineage(body).repairRound + 1
 
   // Only count explicit classifier observe-mode telemetry (canonical marker or explicit observe line), never free-form review prose.
   let observeShadow: ObserveShadowDelta | undefined
@@ -646,7 +664,7 @@ function parsePulldOverviewTelemetry(body: string): ParsedPulldOverviewTelemetry
     verdict,
     mergeRisk,
     pulldRounds,
-    blockedBy,
+    blockedBy: [...blockedBy],
     ...(observeShadow !== undefined ? { observeShadow } : {}),
   }
 }
