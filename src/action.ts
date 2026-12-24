@@ -124,6 +124,7 @@ import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { chooseAnotherProgram, plainSentence, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
+import { machineEnv, withMachinePrograms } from './machine-program.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor } from './outside-authors.ts'
 import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
@@ -6670,6 +6671,14 @@ async function resolveTrustedModuleRef(
 export async function runActionFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   overrides: Partial<RunActionOptions> = {},
+): Promise<Result<ActionRunResult, TaskFailure>> {
+  const project = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
+  return withMachinePrograms(project, () => runActionWithEnv(machineEnv(env, project), overrides))
+}
+
+async function runActionWithEnv(
+  env: NodeJS.ProcessEnv,
+  overrides: Partial<RunActionOptions>,
 ): Promise<Result<ActionRunResult, TaskFailure>> {
   const log = overrides.onLog ?? ((line: string) => {
     process.stdout.write(`${line}\n`)
