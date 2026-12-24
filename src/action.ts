@@ -30,7 +30,7 @@ import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from '
 import type { ArchitectureStatus, FourAxisClassification, JsonObject, Result, RiskLevel, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -104,11 +104,11 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
-import { blocksMerge } from './core/result.ts'
+import { blocksMerge, isFinished } from './core/result.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
-import { verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
+import { readChangeId, verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -200,13 +200,14 @@ import {
   formatReviewFooter,
   hasRepairLineage,
   listUnreadParts,
+  moveReviewToCommit,
   normalizeBranchRefName,
   readFinishedReview,
   readReviewResult,
   renderWorkingStatusComment,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
-import { buildStrippedSnapshot } from './snapshot.ts'
+import { buildStrippedSnapshot, isReviewInstructionPath } from './snapshot.ts'
 import {
   createBuiltinReadTools,
   createPulldToolRegistry,
@@ -2935,6 +2936,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let lastReviewedBaseRef: string | undefined
   let previousHeadline: string | undefined
   let previousReview: ReviewResult | undefined
+  let changeId: string | undefined
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
@@ -2977,7 +2979,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     await reviewLabels?.set('pulld:working')
 
   const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string, skippedFiles: readonly string[] = []): Promise<Result<ActionRunResult>> => {
-    if (sinceSha !== options.headSha)
+    if (sinceSha !== options.headSha && code !== 'same_change')
       await reviewLabels?.set(null)
     const blocked = blocksMerge(previousReview)
     const verdict = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
@@ -3097,8 +3099,38 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const currentBaseSha = verifiedPrBaseSha ?? verifiedPolicyBaseSha
     const reviewBaseChanged = currentBaseSha && existingOverview
       && extractReviewedBaseSha(existingOverview.body) !== currentBaseSha
+    const dismissalCanClearBlocker = dismissedFingerprints.size > 0 && blocksMerge(previousReview)
+    if (options.workspaceDir && currentBaseSha && verifiedReviewInputs && !basePolicyUnverifiedReason && !isDedicatedSecurityPass) {
+      const id = await readChangeId(options.workspaceDir, { baseSha: currentBaseSha, headSha: options.headSha, isRuleFile: isReviewInstructionPath })
+      // The policy in force and the required passes decide what a review means, so they are part of the id.
+      changeId = id && createHash('sha256').update(JSON.stringify([
+        id,
+        explicitPolicyBaseBranch,
+        repoConfig,
+        pendingSecurityPass !== undefined && options.dedicatedSecurityPass !== false,
+        preFlightHasMergeConflicts,
+      ])).digest('hex')
+    }
+    if (
+      changeId && existingOverview && isAutomaticPrEvent && !sameHead && !forceFullReview && !prBaseTargetChanged && !dismissalCanClearBlocker
+      && repoConfig.classifierMode !== 'enforce' && repoConfig.reuseApprovalOnSameIntent !== false
+    ) {
+      // Only a finished review on show counts. A waiting, partial or incomplete one always starts a new review.
+      const shown = readReviewResult(existingOverview.body)
+      const moved = shown && isFinished(shown) && shown.change?.id === changeId && verifiedPolicyBaseSha
+        ? moveReviewToCommit(existingOverview.body, { repository: options.repository, headSha: options.headSha, baseSha: verifiedPolicyBaseSha })
+        : undefined
+      const updated = moved && !options.dryRun
+        ? await githubRest('comment', `${repoPath}/issues/comments/${existingOverview.id}`, { method: 'PATCH', body: { body: moved } })
+        : undefined
+      if (updated?._tag === 'Ok') {
+        const { commit } = shown!.change!
+        await reviewLabels?.settle(existingOverview.id)
+        return reusePreviousReview(commit, 'same_change', `The newest commit makes the same change as ${commit.slice(0, 7)}, so that review still applies.`)
+      }
+    }
     const needsFreshEvidence = reviewBaseChanged
-      || (dismissedFingerprints.size > 0 && blocksMerge(previousReview))
+      || dismissalCanClearBlocker
       || isDedicatedSecurityPass
       || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
       || repoConfig.classifierMode === 'enforce'
@@ -5765,6 +5797,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(basePolicyUnverifiedReason ? { omitReviewedShaMarker: true } : {}),
         ...(partialReview ? { partial: partialReview } : {}),
         ...(notRead ? { notRead } : {}),
+        ...(changeId ? { changeId } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,

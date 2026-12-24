@@ -292,6 +292,7 @@ export async function publishPostReview(
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
         ...(partial ? { partial } : {}),
         ...(options.notRead ? { notRead: options.notRead } : {}),
+        ...(options.changeId ? { changeId: options.changeId } : {}),
       })
     : undefined
   const overviewBody = structured?.body ?? renderLegacyReviewComment({
