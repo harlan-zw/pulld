@@ -27,6 +27,7 @@ import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRe
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
 import { allowsOutsideAuthor, canPush, isInsideAuthor } from '../../src/outside-authors.ts'
+import { PARTIAL_ANSWER_REASON, readUnreadParts, takePartialMark } from '../../src/partial-review.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -1529,6 +1530,7 @@ export async function preparePlane1WebhookJob(options: {
       allowedOutputs,
       limits: { timeoutSec: 300 },
       idempotencyKey: `webhook:${options.deliveryId}`,
+      readsPartialReview: true,
       metadata: {
         webhookOrigin: true,
         deliveryId: options.deliveryId,
@@ -2354,6 +2356,8 @@ export async function publishWebhookJobOutputs(options: {
   }
 
   let revisionMovedDuringPublish = false
+  // What is missing from the agent's answer. A partial review is never Ready, and it closes no earlier problem.
+  const unreadParts: string[] = []
 
   const computeReviewRiskFlag = (
     assessment: PullRequestAssessment,
@@ -2361,6 +2365,8 @@ export async function publishWebhookJobOutputs(options: {
     ciState: 'passing' | 'failing' | 'missing' | 'pending',
     hasMalformedReview: boolean,
   ): SafePublisherOptions['riskFlag'] => {
+    if (unreadParts.length > 0)
+      return { kind: 'review', label: 'partial review', reason: PARTIAL_ANSWER_REASON }
     if (securityPassPending && securityDecision._tag === 'Run') {
       return {
         kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
@@ -2471,7 +2477,10 @@ export async function publishWebhookJobOutputs(options: {
           sawMalformedReviewProposal = true
           continue
         }
-        validReviewProposals.push(scrubbed)
+        // The mark also sets the event, and nothing may read that as a request for changes.
+        const { review, reason } = takePartialMark(scrubbed)
+        unreadParts.push(...readUnreadParts(reason, options.record.repo))
+        validReviewProposals.push(review)
         continue
       }
       nonReviewProposals.push(scrubbed)
@@ -2550,9 +2559,17 @@ export async function publishWebhookJobOutputs(options: {
         prelimAssessment = assessment
 
         if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(clampedReview.prNumber)) {
-          const reviewCtx: PublisherContext = reviewRiskFlag
-            ? { ...ctx, options: { ...ctx.options, riskFlag: reviewRiskFlag } }
-            : ctx
+          const partial = unreadParts.length > 0
+            ? { reason: PARTIAL_ANSWER_REASON, unreadParts, ...(options.record.headSha !== undefined ? { failedCommit: options.record.headSha } : {}) }
+            : undefined
+          const reviewCtx: PublisherContext = {
+            ...ctx,
+            options: {
+              ...ctx.options,
+              ...(reviewRiskFlag ? { riskFlag: reviewRiskFlag } : {}),
+              ...(partial ? { partial, keepEarlierBlocker: true } : {}),
+            },
+          }
           const res = await publishPostReview(reviewCtx, clampedReview)
           if (res._tag === 'Ok') {
             published.push(res.value)
@@ -2625,7 +2642,7 @@ export async function publishWebhookJobOutputs(options: {
       ? 'cancelled'
       : (options.status === 'failed' || missingRequiredReview)
           ? 'failure'
-          : (hasBlockingFindings || ciFailing || securityPassPending || !coverageAndRevisionVerified)
+          : (hasBlockingFindings || unreadParts.length > 0 || ciFailing || securityPassPending || !coverageAndRevisionVerified)
               ? 'action_required'
               : needsHumanReview
                 ? 'neutral'
@@ -2675,43 +2692,47 @@ export async function publishWebhookJobOutputs(options: {
             ? '🔴 Review incomplete'
             : hasBlockingFindings
               ? '🟠 Blocking findings require fixes'
-              : ciFailing
-                ? '🟠 Required checks failed'
-                : securityPassPending
-                  ? '🟡 Human review required (security pass pending)'
-                  : !compareComplete
-                      ? '🟡 Human review required (incomplete diff)'
-                      : !policyCoverageComplete
-                          ? '🟡 Human review required (incomplete policy coverage)'
-                          : !liveRevisionVerified
-                              ? '🟡 Human review required (unverified revision)'
-                              : uncheckedBlocker
-                                ? '🟡 Human review required (earlier problem not checked)'
-                                : ciNotPassing
-                                  ? '🟡 Waiting for required checks'
-                                  : needsHumanReview
-                                    ? '🟡 Human review required'
-                                    : '🟢 Review complete'
+              : unreadParts.length > 0
+                ? '🟡 Partial review'
+                : ciFailing
+                  ? '🟠 Required checks failed'
+                  : securityPassPending
+                    ? '🟡 Human review required (security pass pending)'
+                    : !compareComplete
+                        ? '🟡 Human review required (incomplete diff)'
+                        : !policyCoverageComplete
+                            ? '🟡 Human review required (incomplete policy coverage)'
+                            : !liveRevisionVerified
+                                ? '🟡 Human review required (unverified revision)'
+                                : uncheckedBlocker
+                                  ? '🟡 Human review required (earlier problem not checked)'
+                                  : ciNotPassing
+                                    ? '🟡 Waiting for required checks'
+                                    : needsHumanReview
+                                      ? '🟡 Human review required'
+                                      : '🟢 Review complete'
     const summary = revisionMovedDuringPublish
       ? `Pull request #${options.record.prNumber} changed before review finished. Stale review outputs were discarded.`
       : missingRequiredReview
         ? 'Review task finished without publishing a review comment. Re-run the review check.'
-        : securityPassPending && securityDecision._tag === 'Run'
-          ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
-          : !compareComplete
-              ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
-              : !policyCoverageComplete
-                  ? 'Nested policy coverage was incomplete across touched directories. Ready and auto-merge are withheld.'
-                  : !liveRevisionVerified
-                      ? 'Could not verify the live pull request head and base revision. Ready and auto-merge are withheld.'
-                      : ciFailing
-                        ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
-                        : ciNotPassing
-                          ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
-                          : options.message
-                            || (published.length > 0
-                              ? `Published ${published.length} GitHub output(s).`
-                              : `Task finished with status ${options.status}.`)
+        : unreadParts.length > 0
+          ? PARTIAL_ANSWER_REASON
+          : securityPassPending && securityDecision._tag === 'Run'
+            ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
+            : !compareComplete
+                ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
+                : !policyCoverageComplete
+                    ? 'Nested policy coverage was incomplete across touched directories. Ready and auto-merge are withheld.'
+                    : !liveRevisionVerified
+                        ? 'Could not verify the live pull request head and base revision. Ready and auto-merge are withheld.'
+                        : ciFailing
+                          ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
+                          : ciNotPassing
+                            ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
+                            : options.message
+                              || (published.length > 0
+                                ? `Published ${published.length} GitHub output(s).`
+                                : `Task finished with status ${options.status}.`)
     const checkRes = await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,
@@ -2771,6 +2792,9 @@ export async function publishWebhookJobOutputs(options: {
       let nextLabel: PulldStatusLabel | null
       if (hasBlockingFindings || finalAssessment.verdict === 'Blocked' || finalAssessment.verdict === 'Reject' || ci.status === 'failed') {
         nextLabel = 'pulld:blocked'
+      }
+      else if (unreadParts.length > 0) {
+        nextLabel = existingPrStatusLabels.includes('pulld:blocked') ? 'pulld:blocked' : 'pulld:needs-review'
       }
       else if (
         securityPassPending
@@ -2842,6 +2866,7 @@ export async function publishWebhookJobOutputs(options: {
     if (
       deferredAutoMerge.length > 0
       && !hasBlockingFindings
+      && unreadParts.length === 0
       && !securityPassPending
       && !uncheckedBlocker
       && coverageAndRevisionVerified

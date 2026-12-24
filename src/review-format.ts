@@ -15,7 +15,7 @@ import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readP
 import { isUncheckedBlocker } from './core/settle.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
-import { isPartialReview } from './partial-review.ts'
+import { isPartialReview, UNCONFIRMED } from './partial-review.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -145,7 +145,7 @@ export interface PartialReview {
 const MAX_LISTED_OMITTED_FILES = 10
 
 const PARTIAL_REVIEW_LEAD = '**Partial review.**'
-const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
+export const NOT_CLEARED_LINE = 'An earlier review blocked this pull request. This review does not clear it.'
 
 /** Says why a review is partial, and names the files that a person still has to read. */
 export function describePartialReview(partial: PartialReview): string {
@@ -164,6 +164,14 @@ export function listUnreadParts({ unreadParts = [] }: PartialReview): string[] {
     ...unreadParts.slice(0, MAX_LISTED_UNREAD_PARTS).map(part => `- ${cleanLongLine(part)}`),
     ...(more > 0 ? [`- ${plural(more, 'more part')} ${more === 1 ? 'is' : 'are'} not shown.`] : []),
   ]
+}
+
+/** A partial review does not clear a blocker, so it keeps the result that the earlier comment holds. */
+export function keepEarlierBlocker(partial: PartialReview, earlierOverview: string | undefined): PartialReview {
+  const previousReview = earlierOverview === undefined ? undefined : readFinishedReview(earlierOverview)
+  return previousReview && blocksMerge(previousReview)
+    ? { ...partial, previousBlocked: extractStatusHeadline(earlierOverview!) ?? 'Blocked', previousReview }
+    : partial
 }
 
 const UNREAD_FILE_LABEL = 'file not read'
@@ -208,7 +216,10 @@ function partialReviewLines(partial: PartialReview | undefined, blocked: boolean
     ? [NOT_CLEARED_LINE, '', `<sub>Previous: ${cleanLine(partial.previousBlocked)}</sub>`, '']
     : []
   const parts = listUnreadParts(partial)
-  return [`${PARTIAL_REVIEW_LEAD} ${describePartialReview(partial)}`, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
+  const text = describePartialReview(partial)
+  // "Partial review. Claude finished" would contradict itself.
+  const headline = text.startsWith(UNCONFIRMED) ? `**${UNCONFIRMED}**${text.slice(UNCONFIRMED.length)}` : `${PARTIAL_REVIEW_LEAD} ${text}`
+  return [headline, '', ...parts, ...(parts.length > 0 ? [''] : []), ...earlier]
 }
 
 /** Only the human-facing headline changes. Merge and security checks still use the sensitive floor. */
@@ -279,6 +290,8 @@ export interface CanonicalReviewInput extends ReviewBranding {
   scoreBreakdown?: ReviewScoreBreakdown
   autoMergeEnabled?: boolean
   summaryNote?: string
+  /** Set when the reviewer found only small problems and left them out. */
+  leftOutSmaller?: boolean
   backend?: string
   model?: string
   runUrl?: string
@@ -1507,13 +1520,16 @@ export function canonicalReview(input: CanonicalReviewInput) {
     previousLines.push(`- ${closed.length - MAX_CLOSED_LINES} more from earlier reviews`)
 
   const commitRef = commitLink(input.repository, input.headSha)
-  const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
-    ? listedFollowUps.length === 0 && !riskFlag
-      ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
-      : input.partial
-        ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
-        : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
-    : ''
+  const place = commitRef ? ` in ${commitRef}` : ''
+  const cleanReviewLine = input.leftOutSmaller && listedFollowUps.length === 0 && blocking.length === 0 && !isHardReject && input.changesRequested !== true
+    ? `No important issues found${place}. Claude left out smaller ones.`
+    : !isHardReject && blocking.length === 0 && input.changesRequested !== true
+        ? listedFollowUps.length === 0 && !riskFlag
+          ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
+          : input.partial
+            ? `No blocking issues found in the part of ${commitRef || 'the change'} that was reviewed.`
+            : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+        : ''
   const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
   const cleanSummaryNote = input.summaryNote ? cleanLine(input.summaryNote) : ''

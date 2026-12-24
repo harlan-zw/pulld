@@ -23,7 +23,8 @@ flowchart LR
 
 Pulldemon requires Node.js 24 or newer on your daemon host.
 
-1. Authenticate your local CLI (`claude auth login`, `codex login`, `agy`, or `opencode`) and check driver readiness:
+1. Authenticate your local CLI (`claude auth login`, `codex login`, `agy`, or `opencode`) and check driver readiness.
+   The daemon [uses Codex for repairs, not for reviews](sandbox.md#what-each-job-may-do), so set up another one too:
 
 ```bash
 pulld auth

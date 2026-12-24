@@ -4658,7 +4658,7 @@ describe('pulld action v1', () => {
       invalidate: vi.fn(),
     }
 
-    const makeCleanupFetch = (relayStatus: number) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const makeCleanupFetch = (relayStatus: number, registered: Record<string, unknown> = {}) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = init?.method ?? 'GET'
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
@@ -4685,7 +4685,7 @@ describe('pulld action v1', () => {
         registeredPrompt = String(body.prompt ?? '')
         if (relayStatus !== 201)
           return new Response(JSON.stringify({ message: 'boom' }), { status: relayStatus })
-        return new Response(JSON.stringify({ id: String(body.id ?? 'job-clean') }), { status: 201 })
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-clean'), ...registered }), { status: 201 })
       }
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
@@ -4741,6 +4741,44 @@ describe('pulld action v1', () => {
     })
     expect(zeroProposalRes).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
     expect(patchedComments[1]).toContain('🔴 **Review incomplete**')
+
+    // The comment names what helps when no program of the daemon can review. A rerun does not help.
+    for (const [registered, events, expected] of [
+      [{}, [{ seq: 1, ts: 1, type: 'job.completed', status: 'failed', message: 'This daemon cannot do reviews with the programs that are ready. Enable Claude Code, OpenCode or a local model on the daemon.' }], '🔴 **Review incomplete** · This daemon cannot do reviews with the programs that are ready. Enable Claude Code, OpenCode or a local model on the daemon.'],
+      [{ state: 'queued', connectedWorkers: 0, incompatibleWorkers: 1 }, [], '🟠 **Blocked** · No connected daemon can run this job. Set "agent: auto" in the workflow and in .pulld.yaml. Enable Claude Code, OpenCode or a local model on a daemon.'],
+    ] as const) {
+      patchedComments.length = 0
+      const refused = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        prNumber: 81,
+        trigger: 'pr_review',
+        trustTier: 'untrusted',
+        agent: 'codex',
+        prompt: 'Review PR.',
+        workspaceDir: repoDir,
+        skipSnapshot: true,
+        waitForDaemonSec: 0.1,
+        relayToken: 'static-client-token',
+        appAuth: mockAppAuth,
+        fetch: makeCleanupFetch(201, registered),
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-clean'
+            for (const event of events)
+              sock.receive({ _tag: 'RelayEvent', event: { ...event, jobId } })
+          })
+          return sock
+        },
+      })
+      expect(refused).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
+      expect(patchedComments.at(-1)).toContain(expected)
+      expect(patchedComments.at(-1)).not.toContain('Re-run')
+    }
 
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))

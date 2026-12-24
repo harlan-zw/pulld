@@ -164,6 +164,11 @@ export interface JobSpec {
   priority?: number
   idempotencyKey?: string
   metadata?: JsonObject
+  /**
+   * Set by a publisher that reads the mark of a partial review. An older one calls an open problem fixed when a review
+   * leaves it out, so without this nobody sends one. It is not in `metadata`, because a person can set that for an older Action.
+   */
+  readsPartialReview?: true
 }
 
 export interface ReviewCommentItem {
@@ -1604,6 +1609,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.priority !== undefined ? { priority: raw.priority } : {}),
     ...(raw.idempotencyKey !== undefined ? { idempotencyKey: raw.idempotencyKey } : {}),
     ...(raw.metadata !== undefined ? { metadata: raw.metadata as JsonObject } : {}),
+    ...(raw.readsPartialReview === true ? { readsPartialReview: true } : {}),
   })
 }
 
