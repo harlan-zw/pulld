@@ -138,6 +138,7 @@ Jobs in this setup share one home folder, and what a job leaves in the two login
 - **Other trusted jobs keep a shell.** Examples are a repair, a scheduled run and work on a failed CI run.
 
 Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
+The commands of Codex do not get your API key. They do not get your proxy address either, except in a trusted job with `PULLD_OUTER_SANDBOX=1`, where they can use the network.
 For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
 With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
 With `pulldemon service install`, `pulldemon status` shows which programs are not for reviews.

@@ -97,6 +97,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   keepEarlierBlocker?: boolean
   /** Names the files that a rule left out of the review. */
   notRead?: string
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch

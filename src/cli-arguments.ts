@@ -1299,6 +1299,7 @@ export interface ParsedServiceArgs {
   tokenFile?: string
   mode: ServiceMode
   withCatchup: boolean
+  fromSource: boolean
   lines?: number
   dryRun: boolean
   force: boolean
@@ -1310,7 +1311,7 @@ const VALID_SERVICE_ACTIONS = new Set<ServiceAction>(['install', 'status', 'rest
 
 export function parseServiceCliArgs(args: readonly string[]): Result<ParsedServiceArgs, TaskFailure> {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h')
-    return ok({ mode: 'laptop', withCatchup: false, dryRun: false, force: false, json: false, help: true })
+    return ok({ mode: 'laptop', withCatchup: false, fromSource: false, dryRun: false, force: false, json: false, help: true })
 
   const action = args[0] as ServiceAction
   if (!VALID_SERVICE_ACTIONS.has(action)) {
@@ -1323,7 +1324,7 @@ export function parseServiceCliArgs(args: readonly string[]): Result<ParsedServi
   const tokens = tokenizeArgs(
     args.slice(1),
     new Set(['--relay', '--token-file', '--mode', '--lines']),
-    new Set(['--with-catchup', '--dry-run', '--force', '--json']),
+    new Set(['--with-catchup', '--from-source', '--dry-run', '--force', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -1347,6 +1348,7 @@ export function parseServiceCliArgs(args: readonly string[]): Result<ParsedServi
     ...(tokenFile !== undefined ? { tokenFile } : {}),
     mode: rawMode,
     withCatchup: tokens.value.booleans.has('--with-catchup'),
+    fromSource: tokens.value.booleans.has('--from-source'),
     ...(linesRes.value !== undefined ? { lines: linesRes.value } : {}),
     dryRun: tokens.value.booleans.has('--dry-run'),
     force: tokens.value.booleans.has('--force'),
@@ -1519,11 +1521,14 @@ export function parseMonitorsCliArgs(args: readonly string[]): Result<ParsedMoni
 export const SERVICE_HELP_TEXT = `pulld service: Manage the local Pulld daemon OS service (launchd on macOS, systemd --user on Linux)
 
 Usage:
-  pulld service install [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
+  pulld service install [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--from-source] [--dry-run] [--force] [--json]
   pulld service status [--json]
   pulld service restart [--dry-run] [--json]
   pulld service logs [--lines N] [--json]
   pulld service uninstall [--dry-run] [--json]
+
+Options:
+  --from-source                   Run the service from your own clone of Pulldemon. Every branch that you check out there becomes the service.
 `
 
 export const RELAY_HELP_TEXT = `pulld relay: Deploy a self-hosted Pulld relay Worker to your own Cloudflare account
@@ -1591,7 +1596,7 @@ Usage:
   pulld login [--relay URL] [--pool NAME] [--no-open] [--timeout SEC] [--json]
   pulld ui [--port N] [--socket PATH] [--allowed-origin HTTPS_ORIGIN]... [--no-open] [--json]
   pulld relay deploy [--name NAME] [--owners LOGIN,...] [--repos OWNER/REPO,...] [--dir PATH] [--dry-run] [--json]
-  pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
+  pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--from-source] [--dry-run] [--force] [--json]
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
   pulld doctor [--relay URL] [--json]
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode review-only|laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]

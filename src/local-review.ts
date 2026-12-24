@@ -67,10 +67,12 @@ import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { publishReviewComment } from './pull-request-comment.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
+import { checkPatchReads, isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
   cleanFindingSummary,
   describePartialReview,
+  describeSkippedSecurityCheck,
+  describeUnprovenRead,
   describeUnreadFiles,
   formatAttributionFooter,
   isListedFollowUpFinding,
@@ -82,7 +84,7 @@ import {
 } from './review-format.ts'
 import { PROVIDER_LABELS, reviewTimeLimit, trackReview } from './review-progress.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
-import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
+import { neutralizeGitHubMarkdown, proxyLogins, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot, isReviewInstructionPath, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { plainText } from './terminal-text.ts'
 import { readAccountId, readLocalChange, readPullRequestChange, readReviewMachine, readTrustedPerson } from './trust-facts.ts'
@@ -91,13 +93,15 @@ import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
 
-const MAX_DIFF_CHARS = 120_000
 const MAX_COMMIT_LINK_STEPS = 5
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 /** A change is read whole first, so that the files which do not fit can be chosen and named. */
 const MAX_CHANGE_CHARS = 32 * 1024 * 1024
 const MAX_PATCH_CHARS = 512 * 1024
+/** The reviewer opens a patch in parts. Above this size, it must be seen that it read every line. */
+const LARGE_PATCH_CHARS = 120_000
+const TOO_LONG_TO_READ = 'The change is too long to read in full.'
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
 const MAX_CI_API_PAGES = 10
 const CI_API_PAGE_SIZE = 100
@@ -303,6 +307,8 @@ export interface LocalReviewResult extends ReviewBranding {
   riskFlag?: ReviewRiskFlag
   /** Set when part of the answer could not be read. The verdict is never `ready` then. */
   partial?: PartialReview
+  /** The change needs a separate security check. It did not run, because the first turn found problems to fix. */
+  securityCheckSkipped?: true
   /** What the first lines need to stay true. `--json` leaves it out. */
   reading?: {
     /** The reviewer did not see the whole change, or a part of the review did not finish. */
@@ -531,18 +537,20 @@ interface LocalExecResult {
   stderrTruncated?: boolean
 }
 
-async function defaultLocalExec(
+export async function defaultLocalExec(
   command: string,
   args: readonly string[],
   options: OnboardExecOptions & { signal?: AbortSignal, env?: NodeJS.ProcessEnv } = {},
 ): Promise<LocalExecResult> {
   const maxOutputChars = options.maxOutputChars ?? MAX_EXEC_OUTPUT_CHARS
+  const timeoutMs = options.timeoutMs ?? LOCAL_EXEC_TIMEOUT_MS
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.env ? { env: options.env } : {}),
-      ...(command === 'git' ? { env: withExplicitGitFolders(gitDiffEnvironment(process.env)) } : {}),
+      // `resolveGitRepoRoot` reads what Git says, so Git must say it in English.
+      ...(command === 'git' ? { env: { ...withExplicitGitFolders(gitDiffEnvironment(process.env)), LANGUAGE: 'C' } } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -556,8 +564,11 @@ async function defaultLocalExec(
         return
       settled = true
       child.kill('SIGTERM')
-      rejectExec(new Error(`Command "${command}" timed out after ${LOCAL_EXEC_TIMEOUT_MS}ms.`))
-    }, LOCAL_EXEC_TIMEOUT_MS)
+      // A program that it started can live on. Without this, its output would keep us open too.
+      child.stdout.destroy()
+      child.stderr.destroy()
+      rejectExec(new Error(`Command "${command}" timed out after ${timeoutMs}ms.`))
+    }, timeoutMs)
 
     const finishResolve = (result: LocalExecResult) => {
       if (settled)
@@ -624,7 +635,21 @@ function isOutputTruncated(res: LocalExecResult, maxOutputChars = MAX_EXEC_OUTPU
   return res.stdoutTruncated === true || res.stdout.length >= maxOutputChars
 }
 
-async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{ root?: string, isBare: boolean }> {
+/** The one thing to do next, with one command to copy. */
+export interface NextStep {
+  text: string
+  command: string
+}
+
+export function formatNextStep({ text, command }: NextStep): string {
+  return `${text}\n  ${command}`
+}
+
+export const NO_COMMIT_STEP: NextStep = { text: 'This project has no commit yet. Commit your work first. Then change a file, and review it:', command: 'npx pulldemon review' }
+const NO_MAIN_BRANCH_STEP: NextStep = { text: 'Cannot find a main or master branch. Name the branch to compare with, for example --base develop. Or review what you changed since your last commit:', command: 'npx pulldemon review --base HEAD' }
+
+/** Finds the project around a folder. `problem` says what to do when Git does not open one. */
+export async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{ root?: string, isBare: boolean, problem?: NextStep }> {
   const res = await safeExec(execFn, 'git', ['rev-parse', '--show-toplevel'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const top = res.value.stdout.trim()
@@ -632,11 +657,34 @@ async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<{
       return { root: resolve(top), isBare: false }
   }
   // Git names its setting when it refuses a bare repository. See `withExplicitGitFolders`.
-  return { isBare: res._tag === 'Ok' && res.value.stderr.includes('safe.bareRepository') }
+  const isBare = res._tag === 'Ok' && res.value.stderr.includes('safe.bareRepository')
+  if (res._tag === 'Err' && res.error.message.includes('ENOENT'))
+    return { isBare, problem: { text: 'Pulldemon needs Git. Install it from https://git-scm.com, then run:', command: 'npx pulldemon review' } }
+  // Git also refuses a project that another user owns, for example in a container.
+  return { isBare, problem: res._tag === 'Ok' && res.value.stderr.includes('not a git repository')
+    ? { text: 'This folder is not a Git project. Go to your project folder, then run:', command: 'npx pulldemon review' }
+    : { text: 'Git does not open this folder. This command says why:', command: 'git status' } }
+}
+
+export async function hasCommit(execFn: OnboardExecFn, cwd: string): Promise<boolean> {
+  const head = await safeExec(execFn, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd })
+  return head._tag === 'Ok' && head.value.exitCode === 0
 }
 
 function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
   return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+/** Turns a failure of GitHub CLI into one next step. */
+function explainPullRequestReadFailure(failure: TaskFailure, repository: string, prNumber: number): TaskFailure {
+  const detail = failure.message
+  if (detail.includes('ENOENT'))
+    return { _tag: 'Configuration', message: 'Can\'t review yet. A pull request review needs the GitHub CLI.\n\nInstall it from https://cli.github.com, then run:\n  gh auth login' }
+  if (/gh auth login|HTTP 401/.test(detail))
+    return { _tag: 'Authorization', message: 'Can\'t review yet. The GitHub CLI is not signed in.\n\nRun this, then try again:\n  gh auth login' }
+  if (/HTTP 404/.test(detail))
+    return { _tag: 'Permanent', message: `GitHub did not find pull request #${prNumber} in ${repository}. Check the number. If the repository is private, check that your GitHub login can read it.` }
+  return { ...failure, message: `Could not read pull request #${prNumber} from GitHub: ${detail}` }
 }
 
 /**
@@ -652,10 +700,13 @@ async function readPatchViaGh(execFn: OnboardExecFn, cwd: string, path: string, 
     : first
 }
 
-async function detectOriginRepository(
-  execFn: OnboardExecFn,
-  cwd: string,
-): Promise<{ repository: string, hostname?: string } | undefined> {
+interface OriginRepository {
+  repository: string
+  hostname?: string
+}
+
+/** Reads the address of `origin`. It asks only Git. */
+export async function readOriginRepository(execFn: OnboardExecFn, cwd: string): Promise<OriginRepository | undefined> {
   const res = await safeExec(execFn, 'git', ['remote', 'get-url', 'origin'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const remoteUrl = res.value.stdout.trim()
@@ -669,6 +720,13 @@ async function detectOriginRepository(
     if (fallbackMatch?.[1])
       return { repository: fallbackMatch[1] }
   }
+  return undefined
+}
+
+async function detectOriginRepository(execFn: OnboardExecFn, cwd: string): Promise<OriginRepository | undefined> {
+  const origin = await readOriginRepository(execFn, cwd)
+  if (origin)
+    return origin
   const ghRepo = await safeExec(execFn, 'gh', ['repo', 'view', '--json', 'nameWithOwner,url'], { cwd })
   if (ghRepo._tag === 'Ok' && ghRepo.value.exitCode === 0) {
     try {
@@ -693,7 +751,7 @@ async function detectOriginRepository(
   return undefined
 }
 
-async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+export async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const symRef = await safeExec(execFn, 'git', ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd })
   if (symRef._tag === 'Ok' && symRef.value.exitCode === 0 && symRef.value.stdout.trim())
     return symRef.value.stdout.trim()
@@ -972,7 +1030,7 @@ async function fetchRequiredContextsViaGh(
 }
 
 /** Names work in this folder that a review does not see. A review of commits leaves out every later edit. */
-async function describeLeftOutWork(execFn: OnboardExecFn, cwd: string, readsEdits: boolean): Promise<string | undefined> {
+export async function describeLeftOutWork(execFn: OnboardExecFn, cwd: string, readsEdits: boolean): Promise<string | undefined> {
   if (!readsEdits) {
     const edits = await safeExec(execFn, 'git', [...GIT_DIFF_NAMES, '--quiet', 'HEAD'], { cwd })
     if (edits._tag === 'Ok' && edits.value.exitCode === 1)
@@ -1491,10 +1549,10 @@ function describeCleanReview(result: LocalReviewResult): string[] {
 
 export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
-    const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
-      ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
-      : ''
-    return `No changes to review (${result.targetLabel}).\n${result.reading?.leftOut ? `${result.reading.leftOut}\n` : ''}${hint}`
+    const line = result.targetLabel === `${result.baseRef}..HEAD`
+      ? `No changes to review. This branch adds nothing to ${result.baseRef}, and you have no uncommitted edits.`
+      : `No changes to review (${result.targetLabel}).`
+    return `${line}\n${result.reading?.leftOut ? `${result.reading.leftOut}\n` : ''}`
   }
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
@@ -1588,6 +1646,8 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
         lines.push(`     Proof: ${f.proof.trim()}`)
     }
   }
+  if (result.securityCheckSkipped)
+    lines.push('', describeSkippedSecurityCheck(result.verdict))
 
   if (followUps.length > 0) {
     lines.push('', `Follow-ups (${plural(followUps.length, 'note')}):`)
@@ -1630,14 +1690,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const execFn: OnboardExecFn = options.exec ?? ((command, args, execOptions) =>
     defaultLocalExec(command, args, { ...execOptions, ...(command === 'gh' ? { env: githubLogin.env } : {}), ...(signal ? { signal } : {}) }))
   const stopped = err<TaskFailure>({ _tag: 'Transient', message: 'The review was stopped.' })
-  const { root, isBare } = await resolveGitRepoRoot(execFn, initialCwd)
+  const { root, isBare, problem } = await resolveGitRepoRoot(execFn, initialCwd)
   const cwd = root ?? initialCwd
 
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   if (options.post && prNumber === undefined) {
     return err({
       _tag: 'Configuration',
-      message: '--post needs a pull request. Run npx pulldemon review --pr <number> --post.',
+      message: '--post needs a pull request, for example: npx pulldemon review --pr 12 --post',
     })
   }
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
@@ -1662,7 +1722,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let diffText = ''
   let files: PullRequestFile[] = []
   let hasBinaryFiles = false
-  let changeDataIncompleteReason: string | undefined
+  /** What the reviewer does not get, and why. One plain sentence for each reason. */
+  const coverageGaps: string[] = []
   let targetLabel = ''
   let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
@@ -1736,6 +1797,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   if (prNumber !== undefined) {
+    options.onProgress?.(`Reading pull request #${prNumber} from GitHub.`)
     if (!repository) {
       const detected = await detectOriginRepository(execFn, cwd)
       repository = detected?.repository
@@ -1751,7 +1813,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
     const prMetaRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     if (prMetaRes._tag === 'Err')
-      return prMetaRes
+      return err(explainPullRequestReadFailure(prMetaRes.error, repository, prNumber))
     if (prMetaRes.value.exitCode !== 0) {
       const detail = (prMetaRes.value.stderr || prMetaRes.value.stdout).trim() || `exit code ${prMetaRes.value.exitCode}`
       if (githubLogin.unusedToken && /gh auth login|HTTP 401/.test(detail)) {
@@ -1760,7 +1822,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           message: `${githubLogin.unusedToken} does not say which server it is for. Only if ${githubHostname} is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=${githubHostname}`,
         })
       }
-      return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })
+      return err(explainPullRequestReadFailure({ _tag: 'Permanent', message: detail }, repository, prNumber))
     }
     let parsedMeta: unknown
     try {
@@ -1823,8 +1885,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return err({ _tag: 'Permanent', message: `Failed to fetch pinned PR #${prNumber} diff: ${detail}` })
     }
 
-    if (isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS) || isOutputTruncated(compareDiffRes.value, MAX_CHANGE_CHARS))
-      changeDataIncompleteReason = `PR #${prNumber} diff or metadata output was truncated before review.`
+    if (isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS))
+      coverageGaps.push('GitHub\'s list of changed files was too long to read in full.')
+    if (isOutputTruncated(compareDiffRes.value, MAX_CHANGE_CHARS))
+      coverageGaps.push(TOO_LONG_TO_READ)
 
     let compareObj: Record<string, unknown> | null = null
     if (!isOutputTruncated(compareJsonRes.value, MAX_CHANGE_CHARS)) {
@@ -1846,7 +1910,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       if (paged.rawFiles.length > rawFiles.length)
         rawFiles = paged.rawFiles
       if (!paged.complete)
-        changeDataIncompleteReason ??= paged.reason ?? `PR #${prNumber} file list is incomplete.`
+        coverageGaps.push(paged.reason ?? `PR #${prNumber} file list is incomplete.`)
     }
 
     files = mapGitHubPullRequestFiles(rawFiles)
@@ -1866,12 +1930,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     repository = detected?.repository
     githubHostname ??= detected?.hostname
     const resolvedBase = baseRef ?? await detectDefaultBaseRef(execFn, cwd)
-    if (!resolvedBase) {
-      return err({
-        _tag: 'Configuration',
-        message: 'Cannot detect a default base branch (origin/HEAD, main, or master). Pass --base <ref> so policy and diff load from a trusted base commit.',
-      })
-    }
+    if (!resolvedBase)
+      return err({ _tag: 'Configuration', message: formatNextStep(problem ?? (await hasCommit(execFn, cwd) ? NO_MAIN_BRANCH_STEP : NO_COMMIT_STEP)) })
     baseRef = resolvedBase
 
     const [left, operator, right, extra] = resolvedBase.split(/(\.{2,3})/)
@@ -1885,7 +1945,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return headRes
     headSha = headRes.value.stdout.trim()
     if (headRes.value.exitCode !== 0 || !COMMIT_SHA_40_PATTERN.test(headSha))
-      return err({ _tag: 'Configuration', message: `Cannot resolve review commit "${headSpec}".` })
+      return err({ _tag: 'Configuration', message: problem ? formatNextStep(problem) : `Cannot resolve review commit "${headSpec}".` })
     workspaceCommit = headSha
     change = await readLocalChange(readCommand, headSpec)
     const resolvedBaseShaRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${baseSpec}^{commit}`], { cwd })
@@ -1945,7 +2005,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     files = collected.value.files
     hasBinaryFiles = collected.value.hasBinaryFiles
     if (collected.value.truncated)
-      changeDataIncompleteReason = 'Local git diff output was truncated before review.'
+      coverageGaps.push(TOO_LONG_TO_READ)
 
     // If committed branch diff is empty, inspect unstaged + staged working tree diff against HEAD.
     if (diffText.trim().length === 0 && !isExplicitRange) {
@@ -1958,7 +2018,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         files = wtCollected.value.files
         hasBinaryFiles = wtCollected.value.hasBinaryFiles
         if (wtCollected.value.truncated)
-          changeDataIncompleteReason = 'Working tree git diff output was truncated before review.'
+          coverageGaps.push(TOO_LONG_TO_READ)
         if (headSha && COMMIT_SHA_40_PATTERN.test(headSha))
           baseSha = headSha
         targetLabel = 'working tree'
@@ -2060,6 +2120,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
     ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
     ...(profile.licenseKey ? [profile.licenseKey] : []),
+    ...proxyLogins(env),
   ]
 
   // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
@@ -2083,10 +2144,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       }
     }
   }
-  if (credentialTouchedPaths.size > 0) {
-    const omittedList = [...credentialTouchedPaths]
-    changeDataIncompleteReason ??= `Credential filtering omitted ${omittedList.length} changed ${omittedList.length === 1 ? 'file' : 'files'} from review (${omittedList.slice(0, 3).join(', ')}).`
-  }
+  const secretFilesLine = describeUnreadFiles([...credentialTouchedPaths], 'may hold a secret')
+  if (secretFilesLine)
+    coverageGaps.push(secretFilesLine)
 
   const wholeDiffText = unstrippedCredentialDetected && sanitizedDiff.trim().length > 0
     ? '# Diff omitted because credential hunk filtering could not isolate all changed credential files.\n'
@@ -2129,9 +2189,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     : omittedFiles.length > 0
       ? describePartialReview({ reason: 'The diff does not contain every changed file', omittedFiles })
       : undefined
-  changeDataIncompleteReason ??= leftOutLine
-  if (safeDiffText.length > MAX_DIFF_CHARS)
-    changeDataIncompleteReason ??= `Diff exceeds the ${MAX_DIFF_CHARS}-character review limit.`
+  if (leftOutLine)
+    coverageGaps.push(leftOutLine)
 
   const effectiveClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
     ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
@@ -2192,6 +2251,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(model !== undefined ? { model } : {}),
     ...(options.drivers ? { drivers: options.drivers } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
+    onProgress: options.onProgress,
   })
   if (selection._tag === 'Err')
     return err({ _tag: 'Configuration', message: formatCannotReview(selection.error) })
@@ -2284,12 +2344,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         const refused = builtSnapshot._tag === 'Ok' && await isArchiveRefused(trackedTempRoot, builtSnapshot.value.archive)
         if (builtSnapshot._tag === 'Ok' && !refused) {
           const touchedSet = new Set(touchedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
-          const strippedChangedCreds = builtSnapshot.value.strippedFiles.filter(
-            p => touchedSet.has(p) && isSensitiveCredentialPath(p),
-          )
-          if (strippedChangedCreds.length > 0) {
-            changeDataIncompleteReason ??= `Credential filtering omitted ${strippedChangedCreds.length} changed ${strippedChangedCreds.length === 1 ? 'file' : 'files'} from review (${strippedChangedCreds.slice(0, 3).join(', ')}).`
-          }
+          const strippedSecrets = describeUnreadFiles(builtSnapshot.value.strippedFiles.filter(path =>
+            touchedSet.has(path) && isSensitiveCredentialPath(path) && !credentialTouchedPaths.has(path)), 'may hold a secret')
+          if (strippedSecrets)
+            coverageGaps.push(strippedSecrets)
           strippedEntries = builtSnapshot.value.strippedFiles.length
           snapshotArchive = builtSnapshot.value.archive
           context = workspaceCommit || !isLocalBranchReview ? 'commit' : 'working_tree'
@@ -2387,15 +2445,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const provider = PROVIDER_LABELS[selectedDriver.id]
     const driver = round === 1 && ownReview ? { ...selectedDriver, run: ownReview } : selectedDriver
-    const renewLogin = async (): Promise<void> => {
-      const slow = setTimeout(() => options.onProgress?.('Renewing your Claude login. This can take up to a minute.'), 2000)
-      await renewClaudeLogin({ env, signal: effectiveSignal })
-      clearTimeout(slow)
-    }
+    const renewLogin = (): Promise<void> => renewClaudeLogin({ env, signal: effectiveSignal, onProgress: options.onProgress })
+    // The question for the login renewed it just before the first turn.
+    let isRenewed = round === 1
     const attempt = async (): Promise<Result<ReviewTurn>> => {
       // A stop during a renewal would sign the person out, so do it before the review and not inside it.
-      if (renewsLogin)
+      if (renewsLogin && !isRenewed)
         await renewLogin()
+      isRenewed = false
       const initial = await freshContext()
       if (initial._tag === 'Err')
         return initial
@@ -2454,6 +2511,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let securityPassResult: Result<ReviewTurn> | undefined
   let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
   let securityPassIncompleteReason: string | undefined
+  let securityCheckSkipped = false
+  let firstReads: readonly string[] | undefined
 
   try {
     const turnResult = await runPass(jobSpec, 1)
@@ -2480,16 +2539,21 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return turnResult
     }
     scrubbedProposal = readReview(turnResult.value.review)
+    firstReads = turnResult.value.patchReads
     usage = turnResult.value.usage
-    if (!hasBlockingReviewOutcome([scrubbedProposal])) {
-      securityPassDecision = shouldRunDedicatedSecurityPass({
-        reviewers: repoConfig.policy.reviewers,
-        files,
-        floor,
-        isAutoMergeCandidate: false,
-        ...(isFork ? { isExternalFork: true } : {}),
-        ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
-      })
+    const securityCheck = shouldRunDedicatedSecurityPass({
+      reviewers: repoConfig.policy.reviewers,
+      files,
+      floor,
+      isAutoMergeCandidate: false,
+      ...(isFork ? { isExternalFork: true } : {}),
+      ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
+    })
+    if (hasBlockingReviewOutcome([scrubbedProposal])) {
+      securityCheckSkipped = securityCheck._tag === 'Run'
+    }
+    else {
+      securityPassDecision = securityCheck
       if (securityPassDecision._tag === 'Run') {
         // A first turn that ended too early is partial already. A second one would meet the same limit.
         const endedEarly = unreadReasons.some(isEarlyEnd)
@@ -2526,6 +2590,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   // A person who stopped the review does not want its comment.
   if (signal?.aborted)
     return stopped
+
+  let unprovenRead: string | undefined
+  if (safeDiffText.length > LARGE_PATCH_CHARS) {
+    const read = checkPatchReads(safeDiffText, firstReads)
+    const securityRead = securityPassResult?._tag === 'Ok' ? checkPatchReads(safeDiffText, securityPassResult.value.patchReads) : undefined
+    if (!read.isWhole)
+      unprovenRead = describeUnprovenRead('reviewer', read.unreadFiles)
+    else if (securityRead?.isWhole === false)
+      unprovenRead = describeUnprovenRead('security check', securityRead.unreadFiles)
+    if (unprovenRead)
+      coverageGaps.push(unprovenRead)
+  }
+  const changeDataIncompleteReason = coverageGaps.length > 0 ? coverageGaps.join(' ') : undefined
 
   let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
   let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
@@ -2751,7 +2828,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     else if (changeDataIncompleteReason) {
       riskFlag = {
         kind: 'review',
-        label: 'incomplete diff',
+        label: changeDataIncompleteReason === unprovenRead ? 'not read in full' : 'incomplete diff',
         reason: changeDataIncompleteReason,
       }
     }
@@ -2838,7 +2915,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (movedNote)
     warnings.push(movedNote)
   // Another reason can hold the headline. The files that nobody read are named in every result.
-  const notRead = [builtFilesLine, leftOutLine].filter(line => line && line !== riskFlag?.reason).join(' ')
+  const notRead = [
+    builtFilesLine,
+    changeDataIncompleteReason,
+    hasBinaryFiles && riskFlag?.label !== 'binary changes' ? 'Not read: binary files.' : undefined,
+    // With a problem to fix, these two do not matter yet. A partial review names its own cause.
+    ...(riskFlag && !partial ? [enforceIncompleteReason, securityPassIncompleteReason] : []),
+  ].filter(line => line && line !== riskFlag?.reason).join(' ')
   if (notRead)
     warnings.push(notRead)
 
@@ -2879,6 +2962,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(changesRequested ? { changesRequested: true } : {}),
     ...(riskFlag ? { riskFlag } : {}),
     ...(notRead ? { notRead } : {}),
+    ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
     ...(partialReview ? { partial: partialReview } : {}),
     // The comment says this in its line about the result.
     ...(leftOutSmaller ? { leftOutSmaller } : {}),
@@ -2959,6 +3043,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     verdict,
     ...(riskFlag ? { riskFlag } : {}),
     ...(partial ? { partial } : {}),
+    ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
     reading: {
       ...(changeDataIncompleteReason || builtFilesLine || securityPassIncompleteReason || enforceIncompleteReason || hasBinaryFiles || leftOut ? { inPart: true } : {}),
       ...(leftOutSmaller ? { leftOutSmaller } : {}),

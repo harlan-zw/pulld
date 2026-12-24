@@ -1,8 +1,8 @@
-import type { Buffer } from 'node:buffer'
 import type { NestedRepository } from '../git-folders.ts'
 import type { ManifestDependencySpecs, WorkspaceLockfileConfig } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result } from '../types.ts'
+import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
@@ -10,7 +10,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix as posixPath, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { isCleanupProblem, withKnownRepositories } from '../git-folders.ts'
+import { isCleanupProblem, withSubmodules } from '../git-folders.ts'
 import { parseRepositoryName } from '../github-auth.ts'
 import { checkCommandPath, machineEnv, machineProgram } from '../machine-program.ts'
 import {
@@ -31,7 +31,7 @@ import {
 } from '../manifest-guard.ts'
 import { probeBwrapAvailable } from '../process-runner.ts'
 import { isProtectedPath } from '../profile.ts'
-import { gitHubLogin, projectGitArgs } from '../project-git.ts'
+import { gitHubLogin, projectGitArgs, projectGitEnv } from '../project-git.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { resolvePatchBranchName } from '../publisher.ts'
 import { FORBIDDEN_HOST_SUFFIXES } from '../sandbox.ts'
@@ -195,7 +195,21 @@ interface ProjectGitOptions {
 function runProjectGit(args: readonly string[], options: ProjectGitOptions & { encoding: 'buffer' }): Promise<{ stdout: Buffer }>
 function runProjectGit(args: readonly string[], options: ProjectGitOptions): Promise<{ stdout: string }>
 function runProjectGit(args: readonly string[], options: ProjectGitOptions): Promise<{ stdout: string | Buffer }> {
-  return execFileAsync('git', projectGitArgs(args), { ...options, env: machineEnv(options.env ?? process.env, options.cwd) })
+  return execFileAsync('git', projectGitArgs(args), { ...options, env: machineEnv(projectGitEnv(options.env ?? process.env), options.cwd) })
+}
+
+/** The folders where Git keeps another repository of the project. A name on disk is bytes, not always text. */
+async function findSubmodules(workspaceDir: string, refs: readonly string[] = ['HEAD']): Promise<Buffer[]> {
+  const listed = await Promise.all(refs.map(ref => runProjectGit(['ls-tree', '-r', '-z', ref], { cwd: workspaceDir, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }).then(
+    ({ stdout }) => stdout.toString('latin1').split('\0').filter(entry => entry.startsWith('160000 ')).map(entry => entry.slice(entry.indexOf('\t') + 1)),
+    (error: { code?: unknown }) => {
+      // Git ends with a number when this is no repository, or when the commit is missing.
+      if (typeof error.code === 'number')
+        return []
+      throw error
+    },
+  )))
+  return [...new Set(listed.flat())].map(path => Buffer.from(path, 'latin1'))
 }
 
 export async function runGitResetClean(workspaceDir: string): Promise<void> {
@@ -262,7 +276,8 @@ export async function ensureVerifyDependencies(
     ...(options.signal ? { signal: options.signal } : {}),
   }
 
-  const runSandboxed = (shellCmd: string) => withKnownRepositories(resolvedWorkspace, async (nestedRepositories) => {
+  const submodules = await findSubmodules(resolvedWorkspace)
+  const runSandboxed = (shellCmd: string) => withSubmodules(resolvedWorkspace, submodules, async (nestedRepositories) => {
     // Clean-base dependency installation runs before any agent patch is applied and requires registry network access.
     const invocation = buildVerifyInvocation(shellCmd, resolvedWorkspace, true, { env: sourceEnv, unshareNet: false, nestedRepositories })
     return runExec(invocation.command, invocation.args, execOpts)
@@ -1363,7 +1378,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             ]
           : ['fetch', '--no-tags', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`]
         if (canonicalRepoUrl && serverOrigin && input.gitAuthToken)
-          Object.assign(fetchEnv, await gitHubLogin({ server: serverOrigin, token: input.gitAuthToken, address: canonicalRepoUrl, cwd: input.workspaceDir, env: machineEnv(fetchEnv, input.workspaceDir) }))
+          Object.assign(fetchEnv, await gitHubLogin({ server: serverOrigin, token: input.gitAuthToken, address: canonicalRepoUrl, cwd: input.workspaceDir, env: machineEnv(projectGitEnv(fetchEnv), input.workspaceDir) }))
         const fetched = await runProjectGit(
           fetchArgs,
           { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
@@ -2028,7 +2043,8 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
 
     const checkEnv = { ...process.env, PATH: checkCommandPath() }
-    const verifyOutcome = await withKnownRepositories(resolve(input.workspaceDir), async (nestedRepositories) => {
+    const submodules = await findSubmodules(input.workspaceDir, ['HEAD', ...(originalHeadRef ? [originalHeadRef] : [])])
+    const verifyOutcome = await withSubmodules(resolve(input.workspaceDir), submodules, async (nestedRepositories) => {
       const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap, {
         env: checkEnv,
         unshareNet: input.allowNetwork !== true,

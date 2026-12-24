@@ -287,7 +287,12 @@ export function formatStatePromptInstructions(stateKey: string, stateIssue: Stat
   ].join('\n')
 }
 
-export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
+/** Over this size, nobody can assume that the reviewer read all of the diff. A local review uses the same one. */
+export const LARGE_PR_DIFF_CHARS = 120_000
+/** The reviewer reads the diff as a file, so this is a file limit and not a prompt limit. A local review uses the same one. */
+export const MAX_CAPTURED_PR_DIFF_CHARS = 512 * 1024
+/** A caller can cut the diff again at 64,000 characters, so the marks are read well before that. */
+const MIN_DIFF_CHARS_FOR_GENERATED_MARKS = 50_000
 
 export async function isWorkspaceCheckedOutAtSha(
   workspaceDir: string,
@@ -370,8 +375,7 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
       // When Git printed too much, its last file is cut and later files are missing.
       const lastFile = diffOutcome.stdout.lastIndexOf('\ndiff --git ')
       const whole = diffOutcome.maxBufferExceeded && lastFile >= 0 ? diffOutcome.stdout.slice(0, lastFile + 1) : diffOutcome.stdout
-      // A caller can cut the diff again, so read the marks before the diff reaches this limit.
-      const marks = whole.length > MAX_CAPTURED_PR_DIFF_CHARS / 4
+      const marks = whole.length > MIN_DIFF_CHARS_FOR_GENERATED_MARKS
         ? await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), splitDiffFiles(whole).flatMap(file => file.path ?? []))
         : []
       const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks })

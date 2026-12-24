@@ -1,6 +1,8 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import type { FakeComment, FakeGitHub } from './fixtures/fake-github.ts'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
@@ -33,6 +35,13 @@ beforeEach(async () => {
 
 afterEach(() => github.remove())
 
+/** Pushes a new commit to the pull request. */
+async function change(files: Record<string, string>) {
+  const sha = await github.commit(files, 'feat: change')
+  github.git(github.author, 'push', '-q', github.server, 'HEAD:feature')
+  await github.openPullRequest(sha)
+}
+
 let commentCount = 0
 
 function comment(body: string, options: Partial<FakeComment> = {}): FakeComment {
@@ -40,13 +49,16 @@ function comment(body: string, options: Partial<FakeComment> = {}): FakeComment 
   return { id, url: `https://github.com/acme/app/pull/7#issuecomment-${id}`, body, viewerDidAuthor: true, isMinimized: false, ...options }
 }
 
+/** How much of the patch the stand-in agent opened. Without it, the agent does not show that. */
+type Reads = 'whole' | 'half'
+
 /** Runs the real command with a stand-in agent that reports `findings`. */
-async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, partial?: true, failsAfter?: number } = {}) {
+async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, partial?: true, failsAfter?: number, reads?: Reads, securityReads?: Reads } = {}) {
   let runs = 0
   const driver: AgentDriver = {
     id: 'claude',
     probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
-    run: async ({ job }) => {
+    run: async ({ job, sandbox }) => {
       runs++
       await options.during?.()
       if (options.failsAfter !== undefined && runs > options.failsAfter)
@@ -63,7 +75,13 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
         scopeFit: 'Focused' as const,
         findings,
       }
-      return ok({ finalText: '', proposals: [options.partial ? markPartialReview(review, 'The answer was cut off.') : review] })
+      const reads = runs > 1 ? options.securityReads ?? options.reads : options.reads
+      const patch = (await readFile(join(sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8')).split('\n').map((line, index) => `${index + 1}\t${line}`)
+      return ok({
+        finalText: '',
+        proposals: [options.partial ? markPartialReview(review, 'The answer was cut off.') : review],
+        ...(reads ? { patchReads: [patch.slice(0, reads === 'half' ? patch.length / 2 : undefined).join('\n')] } : {}),
+      })
     },
     resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
   }
@@ -147,6 +165,69 @@ describe('review --pr --post', () => {
     }
   })
 
+  it.each([
+    ['half', 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/upload.ts`.'],
+    // Codex and a stand-in like this one do not show what they read.
+    [undefined, 'Large change: we could not confirm that the reviewer read all of it.\n'],
+  ] as const)('never calls a large change Ready when we saw %s of the reading', async (reads, reason) => {
+    await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
+    const { out, comments } = await post([], reads ? { reads } : {})
+    expect(out).toContain(reason)
+    expect(comments[0]!.body).toContain(reason)
+    expect(comments[0]!.body).not.toContain('**Ready**')
+  })
+
+  it('needs the same proof from the security check of a large change', async () => {
+    await change({ 'src/auth/upload.ts': '// filler\n'.repeat(20_000) })
+    const { errOut, runs } = await post([], { args: ['--pr', '7', '--preset', 'strict'], reads: 'whole', securityReads: 'half' })
+    expect(runs).toBe(2)
+    expect(errOut).toContain('Large change: we could not confirm that the security check read all of it. Not read in full: `src/auth/upload.ts`, `src/upload.ts`.')
+  })
+
+  it('says that the security check did not run on a change that it advises to close', async () => {
+    await change({ 'src/auth/upload.ts': 'export const accepts = () => true\n' })
+    const { out, comments } = await post([], { worth: 0, args: ['--pr', '7', '--preset', 'strict', '--post'] })
+    for (const text of [out, comments[0]!.body]) {
+      expect(text).toContain('The separate security check did not run.')
+      // Nobody fixes a change that should be closed.
+      expect(text).not.toContain('It runs when these problems are fixed.')
+    }
+  })
+
+  it('says that the classification is missing, also when a protected file needs a person', async () => {
+    github.state.api[`repos/acme/app/contents/.pulld.yaml?ref=${github.baseSha}`] = {
+      type: 'file',
+      encoding: 'base64',
+      content: Buffer.from('classifierMode: enforce\n').toString('base64'),
+    }
+    await change({ '.github/workflows/ci.yml': 'on: push\n' })
+    const { out, errOut, comments } = await post()
+    expect(out).toContain('is a protected path')
+    for (const text of [out + errOut, comments[0]!.body])
+      expect(text).toContain('Classifier enforce mode requires')
+  })
+
+  it('can call a large change Ready when we saw that the reviewer read every line', async () => {
+    await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
+    const { out, errOut, comments } = await post([], { reads: 'whole' })
+    for (const text of [out, errOut, comments[0]!.body])
+      expect(text).not.toMatch(/part reviewed|partial|left out|not read/i)
+    expect(comments[0]!.body).toContain('**Ready**')
+  })
+
+  it.each<[string, Record<string, string>, ReviewFindingProposal[]]>([
+    ['nothing else needs a person', {}, []],
+    ['a protected file needs a person', { '.github/workflows/ci.yml': 'on: push\n' }, []],
+    ['it found a problem', {}, [BUG]],
+  ])('says what it did not read, and why, when %s', async (_name, files, findings) => {
+    await change({ ...files, 'src/upload.ts': '// filler\n'.repeat(60_000), 'docs/dev-cert.pem': 'made up\n' })
+    const { out, errOut, comments } = await post(findings)
+    for (const text of [out + errOut, comments[0]!.body]) {
+      expect(text).toContain('The change is over 512 KB. Left out: `src/upload.ts`.')
+      expect(text).toContain('Not read: `docs/dev-cert.pem` (may hold a secret).')
+    }
+  })
+
   it('keeps an earlier blocker when the security review did not finish', async () => {
     const args = ['--pr', '7', '--post', '--preset', 'strict']
     const risky = await github.commit({ '.github/workflows/ci.yml': 'on: push\n' }, 'ci: add')
@@ -158,6 +239,21 @@ describe('review --pr --post', () => {
     expect(comments[0]!.body).toContain('**Partial review.** The security review did not finish.')
     expect(comments[0]!.body).toContain('This review does not clear it.')
     expect(code).toBe(1)
+  })
+
+  it('names binary files, also when a protected file needs a person', async () => {
+    await change({ '.github/workflows/ci.yml': 'on: push\n', 'logo.png': '\0\u0001\0' })
+    const { out, errOut, comments } = await post()
+    expect(out).toContain('is a protected path')
+    for (const text of [errOut, comments[0]!.body])
+      expect(text).toContain('Not read: binary files.')
+  })
+
+  it('says at once that it reads the pull request, but not in --json', async () => {
+    expect((await post()).errOut).toMatch(/^Reading pull request #7 from GitHub\.\n/)
+    const json = await post([], { args: ['--pr', '7', '--json'] })
+    expect(json.out).toMatch(/^\{/)
+    expect(json.errOut).not.toContain('Reading')
   })
 
   it('finds its comment under a long conversation', async () => {

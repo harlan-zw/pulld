@@ -4756,6 +4756,7 @@ export class BridgeRelay extends DurableObject<Env> {
         status: 'succeeded',
         message: `Completed via Worker sleep fallback (${result.value.provider}/${result.value.model}).`,
         ...(result.value.usage !== undefined ? { usage: result.value.usage } : {}),
+        ruleFiles: result.value.ruleFiles,
       }
       const doneEvent = this.appendJobEvent(currentRow, completedPayload, 'succeeded', 'relay-fallback')
       this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: doneEvent })
@@ -5011,6 +5012,8 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()
     const proposalsByRound = new Map<number, SafeOutputProposal[]>()
     let latestRound = 0
+    // Only the program that wrote the prompt knows which rules it held.
+    let ruleFiles: string[] | undefined
     for (const eventRow of eventRows) {
       let raw: unknown
       try {
@@ -5020,6 +5023,8 @@ export class BridgeRelay extends DurableObject<Env> {
         continue
       }
       const parsed = parseJobEventPayload(raw)
+      if (parsed._tag === 'Ok' && parsed.value.type === 'job.completed')
+        ruleFiles = parsed.value.ruleFiles
       if (parsed._tag === 'Ok' && parsed.value.type === 'job.proposal') {
         const list = proposalsByRound.get(parsed.value.round) ?? []
         list.push(parsed.value.proposal)
@@ -5071,17 +5076,8 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
-    // Read only names from the pinned overlay. Keep rule contents out of published output.
-    const ruleFiles = this.ctx.storage.sql
-      .exec<{ name: string }>(
-        `SELECT rule.key AS name FROM jobs, json_each(jobs.spec_json, '$.metadata.trustedOverlay') AS rule
-         WHERE jobs.id = ? AND rule.type = 'text'`,
-        row.job_id,
-      )
-      .toArray()
-      .map(rule => rule.name)
     const record: WebhookJobRecord = {
-      ruleFiles,
+      ...(ruleFiles ? { ruleFiles } : {}),
       jobId: row.job_id,
       repo: row.repo,
       ...(row.pr_number !== null ? { prNumber: row.pr_number } : {}),

@@ -140,6 +140,30 @@ export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path
   }
 }
 
+/**
+ * Checks that a reviewer got every line of the patch. `reads` holds the text of each look, and a line counts only
+ * when it is there in full, under its own number. The files are empty when no look shows a line of the patch.
+ */
+export function checkPatchReads(diff: string, reads: readonly string[] = []): { isWhole: boolean, unreadFiles: string[] } {
+  // Claude Code prints a line without the carriage return of Windows.
+  const clean = (line: string): string => line.replace(/\r$/, '')
+  const got = new Set<number>()
+  const lines = diff.replace(/\n$/, '').split('\n').map(clean)
+  for (const row of reads.flatMap(text => text.split('\n'))) {
+    const [prefix = '', number] = /^ *(\d+)[\t→]/.exec(row) ?? []
+    const index = Number(number) - 1
+    if (prefix && lines[index] === clean(row.slice(prefix.length)))
+      got.add(index)
+  }
+  let start = 0
+  const unreadFiles = splitDiffFiles(diff).flatMap(({ path, section }) => {
+    const first = start
+    start += section.replace(/\n$/, '').split('\n').length
+    return path !== undefined && got.size > 0 && lines.slice(first, start).some((_, offset) => !got.has(first + offset)) ? path : []
+  })
+  return { isWhole: got.size === lines.length, unreadFiles }
+}
+
 /** Turns the full diff of a pull request into what the reviewer reads, and accounts for every file in it. */
 export function readReviewDiff(fullDiff: string, maxChars: number, options: { ignorePaths?: readonly string[] | undefined, generatedFiles?: string[] } = {}): ReviewDiff {
   const generatedFiles = options.generatedFiles ?? []

@@ -57,6 +57,8 @@ export interface OnboardExecOptions {
   cwd?: string
   /** How much of stdout to keep. A large diff needs more than the default. */
   maxOutputChars?: number
+  /** Stops the program after this time. */
+  timeoutMs?: number
 }
 
 export interface OnboardExecResult {
@@ -494,7 +496,7 @@ async function reviewPublicKey(options: OnboardRepoOptions): Promise<Result<stri
   if (existing._tag === 'Err')
     return existing
   if (!existing.value)
-    return err({ _tag: 'Configuration', message: 'Run "pulld login" first or pass your daemon public key with --public-key.' })
+    return err({ _tag: 'Configuration', message: 'Run "npx pulldemon login" first or pass your daemon public key with --public-key.' })
   return ok(existing.value.publicKey)
 }
 

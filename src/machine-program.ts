@@ -6,13 +6,13 @@ import { err } from './types.ts'
 
 const SYSTEM_PATH = '/usr/bin:/bin'
 
-function realPlace(path: string): string {
+function realPlace(path: string): string | undefined {
   try {
     return realpathSync.native(path)
   }
   catch {
-    // A folder that does not exist yet has no other place.
-    return resolve(path)
+    // The folder does not exist, or nobody may open it.
+    return undefined
   }
 }
 
@@ -27,13 +27,17 @@ function canRun(file: string): boolean {
 }
 
 /**
- * Leaves out the folders that a program of the machine never comes from: a relative one, and one inside the project.
- * A link counts by both of its places, because each of them can change.
+ * Leaves out the folders that a program of the machine never comes from: a relative one, one inside the project, and
+ * one that does not exist. A link counts by both of its places, because each of them can change.
  */
 export function machinePath(path: string, project?: string, systemPath = SYSTEM_PATH): string {
-  const roots = project === undefined ? [] : [resolve(project), realPlace(project)]
-  const isInProject = (folder: string) => [resolve(folder), realPlace(folder)].some(place => roots.some(root => place === root || place.startsWith(root.endsWith(sep) ? root : root + sep)))
-  return path.split(delimiter).filter(folder => isAbsolute(folder) && !isInProject(folder)).join(delimiter) || systemPath
+  const roots = project === undefined ? [] : [resolve(project), realPlace(project) ?? resolve(project)]
+  const isInProject = (place: string) => roots.some(root => place === root || place.startsWith(root.endsWith(sep) ? root : root + sep))
+  const isOfMachine = (folder: string) => {
+    const place = isAbsolute(folder) ? realPlace(folder) : undefined
+    return place !== undefined && !isInProject(place) && !isInProject(resolve(folder))
+  }
+  return path.split(delimiter).filter(isOfMachine).join(delimiter) || systemPath
 }
 
 function findOnPath(name: string, path: string): string | undefined {
