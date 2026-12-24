@@ -19,36 +19,29 @@ describe('webhook review publication', () => {
     const writes: unknown[] = []
     const headSha = 'a'.repeat(40)
     const baseSha = 'b'.repeat(40)
-    const result = await publishWebhookJobOutputs({
-      record: {
-        jobId: 'nested',
-        repo: 'acme/repo',
-        prNumber: 12,
-        checkRunId: 42,
-        headSha,
-        baseSha,
-        baseRef: 'main',
-        isFork: false,
-        allowedOutputs: ['post_review'],
-      },
-      proposals,
-      status: 'succeeded',
-      autoMergePaused: false,
-      appAuth: {
-        appId: 123,
-        token: async () => ok({ token: 'test', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }),
-        identity: async () => ok({ id: 123, slug: 'pulld-test' }),
-        invalidate: () => {},
-      },
-      fetch: async (input, init) => {
-        const path = new URL(input instanceof Request ? input.url : String(input)).pathname
-        if (init?.method && init.method !== 'GET')
-          writes.push({ path, method: init.method, data: JSON.parse(String(init.body)) })
-        if (path.endsWith('/pulls/12'))
-          return Response.json({ state: 'open', head: { sha: headSha }, base: { ref: 'main', sha: baseSha }, labels: [] })
-        return Response.json({ id: 42 })
-      },
-    })
+    const result = await publishWebhookJobOutputs({ checksEarlier: true, record: {
+      jobId: 'nested',
+      repo: 'acme/repo',
+      prNumber: 12,
+      checkRunId: 42,
+      headSha,
+      baseSha,
+      baseRef: 'main',
+      isFork: false,
+      allowedOutputs: ['post_review'],
+    }, proposals, status: 'succeeded', autoMergePaused: false, appAuth: {
+      appId: 123,
+      token: async () => ok({ token: 'test', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }),
+      identity: async () => ok({ id: 123, slug: 'pulld-test' }),
+      invalidate: () => {},
+    }, fetch: async (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : String(input)).pathname
+      if (init?.method && init.method !== 'GET')
+        writes.push({ path, method: init.method, data: JSON.parse(String(init.body)) })
+      if (path.endsWith('/pulls/12'))
+        return Response.json({ state: 'open', head: { sha: headSha }, base: { ref: 'main', sha: baseSha }, labels: [] })
+      return Response.json({ id: 42 })
+    } })
     expect(writes).toEqual([{
       path: '/repos/acme/repo/check-runs/42',
       method: 'PATCH',

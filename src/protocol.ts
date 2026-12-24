@@ -178,7 +178,18 @@ export interface ReviewCommentItem {
   body: string
 }
 
+/** What the reviewer saw when it looked for one earlier problem in the newest commit. */
+export interface PriorCheck {
+  id: string
+  answer: 'gone' | 'still there' | 'cannot tell'
+  line?: number
+}
+
 export interface ReviewFindingProposal {
+  /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
+  id?: string
+  /** An earlier problem that is still open, and that this review did not raise. Only our own code sets it. */
+  carried?: true
   summary: string
   proof: string
   fix?: string
@@ -231,6 +242,8 @@ export type SafeOutputProposal
     visionFit?: ReviewVisionFit
     scopeFit?: ReviewScopeFit
     classification?: ReviewClassification
+    /** One answer for each earlier problem that the reviewer was asked about. */
+    priorChecks?: PriorCheck[]
   }
   | {
     type: 'set_labels'
@@ -312,6 +325,8 @@ export type JobEventPayload
     daemonId: string
     backend: ConcreteAgentBackend
     model?: string
+    /** This release passes on `priorChecks`. Older ones drop it without a word. */
+    checksEarlier?: true
   }
   | {
     type: 'agent.log'
@@ -597,6 +612,19 @@ export type RelayToClientFrame
 
 function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
+}
+
+/** An odd answer counts as no answer, and no answer never says "fixed". It must not cost the review. */
+export function parsePriorChecks(raw: unknown): PriorCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) : undefined
+}
+
+function parsePriorCheck(raw: unknown): PriorCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{64}$/i.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
+    return
+  return { id: raw.id.toLowerCase(), answer: raw.answer, ...(isPositiveInt(raw.line) ? { line: raw.line } : {}) }
 }
 
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
@@ -1218,6 +1246,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         }
       }
 
+      const priorChecks = parsePriorChecks(raw.priorChecks)
       return ok({
         type: 'post_review',
         prNumber: raw.prNumber,
@@ -1231,6 +1260,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
+        ...(priorChecks !== undefined ? { priorChecks } : {}),
       })
     }
     case 'set_labels': {
@@ -1609,6 +1639,7 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         daemonId: raw.daemonId,
         backend: raw.backend as ConcreteAgentBackend,
         ...(raw.model !== undefined ? { model: raw.model } : {}),
+        ...(raw.checksEarlier === true ? { checksEarlier: true } : {}),
       })
     }
     case 'agent.log': {

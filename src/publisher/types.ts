@@ -93,10 +93,16 @@ export interface SafePublisherOptions extends ReviewBranding {
   omitReviewedShaMarker?: boolean
   /** The review did not cover the whole change. It never approves, and it never closes an earlier thread as fixed. */
   partial?: PartialReview
+  /** The release that reviewed cannot answer whether an earlier problem is gone. */
+  outdatedReviewer?: boolean
   /** Set when the caller did not read the earlier review, so the publisher keeps a blocker that `partial` does not clear. */
   keepEarlierBlocker?: boolean
   /** Names the files that a rule left out of the review. */
   notRead?: string
+  /** Old names of files in this change. */
+  renames?: ReadonlyMap<string, string>
+  /** Those files. Nothing in them can be called fixed. */
+  unreadFiles?: readonly string[]
   /** The change needs a separate security check, which did not run because of the problems in this review. */
   securityCheckSkipped?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
@@ -116,7 +122,7 @@ export interface SafePublisherOptions extends ReviewBranding {
 
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
-    | { type: 'post_review', id: number, verdict?: ReviewVerdict, blockingCount?: number, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
+    | { type: 'post_review', id: number, verdict?: ReviewVerdict, blockingCount?: number, uncheckedBlocker?: true, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
     | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
