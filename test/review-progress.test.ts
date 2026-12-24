@@ -66,17 +66,18 @@ describe('what a person sees during a review', () => {
     expect(written.at(-1)).toBe('\r\u001B[2KStill reviewing: 5 s')
   })
 
-  it('writes one line a minute to a log', () => {
+  it('writes one line a minute to a log, and each other line at once', () => {
     vi.useFakeTimers()
     const written: string[] = []
     const printer = createProgressPrinter(text => written.push(text), { isTerminal: false })
-    printer.print('start')
+    printer.print('Renewing your Claude login.')
+    printer.print('Reviewing 1 changed file.')
     for (let second = 5; second <= 180; second += 5) {
       vi.advanceTimersByTime(5000)
-      printer.print(`${second} s`)
+      printer.print(`Still reviewing: ${second} s`)
     }
     printer.clear()
-    expect(written).toEqual(['start\n', '60 s\n', '120 s\n', '180 s\n'])
+    expect(written).toEqual(['Renewing your Claude login.\n', 'Reviewing 1 changed file.\n', 'Still reviewing: 60 s\n', 'Still reviewing: 120 s\n', 'Still reviewing: 180 s\n'])
   })
 })
 

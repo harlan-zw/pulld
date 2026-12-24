@@ -44,8 +44,8 @@ function createCertificate(folder: string): { key: string, cert: string, certifi
   return { key: readFileSync(join(folder, 'api.key'), 'utf8'), cert: readFileSync(join(folder, 'api.pem'), 'utf8'), certificate: join(folder, 'ca.pem') }
 }
 
-/** `endless` asks for the same tools again and again, so the review never ends by itself. */
-export async function startFakeAnthropic(folder: string, tools: ToolRequest[], finalText: string, { endless = false } = {}): Promise<FakeAnthropic> {
+/** `endless` asks for the same tools again and again, so the review never ends by itself. A renewal takes `renewalMs`. */
+export async function startFakeAnthropic(folder: string, tools: ToolRequest[], finalText: string, { endless = false, renewalMs = 0 } = {}): Promise<FakeAnthropic> {
   const { key, cert, certificate } = createCertificate(folder)
   const seen: Omit<FakeAnthropic, 'proxy' | 'close'> = { certificate, logins: [], renewed: [], toolNames: new Set(), answers: [], otherHosts: [] }
   const answered = new Set<string>()
@@ -58,7 +58,8 @@ export async function startFakeAnthropic(folder: string, tools: ToolRequest[], f
         return
       }
       seen.renewed.push(nameLogin(body))
-      json(200, { token_type: 'Bearer', access_token: 'sk-ant-oat01-FAKE-RENEWED', refresh_token: 'sk-ant-ort01-FAKE-RENEWED', expires_in: 28_800, scope: 'user:inference user:profile' })
+      // The new login exists from now on, also when nobody waits for the answer.
+      setTimeout(json, renewalMs, 200, { token_type: 'Bearer', access_token: 'sk-ant-oat01-FAKE-RENEWED', refresh_token: 'sk-ant-ort01-FAKE-RENEWED', expires_in: 28_800, scope: 'user:inference user:profile' })
       return
     }
     if (!request.url?.startsWith('/v1/messages')) {
