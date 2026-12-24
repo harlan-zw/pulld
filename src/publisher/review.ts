@@ -32,6 +32,7 @@ import {
   storedProblem,
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
+import { readSkipLine } from '../skip-review.ts'
 import { err, ok } from '../types.ts'
 import { readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
@@ -952,6 +953,7 @@ export async function publishUpdatePr(
         mode: 'pr-body',
         repository: options.repository,
         ...(existingClosingRefs.size > 0 ? { allowedClosingRefs: existingClosingRefs } : {}),
+        ...(readSkipLine(currentBody) ? { keepSkipLine: true } : {}),
       })
     : undefined
   if (nextBody !== undefined) {

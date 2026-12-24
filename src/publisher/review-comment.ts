@@ -17,6 +17,8 @@ export interface ReviewFacts {
   title?: string
   /** Text by outside people that the reviewer did not get. */
   leftOut?: string
+  /** Why this review ran, although the author asked for none. */
+  skipRefused?: string
   /** The reviewer saw the changed lines and not the files around them. */
   linesOnly?: boolean
   /** Why the review itself has a gap. It is not an opinion about the change, so the text must never hide it. */
@@ -85,6 +87,7 @@ export function reportReview(options: SafePublisherOptions, proposal: Review, se
     // GitHub can refuse an inline comment, so the notes of an old release stay here too.
     ...(proposal.findings ? {} : { prose: [clean(proposal.body), proposal.comments.map(note => `- \`${note.path}:${note.line}\` ${clean(note.body)}`).join('\n')].filter(Boolean).join('\n\n') }),
     ...(facts.leftOut ? { textLeftOut: facts.leftOut } : {}),
+    ...(facts.skipRefused ? { skipRefused: facts.skipRefused } : {}),
     suggestUpdate: input.suggestUpdate,
     ...(settled.lostBlockers > 0 ? { lostBlockers: settled.lostBlockers } : {}),
     ...(files > 0 ? { files } : {}),

@@ -28,6 +28,7 @@ import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions }
 import type { ReviewFacts } from './publisher/review-comment.ts'
 import type { ZeroTouchEventInput } from './repo-policy.ts'
 import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewCapacityReason, ReviewRetry, ReviewRiskFlag, ReviewScoreBreakdown, WorkingStatus } from './review-format.ts'
+import type { SkipDecision } from './skip-review.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { ArchitectureStatus, FourAxisClassification, JsonObject, Result, RiskLevel, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -214,6 +215,7 @@ import {
   UNCHECKED_PROBLEM_LABEL,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
+import { decideSkip, publishSkip } from './skip-review.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import {
   createBuiltinReadTools,
@@ -1328,6 +1330,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let outsideIssue = false
   let textLeftOut: string | undefined
   let leftOutNote: string | undefined
+  let skipRefused: string | undefined
   const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
   // With a personal token, our comment belongs to a person, so GitHub starts a run for it. That run would answer itself.
@@ -3040,12 +3043,22 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (trigger === 'repair')
     await reviewLabels?.set('pulld:working')
 
-  const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string, skippedFiles: readonly string[] = []): Promise<Result<ActionRunResult>> => {
-    if (sinceSha !== options.headSha)
-      await reviewLabels?.set(null)
-    const blocked = blocksMerge(previousReview)
-    const verdict = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
-    const message = [verdict, describeUnreadFiles(skippedFiles, 'ignored by this repository')].filter(Boolean).join(' ')
+  const readOwnLogin = async (): Promise<string | undefined> => {
+    // The configured bot name is only a display name, so ask GitHub who we are.
+    if (derivedAppAuth) {
+      const app = await derivedAppAuth.identity(options.signal)
+      return app._tag === 'Ok' ? `${app.value.slug.replace(/\[bot\]$/i, '')}[bot]` : undefined
+    }
+    const user = await githubRest('read', '/user')
+    const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
+    return typeof login === 'string' ? login : 'github-actions[bot]'
+  }
+  // The label was set by the last finished review, so it still counts when the comments cannot be read.
+  const hasEarlierBlocker = (): boolean => blocksMerge(previousReview) || lostBlockers > 0
+    || openProblems(earlierProblems, dismissedFingerprints).some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
+
+  /** Ends the run without a reviewer. An open problem of an earlier review keeps the check and the job red. */
+  const endWithoutReview = async (blocked: boolean, title: string, message: string, review: ReviewReport): Promise<Result<ActionRunResult>> => {
     if (derivedAppAuth && !options.dryRun) {
       const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
         method: 'POST',
@@ -3056,22 +3069,27 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           conclusion: blocked ? 'failure' : 'neutral',
           completed_at: new Date().toISOString(),
           ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
-          output: {
-            title: blocked ? 'Fix the problems of the last review.' : 'Nothing new to review.',
-            summary: message,
-          },
+          output: { title, summary: message },
         },
       })
       if (createdCheck._tag === 'Err')
         log(`[pulld] system: Warning: failed to post Check Run "pulld / review": ${createdCheck.error.message}`)
     }
-    const review: ReviewReport = { status: 'reused', sha: sinceSha, reason: code }
     if (!blocked)
       return returnNeutralNoOp(message, review)
     const result: ActionRunResult = { jobId, review, status: 'failed', message, verifyRounds: [], proposals: [], published: [], shouldFail: true }
     log(`[pulld] system: ${message}`)
     await writeSummaryIfConfigured(options.summaryPath, result)
     return ok(result)
+  }
+
+  const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string, skippedFiles: readonly string[] = []): Promise<Result<ActionRunResult>> => {
+    if (sinceSha !== options.headSha)
+      await reviewLabels?.set(null)
+    const blocked = blocksMerge(previousReview)
+    const verdict = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
+    const message = [verdict, describeUnreadFiles(skippedFiles, 'ignored by this repository')].filter(Boolean).join(' ')
+    return endWithoutReview(blocked, blocked ? 'Fix the problems of the last review.' : 'Nothing new to review.', message, { status: 'reused', sha: sinceSha, reason: code })
   }
 
   const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
@@ -3181,14 +3199,52 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       || isDedicatedSecurityPass
       || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
       || repoConfig.classifierMode === 'enforce'
-    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
-      if (isAutomaticPrEvent && sameHead) {
-        if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
-          await reviewLabels?.settle(existingOverview.id)
-        else
-          await reviewLabels?.set(null)
-        return reusePreviousReview(lastReviewedSha, 'same_head', `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
-      }
+    const canReuse = !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence
+    // A label is a person who asks for a review now.
+    const skip: SkipDecision = isAutomaticPrEvent && eventAction !== 'labeled' && allowedOutputs.includes('post_review')
+      ? await decideSkip(liveReviewPr ?? payloadPr ?? {}, authorSource, verifiedReviewInputs && mergeRiskFloor && !priorOverviewLookupFailed
+          ? { allowed: repoConfig.allowSkipReview !== false, floor: mergeRiskFloor }
+          : undefined)
+      : { _tag: 'NotAsked' }
+    if (lastReviewedSha && isAutomaticPrEvent && sameHead && (canReuse || skip._tag === 'Skip')) {
+      if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
+        await reviewLabels?.settle(existingOverview.id)
+      else
+        await reviewLabels?.set(null)
+      return reusePreviousReview(lastReviewedSha, 'same_head', `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
+    }
+    if (skip._tag === 'Skip') {
+      if (options.dryRun)
+        return returnNeutralNoOp('The author asked for no review.')
+      const isBlocked = hasEarlierBlocker()
+      await reviewLabels?.set(isBlocked ? 'pulld:blocked' : null)
+      const posted = await publishSkip({
+        ...branding,
+        github: githubHelper,
+        repoPath,
+        prNumber: effectivePrNumber,
+        overviewId: existingOverview?.id,
+        ownLogin: await readOwnLogin(),
+        reason: skip.reason,
+        isBlocked,
+        repository: options.repository,
+        headSha: options.headSha,
+        ...(lastReviewedSha ? { lastReviewedSha } : {}),
+        ...(hasRepairLineage(priorRepairLineage) ? { repairLineage: priorRepairLineage } : {}),
+        ...(previousReview ? { previousReview } : {}),
+        ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+        ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+        ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+      })
+      if (posted._tag === 'Err')
+        return posted
+      return endWithoutReview(posted.value.blocks, posted.value.title, posted.value.summary, { status: 'incomplete', sha: options.headSha, reason: 'author_asked' })
+    }
+    if (skip._tag === 'Refused') {
+      skipRefused = skip.why
+      log(`[pulld] system: ${skipRefused}`)
+    }
+    if (lastReviewedSha && canReuse) {
       if (options.workspaceDir) {
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
           headSha: options.headSha,
@@ -5199,25 +5255,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
   // A plan limit says nothing about the change. It ends grey and never fails the job, unless there is a reason to hold the merge.
   let planLimit: PlanLimit | undefined
-  const readOwnLogin = async (): Promise<string | undefined> => {
-    // The configured bot name is only a display name, so ask GitHub who we are.
-    if (derivedAppAuth) {
-      const app = await derivedAppAuth.identity(options.signal)
-      return app._tag === 'Ok' ? `${app.value.slug.replace(/\[bot\]$/i, '')}[bot]` : undefined
-    }
-    const user = await githubRest('read', '/user')
-    const login = user._tag === 'Ok' ? githubObject(user.value.data)?.login : undefined
-    return typeof login === 'string' ? login : 'github-actions[bot]'
-  }
   /** False when auto-merge may still be on without a person behind it. */
   const stopAutoMerge = async (): Promise<boolean> => options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
     || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
   const readPlanLimit = async (reported: typeof limit): Promise<PlanLimit> => {
     const merges = await stopAutoMerge()
-    // The label was set by the last finished review, so it still counts when the comments cannot be read.
-    const blocked = blocksMerge(previousReview) || lostBlockers > 0 || openProblems(earlierProblems, dismissedFingerprints).some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
     const reasons: [LimitBlock, boolean][] = [
-      ['earlier_problem', blocked],
+      ['earlier_problem', hasEarlierBlocker()],
       ['partial_review', partialOnThisCommit],
       ['unread_history', priorOverviewLookupFailed],
       ['unconfirmed', !reported.limitConfirmed],
@@ -5797,6 +5841,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(typeof payloadPr?.title === 'string' ? { title: payloadPr.title } : {}),
       ...(snapshotUrl === undefined || snapshotHeadVerified === false ? { linesOnly: true } : {}),
       ...(leftOutNote ? { leftOut: leftOutNote } : {}),
+      ...(skipRefused ? { skipRefused } : {}),
       gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
       ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch

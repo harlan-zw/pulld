@@ -1423,7 +1423,7 @@ export type WorkingStatus = Omit<NotReviewed, 'repository' | 'headSha' | 'runUrl
   result: Exclude<ReviewResultName, 'ready' | 'review' | 'delicate' | 'blocked' | 'dismiss'>
 }
 
-type WorkingReviewComment = AttributionFooterOptions & {
+export type WorkingReviewComment = AttributionFooterOptions & {
   prNumber: number
   repository?: string
   headSha?: string
@@ -1448,7 +1448,7 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
     ...(input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, problems: [], ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
+    formatResultMarker({ result, problems: [], ...(status.state === 'declined' && input.headSha ? { skippedCommit: input.headSha } : {}), ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
     renderNotReviewed({
       ...status,
       program: programName(input),
