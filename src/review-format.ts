@@ -185,7 +185,9 @@ export function describeUnreadFiles(files: readonly string[], reason: 'built fil
 }
 
 /** The security check reads a change that has no known problem left. A person must know that it still has to run. */
-export const SECURITY_CHECK_SKIPPED_LINE = 'The separate security check did not run. It runs when these problems are fixed.'
+export function describeSkippedSecurityCheck(verdict: string): string {
+  return `The separate security check did not run.${verdict === 'blocked' ? ' It runs when these problems are fixed.' : ''}`
+}
 
 /** A review that missed a file always asks for a person, so no renderer can call it Ready. */
 function partialRiskFlag(input: { riskFlag?: ReviewRiskFlag, partial?: PartialReview, notRead?: string }): ReviewRiskFlag | undefined {
@@ -1490,7 +1492,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...partialReviewLines(input.partial, verdict === 'blocked' || verdict === 'dismiss'),
     ...(input.notRead ? [input.notRead, ''] : []),
-    ...(input.securityCheckSkipped && verdict === 'blocked' ? [SECURITY_CHECK_SKIPPED_LINE, ''] : []),
+    ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(verdict), ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
@@ -1601,7 +1603,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : []), ...(input.securityCheckSkipped && result === 'blocked' ? [SECURITY_CHECK_SKIPPED_LINE, ''] : [])]
+  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : []), ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(result), ''] : [])]
   const headerLines = [...markers, status, '', ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0

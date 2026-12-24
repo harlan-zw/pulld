@@ -71,6 +71,7 @@ import { checkPatchReads, isGeneratedPath, readingOrder, readReviewDiff, splitDi
 import {
   cleanFindingSummary,
   describePartialReview,
+  describeSkippedSecurityCheck,
   describeUnprovenRead,
   describeUnreadFiles,
   formatAttributionFooter,
@@ -80,7 +81,6 @@ import {
   plural,
   readFinishedReview,
   renderCanonicalReviewComment,
-  SECURITY_CHECK_SKIPPED_LINE,
 } from './review-format.ts'
 import { PROVIDER_LABELS, reviewTimeLimit, trackReview } from './review-progress.ts'
 import { inspectTarArchiveSafety, MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_UNCOMPRESSED_BYTES, prepareJobSandbox } from './sandbox.ts'
@@ -1594,8 +1594,8 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
         lines.push(`     Proof: ${f.proof.trim()}`)
     }
   }
-  if (result.securityCheckSkipped && result.verdict === 'blocked')
-    lines.push('', SECURITY_CHECK_SKIPPED_LINE)
+  if (result.securityCheckSkipped)
+    lines.push('', describeSkippedSecurityCheck(result.verdict))
 
   if (followUps.length > 0) {
     lines.push('', `Follow-ups (${plural(followUps.length, 'note')}):`)
@@ -2542,13 +2542,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (signal?.aborted)
     return stopped
 
+  let unprovenRead: string | undefined
   if (safeDiffText.length > LARGE_PATCH_CHARS) {
     const read = checkPatchReads(safeDiffText, firstReads)
     const securityRead = securityPassResult?._tag === 'Ok' ? checkPatchReads(safeDiffText, securityPassResult.value.patchReads) : undefined
     if (!read.isWhole)
-      coverageGaps.push(describeUnprovenRead('reviewer', read.unreadFiles))
+      unprovenRead = describeUnprovenRead('reviewer', read.unreadFiles)
     else if (securityRead?.isWhole === false)
-      coverageGaps.push(describeUnprovenRead('security check', securityRead.unreadFiles))
+      unprovenRead = describeUnprovenRead('security check', securityRead.unreadFiles)
+    if (unprovenRead)
+      coverageGaps.push(unprovenRead)
   }
   const changeDataIncompleteReason = coverageGaps.length > 0 ? coverageGaps.join(' ') : undefined
 
@@ -2776,7 +2779,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     else if (changeDataIncompleteReason) {
       riskFlag = {
         kind: 'review',
-        label: 'incomplete diff',
+        label: changeDataIncompleteReason === unprovenRead ? 'not read in full' : 'incomplete diff',
         reason: changeDataIncompleteReason,
       }
     }
@@ -2863,9 +2866,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (movedNote)
     warnings.push(movedNote)
   // Another reason can hold the headline. The files that nobody read are named in every result.
-  const notRead = [builtFilesLine, changeDataIncompleteReason, hasBinaryFiles && riskFlag?.label !== 'binary changes' ? 'Not read: binary files.' : undefined]
-    .filter(line => line && line !== riskFlag?.reason)
-    .join(' ')
+  const notRead = [
+    builtFilesLine,
+    changeDataIncompleteReason,
+    hasBinaryFiles && riskFlag?.label !== 'binary changes' ? 'Not read: binary files.' : undefined,
+    // With a problem to fix, these two do not matter yet. A partial review names its own cause.
+    ...(riskFlag && !partial ? [enforceIncompleteReason, securityPassIncompleteReason] : []),
+  ].filter(line => line && line !== riskFlag?.reason).join(' ')
   if (notRead)
     warnings.push(notRead)
 

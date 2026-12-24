@@ -16,6 +16,8 @@ const READS = {
   'all of it, with one long line cut': `[[1, lines.length]]`,
   'only the end, after a refused look': `[[lines.length - 1, lines.length]]`,
   'nothing, it only searched': `[]`,
+  'all of it, before the conversation got too long': `[[1, lines.length], 'summary']`,
+  'all of it, once more after the conversation got too long': `[[1, 1766], 'summary', [1, lines.length]]`,
 } as const
 type Reads = keyof typeof READS
 
@@ -43,8 +45,10 @@ else process.stdin.once('data', (input) => {
   look('look_0', 'Grep', '', numbered.map((line, index) => '.pulld-diff.patch:' + line).join('\\n'))
   look('look_1', 'Read', 'src/big.ts', numbered.join('\\n'))
   look('look_2', 'Read', '.pulld-diff.patch', 'File content exceeds the limit. ' + numbered.join('\\n'), true)
-  for (const [index, [first, last]] of ${READS[reads]}.entries())
-    look('read_' + index, 'Read', '.pulld-diff.patch', numbered.slice(first - 1, last).join('\\n'))
+  for (const [index, [first, last]] of ${READS[reads]}.entries()) {
+    if (last === undefined || first === 's') print({ type: 'user', ...about, isSynthetic: true, message: { role: 'user', content: [{ type: 'text', text: 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion.' }] } })
+    else look('read_' + index, 'Read', '.pulld-diff.patch', numbered.slice(first - 1, last).join('\\n'))
+  }
   const list = isOwnReview
     ? '\`\`\`json\\n' + JSON.stringify([{ file: 'src/big.ts', line: 1, summary: 'The sum is wrong. Fix: Add one.', failure_scenario: 'Add two numbers.', severity: 'nit' }]) + '\\n\`\`\`'
     : '\`\`\`pulld-proposals\\n' + JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'The sum is wrong', proof: 'It adds nothing.', severity: 'medium', confidence: 80 }] }] }) + '\\n\`\`\`'
@@ -102,6 +106,7 @@ describe('a change over 120,000 characters', () => {
     ['all of it', ''],
     ['all of it, printed by an older version', ''],
     ['all of it', 'reviewPrompt: Look for sums.\n'],
+    ['all of it, once more after the conversation got too long', ''],
   ])('is complete when Claude read %s (%j)', async (reads, policy) => {
     const { out, errors, json } = await review(reads, { policy })
     for (const text of [out, errors, JSON.stringify(json)])
@@ -115,10 +120,12 @@ describe('a change over 120,000 characters', () => {
     ['all of it, with one long line cut', '', ' Not read in full: `src/big.ts`.'],
     ['only the end, after a refused look', 'reviewPrompt: Look for sums.\n', ' Not read in full: `src/a.ts`, `src/big.ts`.'],
     ['nothing, it only searched', '', ''],
+    ['all of it, before the conversation got too long', '', ''],
+    ['all of it, before the conversation got too long', 'reviewPrompt: Look for sums.\n', ''],
   ])('is partial when Claude read %s (%j)', async (reads, policy, files) => {
     const { out, json } = await review(reads, { policy })
     expect(out).toContain(`Needs human review: ${UNPROVEN}${files}\n`)
-    expect(json.riskFlag).toEqual({ kind: 'review', label: 'incomplete diff', reason: `${UNPROVEN}${files}` })
+    expect(json.riskFlag).toEqual({ kind: 'review', label: 'not read in full', reason: `${UNPROVEN}${files}` })
     expect(json.renderedMarkdown).toContain(`${UNPROVEN}${files}`)
     // The problems that it found are all there.
     expect(out).toContain('The sum is wrong')

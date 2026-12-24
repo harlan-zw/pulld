@@ -184,6 +184,29 @@ describe('review --pr --post', () => {
     expect(errOut).toContain('Large change: we could not confirm that the security check read all of it. Not read in full: `src/auth/upload.ts`, `src/upload.ts`.')
   })
 
+  it('says that the security check did not run on a change that it advises to close', async () => {
+    await change({ 'src/auth/upload.ts': 'export const accepts = () => true\n' })
+    const { out, comments } = await post([], { worth: 0, args: ['--pr', '7', '--preset', 'strict', '--post'] })
+    for (const text of [out, comments[0]!.body]) {
+      expect(text).toContain('The separate security check did not run.')
+      // Nobody fixes a change that should be closed.
+      expect(text).not.toContain('It runs when these problems are fixed.')
+    }
+  })
+
+  it('says that the classification is missing, also when a protected file needs a person', async () => {
+    github.state.api[`repos/acme/app/contents/.pulld.yaml?ref=${github.baseSha}`] = {
+      type: 'file',
+      encoding: 'base64',
+      content: Buffer.from('classifierMode: enforce\n').toString('base64'),
+    }
+    await change({ '.github/workflows/ci.yml': 'on: push\n' })
+    const { out, errOut, comments } = await post()
+    expect(out).toContain('is a protected path')
+    for (const text of [out + errOut, comments[0]!.body])
+      expect(text).toContain('Classifier enforce mode requires')
+  })
+
   it('can call a large change Ready when we saw that the reviewer read every line', async () => {
     await change({ 'src/upload.ts': '// filler\n'.repeat(20_000) })
     const { out, errOut, comments } = await post([], { reads: 'whole' })

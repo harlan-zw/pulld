@@ -124,27 +124,40 @@ export interface ReviewTranscript {
   readonly hasReadPatch: boolean
 }
 
+/** Claude Code starts like this when a conversation got too long, and puts a summary in its place. */
+const SUMMARY_START = 'This session is being continued from a previous conversation'
+
 /** Keeps what Claude Code printed to the model each time that it opened the patch. Claude Code writes these events, not the model. */
 export function createPatchReads() {
   const looks = new Set<unknown>()
-  const texts: string[] = []
+  let texts: string[] = []
+  let hasReadPatch = false
   return {
-    texts,
+    /** The model still has these texts. A summary holds no line of the patch, so it forgets the ones before it. */
+    get texts(): readonly string[] { return texts },
+    get hasReadPatch() { return hasReadPatch },
     take({ type, message }: Record<string, unknown>): void {
       if (!isPlainObject(message) || !Array.isArray(message.content))
         return
       for (const block of message.content.filter(isPlainObject)) {
         if (type === 'assistant' && block.type === 'tool_use' && block.name === 'Read' && isPlainObject(block.input) && typeof block.input.file_path === 'string' && block.input.file_path.split('/').at(-1) === PATCH_NAME)
           looks.add(block.id)
+        if (type !== 'user')
+          continue
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.startsWith(SUMMARY_START))
+          texts = []
         // A look that the path guard refused, or that failed, is an error.
-        else if (type === 'user' && block.type === 'tool_result' && block.is_error !== true && looks.has(block.tool_use_id))
-          texts.push(typeof block.content === 'string' ? block.content : [block.content].flat().map(part => isPlainObject(part) && typeof part.text === 'string' ? part.text : '').join(''))
+        if (block.type === 'tool_result' && block.is_error !== true && looks.has(block.tool_use_id)) {
+          const text = typeof block.content === 'string' ? block.content : [block.content].flat().map(part => isPlainObject(part) && typeof part.text === 'string' ? part.text : '').join('')
+          texts.push(text)
+          hasReadPatch ||= /diff --git |@@ -/.test(text)
+        }
       }
     },
   }
 }
 
-export function createReviewTranscript(patchReads: { readonly texts: readonly string[] }): ReviewTranscript {
+export function createReviewTranscript(patchReads: Pick<ReviewTranscript, 'hasReadPatch'>): ReviewTranscript {
   const texts: string[] = []
   let lastReply: string | undefined
   let notice: string | undefined
@@ -179,7 +192,7 @@ export function createReviewTranscript(patchReads: { readonly texts: readonly st
     get lastReply() { return lastReply },
     get notice() { return notice },
     get firstList() { return firstList },
-    get hasReadPatch() { return patchReads.texts.some(text => /diff --git |@@ -/.test(text)) },
+    get hasReadPatch() { return patchReads.hasReadPatch },
   }
 }
 
