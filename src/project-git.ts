@@ -39,6 +39,13 @@ export interface GitHubLogin {
   env: NodeJS.ProcessEnv
 }
 
+/** What Git needs from our environment. The app key and the inputs of the Action are not for Git. */
+export function projectGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name, value]) =>
+    value !== undefined && (name.startsWith('GIT_') || !/^(?:INPUT|ACTIONS|PULLD)_|SECRET|PASSWORD|PRIVATE_KEY|API_KEY/i.test(name)),
+  ))
+}
+
 /**
  * Gives Git our login for one GitHub server, unless it has one for this address. actions/checkout leaves its own login
  * in the project, and GitHub refuses a request with two.

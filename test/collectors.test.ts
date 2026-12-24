@@ -383,7 +383,7 @@ describe('collectDependencyUpdates and collectStalePrs', () => {
       fileExists: p => p.endsWith('pnpm-lock.yaml'),
     })
     expect(bwrapDepRes._tag).toBe('Ok')
-    const bwrapCall = bwrapCalls.find(c => c.command === 'bwrap')
+    const bwrapCall = bwrapCalls.find(c => /(?:^|\/)bwrap$/.test(c.command))
     expect(bwrapCall).toBeDefined()
     expect(bwrapCall?.args).toContain('--ro-bind')
     expect(bwrapCall?.args).toContain('pnpm')

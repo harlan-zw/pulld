@@ -5,6 +5,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { claudeStartFolder as startFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { refuseOpenCode } from '../job-refusal.ts'
 import { err, isPlainObject, ok } from '../types.ts'
@@ -555,6 +556,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
         try {
           child = spawnProcess(binary, ['--version'], {
             env,
+            cwd: startFolder(env),
             detached: true,
             stdio: ['ignore', 'pipe', 'pipe'],
           })
