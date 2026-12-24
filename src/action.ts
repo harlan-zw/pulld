@@ -3064,11 +3064,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       priorOpenFindingsCount = priorFindingsRes.value.length
       for (const entry of priorFindingsRes.value) {
         priorFindings.set(entry.fingerprint, {
-          ...priorFindings.get(entry.fingerprint),
           fingerprint: entry.fingerprint,
           ...(entry.path ? { path: entry.path } : {}),
           ...(entry.line !== undefined ? { line: entry.line } : {}),
           ...(entry.summary ? { summary: entry.summary } : {}),
+          // GitHub can only give the first line of an outdated thread. What we know is newer.
+          ...priorFindings.get(entry.fingerprint),
         })
       }
     }
@@ -5527,10 +5528,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
-    const settled = settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, dismissed: dismissedFingerprints })
-    // A review without a list cannot carry an open blocker to the merge rules, so it holds them here.
-    uncheckedBlocker = lostBlockers > 0 || settled.closed.some(isUncheckedBlocker)
-      || (postReviewProposal?.findings === undefined && settled.open.some(isBlockingFinding))
+    uncheckedBlocker = lostBlockers > 0
+      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
     // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
     const hold = notRead
       ? { reason: notRead, label: 'file not read' }
