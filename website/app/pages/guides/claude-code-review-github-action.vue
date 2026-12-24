@@ -38,11 +38,11 @@ const SYMPTOMS = [
         <h2 id="no-review">
           The run is green, but there is no review
         </h2>
-        <p>Five things can cause this. Start with the first one.</p>
+        <p>These are the usual causes. Start with the first one.</p>
 
-        <h3>1. <code class="whitespace-nowrap">--comment</code> is missing</h3>
+        <h3><code class="whitespace-nowrap">--comment</code> or the tool in <code>claude_args</code> is missing</h3>
         <p>
-          We looked at 126 public files that run Claude on pull requests. 32 use Anthropic’s review plugin, and <code class="whitespace-nowrap">--comment</code> is missing in 16 of those. Claude Code <a :href="SOURCES.quickSetup">did not write it before version 2.1.229</a>. Each push can then cost a full review that nobody sees.
+          We looked at 126 public files that run Claude on pull requests. 32 use Anthropic’s review plugin, and <code class="whitespace-nowrap">--comment</code> is missing in 16 of those. 4 more do not allow the tool for comments on lines. Claude Code <a :href="SOURCES.quickSetup">did not write either before version 2.1.229</a>. Without <code class="whitespace-nowrap">--comment</code>, each push can cost a full review that nobody sees.
         </p>
         <p>
           Put these two lines in place of yours. Paste them at the start of an empty line, because the copy has the right indent. The second line <a :href="SOURCES.lineComments">lets Claude comment on lines</a>. If your <code>claude_args</code> has other flags, keep them.
@@ -52,30 +52,36 @@ const SYMPTOMS = [
           <strong>Merge this change before you test it.</strong> The pull request that changes the file gets no review.
         </p>
 
-        <h3>2. The pull request changes the workflow file</h3>
+        <h3>The pull request changes the workflow file</h3>
         <p>The action <a :href="SOURCES.changedFile">skips it</a>, and the log says “workflow validation”. The next pull request gets its review.</p>
 
-        <h3>3. The change is very small</h3>
+        <h3>The change is very small</h3>
         <p>The review plugin <a :href="SOURCES.plugin">stops on a trivial change</a> or an automated pull request, and it says nothing. So do not test it with a typo.</p>
 
         <h3 id="own-prompt">
-          4. Your own prompt does not say how to post
+          Your own prompt does not say how to post
         </h3>
         <p>The action <a :href="SOURCES.modes">posts only what your prompt asks for</a>. So tell Claude how to post, and allow the command.</p>
         <CopyBlock :code="LINES.ownPrompt" label="With a prompt of your own" />
 
-        <h3>5. There is no <code>prompt</code></h3>
+        <h3>There is no <code>prompt</code></h3>
         <p>
           Then <a :href="SOURCES.noPrompt">Claude does nothing</a> on a pull request. It waits until someone <a :href="SOURCES.mentions">mentions <code>@claude</code></a>. Leave that file alone, and add <a href="#whole">the whole file below</a> as a second one. If you add a prompt to it, <a :href="SOURCES.promptOnComment">every such comment runs that prompt</a>, and nobody gets an answer.
         </p>
+
+        <h3>It is a fork, a draft or a second push</h3>
+        <p>By default, the action <a :href="SOURCES.forks">skips pull requests from forks</a>. The review plugin <a href="#draft">skips drafts</a>, and it <a href="#push">stops after its first review</a>.</p>
 
         <h2 id="no-start">
           No run starts, or the run is red
         </h2>
         <p>Compare your file with these lines. The word <code>pull_request</code> starts the run, and <code class="whitespace-nowrap">id-token: write</code> lets Claude log in to GitHub.</p>
         <CopyBlock :code="LINES.start" label="How these lines must look" is-example />
+        <p>
+          Does your file have <code>github_token</code>? Then it needs <code class="whitespace-nowrap">pull-requests: write</code>, because Claude posts with that token.
+        </p>
         <ul>
-          <li><strong>No run starts.</strong> Without <code>pull_request</code>, the file waits for something else, often a comment with <code>@claude</code>. Leave it alone, and add <a href="#whole">the whole file below</a>.</li>
+          <li><strong>No run starts.</strong> Without <code>pull_request</code>, the file waits for something else, often a comment with <code>@claude</code>. Leave it alone, and add <a href="#whole">the whole file below</a>. An <code>if</code> line, a filter for branches or paths, or a <a :href="SOURCES.push">merge conflict</a> can stop a run too.</li>
           <li><strong>The log says “Could not fetch an OIDC token”.</strong> The job has no <a :href="SOURCES.githubLogin"><code>id-token: write</code></a>.</li>
           <li><strong>Claude cannot log in to GitHub for another reason.</strong> Check that the <a :href="SOURCES.manualSetup">Claude GitHub App is installed</a> on this repository.</li>
           <li><strong>A bot or an outsider started the run.</strong> The action <a :href="SOURCES.whoCanStart">refuses both</a>, unless you allow them.</li>
@@ -116,7 +122,6 @@ const SYMPTOMS = [
           Also good to know
         </h2>
         <ul>
-          <li><strong>Forks.</strong> By default, the action <a :href="SOURCES.forks">skips their pull requests</a>.</li>
           <li><strong>Two quick pushes.</strong> They start two runs. <a :href="SOURCES.concurrency"><code>concurrency</code></a> can stop the old one.</li>
           <li><strong><code>@beta</code>.</strong> That is an old version. Change it to <code>@v1</code>, and <a :href="SOURCES.migration">rename the old settings</a>.</li>
         </ul>
