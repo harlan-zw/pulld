@@ -50,6 +50,7 @@ import {
   publishTriageIssue,
   publishUpsertIssue,
 } from '../../src/publisher/issue.ts'
+import { answerBox, memoryContext, readMemories } from '../../src/publisher/memory.ts'
 import { publishReplyReviewComment, readReplyThread } from '../../src/publisher/reply.ts'
 import {
   publishEnableAutoMerge,
@@ -65,6 +66,7 @@ import {
   extractReviewedBaseSha,
   extractReviewedSha,
   formatOverviewMarker,
+  formatReviewFooter,
   problemId,
   readFinishedReview,
   readReviewResult,
@@ -390,6 +392,14 @@ async function appTrust(appAuth: GitHubAppAuth, signal?: AbortSignal): Promise<T
   return { ...(slug ? { actorLogin: slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]` } : {}), appId: appAuth.appId }
 }
 
+/** Asks GraphQL a question about reviews. */
+function askWith(github: GitHubRestHelper) {
+  return async (query: string, variables: Record<string, unknown>) => {
+    const read = await github.request('review', '/graphql', { method: 'POST', body: { query, variables } })
+    return read._tag === 'Ok' ? unwrapGraphqlResponse(read.value.data) : read
+  }
+}
+
 /** The open problems of earlier reviews. Without the comment, the review still runs, and the result says what nobody checked. */
 async function readEarlierProblems({ github, repoPath, owner, name, prNumber, appAuth, renames }: {
   github: GitHubRestHelper
@@ -404,10 +414,7 @@ async function readEarlierProblems({ github, repoPath, owner, name, prNumber, ap
   const earlier = await readEarlierComment(github, repoPath, prNumber, trustOptions)
   if (!earlier)
     return { problems: [], closed: [], lostBlockers: 0 }
-  const threads = await readReviewThreads(async (query, variables) => {
-    const read = await github.request('review', '/graphql', { method: 'POST', body: { query, variables } })
-    return read._tag === 'Ok' ? unwrapGraphqlResponse(read.value.data) : read
-  }, { owner, name, number: prNumber })
+  const threads = await readReviewThreads(askWith(github), { owner, name, number: prNumber })
   const body = earlier.body ?? ''
   const { problems, lostBlockers } = recallProblems({ review: readFinishedReview(body), threads, trustOptions, renames })
   const closed = readClosed({ threads, comments: earlier.own, trustOptions })
@@ -1601,7 +1608,11 @@ export async function preparePlane1WebhookJob(options: {
       : verifiedPr.allowedOutputs
     const allowedOutputs = clampAllowedOutputsForTrustTier(baseAllowed, verifiedPr.trustTier)
 
+    // An error leaves the list empty, and then the review folds nothing away.
+    const memories = await readMemories({ github, graphql: askWith(github), repoPath, owner: options.event.owner, name: options.event.name, prNumber: options.event.prNumber, trustOptions: await appTrust(options.appAuth) })
+    const remembered = memories._tag === 'Ok' ? memoryContext(memories.value) : []
     const prContext: JsonObject = {
+      ...(remembered.length > 0 ? { remembered } : {}),
       ...(earlier.closed.length > 0 ? { closedFindings: earlier.closed.map(({ id }) => id) } : {}),
       ...(earlier.closed.length > 0 ? { closedRemarks: closedContext(earlier.closed) } : {}),
       ...(earlier.problems.length > 0 ? { priorFindings: earlier.problems.map(priorFindingContext) } : {}),
@@ -1644,6 +1655,7 @@ export async function preparePlane1WebhookJob(options: {
       idempotencyKey: `webhook:${options.deliveryId}`,
       readsPartialReview: true,
       ...(earlier.problems.length > 0 ? { hasEarlierProblems: true } : {}),
+      ...(remembered.length > 0 ? { hasMemories: true } : {}),
       metadata: {
         webhookOrigin: true,
         deliveryId: options.deliveryId,
@@ -2343,6 +2355,7 @@ export async function publishWebhookJobOutputs(options: {
         ...(!policyCoverageComplete || !effectivePolicy.valid ? ['Base policy incomplete'] : []),
       ],
     }),
+    remembers: !options.record.isFork,
     mergeRiskPolicy: effectivePolicy.policy.mergeRisk,
     ...(effectivePolicy.protectedPaths.length > 0 ? { protectedPaths: effectivePolicy.protectedPaths } : {}),
     jobId: options.record.jobId,
@@ -2603,6 +2616,11 @@ export async function publishWebhookJobOutputs(options: {
         closed = earlier ? readClosed({ threads, comments: earlier.own, trustOptions }) : []
         // A person can stop a problem from blocking. That never merges anything by itself.
         mayMergeAlone = closedBlockers(closed).length > 0 && !await stopOwnAutoMerge({ github, repoPath, prNumber, ownLogin: trustOptions.actorLogin })
+      }
+      if (prNumber !== undefined && validReviewProposals.some(({ findings }) => findings?.some(({ memory }) => memory))) {
+        const memories = await readMemories({ github, graphql: askWith(github), repoPath, owner: ctx.owner, name: ctx.name, prNumber, trustOptions: await resolveTrustOptions() })
+        if (memories._tag === 'Ok')
+          publisherOptions.memories = memories.value
       }
       const dismissed = new Set(closed.map(({ id }) => id))
       if (dismissed.size > 0)
@@ -3043,6 +3061,40 @@ export async function publishWebhookJobOutputs(options: {
     return err(writeFailure)
 
   return ok(published)
+}
+
+/** Answers a ticked box under a remark, like the Action does. No agent runs. The other boxes do nothing in the App. */
+export async function answerBoxWebhook(options: {
+  event: Extract<ClassifiedWebhookEvent, { _tag: 'InteractiveControl' }>
+  appAuth: GitHubAppAuth
+  apiUrl?: string
+  fetch?: typeof globalThis.fetch
+}): Promise<Result<void, TaskFailure>> {
+  const { owner, name, repo, number, commentId, actor, actions, isPr } = options.event
+  const box = actions.find(action => action.kind === 'dismiss' || action.kind === 'remember')
+  if (!box || !isPr)
+    return ok(undefined)
+  const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+  const github = createGitHubRestHelper({ repository: repo, appAuth: options.appAuth, apiUrl: (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, ''), fetch: options.fetch ?? globalThis.fetch })
+  const pushes = await canPush(actor, { repoPath, github })
+  if (pushes._tag === 'Err' || !pushes.value)
+    return pushes._tag === 'Err' ? pushes : ok(undefined)
+  const read = await github.request('comment', `${repoPath}/issues/comments/${commentId}`)
+  if (read._tag === 'Err')
+    return read
+  const trustOptions = await appTrust(options.appAuth)
+  const comment = githubObject(read.value.data)
+  if (!comment || !isReviewAuthor(comment, trustOptions))
+    return ok(undefined)
+  const [comments, threads] = await Promise.all([readEarlierComment(github, repoPath, number, trustOptions), readReviewThreads(askWith(github), { owner, name, number })])
+  // The event of a bot never gets here.
+  const answered = await answerBox({ github, repoPath, prNumber: number, trustOptions }, box, {
+    comment,
+    closed: readClosed({ threads, comments: comments?.own ?? [], trustOptions }),
+    person: { login: actor, isPerson: true },
+    footer: formatReviewFooter({ disclosure: 'Pulldemon interactive control', includeMergeNote: false }),
+  })
+  return answered._tag === 'Err' ? answered : ok(undefined)
 }
 
 /**

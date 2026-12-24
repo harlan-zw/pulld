@@ -35,7 +35,7 @@ import {
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { readSkipLine } from '../skip-review.ts'
 import { err, ok } from '../types.ts'
-import { readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
+import { isBotLogin, readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
 import { renderReviewComment, reportReview } from './review-comment.ts'
 import {
@@ -237,7 +237,9 @@ export async function publishPostReview(
     ? options.baseRef.trim()
     : baseBranch
 
-  const commentOptions = { ...options, ...(partial ? { partial } : {}) }
+  // With the login of a person, nobody can tell our words from theirs later, so the box promises nothing.
+  const remembers = options.remembers === true && isBotLogin(trustOptions.actorLogin ?? 'github-actions[bot]')
+  const commentOptions = { ...options, remembers, ...(partial ? { partial } : {}) }
   // The words come first. The hidden result, the label and the check follow them.
   const report = reportReview(commentOptions, proposal, { open: settled.open, closed: closedProblems, lostBlockers }, {
     suggestUpdate: options.outdatedReviewer === true && closedProblems.some(isUncheckedBlocker),

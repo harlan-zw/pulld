@@ -14,6 +14,7 @@ on:
       - src/agent-files.ts
       - src/core/checks.ts
       - src/core/closing.ts
+      - src/core/memory.ts
       - src/core/render.ts
       - src/core/reply.ts
       - src/core/report.ts
@@ -50,6 +51,7 @@ on:
       - src/protocol.ts
       - src/publisher/earlier.ts
       - src/publisher/issue.ts
+      - src/publisher/memory.ts
       - src/publisher/patch.ts
       - src/publisher/reply.ts
       - src/publisher/review-comment.ts
@@ -76,6 +78,7 @@ on:
       - src/agent-files.ts
       - src/core/checks.ts
       - src/core/closing.ts
+      - src/core/memory.ts
       - src/core/render.ts
       - src/core/reply.ts
       - src/core/report.ts
@@ -112,6 +115,7 @@ on:
       - src/protocol.ts
       - src/publisher/earlier.ts
       - src/publisher/issue.ts
+      - src/publisher/memory.ts
       - src/publisher/patch.ts
       - src/publisher/reply.ts
       - src/publisher/review-comment.ts
