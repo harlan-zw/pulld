@@ -2,7 +2,9 @@ import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { ReviewReport } from './render.ts'
 import type { StoredProblem } from './result.ts'
 import type { OpenFinding } from './settle.ts'
+import { LEFT_OUT_SENTENCE } from '../drivers/claude-code-review.ts'
 import { indexDiffLines } from '../finding-scope.ts'
+import { isResultUnconfirmed } from '../partial-review.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { splitDiffFiles } from '../review-diff.ts'
 import { isListedFollowUpFinding } from '../review-format.ts'
@@ -23,7 +25,10 @@ export interface FinishedReview {
   diffText: string
   built?: readonly string[]
   partial?: ReviewReport['partial']
-  lostAnswer?: string
+  /** Why the answer of the reviewer is not whole. One entry for each reason. */
+  lostAnswer?: readonly string[]
+  leftOut?: string
+  notCleared?: boolean
   linesOnly?: boolean
   checks?: ReviewReport['checks']
   /** The reviewer rates an older bug and a small remark apart, as Claude Code's own review does. */
@@ -48,16 +53,19 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     const quote = finding.path && finding.line ? lines.get(finding.path)?.lines.find(line => line.kind !== 'removed' && line.newLine === finding.line)?.text.trim() : undefined
     return quote ? { ...finding, quote } : finding
   }
-  const listed = open.filter(isListedFollowUpFinding)
+  const listed = open.filter(finding => !isBlockingFinding(finding)).toSorted((a, b) => Number(isListedFollowUpFinding(b)) - Number(isListedFollowUpFinding(a)))
   // Other reviewers call many small findings "existing", so there the word proves nothing.
   const serious = (finding: ReviewFindingProposal) => finding.severity === 'critical' || finding.severity === 'high'
     || (input.ownReview === true && finding.scope === 'existing')
   const unreadable = splitDiffFiles(diffText).flatMap(({ path, section }) => path && /^(?:Binary files |GIT binary patch)/m.test(section) ? [path] : [])
   const doubt = doubtAbout(review, open.some(isBlockingFinding))
+  const isUnconfirmed = isResultUnconfirmed(input.lostAnswer)
+  const leftOutSmaller = review.body.trim() === LEFT_OUT_SENTENCE
+  const said = leftOutSmaller ? '' : review.body.trim()
+  const listsNothing = !open.some(finding => isBlockingFinding(finding) || serious(finding))
+  const words = (isUnconfirmed && said !== '') || SAYS_OTHERWISE.test(said) || (listsNothing && NAMES_RESULT.test(said) && !IS_CLEAN.test(said)) ? said : undefined
   // A reviewer who saw only new lines can describe only those.
-  const change = input.newLines
-    ? input.about
-    : describesChange(review.body) && !repeatsTitle(review.body, input.title ?? '') ? review.body.trim() : undefined
+  const change = input.newLines ? input.about : said && !words && !NAMES_RESULT.test(said) && !repeatsTitle(said, input.title ?? '') ? said : undefined
   const read = fileToRead(diffText)
   return {
     ...(input.repository ? { repository: input.repository } : {}),
@@ -71,12 +79,20 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(read ? { read } : {}),
     ...(doubt ? { doubt } : {}),
     ...(change ? { change } : {}),
+    ...(words ? { words } : {}),
     files: input.files,
     ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.built?.length ? { built: input.built } : {}),
     ...(input.partial ? { partial: input.partial } : {}),
-    ...(input.lostAnswer ? { lostAnswer: input.lostAnswer } : {}),
+    ...(input.lostAnswer?.length
+      ? isUnconfirmed
+        ? { unconfirmed: input.lostAnswer[0]! }
+        : { lostAnswer: input.lostAnswer.join(' ') }
+      : {}),
+    ...(leftOutSmaller ? { leftOutSmaller } : {}),
+    ...(input.leftOut ? { leftOut: input.leftOut } : {}),
+    ...(input.notCleared ? { notCleared: true } : {}),
     ...(input.linesOnly ? { linesOnly: true } : {}),
     ...(input.checks ? { checks: input.checks } : {}),
     ...(input.moved ? { moved: input.moved } : {}),
@@ -98,10 +114,11 @@ function doubtAbout(review: Review, hasProblems: boolean): string | undefined {
 }
 
 /** Some reviewers put their result here instead. The first line of the comment says that already. */
-function describesChange(body: string): boolean {
-  const result = /^(?:no|one|two|three|several|\d+) (?:.+ )?(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before merg(?:e|ing)|looks (?:good|clean|fine))\b/i
-  return body.trim() !== '' && !result.test(body.trim())
-}
+const NAMES_RESULT = /^(?:no|one|two|three|several|\d+) (?:.+ )?(?:findings?|issues?|problems?|blockers?|defects?)\b|\b(?:lgtm|blocking|no findings|before (?:you |the )?merg(?:e|ing)|looks (?:good|clean|fine))\b/i
+/** One sentence that only says that nothing was found. */
+const IS_CLEAN = /^(?:no (?:\w+ ){0,2}(?:findings?|issues?|problems?|blockers?|defects?)\b|lgtm\b|looks (?:good|clean|fine)\b)(?!.+\b(?:but|except|however|not|cannot)\b)[^.!]*[.!]?$/i
+/** A part that nobody read, or a fault that is missing in the list. A person must see these words under every result. */
+const SAYS_OTHERWISE = /\b(?:I|we|it) (?:could not|couldn't|did not|didn't|cannot|can't|was not able|were not able|was unable|were unable)\b|\bnot (?:reviewed|checked|read|opened)\b|\bfix (?:it|this|them)\b|\bopen to\b.+\b(?:injection|attacks?)\b|\b(?:is|are) (?:vulnerable|unsafe|insecure)\b/i
 
 /** Words that carry meaning, without endings, so that "runs exports" and "run export" are the same. */
 function stems(text: string): Set<string> {

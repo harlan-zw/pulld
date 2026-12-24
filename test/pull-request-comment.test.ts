@@ -48,7 +48,7 @@ function comment(body: string, options: Partial<FakeComment> = {}): FakeComment 
 }
 
 /** Runs the real command with a stand-in agent that reports `findings`. */
-async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, priorChecks?: readonly PriorCheck[] | undefined, hideCommentsUntilPost?: boolean } = {}) {
+async function post(findings: ReviewFindingProposal[] = [], options: { args?: string[], worth?: 0 | 4, during?: () => Promise<void>, priorChecks?: readonly PriorCheck[] | undefined, hideCommentsUntilPost?: boolean, partial?: true, failsAfter?: number } = {}) {
   let runs = 0
   const prompts: string[] = []
   if (options.hideCommentsUntilPost) {
@@ -66,22 +66,22 @@ async function post(findings: ReviewFindingProposal[] = [], options: { args?: st
         delete github.state.refuseReads
         await github.save()
       }
-      return ok({
-        finalText: '',
-        proposals: [{
-          type: 'post_review',
-          prNumber: job.repo.prNumber!,
-          event: findings.length > 0 ? 'REQUEST_CHANGES' : 'APPROVE',
-          body: 'Checked the upload limit.',
-          comments: [],
-          worth: options.worth ?? 4,
-          value: options.worth === 0 ? 0 : 80,
-          visionFit: 'Aligned',
-          scopeFit: 'Focused',
-          findings,
-          ...(options.priorChecks ? { priorChecks: [...options.priorChecks] } : {}),
-        }],
-      })
+      if (options.failsAfter !== undefined && runs > options.failsAfter)
+        return err({ _tag: 'Permanent', message: 'The agent stopped.' })
+      const review = {
+        type: 'post_review' as const,
+        prNumber: job.repo.prNumber!,
+        event: findings.length > 0 ? 'REQUEST_CHANGES' as const : 'APPROVE' as const,
+        body: 'Checked the upload limit.',
+        comments: [],
+        worth: options.worth ?? 4 as const,
+        value: options.worth === 0 ? 0 : 80,
+        visionFit: 'Aligned' as const,
+        scopeFit: 'Focused' as const,
+        findings,
+        ...(options.priorChecks ? { priorChecks: [...options.priorChecks] } : {}),
+      }
+      return ok({ finalText: '', proposals: [options.partial ? markPartialReview(review, 'One finding could not be read.') : review] })
     },
     resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
   }
@@ -262,7 +262,7 @@ describe('review --pr --post', () => {
       const { findings } = markPartialReview({ event: 'COMMENT', findings: [] }, 'One finding could not be read: "The limit is still wrong".')
       const { code, comments: [posted] } = await post(findings!, { priorChecks: [{ id, answer: 'gone' }] })
       expect(posted!.body).toContain('🔴 **Fix 1 problem before you merge.**')
-      expect(posted!.body).toContain('Part of the answer was lost, so run the review again. One finding could not be read: "The limit is still wrong".')
+      expect(posted!.body).toContain('A part of this review is missing, so run it again. One finding could not be read: "The limit is still wrong".')
       expect(posted!.body).not.toMatch(/\bfixed\b/i)
       expect(readReviewResult(posted!.body)?.problems).toMatchObject([{ id, state: 'open' }])
       // A later review of only the new lines must not build on this one.
@@ -400,6 +400,50 @@ describe('review --pr --post', () => {
     it('stays out of the way without the option', async () => {
       expect((await post()).prompts.join('\n')).not.toContain('threadChecks')
     })
+  })
+
+  it('never clears a blocker with a partial review, and lets a complete one decide', async () => {
+    await post([BUG])
+    // The second partial review reads the blocker from the first partial one.
+    for (let run = 0; run < 2; run++) {
+      const { comments: [partial], ...result } = await post([], { partial: true })
+      expect(result.code).toBe(1)
+      expect(partial!.body).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(partial!.body).toContain('A part of this review is missing, so run it again.')
+      expect(readFinishedReview(partial!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes'), state: 'open' }] })
+    }
+    const { comments } = await post([], { priorChecks: [{ id: findingFingerprint(BUG), answer: 'gone' }] })
+    expect(comments).toHaveLength(1)
+    expect(comments[0]!.body).toContain('🟢 **Fixed. No problems left.**')
+  })
+
+  it('keeps an earlier blocker when the next review could not read the file with the problem', async () => {
+    github.state.comments = (await post([BUG])).comments
+    const grown = await github.commit({ 'src/upload.ts': '// filler\n'.repeat(60_000) }, 'feat: grow')
+    github.git(github.author, 'push', '-q', github.server, 'HEAD:feature')
+    await github.openPullRequest(grown)
+    // The second review reads the blocker from the first incomplete one.
+    for (let run = 0; run < 2; run++) {
+      const { code, comments } = await post([], { priorChecks: [{ id: findingFingerprint(BUG), answer: 'gone' }] })
+      expect(comments).toHaveLength(1)
+      expect(comments[0]!.body).toContain('Not read: `src/upload.ts`')
+      expect(comments[0]!.body).toContain('🔴 **Fix 1 problem before you merge.**')
+      expect(readFinishedReview(comments[0]!.body)).toMatchObject({ result: 'blocked', problems: [{ summary: expect.stringContaining('counts bytes') }] })
+      expect(code).toBe(1)
+    }
+  })
+
+  it('keeps an earlier blocker when the security review did not finish', async () => {
+    const args = ['--pr', '7', '--post', '--preset', 'strict']
+    const risky = await github.commit({ '.github/workflows/ci.yml': 'on: push\n' }, 'ci: add')
+    github.git(github.author, 'push', '-q', github.server, 'HEAD:feature')
+    await github.openPullRequest(risky)
+    github.state.comments = (await post([BUG], { args })).comments
+    const { code, runs, comments } = await post([], { args, failsAfter: 1 })
+    expect(runs).toBe(2)
+    expect(comments[0]!.body).toContain('🔴 **Fix 1 problem before you merge.**')
+    expect(comments[0]!.body).toContain('A part of this review is missing, so run it again. The security review did not finish.')
+    expect(code).toBe(1)
   })
 
   it('finds its comment under a long conversation', async () => {

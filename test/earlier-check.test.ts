@@ -124,7 +124,10 @@ describe('earlier problems after Claude Code\'s own review', () => {
   it('asks only about the earlier problems, with a smaller model', async () => {
     await review([limit])
     await fixOneOfTwo()
-    const { turns: [own, check] } = await review([])
+    const lines: string[] = []
+    const { turns: [own, check] } = await review([], { onProgress: line => lines.push(line) })
+    // The second turn is not the security check, so it must not say so.
+    expect(lines).toEqual([expect.stringMatching(/^Reviewing 2 changed files/), 'Checking the earlier problems. This can take up to 6 more minutes.'])
     expect(own!.model).toBeUndefined()
     expect(check!.model).toBe('claude-sonnet-5-5')
     expect(check!.prompt).toContain('priorFindings')

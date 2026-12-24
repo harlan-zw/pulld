@@ -1,8 +1,8 @@
-import type { ReportedChecks } from './render.ts'
+import type { CleanResult, ReportedChecks } from './render.ts'
 import { CHECKS_COVERAGE_SPOT, CHECKS_RUNNING, checksHeadline, describeFailedCheck } from './render.ts'
 import { formatResultMarker, readResultMarker } from './result.ts'
 
-const HEADLINE_SPOT = /<!-- pulld:checks:(found|left):(\d+) -->$/
+const HEADLINE_SPOT = /<!-- pulld:checks:(found|important|new|left):(\d+) -->$/
 
 /**
  * Writes the result of the checks into a comment that still waited for them. No reviewer runs again.
@@ -28,7 +28,7 @@ export function updateChecks(body: string, checks: ReportedChecks): string | und
   const first = lines.findIndex(line => HEADLINE_SPOT.test(line))
   if (first >= 0) {
     const [spot, kind, notes] = HEADLINE_SPOT.exec(lines[first]!)!
-    const result = { fixed: kind === 'left', notes: Number(notes) }
+    const result: CleanResult = { kind: kind as CleanResult['kind'], notes: Number(notes) }
     if (lines[first] !== `🟡 **${checksHeadline(result, 'running')}**${spot}`)
       return
     lines[first] = `${checks.state === 'passed' ? '🟢' : '🟡'} **${checksHeadline(result, checks.state)}**`

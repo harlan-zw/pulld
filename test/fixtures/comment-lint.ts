@@ -8,7 +8,7 @@ const BANNED = [
   [/\b(?:Oops|Uh oh|Sorry|please note)\b/i, 'filler'],
 ] as const
 
-const FIRST_LINE = /^(?:🟢 \*\*(?:No problems found|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No problems (?:found|left)(?:, but a check failed| so far\. Checks are still running)\.)\*\*|🔴 \*\*Fix \d+ problems? before you merge\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
+const FIRST_LINE = /^(?:🟢 \*\*(?:No (?:new )?problems found|No important problems found\. Claude left out smaller ones|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No (?:important |new )?problems (?:found|left)(?:, but a check failed| so far)\.(?: Claude left out smaller ones\.)?(?: Checks are still running\.)?)\*\*|🔴 \*\*Fix \d+ problems? before you merge\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
 
 /** What a reader sees before they open anything. Code, links and the label are not prose. */
 function visible(text: string): string {
@@ -44,7 +44,8 @@ export function lintReviewText(raw: string, kind: 'comment' | 'terminal'): strin
       faults.push(`over 20 words: "${sentence.replaceAll(/\s+/g, ' ').trim()}"`)
   }
   const problems = Number(/(?:Fix|check) (\d+) (?:possible )?problem/.exec(first)?.[1] ?? 0)
-  const limit = 60 + problems * 45
+  const earlier = text.match(/Not checked on this commit: /g)?.length ?? 0
+  const limit = 60 + problems * 45 + earlier * 20
   if (countWords(text) > limit)
     faults.push(`${countWords(text)} words, limit ${limit}`)
   if (first.startsWith('⚪') && !first.includes('Reviewing now') && !/will not block your merge|check fails until a review finishes/.test(text))

@@ -1,4 +1,4 @@
-import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame } from '../src/protocol.ts'
+import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -18,6 +18,7 @@ import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
 import { buildDaemonWsUrl } from '../src/daemon.ts'
 import { buildDriverSystemPrompt } from '../src/drivers/proposals.ts'
+import { markPartialReview } from '../src/partial-review.ts'
 import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
@@ -203,6 +204,7 @@ function makeJobSpec(overrides: Partial<JobSpec> = {}): JobSpec {
     limits: overrides.limits ?? { timeoutSec: 120 },
     ...(overrides.priority !== undefined ? { priority: overrides.priority } : {}),
     ...(overrides.metadata !== undefined ? { metadata: overrides.metadata } : {}),
+    ...(overrides.readsPartialReview ? { readsPartialReview: true } : {}),
   }
 }
 
@@ -1964,6 +1966,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     const assigned = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
     expect(assigned).toBeDefined()
+    // The relay publishes this review itself, and it reads the mark of a partial review.
+    expect(assigned!.job.readsPartialReview).toBe(true)
     expect(assigned!.job.metadata).toMatchObject({
       prContext: { prNumber: 55, baseRef: 'release/v2', baseSha: '1'.repeat(40) },
     })
@@ -2851,7 +2855,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           autoMergeGraphqlCalled = true
           return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_66' } } } }), { status: 200 })
         }
-        graphqlVariables = bodyObj.variables
+        // The rule files, not the review threads.
+        if (bodyObj.variables?.e7)
+          graphqlVariables = bodyObj.variables
         return new Response(JSON.stringify({
           data: {
             repository: {
@@ -6049,8 +6055,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const finding = { summary: 'Wrong fee', proof: 'Expected 600', severity: 'high', confidence: 95 }
     const review = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [finding] }
     const fence = (proposals: unknown[], header = 'json pulld-proposals') => `\`\`\`${header}\n${JSON.stringify({ proposals })}\n\`\`\``
-    const answer = (content: string) => executeFallbackJob({
-      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example' } }),
+    const answer = (content: string, job: Partial<JobSpec> = {}) => executeFallbackJob({
+      spec: makeJobSpec({ allowedOutputs: ['post_review', 'comment'], metadata: { prDiff: '+example' }, ...job }),
       config: { provider: 'openai', apiKey: 'fixture', model: 'test', baseUrl: 'https://provider.example.test' },
       fetch: async () => Response.json({ choices: [{ message: { content } }] }),
     })
@@ -6063,6 +6069,24 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       ['a small fault in a finding', `Done.\n${fence([{ ...review, findings: [{ ...finding, endLine: 3 }] }])}`],
     ])('reads the review with %s', async (_name, content) => {
       expect(await answer(content)).toMatchObject({ _tag: 'Ok', value: { proposals: [review] } })
+    })
+
+    it('shows the rest of a review that it cannot read in full, and never approves it', async () => {
+      const broken = { summary: 'Auth is bypassed', proof: 'Empty token passes.', severity: 'urgent', confidence: 95 }
+      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, '1 finding could not be read: "Auth is bypassed".')
+      const content = fence([{ ...review, event: 'APPROVE', findings: [finding, broken] }])
+      expect(await answer(content, { readsPartialReview: true })).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
+      // An older Action calls an open problem fixed when a review leaves it out.
+      expect(await answer(content)).toMatchObject({ _tag: 'Err' })
+    })
+
+    it('shows a text beside the review that has no place in it', async () => {
+      const comment = { type: 'comment', target: 'pr', number: 42, body: 'Do not merge. Auth is bypassed.' }
+      const marked = markPartialReview(review as Extract<SafeOutputProposal, { type: 'post_review' }>, 'The reviewer also wrote text that has no place in this review: comment: Do not merge. Auth is bypassed.')
+      // The first comment is broken, and the second job does not allow a comment.
+      const cases: [unknown, Partial<JobSpec>][] = [[{ type: 'comment', body: comment.body }, {}], [comment, { allowedOutputs: ['post_review'] }]]
+      for (const [proposal, job] of cases)
+        expect(await answer(fence([review, proposal]), { readsPartialReview: true, ...job })).toMatchObject({ _tag: 'Ok', value: { proposals: [marked] } })
     })
 
     it('keeps a comment that came with the review', async () => {
@@ -8289,7 +8313,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       }
       if (method === 'GET' && url.pathname.endsWith('/issues/173/comments')) {
         pr173ReviewGetCalls += 1
-        if (pr173ReviewGetCalls === 1) {
+        // The first read asks for earlier problems, before the job starts. The second one belongs to the publication.
+        if (pr173ReviewGetCalls === 2) {
           markFirstPublishEntered()
           await firstPublishGate
         }

@@ -41,9 +41,8 @@ function isNearby(problem: StoredProblem, finding: ReviewFindingProposal): boole
 
 /**
  * Finds the earlier problem that each new finding is. The words must be the same, and the place must fit.
- * One file can have the same fault twice, so the closest pair goes first. A match far away needs the reviewer:
- * it said where the problem is now, or that the old place is repaired. A reviewer that knows no such question only
- * moves a problem when its title is there once.
+ * One file can have the same fault twice, so the closest pair goes first. A match far away needs the reviewer to say
+ * where the problem is now. A reviewer that knows no such question only moves a problem when its title is there once.
  */
 function matchProblems(raised: readonly ReviewFindingProposal[], before: readonly StoredProblem[], checks: readonly PriorCheck[] | undefined): Map<ReviewFindingProposal, StoredProblem> {
   const matches = new Map<ReviewFindingProposal, StoredProblem>()
@@ -193,8 +192,8 @@ export function priorFindingContext(problem: StoredProblem) {
 export function withOpenProblems(review: Review, before: readonly StoredProblem[], options: { unread?: readonly string[] | undefined, dismissed?: ReadonlySet<string> } = {}): Review {
   if (!review.findings)
     return review
-  const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed })
-  return { ...review, findings: open }
+  const { open, raised } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed })
+  return { ...review, findings: open.map((finding, index) => index < raised ? finding : { ...finding, carried: true as const }) }
 }
 
 /** What the three answers mean. The same for our own problems and for those of others. */
@@ -211,3 +210,6 @@ export const PRIOR_CHECK_INSTRUCTION = [
   // This exact text was tried on 47 problems with known answers. Try it again after a change.
   ...CHECK_RULES.map(rule => rule.startsWith('"still there"') ? `${rule} Report it in findings too, with the same summary.` : rule),
 ].join('\n')
+
+/** Goes to the end of the prompt when the context holds `priorFindings`. */
+export const EARLIER_PROBLEMS_PROMPT = `Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.\n${PRIOR_CHECK_INSTRUCTION}`

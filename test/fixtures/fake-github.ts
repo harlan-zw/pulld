@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { vi } from 'vitest'
+import { findProgram } from '../../src/sandbox.ts'
 
 export interface FakeComment {
   id: string
@@ -27,6 +28,8 @@ export interface FakeGitHubState {
   writeDelayMs?: number
   /** How many writes to refuse. Absent means all of them. */
   refusals?: number
+  /** When true, `gh` has no login for the server. */
+  signedOut?: boolean
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -36,12 +39,18 @@ export interface FakeGitHubState {
 }
 
 // Answers from state.json, like GitHub CLI does from the GitHub API.
+const GIT_PROGRAM = findProgram('git', process.env.PATH) ?? 'git'
 const GH_PROGRAM = `#!${process.execPath}
 const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const args = process.argv.slice(2)
 const state = JSON.parse(readFileSync(join(__dirname, 'state.json'), 'utf8'))
 appendFileSync(join(__dirname, 'calls.log'), args.join(' ') + '\\n')
+appendFileSync(join(__dirname, 'tokens.log'), (process.env.GH_ENTERPRISE_TOKEN || process.env.GITHUB_ENTERPRISE_TOKEN || 'none') + '\\n')
+if (state.signedOut) {
+  process.stderr.write('To get started with GitHub CLI, please run:  gh auth login\\n')
+  process.exit(4)
+}
 const pick = (object, names) => Object.fromEntries(names.map(name => [name, object[name]]))
 function graphql({ query, variables }) {
   if (query.startsWith('mutation')) {
@@ -142,7 +151,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const author = join(root, 'author')
   const checkout = join(root, 'checkout')
   const bin = join(root, 'bin')
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+  const git = (cwd: string, ...args: string[]) => execFileSync(GIT_PROGRAM, args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
 
   await mkdir(bin)
   await writeFile(join(root, 'gitconfig'), [
@@ -182,8 +191,8 @@ export async function fakeGitHub(base: Files, change: Files) {
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
   /** Commits many paths that share one content. They go straight into the index, so no file is written. */
   const commitTree = async (content: string, paths: string[]) => {
-    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: author, input: content, encoding: 'utf8' }).trim()
-    execFileSync('git', ['update-index', '--index-info'], { cwd: author, input: paths.map(path => `100644 ${blob}\t${path}\n`).join('') })
+    const blob = execFileSync(GIT_PROGRAM, ['hash-object', '-w', '--stdin'], { cwd: author, input: content, encoding: 'utf8' }).trim()
+    execFileSync(GIT_PROGRAM, ['update-index', '--index-info'], { cwd: author, input: paths.map(path => `100644 ${blob}\t${path}\n`).join('') })
     git(author, 'commit', '-qm', 'chore: add many files')
     const sha = git(author, 'rev-parse', 'HEAD')
     git(author, 'push', '-qf', server, 'HEAD')
@@ -249,6 +258,8 @@ export async function fakeGitHub(base: Files, change: Files) {
     /** The comments on the pull request, as GitHub holds them now. */
     comments: async () => (JSON.parse(await readFile(join(bin, 'state.json'), 'utf8')) as FakeGitHubState).comments,
     env: { HOME: root, XDG_CONFIG_HOME: root } satisfies NodeJS.ProcessEnv,
+    /** The enterprise token that each `gh` call had, or `none`. */
+    tokens: async () => (await readFile(join(bin, 'tokens.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean),
     calls: async () => (await readFile(join(bin, 'calls.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean),
     remove: async () => {
       vi.unstubAllEnvs()

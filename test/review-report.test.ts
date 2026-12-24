@@ -1,6 +1,6 @@
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
-import { reviewOutcome } from '../src/core/render.ts'
+import { renderReview, reviewHeadline, reviewOutcome } from '../src/core/render.ts'
 import { buildReviewReport } from '../src/core/report.ts'
 import { settleProblems } from '../src/core/settle.ts'
 import { findingFingerprint } from '../src/review-format.ts'
@@ -30,10 +30,11 @@ describe('the report of a finished review', () => {
       { ...problem, id: '3', summary: 'No test', severity: 'medium', confidence: 80 },
       { ...problem, id: '4', summary: 'A typo', severity: 'low' },
       { ...problem, id: '5', summary: 'A guess', severity: 'medium', confidence: 20 },
+      { ...problem, id: '6', summary: 'Anyone can delete all data', severity: 'critical', confidence: 55 },
     ] })
     expect(report.problems.map(finding => finding.summary)).toEqual([problem.summary])
-    expect(report.possible.map(finding => finding.summary)).toEqual(['It may loop'])
-    expect(report.notes.map(finding => finding.summary)).toEqual(['No test'])
+    expect(report.possible.map(finding => finding.summary)).toEqual(['It may loop', 'Anyone can delete all data'])
+    expect(report.notes.map(finding => finding.summary)).toEqual(['No test', 'A typo', 'A guess'])
     expect(report.problems[0]!.quote).toBe('log(token)')
   })
 
@@ -42,6 +43,37 @@ describe('the report of a finished review', () => {
     const remark = { ...problem, id: '2', severity: 'medium' as const, confidence: 60 }
     expect(buildReviewReport({ ...base, open: [older, remark], ownReview: true })).toMatchObject({ possible: [{ id: '1' }], notes: [{ id: '2' }] })
     expect(buildReviewReport({ ...base, open: [older, remark] })).toMatchObject({ possible: [], notes: [{ id: '1' }, { id: '2' }] })
+  })
+
+  it.each([
+    'The new query is open to SQL injection in a.ts line 3. Fix it before you merge.',
+    'I could not open a.ts, so I did not review it.',
+    'Two problems need a fix before merge.',
+    'No problems found, but I could not read src/big.ts.',
+  ])('never says "No problems found." over words that say otherwise: %s', (body) => {
+    const report = buildReviewReport({ ...base, diffText: '', review: { ...review, body } })
+    const text = renderReview(report, '')
+    expect(report.change).toBeUndefined()
+    expect(reviewOutcome(report)).toBe('look')
+    expect(text).toContain('🟡 **Please read what the reviewer wrote. It listed no problem.**')
+    expect(text).toContain(`**The reviewer wrote:** ${body}`)
+  })
+
+  it('keeps such words beside a problem too, and drops a result that the first line says already', () => {
+    const open = [{ ...problem, id: '1' }]
+    expect(buildReviewReport({ ...base, open, review: { ...review, body: 'I could not open a.ts.' } }).words).toBe('I could not open a.ts.')
+    expect(buildReviewReport({ ...base, open, review: { ...review, body: 'Two problems need a fix before merge.' } }).words).toBeUndefined()
+  })
+
+  it.each([
+    ['a program beside code', ['a.ts', 'tool.exe'], 'look', 'Please check `tool.exe` yourself. No problems found in the rest.'],
+    ['a picture beside code', ['a.ts', 'logo.png'], 'clear', 'No problems found.'],
+    ['nothing but a picture', ['logo.png'], 'look', 'Please check `logo.png` yourself. There was no text to read.'],
+    ['nothing but two programs', ['a.bin', 'b.bin'], 'look', 'Please check 2 files yourself. There was no text to read.'],
+  ])('asks a person to look at %s', (_, paths, outcome, headline) => {
+    const text = paths.map(path => `diff --git a/${path} b/${path}\n${path.endsWith('.ts') ? `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-a\n+b` : `Binary files a/${path} and b/${path} differ`}\n`).join('')
+    const report = buildReviewReport({ ...base, files: paths.length, diffText: text })
+    expect([reviewOutcome(report), reviewHeadline(report)]).toEqual([outcome, headline])
   })
 
   it('names the file that no reviewer can read as text', () => {

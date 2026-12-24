@@ -1,0 +1,10 @@
+Please read what the reviewer wrote.
+
+Claude finished, but we could not confirm the result. This was Claude Code
+2.1.400.
+To update Pulldemon, run:
+  npm install -g pulldemon@latest
+
+The reviewer wrote: I read every file and found nothing else.
+
+The reviewer got the changed file since main. Tests not run.

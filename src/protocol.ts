@@ -164,6 +164,11 @@ export interface JobSpec {
   priority?: number
   idempotencyKey?: string
   metadata?: JsonObject
+  /**
+   * Set by a publisher that reads the mark of a partial review. An older one calls an open problem fixed when a review
+   * leaves it out, so without this nobody sends one. It is not in `metadata`, because a person can set that for an older Action.
+   */
+  readsPartialReview?: true
 }
 
 export interface ReviewCommentItem {
@@ -195,6 +200,8 @@ export interface ThreadCheck {
 export interface ReviewFindingProposal {
   /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
   id?: string
+  /** An earlier problem that is still open, and that this review did not raise. Only our own code sets it. */
+  carried?: true
   summary: string
   proof: string
   fix?: string
@@ -1643,6 +1650,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.priority !== undefined ? { priority: raw.priority } : {}),
     ...(raw.idempotencyKey !== undefined ? { idempotencyKey: raw.idempotencyKey } : {}),
     ...(raw.metadata !== undefined ? { metadata: raw.metadata as JsonObject } : {}),
+    ...(raw.readsPartialReview === true ? { readsPartialReview: true } : {}),
   })
 }
 

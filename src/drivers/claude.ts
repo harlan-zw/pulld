@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process'
-import type { DaemonDriverStatus } from '../protocol.ts'
+import type { DaemonDriverStatus, ReviewFindingProposal } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
@@ -8,9 +8,10 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { claudeEnvironment, claudeLoginPath } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
+import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODE_REVIEW_COMMAND, readCodeReview } from './claude-code-review.ts'
+import { CODE_REVIEW_COMMAND, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
 import { hideHomeFolder, isContentPolicyRefusal, isMinuteLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -26,6 +27,8 @@ export interface ClaudeDriverOptions {
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const MAX_SHOWN_ANSWER_CHARS = 8000
+/** How long Claude gets to print what its reviewer found, after we ask it to stop. It needs well under a second. */
+const STOP_ANSWER_MS = 5000
 
 /** Text of the agent for a person. Keys go first, because a cut can leave a part of one that no pattern knows. */
 const toShownText = (text: string): string => redactSecrets(text).trim().slice(0, MAX_SHOWN_ANSWER_CHARS)
@@ -147,6 +150,17 @@ function buildSettingsJson(loginFile: string, guardCommand: string | undefined):
   })
 }
 
+/**
+ * Hands Claude the token that the person set, and a settings folder of its own.
+ * With that folder it never looks in the Keychain or in the home folder.
+ */
+export function macTokenEnv(source: NodeJS.ProcessEnv, sandbox: Pick<DriverRunContext['sandbox'], 'agentConfigDir' | 'sessionDir'>): Record<string, string> {
+  return {
+    CLAUDE_CODE_OAUTH_TOKEN: source.CLAUDE_CODE_OAUTH_TOKEN?.trim() ?? '',
+    CLAUDE_CONFIG_DIR: join(sandbox.sessionDir ?? sandbox.agentConfigDir, 'claude'),
+  }
+}
+
 function resolveMcpConfigArg(ctx: DriverRunContext): string {
   if (ctx.trustTier !== 'trusted')
     return '{"mcpServers":{}}'
@@ -216,6 +230,13 @@ function classifyClaudeFailure(diagnostic: string, usage?: Usage, limit?: { retr
   return err({ _tag: 'Permanent', message: diagnostic.trim() || 'Claude failed to complete the turn.', ...withUsage })
 }
 
+/**
+ * macOS cannot end a program together with the one that started it. After a crash of Pulldemon, Claude
+ * would go on, on the person's plan. Pulldemon holds the other end of descriptor 3. When that closes,
+ * this ends Claude and everything that it started. `exec` keeps one process for Claude and its group.
+ */
+const END_WITH_PULLDEMON = '(read -r _ <&3; kill -s KILL -- "-$$") </dev/null >/dev/null 2>&1 & exec 3<&-; exec "$@"'
+
 function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals, fallbackToChild = true): void {
   if (!child.pid) {
     if (fallbackToChild && typeof child.kill === 'function')
@@ -270,7 +291,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       '--strict-mcp-config',
       '--mcp-config',
       resolveMcpConfigArg(ctx),
-      ownReview ? '--forward-subagent-text' : '--disable-slash-commands',
+      ...(ownReview ? ['--forward-subagent-text', '--include-hook-events', '--input-format', 'stream-json'] : ['--disable-slash-commands']),
       '--setting-sources',
       '',
       '--tools',
@@ -306,10 +327,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       // Keep the prompt as plain text. Versions before 2.1.299 know only the second name.
       CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
       CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+      ...(ctx.sandbox.macLogin === 'token' ? macTokenEnv(baseEnv, ctx.sandbox) : {}),
     })
 
     const guardScriptPath = ctx.sandbox.guardScriptPath?.trim()
-    if (ctx.sandbox.loginFile && !guardScriptPath)
+    if ((ctx.sandbox.loginFile || ctx.sandbox.macLogin) && !guardScriptPath)
       return err({ _tag: 'Configuration', message: 'Claude was not started, because no path guard protects your login.' })
     const guard = guardScriptPath ? await findGuardCommand(guardScriptPath, ctx, env, checkGuard) : undefined
     if (guard?._tag === 'Err')
@@ -330,9 +352,15 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     let limitConfirmed = false
     let isError = false
     const assistantTextParts: string[] = []
-    const reviewerTexts: string[] = []
+    const transcript = createReviewTranscript()
+    let resultKind: unknown
+    /** An error that Claude Code names in the main turn only, after its reviewer ended. */
+    let mainError: string | undefined
+    let version: string | undefined
     const textDeltas: string[] = []
     const errorLines: string[] = []
+
+    let onResult: (() => void) | undefined
 
     const handleNdjsonLine = (rawLine: string): void => {
       const trimmed = rawLine.trim()
@@ -352,6 +380,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       if (typeof parsed.session_id === 'string' && parsed.session_id.trim().length > 0)
         sessionId = parsed.session_id.trim()
 
+      // The only sign of work during its own review: the path guard runs before each look at the code.
+      if (ownReview && parsed.subtype === 'hook_started' && parsed.hook_event === 'PreToolUse' && typeof parsed.hook_name === 'string') {
+        ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: truncateSummary(parsed.hook_name.replace('PreToolUse:', '')) })
+        return
+      }
+
       if (parsed.type === 'rate_limit_event') {
         // This event proves nothing, because Claude goes on with paid extra usage. It only knows the reset time.
         const info = parsed.rate_limit_info
@@ -359,6 +393,13 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         limitReset = limitRejected && isPlainObject(info) ? parseLimitReset(info.resetsAt) : undefined
         return
       }
+
+      if (typeof parsed.claude_code_version === 'string')
+        version = parsed.claude_code_version
+
+      const isAboutReview = ownReview && Boolean(parsed.parent_tool_use_id)
+      if (isAboutReview)
+        transcript.take(parsed)
 
       if (parsed.type === 'assistant' && isPlainObject(parsed.message) && Array.isArray(parsed.message.content)) {
         // Claude sends quota notices as synthetic assistant text before the final result.
@@ -375,7 +416,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'thought', summary: truncateSummary(block.thinking) })
           }
-          else if (block.type === 'tool_use' && typeof block.name === 'string' && block.name.trim().length > 0) {
+          else if (block.type === 'tool_use' && !isAboutReview && typeof block.name === 'string' && block.name.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
           else if (block.type === 'text' && typeof block.text === 'string') {
@@ -384,10 +425,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
               ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
         }
-        // Claude Code writes its own notices under this model name, also in place of the reviewer.
-        const fromReviewer = ownReview && Boolean(parsed.parent_tool_use_id) && parsed.message.model !== '<synthetic>'
-        if (message.length)
-          (fromReviewer ? reviewerTexts : assistantTextParts).push(message.join(''))
+        if (ownReview && !isAboutReview && parsed.error)
+          mainError = message.join('').trim() || undefined
+        if (message.length && !isAboutReview)
+          assistantTextParts.push(message.join(''))
         return
       }
 
@@ -405,6 +446,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       }
 
       if (parsed.type === 'result') {
+        onResult?.()
+        resultKind = parsed.subtype
         const parsedUsage = parseClaudeUsage(parsed)
         if (parsedUsage)
           usage = parsedUsage
@@ -438,12 +481,10 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     const outcome = await new Promise<StreamOutcome>((resolveOutcome) => {
       let child: ChildProcess
       try {
-        child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
-          env: wrapped.env,
-          detached: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        })
+        const options = { cwd: ctx.sandbox.workspaceDir, env: wrapped.env, detached: true }
+        child = ctx.sandbox.macLogin
+          ? spawnProcess('/bin/sh', ['-c', END_WITH_PULLDEMON, 'sh', wrapped.command, ...wrapped.args], { ...options, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] })
+          : spawnProcess(wrapped.command, wrapped.args, { ...options, stdio: ['pipe', 'pipe', 'pipe'] })
       }
       catch {
         resolveOutcome({ _tag: 'Unavailable', message: `Cannot start Claude binary "${wrapped.command}".` })
@@ -452,6 +493,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
       if (typeof child.pid === 'number')
         ctx.onProcess?.(child.pid)
+      const lifeline = child.stdio?.[3]
+      lifeline?.on('error', () => {
+        // The helper of `END_WITH_PULLDEMON` can end first, together with Claude.
+      })
+      // Lets that helper go. Without this, the output never closes.
+      child.once('exit', () => lifeline?.destroy())
 
       const decoder = new TextDecoder('utf-8')
       let lineBuffer = ''
@@ -472,10 +519,11 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         resolveOutcome(result)
       }
 
-      const stop = (reason: 'cancelled' | 'timeout'): void => {
-        if (stopped || settled)
-          return
-        stopped = reason
+      const writeLine = (line: object): void => {
+        child.stdin?.write(`${JSON.stringify(line)}\n`)
+      }
+
+      const kill = (reason: 'cancelled' | 'timeout'): void => {
         killProcessGroup(child, 'SIGTERM')
         killTimer = setTimeout(killProcessGroup, 100, child, 'SIGKILL')
         killTimer.unref()
@@ -486,6 +534,23 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         finishTimer.unref()
       }
 
+      const stop = (reason: 'cancelled' | 'timeout'): void => {
+        // A person who stops the review does not wait for the answer that we asked Claude for.
+        if (settled || stopped === 'cancelled' || (stopped && reason !== 'cancelled'))
+          return
+        clearTimeout(killTimer)
+        clearTimeout(finishTimer)
+        stopped = reason
+        // Claude keeps the messages of its own reviewer until the end. When asked to stop, it prints them all.
+        if (ownReview && reason === 'timeout') {
+          writeLine({ type: 'control_request', request_id: 'time-ran-out', request: { subtype: 'interrupt' } })
+          killTimer = setTimeout(kill, STOP_ANSWER_MS, reason)
+          killTimer.unref()
+          return
+        }
+        kill(reason)
+      }
+
       const onAbort = (): void => stop('cancelled')
       const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
       const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
@@ -493,7 +558,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       ctx.signal.addEventListener('abort', onAbort, { once: true })
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
-        if (stopped)
+        if (stopped && !(ownReview && stopped === 'timeout'))
           return
         const decoded = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
         lineBuffer += decoded
@@ -536,19 +601,63 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         }
       })
 
-      if (ctx.signal.aborted)
+      if (ctx.signal.aborted) {
         stop('cancelled')
-      else
+      }
+      else if (ownReview) {
+        // Input stays open, so that we can ask Claude to stop. It exits when we close it.
+        onResult = () => child.stdin?.end()
+        writeLine({ type: 'user', message: { role: 'user', content: prompt } })
+      }
+      else {
         child.stdin?.end(prompt)
+      }
     })
+
+    const report = (findings: ReviewFindingProposal[], partialReason?: string, words = ''): Result<DriverTurnResult, TaskFailure> => {
+      const review = { type: 'post_review' as const, prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT' as const, body: toShownText(words), findings, comments: [] }
+      return ok({
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        finalText: '',
+        proposals: [partialReason ? markPartialReview(review, partialReason) : review],
+        ...(usage !== undefined ? { usage } : {}),
+      })
+    }
 
     if (outcome._tag === 'Unavailable')
       return err({ _tag: 'Configuration', message: outcome.message })
     if (outcome._tag === 'Stopped') {
-      return outcome.reason === 'timeout'
-        ? err({ _tag: 'Transient', message: 'Claude turn timed out.' })
-        : err({ _tag: 'Permanent', message: 'Claude turn was cancelled.' })
+      if (outcome.reason === 'cancelled')
+        return err({ _tag: 'Permanent', message: 'Claude turn was cancelled.' })
+      const { findings } = readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, false)
+      if (findings.length > 0)
+        return report(findings, describeEarlyEnd('Time ran out', transcript.firstList !== undefined))
+      const notes = toShownText(transcript.texts.at(-1) ?? '')
+      return err({ _tag: 'Transient', outOfTime: true, message: `Claude turn timed out.${notes && !notes.includes('```') ? ` Its notes so far:\n\n${notes}` : ''}`, ...(usage ? { usage } : {}) })
     }
+
+    const isNormalEnd = outcome.exitCode === 0 && !isError && resultKind === 'success'
+    const { lastReply, firstList, hasReadPatch } = transcript
+    const notice = transcript.notice ?? mainError ?? readMainError(resultText ?? '', transcript)
+    if (ownReview) {
+      const finished = isNormalEnd && notice === undefined ? readFinishedReview(resultText ?? '', transcript, ctx.sandbox.workspaceDir) : undefined
+      if (finished)
+        return report(finished.findings, undefined, finished.words)
+      const { findings, words } = readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, isNormalEnd)
+      if (isNormalEnd && notice === undefined && isOnlyUnconfirmed(resultText ?? '', transcript, ctx.sandbox.workspaceDir))
+        return report(findings, `${UNCONFIRMED}${version ? ` This was Claude Code ${version}.` : ''}`, words || (findings.length === 0 ? resultText : ''))
+      if (findings.length > 0) {
+        const failure = notice === undefined ? undefined : classifyClaudeFailure(notice)
+        const cause = nameEarlyEnd(notice, failure?._tag === 'Err' ? failure.error._tag : undefined)
+        const isUnknownEnd = isNormalEnd && notice === undefined && firstList === undefined && lastReply !== undefined
+        return report(findings, isUnknownEnd
+          ? `${hasReadPatch ? 'Claude ended its review in a way that Pulldemon does not know' : 'Claude did not read the change itself'}, so some of these problems may be wrong and others may be missing.`
+          : describeEarlyEnd(cause, firstList !== undefined), words)
+      }
+    }
+
+    if (ownReview && /unknown option/i.test(outcome.stderr))
+      return err({ _tag: 'Configuration', message: 'Your Claude Code is too old for this review. Run "claude update", then try again.' })
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
@@ -556,26 +665,22 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     }
 
     if (ownReview) {
-      const printed = resultText ?? ''
-      const answer = readCodeReview(printed, reviewerTexts, ctx.sandbox.workspaceDir)
-      if (answer._tag === 'Unreadable') {
-        // The command runs apart from the main turn, so a limit or an ended login arrives here as plain text.
-        // Only Claude Code itself can have written it when its reviewer wrote nothing.
-        if (reviewerTexts.length === 0) {
-          const limit = limitRejected && isLimitNotice(printed) ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined
-          const failure = classifyClaudeFailure(printed, usage, limit)
-          if (failure._tag === 'Err' && failure.error._tag !== 'Permanent')
-            return failure
-        }
-        const text = toShownText(printed || reviewerTexts.at(-1) || 'No answer.')
-        return err({ _tag: 'Permanent', message: `Claude Code finished, but Pulldemon could not read its list of problems. Its answer:\n\n${text}`, ...(usage ? { usage } : {}) })
+      // The command runs apart from the main turn, so a limit or an ended login arrives here as plain text.
+      // Only Claude Code itself can have written it when it gave a notice, or when its reviewer wrote nothing.
+      const said = notice ?? resultText ?? ''
+      if (notice !== undefined || transcript.texts.length === 0) {
+        const limit = limitRejected && isLimitNotice(said) ? { ...(limitReset ? { retryAt: limitReset } : {}) } : undefined
+        const failure = classifyClaudeFailure(said, usage, limit)
+        if (failure._tag === 'Err' && failure.error._tag !== 'Permanent')
+          return failure
       }
-      return ok({
-        ...(sessionId !== undefined ? { sessionId } : {}),
-        finalText: '',
-        proposals: [{ type: 'post_review', prNumber: ctx.job.repo.prNumber ?? 0, event: 'COMMENT', body: '', findings: answer.findings, comments: [] }],
-        ...(usage !== undefined ? { usage } : {}),
-      })
+      const cause = firstList !== undefined
+        ? `Claude Code found no ${leftOutSmaller(firstList) ? 'important ' : ''}problem at first, but its second look at the change did not finish.`
+        : notice !== undefined || lastReply === undefined
+          ? 'Claude Code stopped before it finished the review.'
+          : hasReadPatch ? 'Claude Code ended its review in a way that Pulldemon does not know, so this is not a finished review.' : 'Claude Code did not read the change, so this is not a review. Run it again.'
+      const shown = toShownText(notice ?? (firstList === undefined ? said || transcript.texts.at(-1) : readUnfinishedReview(transcript, ctx.sandbox.workspaceDir, isNormalEnd).words) ?? '')
+      return err({ _tag: 'Permanent', message: `${cause}${shown && ` It said:\n\n${shown}`}`, ...(usage ? { usage } : {}) })
     }
 
     return finishAssistantTurn(ctx, {

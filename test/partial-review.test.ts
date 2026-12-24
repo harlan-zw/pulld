@@ -89,7 +89,7 @@ describe('an answer that we cannot read in full', () => {
   const words = (length: number) => 'word '.repeat(length / 5).trim()
   it.each<[string, Record<string, unknown>, string]>([
     ['a second path', { file: 'src/db.ts' }, 'file: src/db.ts'],
-    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, 'also: src/db.ts:9 has an SQL injection too.'],
+    ['an unknown text', { also: 'src/db.ts:9 has an SQL injection too.' }, 'also: src/db.ts:9 has an SQL injection too'],
     ['a second spelling of a known field', { Severity: 'critical' }, 'Severity: critical'],
     ['a blocking mark', { blocking: true }, 'blocking: true'],
     ['a verdict in an object', { extra: { event: 'REQUEST_CHANGES' } }, 'extra: {"event":"REQUEST_CHANGES"}'],
@@ -136,15 +136,67 @@ describe('an answer that we cannot read in full', () => {
   it('starts with the unknown field that can block', async () => {
     const many = Array.from({ length: 20 }, (_, i) => ({ ...finding, summary: `Problem ${i}`, category: 'bug' }))
     const { reason } = await readLocal({ findings: [...many, { ...other, mustFix: true }] })
-    expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\. In "Problem 0"/)
-    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\. 11 more findings have a field that could not be read\.$/)
+    expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\.\nIn "Problem 0"/)
+    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\.\n11 more findings have a field that could not be read\.$/)
   })
 
   // The protocol allows 100 findings, and the notice is one of them.
   it('shows the most severe findings when there are more than 100', async () => {
     const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
     expect(await readLocal({ findings: [{ ...finding, summary: 'Small one', severity: 'low' }, ...many, { ...other, severity: 'urgent' }, finding] }))
-      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed". 2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
+      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed".\n2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
+  })
+
+  // The text can hold a warning that the review does not.
+  const beside = (proposal: Record<string, unknown>, findings: unknown[] = [finding]) => `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, findings }, proposal] })}\n\`\`\``
+  it.each<[string, Record<string, unknown>, string]>([
+    ['a comment without a number', { type: 'comment', body: 'Do not merge. Auth is bypassed.' }, 'comment: Do not merge. Auth is bypassed'],
+    ['an issue without a title', { type: 'create_issue', body: 'Auth is bypassed' }, 'create_issue: Auth is bypassed'],
+    ['a comment that this job does not allow', { type: 'comment', target: 'pr', number: 1, body: 'Do not merge.' }, 'comment: Do not merge'],
+  ])('shows the text of %s beside a clean review', async (_name, proposal, text) => {
+    const result = await read(beside(proposal), true)
+    expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({ review: { ...whole, event: 'COMMENT' }, reason: `The reviewer also wrote text that has no place in this review: ${text}.` })
+  })
+
+  // None of these can hold a problem, so they do not cost the person a complete review.
+  it.each([
+    { type: 'set_labels', add: 'bug' },
+    { type: 'enable_auto_merge' },
+    { type: 'report_harness_issue', category: 'network' },
+    { type: 'propose_patch', title: 'Fix it' },
+  ])('keeps a complete review beside a broken $type', async (proposal) => {
+    const result = await read(beside(proposal), true)
+    expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({ review: whole })
+  })
+
+  it('stays inside the limit of 100 findings when a text beside the review is lost too', async () => {
+    const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
+    const result = await read(beside({ type: 'comment', body: 'Do not merge' }, [{ ...finding, summary: 'Small one', severity: 'low' }, ...many]), true)
+    const review = result._tag === 'Ok' ? result.value.review : undefined
+    expect(review?.findings).toHaveLength(100)
+    expect(review && takePartialMark(review)).toMatchObject({ review: { findings: many }, reason: '1 finding is not shown, because the limit is 99: "Small one".\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' })
+  })
+
+  it('keeps a request for changes when the agent copies our notice', async () => {
+    const copied = { ...markPartialReview(whole, reason).findings!.at(-1)!, summary: 'Part of this review could not be read' }
+    const result = await read(block({ event: 'REQUEST_CHANGES', findings: [finding, copied] }), true)
+    expect(result._tag === 'Ok' && takePartialMark(result.value.review)).toEqual({
+      review: { ...veto, findings: [finding, { ...copied, summary: 'From the reviewer: Part of this review could not be read' }] },
+    })
+  })
+
+  it('gives every part its own line, and stays inside the limit of a finding', async () => {
+    const long = (i: number) => ({ ...other, summary: `Problem ${i} ${words(100)}`, note: `${words(150)}\n${i}` })
+    const broken = Array.from({ length: 3 }, () => ({ type: 'comment', body: words(400) }))
+    const answer = `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, value: '74/100', findings: Array.from({ length: 12 }, (_, i) => long(i)) }, ...broken] })}\n\`\`\``
+    const result = await read(answer, true)
+    const text = (result._tag === 'Ok' && takePartialMark(result.value.review).reason) || ''
+    expect(text.length).toBeLessThanOrEqual(2_000)
+    const lines = text.split('\n')
+    expect(lines[0]).toBe('A part of the review could not be read: value: 74/100.')
+    expect(lines[1]).toMatch(/^In "Problem 0 /)
+    expect(lines.at(-1)).toMatch(/^The reviewer also wrote text that has no place in this review: comment: word .* and 1 more\.$/)
+    expect(text).not.toMatch(/\.\./)
   })
 
   it('keeps a request for changes', async () => {
@@ -206,7 +258,7 @@ describe('a local review that is partial', () => {
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
     const output: string[] = []
-    const exitCode = await runCli(['review', '--unsafe-no-sandbox', ...args], { cwd, env: { HOME: cwd }, drivers: [driver], stdout: text => output.push(text), stderr: text => output.push(text) })
+    const exitCode = await runCli(['review', '--unsafe-no-sandbox', ...args], { cwd, env: { HOME: cwd }, drivers: [driver], stdout: text => output.push(text), stderr: () => {} })
     return { exitCode, output: output.join(''), left: left.length }
   }
 
@@ -216,7 +268,7 @@ describe('a local review that is partial', () => {
     expect(complete.output).not.toContain('run the review again')
     const partial = await review([markPartialReview(whole, reason)])
     expect(partial.exitCode).toBe(1)
-    expect(partial.output).toMatch(/^Please run the review again\. Part of its answer was lost\.\n\nOne finding could not be read: "Auth is bypassed"\.[\s\S]*Fee is charged twice/m)
+    expect(partial.output).toMatch(/^Please run the review again\. A part of it is missing\.\n\nOne finding could not be read: "Auth is bypassed"\.[\s\S]*Fee is charged twice/m)
     // The reviewer read the change. Only its answer has a gap.
     expect(partial.output).not.toMatch(/No problems found|read the rest yourself|Part of this review could not be read/)
   })
@@ -224,12 +276,12 @@ describe('a local review that is partial', () => {
   it('shows a finished review with a guessed score', async () => {
     const { exitCode, output } = await review([`\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, value: '74/100' }] })}\n\`\`\``])
     expect(exitCode).toBe(1)
-    expect(output).toMatch(/Part of its answer was lost\.\n\nA part of the review could not be read: value: 74\/100\.[\s\S]*Fee is charged twice/)
+    expect(output).toMatch(/A part of it is missing\.\n\nA part of the review could not be read: value: 74\/100\.[\s\S]*Fee is charged twice/)
   })
 
   it.each<[string, Review, RegExp]>([
-    ['another finding blocks', { ...whole, findings: [{ ...finding, severity: 'high', confidence: 95 }] }, / Fix 1 problem before you push\. .*Part of the answer was lost, so run the review again\. One finding could not be read/],
-    ['the reviewer asks for changes', veto, / Please run the review again\. .*One finding could not be read.*The reviewer asked for changes and named no problem\./],
+    ['another finding blocks', { ...whole, findings: [{ ...finding, severity: 'high', confidence: 95 }] }, /^Fix 1 problem before you push\. .*A part of this review is missing, so run it again\. One finding could not be read/],
+    ['the reviewer asks for changes', veto, /^Please run the review again\. .*One finding could not be read.*The reviewer asked for changes and named no problem\./],
   ])('keeps the reason when %s', async (_name, blocked, text) => {
     const { exitCode, output } = await review([markPartialReview(blocked, reason)])
     expect(exitCode).toBe(1)
@@ -261,7 +313,7 @@ describe('a local review that is partial', () => {
     const { output } = await review([markPartialReview({ ...whole, findings: [] }, reason)], ['--json'])
     const result = JSON.parse(output) as { verdict: string, findings: unknown[], partial: { reason: string }, renderedMarkdown: string }
     expect(result).toMatchObject({ verdict: 'review', findings: [], partial: { reason }, riskFlag: { label: 'partial review' } })
-    expect(result.renderedMarkdown).toContain(`🟡 **Please run the review again. Part of its answer was lost.**\n\n${reason}\n`)
+    expect(result.renderedMarkdown).toContain(`🟡 **Please run the review again. A part of it is missing.**\n\n${reason}\n`)
     expect(result.renderedMarkdown).not.toContain('pulld:reviewed-sha')
   })
 })

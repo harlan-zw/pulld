@@ -64,6 +64,8 @@ describe('local-first pulld review helpers', () => {
       repository: 'acme/app',
       hostname: 'github.com',
     })
+    for (const user of ['github.com', 'github.com:80', ':secret'])
+      expect(parseReviewTarget(`https://${user}@git.example.org/acme/app/pull/77`)).toMatchObject({ _tag: 'GitRef' })
     expect(parseReviewTarget('origin/main..HEAD')).toEqual({ _tag: 'GitRef', ref: 'origin/main..HEAD' })
   })
 
@@ -337,7 +339,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(sandboxedRefusal._tag).toBe('Err')
     if (sandboxedRefusal._tag === 'Err')
-      expect(sandboxedRefusal.error.message).toContain('--unsafe-no-sandbox')
+      expect(sandboxedRefusal.error.message).toMatch(/^Can't review yet\. (?!.*unsafe)/s)
     expect(driverInvokedWithoutSandbox).toBe(false)
 
     // 1. Driver emits prose only with no structured post_review -> fail closed (Err).
@@ -1318,7 +1320,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(secMismatch._tag).toBe('Ok')
     if (secMismatch._tag === 'Ok') {
       expect(secMismatch.value.verdict).toBe('review')
-      expect(secMismatch.value.riskFlag?.label).toBe('security review incomplete')
+      expect(secMismatch.value.partial?.reason).toBe('The security review did not finish. The answer was not complete.')
       expect(readReviewResult(secMismatch.value.renderedMarkdown)).toBeDefined()
       expect(readReviewResult(secMismatch.value.renderedMarkdown)?.result).not.toBe('ready')
     }
@@ -1362,7 +1364,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(await manifestReview(matchingDriver(false))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { label: 'patch release' } } })
     expect(await manifestReview(matchingDriver(true))).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
-    expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'delicate' } } })
+    expect(await manifestReview(wrongSecurityDriver)).toMatchObject({ _tag: 'Ok', value: { riskFlag: { kind: 'review', label: 'partial review' } } })
   })
 
   it('keeps every login outside the sandbox when Git cannot say whose change it is', async () => {
@@ -2804,7 +2806,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(res._tag).toBe('Err')
     if (res._tag === 'Err') {
       expect(res.error._tag).toBe('Configuration')
-      expect(res.error.message).toContain('OPENAI_API_KEY')
+      expect(res.error.message).toContain('The Codex command sandbox did not start')
     }
   })
 

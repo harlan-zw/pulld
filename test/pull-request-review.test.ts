@@ -364,6 +364,59 @@ describe('a review that the person stops', () => {
   })
 })
 
+describe.each(['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'])('%s', (name) => {
+  const server = 'https://git.example.org/acme/app'
+  beforeEach(() => {
+    vi.stubEnv(name, 'enterprise')
+    github.git(github.checkout, 'remote', 'set-url', 'origin', 'git@git.example.org:acme/app.git')
+  })
+  /** Every token that a review gave to GitHub CLI, also when it posts and when it downloads the commit. */
+  async function tokens(options: Partial<LocalReviewOptions> = {}) {
+    // Git asks for a login only after a refusal.
+    const locked = createServer((_request, response) => response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="GitHub"' }).end())
+    await new Promise<void>(done => locked.listen(0, '127.0.0.1', done))
+    const { port } = locked.address() as { port: number }
+    await appendFile(join(github.root, 'gitconfig'), `[url "http://127.0.0.1:${port}/"]\n\tinsteadOf = https://git.example.org/\n`)
+    await review({ post: true, ...options })
+    locked.closeAllConnections()
+    locked.close()
+    expect(await github.calls()).toContain('auth git-credential get')
+    return [...new Set(await github.tokens())]
+  }
+
+  it('stays here when only the checkout names the server', async () => {
+    expect(await tokens()).toEqual(['none'])
+  })
+
+  it('goes to the server in GH_HOST', async () => {
+    vi.stubEnv('GH_HOST', 'Git.Example.org')
+    expect(await tokens()).toEqual(['enterprise'])
+  })
+
+  it.each([undefined, 'github.com'])('goes to the server in the address that the person typed, with GH_HOST %s', async (host) => {
+    vi.stubEnv('GH_HOST', host)
+    expect(await tokens({ target: `${server}/pull/7` })).toEqual(['enterprise'])
+  })
+
+  it('goes only to the server in GH_HOST, also when the person typed another address', async () => {
+    vi.stubEnv('GH_HOST', 'github.example.com')
+    expect(await tokens({ target: `${server}/pull/7` })).toEqual(['none'])
+  })
+
+  it('says how to choose the server, but not for GitHub itself', async () => {
+    github.state.signedOut = true
+    await github.save()
+    const { driver } = readingAgent()
+    const read = () => runLocalReview({ prNumber: 7, cwd: github.checkout, env: github.env, bwrapAvailable: true, drivers: [driver] })
+    const result = await read()
+    for (const host of ['github.com', 'acme.ghe.com']) {
+      github.git(github.checkout, 'remote', 'set-url', 'origin', `git@${host}:acme/app.git`)
+      expect(await read()).toMatchObject({ _tag: 'Err', error: { message: expect.not.stringContaining('GH_HOST') } })
+    }
+    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Authorization', message: `${name} does not say which server it is for. Only if git.example.org is your GitHub server, run this, then try again. Your token then goes there:\n  export GH_HOST=git.example.org` } })
+  })
+})
+
 describe('findCommitInCheckout', () => {
   it('opens no folder that Git would only guess is a repository', async () => {
     const folder = join(github.root, 'guessed')

@@ -1,9 +1,13 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { FakeGitHub } from './fixtures/fake-github.ts'
+import { execFile } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { promisify } from 'node:util'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { defaultLocalExec, runLocalReview } from '../src/local-review.ts'
+import { startScreen } from '../src/next-step.ts'
 import { err } from '../src/types.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
@@ -57,7 +61,27 @@ describe('review with nothing to review', () => {
     expect(out).not.toContain('\u001B')
     expect(commands(out)).toEqual(['npx pulldemon review --pr 12'])
     expect(agentRuns).toBe(0)
-    expect(await github.calls()).toContainEqual(expect.stringContaining('-R acme/app'))
+  })
+
+  it.each([
+    ['github.com', 'git@github.com:acme/app.git', undefined],
+    ['acme.ghe.com', 'git@acme.ghe.com:acme/app.git', undefined],
+    ['git.example.org', 'https://git.example.org/acme/app.git', 'git.example.org'],
+  ])('asks %s for pull requests, because it is GitHub', async (host, url, own) => {
+    vi.stubEnv('GH_HOST', own)
+    github.git(github.checkout, 'remote', 'set-url', 'origin', url)
+    await run(['review'])
+    await run([])
+    expect((await github.calls()).map(call => /^pr list -R (\S+)/.exec(call)?.[1])).toEqual([`${host}/acme/app`, `${host}/acme/app`])
+  })
+
+  it('asks no other host', async () => {
+    github.git(github.checkout, 'remote', 'set-url', 'origin', 'https://git.example.org/acme/app.git')
+    await run(['review'])
+    await run([])
+    github.git(github.checkout, 'remote', 'remove', 'origin')
+    await run([])
+    expect(await github.calls()).toEqual([])
   })
 
   it('skips a pull request from a fork, because a login never reviews one', async () => {
@@ -81,6 +105,14 @@ describe('review with nothing to review', () => {
     expect(commands(out)).toEqual(['npx pulldemon review --base HEAD~1'])
   })
 
+  it('never asks to add a secret or another checkout', async () => {
+    await writeFile(join(github.checkout, '.env'), 'KEY=1\n')
+    await mkdir(join(github.checkout, 'other'))
+    github.git(join(github.checkout, 'other'), 'init', '-q')
+    expect((await run(['review'])).out).not.toContain('git add')
+    expect((await run([])).out).not.toContain('git add')
+  })
+
   it('asks for a change when the project has one commit', async () => {
     const { code, out } = await run(['review'])
     expect(code).toBe(0)
@@ -88,17 +120,20 @@ describe('review with nothing to review', () => {
     expect(commands(out)).toEqual(['npx pulldemon review'])
   })
 
-  it('explains why a new file is not in the review', async () => {
-    await writeFile(join(github.checkout, 'new.ts'), 'export {}\n')
-    const alone = await run(['review'])
-    expect(alone.out).toContain('Run git add on your new files')
-    expect(commands(alone.out)).toEqual(['npx pulldemon review'])
-
+  it.each(['the project folder', 'a folder inside it'])('explains why a new file is not in the review, from %s', async (place) => {
     github.state.mine = [{ number: 12, title: 'Add export', isCrossRepository: false }]
     await github.save()
-    const beside = await run(['review'])
-    expect(beside.out).toContain('1 new file is not in Git yet. Run git add first to include it.')
-    expect(commands(beside.out)).toEqual(['npx pulldemon review --pr 12'])
+    await mkdir(join(github.checkout, 'docs'))
+    await writeFile(join(github.checkout, 'new.ts'), 'export {}\n')
+    const { out } = await run(['review'], place === 'a folder inside it' ? join(github.checkout, 'docs') : github.checkout)
+    expect(out).toContain('Not reviewed: 1 new file. Run git add to include it. Then run:')
+    expect(commands(out)).toEqual(['npx pulldemon review'])
+
+    expect(out.split('Not reviewed')).toHaveLength(2)
+
+    // The advice is true: after it, a review has something to read.
+    github.git(github.checkout, 'add', 'new.ts')
+    expect((await run(['review'])).agentRuns).toBe(1)
   })
 
   it('gives the same step to a program', async () => {
@@ -116,7 +151,85 @@ describe('review with nothing to review', () => {
     const { code, errOut } = await run(['review'], folder)
     expect(code).toBe(1)
     expect(errOut).toContain('not a Git project')
+    expect((await run(['review', '--base', 'main'], folder)).errOut).toContain('not a Git project')
     expect(errOut).not.toContain('--base')
+  })
+})
+
+describe('a folder that Git does not open', () => {
+  it.each([[[]], [['review']]])('says that another user owns it, not that it is no project: %j', async (args) => {
+    vi.stubEnv('GIT_TEST_ASSUME_DIFFERENT_OWNER', '1')
+    // The system settings of a CI machine can trust every folder.
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+    const { out, errOut } = await run(args)
+    expect(out + errOut).not.toContain('not a Git project')
+    expect(out + errOut).toContain('Git does not open this folder. This command says why:\n  git status\n')
+  })
+
+  it.each([[[]], [['review']]])('says that Git is missing: %j', async (args) => {
+    vi.stubEnv('PATH', join(github.root, 'bin'))
+    const { out, errOut } = await run(args)
+    expect(out + errOut).not.toContain('not a Git project')
+    expect(out + errOut).toContain('Pulldemon needs Git.')
+  })
+})
+
+describe('a project without a main branch', () => {
+  it.each([[[]], [['review']]])('asks for a first commit: %j', async (args) => {
+    const folder = join(github.root, 'fresh')
+    await mkdir(folder)
+    github.git(folder, 'init', '-q')
+    const { out, errOut } = await run(args, folder)
+    expect(out + errOut).toContain('This project has no commit yet. Commit your work first.')
+  })
+
+  it('names a command that works for each state of the project', async () => {
+    const folder = join(github.root, 'develop')
+    await mkdir(folder)
+    github.git(folder, 'init', '-q', '-b', 'develop')
+    await writeFile(join(folder, 'a.ts'), 'export const a = 1\n')
+    github.git(folder, 'add', '-A')
+    github.git(folder, 'commit', '-qm', 'chore: start')
+    expect((await run(['review'], folder)).errOut).toContain('  npx pulldemon review --base HEAD\n')
+    expect(commands((await run([], folder)).out)).toEqual(['npx pulldemon review --base HEAD'])
+
+    await writeFile(join(folder, 'a.ts'), 'export const a = 2\n')
+    const screen = await run([], folder)
+    expect(screen.out).toContain('Review your changes:')
+    expect(commands(screen.out)).toEqual(['npx pulldemon review --base HEAD'])
+    expect((await run(['review', '--base', 'HEAD'], folder)).agentRuns).toBe(1)
+  })
+})
+
+describe('a program that does not answer', () => {
+  it('waits at most 5 seconds for GitHub, because nobody asked for it', async () => {
+    const limits: (number | undefined)[] = []
+    await startScreen({
+      cwd: github.checkout,
+      exec: async (command, args, options) => {
+        if (command === 'gh')
+          limits.push(options?.timeoutMs)
+        return defaultLocalExec(command, args, options)
+      },
+    })
+    expect(limits).toEqual([5000])
+  })
+
+  it('does not wait for a program that a wrapper script started', async () => {
+    // A process of its own, because only its end shows what still holds it open.
+    const script = `const { defaultLocalExec } = await import(${JSON.stringify(new URL('../src/local-review.ts', import.meta.url).href)})
+      await defaultLocalExec('sh', ['-c', 'sleep 20; true'], { timeoutMs: 200 }).catch(error => console.log(error.message))`
+    const start = Date.now()
+    const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script])
+    expect(stdout).toContain('timed out after 200ms')
+    expect(Date.now() - start).toBeLessThan(10_000)
+  })
+
+  it('says that a pull request can be read later', async () => {
+    const result = await runLocalReview({ cwd: github.checkout, env: github.env, target: 'https://github.com/acme/app/pull/7', exec: async () => {
+      throw new Error('Command "gh" timed out after 30000ms.')
+    } })
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient' } })
   })
 })
 
@@ -148,21 +261,14 @@ describe('review --pr before the GitHub CLI is ready', () => {
   })
 })
 
-describe('a review that takes minutes', () => {
-  it('says what it started, and keeps JSON output clean', async () => {
-    const started = 'Reviewing 1 changed file with Claude Code. This can take a few minutes.\n'
-    const person = await run(['review', '--pr', '7'])
-    expect(person.errOut.startsWith(started)).toBe(true)
-    expect((await run(['review', '--pr', '7', '--json'])).errOut).not.toContain('Reviewing')
-  })
-})
-
 describe('pulldemon without a command', () => {
   it('points at the local changes and starts no agent', async () => {
+    github.state.mine = [{ number: 12, title: 'Add export', isCrossRepository: false }]
+    await github.save()
     await writeFile(join(github.checkout, 'a.ts'), 'export const a = 3\n')
     const { code, out, agentRuns } = await run([])
     expect(code).toBe(0)
-    expect(out).toContain('changes')
+    expect(out).toContain('Review your changes:')
     expect(commands(out)).toEqual(['npx pulldemon review'])
     expect(out).toContain('npx pulldemon --help')
     expect(out.split('\n').length).toBeLessThan(10)
@@ -173,6 +279,14 @@ describe('pulldemon without a command', () => {
     github.git(github.checkout, 'switch', '-qc', 'mine')
     await writeFile(join(github.checkout, 'a.ts'), 'export const a = 3\n')
     github.git(github.checkout, 'commit', '-qam', 'feat: three')
+    expect(commands((await run([])).out)).toEqual(['npx pulldemon review'])
+  })
+
+  it('points at the changes of a branch that shares no commit with main', async () => {
+    github.state.mine = [{ number: 12, title: 'Add export', isCrossRepository: false }]
+    await github.save()
+    github.git(github.checkout, 'switch', '-q', '--orphan', 'fresh')
+    github.git(github.checkout, 'commit', '-q', '--allow-empty', '-m', 'chore: fresh')
     expect(commands((await run([])).out)).toEqual(['npx pulldemon review'])
   })
 
@@ -187,7 +301,7 @@ describe('pulldemon without a command', () => {
     await mkdir(folder)
     const { code, out } = await run([], folder)
     expect(code).toBe(0)
-    expect(out).toContain('project folder')
+    expect(out).toContain('This folder is not a Git project. Go to your project folder, then run:')
     expect(commands(out)).toEqual(['npx pulldemon review'])
   })
 

@@ -1,3 +1,4 @@
+import type { MacLogin } from '../src/drivers/types.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -32,7 +33,7 @@ afterEach(async () => {
 
 it('checks Seatbelt with the rules of a real job, not with open ones', () => {
   const profiles: string[] = []
-  const probeExec = (command: string, args: string[]) => command === 'sandbox-exec' && profiles.push(args[1]!) > 0
+  const probeExec = (command: string, args: string[]) => command === '/usr/bin/sandbox-exec' && profiles.push(args[args.indexOf('-p') + 1]!) > 0
   for (const requested of ['auto', 'seatbelt'] as const)
     expect(detectSandboxBackend({ requested, platform: 'darwin', probeExec })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
   expect(profiles).toHaveLength(2)
@@ -45,8 +46,8 @@ function start(change: Partial<JobSpec>, agent?: JobSpec['backend']) {
 }
 
 it.each<[string, Partial<JobSpec>, JobSpec['backend']?]>([
-  ['Claude in a trusted job, because it has a shell there', { trustTier: 'trusted' }],
-  ['OpenCode in a trusted job, because it has a shell there', { trustTier: 'trusted', backend: 'opencode' }],
+  ['Claude in a trusted repair, because it has a shell there', { trustTier: 'trusted', trigger: 'repair', allowedOutputs: ['propose_patch'] }],
+  ['OpenCode in a trusted repair, because it has a shell there', { trustTier: 'trusted', trigger: 'repair', allowedOutputs: ['propose_patch'], backend: 'opencode' }],
   ['Codex, because it always has a shell', { backend: 'codex' }],
   ['Codex when the job leaves the choice open', { backend: 'auto' }, 'codex'],
   ['Antigravity, because its driver never closes the shell', { backend: 'agy' }],
@@ -59,6 +60,7 @@ it.each<[string, Partial<JobSpec>, JobSpec['backend']?]>([
   ['Claude', {}],
   ['Claude when the job leaves the choice open', { backend: 'auto' }, 'claude'],
   ['OpenCode', { backend: 'opencode' }],
+  ['OpenCode in a review of a trusted change', { backend: 'opencode', trustTier: 'trusted' }],
   ['a local model, also in a trusted job', { trustTier: 'trusted', backend: 'http' }],
 ])('starts a job for %s', async (_name, change, agent) => {
   const prepared = await start(change, agent)
@@ -78,15 +80,15 @@ const node = realpathSync(process.execPath)
 const onThrowawayMac = it.runIf(process.env.CI)
 
 /** A real job in a real sandbox, next to files that it must not reach. */
-async function startJob() {
+async function startJob(options: { macLogin?: MacLogin, home?: string } = {}) {
   const home = realpathSync(await mkdtemp(join(tmpdir(), 'pulld-seatbelt-')))
   cleanups.push(() => rm(home, { recursive: true, force: true }))
-  vi.stubEnv('HOME', home)
+  vi.stubEnv('HOME', options.home ?? home)
   await mkdir(join(home, '.ssh'))
   await writeFile(join(home, '.ssh/id_ed25519'), 'private key')
   await writeFile(join(home, 'notes.txt'), 'private notes')
 
-  const prepared = await prepareJobSandbox({ job, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', requireSandbox: true })
+  const prepared = await prepareJobSandbox({ job, profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'seatbelt', requireSandbox: true, ...(options.macLogin ? { macLogin: options.macLogin } : {}) })
   if (prepared._tag === 'Err')
     throw new Error(prepared.error.message)
   cleanups.push(prepared.value.cleanup)
@@ -131,6 +133,26 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const inside = run('/usr/bin/security', ['find-generic-password', ...item, '-w'], { home: realHome })
     expect(inside.status).not.toBe(0)
     expect(inside.stdout).toBe('')
+  })
+
+  onThrowawayMac('lets one Apple program read the Keychain for a Claude login, and nothing change it', async () => {
+    const item = ['-s', 'pulldemon-login-entry']
+    const remove = () => outside('security', ['delete-generic-password', ...item])
+    remove()
+    cleanups.push(async () => remove())
+    const { run } = await startJob({ macLogin: 'keychain', home: realHome })
+    const inside = (command: string, args: string[]) => run(command, args, { home: realHome })
+    const read = ['find-generic-password', ...item, '-w']
+    outside('security', ['add-generic-password', '-a', 'pulldemon', ...item, '-w', 'a login'])
+
+    // This is what Claude Code needs, and why its reviewer has no shell.
+    expect(inside('/usr/bin/security', read)).toMatchObject({ status: 0, stdout: 'a login\n' })
+    const file = join(realHome, 'Library/Keychains/login.keychain-db')
+    expect(outside('/bin/cat', [file]).status).toBe(0)
+    expect(inside('/bin/cat', [file])).toMatchObject({ status: 1, stdout: '' })
+    expect(inside('/usr/bin/security', ['delete-generic-password', ...item]).status).not.toBe(0)
+    expect(inside('/usr/bin/security', ['add-generic-password', '-U', '-a', 'pulldemon', ...item, '-w', 'changed']).status).not.toBe(0)
+    expect(outside('security', read).stdout).toBe('a login\n')
   })
 
   it('writes only inside the job', async () => {
@@ -313,6 +335,8 @@ describe.skipIf(process.platform !== 'darwin')('a job on a real Mac', () => {
     const { home, paths, run } = await startJob()
     const guard = (path: string) => run(node, [paths.guardScriptPath!], { input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path: path } }) }).status
     expect(guard(join(paths.workspaceDir, 'code.ts'))).toBe(0)
+    // Claude Code names each file by its real place, and the temporary folder of a Mac is a link.
+    expect(guard(join(realpathSync(paths.workspaceDir), 'code.ts'))).toBe(0)
     expect(guard(join(home, 'notes.txt'))).toBe(2)
   })
 

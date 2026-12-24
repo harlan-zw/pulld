@@ -28,6 +28,8 @@ describe('the checks after a review', () => {
   it.each([
     ['nothing found', {}],
     ['optional notes', { notes: [note, note] }],
+    ['only an older note', { notes: [{ ...note, scope: 'existing' as const }] }],
+    ['smaller ones that Claude left out', { leftOutSmaller: true }],
     ['a fixed problem', { earlier: [fixed] }],
     ['a fixed problem and a note', { earlier: [fixed], notes: [note] }],
     ['a problem to fix', { problems: [crash] }],
