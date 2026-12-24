@@ -84,7 +84,7 @@ interface PartialFacts {
   retry?: ReviewRetry
 }
 
-/** What our comment says about a partial review. Without the settings alone, the comment has a line of its own for that. */
+/** What our comment says about a partial review. Undefined when only the settings are missing, because they have a line of their own. */
 export function describeGap(ending: EndedAs<'partly reviewed'>, { headSha, omittedFiles, previousReview, previousBlocked, retry }: PartialFacts): PartialReview | undefined {
   const { missing } = ending
   const unreadParts = missing.flatMap(part => part.part === 'answer' ? [part.why] : [])
@@ -93,6 +93,7 @@ export function describeGap(ending: EndedAs<'partly reviewed'>, { headSha, omitt
   if (!change && !security && unreadParts.length === 0)
     return
   const limit = security?.reason === 'provider_capacity' ? describePlanLimit({ retryAt: security.retryAt, hold: ending.hold }) : undefined
+  // The rest of the text about a limit says that the merge is free. With another gap, that is not true.
   const isAlone = missing.length === 1
   const cause = limit ? isAlone ? limit.partialReason.replace(/^The security check did not finish\. /, '') : limit.cause : security?.reason && CAPACITY_CAUSES[security.reason]
   const gap = change?.why
