@@ -12,6 +12,7 @@ import { withExplicitGitFolders } from '../git-folders.ts'
 import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODEX_TOO_OLD, endWithParent, holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
+import { isOffline } from './codex-network.ts'
 import { isContentPolicyRefusal, isRequestLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -28,11 +29,14 @@ export interface CodexDriverOptions {
   planLogin?: boolean
   /** Puts a command into the sandbox that a review would get, with this folder, so the probe tests what the review needs. */
   wrapProbe?: WrapProbe
+  networkPatienceMs?: number
 }
 
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_STDERR_BYTES = 65_536
 const PROBE_TIMEOUT_MS = 10_000
+/** How long Codex may be silent on a computer without a network, before the review says so. */
+const NETWORK_PATIENCE_MS = 25_000
 export const CODEX_SIGNED_OUT = 'Codex is not signed in.'
 export const CODEX_KEY_READS_NOTHING = 'With an API key, Codex cannot read files on this system, because its own sandbox does not start inside the Pulldemon sandbox.'
 
@@ -466,6 +470,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     let lastError: CodexError | undefined
     let turnCompleted = false
     let sawProgress = false
+    const answered = new AbortController()
     let lostConnection = false
     const itemErrors: string[] = []
 
@@ -497,7 +502,10 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
       if ((parsed.type === 'item.started' || parsed.type === 'item.completed') && isPlainObject(parsed.item)) {
         const item = parsed.item
-        sawProgress ||= item.type !== 'error'
+        if (item.type !== 'error') {
+          sawProgress = true
+          answered.abort()
+        }
         const described = describeCodexItem(item)
         if (described)
           ctx.onEvent({ type: 'agent.log', stream: described.stream, summary: described.summary })
@@ -543,7 +551,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     type StreamOutcome
       = | { _tag: 'Completed', exitCode: number | null, stderr: string }
-        | { _tag: 'Stopped', reason: 'cancelled' | 'timeout' }
+        | { _tag: 'Stopped', reason: 'cancelled' | 'timeout' | 'offline' }
         | { _tag: 'Unavailable', message: string }
 
     const outcome = await new Promise<StreamOutcome>((resolveOutcome) => {
@@ -567,7 +575,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       const decoder = new TextDecoder('utf-8')
       let lineBuffer = ''
       let stderrText = ''
-      let stopped: 'cancelled' | 'timeout' | null = null
+      let stopped: 'cancelled' | 'timeout' | 'offline' | null = null
       let settled = false
       let killTimer: ReturnType<typeof setTimeout> | undefined
       let finishTimer: ReturnType<typeof setTimeout> | undefined
@@ -577,13 +585,15 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           return
         settled = true
         clearTimeout(timeoutTimer)
+        clearTimeout(quietTimer)
+        answered.abort()
         clearTimeout(killTimer)
         clearTimeout(finishTimer)
         ctx.signal.removeEventListener('abort', onAbort)
         resolveOutcome(result)
       }
 
-      const stop = (reason: 'cancelled' | 'timeout'): void => {
+      const stop = (reason: 'cancelled' | 'timeout' | 'offline'): void => {
         if (stopped || settled)
           return
         stopped = reason
@@ -601,6 +611,13 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
       const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
       timeoutTimer.unref()
+      // Codex answers in a few seconds on most networks, so ask only when it is silent for longer.
+      const patience = options.networkPatienceMs ?? NETWORK_PATIENCE_MS
+      const quietTimer = setTimeout(() => {
+        if (login && !sawProgress)
+          isOffline(env, patience * 0.8, answered.signal).then(offline => offline && stop('offline'))
+      }, patience * 0.2)
+      quietTimer.unref()
       ctx.signal.addEventListener('abort', onAbort, { once: true })
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -659,7 +676,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     if (outcome._tag === 'Stopped') {
       if (outcome.reason === 'cancelled')
         return err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
-      return err(lostConnection && !sawProgress ? cannotConnect : { _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
+      return err(outcome.reason === 'offline' || (lostConnection && !sawProgress) ? cannotConnect : { _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
     }
 
     const brokeOff = lastError !== undefined && !turnCompleted && assistantMessages.length === 0
