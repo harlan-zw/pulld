@@ -105,7 +105,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { blocksMerge } from './core/result.ts'
-import { isUncheckedBlocker, openProblems, PRIOR_CHECK_INSTRUCTION, settleProblems, withOpenProblems } from './core/settle.ts'
+import { EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -3057,15 +3057,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       lostBlockers = recalled.lostBlockers
     }
     const priorFindings = new Map<string, JsonObject>()
-    for (const problem of openProblems(earlierProblems, dismissedFingerprints)) {
-      priorFindings.set(problem.id, {
-        fingerprint: problem.id,
-        ...(problem.path ? { path: problem.path } : {}),
-        ...(problem.line !== undefined ? { line: problem.line } : {}),
-        summary: problem.summary,
-        ...(problem.why ? { proof: problem.why } : {}),
-      })
-    }
+    for (const problem of openProblems(earlierProblems, dismissedFingerprints))
+      priorFindings.set(problem.id, priorFindingContext(problem))
     if (priorFindingsRes._tag === 'Ok') {
       priorOpenFindingsCount = priorFindingsRes.value.length
       for (const entry of priorFindingsRes.value) {
@@ -3080,7 +3073,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
     if (priorFindings.size > 0) {
       effectiveContextJson = { ...(effectiveContextJson ?? {}), priorFindings: [...priorFindings.values()] }
-      effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.\n${PRIOR_CHECK_INSTRUCTION}`
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${EARLIER_PROBLEMS_PROMPT}`
     }
     if (priorFindingsRes._tag === 'Err') {
       log(`[pulld] system: Warning: failed to inspect prior inline review findings: ${priorFindingsRes.error.message}`)
@@ -5533,8 +5526,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
-    uncheckedBlocker = lostBlockers > 0
-      || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
+    const settled = settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, dismissed: dismissedFingerprints })
+    // A review without a list cannot carry an open blocker to the merge rules, so it holds them here.
+    uncheckedBlocker = lostBlockers > 0 || settled.closed.some(isUncheckedBlocker)
+      || (postReviewProposal?.findings === undefined && settled.open.some(isBlockingFinding))
     // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
     const hold = notRead
       ? { reason: notRead, label: 'file not read' }

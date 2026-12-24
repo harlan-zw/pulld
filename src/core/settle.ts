@@ -162,12 +162,23 @@ export function openProblems(problems: readonly StoredProblem[], dismissed?: Rea
   return problems.filter(problem => problem.state !== 'fixed' && !dismissed?.has(problem.id))
 }
 
+/** What the reviewer gets to know about an earlier problem. */
+export function priorFindingContext(problem: StoredProblem) {
+  return {
+    fingerprint: problem.id,
+    ...(problem.path ? { path: problem.path } : {}),
+    ...(problem.line !== undefined ? { line: problem.line } : {}),
+    summary: problem.summary,
+    ...(problem.why ? { proof: problem.why } : {}),
+  }
+}
+
 /** Adds the earlier problems that are still open, so the merge rules see them too. */
 export function withOpenProblems(review: Review, before: readonly StoredProblem[], options: { unread?: readonly string[] | undefined, dismissed?: ReadonlySet<string> } = {}): Review {
   if (!review.findings)
     return review
-  const { open } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed })
-  return { ...review, findings: open }
+  const { open, raised } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed })
+  return { ...review, findings: open.map((finding, index) => index < raised ? finding : { ...finding, carried: true as const }) }
 }
 
 /** Asks the reviewer about each earlier problem. The answers come back in `priorChecks`. */
@@ -178,3 +189,6 @@ export const PRIOR_CHECK_INSTRUCTION = [
   '"cannot tell" for everything else. It needs a run, a live service or a setting that you cannot see.',
   'A new test, a commit title, a resolved thread or a reply that says fixed proves nothing. One wrong "gone" does more harm than ten "cannot tell".',
 ].join('\n')
+
+/** Goes to the end of the prompt when the context holds `priorFindings`. */
+export const EARLIER_PROBLEMS_PROMPT = `Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.\n${PRIOR_CHECK_INSTRUCTION}`

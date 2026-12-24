@@ -27,6 +27,7 @@ import {
   renderInlineFindingComment,
   renderLegacyReviewComment,
   renderResolvedThreadBody,
+  storedProblem,
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
@@ -210,9 +211,9 @@ export async function publishPostReview(
     ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
     ...(options.headSha ? { headSha: options.headSha } : {}),
   })
-  const settled = scopedFindings !== undefined ? settle(before, scopedFindings) : undefined
-  // A review without a list of findings, from an old release, says nothing about earlier problems.
-  const closedProblems = settled?.closed ?? settle(before, []).closed
+  const settled = settle(before, scopedFindings ?? [])
+  const closedProblems = settled.closed
+  const openBlockers = settled.open.filter(isBlockingFinding).length
   const uncheckedBlocker = lostBlockers > 0 || closedProblems.some(isUncheckedBlocker)
 
   const partial = options.partial && options.keepEarlierBlocker
@@ -229,7 +230,7 @@ export async function publishPostReview(
     ? options.baseRef.trim()
     : baseBranch
 
-  const structured = settled !== undefined
+  const structured = scopedFindings !== undefined
     ? canonicalReview({
         repository: options.repository,
         ...(options.reviewContext ? { reviewContext: options.reviewContext } : {}),
@@ -278,9 +279,10 @@ export async function publishPostReview(
     ...(options.headSha ? { headSha: options.headSha } : {}),
     ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
     prNumber: proposal.prNumber,
-    closedProblems,
+    // A review without a list of findings can still leave an earlier problem open.
+    closedProblems: [...settled.open.map(storedProblem), ...closedProblems],
     ...(lostBlockers > 0 ? { lostBlockers } : {}),
-    event: proposal.event,
+    event: openBlockers > 0 ? 'REQUEST_CHANGES' : proposal.event,
     body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body', repository: options.repository }),
     comments: proposal.comments.map(comment => ({
       ...comment,
@@ -335,6 +337,20 @@ export async function publishPostReview(
     overviewUrl = typeof obj?.html_url === 'string' ? obj.html_url : undefined
   }
 
+  const resolvedRootCommentIds = new Set<number>()
+  const resolvedIds = new Set<string>()
+  for (const rawThread of threads ?? []) {
+    const thread = githubObject(rawThread)
+    const comments = githubObject(thread?.comments)
+    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
+    if (thread?.isResolved !== true)
+      continue
+    if (githubId(comment?.databaseId))
+      resolvedRootCommentIds.add(comment.databaseId)
+    if (typeof comment?.body === 'string')
+      extractFindingFingerprints(comment.body).forEach(id => resolvedIds.add(id))
+  }
+
   // 2. Post deduplicated inline finding threads with an empty review body (zero duplicate timeline boxes).
   interface CandidateInlineComment {
     fingerprint: string
@@ -351,9 +367,12 @@ export async function publishPostReview(
     const fileLines = addedLines.get(normalizeInlinePath(path))
     return fileLines !== undefined && fileLines.has(line)
   }
-  if (settled !== undefined && scopedFindings !== undefined) {
+  if (scopedFindings !== undefined) {
     // The rest of the open list comes from earlier reviews, and those have a thread already.
     for (const finding of settled.open.slice(0, settled.raised)) {
+      // A person closed this one, and the reviewer did not raise it again.
+      if (finding.carried && resolvedIds.has(finding.id))
+        continue
       const shouldThread = isBlockingFinding(finding)
         || (options.inlineFollowUps === true && isListedFollowUpFinding(finding))
       if (!shouldThread)
@@ -397,15 +416,6 @@ export async function publishPostReview(
         body,
       })
     }
-  }
-
-  const resolvedRootCommentIds = new Set<number>()
-  for (const rawThread of threads ?? []) {
-    const thread = githubObject(rawThread)
-    const comments = githubObject(thread?.comments)
-    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
-    if (thread?.isResolved === true && githubId(comment?.databaseId))
-      resolvedRootCommentIds.add(comment.databaseId)
   }
 
   let reviewId: number | undefined
@@ -514,15 +524,24 @@ export async function publishPostReview(
   // for review-only installations that lack contents:write.
   let resolvedThreads = 0
   // A partial review did not check every earlier finding, so silence proves nothing.
-  if (!partial && scopedFindings !== undefined && options.headSha && threads !== undefined) {
+  if (!partial && options.headSha && threads !== undefined) {
     let resolveAccess: 'contents_write' | 'review' = 'contents_write'
     for (const { id: threadId, comment, problem } of ownThreads) {
-      const { closed } = settled ?? settle(before, [])
-      const fixed = closed.find(({ id }) => id === problem.id)?.state === 'fixed'
+      const fixed = closedProblems.find(({ id }) => id === problem.id)?.state === 'fixed'
       if (!fixed && !dismissed?.has(problem.id))
         continue
       // We closed this thread before, so a person opened it again. Their word counts.
       if (comment.body.includes(THREAD_CLOSED_MARKER))
+        continue
+
+      // The mark goes first. If only the closing worked, nobody could tell later that a person opened the thread again.
+      const edit = async (body: string): Promise<boolean> => !githubId(comment.id)
+        || (await github.request('review', `${repoPath}/pulls/comments/${comment.id}`, { method: 'PATCH', body: { body }, signal }))._tag === 'Ok'
+      const isWorded = !fixed || readProblemMarker(comment.body)?.commit !== undefined
+      const words = isWorded ? comment.body : renderResolvedThreadBody(comment.body, options.headSha, options.repository)
+      const marked = `${words}\n${THREAD_CLOSED_MARKER}`
+      // GitHub refused to close this one before, so try that before a second edit.
+      if (!isWorded && !await edit(marked))
         continue
 
       let resolved = await githubGraphql(
@@ -540,18 +559,16 @@ export async function publishPostReview(
           signal,
         )
       }
+      // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication, and neither may an edit.
       if (resolved._tag === 'Ok')
         resolvedThreads++
-      // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication, and neither may this edit.
-      const words = fixed && readProblemMarker(comment.body)?.commit === undefined ? renderResolvedThreadBody(comment.body, options.headSha, options.repository) : comment.body
-      const body = resolved._tag === 'Ok' ? `${words}\n${THREAD_CLOSED_MARKER}` : words
-      if (githubId(comment.id) && body !== comment.body)
-        await github.request('review', `${repoPath}/pulls/comments/${comment.id}`, { method: 'PATCH', body: { body }, signal })
+      if (resolved._tag === 'Ok' ? isWorded : !isWorded)
+        await edit(resolved._tag === 'Ok' ? marked : words)
     }
   }
 
   // 4. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
-  const hasBlockingFindings = settled?.open.some(isBlockingFinding) === true
+  const hasBlockingFindings = openBlockers > 0
   const hasZeroSignals = proposal.value === undefined
     && proposal.valueSignals !== undefined
     && resolvePullRequestValue({ valueSignals: proposal.valueSignals }).rawValue === 0
@@ -580,7 +597,7 @@ export async function publishPostReview(
   return ok({
     type: 'post_review',
     id: overviewId,
-    ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : {}),
+    ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : openBlockers > 0 ? { verdict: 'blocked' as const, blockingCount: openBlockers } : {}),
     ...(uncheckedBlocker ? { uncheckedBlocker: true } : {}),
     ...(overviewUrl ? { url: overviewUrl } : {}),
     ...(reviewId !== undefined ? { reviewId } : {}),
