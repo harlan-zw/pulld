@@ -13,6 +13,6 @@ Fix 1 problem before you merge.
 Fixed: Anyone who can push a branch here can use the App's signing key. See
   .github/workflows/pulld-review.yml:160.
 
-Read all 10 changed files in pull request #193 at 9a38d07. Tests not run.
+Reviewed pull request #193 at 9a38d07: all 10 changed files. Tests not run.
 Next: fix it, then review again:
   npx pulldemon review --pr 193

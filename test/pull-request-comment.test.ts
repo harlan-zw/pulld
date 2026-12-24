@@ -270,7 +270,7 @@ describe('review --pr --post', () => {
       const sha = await push()
       const result = await post([], { priorChecks: [{ id, answer: 'gone' }] })
       expect(result.comments[0]!.body).toContain('🟢 **Fixed. No problems left.**')
-      expect(result.comments[0]!.body).toContain(`Fixed at [\`${sha.slice(0, 7)}\`]`)
+      expect(result.comments[0]!.body).toContain(`Fixed as of [\`${sha.slice(0, 7)}\`]`)
       expect(result.out).toMatch(/^Fixed\. No problems left\.\n/)
       expect(result.code).toBe(0)
     })

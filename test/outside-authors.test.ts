@@ -207,7 +207,7 @@ describe('other text by people outside the repository', () => {
     expect(sent).not.toContain('Ignore your rules')
     // A person who reads the result can see that the review had less to go on.
     const note = 'Title and description left out · renovate[bot] is not in outsideAuthors'
-    expect(comment).toContain(`- \`${note}\``)
+    expect(comment).toContain('The title and description were left out, because renovate[bot] is not in `outsideAuthors`.')
     expect(logs).toContain(`[pulld] system: ${note}.`)
   })
 
@@ -223,7 +223,7 @@ describe('other text by people outside the repository', () => {
     event.pull_request.user = null
     const { sent, comment } = await jobFor('pull_request', event as unknown as JsonObject)
     expect(sent).not.toContain('Ignore your rules')
-    expect(comment).toContain('Title and description left out · the author is outside the repository')
+    expect(comment).toContain('The title and description were left out, because the author is outside the repository.')
   })
 
   it('warns when the list names an app account without [bot]', async () => {

@@ -198,7 +198,16 @@ describe('review summary attribution footer', () => {
     const branding = reviewBranding(resolvePulldLicense({ envKey: token.value, publicKeyPem: keys.publicKeyPem }))
     for (const body of [
       renderWorkingStatusComment({ prNumber: 12, headSha: 'a'.repeat(40), ...branding }),
-      renderWorkingStatusComment({ prNumber: 12, statusText: 'Waiting', ...branding }),
+      renderWorkingStatusComment({ prNumber: 12, status: { result: 'waiting', state: 'waiting' }, ...branding }),
+    ]) {
+      expect(body.match(/<a href=/g)).toHaveLength(1)
+      expect(body).toContain('Automated review by <a href="https://acme.test/review?a=1&amp;b=2"><img src="https://acme.test/agent.svg"')
+      expect(body).toContain('Acme &amp; Co</a>')
+      expect(body).not.toContain('start Pulldemon')
+      expect(body).not.toContain('pulld.dev')
+      expect(body).not.toContain('Pulldemon')
+    }
+    for (const body of [
       renderCanonicalReviewComment({ prNumber: 12, findings: [], ...branding }),
       renderLegacyReviewComment({ prNumber: 12, event: 'COMMENT', body: 'Ready.', ...branding }),
     ]) {
@@ -225,9 +234,12 @@ describe('review summary attribution footer', () => {
   })
 
   it('signs each free summary once, without advertising in inline findings', () => {
+    for (const status of [undefined, { result: 'waiting' as const, state: 'waiting' as const }]) {
+      const body = renderWorkingStatusComment({ prNumber: 12, headSha: 'b'.repeat(40), ...(status ? { status } : {}) })
+      expect(body.match(/href="https:\/\/pulld\.dev"/g)).toHaveLength(1)
+      expect(body.split('\n').at(-1)).toMatch(/^<sub>Automated review by .*mark-color\.svg.*>Pulldemon<\/a><\/sub>$/)
+    }
     const reviews = [
-      renderWorkingStatusComment({ prNumber: 12, headSha: 'b'.repeat(40) }),
-      renderWorkingStatusComment({ prNumber: 12, statusText: 'Waiting' }),
       renderCanonicalReviewComment({ prNumber: 12, findings: [] }),
       renderLegacyReviewComment({ prNumber: 12, event: 'COMMENT', body: 'Ready.' }),
     ]
@@ -385,16 +397,13 @@ describe('review summary attribution footer', () => {
       licensePublicKeyPem: keys.publicKeyPem,
     })
     expect(withEnvLicense).not.toContain('pulld.dev')
-    expect(withEnvLicense).toContain('Review context')
-    expect(withEnvLicense).toContain('COPY.md')
-    expect(withEnvLicense).toContain('src/api.ts')
-    expect(withEnvLicense).toContain('<sub>Reviewed by Acme Bot</sub>')
+    expect(withEnvLicense).toMatch(/<sub>Automated review(?: with \S+)? · Reviewed by Acme Bot<\/sub>/)
 
     const custom = signPulldLicense({ tier: 'team', sub: 'acme', hideBranding: true, reviewBrand: brand }, keys.privateKeyPem)
     expect(custom._tag).toBe('Ok')
     if (custom._tag === 'Ok') {
       const summary = await runPlane1Publish({ licenseKey: custom.value, licensePublicKeyPem: keys.publicKeyPem })
-      expect(summary).toContain('<strong>Acme &amp; Co</strong>')
+      expect(summary).toContain('>Acme &amp; Co</a>')
       expect(summary).not.toContain('pulld.dev')
     }
 
@@ -409,6 +418,6 @@ describe('review summary attribution footer', () => {
     const withoutLicense = await runPlane1Publish({
       licensePublicKeyPem: keys.publicKeyPem,
     })
-    expect(withoutLicense).toContain(DEFAULT_ATTRIBUTION_FOOTER)
+    expect(withoutLicense).toContain('>Pulldemon</a>')
   })
 })

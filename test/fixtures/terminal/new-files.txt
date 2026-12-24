@@ -3,5 +3,5 @@ ones.
 
 Not reviewed: 2 new files. Run git add to include them.
 
-Read your uncommitted changes. Tests not run.
+Reviewed your uncommitted changes. Tests not run.
 Reviewed with Claude Code's own /code-review.

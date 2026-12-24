@@ -1,7 +1,7 @@
 import type { GitHubRestHelper } from '../src/github.ts'
 import { describe, expect, it } from 'vitest'
 import { describePlanLimit, formatResetTime, noteOnEarlierReview, stopOwnAutoMerge } from '../src/action/plan-limit.ts'
-import { describePartialReview, extractReviewedSha, extractStatusHeadline, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { describePartialReview, extractReviewedSha, extractStatusHeadline, readReviewResult, renderCanonicalReviewComment, renderWorkingStatusComment } from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 
 const now = Date.parse('2026-12-24T01:00:00.000Z')
@@ -14,34 +14,39 @@ describe('plan limit text', () => {
 
   it.each([undefined, 'soon', '2026-12-24T00:59:59.000Z'])('shows no time for %s', (retryAt) => {
     expect(formatResetTime(retryAt, now)).toBeUndefined()
-    expect(describePlanLimit({ result: 'Review incomplete', retryAt, now })).toMatchObject({
+    expect(describePlanLimit({ retryAt, now })).toMatchObject({
       conclusion: 'neutral',
-      summary: 'The agent provider reached its usage limit. This limit does not block your merge. Request a new review after the limit resets.',
+      summary: 'The plan that runs reviews here reached its limit. This review will not block your merge. Run the review again after the limit resets.',
     })
   })
 
-  it('keeps the result name on the first line for status readers', () => {
-    const { comment } = describePlanLimit({ result: 'Review incomplete', retryAt: '2026-12-24T23:00:00.000Z', now })
-    expect(extractStatusHeadline(comment)).toBe('Review incomplete · The agent provider reached its usage limit.')
-    expect(comment).toContain('\n\nThe limit resets on 24 December at 23:00 UTC. This limit does not block your merge.')
+  it('says in the comment when the limit resets, and what it means for the merge', () => {
+    const { status } = describePlanLimit({ retryAt: '2026-12-24T23:00:00.000Z', now })
+    const comment = renderWorkingStatusComment({ prNumber: 7, status })
+    expect(readReviewResult(comment)?.result).toBe('incomplete')
+    expect(comment).toContain('⚪ **Not reviewed. The plan that runs reviews here reached its limit.**')
+    expect(comment).toContain('\n\nThe limit resets on 24 December at 23:00 UTC. This review will not block your merge.')
   })
 
   it.each([
     ['unconfirmed', 'did not confirm the limit'],
-    ['earlier_problem', 'An earlier review found a problem.'],
-    ['unread_history', 'Could not read the earlier review'],
-    ['unread_policy', 'Could not read the review policy'],
-    ['policy', '`classifierMode: enforce`'],
+    ['earlier_problem', 'The last review found a problem, so the review check fails until a review finishes.'],
+    ['unread_history', 'The earlier review could not be read'],
+    ['unread_policy', 'review rules of this repository could not be read'],
+    ['policy', 'requires a finished review'],
     ['auto_merge', 'Turn it off before you merge.'],
   ] as const)('stays red and gives the reason: %s', (block, reason) => {
-    const limit = describePlanLimit({ result: 'Review incomplete', block, now })
+    const limit = describePlanLimit({ block, now })
     expect(limit.conclusion).toBe('failure')
     expect(limit.summary).toContain(reason)
-    expect(limit.summary).not.toContain('does not block')
+    expect(limit.summary).not.toContain('will not block')
+    // The comment says the same.
+    expect(renderWorkingStatusComment({ prNumber: 7, status: limit.status })).toContain(reason)
+    expect(renderWorkingStatusComment({ prNumber: 7, status: limit.status })).not.toContain('will not block')
   })
 
   it.each([undefined, 'unconfirmed', 'earlier_problem', 'unread_history', 'unread_policy', 'policy', 'auto_merge'] as const)('fits in a partial review without a cut: %s', (block) => {
-    const { partialReason } = describePlanLimit({ result: 'Security pass incomplete', retryAt: '2026-12-24T23:00:00.000Z', block, now })
+    const { partialReason } = describePlanLimit({ retryAt: '2026-12-24T23:00:00.000Z', block, now })
     expect(describePartialReview({ reason: partialReason })).toBe(partialReason)
   })
 
@@ -52,12 +57,14 @@ describe('plan limit text', () => {
       headSha: 'a'.repeat(40),
       findings: [{ summary: 'Login check is skipped', proof: 'Proof.', severity: 'high', confidence: 95, path: 'src/a.ts', line: 1 }],
     })
-    const first = noteOnEarlierReview(body, describePlanLimit({ result: 'Review incomplete', block: 'earlier_problem', now }))
-    const second = noteOnEarlierReview(first, describePlanLimit({ result: 'Review incomplete', block: 'earlier_problem', retryAt: '2026-12-24T23:00:00.000Z', now }))
+    const first = noteOnEarlierReview(body, describePlanLimit({ block: 'earlier_problem', now }))
+    const second = noteOnEarlierReview(first, describePlanLimit({ block: 'earlier_problem', retryAt: '2026-12-24T23:00:00.000Z', now }))
     expect(extractStatusHeadline(second)).toBe(extractStatusHeadline(body))
     expect(extractReviewedSha(second)).toBe('a'.repeat(40))
     expect(second).toContain('Login check is skipped')
-    expect(second.match(/The newest review stopped/g)).toHaveLength(1)
+    expect(second.match(/The newest review stopped, because/g)).toHaveLength(1)
+    // It is a paragraph of its own. A line that starts with a hidden mark is not.
+    expect(second).toMatch(/\n\nThe newest review stopped.*\n\n/)
     expect(second).toContain('23:00 UTC')
   })
 })

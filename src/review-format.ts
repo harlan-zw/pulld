@@ -1,4 +1,5 @@
 import type { FollowedProblem } from './core/follow.ts'
+import type { NotReviewed } from './core/render.ts'
 import type { ReviewResult, ReviewResultName, StoredProblem } from './core/result.ts'
 import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type { MergeRiskFloorResult } from './presets/merge-risk.ts'
@@ -12,6 +13,7 @@ import type {
   SafeOutputProposal,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
+import { renderNotReviewed, renderReviewLabel } from './core/render.ts'
 import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { isUncheckedBlocker } from './core/settle.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
@@ -139,6 +141,8 @@ export interface PartialReview {
   reason: string
   /** What is missing from the reviewer's answer, one entry for each part. */
   unreadParts?: readonly string[]
+  /** Why nobody reviewed the whole change. Missing when only the answer has a gap. */
+  gap?: string
   /** Set when this review fails the check of its commit. */
   failedCommit?: string
   /** Changed files that did not fit in the review. */
@@ -922,7 +926,7 @@ export function extractFindingFingerprints(body: string): string[] {
   return out
 }
 
-function cleanDisclosureText(disclosure: string | undefined): string {
+export function cleanDisclosureText(disclosure: string | undefined): string {
   if (!disclosure)
     return ''
   let text = disclosure.trim()
@@ -935,7 +939,7 @@ function cleanDisclosureText(disclosure: string | undefined): string {
   return cleanLine(text)
 }
 
-function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
+export function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl)
     return null
   const trimmed = rawUrl.trim()
@@ -971,7 +975,13 @@ export function labelBrand(options: ReviewBranding): string {
   const brand = options.reviewBrand && isReviewBrand(options.reviewBrand) ? options.reviewBrand : undefined
   if (options.hideBranding && !brand)
     return ''
-  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14"').replaceAll(/<\/?strong>/g, '')
+  // A space in the link would show its underline beside the mark.
+  return brandLink(brand ?? PULLDEMON).replace('width="18" height="18"', 'width="14" height="14" hspace="3"').replace('> <strong>', '>').replace('</strong>', '')
+}
+
+/** What to call the program in a sentence. Nothing means our own name, which a paid key can hide. */
+export function programName({ hideBranding, reviewBrand }: ReviewBranding): string | undefined {
+  return hideBranding ? (reviewBrand && isReviewBrand(reviewBrand) ? reviewBrand.name : 'the review program') : undefined
 }
 
 export const DEFAULT_ATTRIBUTION_FOOTER = brandLink(PULLDEMON)
@@ -1400,46 +1410,50 @@ export function reviewRetryForRevision(body: string, revision: Omit<ReviewRetry,
   }
 }
 
+/** Why there is no result yet. `result` is what our own code reads. */
+export type WorkingStatus = Omit<NotReviewed, 'repository' | 'headSha' | 'runUrl' | 'last'> & {
+  result: Exclude<ReviewResultName, 'ready' | 'review' | 'delicate' | 'blocked' | 'dismiss'>
+}
+
 type WorkingReviewComment = AttributionFooterOptions & {
   prNumber: number
+  repository?: string
+  headSha?: string
   lastReviewedSha?: string
   repairLineage?: RepairLineageState
-  previousHeadline?: string
   /** The last finished review. It stays in the comment until this run has its own result. */
   previousReview?: ReviewResult
   runUrl?: string
   policyUrl?: string
-} & ({ headSha: string, repository?: string } | { statusText: string, retry?: ReviewRetry })
+  /** Missing while the review runs. */
+  status?: WorkingStatus
+  retry?: ReviewRetry
+}
 
 /** Keep the last completed review markers until a new verdict replaces the temporary status. */
 export function renderWorkingStatusComment(input: WorkingReviewComment): string {
-  const runUrl = sanitizeHttpsUrl(input.runUrl)
-  const previous = cleanLine(input.previousHeadline ?? '')
-  const headline = 'statusText' in input
-    ? input.statusText
-    : [
-        ['⚪ **Reviewing**', commitLink(input.repository, input.headSha)].filter(Boolean).join(' '),
-        ...(runUrl ? [`[view run](${runUrl})`] : []),
-      ].join(' · ')
-  const current = resultFromWords(extractStatusHeadline(headline))
+  const runUrl = sanitizeHttpsUrl(input.runUrl) ?? undefined
+  const policyUrl = sanitizeHttpsUrl(input.policyUrl)
+  const { result, ...status }: WorkingStatus = input.status ?? { result: 'reviewing', state: 'reviewing' }
   return [
     formatOverviewMarker(input.prNumber),
-    ...('retry' in input && input.retry ? [formatReviewRetryMarker(input.retry)] : []),
+    ...(input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    ...(current ? [formatResultMarker({ ...current, ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) })] : []),
-    headline,
-    ...(previous ? ['', `<sub>Previous: ${previous}</sub>`] : []),
-    '',
-    formatSummaryFooter({
-      ...(input.hideBranding ? { hideBranding: true } : {}),
-      ...(input.customFooter ? { customFooter: input.customFooter } : {}),
-      ...(input.reviewBrand ? { reviewBrand: input.reviewBrand } : {}),
-      ...('statusText' in input && runUrl ? { runUrl } : {}),
-      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-      includeMergeNote: false,
-    }),
+    formatResultMarker({ result, problems: [], ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
+    renderNotReviewed({
+      ...status,
+      program: programName(input),
+      ...(input.repository ? { repository: input.repository } : {}),
+      ...(input.headSha ? { headSha: input.headSha } : {}),
+      ...(runUrl ? { runUrl } : {}),
+      ...(input.previousReview ? { last: input.previousReview } : {}),
+    }, renderReviewLabel({
+      ...(runUrl ? { runUrl } : {}),
+      ...(policyUrl ? { policyUrl } : {}),
+      brand: labelBrand(input),
+      footer: [cleanDisclosureText(input.disclosure).replace(/^Automated by .*/i, ''), labelFooter(input)].filter(Boolean).join(' · '),
+    })),
   ].join('\n')
 }
 
@@ -1692,6 +1706,23 @@ export function storedProblem(finding: IdentifiedFinding): StoredProblem {
   }
 }
 
+/** The hidden lines for a review that is one text, from a release that sent no list of findings. */
+export function legacyReviewHeader(input: LegacyReviewInput): string {
+  const riskFlag = partialRiskFlag(input)
+  const riskLabel = riskFlag ? cleanLine(riskFlag.label) : ''
+  const result = input.event === 'REQUEST_CHANGES'
+    ? 'blocked'
+    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
+
+  return [
+    formatOverviewMarker(input.prNumber),
+    ...reviewedCommitMarkers(input),
+    ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}), ...unclearedReview(input.partial, result) }),
+  ].join('\n')
+}
+
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
 export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const commitRef = commitLink(input.repository, input.headSha)
@@ -1711,17 +1742,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
       : input.event === 'APPROVE'
         ? statusLine('ready', 'Ready', commitRef || undefined)
         : statusLine('work', 'Review', commitRef || undefined)
-  const result = input.event === 'REQUEST_CHANGES'
-    ? 'blocked'
-    : riskFlag?.kind ?? (input.event === 'APPROVE' ? 'ready' : 'review')
-
-  const markers: string[] = [
-    formatOverviewMarker(input.prNumber),
-    ...reviewedCommitMarkers(input),
-    ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
-    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}), ...unclearedReview(input.partial, result) }),
-  ]
+  const markers = [legacyReviewHeader(input)]
 
   const footer = formatSummaryFooter(input)
 
@@ -1732,7 +1753,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     return `- ${label} · ${cleanLine(item.body)}`
   })
 
-  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : []), ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(result), ''] : [])]
+  const partialLines = [...partialReviewLines(input.partial, input.event === 'REQUEST_CHANGES'), ...(input.notRead ? [input.notRead, ''] : []), ...(input.securityCheckSkipped ? [describeSkippedSecurityCheck(input.event === 'REQUEST_CHANGES' ? 'blocked' : 'review'), ''] : [])]
   const headerLines = [...markers, status, '', ...earlierLines(input), ...partialLines]
   const footerLines = [...reviewContextSection(input.reviewContext), footer]
   const notesBlock = commentNotes.length > 0

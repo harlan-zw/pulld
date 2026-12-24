@@ -8,7 +8,7 @@ const BANNED = [
   [/\b(?:Oops|Uh oh|Sorry|please note)\b/i, 'filler'],
 ] as const
 
-const FIRST_LINE = /^(?:🟢 \*\*(?:No (?:new )?problems found|No important problems found\. Claude left out smaller ones|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No (?:important |new )?problems (?:found|left)(?:, but a check failed| so far)\.(?: Claude left out smaller ones\.)?(?: Checks are still running\.)?)\*\*|🔴 \*\*Fix \d+ problems? before you merge\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
+const FIRST_LINE = /^(?:🟢 \*\*(?:No (?:new )?problems found|No important problems found\. Claude left out smaller ones|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No (?:important |new )?problems (?:found|left)(?:, but a check failed\.(?: Claude left out smaller ones\.)?| so far\.(?: Claude left out smaller ones\.)? Checks are still running\.|\.(?: Claude left out smaller ones\.)? Look at your checks before you merge\.))\*\*|🔴 \*\*Fix \d+ problems? before you merge\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
 
 /** What a reader sees before they open anything. Code, links and the label are not prose. */
 function visible(text: string): string {

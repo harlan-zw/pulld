@@ -102,11 +102,9 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
   const optional = outcome === 'problems' ? [...report.possible, ...report.notes] : report.notes
   const earlier = (report.earlier ?? []).filter(problem => problem.state !== 'fixed' || problem.commit === report.headSha)
   const commit = report.headSha ? ` at ${report.headSha.slice(0, 7)}` : ''
-  const where = {
-    'edits': () => undefined,
-    'branch': () => target.kind === 'branch' ? ` since ${plain(target.base)}${commit}` : '',
-    'pull request': () => pullRequest ? ` in pull request #${target.number}${commit}` : '',
-  }[target.kind]()
+  const what = target.kind === 'edits'
+    ? 'your uncommitted changes'
+    : target.kind === 'branch' ? `your changes since ${plain(target.base)}${commit}` : `pull request #${target.number}${commit}`
 
   const [update, command] = updateHint?.split(/(?<=run:) /) ?? []
   const text = plainText([
@@ -114,7 +112,7 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
     ...report.problems.map((finding, index) => problemLines(finding, report.problems.length > 1 ? `${index + 1}. ` : '', wrap, width)),
     report.mixedUp && wrap(MIXED_UP_LINE),
     report.securityCheckSkipped && wrap(describeSkippedSecurityCheck(outcome === 'problems' ? 'blocked' : 'review')),
-    (report.lostAnswer || report.unconfirmed) && [wrap(describeLostAnswer(report)), ...updateHint ? [wrap(update!), ...command ? [`  ${command}`] : []] : []].join('\n'),
+    (report.lostAnswer || report.unconfirmed) && [...describeLostAnswer(report).split('\n').map(line => wrap(line)), ...updateHint ? [wrap(update!), ...command ? [`  ${command}`] : []] : []].join('\n'),
     outcome === 'look' && report.doubt && wrap(sentence(report.doubt)),
     report.words && wrap(`The reviewer wrote: ${sentence(report.words)}`),
     report.lostBlockers && wrap(describeLostBlockers(report.lostBlockers)),
@@ -128,7 +126,7 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
     optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${noteText(finding)}`, '    ', '  '))].join('\n'),
     [
       noTest && 'You changed code but no test file.',
-      wrap(describeCoverage(report, where)),
+      wrap(describeCoverage(report, what)),
       ownReview && wrap('Reviewed with Claude Code\'s own /code-review.'),
       outcome === 'problems' && `Next: fix ${report.problems.length === 1 ? 'it' : 'them'}, then review again:\n  ${again}`,
       posted && `${posted.updated ? 'Your comment on GitHub is up to date' : 'Posted to GitHub'}:\n  ${posted.url}`,

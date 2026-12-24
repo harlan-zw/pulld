@@ -22,10 +22,10 @@ import {
   isFixedThread,
   isListedFollowUpFinding,
   keepEarlierBlocker,
+  legacyReviewHeader,
   normalizeBranchRefName,
   readFinishedReview,
   renderInlineFindingComment,
-  renderLegacyReviewComment,
   renderResolvedThreadBody,
   storedProblem,
 } from '../review-format.ts'
@@ -33,6 +33,7 @@ import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitl
 import { err, ok } from '../types.ts'
 import { readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
+import { renderReviewComment } from './review-comment.ts'
 import {
   decorateBody,
   isReviewAuthor,
@@ -242,9 +243,7 @@ export async function publishPostReview(
         findings: settled.open,
         closedProblems,
         ...(lostBlockers > 0 ? { lostBlockers } : {}),
-        suggestUpdate: options.outdatedReviewer === true
-          && settled.closed.some(problem => problem.state === 'not checked')
-          && !before.some(problem => problem.state === 'not checked'),
+        ...(options.facts?.checks ? { memory: { checks: options.facts.checks.state } } : {}),
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
         ...(proposal.value !== undefined ? { value: proposal.value } : {}),
         ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),
@@ -274,7 +273,7 @@ export async function publishPostReview(
         ...(options.securityCheckSkipped ? { securityCheckSkipped: true } : {}),
       })
     : undefined
-  const overviewBody = structured?.body ?? renderLegacyReviewComment({
+  const header = structured?.header ?? legacyReviewHeader({
     repository: options.repository,
     ...(options.reviewContext ? { reviewContext: options.reviewContext } : {}),
     ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
@@ -305,6 +304,12 @@ export async function publishPostReview(
     ...(options.customFooter ? { customFooter: options.customFooter } : {}),
     ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
     ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
+  })
+  const { body: overviewBody, title } = renderReviewComment({ ...options, ...(partial ? { partial } : {}) }, proposal, { open: settled.open, closed: closedProblems, lostBlockers }, {
+    header,
+    suggestUpdate: options.outdatedReviewer === true
+      && closedProblems.some(problem => problem.state === 'not checked')
+      && !before.some(problem => problem.state === 'not checked'),
   })
 
   let overviewId = 0
@@ -603,6 +608,7 @@ export async function publishPostReview(
   return ok({
     type: 'post_review',
     id: overviewId,
+    title,
     ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : openBlockers > 0 ? { verdict: 'blocked' as const, blockingCount: openBlockers } : {}),
     ...(uncheckedBlocker ? { uncheckedBlocker: true } : {}),
     ...(overviewUrl ? { url: overviewUrl } : {}),

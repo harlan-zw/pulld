@@ -281,7 +281,7 @@ describe('a local review that is partial', () => {
 
   it.each<[string, Review, RegExp]>([
     ['another finding blocks', { ...whole, findings: [{ ...finding, severity: 'high', confidence: 95 }] }, /^Fix 1 problem before you push\. .*A part of this review is missing, so run it again\. One finding could not be read/],
-    ['the reviewer asks for changes', veto, /^Please run the review again\. .*One finding could not be read.*The reviewer asked for changes and named no problem\./],
+    ['the reviewer asks for changes', veto, /^Please run the review again\. .*One finding could not be read.*The reviewer asked for changes\. /],
   ])('keeps the reason when %s', async (_name, blocked, text) => {
     const { exitCode, output } = await review([markPartialReview(blocked, reason)])
     expect(exitCode).toBe(1)
@@ -296,7 +296,7 @@ describe('a local review that is partial', () => {
       'preset: strict\nmergeRisk:\n  sensitivePaths: [fee.ts]\n',
     )
     expect(left).toBe(0)
-    expect(output.replaceAll(/\s+/g, ' ')).toContain(`${reason} ${second}`)
+    expect(output.replaceAll(/\s+/g, ' ')).toContain(`- ${reason} - ${second}`)
   })
 
   it('shows a long reason to the end, and gives a program no text that pings somebody', async () => {

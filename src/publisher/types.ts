@@ -8,6 +8,7 @@ import type { PublisherIdentity } from '../profile.ts'
 import type { HarnessIssueCategory, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
 import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown, ReviewVerdict } from '../review-format.ts'
 import type { Result, TaskFailure } from '../types.ts'
+import type { ReviewFacts } from './review-comment.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { normalizeStateKey } from '../protocol.ts'
 
@@ -99,6 +100,7 @@ export interface SafePublisherOptions extends ReviewBranding {
   keepEarlierBlocker?: boolean
   /** Names the files that a rule left out of the review. */
   notRead?: string
+  facts?: ReviewFacts
   /** Old names of files in this change. */
   renames?: ReadonlyMap<string, string>
   /** Those files. Nothing in them can be called fixed. */
@@ -122,7 +124,7 @@ export interface SafePublisherOptions extends ReviewBranding {
 
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
-    | { type: 'post_review', id: number, verdict?: ReviewVerdict, blockingCount?: number, uncheckedBlocker?: true, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
+    | { type: 'post_review', id: number, /** The first line of the comment, for a check. */ title?: string, verdict?: ReviewVerdict, blockingCount?: number, uncheckedBlocker?: true, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
     | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }

@@ -2,6 +2,7 @@ import type { JobEventPayload } from '../src/protocol.ts'
 import type { Scenario } from './fixtures/pull-request.ts'
 import { expect, it } from 'vitest'
 import { readFinishedReview, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { resultOf } from './fixtures/comment-result.ts'
 import { HEAD, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
@@ -39,16 +40,16 @@ it.each<[string, Partial<Scenario>]>([
 ])('ends grey with a green job when %s', async (_name, scenario) => {
   const seen = await reviewAtLimit(scenario)
   expect(seen).toMatchObject({ check: 'neutral', jobFails: false, autoMerge: scenario.autoMergeBy !== undefined })
-  expect(seen.comment).toContain('⚪ **Review incomplete** · The agent provider reached its usage limit.')
-  expect(seen.comment).toContain('The limit resets on 28 December at 13:00 UTC. This limit does not block your merge.')
+  expect(seen.comment).toContain('⚪ **Not reviewed. The plan that runs reviews here reached its limit.**')
+  expect(seen.comment).toContain('The limit resets on 28 December at 13:00 UTC. This review will not block your merge.')
 })
 
 it('posts the finished first pass as partial and ends grey when only the security pass reaches the limit', async () => {
   const seen = await reviewAtLimit({ jobs: [reviewed([]), limit()], policy: TWO_PASSES })
   expect(seen).toMatchObject({ check: 'neutral', jobFails: false, labels: ['pulld:needs-review'] })
-  expect(seen.comment).toContain('**Partial review.** The security review did not finish. The agent provider reached its usage limit.')
-  expect(seen.comment).toContain('This limit does not block your merge.')
-  expect(seen.comment).not.toContain('**Ready**')
+  expect(seen.comment).toMatch(/Reviewed \S+, but only a part of it\. The security check did not finish\. The plan that runs reviews here reached its limit\./)
+  expect(seen.comment).toContain('This review will not block your merge.')
+  expect(resultOf(seen.comment).result).not.toBe('ready')
 })
 
 it.each([undefined, 'Acme Reviewer'])('turns off its own auto-merge, also when the bot name is %s', async (botName) => {
@@ -57,14 +58,14 @@ it.each([undefined, 'Acme Reviewer'])('turns off its own auto-merge, also when t
 
 it.each<[string, Partial<Scenario>, string]>([
   ['the provider did not confirm the limit', { jobs: [limit(false)] }, 'did not confirm the limit'],
-  ['the policy enforces a finished review', { policy: 'preset: balanced\nclassifierMode: enforce\n' }, '`classifierMode: enforce`'],
-  ['the earlier review cannot be read', { commentsFail: true }, 'Could not read the earlier review'],
+  ['the policy enforces a finished review', { policy: 'preset: balanced\nclassifierMode: enforce\n' }, 'requires a finished review'],
+  ['the earlier review cannot be read', { commentsFail: true }, 'The earlier review could not be read'],
   ['another bot turned on auto-merge', { autoMergeBy: { login: 'renovate[bot]', type: 'Bot' } }, 'Turn it off before you merge.'],
 ])('stays red when %s', async (_name, scenario, reason) => {
   const seen = await reviewAtLimit(scenario)
   expect(seen).toMatchObject({ check: 'failure', jobFails: true })
   expect(seen.comment).toContain(reason)
-  expect(seen.comment).not.toContain('does not block')
+  expect(seen.comment).not.toContain('will not block')
 })
 
 it.each([
@@ -84,7 +85,7 @@ it('keeps the blocker through a partial review of its own', async () => {
     edit: rewordVisibleText,
   })
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
-  expect(seen.comment).toContain('An earlier review blocked this pull request. This review does not clear it.')
+  expect(seen.comment).toContain('🟡 **Please check 1 earlier problem. This review did not read everything.**')
   expect(readFinishedReview(seen.comment)?.problems.map(problem => problem.summary)).toEqual(['Login check is skipped'])
 })
 
@@ -105,7 +106,7 @@ it('keeps the blocked label when the earlier review cannot be read', async () =>
 it.each([HEAD, '1'.repeat(40)])('keeps an earlier blocker, its problem and its label (reviewed commit %s)', async (commit) => {
   const seen = await reviewAtLimit({ earlier: { commit, blocks: true } })
   expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
-  expect(seen.comment).toContain('🟠 **Blocked** · 1 issue to fix before merge')
+  expect(resultOf(seen.comment)).toMatchObject({ result: 'blocked' })
   expect(seen.comment).toContain('Login check is skipped')
-  expect(seen.comment).toContain('The newest review stopped. The agent provider reached its usage limit.')
+  expect(seen.comment).toContain('The newest review stopped, because the plan that runs reviews here reached its limit. This is the last finished one.')
 })

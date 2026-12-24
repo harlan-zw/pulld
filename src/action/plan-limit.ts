@@ -1,4 +1,5 @@
 import type { GitHubRestHelper } from '../github.ts'
+import type { WorkingStatus } from '../review-format.ts'
 import { githubObject } from '../github-auth.ts'
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
@@ -15,52 +16,70 @@ export function formatResetTime(retryAt: string | undefined, now: number = Date.
 /** Why a limit still blocks the merge. Without a reason, the check is grey. */
 export type LimitBlock = 'unconfirmed' | 'earlier_problem' | 'partial_review' | 'unread_history' | 'unread_policy' | 'policy' | 'auto_merge'
 
-const BLOCK_REASON: Record<LimitBlock, string> = {
-  unconfirmed: 'The provider did not confirm the limit, so the check stays red.',
-  earlier_problem: 'An earlier review found a problem. The check stays red until a new review finishes.',
-  partial_review: 'The last review of this commit was only partial, so the check stays red.',
-  unread_history: 'Could not read the earlier review, so the check stays red.',
-  unread_policy: 'Could not read the review policy of this repository, so the check stays red.',
-  policy: 'This repository requires a finished review (`classifierMode: enforce`), so the check stays red.',
-  auto_merge: 'Could not confirm that auto-merge is off. Turn it off before you merge.',
+const BLOCK_REASON: Record<LimitBlock, string | undefined> = {
+  unconfirmed: 'The provider did not confirm the limit',
+  earlier_problem: 'The last review found a problem',
+  partial_review: 'The last review of this commit was only partial',
+  unread_history: 'The earlier review could not be read',
+  unread_policy: 'The review rules of this repository could not be read',
+  policy: 'This repository requires a finished review',
+  auto_merge: undefined,
 }
 
 export interface PlanLimit {
   block: LimitBlock | undefined
-  comment: string
+  status: WorkingStatus
+  /** The same facts as one text, for the check. */
   summary: string
-  /** Fits in the one line that a partial review has for its reason. */
+  /** Why a review with findings is only partial. */
   partialReason: string
   conclusion: 'neutral' | 'failure'
 }
 
-/** Status readers use the first line of the comment, so the result name stays there. */
-export function describePlanLimit(options: { result: string, retryAt?: string | undefined, block?: LimitBlock | undefined, now?: number }): PlanLimit {
+export function describePlanLimit(options: { retryAt?: string | undefined, block?: LimitBlock | undefined, now?: number }): PlanLimit {
   const { block } = options
-  const reset = formatResetTime(options.retryAt, options.now)
-  const cause = 'The agent provider reached its usage limit.'
+  const resets = formatResetTime(options.retryAt, options.now)
+  const reason = block && BLOCK_REASON[block]
+  const cause = 'The plan that runs reviews here reached its limit.'
   const facts = [
-    ...(reset ? [`The limit resets on ${reset}.`] : []),
-    block ? BLOCK_REASON[block] : 'This limit does not block your merge.',
+    ...(resets ? [`The limit resets on ${resets}.`] : []),
+    reason ? `${reason}, so the review check fails until a review finishes.` : block ? 'The review check fails until a review finishes.' : 'This review will not block your merge.',
+    ...(block === 'auto_merge' ? ['Auto-merge may still be on. Turn it off before you merge.'] : []),
   ].join(' ')
-  const next = `${facts} Request a new review after the ${reset ? 'reset' : 'limit resets'}.`
   return {
     block,
-    comment: `${block ? '🔴' : '⚪'} **${options.result}** · ${cause}\n\n${next}`,
-    summary: `${cause} ${next}`,
-    partialReason: `The security review did not finish. ${cause} ${facts}`,
+    status: {
+      result: 'incomplete',
+      state: 'limit',
+      ...(resets ? { resets } : {}),
+      ...(reason ? { effect: `${reason}, so the review check fails until a review finishes.` } : {}),
+      ...(block ? { blocks: true } : {}),
+      ...(block === 'auto_merge' ? { autoMergeMayBeOn: true } : {}),
+    },
+    summary: `${cause} ${facts} Run the review again after the ${resets ? 'reset' : 'limit resets'}.`,
+    partialReason: `The security check did not finish. ${cause} ${facts}`,
     conclusion: block ? 'failure' : 'neutral',
   }
 }
 
-const STATUS_LINE = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
-const NOTE_START = '<sub>The newest review stopped. '
+const STATUS_LINE = /^[⚪🟡🟢🟠🟣🔴]\s+\*\*/u
+const NOTE_MARKER = '<!-- pulld:newest-stopped -->'
+const OLD_NOTE_START = '<sub>The newest review stopped. '
 
 /** Shows the earlier review again, with its problems, and says under the result why there is no newer one. */
 export function noteOnEarlierReview(body: string, limit: PlanLimit): string {
-  const lines = body.split(/\r?\n/).filter(line => !line.startsWith(NOTE_START))
-  const status = lines.findIndex(line => STATUS_LINE.test(line))
-  return [...lines.slice(0, status + 1), `${NOTE_START}${limit.summary}</sub>`, ...lines.slice(status + 1)].join('\n')
+  const lines = body.split(/\r?\n/).filter(line => !line.endsWith(NOTE_MARKER) && !line.startsWith(OLD_NOTE_START))
+  const found = lines.findIndex(line => STATUS_LINE.test(line))
+  // Our hidden lines stay first, because the next run finds the comment by them.
+  const status = found >= 0 ? found : lines.findLastIndex(line => line.startsWith('<!--'))
+  const note = [
+    'The newest review stopped, because the plan that runs reviews here reached its limit.',
+    'This is the last finished one.',
+    'The review check fails until a review finishes.',
+    `Run it again after ${limit.status.resets ?? 'the limit resets'}.`,
+  ].join(' ')
+  const rest = lines.slice(status + 1)
+  return [...lines.slice(0, status + 1), '', `${note} ${NOTE_MARKER}`, '', ...rest].join('\n').replaceAll(/\n{3,}/g, '\n\n')
 }
 
 const DISABLE_AUTO_MERGE = `mutation($pullRequestId: ID!) {

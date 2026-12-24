@@ -184,7 +184,7 @@ describe('repair lineage marker roundtrip', () => {
 
     const status = renderWorkingStatusComment({
       prNumber: 12,
-      statusText: '⚪ **Waiting** · no Pulld daemon online',
+      status: { result: 'waiting', state: 'waiting' },
       repairLineage: lineage,
     })
     expect(extractRepairLineage(status)).toEqual(lineage)

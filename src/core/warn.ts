@@ -3,7 +3,7 @@ import { isGeneratedPath, splitDiffFiles } from '../review-diff.ts'
 
 export interface FileToRead {
   path: string
-  line: number
+  line?: number
   reason: string
 }
 

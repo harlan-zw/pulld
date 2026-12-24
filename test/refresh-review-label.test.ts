@@ -1,7 +1,9 @@
 import { Buffer } from 'node:buffer'
 import { describe, expect, it } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
-import { renderCanonicalReviewComment } from '../src/review-format.ts'
+import { renderReview } from '../src/core/render.ts'
+import { stopWaiting } from '../src/core/update-checks.ts'
+import { canonicalReview, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
 const repository = 'owner/repo'
@@ -28,6 +30,12 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
       findings: [],
       changesRequested: scenario.startsWith('blocked'),
     }),
+  }
+  if (scenario.startsWith('waits')) {
+    const { header } = canonicalReview({ repository, prNumber: pr.number, headSha, baseRef: base.ref, reviewedBaseSha: base.sha, findings: [], memory: { checks: 'running' } })
+    comment.body = `${header}\n${renderReview({ repository, headSha, problems: [], possible: [], notes: [], files: 2, checks: { state: 'running' } }, '<sub>Automated review</sub>')}`
+    if (scenario.endsWith('after the wait'))
+      comment.body = stopWaiting(comment.body)!
   }
   if (scenario === 'edited to blocked')
     comment.body = comment.body.replace('🟢 **Ready**', '🟠 **Blocked**')
@@ -62,6 +70,8 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
         writes.push(`${method} ${path}`)
         if (scenario === 'denied')
           return Response.json({}, { status: 403 })
+        if (path === '/issues/comments/91')
+          comment.body = JSON.parse(String(init?.body)).body
         if (method === 'DELETE')
           labels.delete(decodeURIComponent(path.split('/').at(-1)!))
         if (path === '/issues/47/labels' && method === 'POST')
@@ -106,7 +116,7 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
         const failed = path.includes(mergeSha) && scenario === 'merge failed'
         if (path.includes(mergeSha) && !failed)
           return Response.json({ check_runs: [] })
-        return Response.json({ check_runs: [{ name: 'test', status: scenario === 'pending' ? 'in_progress' : 'completed', conclusion: failed ? 'failure' : 'success' }] })
+        return Response.json({ check_runs: [{ name: 'test', status: scenario.endsWith('pending') ? 'in_progress' : 'completed', conclusion: failed ? 'failure' : 'success' }] })
       }
       if (path.endsWith('/status'))
         return Response.json({ statuses: [] })
@@ -115,10 +125,25 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
       return Response.json({}, { status: 404 })
     },
   })
-  return { response, labels, writes, reads }
+  return { response, labels, writes, reads, body: comment.body }
 }
 
 describe('review label refresh after CI', () => {
+  it.each(['waits', 'waits, and a run ended after the wait'])('finishes the comment too, once: %s', async (scenario) => {
+    const { response, writes, body, labels } = await refresh(scenario)
+    expect(response).toMatchObject({ _tag: 'Ok', value: { shouldFail: false } })
+    expect(writes[0]).toBe('PATCH /issues/comments/91')
+    expect(writes.filter(write => write.startsWith('PATCH'))).toHaveLength(1)
+    expect(body).toContain('🟢 **No problems found.**')
+    expect(body).toContain('Checks passed.')
+    expect(body).not.toMatch(/still running|had not finished/)
+    expect(labels).toContain('pulld:ready')
+  })
+
+  it('leaves a waiting comment alone while a check runs', async () => {
+    expect((await refresh('waits, pending')).body).toContain('Checks are still running.')
+  })
+
   it.each([
     ['late success', 'pulld:needs-review', 'pulld:ready'],
     ['default publisher', 'pulld:needs-review', 'pulld:ready'],

@@ -5,6 +5,6 @@
 **Fix:** Look for `Pulldemon /raw` on line 99.
 
 **This change:** The site now says Pulldemon everywhere. Commands and file paths stay the same.  
-Read all 9 changed files at [`7aacb9c`](https://github.com/harlan-zw/pulld/commit/7aacb9ccad937ae22b22f75d34e7633af71741fd). Tests not run.
+Reviewed [`7aacb9c`](https://github.com/harlan-zw/pulld/commit/7aacb9ccad937ae22b22f75d34e7633af71741fd): all 9 changed files. Tests not run.
 
-<sub>Automated review by <a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="14" height="14" alt="" align="absmiddle"> Pulldemon</a> with Claude Opus 5.5 · [logs](https://github.com/harlan-zw/pulld/actions/runs/49693563596) · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>
+<sub>Automated review by <a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="14" height="14" hspace="3" alt="" align="absmiddle">Pulldemon</a> with Claude Opus 5.5 · [logs](https://github.com/harlan-zw/pulld/actions/runs/49693563596) · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>

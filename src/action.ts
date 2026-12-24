@@ -24,8 +24,9 @@ import type {
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
+import type { ReviewFacts } from './publisher/review-comment.ts'
 import type { ZeroTouchEventInput } from './repo-policy.ts'
-import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewCapacityReason, ReviewRetry, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
+import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewCapacityReason, ReviewRetry, ReviewRiskFlag, ReviewScoreBreakdown, WorkingStatus } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { ArchitectureStatus, FourAxisClassification, JsonObject, Result, RiskLevel, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -35,10 +36,10 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
-import { describePlanLimit, noteOnEarlierReview, stopOwnAutoMerge } from './action/plan-limit.ts'
+import { describePlanLimit, formatResetTime, noteOnEarlierReview, stopOwnAutoMerge } from './action/plan-limit.ts'
 import { refreshReviewLabel } from './action/refresh-label.ts'
 import { createReviewLabels } from './action/review-labels.ts'
-import { readPullRequestStatus } from './action/review-status.ts'
+import { readPullRequestStatus, readReviewCi } from './action/review-status.ts'
 import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
@@ -104,6 +105,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
+import { notReviewedHeadline } from './core/render.ts'
 import { blocksMerge } from './core/result.ts'
 import { EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
@@ -189,7 +191,6 @@ import {
 import { reviewContext } from './review-context.ts'
 import { fitReviewDiff, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder } from './review-diff.ts'
 import {
-  commitLink,
   describePartialReview,
   describeUnprovenRead,
   describeUnreadFiles,
@@ -369,6 +370,15 @@ export interface DeferredCompletionInfo {
   summary: string
 }
 
+/** A plan limit has its own text, with the time of the reset. */
+const CAPACITY_CAUSES: Partial<Record<ReviewCapacityReason, string>> = {
+  daemon_offline: 'the machine that runs reviews here is offline',
+  daemon_busy: 'the machine that runs reviews here is busy',
+  deferred: 'the machine that runs reviews here put it off',
+}
+const UNREAD_PULL_REQUEST = 'The pull request could not be read again before the review.'
+/** Why a machine put a review off, in the words of the comment. */
+const DEFERRED_STATES: Record<string, WorkingStatus['state']> = { paused: 'paused', daily_budget: 'spent' }
 const DEFERRED_COMPLETION_MESSAGE_RE = /^\[pulld:deferred:([\w-]+)\]\s*(\S[\s\S]*)$/i
 
 export function parseDeferredCompletionMessage(message: string | undefined): DeferredCompletionInfo | null {
@@ -899,7 +909,7 @@ async function registerRelayJob(options: {
   signal: AbortSignal | undefined
   privateDetails: readonly string[]
   log: (message: string) => void
-}): Promise<Result<Response, TaskFailure & { conclusion: 'failure' | 'neutral', githubRetry?: string }>> {
+}): Promise<Result<Response, TaskFailure & { conclusion: 'failure' | 'neutral', githubDown?: { retryAt?: string } }>> {
   const budgetMs = Math.max(1, Math.floor(Math.min(options.timeoutSec, 30) * 1000))
   const deadline = Date.now() + budgetMs
   // Limit retry scheduling only. The relay may already have accepted an in-flight POST.
@@ -935,14 +945,12 @@ async function registerRelayJob(options: {
           continue
       }
       // Never copy relay-provided prose into GitHub comments or check summaries.
-      const githubRetry = delayMs > 0 && delayMs <= 86_400_000
-        ? `Rerun the workflow after ${new Date(Math.ceil(retryAt / 1000) * 1000).toISOString().slice(0, 19).replace('T', ' ')} UTC.`
-        : 'Rerun the workflow later.'
+      const resets = delayMs <= 86_400_000 ? formatResetTime(new Date(retryAt).toISOString()) : undefined
       return err({
         _tag: 'Transient',
         conclusion: 'failure',
-        githubRetry,
-        message: `[github_unavailable] GitHub could not verify the pull request. ${githubRetry}`,
+        githubDown: resets ? { retryAt: resets } : {},
+        message: `[github_unavailable] GitHub could not verify the pull request. Rerun the workflow ${resets ? `after ${resets}` : 'later'}.`,
       })
     }
     const status = response.status
@@ -1307,6 +1315,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let forceFullReview = false
   let outsideIssue = false
   let textLeftOut: string | undefined
+  let leftOutNote: string | undefined
   const authorSource = { owner: parsedRepo.value.owner, repoPath, github: hasGitHubAuth ? githubHelper : undefined }
 
   // With a personal token, our comment belongs to a person, so GitHub starts a run for it. That run would answer itself.
@@ -1887,6 +1896,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     effectiveContextJson = { ...context, prText: 'Left out. The author is outside the repository.' }
     // A deleted account has no login.
     const login = String(githubObject(payloadPr.user)?.login ?? '').replace(/[^\w[\]-]/g, '').slice(0, 64)
+    leftOutNote = `The title and description were left out, because ${login ? `${login} is not in \`outsideAuthors\`` : 'the author is outside the repository'}`
     textLeftOut = `Title and description left out · ${login ? `${login} is not in outsideAuthors` : 'the author is outside the repository'}`
     log(`[pulld] system: ${textLeftOut}.`)
     if (/\[bot\]$/i.test(login) && allowsOutsideAuthor(outsideAuthors, login.replace(/\[bot\]$/i, '')))
@@ -2874,6 +2884,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
         // The policy lists this author for title and description fixes, so the agent gets the text after all.
         textLeftOut = undefined
+        leftOutNote = undefined
         const identityConformanceDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
           ? resolvedIdentity.disclosure.trim()
           : undefined
@@ -3009,7 +3020,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           completed_at: new Date().toISOString(),
           ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
           output: {
-            title: blocked ? 'Changes needed' : 'No reviewable changes since last review',
+            title: blocked ? 'Fix the problems of the last review.' : 'Nothing new to review.',
             summary: message,
           },
         },
@@ -3214,7 +3225,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         prNumber: effectivePrNumber,
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
-        ...(previousHeadline ? { previousHeadline } : {}),
         ...(previousReview ? { previousReview } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
       })
@@ -3277,7 +3287,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ? { retry: { reason, headSha: options.headSha, baseSha: verifiedPolicyBaseSha, baseRef: explicitPolicyBaseBranch } }
       : {}
 
-  const updateWorkingCommentStatus = async (statusText: string, reason?: ReviewCapacityReason, body?: string): Promise<void> => {
+  const updateWorkingCommentStatus = async (status: WorkingStatus, reason?: ReviewCapacityReason, body?: string): Promise<void> => {
     if (workingCommentId === undefined || effectivePrNumber === undefined || workingRunMarker === undefined)
       return
     const commentPath = `${repoPath}/issues/comments/${workingCommentId}`
@@ -3294,11 +3304,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const statusBody = body ?? renderWorkingStatusComment({
       ...branding,
       prNumber: effectivePrNumber,
-      statusText,
+      repository: options.repository,
+      headSha: options.headSha,
+      status,
       ...reviewRetryFor(reason),
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
       ...(hasRepairLineage(priorRepairLineage) ? { repairLineage: priorRepairLineage } : {}),
-      ...(previousHeadline ? { previousHeadline } : {}),
       ...(previousReview ? { previousReview } : {}),
       ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
       ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
@@ -3385,16 +3396,23 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     return true
   }
 
-  const cleanupPreFlightFailure = async (
-    statusText: string,
-    checkTitle: string,
-    summary: string,
+  /** `blocks` also covers a job that ends red beside a grey check. */
+  const failedReview = (cause?: string, result: WorkingStatus['result'] = 'error'): WorkingStatus => ({ result, state: 'failed', ...(cause ? { cause } : {}), blocks: true })
+  const securityStopped = failedReview('The security check did not finish.', 'incomplete')
+  const answerMissing = failedReview('The reviewer left out an answer that this repository requires.', 'incomplete')
+  const noAnswer: WorkingStatus = { result: 'skipped', state: 'failed', cause: 'The reviewer gave no answer.' }
+  const brokenTool = failedReview('A tool setting of this repository does not work.')
+
+  /** The comment is for everyone. The check also holds the technical detail. */
+  const stopReview = async (
+    status: WorkingStatus,
+    detail: string,
     conclusion: 'neutral' | 'failure' = 'neutral',
     retryReason?: ReviewCapacityReason,
   ): Promise<void> => {
     await progressProjector?.stop()
-    await updateWorkingCommentStatus(statusText, retryReason)
-    await completeCheckRun(conclusion, checkTitle, summary)
+    await updateWorkingCommentStatus(status, retryReason)
+    await completeCheckRun(conclusion, notReviewedHeadline(status), detail)
     await reviewLabels?.set(null)
   }
 
@@ -3493,8 +3511,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       _tag: 'Permanent',
       message: securityDiffIncompleteReason,
     }
-    const statusLabel = securityDiffTruncated ? 'PR diff truncated' : 'PR diff unavailable'
-    await cleanupPreFlightFailure(`🔴 **Security pass incomplete** · ${statusLabel}`, 'Security pass incomplete', failure.message, 'failure')
+    await stopReview(failedReview(securityDiffTruncated ? 'The change is too large for the security check.' : 'GitHub did not return the change for the security check.', 'incomplete'), failure.message, 'failure')
     return err(failure)
   }
 
@@ -3544,7 +3561,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(options.signal ? { signal: options.signal } : {}),
     })
     if (oidc._tag === 'Err') {
-      await cleanupPreFlightFailure('⚪ **Error** · failed to authenticate with the relay', 'Review failed', oidc.error.message)
+      await stopReview(failedReview('The review service did not accept the sign-in.'), oidc.error.message)
       return oidc
     }
     relayAuthToken = oidc.value
@@ -3584,7 +3601,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(snapshotMaxBytes !== undefined ? { maxBytes: snapshotMaxBytes } : {}),
     })
     if (built._tag === 'Err') {
-      await cleanupPreFlightFailure('⚪ **Error** · failed to build repository snapshot', 'Review failed', built.error.message)
+      await stopReview(failedReview('The repository could not be copied for the review.'), built.error.message)
       return built
     }
 
@@ -3595,7 +3612,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       const aad = formatSnapshotAad(jobId, options.repository)
       const sealed = sealBytes(uploadBody, encryptionPublicKey, aad)
       if (sealed._tag === 'Err') {
-        await cleanupPreFlightFailure('⚪ **Error** · failed to encrypt repository snapshot', 'Review failed', sealed.error.message)
+        await stopReview(failedReview('The repository could not be copied for the review.'), sealed.error.message)
         return sealed
       }
       uploadBody = new Uint8Array(encodeSealedSnapshot(sealed.value))
@@ -3617,7 +3634,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       log,
     })
     if (uploadRes._tag === 'Err') {
-      await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', uploadRes.error.message)
+      await stopReview(failedReview('The repository could not be sent to the review.'), uploadRes.error.message)
       return uploadRes
     }
     const { endpoint: uploadEndpoint, response: uploadResponse } = uploadRes.value
@@ -3629,7 +3646,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ? `Relay snapshot upload failed with HTTP ${uploadResponse.status}: ${detail}`
           : `Relay snapshot upload failed with HTTP ${uploadResponse.status}.`,
       }
-      await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', failure.message)
+      await stopReview(failedReview('The repository could not be sent to the review.'), failure.message)
       return err(failure)
     }
     const uploadJson = await uploadResponse.json().catch(() => null)
@@ -3649,7 +3666,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     else {
       if (!options.workspaceDir) {
         const failure: TaskFailure = { _tag: 'Configuration', message: 'workspaceDir is required to load custom tool files.' }
-        await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', failure.message)
+        await stopReview(brokenTool, failure.message)
         return err(failure)
       }
       const toolBwrap = await resolveSessionBwrapAvailable()
@@ -3665,7 +3682,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(options.signal ? { signal: options.signal } : {}),
         })
         if (loaded._tag === 'Err') {
-          await cleanupPreFlightFailure('⚪ **Error** · failed to load custom tool', 'Review failed', loaded.error.message)
+          await stopReview(brokenTool, loaded.error.message)
           return loaded
         }
         customLoadedTools.push(...loaded.value.tools)
@@ -3691,7 +3708,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
       catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error)
-        await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', message)
+        await stopReview(brokenTool, message)
         return err({ _tag: 'Configuration', message })
       }
     }
@@ -3707,7 +3724,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
       catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error)
-        await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', message)
+        await stopReview(brokenTool, message)
         return err({ _tag: 'Configuration', message })
       }
     }
@@ -3721,7 +3738,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         _tag: 'Configuration',
         message: `Unknown allowed tool(s): ${missingTools.join(', ')}. Register them via automation tools or the tools input.`,
       }
-      await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', failure.message)
+      await stopReview(brokenTool, failure.message)
       return err(failure)
     }
     const summariesByName = new Map(resolvedToolRegistry.list().map(summary => [summary.name, summary]))
@@ -3824,21 +3841,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     log,
   })
   if (registerRes._tag === 'Err') {
-    const { conclusion, githubRetry, ...failure } = registerRes.error
-    if (githubRetry) {
-      const commit = /^[a-f\d]{40}$/i.test(options.headSha) ? commitLink(options.repository, options.headSha) : 'this commit'
-      const summary = `GitHub could not verify the pull request for ${commit}. ${githubRetry}`
-      await cleanupPreFlightFailure(`⚪ **Review incomplete** · ${summary}`, 'Review incomplete', summary, conclusion)
-    }
-    else {
-      await cleanupPreFlightFailure('⚪ **Error** · failed to register job with the relay', 'Review failed', failure.message, conclusion)
-    }
+    const { conclusion, githubDown, ...failure } = registerRes.error
+    const status = githubDown
+      ? { ...failedReview('GitHub could not confirm this pull request.', 'incomplete'), ...(githubDown.retryAt ? { resets: githubDown.retryAt } : {}) }
+      : failedReview('The review service did not take this review.')
+    await stopReview(status, failure.message, conclusion)
     return err(failure)
   }
 
   const finishWaiting = async (id: string, reason: 'daemon_offline' | 'daemon_busy', rounds: VerifyRoundSummary[], waitSec?: number) => {
     const busy = reason === 'daemon_busy'
-    const status = busy ? 'daemon busy' : 'no daemon online'
     const retry = busy
       ? 'Re-run the workflow on the latest commit when a slot opens.'
       : 'Re-run the workflow on the latest commit when the daemon reconnects.'
@@ -3846,7 +3858,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ? 'No daemon is currently connected to the relay.'
       : `No daemon claimed the job within ${waitSec}s.`
     const message = `${busy ? 'Daemon busy. ' : ''}${detail} ${retry}`
-    await cleanupPreFlightFailure(`⚪ **Waiting** · ${status}. ${retry}`, busy ? 'Daemon busy' : 'Waiting for daemon', message, 'neutral', reason)
+    await stopReview({ result: 'waiting', state: busy ? 'busy' : 'waiting' }, message, 'neutral', reason)
     const neutral: ActionRunResult = {
       jobId: id,
       status: 'neutral',
@@ -3922,13 +3934,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const checkQueuedReview = async () => {
     const res = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
     if (res._tag === 'Err')
-      return 'Could not verify the queued review. Check GitHub access and retry.'
+      return UNREAD_PULL_REQUEST
     const pr = githubObject(res.value.data)
     const base = githubObject(pr?.base)
     if (pr?.state !== 'open' || pr.draft !== false)
-      return 'The pull request is no longer open for review.'
+      return 'The pull request is closed or a draft.'
     if (githubObject(pr.head)?.sha !== options.headSha || base?.sha !== effectiveDiffBaseSha || base?.ref !== explicitPolicyBaseBranch)
-      return 'The pull request changed. Request a review of the current revision.'
+      return 'The pull request has changed since. Its newest commit needs its own review.'
   }
 
   const effectiveJobId = isPlainObject(registerJson) && typeof registerJson.id === 'string'
@@ -4974,7 +4986,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     await Promise.allSettled([...pendingToolRequests])
 
   if (streamResult._tag === 'Err') {
-    await cleanupPreFlightFailure('⚪ **Error** · lost connection to the relay', 'Review incomplete', streamResult.error.message)
+    await stopReview(failedReview('The connection to the review was lost.'), streamResult.error.message)
     return streamResult
   }
 
@@ -4984,16 +4996,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         `Connected worker(s) (${relayIncompatibleWorkers}) cannot run ${trustTier} jobs for backend "${effectiveAgent}"${effectiveModel ? ` (model "${effectiveModel}")` : ''}; no compatible worker claimed the job within ${offlineWaitSec}s.`,
         { privateDetails: actionPrivateDetails },
       )
-      await cleanupPreFlightFailure(
-        [
-          '🟠 **Blocked** · No connected daemon can run this job.',
-          ...(effectiveAgent === 'auto' && !effectiveModel ? [] : [chooseAnotherProgram({ backend: effectiveAgent, ...(effectiveModel ? { model: effectiveModel } : {}) })]),
-          trustTier === 'untrusted' ? 'Enable Claude Code, OpenCode or a local model on a daemon.' : 'Run "pulldemon status" on the daemon.',
-        ].join(' '),
-        'Incompatible worker',
-        incompatibleMessage,
-        'failure',
-      )
+      const remedy = [
+        'No machine that runs reviews here may take this one.',
+        ...(effectiveAgent === 'auto' && !effectiveModel ? [] : [chooseAnotherProgram({ backend: effectiveAgent, ...(effectiveModel ? { model: effectiveModel } : {}) })]),
+        trustTier === 'untrusted' ? 'Enable Claude Code, OpenCode or a local model on that machine.' : 'Run "pulldemon status" on that machine.',
+      ].join(' ')
+      await stopReview({ ...failedReview(undefined, 'incomplete'), remedy }, incompatibleMessage, 'failure')
       const failed: ActionRunResult = {
         jobId: effectiveJobId,
         status: 'failed',
@@ -5015,7 +5023,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (retriedClaim) {
     const reason = stoppedReview ?? await checkQueuedReview()
     if (reason) {
-      await cleanupPreFlightFailure(`⚪ **Skipped** · ${reason}`, 'Review skipped', reason)
+      await stopReview({ result: 'skipped', state: reason === UNREAD_PULL_REQUEST ? 'failed' : 'skipped', cause: reason }, reason)
       return returnNeutralNoOp(reason)
     }
   }
@@ -5050,13 +5058,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   if (finalStatus === 'cancelled') {
     const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
     if (deferredInfo) {
-      await cleanupPreFlightFailure(
-        `⚪ **Deferred** · ${deferredInfo.summary}`,
-        `Deferred (${deferredInfo.reason})`,
-        deferredInfo.summary,
-        'neutral',
-        'deferred',
-      )
+      await stopReview({ result: 'deferred', state: DEFERRED_STATES[deferredInfo.reason] ?? 'busy' }, deferredInfo.summary, 'neutral', 'deferred')
       const neutral: ActionRunResult = {
         jobId: effectiveJobId,
         status: 'neutral',
@@ -5114,7 +5116,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const published: PublishedOutput[] = []
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
   let uncheckedBlocker = false
-  let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
   let autoRepairSummary: AutoRepairRunSummary | undefined
   let skippedRepairReason: string | undefined
   let autoMergeUnsafeStateReason: string | undefined
@@ -5169,7 +5170,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   /** False when auto-merge may still be on without a person behind it. */
   const stopAutoMerge = async (): Promise<boolean> => options.dryRun || effectivePrNumber === undefined || !hasGitHubAuth
     || await stopOwnAutoMerge({ github: githubHelper, repoPath, prNumber: effectivePrNumber, ownLogin: await readOwnLogin() })
-  const readPlanLimit = async (result: string, reported: typeof limit): Promise<PlanLimit> => {
+  const readPlanLimit = async (reported: typeof limit): Promise<PlanLimit> => {
     const merges = await stopAutoMerge()
     // The label was set by the last finished review, so it still counts when the comments cannot be read.
     const blocked = blocksMerge(previousReview) || lostBlockers > 0 || openProblems(earlierProblems, dismissedFingerprints).some(isBlockingFinding) || (priorOverviewLookupFailed && effectivePrLabels.includes('pulld:blocked'))
@@ -5182,7 +5183,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ['policy', repoConfig.classifierMode === 'enforce'],
       ['auto_merge', !merges],
     ]
-    return describePlanLimit({ result, retryAt: reported.retryAt, block: reasons.find(([, applies]) => applies)?.[0] })
+    return describePlanLimit({ retryAt: reported.retryAt, block: reasons.find(([, applies]) => applies)?.[0] })
   }
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
@@ -5380,7 +5381,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
               provider_capacity: 'The agent provider reached its usage limit',
             }[reason]
             if (reason === 'provider_capacity')
-              planLimit = await readPlanLimit('Security pass incomplete', securityRes.value)
+              planLimit = await readPlanLimit(securityRes.value)
           }
           else {
             securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
@@ -5424,16 +5425,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // it shows its findings, never reads as Ready, and never merges. It fails the check unless a plan limit is the only cause.
     if (postReviewProposal !== undefined && (securityDiffIncompleteReason || securityPassIncompleteReason || unreadParts.length > 0)
       && (!securityPassIncompleteReason || (postReviewProposal.findings !== undefined && !primaryHasUnstructuredReview))) {
+      const gap = securityDiffIncompleteReason
+        ? partialDiffReason
+        : securityPassIncompleteReason && planLimit
+          ? unreadParts.length > 0 ? 'The security check did not finish' : planLimit.partialReason
+          : securityPassIncompleteReason && ['The security check did not finish', securityCapacityReason && CAPACITY_CAUSES[securityCapacityReason]].filter(Boolean).join(', because ')
       partialReview = {
-        reason: [
-          securityDiffIncompleteReason ? partialDiffReason : undefined,
-          unreadParts.length > 0 ? PARTIAL_ANSWER_REASON : undefined,
-          securityPassIncompleteReason && !securityDiffIncompleteReason
-            ? planLimit
-              ? unreadParts.length > 0 ? 'The security review did not finish.' : planLimit.partialReason
-              : redactSecrets(`The security review did not finish: ${securityPassIncompleteReason}`, { privateDetails: actionPrivateDetails })
-            : undefined,
-        ].flatMap(reason => reason?.replace(/[.\s]+$/, '') ?? []).join('. '),
+        reason: [gap, unreadParts.length > 0 ? PARTIAL_ANSWER_REASON : undefined]
+          .flatMap(reason => reason?.replace(/[.\s]+$/, '') ?? [])
+          .join('. '),
+        ...(gap ? { gap } : {}),
         unreadParts,
         ...(planLimit?.conclusion !== 'neutral' || unreadParts.length > 0 ? { failedCommit: options.headSha } : {}),
         omittedFiles: omittedDiffFiles,
@@ -5447,7 +5448,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (!partialReview) {
         postReviewProposal = undefined
         if (workingCommentId !== undefined) {
-          await updateWorkingCommentStatus(planLimit?.comment ?? `🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
+          await updateWorkingCommentStatus(planLimit?.status ?? securityStopped, securityCapacityReason)
           securityFailureStatusUpdated = true
         }
       }
@@ -5455,7 +5456,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (!planLimit) {
         securityFailureCheckCompleted = await completeCheckRun(
           'failure',
-          'Security pass incomplete',
+          'The security check did not finish.',
           `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
         )
       }
@@ -5570,12 +5571,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       partialReview = undefined
       await progressProjector?.stop()
       if (workingCommentId !== undefined) {
-        await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
+        await updateWorkingCommentStatus(answerMissing)
         enforceFailureStatusUpdated = true
       }
       enforceFailureCheckCompleted = await completeCheckRun(
         'failure',
-        'Review incomplete',
+        notReviewedHeadline(answerMissing),
         `${enforceIncompleteReason} ${rerunInstruction} once structured review evidence can complete.`,
       )
     }
@@ -5673,7 +5674,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           }
         })()
       : undefined
-    postReviewScoreBreakdown = reviewScoreBreakdown
 
     const rawMainProposals = finalProposals
       .filter(
@@ -5748,6 +5748,17 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     })()
 
     await progressProjector?.stop()
+    const reviewFacts: ReviewFacts = {
+      ...(reviewFiles ?? capturedDiff?.files ? { files: (reviewFiles ?? capturedDiff!.files).length } : {}),
+      ...(typeof payloadPr?.title === 'string' ? { title: payloadPr.title } : {}),
+      ...(snapshotUrl === undefined || snapshotHeadVerified === false ? { linesOnly: true } : {}),
+      ...(leftOutNote ? { leftOut: leftOutNote } : {}),
+      gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
+      ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
+      checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
+        ? (await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository }, explicitPolicyBaseBranch, undefined, checkRunId)).checks
+        : undefined,
+    }
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
@@ -5819,6 +5830,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(partialReview ? { partial: partialReview } : {}),
         ...(checksEarlier ? {} : { outdatedReviewer: true }),
         ...(notRead ? { notRead } : {}),
+        facts: reviewFacts,
         ...(capturedDiff?.skippedFiles?.length ? { unreadFiles: capturedDiff.skippedFiles } : {}),
         renames,
         ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
@@ -5841,11 +5853,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (publishRes._tag === 'Err') {
         if (securityPassIncompleteReason) {
           if (!securityFailureStatusUpdated)
-            await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
+            await updateWorkingCommentStatus(securityStopped, securityCapacityReason)
           if (!securityFailureCheckCompleted) {
             await completeCheckRun(
               'failure',
-              'Security pass incomplete',
+              'The security check did not finish.',
               `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
             )
           }
@@ -5854,13 +5866,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           if (!enforceFailureCheckCompleted) {
             await completeCheckRun(
               'failure',
-              'Review incomplete',
+              notReviewedHeadline(answerMissing),
               `${enforceIncompleteReason} ${rerunInstruction} once structured review evidence can complete.`,
             )
           }
         }
         else {
-          await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message, partialReview ? 'failure' : 'neutral')
+          await stopReview(failedReview('GitHub did not take the comment of this review.'), publishRes.error.message, partialReview ? 'failure' : 'neutral')
         }
         if (securityPassIncompleteReason || enforceIncompleteReason)
           await reviewLabels?.set(null)
@@ -6082,54 +6094,55 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
+    const title = published.findLast(item => item.type === 'post_review')?.title
     if (securityPassIncompleteReason) {
       if (!securityFailureStatusUpdated && !postReviewPublished && workingCommentId !== undefined) {
-        await updateWorkingCommentStatus(planLimit?.comment ?? `🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`, securityCapacityReason)
+        await updateWorkingCommentStatus(planLimit?.status ?? securityStopped, securityCapacityReason)
         securityFailureStatusUpdated = true
       }
       if (!securityFailureCheckCompleted) {
         await completeCheckRun(
           failsCheck() ? 'failure' : 'neutral',
-          'Security pass incomplete',
+          'The security check did not finish.',
           (unreadParts.length === 0 && planLimit?.summary) || `${securityPassIncompleteReason}. ${rerunInstruction} once the dedicated security pass can complete.`,
         )
       }
     }
     else if (enforceIncompleteReason) {
       if (!enforceFailureStatusUpdated && workingCommentId !== undefined) {
-        await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
+        await updateWorkingCommentStatus(answerMissing)
         enforceFailureStatusUpdated = true
       }
       if (!enforceFailureCheckCompleted) {
         await completeCheckRun(
           'failure',
-          'Review incomplete',
+          notReviewedHeadline(answerMissing),
           `${enforceIncompleteReason} ${rerunInstruction} once structured review evidence can complete.`,
         )
       }
     }
     else {
       if (workingCommentId !== undefined && !postReviewPublished)
-        await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
+        await updateWorkingCommentStatus(noAnswer)
       const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
       if (autoMergeUnsafeStateReason) {
         await completeCheckRun(
           'failure',
-          'Auto-merge rollback unconfirmed',
+          'Auto-merge may still be on.',
           autoMergeUnsafeStateReason,
         )
       }
       else if (basePolicyUnverifiedReason && trigger === 'pr_review') {
         await completeCheckRun(
           'failure',
-          'Policy unverified',
+          'The review rules of this repository could not be read.',
           `${basePolicyUnverifiedReason} ${rerunInstruction} once base policy can be verified.`,
         )
       }
       else if (partialReview) {
         await completeCheckRun(
           'failure',
-          'Review incomplete',
+          title ?? 'Please read the rest yourself.',
           [
             `${describePartialReview(partialReview)}${securityDiffIncompleteReason ? ' Read the files that were left out, or split the pull request.' : ''}`,
             ...listUnreadParts(partialReview),
@@ -6139,15 +6152,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       else if (trigger === 'pr_review' && !postReviewPublished) {
         await completeCheckRun(
           'neutral',
-          'Skipped',
+          notReviewedHeadline(noAnswer),
           malformedProposalsSummary ?? 'Review produced no post_review output.',
         )
       }
       else if (postReviewGovernance?.changesRequested) {
-        await completeCheckRun('failure', 'Changes needed', 'The reviewer requested changes before merge.')
+        await completeCheckRun('failure', title ?? 'Please check that you want this change.', 'The reviewer asked for changes before the merge.')
       }
       else if (blocked) {
-        const summary = ['This neutral check does not block merging.']
+        const summary = ['This check does not block the merge.']
         if (autoRepairSummary) {
           const round = `Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds}`
           summary.push(autoRepairSummary.pushedToPrBranch
@@ -6158,56 +6171,47 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           summary.push(skippedRepairReason)
         }
         summary.push(autoRepairSummary?.pushedToPrBranch
-          ? 'Review the latest commit before merging.'
-          : 'Review the findings and push a fix or explain your decision.')
-        await completeCheckRun('neutral', 'Changes needed', summary.join(' '))
+          ? 'Look at the newest commit before you merge.'
+          : 'Push a fix, or say why the problem is fine.')
+        await completeCheckRun('neutral', title ?? 'Fix the problems before you merge.', summary.join(' '))
       }
       else if (uncheckedBlocker && postReviewPublished) {
-        await completeCheckRun('neutral', 'Earlier problem not checked', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge. A person must look, or start a new review.')
+        await completeCheckRun('neutral', title ?? 'Please check the earlier problem.', 'This review found no new blocking problem. It did not check an earlier one that blocks the merge. A person must look, or start a new review.')
       }
       else if (postReviewGovernance?.riskFlag) {
-        const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
-        const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
         const safeRiskReason = postReviewGovernance.riskFlag.reason
           ? redactSecrets(
               postReviewGovernance.riskFlag.reason,
               actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
             )
           : undefined
-        const riskSummary = safeRiskReason
-          ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${safeRiskReason}`
-          : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
-        await completeCheckRun('success', `${riskWord}${valueSuffix}`, [riskSummary, notRead].filter(Boolean).join(' '))
+        await completeCheckRun('success', title ?? 'Please read this change yourself.', ['No problem blocks the merge.', safeRiskReason, notRead].filter(Boolean).join(' '))
       }
       else {
-        const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
-        await completeCheckRun('success', `Ready${valueSuffix}`, 'No blocking review findings found.')
+        await completeCheckRun('success', title ?? 'No problems found.', 'No problem blocks the merge.')
       }
     }
   }
   else if (requiresReview && finalStatus === 'failed' && failureReason === 'provider_capacity') {
-    planLimit = await readPlanLimit('Review incomplete', limit)
+    planLimit = await readPlanLimit(limit)
     if (planLimit.block === 'earlier_problem') {
-      await updateWorkingCommentStatus(planLimit.comment, failureReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, planLimit))
-      await completeCheckRun('failure', 'Changes needed', planLimit.summary)
+      await updateWorkingCommentStatus(planLimit.status, failureReason, earlierBlockedReview && noteOnEarlierReview(earlierBlockedReview, planLimit))
+      await completeCheckRun('failure', 'Fix the problems of the last review.', planLimit.summary)
       await reviewLabels?.set('pulld:blocked')
     }
     else if (planLimit.block === 'partial_review' && earlierPartialReview) {
-      await updateWorkingCommentStatus(planLimit.comment, failureReason, noteOnEarlierReview(earlierPartialReview, planLimit))
-      await completeCheckRun('failure', 'Review incomplete', planLimit.summary)
+      await updateWorkingCommentStatus(planLimit.status, failureReason, noteOnEarlierReview(earlierPartialReview, planLimit))
+      await completeCheckRun('failure', notReviewedHeadline(planLimit.status), planLimit.summary)
       await reviewLabels?.set('pulld:needs-review')
     }
     else {
-      await cleanupPreFlightFailure(planLimit.comment, 'Review incomplete', planLimit.summary, planLimit.conclusion, failureReason)
+      await stopReview(planLimit.status, planLimit.summary, planLimit.conclusion, failureReason)
     }
   }
   else {
-    const refusal = readRefusal(terminalMessage, jobSpec)
-    await cleanupPreFlightFailure(
-      requiresReview && finalStatus === 'failed'
-        ? `🔴 **Review incomplete** · ${refusal ?? 'Check the job log. Re-run the workflow.'}`
-        : `⚪ **Error** · ${refusal ?? 'review job did not complete'}`,
-      'Review incomplete',
+    const remedy = readRefusal(terminalMessage, jobSpec)
+    await stopReview(
+      { result: requiresReview && finalStatus === 'failed' ? 'incomplete' : 'error', state: 'failed', ...(remedy ? { remedy } : {}), ...(finalStatus === 'failed' ? { blocks: true } : {}) },
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
       requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',
     )

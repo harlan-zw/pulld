@@ -170,7 +170,7 @@ describe('the first line of a clean review', () => {
     ['a check failed', { checks: { state: 'failed' } }, 'No problems found, but a check failed.'],
     ['a check failed, and Claude left out smaller ones', { checks: { state: 'failed' }, leftOutSmaller: true }, 'No important problems found, but a check failed. Claude left out smaller ones.'],
     ['a part was not read', { partial: { reason: 'The change is over 512 KB' }, leftOutSmaller: true }, 'Please read the rest yourself. No important problems found in the part reviewed.'],
-    ['a part of the answer is missing', { lostAnswer: 'One finding could not be read' }, 'Please run the review again. A part of it is missing.'],
+    ['a part of the answer is missing', { lostAnswer: ['One finding could not be read'] }, 'Please run the review again. A part of it is missing.'],
     ['its last words are new to us', { unconfirmed: 'Claude finished, but we could not confirm the result.', words: 'The list is above.' }, 'Please read what the reviewer wrote.'],
     ['its last words are new to us, and we have none of them', { unconfirmed: 'Claude finished, but we could not confirm the result.' }, 'Please check this review yourself.'],
   ])('is true when %s', (_, extra, line) => {

@@ -13,7 +13,7 @@ const slow = { summary: 'Slow query', proof: 'It scans the table.', severity: 'm
 const review = (findings: Review['findings'] = []): Review => ({ type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], value: 90, visionFit: 'Aligned', scopeFit: 'Focused', findings })
 
 /** The relay publishes a review as the GitHub App. An earlier review found a problem, and its thread is still open. */
-async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checksEarlier = true, isLargeChange = false }: { notes?: string[], checksEarlier?: boolean, isLargeChange?: boolean } = {}) {
+async function publish(proposals: SafeOutputProposal[], earlier = true, { notes = [], checksEarlier = true, isLargeChange = false, checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }] }: { notes?: string[], checksEarlier?: boolean, isLargeChange?: boolean, checks?: { name: string, status: string, conclusion: string | null }[] } = {}) {
   const author = { user: { login: 'pulld-test[bot]', type: 'Bot' }, performed_via_github_app: { id: 123 } }
   const overview = renderCanonicalReviewComment({ repository: 'acme/repo', prNumber: 12, headSha: oldSha, baseRef: 'main', reviewedBaseSha: baseSha, findings: [auth] })
   const thread = renderInlineFindingComment(auth, { headSha: oldSha })
@@ -56,7 +56,7 @@ async function publish(proposals: SafeOutputProposal[], earlier = true, { notes 
       if (path === '/check-runs/42')
         seen.check = body
       if (path.endsWith('/check-runs'))
-        return Response.json({ total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] })
+        return Response.json({ total_count: checks.length, check_runs: checks })
       if (path.endsWith('/status'))
         return Response.json({ state: 'success', statuses: [], total_count: 0 })
       if (path.includes('/rules/'))
@@ -72,7 +72,7 @@ it('keeps an open problem open when a review could only be read in part', async 
   expect(seen).toMatchObject({ threadChanged: false, threadClosed: false, labels: ['pulld:blocked'] })
   expect(seen.comment).toContain('Slow query')
   expect(seen.comment).toContain('- 1 finding could not be read: "Auth is bypassed".\n')
-  expect(seen.comment).toContain('An earlier review blocked this pull request. This review does not clear it.')
+  expect(seen.comment).toContain('This still blocks the merge. Not checked on this commit: Auth is bypassed.')
   expect(seen.comment).not.toMatch(/Fixed|Part of this review could not be read|@acme\/admins|@octocat/)
   // The commit was not reviewed in full, so the next run reviews it again.
   expect(extractReviewedSha(seen.comment)).toBeUndefined()
@@ -119,6 +119,18 @@ it('leaves out a problem that a person dismissed, also when the reviewer raises 
   expect(seen.comment).not.toContain('Auth is bypassed')
 })
 
+it.each([
+  ['the checks passed', [{ name: 'ci', status: 'completed', conclusion: 'success' }], '🟢 **No problems found.**', 'Checks passed.'],
+  ['a check still runs', [{ name: 'ci', status: 'in_progress', conclusion: null }], '🟡 **No problems found so far. Checks are still running.**', undefined],
+  ['there is no check', [], '🟢 **No problems found.**', 'Tests not run.'],
+  ['every check was skipped', [{ name: 'ci', status: 'completed', conclusion: 'skipped' }], '🟢 **No problems found.**', 'Tests not run.'],
+])('says what is true about the checks when %s', async (_, checks, headline, line) => {
+  const { comment } = await publish([review()], false, { checks })
+  expect(comment).toContain(headline)
+  if (line)
+    expect(comment).toContain(line)
+})
+
 it('follows a problem that moved on an old daemon, and says how to get the check', async () => {
   const moved = [review([{ ...auth, line: 200 }])]
   expect(readReviewResult((await publish(moved, true, { checksEarlier: false })).comment)?.problems).toMatchObject([{ line: 200 }])
@@ -138,4 +150,15 @@ it('never calls a large change Ready, and never merges it', async () => {
   const blocked = await publish([review([auth])], false, { isLargeChange: true })
   expect(blocked).toMatchObject({ labels: ['pulld:blocked'], check: { conclusion: 'action_required' } })
   expect(blocked.comment).toContain('Large change: we could not confirm')
+})
+
+it.each([
+  ['a failed check', [review()], [{ name: 'ci', status: 'completed', conclusion: 'failure' }], 'pulld:blocked', 'checks failing', '`ci` failed on this commit'],
+  ['a review without its findings', [review(), { ...review(), findings: undefined }], undefined, 'pulld:needs-review', 'incomplete review output', 'A part of the answer could not be read.'],
+])('does not hide %s behind a large change', async (_name, proposals, checks, label, flag, text) => {
+  const seen = await publish(proposals as SafeOutputProposal[], false, { isLargeChange: true, ...(checks ? { checks } : {}) })
+  expect(seen).toMatchObject({ merged: false, labels: [label] })
+  expect(readReviewResult(seen.comment)).toMatchObject({ result: 'review', flag })
+  expect(seen.comment).toContain(text)
+  expect(seen.comment).toContain('Large change: we could not confirm that the reviewer read all of it.')
 })

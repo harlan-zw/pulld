@@ -180,7 +180,7 @@ describe('the diff of review --pr', () => {
     expect(patch).not.toContain('minified()')
     expect(result.outcome).toBe('look')
     expect(result.renderedMarkdown).toContain('**Please check that `dist/action.mjs` matches the code. No problems found in the rest.**')
-    expect(result.renderedMarkdown).toContain('Not read: `dist/action.mjs`. Pulldemon does not read built files.')
+    expect(result.renderedMarkdown).toContain('Not read: `dist/action.mjs`. Built files are not read.')
   })
 
   it('keeps the code when a lockfile fills the limit', async () => {

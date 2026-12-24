@@ -16,7 +16,7 @@ describe('a pull request with a large change', () => {
     const seen = await reviewPullRequest({ diff: diffOfSize(119_000), jobs: [reviewed([])] })
     expect(seen).toMatchObject({ check: 'success', jobFails: false, labels: ['pulld:ready'] })
     expect(seen.outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'ready' })
-    expect(seen.comment).toContain('🟢 **Ready**')
+    expect(seen.comment).toContain('🟢 **No problems found.**')
     expect(seen.comment).not.toContain('Large change')
   })
 
@@ -24,9 +24,9 @@ describe('a pull request with a large change', () => {
     const seen = await reviewPullRequest({ diff: diffOfSize(size), jobs: [reviewed([])] })
     expect(seen).toMatchObject({ check: 'success', jobFails: false, labels: ['pulld:needs-review'] })
     expect(seen.outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'review' })
-    expect(seen.comment).toContain('⚪ **Review** · large change')
+    expect(seen.comment).toContain('🟡 **Please read this large change yourself. No problems found, but some of it may not have been read.**')
     expect(seen.comment.split(NOTE)).toHaveLength(2)
-    expect(seen.comment).not.toMatch(/\*\*Ready\*\*|Partial review/)
+    expect(seen.comment).not.toMatch(/🟢|part reviewed/)
   })
 
   it('gets the security pass too', async () => {
@@ -38,8 +38,8 @@ describe('a pull request with a large change', () => {
 
   it('names a built file beside it', async () => {
     const seen = await reviewPullRequest({ diff: `${diffOf('dist/action.mjs')}${diffOfSize(121_000)}`, jobs: [reviewed([])] })
-    expect(seen.comment).toContain('⚪ **Review** · file not read')
-    expect(seen.comment).toContain(`Not read: \`dist/action.mjs\` (built file). ${NOTE}`)
+    expect(seen.comment).toContain('🟡 **Please read this large change yourself.')
+    expect(seen.comment).toContain(`${NOTE} Not read: \`dist/action.mjs\`. Built files are not read.`)
   })
 
   it.each([
@@ -62,7 +62,7 @@ describe('a pull request with a large change', () => {
     const seen = await reviewPullRequest({ diff: diffOfSize(250_000), jobs: [reviewed([finding('Login check is skipped')])] })
     expect(seen).toMatchObject({ labels: ['pulld:blocked'] })
     expect(seen.outputs).toMatchObject({ 'review-status': 'completed', 'review-verdict': 'blocked', 'blocking-count': '1' })
-    expect(seen.comment).toContain('**Blocked** · 1 issue to fix before merge')
+    expect(seen.comment).toContain('🔴 **Fix 1 problem before you merge.**')
     expect(seen.comment).toContain('Login check is skipped')
     expect(seen.comment).toContain(NOTE)
   })
@@ -71,7 +71,7 @@ describe('a pull request with a large change', () => {
     const seen = await reviewPullRequest({ diff: diffOfSize(512 * 1024 + 1), jobs: [reviewed([])] })
     expect(seen).toMatchObject({ check: 'failure', jobFails: true, labels: ['pulld:needs-review'] })
     expect(seen.outputs).toMatchObject({ 'review-status': 'incomplete', 'review-reason': 'partial_review', 'review-verdict': '' })
-    expect(seen.comment).toContain('**Partial review.** The diff is too large to review in full. Left out: `src/a.ts`.')
-    expect(seen.comment).not.toContain('**Ready**')
+    expect(seen.comment).toContain('🟡 **Please read the rest yourself. No problems found in the part reviewed.**')
+    expect(seen.comment).toContain('The diff is too large to review in full. Not read: `src/a.ts`.')
   })
 })

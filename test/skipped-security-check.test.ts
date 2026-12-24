@@ -81,7 +81,7 @@ describe('a security check that waits for other problems', () => {
 
   it('is named in the comment of a GitHub review', async () => {
     const blocked = await reviewPullRequest({ jobs: [reviewed([BUG])], policy: TWO_PASSES })
-    expect(blocked.comment).toContain('**Blocked**')
+    expect(blocked.comment).toContain('🔴 **Fix 1 problem before you merge.**')
     expect(blocked.comment).toContain(SENTENCE)
     const clean = await reviewPullRequest({ jobs: [reviewed([]), reviewed([])], policy: TWO_PASSES })
     expect(clean.comment).not.toContain('security check')

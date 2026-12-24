@@ -11,9 +11,15 @@ on:
       - 'relay/**'
       - src/advisory/index.ts
       - src/agent-files.ts
+      - src/core/checks.ts
+      - src/core/render.ts
+      - src/core/report.ts
       - src/core/result.ts
       - src/core/settle.ts
+      - src/core/update-checks.ts
+      - src/core/warn.ts
       - src/credential-path.ts
+      - src/drivers/claude-code-review.ts
       - src/finding-scope.ts
       - src/github-auth.ts
       - src/github-commands.ts
@@ -42,6 +48,7 @@ on:
       - src/publisher/earlier.ts
       - src/publisher/issue.ts
       - src/publisher/patch.ts
+      - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts
       - src/repo-policy.ts
@@ -61,9 +68,15 @@ on:
       - 'relay/**'
       - src/advisory/index.ts
       - src/agent-files.ts
+      - src/core/checks.ts
+      - src/core/render.ts
+      - src/core/report.ts
       - src/core/result.ts
       - src/core/settle.ts
+      - src/core/update-checks.ts
+      - src/core/warn.ts
       - src/credential-path.ts
+      - src/drivers/claude-code-review.ts
       - src/finding-scope.ts
       - src/github-auth.ts
       - src/github-commands.ts
@@ -92,6 +105,7 @@ on:
       - src/publisher/earlier.ts
       - src/publisher/issue.ts
       - src/publisher/patch.ts
+      - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts
       - src/repo-policy.ts

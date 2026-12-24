@@ -161,7 +161,7 @@ describe('an earlier problem after a new push', () => {
     const { comment, threads, result } = await pr.review([])
     // Nobody looked at the blocker again, so nobody can call this ready.
     expect(result).toBe('review')
-    expect(comment).toContain('- Not checked on this commit · The token is written to the log\n- Not checked on this commit · The retry has no test\n')
+    expect(comment).toContain('🟡 **Please check 1 earlier problem.**\n\nNot checked on this commit: The token is written to the log.\n')
     // This daemon knows the question, so an update would change nothing.
     expect(comment).not.toContain('Update Pulldemon')
     expect(threads).toMatchObject([{ isResolved: false }])
@@ -176,10 +176,10 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker], undefined, {})
     expect(pr.written.join('\n')).not.toContain('Update Pulldemon')
     const { comment, threads } = await pr.review([], undefined, {})
-    expect(comment).toContain('- Not checked on this commit · The token is written to the log\n\nUpdate Pulldemon where your reviews run, and it checks this again.\n')
+    expect(comment).toContain('Not checked on this commit: The token is written to the log.\n\nUpdate Pulldemon where your reviews run, and it checks this again.\n')
     expect(threads).toMatchObject([{ isResolved: false }])
     const later = await pr.review([], undefined, {})
-    expect(later.comment).toContain('- Not checked on this commit · The token is written to the log')
+    expect(later.comment).toContain('Not checked on this commit: The token is written to the log.')
     expect(later.comment).not.toContain('Update Pulldemon')
     expect(pr.written.join('\n')).not.toMatch(/\bfixed\b/i)
   })
@@ -192,7 +192,7 @@ describe('an earlier problem after a new push', () => {
     const { comment, threads, result } = await pr.review([reworded], [{ id, answer: 'gone' }])
     expect(result).toBe('blocked')
     // Nobody can know if both are the same, so both stay.
-    expect(comment).toContain('**Credentials reach the log file**')
+    expect(comment).toContain('**Credentials reach the log file.**')
     expect(readReviewResult(comment)?.problems).toHaveLength(2)
     expect(readReviewResult(comment)?.problems).toEqual(expect.arrayContaining([expect.objectContaining({ id: findingFingerprint(reworded), state: 'open' }), expect.objectContaining({ id, state: 'open' })]))
     expect(threads).toMatchObject([{ isResolved: false }])
@@ -204,7 +204,8 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker, note])
     const { comment, threads, result } = await pr.review([], [{ id, answer: 'gone' }, { id: noteId, answer: 'gone' }])
     expect(result).toBe('ready')
-    expect(comment).toContain('- Fixed · The token is written to the log\n- Fixed · The retry has no test\n')
+    expect(comment).toMatch(/\n~~The token is written to the log\.~~ Fixed as of \S+\.\n/u)
+    expect(comment).toMatch(/- ~~The retry has no test\.~~ Fixed as of/)
     expect(threads).toMatchObject([{ isResolved: true, comment: { body: expect.stringContaining('Fixed in [`2222222`]') } }])
 
     const later = await pr.review([])
@@ -219,7 +220,7 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker])
     const { comment, threads, result } = await pr.review([], [{ id, answer, line: 51 }])
     expect(result).toBe('blocked')
-    expect(comment).toContain('**The token is written to the log**')
+    expect(comment).toContain('**The token is written to the log.**')
     expect(comment).toContain('src/login.ts#L51')
     expect(threads).toMatchObject([{ isResolved: false }])
     expect(pr.written.join('\n')).not.toMatch(/\bfixed\b/i)
@@ -230,8 +231,8 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker, note])
     const { comment, result } = await pr.review([], [{ id: noteId, answer: 'cannot tell' }])
     expect(result).toBe('blocked')
-    expect(comment).toContain('**The token is written to the log**')
-    expect(comment).toContain('- Not raised again · The retry has no test')
+    expect(comment).toContain('**The token is written to the log.**')
+    expect(comment).toContain('- Not raised again: The retry has no test.')
   })
 
   it('believes no "gone" from a review that did not read the whole change', () => {
@@ -247,14 +248,15 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker])
     const { comment, result } = await pr.review([note], undefined, undefined, false)
     expect(result).toBe('review')
-    expect(comment).toContain('This review does not clear it.')
-    expect(comment).toContain('- Not checked on this commit · The token is written to the log')
+    expect(comment).toContain('🟡 **Please check 1 earlier problem. This review did not read everything.**')
+    expect(comment).toContain('Not checked on this commit: The token is written to the log.')
     // The blocker still counts, and nothing that the partial review found is lost.
     expect(readFinishedReview(comment)).toMatchObject({ result: 'blocked', problems: [{ id: noteId, state: 'open' }, { id, state: 'not checked' }] })
     const fixed = await pr.review([], [{ id, answer: 'gone' }, { id: noteId, answer: 'gone' }])
     expect(pr.prompts[2]).toContain('priorFindings')
     expect(fixed.result).toBe('ready')
-    expect(fixed.comment).toContain('- Fixed · The retry has no test\n- Fixed · The token is written to the log\n')
+    expect(fixed.comment).toMatch(/~~The token is written to the log\.~~ Fixed as of/)
+    expect(fixed.comment).toMatch(/- ~~The retry has no test\.~~ Fixed as of/)
   })
 
   it('takes a short id, and no answer at all when it fits two problems', () => {
@@ -294,7 +296,7 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker])
     const { result, comment, threads } = await pr.review(raised, checks)
     expect(result).toBe('blocked')
-    expect(comment).toContain('**The token is written to the log**')
+    expect(comment).toContain('**The token is written to the log.**')
     expect(comment).not.toMatch(/\bfixed\b/i)
     expect(threads[0]).toMatchObject({ isResolved: false })
   })
@@ -347,7 +349,7 @@ describe('an earlier problem after a new push', () => {
     await pr.review([first])
     const { comment, result } = await pr.review([{ ...first, summary: 'Nobody checks the role in saveTeam()', line: 90 }], [{ id: findingFingerprint(first), answer: 'gone' }])
     expect(result).toBe('blocked')
-    expect(comment).toContain('- Fixed · Nobody checks the role in saveUser()')
+    expect(comment).toMatch(/~~Nobody checks the role in saveUser\(\)\.~~ Fixed as of \[/)
   })
 
   it('believes a "gone" when only a small note is raised beside the repaired line', async () => {
@@ -355,7 +357,7 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker])
     const { result, comment } = await pr.review([{ ...note, path: 'src/login.ts', line: 44 }], [{ id, answer: 'gone' }])
     expect(result).toBe('ready')
-    expect(comment).toContain('- Fixed · The token is written to the log')
+    expect(comment).toMatch(/~~The token is written to the log\.~~ Fixed as of \[/)
   })
 
   it('gives a new problem beside a fixed one its own id and its own thread', async () => {
@@ -386,7 +388,7 @@ describe('an earlier problem after a new push', () => {
     const { result, comment } = await pr.review([])
     expect(pr.prompts[2]).toContain('priorFindings')
     expect(result).toBe('review')
-    expect(comment).toContain('- Not checked on this commit · The token is written to the log')
+    expect(comment).toContain('Not checked on this commit: The token is written to the log.')
   })
 
   it.each<[string, unknown, PriorCheck[] | undefined]>([
@@ -437,8 +439,8 @@ describe('an earlier problem after a new push', () => {
     await pr.review([handle], [{ id, answer: 'cannot tell' }])
     const { result, comment } = await pr.review([], [{ id, answer: 'gone' }])
     expect(result).toBe('blocked')
-    expect(comment).toContain('- Fixed · The token is written to the log')
-    expect(comment).toContain('**The file handle is never closed**')
+    expect(comment).toMatch(/~~The token is written to the log\.~~ Fixed as of \[/)
+    expect(comment).toContain('**The file handle is never closed.**')
   })
 
   it('knows where a problem is now, so a wrong "gone" loses after the code moved', async () => {
@@ -464,7 +466,7 @@ describe('an earlier problem after a new push', () => {
       const { result, comment } = await pr.review([], [{ id: findingFingerprint(first), answer: 'gone' }])
       expect(result).toBe('blocked')
       expect(ids(comment)).toContainEqual([300, known.find(([line]) => line === 300)![1], 'open'])
-      expect(comment.match(/^- Fixed · The promise is not awaited$/gm)).toHaveLength(1)
+      expect(comment.match(/~~The promise is not awaited\.~~ Fixed as of \[/g)).toHaveLength(1)
       // The next review is asked about both places.
       expect(pr.jobs[1]?.metadata?.prContext?.priorFindings?.map(finding => finding.line)).toEqual([42, 300])
     })
@@ -798,7 +800,7 @@ describe('an earlier problem after a new push', () => {
     it.each(['still there', 'cannot tell'] as const)('keeps an earlier blocker that is %s, and approves nothing', async (value) => {
       const { body, approved, output } = await publishProse('APPROVE', [{ id, answer: value }])
       expect(readReviewResult(body)).toMatchObject({ result: 'blocked', problems: [{ id, state: 'open' }] })
-      expect(body).toContain('- Still open · The token is written to the log')
+      expect(body).toContain('🔴 **Fix 1 problem before you merge.**\n\n**The token is written to the log.**')
       expect(body).toContain('Looks good.')
       expect(approved).toBe(false)
       expect(output).toMatchObject({ verdict: 'blocked', blockingCount: 1 })
@@ -806,7 +808,8 @@ describe('an earlier problem after a new push', () => {
 
     it('names a blocker that nobody checked', async () => {
       const { body, approved } = await publishProse('APPROVE')
-      expect(body).toContain('- Not checked on this commit · The token is written to the log')
+      expect(body).toContain('🟡 **Please check 1 earlier problem.**')
+      expect(body).toContain('Not checked on this commit: The token is written to the log.')
       expect(readReviewResult(body)?.result).toBe('review')
       expect(approved).toBe(false)
     })
@@ -830,7 +833,7 @@ describe('an earlier problem after a new push', () => {
       forget(pr)
       const open = await pr.review([], [{ id, answer: 'still there' }])
       expect(open.result).toBe('blocked')
-      expect(open.comment).toContain('**The token is written to the log**')
+      expect(open.comment).toContain('**The token is written to the log.**')
       forget(pr)
       expect((await pr.review([])).result).toBe('review')
       forget(pr)
@@ -873,7 +876,7 @@ describe('an earlier problem after a new push', () => {
     await pr.review([blocker])
     const { result, comment } = await pr.review([{ ...blocker, severity, confidence }], [{ id, answer: 'still there' }])
     expect(result).toBe('blocked')
-    expect(comment).toContain('**The token is written to the log**')
+    expect(comment).toContain('**The token is written to the log.**')
   })
 
   it('shows one problem once after its file got a new name, and one repair later', async () => {
@@ -884,18 +887,18 @@ describe('an earlier problem after a new push', () => {
       const { comment } = await pr.review(raised, [{ id, answer: 'still there' }])
       expect(readReviewResult(comment)).toMatchObject({ result: 'blocked', problems: [{ id, path: 'src/auth.ts' }] })
       expect(readReviewResult(comment)?.problems).toHaveLength(1)
-      expect(comment).toContain('1 issue to fix before merge')
+      expect(comment).toContain('Fix 1 problem before you merge.')
       // A link to the old name would open nothing.
       expect(comment).not.toMatch(/blob\/\w+\/src\/login/)
     }
     const { comment } = await pr.review([], [{ id, answer: 'gone' }])
-    expect(comment.match(/^- Fixed · /gm)).toHaveLength(1)
+    expect(comment.match(/~~ Fixed as of \[/g)).toHaveLength(1)
   })
 
   it('gives an unchecked blocker a neutral check that says so', async () => {
     const seen = await reviewPullRequest({ jobs: [reviewed([])], earlier: { commit: '1'.repeat(40), blocks: true } })
     expect(seen).toMatchObject({ check: 'neutral', jobFails: false, labels: ['pulld:needs-review'] })
-    expect(seen.checkText).toMatch(/^Earlier problem not checked\nThis review found no new blocking problem\. It did not check an earlier one/)
+    expect(seen.checkText).toMatch(/^Please check 1 earlier problem\.\nThis review found no new blocking problem\. It did not check an earlier one/)
     // The same change without an earlier blocker is green, so the setup can be green.
     expect(await reviewPullRequest({ jobs: [reviewed([])], earlier: { commit: '1'.repeat(40), blocks: false } })).toMatchObject({ check: 'success' })
   })

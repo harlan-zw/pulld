@@ -114,7 +114,7 @@ describe('earlier problems after Claude Code\'s own review', () => {
     expect(second.comment).toContain('🔴 **Fix 1 problem before you merge.**')
     expect(second.comment).toContain('**The retry never stops.**')
     // The proof is the line that stops the fault now.
-    expect(second.comment).toContain(`~~The limit counts bytes, but the value is in kilobytes.~~ Fixed at [\`${sha.slice(0, 7)}\`](https://github.com/acme/app/commit/${sha}). See [\`upload.ts:1\`](https://github.com/acme/app/blob/${sha}/src/upload.ts#L1).`)
+    expect(second.comment).toContain(`~~The limit counts bytes, but the value is in kilobytes.~~ Fixed as of [\`${sha.slice(0, 7)}\`](https://github.com/acme/app/commit/${sha}). See [\`upload.ts:1\`](https://github.com/acme/app/blob/${sha}/src/upload.ts#L1).`)
     expect(second.comment).toContain('**Still there:** The retry never stops. See [review-bot](https://github.com/acme/app/pull/7#discussion_r41).')
     expect(second.problems).toMatchObject([{ path: 'src/retry.ts', state: 'open' }, { path: 'src/upload.ts', state: 'fixed', commit: sha }])
     expect(second.text.replaceAll(/\s+/g, ' ')).toContain('Fixed: The limit counts bytes, but the value is in kilobytes. See src/upload.ts:1.')
@@ -164,7 +164,7 @@ describe('earlier problems after Claude Code\'s own review', () => {
     expect(problems).toMatchObject([{ state: 'not checked' }])
     expect(result.warnings?.join(' ')).toContain(message)
     // The next review asks again.
-    expect((await review([])).comment).toMatch(/Fixed at /)
+    expect((await review([])).comment).toMatch(/Fixed as of /)
   })
 
   describe('when its own review finds an open problem again in other words', () => {
@@ -180,7 +180,7 @@ describe('earlier problems after Claude Code\'s own review', () => {
       const { comment, problems, turns } = await review([reworded], { check: sameAs(reworded) })
       expect(comment).toContain('🔴 **Fix 1 problem before you merge.**')
       expect(comment).toContain('**A failing call is repeated for ever.**')
-      expect(comment).toMatch(/Fixed at /)
+      expect(comment).toMatch(/Fixed as of /)
       expect(problems?.find(problem => problem.path === retry.path)?.id).toBe(first.problems?.find(problem => problem.path === retry.path)?.id)
       expect(turns[1]!.found).toMatchObject([{ id: expect.stringMatching(/^[a-f\d]{8}$/), path: retry.path, summary: expect.stringContaining('A failing call') }])
     })
@@ -202,7 +202,7 @@ describe('earlier problems after Claude Code\'s own review', () => {
     await fixOneOfTwo()
     const { comment, problems } = await review([], { check: async turn => answerWith({ priorChecks: (await questions(turn)).priorFindings!.map(({ fingerprint }) => ({ id: fingerprint, answer: 'gone' as const, line: 161 })) }) })
     expect(problems).toMatchObject([{ state: 'fixed' }])
-    expect(comment).toMatch(/Fixed at \[[^\n]+\)\.\n/)
+    expect(comment).toMatch(/Fixed as of \[[^\n]+\)\.\n/)
     expect(comment).not.toContain('161')
   })
 
@@ -212,7 +212,7 @@ describe('earlier problems after Claude Code\'s own review', () => {
     const { comment } = await review([], { check: async () => answerWith({}) })
     expect(comment).toContain('🔴 **Fix 1 problem before you merge.**')
     expect(comment).toContain('The reviewer could not tell if this is gone.')
-    expect(comment).not.toMatch(/Fixed at /)
+    expect(comment).not.toMatch(/Fixed as of /)
   })
 
   it('asks in the review itself when the agent has no review of its own', async () => {
@@ -221,6 +221,6 @@ describe('earlier problems after Claude Code\'s own review', () => {
     const { turns, comment } = await review([], { own: false })
     expect(turns).toHaveLength(1)
     expect(turns[0]!.prompt).toContain('priorFindings')
-    expect(comment).toMatch(/Fixed at /)
+    expect(comment).toMatch(/Fixed as of /)
   })
 })

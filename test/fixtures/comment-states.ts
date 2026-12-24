@@ -6,7 +6,7 @@ import type { ReviewFindingProposal } from '../../src/protocol.ts'
 import { agentName, renderNotReviewed, renderReview, renderReviewLabel } from '../../src/core/render.ts'
 
 // Real changes and findings from public pull requests of this project, unless a state says "sample".
-const brand = '<a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="14" height="14" alt="" align="absmiddle"> Pulldemon</a>'
+const brand = '<a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="14" height="14" hspace="3" alt="" align="absmiddle">Pulldemon</a>'
 const policyUrl = 'https://harlanzw.com/blog/ai-in-open-source'
 const repository = 'harlan-zw/pulld'
 const run = (id: number) => `https://github.com/${repository}/actions/runs/${id}`
@@ -75,7 +75,7 @@ const others = [
   other(4, 'octocat', 'An old timer can clear a new preview', 'cannot tell'),
 ]
 
-const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst: true }?]> = {
+const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst?: true, controls?: true }?]> = {
   'clean': [{ ...none, files: 10, headSha: 'bcba0f8352e52ef1e259e0d98357973255eca457', change: 'A clean patch release now gets a lighter label than a script change. The merge rules stay the same.' }, { runUrl: run(49688425968) }],
   'clean-workflow': [gate, { agent: 'Antigravity', runUrl: run(50933044036) }],
   'clean-passed': [{ ...gate, checks: { state: 'passed' } }],
@@ -89,10 +89,17 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'paid-key': [release, { agent: 'Codex', brand: '' }],
   'one-problem': [{ ...heading, problems: [deploy] }],
   'own-account': [{ ...heading, problems: [deploy] }, { runUrl: undefined }, { labelFirst: true }],
-  'answer-lost': [{ ...gate, lostAnswer: 'One finding could not be read: "The key is printed in the log".' }],
-  'out-of-time': [{ ...gate, checks: { state: 'passed' }, notCleared: true, lostAnswer: 'The security review did not finish. Time ran out.', earlier: [old(key, 'not checked')] }],
+  'auto-merge': [{ ...gate, checks: { state: 'passed' }, autoMerge: true }],
+  'outside-text': [{ ...gate, textLeftOut: 'The title and description were left out, because renovate[bot] is not in `outsideAuthors`' }],
+  'one-text': [{ ...none, headSha: gate.headSha, files: 2, prose: 'The change looks right.\n\n- `src/fee.ts:4` The rounding differs from the invoice.' }],
+  'no-diff': [{ ...gate, caution: 'It changes `.github/workflows/pulld.yml`. A mistake there can do real harm.' }],
+  'uncleared': [{ ...gate, files: 214, partial: { reason: 'The diff is too large to review in full', omittedFiles: ['src/fees.ts'] }, notCleared: true, earlier: [old(key, 'not checked')] }],
+  'boxes': [{ ...app, possible: [{ ...key, id: 'b'.repeat(64), confidence: 70 }], notes: notes.map((note, index) => ({ ...note, id: String(index).repeat(64) })) }, { runUrl: run(49583191747) }, { controls: true }],
+  'answer-lost-twice': [{ ...gate, lostAnswer: ['One finding could not be read: "The key is printed in the log".', 'One fix could not be read.'] }],
+  'answer-lost': [{ ...gate, lostAnswer: ['One finding could not be read: "The key is printed in the log".'] }],
+  'out-of-time': [{ ...gate, checks: { state: 'passed' }, notCleared: true, lostAnswer: ['The security review did not finish. Time ran out.'], earlier: [old(key, 'not checked')] }],
   'unconfirmed': [{ ...gate, unconfirmed: 'Claude finished, but we could not confirm the result. This was Claude Code 2.1.400.', words: 'I read every file.' }],
-  'large-change': [{ ...gate, checks: { state: 'passed' }, partial: { reason: 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/fees.ts`.', isUnproven: true } }],
+  'large-change': [{ ...none, headSha: gate.headSha, files: 40, checks: { state: 'passed' }, partial: { reason: 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/fees.ts`.', isUnproven: true } }],
   'mixed-up': [{ ...app, mixedUp: true, problems: [{ ...rows, unsure: true, unconfirmed: true }, { ...rows, line: 212, unsure: true, unconfirmed: true }] }, { agent: 'Codex' }],
   'security-waits': [{ ...app, securityCheckSkipped: true, problems: [key] }, { agent: 'Codex' }],
   'smaller-left-out': [{ ...gate, checks: { state: 'passed' }, leftOutSmaller: true }],
@@ -125,7 +132,14 @@ const pending: Record<string, NotReviewed> = {
   'busy': { state: 'busy', ...waiting },
   'paused': { state: 'paused', ...waiting },
   'failed': { state: 'failed', ...waiting },
+  'spent': { state: 'spent', ...waiting },
+  'skipped': { state: 'skipped', cause: 'The pull request has changed since. Its newest commit needs its own review.', ...waiting },
+  'failed-tool': { state: 'failed', cause: 'A tool setting of this repository does not work.', blocks: true, ...waiting },
+  'github-down': { state: 'failed', cause: 'GitHub could not confirm this pull request.', resets: '15 December at 11:06 UTC', blocks: true, ...waiting },
+  'waiting-after-problem': { state: 'waiting', last: { result: 'blocked', problems: [old(deploy, 'open')] }, ...waiting },
+  'limit-after-problem': { state: 'limit', effect: 'The last review found a problem, so the review check fails until a review finishes.', blocks: true, ...waiting },
   'failed-check': { state: 'failed', blocks: true, ...waiting },
+  'refused': { state: 'failed', remedy: 'No machine that runs reviews here may take this one. Set "agent: auto" in the workflow.', blocks: true, ...waiting },
 }
 
 const edits: ReviewReport = { problems: [], possible: [], notes: [], files: 1 }
@@ -135,7 +149,7 @@ export const terminalStates: Record<string, TerminalReview> = {
   'clean': { report: edits, target: { kind: 'edits' }, noTest: true },
   'check-failed': { report: { ...gate, checks: { state: 'failed', name: 'check / test', url: `${run(50933044036)}/job/1` } }, target: { kind: 'pull request', number: 214 } },
   'checks-running': { report: { ...gate, checks: { state: 'running' } }, target: { kind: 'pull request', number: 214 } },
-  'answer-lost': { report: { ...edits, lostAnswer: 'One finding could not be read: "The key is printed in the log".', problems: [key] }, target: { kind: 'branch', base: 'main' } },
+  'answer-lost': { report: { ...edits, lostAnswer: ['One finding could not be read: "The key is printed in the log".'], problems: [key] }, target: { kind: 'branch', base: 'main' } },
   'large-change': { report: { ...edits, partial: { reason: 'Large change: we could not confirm that the reviewer read all of it. Not read in full: `src/fees.ts`.', isUnproven: true } }, target: { kind: 'branch', base: 'main' } },
   'security-waits': { report: { ...app, securityCheckSkipped: true, problems: [key] }, target: { kind: 'pull request', number: 175 } },
   'new-files': { report: { ...edits, leftOutSmaller: true, leftOut: 'Not reviewed: 2 new files. Run git add to include them.' }, target: { kind: 'edits' }, ownReview: true },
