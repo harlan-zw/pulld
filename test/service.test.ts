@@ -399,6 +399,7 @@ describe('pulld service builders and security invariants', () => {
     expect(forceReinstall._tag).toBe('Ok')
     expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`).filter(call => !call.includes(' show '))).toEqual([
       'systemctl --user daemon-reload',
+      `systemctl --user reset-failed ${SERVICE_SYSTEMD_UNIT}`,
       `systemctl --user enable --now --no-block ${SERVICE_SYSTEMD_UNIT}`,
       `systemctl --user restart --no-block ${SERVICE_SYSTEMD_UNIT}`,
     ])

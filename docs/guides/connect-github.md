@@ -173,20 +173,14 @@ Use `@your-app configuration` for repository settings. On an issue, `@your-app s
 
 ## Update your service copy
 
-The service keeps its copy until you update it.
+The service keeps its copy until you update it. Run both commands for each update:
 
 ```bash
 npm install --global pulldemon@latest
-pulldemon service restart
-```
-
-If you set up the service with `npx`, or with pnpm and version 0.29.0 or older, it does not start the new copy. After an update of the package, run this command. It also restarts the service:
-
-```bash
 pulldemon service install --force
 ```
 
-Add the options that you used the first time, such as `--with-catchup`.
+The second command writes a new service file and restarts the service. Add the options that you used the first time, such as `--with-catchup`.
 
 For the first day after a release, pnpm 11 and newer can install an older version. To get the new one at once, name it: `pnpm add --global pulldemon@0.29.0`.
 

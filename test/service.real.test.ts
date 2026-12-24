@@ -156,6 +156,12 @@ describe.runIf(enabled)(`the background service with ${manager}`, () => {
     const installed = await run('pulldemon service install')
     expect(installed).toMatchObject({ code: 1, text: expect.stringMatching(/The service did not stay up\. Its last words were:\n\n[\s\S]*token[\s\S]*pulldemon service logs\n/i) })
     expect(installed.text).not.toMatch(/Installed|SIGTERM/)
+
+    // The person tries again a few times, and then finds the token. systemd must not hold the tries against them.
+    for (const _ of [1, 2, 3])
+      expect((await run('pulldemon service restart')).code).toBe(1)
+    await writeFile(secrets, `PULLD_RELAY_URL=${relay.url}\nPULLD_DAEMON_TOKEN=made-up-token-0123456789-0123456789\nOPENAI_API_KEY=sk-made-up\n`, { mode: 0o600 })
+    expect(await run('pulldemon service install --force')).toMatchObject({ code: 0, text: expect.stringContaining('The service is running.') })
   }, 120_000)
 
   it('follows an update from the published version with one command', async () => {

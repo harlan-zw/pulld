@@ -1244,6 +1244,8 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
     plannedFiles.push({ path: paths.systemdServicePath, mode: 0o644, content: unitRes.value })
     commandsToRun.push(
       { command: 'systemctl', args: ['--user', 'daemon-reload'] },
+      // systemd refuses more than five starts in ten seconds. Without this, it can refuse a service that is right now.
+      ...(force ? [{ command: 'systemctl', args: ['--user', 'reset-failed', SERVICE_SYSTEMD_UNIT], ignoreFailure: true }] : []),
       // Do not block: systemctl waits for a job that runs, for longer than we wait for a command.
       { command: 'systemctl', args: ['--user', 'enable', '--now', '--no-block', SERVICE_SYSTEMD_UNIT] },
     )
@@ -1511,6 +1513,16 @@ export async function getDaemonServiceStatus(options: ServiceCommonOptions & { c
   })
 }
 
+/** Before 0.29.1, our service file let systemd stop the agent program too. Only a new file changes that. */
+async function explainOldKillMode({ platform = process.platform, env = process.env, fs = createDefaultServiceFs(), homeDir }: ServiceCommonOptions): Promise<string | undefined> {
+  const paths = resolveDefaultPaths(env, homeDir)
+  const [daemon] = describeOwnServices(platform, paths)
+  const text = await readOwnService(daemon!, fs)
+  return platform !== 'linux' || text === '' || /^KillMode=mixed$/m.test(text)
+    ? undefined
+    : `An older Pulldemon wrote the service file, so a restart ends a job that is running. Run this once: ${installCommand(await readInstalledChoices(platform, paths, fs))}`
+}
+
 export async function restartDaemonService(
   options: ServiceCommonOptions & { dryRun?: boolean, cwd?: string, pulldBin?: string } = {},
 ): Promise<Result<ServiceRestartResult, TaskFailure>> {
@@ -1522,7 +1534,7 @@ export async function restartDaemonService(
 
   // Such a service does not start again, so a restart would only end the one that runs.
   const found = await findServiceProblem(options)
-  const problem = found && `${found.detail}\n\n${found.remedy}`
+  const problem = found ? `${found.detail}\n\n${found.remedy}` : await explainOldKillMode(options)
   if (found?.kind === 'project' || found?.kind === 'gone')
     return err({ _tag: 'Configuration', message: `Not restarted. ${problem}` })
 
