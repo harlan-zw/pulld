@@ -124,8 +124,10 @@ it('leaves out a problem that a person dismissed, also when the reviewer raises 
   const again = [review([auth])]
   expect(await publish(again)).toMatchObject({ labels: ['pulld:blocked'], check: { conclusion: 'action_required' } })
   const seen = await publish(again, true, { notes: [formatDismissedMarker(findingFingerprint(auth))] })
+  // A person can stop it from blocking. They cannot make the pull request ready with that.
   expect(seen).toMatchObject({ labels: ['pulld:needs-review'], check: { conclusion: 'neutral' } })
-  expect(seen.comment).not.toContain('Auth is bypassed')
+  expect(seen.comment).toContain('Closed, dismissed: Auth is bypassed.')
+  expect(seen.comment).not.toContain('**Auth is bypassed')
 })
 
 it.each([

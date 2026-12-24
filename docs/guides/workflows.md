@@ -44,8 +44,31 @@ This single caller handles four event groups:
 | --- | --- | --- |
 | `pull_request` | `pr_review` | Reviews same-repo non-draft pull requests and posts a live `Reviewing` placeholder. |
 | `issue_comment` | `issue_comment` | Responds to commands that mention your GitHub App, and to checkbox edits, from authorized users. |
-| `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
+| `pull_request_review_comment` | `review_comment` | Answers a reply in a review thread, and does what it says. See [Reply to a finding](#reply-to-a-finding). |
 | `issues` | `issue_opened` | Triages a new issue when its author is an owner, member or collaborator. Other issues wait for the `pulld:triage` label. `ready` or `pulld:implement` from a maintainer starts an implementation. |
+
+### Reply to a finding
+
+Reply in the thread in your own words. Pulldemon answers in one or two short sentences and says what it did.
+
+| You reply | Pulldemon does this |
+| --- | --- |
+| "We do this on purpose" | Closes the finding on this pull request. |
+| "Not now" | The same. |
+| "Fixed in abc123" | Reads the newest commit. It says "Fixed" and links the changed line, or it says what is still there. |
+| "Why is this a problem?" | Explains it. Nothing closes. |
+| "I don't agree, because ..." | Checks again. It drops the finding, or says once why it keeps it. |
+| "I was wrong, this must be fixed" | Opens the finding again. To open the thread again in GitHub does the same. |
+
+The newest decision counts.
+
+- **A closed problem never merges by itself.** It stops blocking, and that is all. Auto-merge stays off, the label asks a person to look, and the comment keeps a line such as "Closed by octocat, not now: SQL injection in login."
+- **A worse one still counts.** The finding is raised again when it is rated higher, or when a serious one with the same title stands somewhere else in the file.
+- **Only a person who can push can close a finding.** GitHub must confirm that at that moment. On a pull request from a fork, Pulldemon answers and closes nothing. It always says why.
+- **Our reply holds the decision.** Delete it, and the finding counts again. An edited reply counts for nothing.
+- **"Fixed" needs a proof.** The file of the finding must hold a line that the last reviewed commit did not have. A repair that only deletes lines waits for the next review.
+
+The review check and the label change with the next review. A push starts one, and so does a comment that asks your GitHub App for a review.
 
 ### Issues and text by people outside the repository
 

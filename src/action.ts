@@ -3,6 +3,7 @@ import type { ReviewReport } from './action/review-outputs.ts'
 import type { RequiredContextsRead } from './action/router.ts'
 import type { CapturedPullRequestDiff, LoadStateIssueOptions, PullRequestDiffContext, ReviewFileList, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
+import type { ClosedFinding } from './core/closing.ts'
 import type { ReportedChecks } from './core/render.ts'
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
@@ -106,9 +107,11 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
+import { closedBlockers } from './core/closing.ts'
 import { notReviewedHeadline } from './core/render.ts'
-import { blocksMerge } from './core/result.ts'
-import { EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
+import { replyQuestion } from './core/reply.ts'
+import { blocksMerge, formatDecisionMarker, readResultMarker } from './core/result.ts'
+import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -179,7 +182,8 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
-import { followRenames, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { closedContext, followRenames, keepApart, readClosed, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { readReplyThread } from './publisher/reply.ts'
 import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
@@ -1470,8 +1474,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
       else if (control.kind === 'dismiss') {
         const dismissedMarker = formatDismissedMarker(control.fingerprint)
+        const by = githubObject(eventPayload?.sender)?.login
+        const problem = readResultMarker(commentBody)?.problems.find(({ id }) => id === control.fingerprint)
         const dismissBody = [
           dismissedMarker,
+          // The box alone holds only an id. With the problem itself, a worse one with the same title still counts.
+          ...(problem ? [formatDecisionMarker({ id: problem.id, thread: commentTargetNumber ?? 0, decision: 'dismissed', by: typeof by === 'string' ? by : undefined, problem })] : []),
           '⚪ **Dismissed** · finding suppressed on future runs.',
           '',
           formatReviewFooter({
@@ -1894,7 +1902,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(commentAuthor ? { author: commentAuthor } : {}),
       },
     }
-    if (!/\breply_review_comment\b/i.test(effectivePrompt)) {
+    const thread = commentId !== undefined && effectivePrNumber !== undefined && hasGitHubAuth
+      ? await readReplyThread({ github: githubHelper, repoPath, prNumber: effectivePrNumber, commentId, trustOptions }, options.signal)
+      : ok(undefined)
+    if (thread._tag === 'Err')
+      log(`[pulld] system: Warning: failed to read the thread, so this reply can close nothing: ${thread.error.message}`)
+    if (thread._tag === 'Ok' && thread.value) {
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${replyQuestion({ repository: options.repository, prNumber: effectivePrNumber!, thread: thread.value })}`
+    }
+    else if (!/\breply_review_comment\b/i.test(effectivePrompt)) {
       const targetDetail = replyTargetId !== undefined ? ` using \`commentId: ${replyTargetId}\`` : ''
       effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReply directly to the inline pull request review comment via \`reply_review_comment\`${targetDetail}.`
     }
@@ -3008,6 +3024,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let workingRunMarker: string | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
+  /** What people closed on this pull request, as GitHub shows it now. */
+  let closed: ClosedFinding[] = []
+  const readThreads = async (prNumber: number) => readReviewThreads(async (query, variables) => {
+    const read = await githubRest('review', '/graphql', { method: 'POST', body: { query, variables } })
+    return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
+  }, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number: prNumber })
+  const updateClosed = (threads: readonly unknown[] | undefined, comments: readonly Record<string, unknown>[]) => {
+    closed = readClosed({ threads, comments, trustOptions })
+    dismissedFingerprints = new Set(closed.map(({ id }) => id))
+  }
   let incrementalDiffText: string | undefined
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
@@ -3100,7 +3126,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     let existingOverview: { id: number, body: string } | null = null
     if (inspectedRes._tag === 'Ok') {
       existingOverview = inspectedRes.value.overview
-      dismissedFingerprints = inspectedRes.value.dismissedFingerprints
       if (inspectedRes.value.truncated)
         priorOverviewLookupFailed = true
     }
@@ -3109,6 +3134,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       log(`[pulld] system: Warning: failed to inspect prior review comments: ${inspectedRes.error.message}`)
     }
 
+    const ownComments = inspectedRes._tag === 'Ok' ? inspectedRes.value.own : []
+    // Without a comment of ours, there was no review before, and so no thread.
+    const threads = ownComments.length > 0 ? await readThreads(effectivePrNumber) : undefined
+    updateClosed(threads, ownComments)
+    const closedRemarks = closedContext(closed)
+    // The security check looks at everything again. Nobody tells it what to leave out.
+    if (closedRemarks.length > 0 && !isDedicatedSecurityPass) {
+      effectiveContextJson = { ...effectiveContextJson, closedRemarks }
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${CLOSED_REMARKS_PROMPT}`
+    }
     const priorFindingsRes = await fetchOpenBotPriorFindings(
       repoPath,
       effectivePrNumber,
@@ -3116,7 +3151,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       dismissedFingerprints,
       githubHelper,
     )
-    if (dismissedFingerprints.size > 0) {
+    if (dismissedFingerprints.size > 0 && !isDedicatedSecurityPass) {
       effectiveContextJson = {
         ...(effectiveContextJson ?? {}),
         closedFindings: [...dismissedFingerprints],
@@ -3126,11 +3161,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     let priorOpenFindingsCount = 0
     previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
     if (existingOverview || (priorFindingsRes._tag === 'Ok' && priorFindingsRes.value.length > 0)) {
-      const threads = await readReviewThreads(async (query, variables) => {
-        const read = await githubRest('review', '/graphql', { method: 'POST', body: { query, variables } })
-        return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
-      }, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number: effectivePrNumber })
-      const recalled = recallProblems({ review: previousReview, threads, trustOptions })
+      const recalled = recallProblems({ review: previousReview, threads: threads ?? await readThreads(effectivePrNumber), trustOptions })
       earlierProblems = recalled.problems
       lostBlockers = recalled.lostBlockers
     }
@@ -3860,6 +3891,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           : {}),
         // A review without a snapshot has no context file, as for a fork. The question needs its list.
         ...(Array.isArray(effectiveContextJson?.priorFindings) ? { priorFindings: effectiveContextJson.priorFindings.slice(0, 100) } : {}),
+        ...(Array.isArray(effectiveContextJson?.closedRemarks) ? { closedRemarks: effectiveContextJson.closedRemarks } : {}),
         ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
     : undefined
@@ -5299,6 +5331,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
   }
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
+    // A person can reply while the review runs.
+    if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth && finalProposals.some(proposal => proposal.type === 'post_review')) {
+      const [comments, threads] = await Promise.all([inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper), readThreads(effectivePrNumber)])
+      if (comments._tag === 'Ok')
+        updateClosed(threads, comments.value.own)
+    }
     // Take each mark before two reviews become one. A mark also sets the event, and nothing may read that as a request for changes.
     finalProposals = finalProposals.map(proposal => proposal.type === 'post_review' ? takeUnreadParts(proposal) : proposal)
     const postReviewProposals = finalProposals.filter(
@@ -5341,10 +5379,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
     const renames = readRenames(reviewFiles, capturedDiff?.diff)
     const currentProblems = followRenames(earlierProblems, renames)
-    const addOpenProblems = (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
+    const addOpenProblems = async (review: Extract<SafeOutputProposal, { type: 'post_review' }>) => withOpenProblems(review.findings ? { ...review, findings: await keepApart(githubHelper, repoPath, options.headSha, review.findings, closed) } : review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
     const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
-      const scrubbedPrimary = addOpenProblems(primaryReview)
+      const scrubbedPrimary = await addOpenProblems(primaryReview)
       const primaryIdx = finalProposals.indexOf(postReviewProposal)
       if (primaryIdx >= 0)
         finalProposals[primaryIdx] = scrubbedPrimary
@@ -5415,7 +5453,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
-          ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+          ...(effectiveContextJson ? { contextJson: Object.fromEntries(Object.entries(effectiveContextJson).filter(([key]) => key !== 'closedRemarks' && key !== 'closedFindings')) } : {}),
           metadata: {
             reviewRunId: jobId,
             ...(hasExplicitMetadataPrDiff ? { prDiff: baseMetadata!.prDiff! } : {}),
@@ -5497,7 +5535,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
           }
           else {
-            const merged = addOpenProblems(scrubActionPostReview(
+            const merged = await addOpenProblems(scrubActionPostReview(
               consolidatePrPostReviews([primaryReview ?? postReviewProposal, takeUnreadParts(matchingSecReview)], { allowLegacyProseClassification }).proposal,
             ))
             const idx = finalProposals.indexOf(postReviewProposal)
@@ -5635,10 +5673,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     })
     uncheckedBlocker = lostBlockers > 0
       || settleProblems({ before: currentProblems, raised: postReviewProposal?.findings ?? [], checks: postReviewProposal?.priorChecks, isOutdated: !checksEarlier, dismissed: dismissedFingerprints }).closed.some(isUncheckedBlocker)
+    const hasClosedBlocker = closedBlockers(closed).length > 0
     // A file that nobody read can run code, and a blocker that nobody checked can still be there. A person must look before the merge.
     const hold = notRead
       ? { reason: notRead, label: unreadFiles ? 'file not read' : 'large change' }
-      : uncheckedBlocker ? { reason: 'An earlier problem was not checked on this commit.', label: UNCHECKED_PROBLEM_LABEL } : undefined
+      : uncheckedBlocker
+        ? { reason: 'An earlier problem was not checked on this commit.', label: UNCHECKED_PROBLEM_LABEL }
+        // A person can stop a problem from blocking. That never merges anything by itself.
+        : hasClosedBlocker ? { reason: 'A person closed a problem on this pull request.', label: 'closed problem' } : undefined
     const governance: typeof decided = hold && postReviewProposal
       ? {
           ...decided,
@@ -5649,7 +5691,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       : decided
     postReviewGovernance = governance
     // Pulldemon can have turned on auto-merge for an earlier and smaller commit.
-    if (isLargeChange && postReviewProposal && !await stopAutoMerge())
+    if ((isLargeChange || hasClosedBlocker) && postReviewProposal && !await stopAutoMerge())
       autoMergeUnsafeStateReason = 'Could not confirm that auto-merge is off. Turn it off before you merge.'
 
     // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
@@ -5873,6 +5915,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
+        ...(normalizedEventName === 'pull_request_review_comment' && githubId(payloadComment?.id) ? { replyTo: { commentId: payloadComment.id, isTrusted: trustTier === 'trusted' } } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(allowImplicitOwnedPatchPrConformance ? { allowImplicitOwnedPatchPrConformance: true } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
@@ -5907,7 +5950,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         inlineFollowUps: effectiveInlineFollowUps,
         allowPushToPrBranch: effectiveAllowPushToPrBranch && !basePolicyUnverifiedReason,
         ...(diffText ? { diffText } : {}),
-        ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
+        ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints, closed } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
         ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review'] } : {}),
@@ -5970,6 +6013,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         return terminalUsage ? err({ ...publishRes.error, usage: terminalUsage }) : publishRes
       }
       published.push(...publishRes.value)
+      for (const { warning } of publishRes.value.filter(item => item.type === 'reply_review_comment')) {
+        if (warning)
+          log(`[pulld] system: Warning: ${warning}`)
+      }
     }
 
     // Publish owner-only PR conformance metadata updates separately after main proposals so a failed

@@ -1,6 +1,7 @@
 import type { StoredProblem } from '../core/result.ts'
 import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
+import type { OwnThread } from './earlier.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
 import { asksPerson } from '../core/render.ts'
 import { readProblemMarker, rememberChecks } from '../core/result.ts'
@@ -543,45 +544,16 @@ export async function publishPostReview(
   let resolvedThreads = 0
   // A partial review did not check every earlier finding, so silence proves nothing.
   if (!partial && options.headSha && threads !== undefined) {
-    let resolveAccess: 'contents_write' | 'review' = 'contents_write'
-    for (const { id: threadId, comment, problem } of ownThreads) {
-      const fixed = closedProblems.find(({ id }) => id === problem.id)?.state === 'fixed'
-      if (!fixed && !dismissed?.has(problem.id))
+    const access: ThreadAccess = { use: 'contents_write' }
+    for (const thread of ownThreads) {
+      const fixed = closedProblems.find(({ id }) => id === thread.problem.id)?.state === 'fixed'
+      if (!fixed && !dismissed?.has(thread.problem.id))
         continue
       // We closed this thread before, so a person opened it again. Their word counts.
-      if (comment.body.includes(THREAD_CLOSED_MARKER))
+      if (thread.comment.body.includes(THREAD_CLOSED_MARKER))
         continue
-
-      // The mark goes first. If only the closing worked, nobody could tell later that a person opened the thread again.
-      const edit = async (body: string): Promise<boolean> => !githubId(comment.id)
-        || (await github.request('review', `${repoPath}/pulls/comments/${comment.id}`, { method: 'PATCH', body: { body }, signal }))._tag === 'Ok'
-      const isWorded = !fixed || readProblemMarker(comment.body)?.commit !== undefined
-      const words = isWorded ? comment.body : renderResolvedThreadBody(comment.body, options.headSha, options.repository)
-      const marked = `${words}\n${THREAD_CLOSED_MARKER}`
-      // GitHub refused to close this one before, so try that before a second edit.
-      if (!isWorded && !await edit(marked))
-        continue
-
-      let resolved = await githubGraphql(
-        resolveAccess,
-        RESOLVE_REVIEW_THREAD_MUTATION,
-        { threadId },
-        signal,
-      )
-      if (resolved._tag === 'Err' && resolveAccess === 'contents_write') {
-        resolveAccess = 'review'
-        resolved = await githubGraphql(
-          resolveAccess,
-          RESOLVE_REVIEW_THREAD_MUTATION,
-          { threadId },
-          signal,
-        )
-      }
-      // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication, and neither may an edit.
-      if (resolved._tag === 'Ok')
+      if (await closeOwnThread(ctx, thread, fixed ? options.headSha : undefined, access, signal))
         resolvedThreads++
-      if (resolved._tag === 'Ok' ? isWorded : !isWorded)
-        await edit(resolved._tag === 'Ok' ? marked : words)
     }
   }
 
@@ -625,34 +597,30 @@ export async function publishPostReview(
   })
 }
 
-export async function publishReplyReviewComment(
-  ctx: PublisherContext,
-  proposal: Extract<SafeOutputProposal, { type: 'reply_review_comment' }>,
-  signal?: AbortSignal,
-): Promise<Result<PublishedOutput, TaskFailure>> {
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment', repository: ctx.options.repository })
-  const body = decorateBody(safeBody, [ctx.marker], ctx.options.identity?.disclosure)
-  const created = await ctx.github.request(
-    'review',
-    `${ctx.repoPath}/pulls/${proposal.prNumber}/comments/${proposal.commentId}/replies`,
-    {
-      method: 'POST',
-      body: { body },
-      signal,
-    },
-  )
-  if (created._tag === 'Err')
-    return created
-  const obj = githubObject(created.value.data)
-  const id = githubId(obj?.id) ? obj.id : 0
-  const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
-  return ok({
-    type: 'reply_review_comment',
-    id,
-    prNumber: proposal.prNumber,
-    commentId: proposal.commentId,
-    ...(url ? { url } : {}),
-  })
+/** Remembers which permission GitHub took, so the next thread does not ask twice. */
+export interface ThreadAccess { use: 'contents_write' | 'review' }
+
+/** Marks one of our threads and closes it. `fixedIn` is the commit on which a check found the problem gone. */
+export async function closeOwnThread(ctx: PublisherContext, { id: threadId, comment }: Pick<OwnThread, 'id' | 'comment'>, fixedIn: string | undefined, access: ThreadAccess, signal?: AbortSignal): Promise<boolean> {
+  // The mark goes first. If only the closing worked, nobody could tell later that a person opened the thread again.
+  const edit = async (body: string): Promise<boolean> => !githubId(comment.id)
+    || (await ctx.github.request('review', `${ctx.repoPath}/pulls/comments/${comment.id}`, { method: 'PATCH', body: { body }, signal }))._tag === 'Ok'
+  const isWorded = fixedIn === undefined || readProblemMarker(comment.body)?.commit !== undefined
+  const words = isWorded ? comment.body : renderResolvedThreadBody(comment.body, fixedIn, ctx.options.repository)
+  const marked = words.includes(THREAD_CLOSED_MARKER) ? words : `${words}\n${THREAD_CLOSED_MARKER}`
+  // GitHub refused to close this one before, so try that before a second edit.
+  if (!isWorded && !await edit(marked))
+    return false
+
+  let resolved = await ctx.githubGraphql(access.use, RESOLVE_REVIEW_THREAD_MUTATION, { threadId }, signal)
+  if (resolved._tag === 'Err' && access.use === 'contents_write') {
+    access.use = 'review'
+    resolved = await ctx.githubGraphql(access.use, RESOLVE_REVIEW_THREAD_MUTATION, { threadId }, signal)
+  }
+  // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication, and neither may an edit.
+  if (resolved._tag === 'Ok' ? isWorded : !isWorded)
+    await edit(resolved._tag === 'Ok' ? marked : words)
+  return resolved._tag === 'Ok'
 }
 
 export async function publishEnableAutoMerge(

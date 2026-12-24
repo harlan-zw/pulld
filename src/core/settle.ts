@@ -121,7 +121,7 @@ export function settleProblems(input: {
 }): SettledReview {
   const matches = matchProblems(input.raised, input.before, input.checks, input.isOutdated === true)
   const left = new Set(input.before)
-  const used = new Set(input.before.map(problem => problem.id))
+  const used = new Set([...input.before, ...input.raised].flatMap(({ id }) => id ?? []))
   // A finding that is a known problem says nothing about its neighbour.
   const unknown = input.raised.filter(finding => !matches.has(finding))
   // Without an answer, the same title at another place can be the old problem that moved, or a second one.
@@ -133,7 +133,7 @@ export function settleProblems(input: {
     const problem = matches.get(finding)
     if (problem)
       left.delete(problem)
-    return { ...withFirstRating(finding, problem), id: problem?.id ?? numberId(findingFingerprint(finding), used), ...(problem ? { ...rememberedOf(problem), ...seenAgain(problem, !finding.carried) } : input.before.some(other => left.has(other) && isMoved(other, finding)) ? { unsure: true } : {}) }
+    return { ...withFirstRating(finding, problem), id: problem?.id ?? finding.id ?? numberId(findingFingerprint(finding), used), ...(problem ? { ...rememberedOf(problem), ...seenAgain(problem, !finding.carried) } : input.before.some(other => left.has(other) && isMoved(other, finding)) ? { unsure: true } : {}) }
   })
   // Only the reviewer can say that a new finding is an old problem in other words. Then it shows once, with its first id.
   for (const problem of left) {
@@ -238,6 +238,9 @@ export const PRIOR_CHECK_INSTRUCTION = [
 
 /** Goes into the prompt when the context holds `priorFindings`. Every release of the daemon understands it. */
 export const EARLIER_PROBLEMS_PROMPT = 'Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.'
+
+/** Goes into the prompt when the context holds `closedRemarks`. */
+export const CLOSED_REMARKS_PROMPT = 'A person who owns this code replied to each entry in closedRemarks and closed it on this pull request. Do not raise the same problem at the same place again, in any words. A different problem still counts.'
 
 /** The prompt for the agent. Whoever runs the agent adds the question, because only that program knows if it can read the answer. */
 export function promptWithQuestion(job: Pick<JobSpec, 'prompt' | 'hasEarlierProblems'>): string {

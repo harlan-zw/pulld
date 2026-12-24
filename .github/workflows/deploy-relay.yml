@@ -13,7 +13,9 @@ on:
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/checks.ts
+      - src/core/closing.ts
       - src/core/render.ts
+      - src/core/reply.ts
       - src/core/report.ts
       - src/core/result.ts
       - src/core/settle.ts
@@ -49,6 +51,7 @@ on:
       - src/publisher/earlier.ts
       - src/publisher/issue.ts
       - src/publisher/patch.ts
+      - src/publisher/reply.ts
       - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts
@@ -72,7 +75,9 @@ on:
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/checks.ts
+      - src/core/closing.ts
       - src/core/render.ts
+      - src/core/reply.ts
       - src/core/report.ts
       - src/core/result.ts
       - src/core/settle.ts
@@ -108,6 +113,7 @@ on:
       - src/publisher/earlier.ts
       - src/publisher/issue.ts
       - src/publisher/patch.ts
+      - src/publisher/reply.ts
       - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts

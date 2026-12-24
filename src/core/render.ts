@@ -18,6 +18,8 @@ export interface ReviewReport {
   notes: readonly ListedFinding[]
   /** The review as one text, from a release that sent no list of findings. */
   prose?: string
+  /** Problems that would block the merge, and that a person closed. One line for each. */
+  closed?: readonly string[]
   /** Problems from earlier reviews that are no longer open. */
   earlier?: readonly StoredProblem[]
   suggestUpdate?: boolean
@@ -169,7 +171,7 @@ export function asksPerson(report: ReviewReport): boolean {
 
 /** Something in the change itself, apart from its checks. */
 function needsLook(report: ReviewReport): boolean {
-  return stillThere(report).length > 0 || Boolean(report.read || report.doubt || report.lostAnswer || report.unconfirmed || report.words || report.caution || report.prose !== undefined || report.leftOut || report.notCleared) || needsEyes(report).length > 0 || report.possible.length > 0 || uncheckedCount(report) > 0 || Boolean(report.built?.length)
+  return stillThere(report).length > 0 || Boolean(report.read || report.doubt || report.lostAnswer || report.unconfirmed || report.words || report.caution || report.prose !== undefined || report.leftOut || report.notCleared || report.closed?.length) || needsEyes(report).length > 0 || report.possible.length > 0 || uncheckedCount(report) > 0 || Boolean(report.built?.length)
 }
 
 export function stillThere(report: ReviewReport): FollowedProblem[] {
@@ -196,13 +198,13 @@ function withoutTags(text: string): string {
   return text.split(/(`[^`]*`)/).map((part, index) => index % 2 === 1 ? part : part.replaceAll(/<(?=[a-z/!?])/gi, '&lt;')).join('')
 }
 
-function sentence(text: string): string {
+export function sentence(text: string): string {
   const clean = withoutTags(text.replaceAll(/\s+/g, ' ').trim())
   return clean === '' || /[.!?]$/.test(clean) ? clean : `${clean}.`
 }
 
 /** Keeps the first sentences whole. A person reads two, and the rest is in the log. */
-function brief(text: string, words = 45, sentences = 3): string {
+export function brief(text: string, words = 45, sentences = 3): string {
   let kept = ''
   for (const part of sentence(text).split(/(?<=[.!?])\s+(?=[\p{Lu}`[(])/u).slice(0, sentences)) {
     if (kept && `${kept} ${part}`.split(' ').length > words)
@@ -225,7 +227,7 @@ function location(report: ReviewReport, finding: Pick<ReviewFindingProposal, 'pa
 const SMALLER_LEFT_OUT = 'Claude left out smaller ones.'
 
 /** The claim that a person trusts most, so it never says more than the review can prove. */
-const CLEAN_WORDS = { found: 'No problems found', important: 'No important problems found', new: 'No new problems found', left: 'No problems left' } as const
+const CLEAN_WORDS = { found: 'No problems found', important: 'No important problems found', new: 'No new problems found', left: 'No problems left', other: 'No other problems found' } as const
 
 function foundNothing(report: ReviewReport, where = report.leftOut ? ' in the part reviewed' : ''): string {
   return `${CLEAN_WORDS[cleanResult(report).kind]}${where}`
@@ -265,6 +267,8 @@ export function reviewHeadline(report: ReviewReport): string {
   const open = stillThere(report).length
   if (open > 0)
     return `Please check ${plural(open, 'problem')} from ${new Set(stillThere(report).map(problem => problem.author)).size === 1 ? 'another reviewer' : 'other reviewers'}.`
+  if (report.closed?.length)
+    return `Please check ${plural(report.closed.length, 'closed problem')}. ${foundNothing(report)}.`
   const fixed = fixedNow(report).length > 0
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : `${foundNothing(report)}.`}`
@@ -367,7 +371,7 @@ export function checksHeadlineSpot({ kind, notes }: CleanResult): string {
 function cleanResult(report: ReviewReport): CleanResult {
   const { notes, leftOutSmaller } = report
   return {
-    kind: fixedNow(report).length > 0 ? 'left' : leftOutSmaller ? 'important' : notes.length > 0 && notes.every(note => note.scope === 'existing') ? 'new' : 'found',
+    kind: report.closed?.length ? 'other' : fixedNow(report).length > 0 ? 'left' : leftOutSmaller ? 'important' : notes.length > 0 && notes.every(note => note.scope === 'existing') ? 'new' : 'found',
     notes: notes.length,
   }
 }
@@ -549,6 +553,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       readLine,
       report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
+      report.closed?.join('  \n'),
       report.followFailed && FOLLOW_FAILED,
       followedDetails(report),
       describeFailedCheck(report.checks),

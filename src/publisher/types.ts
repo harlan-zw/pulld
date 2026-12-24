@@ -1,3 +1,4 @@
+import type { ClosedFinding } from '../core/closing.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { ReviewBranding } from '../license.ts'
@@ -30,6 +31,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   allowedStateKey?: string
   /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, triage_issue, and update_pr proposals. */
   allowedTargetNumbers?: readonly number[]
+  /** The comment of a person that this job answers, as GitHub named it in the event. `isTrusted` is false on a pull request from a fork. */
+  replyTo?: { commentId: number, isTrusted: boolean }
   /** When set, every `propose_patch` proposal must explicitly set `targetPrNumber` to this PR number (prevents opening or updating unrelated PRs during automatic repair). */
   requirePatchTargetPrNumber?: number
   workspaceDir?: string
@@ -68,6 +71,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   diffText?: string
   /** Optional dismissed finding fingerprints suppressed from canonical review comments and inline threads. */
   dismissedFingerprints?: ReadonlySet<string>
+  /** Those that a person closed, with what is known about them. */
+  closed?: readonly ClosedFinding[]
   /** Optional automatic repair round lineage persisted in the canonical PR overview comment. */
   repairLineage?: RepairLineageState
   /** Optional explicit classifier observe-mode shadow state persisted in the canonical PR overview comment. */
@@ -125,7 +130,7 @@ export interface SafePublisherOptions extends ReviewBranding {
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
     | { type: 'post_review', id: number, /** The first line of the comment, for a check. */ title?: string, verdict?: ReviewVerdict, blockingCount?: number, uncheckedBlocker?: true, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
-    | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string }
+    | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string, /** What we could not do. The reply itself is there. */ warning?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
     | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }

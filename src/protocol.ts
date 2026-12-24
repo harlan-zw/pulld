@@ -193,6 +193,13 @@ export interface PriorCheck {
   sameAs?: string
 }
 
+/** What a person means with a reply to one of our findings. Missing means that nobody knows, and then nothing closes. */
+export type ReplyDecision = typeof REPLY_DECISIONS[number]
+const REPLY_DECISIONS = ['on purpose', 'not a problem', 'not now', 'open again', 'claims fixed', 'question', 'keep'] as const
+
+/** What the agent saw in the newest code when a person said that it is fixed. `quote` is the exact line that proves it. */
+export type ReplyCheck = Pick<PriorCheck, 'answer' | 'line'> & Pick<ReviewFindingProposal, 'path' | 'quote'>
+
 /** The same question about a thread that another reviewer or a person opened. */
 export interface ThreadCheck {
   id: string
@@ -300,6 +307,8 @@ export type SafeOutputProposal
     prNumber: number
     commentId: number
     body: string
+    decision?: ReplyDecision
+    check?: ReplyCheck
   }
   | {
     type: 'enable_auto_merge'
@@ -669,6 +678,16 @@ function parsePriorCheck(raw: unknown): PriorCheck | undefined {
     ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
     ...(typeof raw.sameAs === 'string' && /^[a-f\d]{8,64}$/i.test(raw.sameAs) ? { sameAs: raw.sameAs.toLowerCase() } : {}),
   }
+}
+
+/** An answer that we do not know is no answer. It never costs the reply. */
+function parseReplyAnswer(raw: Record<string, unknown>): { decision?: ReplyDecision, check?: ReplyCheck } {
+  const decision = REPLY_DECISIONS.find(known => known === raw.decision)
+  const { answer, path, line, quote } = isPlainObject(raw.check) ? raw.check : {}
+  const check = answer === 'gone' || answer === 'still there' || answer === 'cannot tell'
+    ? { answer, ...(isNonEmptyString(path, 512) ? { path } : {}), ...(isPositiveInt(line) ? { line } : {}), ...(isNonEmptyString(quote, 1_000) ? { quote } : {}) } as const
+    : undefined
+  return { ...(decision ? { decision } : {}), ...(check ? { check } : {}) }
 }
 
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
@@ -1416,6 +1435,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         prNumber: raw.prNumber,
         commentId: raw.commentId,
         body: raw.body,
+        ...parseReplyAnswer(raw),
       })
     }
     case 'enable_auto_merge': {
