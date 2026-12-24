@@ -4,7 +4,8 @@ import { basename } from 'node:path'
 
 const TIMEOUT_MS = 10_000
 const INTERPRETER = /^(?:node|bun|deno|python[\d.]*|ruby|perl|env|busybox|(?:ba|da|z|k)?sh)$/
-const known = new Map<string, string>()
+const TRIES = 3
+const known = new Map<string, string | undefined>()
 
 function readProgram(pid: number): string | undefined {
   try {
@@ -52,9 +53,13 @@ export async function findRealProgram(program: string, env: Record<string, strin
   const file = realpathSync(program)
   const key = `${program}\0${file}`
   const cached = known.get(key)
-  const real = cached && existsSync(cached) ? cached : await watchStart(program, env)
-  if (!real || !existsSync(real))
-    return undefined
-  known.set(key, real)
-  return real === file || INTERPRETER.test(basename(real)) ? undefined : real
+  if (known.has(key) && (cached === undefined || existsSync(cached)))
+    return cached
+  let real: string | undefined
+  // A busy machine can miss the last step of a start script, and then only the shell is there to see.
+  for (let tries = 0; tries < TRIES && (!real || INTERPRETER.test(basename(real))); tries++)
+    real = await watchStart(program, env)
+  const found = real && real !== file && !INTERPRETER.test(basename(real)) && existsSync(real) ? real : undefined
+  known.set(key, found)
+  return found
 }
