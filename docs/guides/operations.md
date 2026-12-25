@@ -16,8 +16,8 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
-If all matching daemons pause that lane, jobs wait until a lane resumes or the wait expires.
-If the wait expires, the comment says that a person paused the reviews, or that the plan reached its limit.
+If all matching daemons paused that lane, a job waits 30 seconds, as when no daemon is online. An explicit `INPUT_QUEUE_WAIT_SEC` replaces the 30 seconds.
+Then the comment says that a person paused the reviews, or that the plan reached its limit.
 If no daemon can run a required security pass, the check fails and reports `incomplete`.
 Check `review-retryable` before requesting a new review on the latest commit.
 

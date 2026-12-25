@@ -1132,6 +1132,7 @@ describe('pulld action v1', () => {
     'late claim',
     'still busy',
     'still paused',
+    'paused with an explicit limit',
     'closed',
     'draft',
     'head moved',
@@ -1174,7 +1175,7 @@ describe('pulld action v1', () => {
         skipSnapshot: true,
         postWorkingComment: false,
         dedicatedSecurityPass: false,
-        ...(scenario === 'explicit limit' ? { queueWaitSec: 300 } : {}),
+        ...(scenario === 'explicit limit' || scenario === 'paused with an explicit limit' ? { queueWaitSec: 300 } : {}),
         ...(scenario === 'job timeout' ? { timeoutSec: 360 } : {}),
         signal: controller.signal,
         onLog: line => logs.push(line),
@@ -1183,7 +1184,7 @@ describe('pulld action v1', () => {
           if (url.pathname === '/v1/jobs') {
             const { id } = JSON.parse(String(init?.body))
             registrations.push(id)
-            return Response.json({ id, connectedWorkers: scenario === 'offline' ? 0 : 1, ...(scenario === 'still paused' ? { pausedWorkers: 1 } : {}) }, { status: 201 })
+            return Response.json({ id, connectedWorkers: scenario === 'offline' ? 0 : 1, ...(scenario === 'still paused' || scenario === 'paused with an explicit limit' ? { pausedWorkers: 1 } : {}) }, { status: 201 })
           }
           if (url.pathname.endsWith('/pulls/42/files'))
             return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
@@ -1218,12 +1219,16 @@ describe('pulld action v1', () => {
         live = { ...pr, base: { ...base, sha: 'd'.repeat(40) } }
       if (scenario === 'retargeted')
         live = { ...pr, base: { ...base, ref: 'other' } }
-      await vi.advanceTimersByTimeAsync(scenario === 'offline' ? 30_000 : 300_000)
-      const retry = ['late claim', 'still busy', 'still paused', 'job timeout', 'closed before claim', 'closed before publication', 'abort'].includes(scenario)
+      if (scenario === 'paused with an explicit limit') {
+        await vi.advanceTimersByTimeAsync(299_999)
+        expect(socket.readyState).toBe(1)
+      }
+      await vi.advanceTimersByTimeAsync(scenario === 'offline' || scenario === 'still paused' ? 30_000 : 300_000)
+      const retry = ['late claim', 'still busy', 'job timeout', 'closed before claim', 'closed before publication', 'abort'].includes(scenario)
       expect(socket.readyState).toBe(retry ? 1 : 3)
       if (scenario === 'abort')
         controller.abort()
-      if (scenario === 'still busy' || scenario === 'still paused' || scenario === 'job timeout') {
+      if (scenario === 'still busy' || scenario === 'job timeout') {
         await vi.advanceTimersByTimeAsync(scenario === 'job timeout' ? 59_999 : 299_999)
         expect(socket.readyState).toBe(1)
         await vi.advanceTimersByTimeAsync(1)
@@ -1267,12 +1272,12 @@ describe('pulld action v1', () => {
         expect(res).toMatchObject({ _tag: 'Ok', value: { status: 'succeeded' } })
       else if (scenario === 'still busy' || scenario === 'explicit limit' || scenario === 'offline' || scenario === 'job timeout')
         expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: scenario === 'offline' ? 'daemon_offline' : 'daemon_busy' } })
-      else if (scenario === 'still paused')
+      else if (scenario === 'still paused' || scenario === 'paused with an explicit limit')
         expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'deferred', shouldFail: false } })
       else
         expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'no_op' } })
       if (scenario === 'still paused')
-        expect(logs.join('\n')).toContain('Reviews are paused. No daemon claimed the job within 600s.')
+        expect(logs.join('\n')).toContain('Reviews are paused. No daemon claimed the job within 30s.')
       if (scenario === 'still busy')
         expect(logs.join('\n')).toContain('600s')
     }

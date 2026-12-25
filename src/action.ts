@@ -4106,11 +4106,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ? readPause(isPlainObject(registerJson) && typeof registerJson.pauseReason === 'string' ? registerJson.pauseReason : undefined)
     : undefined
   const offlineWaitSec = options.waitForDaemonSec ?? 30
-  const effectiveClaimWaitSec = daemonOnlineAtQueue
-    ? (options.queueWaitSec ?? Math.min(options.timeoutSec ?? 900, Math.max(offlineWaitSec, 300)))
-    : offlineWaitSec
+  // A slot can open at any moment. A pause lasts, so a longer wait only keeps the runner busy.
+  const waitsForSlot = daemonOnlineAtQueue && !pause
+  const effectiveClaimWaitSec = (daemonOnlineAtQueue ? options.queueWaitSec : undefined)
+    ?? (waitsForSlot ? Math.min(options.timeoutSec ?? 900, Math.max(offlineWaitSec, 300)) : offlineWaitSec)
   // Keep the original queue position. Submitting another job could start two reviews.
-  const retryWaitSec = daemonOnlineAtQueue && options.queueWaitSec === undefined
+  const retryWaitSec = waitsForSlot && options.queueWaitSec === undefined
     && requiresReviewVerdict(trigger, allowedOutputs) && !isDedicatedSecurityPass
     && hasGitHubAuth && !options.dryRun && effectivePrNumber !== undefined
     && effectiveDiffBaseSha && explicitPolicyBaseBranch
@@ -5005,7 +5006,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       // Serialize with incoming claims, including claims that race the GitHub read.
       eventQueue = eventQueue.then(() => verifyQueuedReview()).then(() => {
         if (!finished)
-          log(`[pulld] system: ${pause ? 'Reviews are paused' : 'Daemon busy'}. Keeping the same review queued for up to ${retryWaitSec}s more.`)
+          log(`[pulld] system: Daemon busy. Keeping the same review queued for up to ${retryWaitSec}s more.`)
       })
     }, waitForDaemonMs)
 
