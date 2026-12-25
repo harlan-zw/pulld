@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 import { GIT_DIFF_PATCH, readChangedContent } from './git-diff.ts'
 import { isBlockingFinding } from './presets/scoring.ts'
-import { isIgnoredDataChange, readingOrder, splitDiffFiles } from './review-diff.ts'
+import { isIgnoredDataChange, LARGE_DIFF_CHARS, readingOrder, splitDiffFiles } from './review-diff.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
 
 const execFileAsync = promisify(execFile)
@@ -77,6 +77,9 @@ export async function readChangeSince(workspaceDir: string, { last, now, ignoreP
   return (async () => {
     // After a rebase or a force push, nobody can say what the last review read.
     if (last.diff.truncated || now.diff.truncated || await parting(last.head, now.head) !== last.head)
+      return
+    // Nobody can say that all of a large change was read. When it gets smaller, it can be Ready again.
+    if (last.diff.diff.length > LARGE_DIFF_CHARS && now.diff.diff.length <= LARGE_DIFF_CHARS)
       return
     const [lastStart, start] = await Promise.all([parting(last.base, last.head), parting(now.base, now.head)])
     const [before, after, since, base] = await Promise.all([

@@ -61,6 +61,7 @@ Pulldemon reads the **whole change** again when:
 
 - a person asks, with a comment, the `pulld:review` label, the button on the check or a second start of the run;
 - the last review did not cover the whole change, or an older release wrote it;
+- the change was over 120,000 characters, and it is smaller now;
 - the target branch, `.pulld.yaml`, `REVIEW.md`, a file for agents such as `AGENTS.md`, or the workflow inputs for the agent changed;
 - somebody rebased or force-pushed;
 - more than 60% of the change is new, or four small reviews came before;

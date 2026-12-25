@@ -358,6 +358,15 @@ describe('the whole change is read again', () => {
     expect(findCoveredReview({ ...last, ...gap }, settings)).toBeUndefined()
   })
 
+  it('when a large change got small enough to be read in full', async () => {
+    const pr = pullRequest({ 'src/one.ts': lines('one', 3_700), 'src/two.ts': lines('two', 1_100) })
+    expect((await pr.review()).comment).toContain('We could not confirm that all of it was read.')
+    pr.commit({ 'src/two.ts': null })
+    const second = await pr.review()
+    expect(second.sent!.patch!.length).toBeLessThan(120_000)
+    expect(second.sent).not.toHaveProperty('newLines')
+  })
+
   it('when the pull request got another base branch', async () => {
     const pr = pullRequest()
     await pr.review()
