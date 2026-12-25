@@ -1,7 +1,7 @@
 {
   "name": "pulldemon",
   "type": "module",
-  "version": "0.31.2",
+  "version": "0.31.3",
   "description": "Open source AI code review for GitHub pull requests, on your own machine. A self-hosted alternative to CodeRabbit and Greptile.",
   "homepage": "https://pulld.dev",
   "keywords": [
