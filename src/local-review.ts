@@ -41,7 +41,7 @@ import { computeHeadCiAssessment, extractEffectivePreviousHeadline, hasBlockingR
 import { MAX_RULE_FILE_CHARS, MAX_TOTAL_RULE_CHARS, PROMPT_RULE_FILES } from './base-rules.ts'
 import { renewClaudeLogin } from './claude-readiness.ts'
 import { downloadCommit, findCommitInCheckout } from './commit-download.ts'
-import { leaveOutOptional, reportChecks } from './core/checks.ts'
+import { isOwnFailure, leaveOutOptional, reportChecks } from './core/checks.ts'
 import { confirmLines, EARLIER_CHECK_SYSTEM_PROMPT, earlierCheckPrompt, NEW_FINDINGS_FILE, newFindingsContext, SHORT_ID_CHARS } from './core/earlier-check.ts'
 import { FOLLOW_INSTRUCTION, settleThreads, threadContext, threadsToCheck } from './core/follow.ts'
 import { agentName, FOLLOW_FAILED, renderReview, renderReviewLabel, reviewOutcome } from './core/render.ts'
@@ -1227,7 +1227,10 @@ async function fetchPrCiStatusViaGh(
   const readComplete = headEvidence.readComplete && (mergeEvidence?.readComplete ?? true)
 
   return (optionalChecks) => {
-    const counted = leaveOutOptional(chosenEvidence, optionalChecks, requiredContexts)
+    // Our own red check counts only when GitHub waits for it.
+    const isRequired = (name: string) => requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(name.trim())
+    const checkRuns = chosenEvidence.checkRuns.filter(run => !isOwnFailure(run) || isRequired(run.name))
+    const counted = leaveOutOptional({ ...chosenEvidence, checkRuns }, optionalChecks, requiredContexts)
     const { optional } = counted
     const assessment = computeHeadCiAssessment({ ...counted, requiredContexts, excludePulld: false })
     const answer = (status: CiEvidenceStatus) => ({ status, checks: reportChecks(status, counted) ?? (optional.length > 0 ? { state: 'none' as const, optional } : undefined) })

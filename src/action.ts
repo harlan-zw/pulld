@@ -68,7 +68,7 @@ import {
   routeCheckRunEvent,
   ZERO_TOUCH_EVENTS,
 } from './action/router.ts'
-import { describeGap, describePartialCheck, describeReviewedCheck, describeStop, describeStoppedCheck, describeWarning, readPause, readPutOff, reportEnding, retryReason, stopReason } from './action/show-ending.ts'
+import { describeGap, describePartialCheck, describeReviewedCheck, describeStop, describeStoppedCheck, describeWarning, OPEN_PROBLEM_MARK, readPause, readPutOff, reportEnding, retryReason, stopReason } from './action/show-ending.ts'
 import {
   buildPatchPullRequestFiles,
   buildPullRequestDiffContext,
@@ -188,6 +188,7 @@ import {
   validateProposalPolicy,
 } from './publisher.ts'
 import { closedContext, followRenames, keepApart, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { followOpenProblems } from './publisher/follow-check.ts'
 import { answerBox, memoryContext, readMemories } from './publisher/memory.ts'
 import { readReplyThread } from './publisher/reply.ts'
 import {
@@ -1070,6 +1071,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     return read._tag === 'Ok' ? ok(githubObject(githubObject(read.value.data)?.data)) : read
   }
   const readThreads = async (number: number) => readReviewThreads(askGitHub, { owner: parsedRepo.value.owner, name: parsedRepo.value.name, number })
+  /** Our check follows what a person closed since. Without a GitHub App there is none. */
+  const followProblems = async (prNumber: number, trustOptions: TrustedStateAuthorOptions): Promise<void> => {
+    const followed = derivedAppAuth && await followOpenProblems({ github: githubHelper, graphql: askGitHub, appAuth: derivedAppAuth, repoPath, owner: parsedRepo.value.owner, name: parsedRepo.value.name, prNumber, trustOptions })
+    if (followed?._tag === 'Err')
+      log(`[pulld] system: Warning: the review check could not follow a closed problem. Run the review again. ${followed.error.message}`)
+  }
 
   const isDedicatedBotLogin = (login: string): boolean => {
     const normalized = login.trim().toLowerCase()
@@ -1483,6 +1490,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             comment: payloadComment,
             closed: readClosed({ threads, comments: comments?.own ?? [], trustOptions: trust }),
             person: { login: String(sender?.login ?? ''), isPerson: sender?.type === 'User' },
+            hasCheck: derivedAppAuth !== undefined,
             footer: formatReviewFooter({
               disclosure: options.identity?.disclosure ?? 'Pulldemon interactive control',
               ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
@@ -1494,6 +1502,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             log(`[pulld] system: Warning: failed to post dismissed finding marker: ${posted.error.message}`)
           else if (posted.value)
             publishedItems.push({ type: 'comment', ...posted.value, updated: false })
+          await followProblems(commentTargetNumber, trust)
         }
         const result: ActionRunResult = {
           jobId,
@@ -3117,6 +3126,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           head_sha: options.headSha,
           status: 'completed',
           conclusion: CONCLUSIONS[ending.check],
+          ...(ending.untilClosed ? { external_id: OPEN_PROBLEM_MARK } : {}),
           completed_at: new Date().toISOString(),
           ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
           output: { title, summary },
@@ -3521,7 +3531,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       })
     : undefined
 
-  const completeCheckRun = async (color: ReviewEnding['check'], { title, summary }: CheckText, review?: string): Promise<boolean> => {
+  const completeCheckRun = async (ending: ReviewEnding, { title, summary }: CheckText, review?: string): Promise<boolean> => {
     await progressProjector?.stop()
     if (checkRunId === undefined || !derivedAppAuth)
       return true
@@ -3544,7 +3554,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       method: 'PATCH',
       body: {
         status: 'completed',
-        conclusion: CONCLUSIONS[color],
+        conclusion: CONCLUSIONS[ending.check],
+        ...(ending.untilClosed ? { external_id: OPEN_PROBLEM_MARK } : {}),
         completed_at: new Date().toISOString(),
         ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
         output: {
@@ -3558,6 +3569,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       log(`[pulld] system: Warning: failed to complete Check Run "pulld / review": ${patched.error.message}`)
       return false
     }
+    // A repair can take minutes, and a person can close the problem while it runs.
+    if (ending.untilClosed && effectivePrNumber !== undefined)
+      await followProblems(effectivePrNumber, trustOptions)
     return true
   }
 
@@ -3571,7 +3585,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const keepsEarlier = stop.why === 'limit'
       && (ending.hold === 'earlier_problem' ? blocksMerge(shown) : ending.hold === 'partial_review' && shown?.failedCommit === options.headSha)
     await updateWorkingCommentStatus(status, retryReason(ending), keepsEarlier ? noteOnEarlierReview(earlierComment, status.resets) : undefined)
-    await completeCheckRun(ending.check, describeStoppedCheck(ending, detail, keepsEarlier))
+    await completeCheckRun(ending, describeStoppedCheck(ending, detail, keepsEarlier))
     await reviewLabels?.set(ending.label ?? null)
     if (process.env.GITHUB_ACTIONS === 'true' && ending.job === 'green' && checkRunId === undefined && !options.dryRun && requiresReviewVerdict(trigger, allowedOutputs))
       log(describeWarning(ending))
@@ -3583,7 +3597,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     await updateWorkingCommentStatus({ result: 'incomplete', state: 'unposted', blocks: true })
     // GitHub takes 65,535 characters here, and the log of the agent needs some of them.
     const shown = text.length > MAX_CHECK_REVIEW_CHARS ? `${text.slice(0, MAX_CHECK_REVIEW_CHARS)}\n\nThe log has the rest.` : text
-    await completeCheckRun(ending.check, { title: 'Please read this review below.', summary: 'GitHub did not take the comment of this review.' }, shown)
+    await completeCheckRun(ending, { title: 'Please read this review below.', summary: 'GitHub did not take the comment of this review.' }, shown)
     await reviewLabels?.set(ending.label ?? null)
     if (options.summaryPath?.trim()) {
       await appendFile(options.summaryPath, `${text}\n`, 'utf8').catch(() => {
@@ -6181,15 +6195,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     if (ending) {
       const repair = autoRepairSummary && `Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds}`
-      await completeCheckRun(ending.check, ending.is === 'partly reviewed'
+      await completeCheckRun(ending, ending.is === 'partly reviewed'
         ? describePartialCheck(ending, partialReview, shown?.title, rerunInstruction)
         : describeReviewedCheck(ending, {
             title: shown?.title,
-            isBlocked,
+            namesBlocker: (shown?.blockingCount ?? 0) > 0,
             unsafeMerge,
             repair: autoRepairSummary?.pushedToPrBranch
               ? `${repair} pushed a verified fix to PR #${effectivePrNumber}. Look at the newest commit before you merge.`
-              : [autoRepairSummary ? `${repair} finished with status "${autoRepairSummary.status}".` : skippedRepairReason, 'Push a fix, or say why the problem is fine.'].filter(Boolean).join(' '),
+              : [autoRepairSummary ? `${repair} finished with status "${autoRepairSummary.status}".` : skippedRepairReason, reviewOnly ? 'Push a fix.' : 'Push a fix, or say why the problem is fine.'].filter(Boolean).join(' '),
             risk: governance.riskFlag && [governance.riskFlag.reason && redactSecrets(governance.riskFlag.reason, currentScrubOpts()), notRead].filter(Boolean).join(' '),
           }))
       if (ending.label || !shown?.id || !verifiedReviewInputs)

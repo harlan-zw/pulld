@@ -8,7 +8,7 @@ import type { PublishedOutput, PublisherContext, TrustedStateAuthorOptions } fro
 import { describeClosed } from '../core/closing.ts'
 import { isSmallRemark, readMemory, rememberProblem } from '../core/memory.ts'
 import { sentence } from '../core/render.ts'
-import { changesState, closeInOverview, describeDecision, describeState, describeUnproven, openInOverview } from '../core/reply.ts'
+import { changesState, closeInOverview, describeDecision, describeState, describeUnproven, openInOverview, RERUN_JOB } from '../core/reply.ts'
 import { formatDecisionMarker, readDecisionMarker } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { canPush } from '../outside-authors.ts'
@@ -17,6 +17,7 @@ import { commitLink, extractReviewedSha, findingLocation, isFixedThread } from '
 import { neutralizeGitHubMarkdown } from '../scrubber.ts'
 import { ok } from '../types.ts'
 import { codeOf, readClosed, readEarlierComment, readFileLines, readOwnFinding, readOwnThread, readReviewThreads } from './earlier.ts'
+import { followOpenProblems } from './follow-check.ts'
 import { markMemory } from './memory.ts'
 import { closeOwnThread } from './review.ts'
 import { decorateBody, isReviewAuthor, isTrustedMaintainerAuthor, MAX_STATE_ISSUE_PAGES } from './types.ts'
@@ -131,8 +132,10 @@ async function settleReply(ctx: PublisherContext, { prNumber, body, decision, ch
   const said = decision === 'on purpose' && isSmallRemark(problem) ? readMemory(remember, `${problem.summary} ${problem.why ?? ''}`) : undefined
   // The mark goes first. Without it nobody finds the memory later, so then we promise nothing.
   const isKept = said !== undefined && await markMemory(ctx.github, ctx.repoPath, prNumber, signal)
+  const isBlocker = isBlockingFinding(problem)
+  const answer = neutralizeGitHubMarkdown(describeDecision(decision, text, isBlocker, isKept ? said : undefined), { mode: 'comment', repository })
   return {
-    text: neutralizeGitHubMarkdown(describeDecision(decision, text, isBlockingFinding(problem), isKept ? said : undefined), { mode: 'comment', repository }),
+    text: isBlocker && decision !== 'open again' && !ctx.options.appAuth ? `${answer} ${RERUN_JOB}` : answer,
     change: { decision, ...(isKept ? { remember: rememberProblem(problem, said) } : {}) },
   }
 }
@@ -161,7 +164,7 @@ const REOPEN_THREAD_MUTATION = `mutation($threadId: ID!) {
 }`
 
 /** Makes the thread and our comment follow the new state. The reply is out, so a failure here only leaves a warning. */
-async function followChange(ctx: PublisherContext, thread: ReplyThread, { threads, comment, closed: before }: Awaited<ReturnType<typeof readPull>>, { text, change }: Required<Pick<Answer, 'text' | 'change'>>, url: string | undefined, trustOptions: TrustedStateAuthorOptions, signal?: AbortSignal): Promise<string | undefined> {
+async function followChange(ctx: PublisherContext, prNumber: number, thread: ReplyThread, { threads, comment, closed: before }: Awaited<ReturnType<typeof readPull>>, { text, change }: Required<Pick<Answer, 'text' | 'change'>>, url: string | undefined, trustOptions: TrustedStateAuthorOptions, signal?: AbortSignal): Promise<string | undefined> {
   const own = threads?.map(node => readOwnThread(node, trustOptions)).find(open => open?.comment.id === thread.rootId)
   const { problem } = thread
   const isOpenedAgain = 'decision' in change && change.decision === 'open again'
@@ -174,9 +177,15 @@ async function followChange(ctx: PublisherContext, thread: ReplyThread, { thread
   const isWritten = comment?.body !== undefined && await changeComment(ctx, comment.id, body => isOpenedAgain
     ? openInOverview(body, problem, before.find(({ id }) => id === problem.id)?.url)
     : closeInOverview(body, problem, 'fixedIn' in change ? `~~${sentence(problem.summary)}~~ ${text}` : describeClosed(closed)), signal)
+  // Our decision and the thread must be out, because the check reads both of them again.
+  const { appAuth } = ctx.options
+  const followed = appAuth && isBlockingFinding(problem)
+    ? await followOpenProblems({ ...ctx, graphql: (query, variables) => ctx.githubGraphql('review', query, variables, signal), appAuth, prNumber, trustOptions, isOpenedAgain })
+    : undefined
   return [
     !isMoved && `GitHub did not ${isOpenedAgain ? 'open' : 'close'} the thread.`,
     !isWritten && 'The comment on the pull request could not be updated.',
+    followed?._tag === 'Err' && 'The review check could not be updated. Run the review again.',
   ].filter(Boolean).join(' ') || undefined
 }
 
@@ -193,7 +202,7 @@ export async function publishReplyReviewComment(ctx: PublisherContext, proposal:
   // The thread decides where the answer goes. The agent could name another one.
   const commentId = thread?.rootId ?? proposal.commentId
   const published = (id: number, url: string | undefined, warning: string | undefined) => ok<PublishedOutput>({ type: 'reply_review_comment', id, prNumber, commentId, ...(url ? { url } : {}), ...(warning ? { warning } : {}) })
-  const follow = async (url: string | undefined, change = answer.change) => pull && change ? followChange(ctx, thread, pull, { text: answer.text, change }, url, trustOptions, signal) : answer.warning
+  const follow = async (url: string | undefined, change = answer.change) => pull && change ? followChange(ctx, prNumber, thread, pull, { text: answer.text, change }, url, trustOptions, signal) : answer.warning
   // GitHub can take a reply and lose its answer to us. The next try finds the reply here, and only finishes the rest.
   const posted = ctx.marker ? thread?.ours.find(({ body }) => body.includes(ctx.marker!)) : undefined
   if (posted) {

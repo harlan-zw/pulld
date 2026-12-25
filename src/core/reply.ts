@@ -91,6 +91,9 @@ export function describeDecision(decision: ThreadDecision, body: string, isBlock
   return `${start} ${isBlocker ? 'It no longer blocks this pull request, but a person must look before the merge.' : 'I closed it on this pull request.'}`
 }
 
+/** Without a GitHub App, the job is all that GitHub shows. Nobody can change its result, and only a new run replaces it. */
+export const RERUN_JOB = 'After you close the last problem, run the failed job again. It stays red until then.'
+
 /** Why a decision changed nothing. */
 export type Refusal = 'fork' | 'no right' | 'no answer'
 

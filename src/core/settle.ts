@@ -228,12 +228,22 @@ export function priorFindingContext(problem: StoredProblem) {
   }
 }
 
+/**
+ * A request for changes ends when a person closed each blocking problem that it named. The security check never hears what
+ * is closed, so it can ask for the same change in every review. A request that named no problem still counts.
+ */
+export function endRequest(review: Review, open: readonly ReviewFindingProposal[]): Review {
+  return review.event === 'REQUEST_CHANGES' && review.findings?.some(isBlockingFinding) && !open.some(isBlockingFinding)
+    ? { ...review, event: 'COMMENT' }
+    : review
+}
+
 /** Adds the earlier problems that are still open, so the merge rules see them too. */
 export function withOpenProblems(review: Review, before: readonly StoredProblem[], options: { unread?: readonly string[] | undefined, dismissed?: ReadonlySet<string>, isOutdated?: boolean } = {}): Review {
   if (!review.findings)
     return review
   const { open, raised } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed, ...(options.isOutdated ? { isOutdated: true } : {}) })
-  return { ...review, findings: open.map((finding, index) => index < raised ? finding : { ...finding, carried: true as const }) }
+  return { ...endRequest(review, open), findings: open.map((finding, index) => index < raised ? finding : { ...finding, carried: true as const }) }
 }
 
 /** What the three answers mean. The same for our own problems and for those of others. */

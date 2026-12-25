@@ -73,6 +73,30 @@ if: >-
 For a composite action step with `id: review`, use `steps.review.outputs` instead.
 Check the status first. GitHub can treat an empty value as zero in numeric comparisons.
 These outputs leave the repository's approval and merge rules unchanged.
+The review job fails when it finds a blocking problem. To run a downstream job then too, start its condition with `!cancelled() &&`.
+
+### After a complete review
+
+| What the review says | Check `pulld / review` | Job |
+| --- | --- | --- |
+| No blocking problem | green | passes |
+| A blocking problem | red | **fails** |
+| The reviewer does not want the change, and names no problem | red | **fails** |
+| No new blocking problem, and an older daemon did not check an earlier one | grey | passes |
+
+A red check stops a merge only when the branch rules of your repository require it:
+
+- **With a GitHub App**, require the check `pulld / review`, and not the job. A person can close a problem without a push. Then the check changes, and the job does not.
+- **Without a GitHub App**, require the job. After you close the last problem, use **Re-run failed jobs** in GitHub. The job stays red until that new review.
+
+You do not have to push to get past a blocking problem. [Reply to the finding](workflows.md#reply-to-a-finding), or tick **Dismiss** where it has a box.
+
+- When the last blocking problem is closed, the check turns grey. GitHub counts grey as passed. The label `pulld:blocked` stays until the next review.
+- When you reply that a closed problem must be fixed after all, the check is red again.
+- When you reply that a problem is fixed, the check stays red until a review of the new commit.
+- When you open the thread again in GitHub or delete our reply, only the next review makes the check red.
+- When the reviewer names no problem, there is nothing to close. Push a change, or start a new review.
+- A review-only workflow does not listen to comments, so nobody can close a problem there. Push a fix.
 
 ### When nobody reviews the change
 
@@ -91,7 +115,7 @@ A limit, a pause and a budget are choices of the owner, so they fail nothing. Th
 To start the review again, use **Re-run failed jobs** in GitHub.
 
 While an earlier review holds a problem that nobody fixed or closed, every ending in this table is red and keeps the label `pulld:blocked`.
-Only a complete review or a person can clear it.
+Only a complete review or a person can clear it. When a person closes the last problem, the check follows as after a complete review.
 
 Pulldemon also turns off the auto-merge that it turned on itself, unless the newest commit has a complete review that is ready and names no smaller problem.
 It leaves auto-merge alone when a person turned it on.
