@@ -43,5 +43,4 @@ jobs:
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
     with:
       relay-url: https://pulld-relay.harlanzw.workers.dev
-      pool: pilot
       app-id: '0'
