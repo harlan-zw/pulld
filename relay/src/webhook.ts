@@ -20,6 +20,7 @@ import type { PublishedOutput, PublisherContext, SafePublisherOptions, TrustedSt
 import type { PolicyFileReader } from '../../src/repo-policy.ts'
 import type { JsonObject, Result, TaskFailure } from '../../src/types.ts'
 import { stopOwnAutoMerge } from '../../src/action/plan-limit.ts'
+import { OPEN_PROBLEM_MARK } from '../../src/action/show-ending.ts'
 import {
   evaluateHeadCiStatus,
   evaluatePrForkTrust,
@@ -31,7 +32,7 @@ import { closedBlockers } from '../../src/core/closing.ts'
 import { allowsAutoMerge, endReview } from '../../src/core/ending.ts'
 import { replyQuestion } from '../../src/core/reply.ts'
 import { blocksMerge } from '../../src/core/result.ts'
-import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, openProblems, priorFindingContext } from '../../src/core/settle.ts'
+import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, endRequest, hasOpenBlocker, openProblems, priorFindingContext } from '../../src/core/settle.ts'
 import { updateChecks, waitsForChecks } from '../../src/core/update-checks.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper, packagePatchVersion } from '../../src/github.ts'
@@ -45,6 +46,7 @@ import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from 
 import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
 import { closedContext, keepApart, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from '../../src/publisher/earlier.ts'
+import { followOpenProblems } from '../../src/publisher/follow-check.ts'
 import {
   publishComment,
   publishCreateIssue,
@@ -354,6 +356,8 @@ export async function completeReviewCheckRun(options: {
   summary: string
   /** Shown under the summary. Our hidden lines stay out of it. */
   text?: string
+  /** The check is red only for a problem that a person can close. */
+  untilClosed?: boolean | undefined
   appAuth: GitHubAppAuth
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
@@ -375,6 +379,7 @@ export async function completeReviewCheckRun(options: {
       body: {
         status: 'completed',
         conclusion: options.conclusion,
+        ...(options.untilClosed ? { external_id: OPEN_PROBLEM_MARK } : {}),
         output: {
           title: options.title,
           summary: options.summary,
@@ -1595,7 +1600,7 @@ export async function preparePlane1WebhookJob(options: {
       const { ending, title, summary } = posted.value
       const check = { repo: options.event.repo, appAuth: options.appAuth, apiUrl, fetchFn }
       const checkRunId = await createReviewCheckRun({ ...check, headSha: verifiedPr.headSha })
-      const completed = checkRunId === undefined ? ok(undefined) : await completeReviewCheckRun({ ...check, checkRunId, conclusion: ending.check === 'red' ? 'failure' : 'neutral', title, summary })
+      const completed = checkRunId === undefined ? ok(undefined) : await completeReviewCheckRun({ ...check, checkRunId, conclusion: ending.check === 'red' ? 'failure' : 'neutral', untilClosed: ending.untilClosed, title, summary })
       const cleared = completed._tag === 'Err' ? completed : await removeLabelIfPresent(repoPath, options.event.prNumber, 'pulld:working', github)
       if (cleared._tag === 'Err')
         return cleared
@@ -2660,9 +2665,12 @@ export async function publishWebhookJobOutputs(options: {
       const dismissed = new Set(closed.map(({ id }) => id))
       if (dismissed.size > 0)
         Object.assign(publisherOptions, { dismissedFingerprints: dismissed, closed })
-      const reviews = await Promise.all(validReviewProposals.map(async review => review.findings && dismissed.size > 0
-        ? { ...review, findings: (await keepApart(github, repoPath, options.record.headSha, review.findings, closed)).filter(finding => !dismissed.has(problemId(finding))) }
-        : review))
+      const reviews = await Promise.all(validReviewProposals.map(async (review) => {
+        if (!review.findings || dismissed.size === 0)
+          return review
+        const findings = (await keepApart(github, repoPath, options.record.headSha, review.findings, closed)).filter(finding => !dismissed.has(problemId(finding)))
+        return { ...endRequest(review, findings), findings }
+      }))
       const combinedReview = combineReviewProposals(reviews)
       for (const review of reviews.filter(review => !review.findings))
         missAnswer(combinedReview.findings ? `A part of the answer has no list of problems. ${quoteAnswer(review)}` : 'The reviewer gave no list of problems.')
@@ -2859,6 +2867,7 @@ export async function publishWebhookJobOutputs(options: {
   // Complete the review check run BEFORE re-checking required CI for auto-merge and PR labels so that
   // explicitly required `Pulld / Review` contexts reflect the completed check run.
   if (options.record.checkRunId !== undefined) {
+    const { prNumber } = options.record
     let ciFailing = preCiChecked && preCiStatus === 'failing'
     let ciNotPassing = preCiChecked && preCiStatus !== 'passing'
     let conclusion: 'cancelled' | 'failure' | 'action_required' | 'neutral' | 'success' = ending.is === 'not reviewed'
@@ -2922,6 +2931,8 @@ export async function publishWebhookJobOutputs(options: {
               : ciNotPassing
                 ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
                 : options.message || `Published ${published.length} GitHub output(s).`)
+    // Failing checks of others keep it red too, and closing a problem does not change those.
+    const untilClosed = ending.untilClosed && !ciFailing
     const checkRes = await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,
@@ -2929,12 +2940,17 @@ export async function publishWebhookJobOutputs(options: {
       title,
       summary,
       ...(unposted ? { text: unposted } : {}),
+      untilClosed,
       appAuth: options.appAuth,
       apiUrl,
       fetchFn,
     })
-    if (checkRes._tag === 'Err')
-      writeFailure ??= checkRes.error
+    // A person can close the problem after the comment is out, and before the check is done.
+    const followed = checkRes._tag === 'Ok' && untilClosed && prNumber !== undefined
+      ? await followOpenProblems({ ...ctx, graphql: askWith(github), appAuth: options.appAuth, prNumber, trustOptions: await resolveTrustOptions() })
+      : checkRes
+    if (followed._tag === 'Err')
+      writeFailure ??= followed.error
   }
 
   // Re-evaluate required CI AFTER Check Run completion to drive both gated `pulld:*` PR labels
@@ -3129,9 +3145,10 @@ export async function answerBoxWebhook(options: {
     comment,
     closed: readClosed({ threads, comments: comments?.own ?? [], trustOptions }),
     person: { login: actor, isPerson: true },
+    hasCheck: true,
     footer: formatReviewFooter({ disclosure: 'Pulldemon interactive control', includeMergeNote: false }),
   })
-  return answered._tag === 'Err' ? answered : ok(undefined)
+  return answered._tag === 'Err' ? answered : followOpenProblems({ github, graphql: askWith(github), appAuth: options.appAuth, repoPath, owner, name, prNumber: number, trustOptions })
 }
 
 /**

@@ -531,7 +531,7 @@ describe('the publisher of a reply', () => {
     github.state.refuses = /graphql|PATCH/
     const { sent, body } = await reply({ decision: 'on purpose' })
     expect(decisionLine(body)).toBeDefined()
-    expect(sent).toMatchObject({ _tag: 'Ok', value: { warning: 'GitHub did not close the thread. The comment on the pull request could not be updated.' } })
+    expect(sent).toMatchObject({ _tag: 'Ok', value: { warning: 'GitHub did not close the thread. The comment on the pull request could not be updated. The review check could not be updated. Run the review again.' } })
   })
 
   it('removes a marker that an agent writes', () => {

@@ -5,9 +5,11 @@ import type { InteractiveAction } from '../interactive-controls.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
 import { isMemoryPhrase, isSmallRemark, rememberProblem } from '../core/memory.ts'
+import { RERUN_JOB } from '../core/reply.ts'
 import { formatDecisionMarker, readDecisionMarker, readResultMarker } from '../core/result.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { canPush } from '../outside-authors.ts'
+import { isBlockingFinding } from '../presets/scoring.ts'
 import { formatDismissedMarker, formatOverviewMarker } from '../review-format.ts'
 import { neutralizeGitHubMarkdown } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
@@ -100,12 +102,14 @@ export async function answerBox({ github, repoPath, prNumber, trustOptions }: {
   repoPath: string
   prNumber: number
   trustOptions: TrustedStateAuthorOptions
-}, { kind, fingerprint }: Extract<InteractiveAction, { fingerprint: string }>, { comment, closed, person, footer }: {
+}, { kind, fingerprint }: Extract<InteractiveAction, { fingerprint: string }>, { comment, closed, person, hasCheck, footer }: {
   /** Our comment with the box. */
   comment: Record<string, unknown>
   /** What is closed on this pull request now. */
   closed: readonly ClosedFinding[]
   person: { login: string, isPerson: boolean }
+  /** Without a check of ours, only the job shows the result. */
+  hasCheck: boolean
   footer: string
 }): Promise<Result<{ id: number, url?: string } | undefined, TaskFailure>> {
   const id = fingerprint.toLowerCase()
@@ -137,6 +141,7 @@ export async function answerBox({ github, repoPath, prNumber, trustOptions }: {
         remember
           ? `I will leave out small remarks like this one until you delete this comment: **${neutralizeGitHubMarkdown(remember.remark, { mode: 'pr-body' })}${remember.remark.endsWith('…') ? '' : '.'}**`
           : '⚪ **Dismissed** · finding suppressed on future runs.',
+        ...(problem && isBlockingFinding(problem) && !hasCheck ? ['', RERUN_JOB] : []),
         '',
         footer,
       ].join('\n'),
