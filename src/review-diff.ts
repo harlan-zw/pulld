@@ -54,7 +54,8 @@ export function leaveOutBuiltFiles(diff: string): Pick<ReviewDiff, 'diff' | 'ski
     : { diff: files.filter(file => !skippedFiles.includes(file.path ?? '')).map(file => file.section).join(''), skippedFiles }
 }
 
-const GENERATED_GLOBS = ['**/dist/**', '**/*.snap', '**/migrations/meta/*.json', '**/drizzle/meta/*.json']
+// Drizzle writes a snapshot of the whole database for each migration. Version 1 keeps it beside the SQL.
+const GENERATED_GLOBS = ['**/dist/**', '**/*.snap', '**/migrations/meta/*.json', '**/drizzle/meta/*.json', '**/migrations/*/snapshot.json', '**/drizzle/*/snapshot.json']
 const TRANSLATION_FILE = /(?:^|\/)(?:i18n|l10n|langs?|languages?|locales?|messages|translations?)\/(?:.+\/)?[^/]+\.(?:arb|ftl|json5?|po|pot|properties|resx|strings|toml|xlf|xliff|ya?ml)$/i
 
 const API_DESCRIPTION = /(?:^|\/)openapi[^/]*\.(?:json|ya?ml)$/i

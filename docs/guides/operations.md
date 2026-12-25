@@ -36,7 +36,7 @@ Such a review is never Ready and never merges by itself, because a built file ru
 Check in CI that the committed file matches a fresh build.
 
 A **generated file that does not fit** gets the same treatment, and the review is not partial because of it. No new run could read that file, so the comment asks a person to check it.
-Pulldemon knows lockfiles, `openapi*.json` and data files in a `generated/` folder by their names.
+Pulldemon knows lockfiles, `openapi*.json`, the snapshots of Drizzle migrations and data files in a `generated/` folder by their names.
 A name alone never counts for a program. To mark one, or any other file, add it to `.gitattributes` on the base branch. GitHub then folds it away too:
 
 ```gitattributes

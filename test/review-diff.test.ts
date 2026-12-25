@@ -54,11 +54,11 @@ describe('fitting a pull request diff into the review limit', () => {
     const fit = (path: string, isMarked = false) => fitReviewDiff(addedFile(path, 5000) + code, 1000, () => isMarked)
 
     // From nuxtseo.com: a script wrote 31,159 lines, and the review was red for ever.
-    it.each(['apps/site/public/docs/api/openapi.json', 'openapi.json', 'docs/openapi.v1.yaml', 'packages/protocol/generated/schema.json', 'src/__generated__/types.json', 'pnpm-lock.yaml', 'drizzle/meta/0001_snapshot.json'])('leaves %s to a person, because it holds only data', (path) => {
+    it.each(['apps/site/public/docs/api/openapi.json', 'openapi.json', 'docs/openapi.v1.yaml', 'packages/protocol/generated/schema.json', 'src/__generated__/types.json', 'pnpm-lock.yaml', 'drizzle/meta/0001_snapshot.json', 'layers/saas/migrations/20261225111245_fancy_omega_flight/snapshot.json'])('leaves %s to a person, because it holds only data', (path) => {
       expect(fit(path)).toEqual({ diff: code, truncated: false, omittedFiles: [], skippedFiles: [path] })
     })
 
-    it.each(['dist/index.js', 'src/generated/client.ts', 'generated/package.json', '.github/generated/deploy.json', 'test/a.snap', 'openapi/handler.ts', 'src/huge.json'])('still misses %s, because a name proves nothing about a program', (path) => {
+    it.each(['dist/index.js', 'src/generated/client.ts', 'generated/package.json', '.github/generated/deploy.json', 'test/a.snap', 'openapi/handler.ts', 'src/huge.json', 'migrations/0001_users/migration.sql'])('still misses %s, because a name proves nothing about a program', (path) => {
       expect(fit(path)).toEqual({ diff: code, truncated: true, omittedFiles: [path], skippedFiles: [] })
       // The base branch can say that a tool wrote it.
       expect(fit(path, true)).toEqual({ diff: code, truncated: false, omittedFiles: [], skippedFiles: [path] })
