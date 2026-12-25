@@ -70,7 +70,7 @@ The newest decision counts.
 
 ### Leave out small remarks
 
-Small remarks stand in the list of optional notes, with a box under each one.
+A small remark is a smaller problem or an optional note. Each one has a box under it.
 
 - **Leave out remarks like this in this repository:** Tick it under "The getter has no `get` in its name", for example. Pulldemon answers with one comment that says what it will leave out.
 - **Dismiss:** This box stands under serious remarks, remarks about security, and remarks on a pull request from a fork. It counts on that pull request only.

@@ -42,11 +42,11 @@ const key: ReviewFindingProposal = {
   path: '.github/workflows/pulld-review.yml',
   line: 39,
 }
-const note = (summary: string, path: string, line: number): ReviewFindingProposal => ({ summary, proof: summary, severity: 'medium', confidence: 80, path, line })
+const note = (summary: string, path: string, line: number, proof = summary, fix?: string): ReviewFindingProposal => ({ summary, proof, ...(fix ? { fix } : {}), severity: 'medium', confidence: 80, path, line })
 const notes = [
-  note('A signed brand name is printed without a check for secrets', 'src/review-format.ts', 693),
-  note('Review comments are matched by display name, not by the App\'s login', 'src/publisher/types.ts', 172),
-  note('After you switch Apps, old reviews stay on open pull requests', '.github/workflows/pulld-review.yml', 39),
+  note('A signed brand name is printed without a check for secrets', 'src/review-format.ts', 693, 'The name comes from the license, and the comment prints it as it is.', 'Run it through the same filter as the rest of the comment.'),
+  note('Review comments are matched by display name, not by the App\'s login', 'src/publisher/types.ts', 172, 'Two Apps can have the same display name, so one could edit the comment of the other.', 'Compare the login of the App.'),
+  note('After you switch Apps, old reviews stay on open pull requests', '.github/workflows/pulld-review.yml', 39, 'The new App cannot edit the comments of the old one.', 'Hide the old comments once.'),
   note('Mentions do not use the new App\'s ID and name', '.github/workflows/pulld-review.yml', 37),
 ]
 function old(finding: ReviewFindingProposal, state: StoredProblem['state'], commit?: string): StoredProblem {

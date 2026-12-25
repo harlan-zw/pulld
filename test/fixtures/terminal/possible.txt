@@ -12,7 +12,7 @@ Please check 1 possible problem.
 
   The reviewer could not confirm this.
 
-1 optional note:
+1 smaller problem:
   src/review-format.ts:693 A signed brand name is printed without a check
     for secrets.
 

@@ -148,6 +148,8 @@ const MAX_STILL_THERE = 5
 const MAX_PROSE_CHARS = 20_000
 const MAX_NAMED_FILES = 2
 const MAX_LOST_PARTS = 10
+/** More smaller problems than this would bury the first line. The rest is one click away. */
+export const MAX_IN_SIGHT = 3
 export const CHECKS_RUNNING = 'Checks are still running.'
 /** Stays true for ever, for a comment that nobody updates any more. */
 export const CHECKS_UNFINISHED = 'Your checks had not finished when this review ended.'
@@ -232,8 +234,18 @@ const SMALLER_LEFT_OUT = 'Claude left out smaller ones.'
 /** The claim that a person trusts most, so it never says more than the review can prove. */
 const CLEAN_WORDS = { found: 'No problems found', important: 'No important problems found', new: 'No new problems found', left: 'No problems left', other: 'No other problems found' } as const
 
+function cleanWords({ kind, smaller }: CleanResult): string {
+  return smaller ? CLEAN_WORDS[kind].replace('problems', 'blocking problems') : CLEAN_WORDS[kind]
+}
+
 function foundNothing(report: ReviewReport, where = report.leftOut ? ' in the part reviewed' : ''): string {
-  return `${CLEAN_WORDS[cleanResult(report).kind]}${where}`
+  return `${cleanWords(cleanResult(report))}${where}`
+}
+
+/** The title of the list. It uses the word of the first line, unless that line is about a problem that blocks. */
+export function countNotes(report: ReviewReport, notes: readonly ReviewFindingProposal[]): string {
+  const isSmaller = reviewOutcome(report) === 'problems' ? notes.some(isListedFollowUpFinding) : cleanResult(report).smaller
+  return plural(notes.length, isSmaller ? 'smaller problem' : 'optional note')
 }
 
 export function reviewHeadline(report: ReviewReport): string {
@@ -276,7 +288,7 @@ export function reviewHeadline(report: ReviewReport): string {
   if (report.read)
     return `Please read ${readLink(report)} yourself. ${fixed ? 'The earlier problem is fixed.' : `${foundNothing(report)}.`}`
   if (report.caution)
-    return `${report.heedNotes ? 'Please look at the notes below.' : 'Please read this change yourself.'} ${fixed ? 'The earlier problem is fixed.' : `${foundNothing(report)}.`}`
+    return `${report.heedNotes ? 'Please look at the smaller problems below.' : 'Please read this change yourself.'} ${fixed ? 'The earlier problem is fixed.' : `${foundNothing(report)}.`}`
   const eyes = needsEyes(report)
   if (eyes.length > 0) {
     const nothingElse = eyes.length + (report.built?.length ?? 0) >= report.files
@@ -346,11 +358,14 @@ function readLink({ repository, headSha, read }: ReviewReport): string {
 export interface CleanResult {
   kind: keyof typeof CLEAN_WORDS
   notes: number
+  /** The reviewer stands behind at least one of them. Half of those were real bugs, so the line never says "no problems" then. */
+  smaller?: boolean
 }
 
 /** The first line when only the checks can still change it. */
-export function checksHeadline({ kind, notes }: CleanResult, state: ReportedChecks['state'] | 'unfinished' | undefined): string {
-  const result = CLEAN_WORDS[kind]
+export function checksHeadline(clean: CleanResult, state: ReportedChecks['state'] | 'unfinished' | undefined): string {
+  const { kind, notes } = clean
+  const result = cleanWords(clean)
   const smaller = kind === 'important' ? ` ${SMALLER_LEFT_OUT}` : ''
   if (state === 'failed')
     return `${result}, but a check failed.${smaller}`
@@ -362,21 +377,21 @@ export function checksHeadline({ kind, notes }: CleanResult, state: ReportedChec
     return `${result}, but we could not read your checks.${smaller}`
   if (state === 'unfinished')
     return `${result}.${smaller} Look at your checks before you merge.`
-  return `${kind === 'left' ? 'Fixed. ' : ''}${result}.${smaller}${notes > 0 ? ` ${plural(notes, 'optional note')}.` : ''}`
+  return `${kind === 'left' ? 'Fixed. ' : ''}${result}.${smaller}${notes > 0 ? ` ${plural(notes, clean.smaller ? 'smaller problem' : 'optional note')}.` : ''}`
 }
 
 /** Hidden places in a comment whose checks can still end, or can run again after a failure. `updateChecks` writes only there. */
 export const CHECKS_COVERAGE_SPOT = '<!-- pulld:checks:coverage -->'
-export function checksHeadlineSpot({ kind, notes }: CleanResult): string {
-  return `<!-- pulld:checks:${kind}:${notes} -->`
+export function checksHeadlineSpot({ kind, notes, smaller }: CleanResult): string {
+  return `<!-- pulld:checks:${kind}:${notes}${smaller ? ':smaller' : ''} -->`
 }
 
 function cleanResult(report: ReviewReport): CleanResult {
   const { notes, leftOutSmaller } = report
-  return {
-    kind: report.closed?.length ? 'other' : fixedNow(report).length > 0 ? 'left' : leftOutSmaller ? 'important' : notes.length > 0 && !report.folded?.length && notes.every(note => note.scope === 'existing') ? 'new' : 'found',
-    notes: notes.length,
-  }
+  const kind = report.closed?.length ? 'other' : fixedNow(report).length > 0 ? 'left' : leftOutSmaller ? 'important' : notes.length > 0 && !report.folded?.length && notes.every(note => note.scope === 'existing') ? 'new' : 'found'
+  // The words of the other two are true beside a smaller problem. `heedNotes` keeps the line the same when a memory folds them away.
+  const isSmaller = kind !== 'important' && kind !== 'new' && (report.heedNotes === true || notes.some(isListedFollowUpFinding))
+  return { kind, notes: notes.length, ...(isSmaller ? { smaller: true } : {}) }
 }
 
 function fixedNow(report: ReviewReport): StoredProblem[] {
@@ -529,9 +544,15 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
     ? [formatActionCheckbox({ kind: 'file-issue', fingerprint: id }, 'Open an issue for this'), options.remembers && isListedFollowUpFinding(finding) && isSmallRemark(finding) ? formatActionCheckbox({ kind: 'remember', fingerprint: id }, 'Leave out remarks like this in this repository') : formatActionCheckbox({ kind: 'dismiss', fingerprint: id }, 'Dismiss')].map(box => `\n${indent}${box}`).join('')
     : ''
 
+  // Below something that needs a person first, they stay in the closed list.
+  const comesFirst = outcome === 'problems' || outcome === 'partial' || (needsLook(report) && !report.heedNotes)
+  const inSight = !comesFirst && cleanResult(report).smaller ? report.notes.slice(0, MAX_IN_SIGHT).filter(isListedFollowUpFinding) : []
+
   const render = (problems: number, notes: number): string => {
+    const open = inSight.slice(0, notes)
+    const closed = listed.slice(open.length)
     const noteLines = [
-      ...listed.slice(0, notes).map(note => `- ${noteText(note)}${location(report, note)}${boxes(note, '  ')}`),
+      ...closed.slice(0, notes).map(note => `- ${noteText(note)}${location(report, note)}${boxes(note, '  ')}`),
       ...oldNotes.slice(0, notes).map(note => `- ${note.state === 'fixed' ? fixedLine(note) : `${note.state === 'not raised' ? 'Not raised again' : 'Not checked on this commit'}: ${sentence(note.summary)}`}`),
     ]
     const left = report.problems.length - Math.min(problems, report.problems.length)
@@ -557,6 +578,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       report.moved && sentence(report.moved),
       fixedNow(report).filter(problem => !isNote(problem)).map(fixedLine).join('  \n'),
       report.closed?.join('  \n'),
+      ...open.map(note => `**${sentence(note.summary)}**  \n${escapeBlockStart(brief(note.proof, 30))}${location(report, note)}${note.fix ? `  \n**Fix:** ${brief(note.fix, 30, 1)}` : ''}${boxes(note, '')}`),
       report.followFailed && FOLLOW_FAILED,
       followedDetails(report),
       describeFailedCheck(report.checks),
@@ -564,7 +586,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       report.autoMerge && 'Auto-merge is on. GitHub merges this when every required check passes.',
       [change && `**This change:** ${change}`, coverage, report.skipRefused, report.textLeftOut && sentence(report.textLeftOut)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [
-        `<details><summary>${listed.length > 0 ? plural(listed.length, 'optional note') : 'Earlier notes'}</summary>`,
+        `<details><summary>${closed.length === 0 ? 'Earlier notes' : open.length > 0 ? `${closed.length} more` : countNotes(report, closed)}</summary>`,
         noteLines.join('\n'),
         '</details>',
       ].join('\n\n'),

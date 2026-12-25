@@ -8,7 +8,7 @@ const BANNED = [
   [/\b(?:Oops|Uh oh|Sorry|please note)\b/i, 'filler'],
 ] as const
 
-const FIRST_LINE = /^(?:🟢 \*\*(?:No (?:new )?problems found|No important problems found\. Claude left out smaller ones|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?\*\*|🟡 \*\*(?:Please .+|No (?:important |new )?problems (?:found|left)(?:, but (?:a check failed|no test ran|we could not read your checks)\.(?: Claude left out smaller ones\.)?| so far\.(?: Claude left out smaller ones\.)? Checks are still running\.|\.(?: Claude left out smaller ones\.)? Look at your checks before you merge\.))\*\*|🔴 \*\*(?:Fix \d+ problems? before you merge|Please check that you want this change)\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
+const FIRST_LINE = /^(?:🟢 \*\*(?:(?:No (?:new )?problems found|No important problems found\. Claude left out smaller ones|Fixed\. No problems left)\.(?: \d+ optional notes?\.)?|(?:No blocking problems found|Fixed\. No blocking problems left)\. \d+ smaller problems?\.)\*\*|🟡 \*\*(?:Please .+|No (?:important |new |blocking )?problems (?:found|left)(?:, but (?:a check failed|no test ran|we could not read your checks)\.(?: Claude left out smaller ones\.)?| so far\.(?: Claude left out smaller ones\.)? Checks are still running\.|\.(?: Claude left out smaller ones\.)? Look at your checks before you merge\.))\*\*|🔴 \*\*(?:Fix \d+ problems? before you merge|Please check that you want this change)\.\*\*|⚪ \*\*(?:Not reviewed|Reviewing now).+\*\*)$/u
 
 /** What a reader sees before they open anything. Code, links and the label are not prose. */
 function visible(text: string): string {
@@ -45,7 +45,8 @@ export function lintReviewText(raw: string, kind: 'comment' | 'terminal'): strin
   }
   const problems = Number(/(?:Fix|check) (\d+) (?:possible )?problem/.exec(first)?.[1] ?? 0)
   const earlier = text.match(/Not checked on this commit: /g)?.length ?? 0
-  const limit = 60 + problems * 45 + earlier * 20
+  const smaller = first.includes('smaller problems below') ? 3 : Math.min(3, Number(/(\d+) smaller problem/.exec(first)?.[1] ?? 0))
+  const limit = 60 + (problems + smaller) * 45 + earlier * 20
   if (countWords(text) > limit)
     faults.push(`${countWords(text)} words, limit ${limit}`)
   if (first.startsWith('⚪') && !first.includes('Reviewing now') && !/will not block your merge|check fails until a review finishes/.test(text))

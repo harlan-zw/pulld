@@ -1228,10 +1228,10 @@ describe('createSafeOutputsPublisher', () => {
     })
 
     expect(res._tag).toBe('Ok')
-    expect(overviewBody).toContain('🟡 **Please look at the notes below. No problems found.**\n\nThe reviewer is sure about some of them.\n')
+    expect(overviewBody).toContain('🟡 **Please look at the smaller problems below. No blocking problems found.**\n\nThe reviewer is sure about some of them.\n')
     expect(readReviewResult(overviewBody)?.result).toBe('review')
     for (const note of ['Changed-line medium note.', 'Pre-existing untouched line note.', 'Unrelated file note.'])
-      expect(overviewBody).toContain(`\n- ${note} See [`)
+      expect(overviewBody).toContain(`\n**${note}**  \n`)
   })
 
   it('auto-resolves bot-owned inline threads that a check found fixed via GraphQL and ignores GraphQL errors cleanly', async () => {

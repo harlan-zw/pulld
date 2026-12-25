@@ -46,16 +46,52 @@ describe('the review comment', () => {
     expect(renderReview({ ...empty, earlier: [fixed], checks: { state: 'failed' } }, '')).toMatch(/^🟡 \*\*No problems left, but a check failed\.\*\*/u)
   })
 
+  it('never says "no problems" above a problem that the reviewer stands behind', () => {
+    // From a real review: green, "No problems found", and this in a closed list.
+    const real = { ...problem, summary: 'Free shipping leaves out exactly 5000 cents', proof: 'The comment says "from 5000 cents", and `total > 5000` charges for it.', fix: 'Use `total >= 5000`. Then add a test for 4999, 5000 and 5001.', severity: 'medium' as const, confidence: 90 }
+    const text = renderReview({ ...empty, notes: [{ ...real, id: 'b'.repeat(64) }] }, '', { controls: true })
+    expect(text.split('\n')[0]).toBe('🟢 **No blocking problems found. 1 smaller problem.**')
+    expect(text).toContain('**Free shipping leaves out exactly 5000 cents.**  \nThe comment says "from 5000 cents", and `total > 5000` charges for it. See [`login.ts:4`](')
+    expect(text).toContain('**Fix:** Use `total >= 5000`.\n- [ ] Open an issue for this')
+    expect(text).not.toContain('<details>')
+
+    // The first three are in sight. The rest is one click away, and the count holds all of them.
+    const small = { ...real, summary: 'A typo in a comment', severity: 'low' as const }
+    const five = renderReview({ ...empty, notes: [1, 2, 3, 4].map(index => ({ ...real, summary: `Fault number ${index}` })).concat(small as never) }, '')
+    expect(five.split('\n')[0]).toBe('🟢 **No blocking problems found. 5 smaller problems.**')
+    const [open, closed] = five.split('<details><summary>2 more</summary>')
+    expect(open).toContain('**Fault number 3.**')
+    expect(open).not.toContain('Fault number 4')
+    expect(closed).toContain('- Fault number 4.')
+    expect(closed).toContain('- A typo in a comment.')
+  })
+
+  it.each([
+    ['a problem that blocks', { problems: [problem] }],
+    ['a possible problem', { possible: [{ ...problem, confidence: 65 }] }],
+    ['a file that a person must read', { read: { path: '.github/workflows/ci.yml', line: 3, reason: 'It publishes from CI.' } }],
+    ['a part that nobody read', { partial: { reason: 'It was too large to read in full' } }],
+  ])('keeps the smaller ones closed below %s', (_, first) => {
+    const text = renderReview({ ...empty, ...first, notes: [{ ...problem, summary: 'The name is wrong', severity: 'medium' as const, confidence: 70 }] }, '')
+    expect(text).toContain('<details><summary>1 smaller problem</summary>\n\n- The name is wrong.')
+  })
+
   it('counts the notes in the first line, because a person may read only that', () => {
-    const note = { ...problem, summary: 'The helper has no test', severity: 'medium' as const, confidence: 80 }
+    const note = { ...problem, summary: 'The helper has no test', severity: 'low' as const, confidence: 80 }
+    const smaller = { ...note, severity: 'medium' as const }
     const first = (extra: object) => renderReview({ ...empty, ...extra }, '').split('\n')[0]
     expect(first({ notes: [note, note] })).toBe('🟢 **No problems found. 2 optional notes.**')
     expect(first({ notes: [note] })).toBe('🟢 **No problems found. 1 optional note.**')
     expect(first({})).toBe('🟢 **No problems found.**')
     const fixed = { id: 'a'.repeat(64), severity: 'high' as const, confidence: 90, summary: 'It crashed', state: 'fixed' as const, commit: empty.headSha }
     expect(first({ earlier: [fixed], notes: [note] })).toBe('🟢 **Fixed. No problems left. 1 optional note.**')
+    expect(first({ earlier: [fixed], notes: [smaller] })).toBe('🟢 **Fixed. No blocking problems left. 1 smaller problem.**')
     // Yellow asks a person to look anyway, so the line stays short.
     expect(first({ notes: [note], checks: { state: 'failed' } })).toContain('🟡 **No problems found, but a check failed.**')
+    expect(first({ notes: [smaller], checks: { state: 'failed' } })).toContain('🟡 **No blocking problems found, but a check failed.**')
+    expect(first({ notes: [smaller], read: { path: '.github/workflows/ci.yml', line: 3, reason: 'It publishes from CI.' } })).toContain('yourself. No blocking problems found.**')
+    // An older bug is no fault of this change.
+    expect(first({ notes: [{ ...smaller, scope: 'existing' }] })).toBe('🟢 **No new problems found. 1 optional note.**')
     expect(renderTerminalReview({ report: { ...empty, notes: [note] }, target: { kind: 'edits' } })).toMatch(/^No problems found\. 1 optional note\.\n/)
   })
 
@@ -98,7 +134,7 @@ describe('the review comment', () => {
     const note = { ...problem, summary: 'The helper has no test', severity: 'medium' as const, confidence: 80 }
     const read = { path: '.github/workflows/ci.yml', line: 3, reason: 'It publishes from CI.' }
     const all = renderReview({ ...empty, problems: [problem], possible: [possible], notes: [note], read }, '')
-    expect(all).toContain('2 optional notes')
+    expect(all).toContain('2 smaller problems')
     expect(all).toContain('The retry may never stop.')
     expect(all).toContain('The helper has no test.')
     expect(renderReview({ ...empty, possible: [possible], read }, '')).toContain('Please also read [`ci.yml`](https://github.com/acme/app/blob/')

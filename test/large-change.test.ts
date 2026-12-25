@@ -127,7 +127,7 @@ describe('a change over 120,000 characters', () => {
     ['all of it, before the conversation got too long', 'reviewPrompt: Look for sums.\n', ''],
   ])('is partial when Claude read %s (%j)', async (reads, policy, files) => {
     const { out, json } = await review(reads, { policy })
-    expect(out).toMatch(/^Please read this large change yourself\. No problems found, but some of it\nmay not have been read\.\n/)
+    expect(out).toMatch(/^Please read this large change yourself\. No blocking problems found, but some\nof it may not have been read\.\n/)
     expect(onOneLine(out)).toContain(`${UNPROVEN}${files}`.replaceAll('`', ''))
     expect(json.riskFlag).toEqual({ kind: 'review', label: 'not read in full', reason: `${UNPROVEN}${files}` })
     expect(json.renderedMarkdown).toContain(`${UNPROVEN}${files}`)

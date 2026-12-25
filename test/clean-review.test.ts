@@ -62,11 +62,11 @@ describe('a local review that found nothing to fix', () => {
   })
 
   it.each([
-    ['notes', [note, note], /^No problems found\. 2 optional notes\.\n[\s\S]*2 optional notes:/],
-    ['a possible problem', [possible, note], /^Please check 1 possible problem\.\n[\s\S]*1 optional note:/],
+    ['notes', [note, note], /^No blocking problems found\. 2 smaller problems\.\n[\s\S]*2 smaller problems:/],
+    ['a possible problem', [possible, note], /^Please check 1 possible problem\.\n[\s\S]*1 smaller problem:/],
     ['a grave problem that the reviewer doubts', [{ ...possible, severity: 'critical' as const, confidence: 55, summary: 'Anyone can delete all data' }], /^Please check 1 possible problem\.\n[\s\S]*Anyone can delete all data/],
     ['a small one', [{ ...note, severity: 'low' as const, confidence: 99 }], /^No problems found\. 1 optional note\.\n[\s\S]*1 optional note:\n {2}The helper has no test\./],
-    ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No problems found\. 3 optional notes\.\n[\s\S]*3 optional notes:[\s\S]*The reviewer is not sure\./],
+    ['two of them beside a note', [note, { ...note, severity: 'low' as const }, { ...note, confidence: 40 }], /^No blocking problems found\. 3 smaller problems\.\n[\s\S]*3 smaller problems:[\s\S]*The reviewer is not sure\./],
   ])('shows and counts %s, because a real problem can hide there', async (_, findings, first) => {
     expect((await reviewEdit(findings)).out).toMatch(first)
   })
@@ -92,7 +92,7 @@ describe('a local review that found nothing to fix', () => {
 
   it('calls only a new problem new', async () => {
     expect((await reviewEdit([{ ...note, scope: 'existing' }])).out).toMatch(/^No new problems found\. 1 optional note\.\n/)
-    expect((await reviewEdit([{ ...note, scope: 'existing' }, note])).out).toMatch(/^No problems found\. 2 optional notes\.\n/)
+    expect((await reviewEdit([{ ...note, scope: 'existing' }, note])).out).toMatch(/^No blocking problems found\. 2 smaller problems\.\n/)
   })
 
   it('never tells a person to add a secret or another checkout to Git', async () => {

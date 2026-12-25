@@ -2,7 +2,7 @@ import type { CleanResult, ReportedChecks } from './render.ts'
 import { CHECKS_COVERAGE_SPOT, CHECKS_RUNNING, CHECKS_UNFINISHED, checksHeadline, describeFailedCheck, describeOptionalChecks, OPTIONAL_CHECKS_SPOT } from './render.ts'
 import { formatResultMarker, readResultMarker, rememberChecks } from './result.ts'
 
-const HEADLINE_SPOT = /<!-- pulld:checks:(found|important|new|left):(\d+) -->$/
+const HEADLINE_SPOT = /<!-- pulld:checks:(found|important|new|left):(\d+)(:smaller)? -->$/
 
 const FAILED_LINE = /^(?:\[`[^`]*`\]\([^)]*\)|\[A check\]\([^)]*\)|`[^`]*`|A check) failed on this commit\.$/
 
@@ -23,8 +23,8 @@ function findWaiting(body: string) {
   const first = lines.findIndex(line => HEADLINE_SPOT.test(line))
   if (first < 0)
     return { stored, lines, marker, coverage, read }
-  const [spot, kind, notes] = HEADLINE_SPOT.exec(lines[first]!)!
-  const result: CleanResult = { kind: kind as CleanResult['kind'], notes: Number(notes) }
+  const [spot, kind, notes, smaller] = HEADLINE_SPOT.exec(lines[first]!)!
+  const result: CleanResult = { kind: kind as CleanResult['kind'], notes: Number(notes), ...(smaller ? { smaller: true } : {}) }
   const ours = (['running', 'unfinished', 'none', 'unread', 'failed'] as const).map(state => `🟡 **${checksHeadline(result, state)}**${spot}`)
   return ours.includes(lines[first]!) ? { stored, lines, marker, coverage, read, headline: { at: first, spot, result } } : undefined
 }
