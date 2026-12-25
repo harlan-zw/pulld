@@ -9,6 +9,7 @@ import type { Memory } from './core/memory.ts'
 import type { ReportedChecks } from './core/render.ts'
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
+import type { ChangeSince, CoveredReview } from './new-lines.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PublisherIdentity } from './profile.ts'
@@ -30,6 +31,7 @@ import type {
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { ReviewFacts } from './publisher/review-comment.ts'
+import type { SafePublisherOptions } from './publisher/types.ts'
 import type { ZeroTouchEventInput } from './repo-policy.ts'
 import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewCapacityReason, ReviewRetry, ReviewRiskFlag, ReviewScoreBreakdown, WorkingStatus } from './review-format.ts'
 import type { SkipDecision } from './skip-review.ts'
@@ -74,7 +76,6 @@ import {
   buildPullRequestDiffContext,
   capturePullRequestDiffText,
   collectPullRequestFilesFromGit,
-  computeIncrementalReviewDiff,
   fetchHeadCiAssessment,
   fetchHeadCiStatus,
   fetchIssueTriageEase,
@@ -114,7 +115,7 @@ import { resolveBuiltinAutomation } from './automations/index.ts'
 import { closedBlockers } from './core/closing.ts'
 import { allowsAutoMerge, endReview } from './core/ending.ts'
 import { replyQuestion } from './core/reply.ts'
-import { blocksMerge } from './core/result.ts'
+import { blocksMerge, isFinished } from './core/result.ts'
 import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -128,11 +129,11 @@ import {
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
-import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
 import { chooseAnotherProgram, readRefusal } from './job-refusal.ts'
 import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { machineEnv, withMachinePrograms } from './machine-program.ts'
+import { explainNewLines, findCoveredReview, hashReviewSettings, MAX_SMALL_REVIEWS, NEW_LINES_FILE, newLinesContext, readChangeSince } from './new-lines.ts'
 import { allowsOutsideAuthor, isInsideAuthor, isKnownInsideAuthor, isOwnApp } from './outside-authors.ts'
 import { hasAnswer, markPartialReview, readUnreadParts, takePartialMark } from './partial-review.ts'
 import {
@@ -1341,7 +1342,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     : undefined
   let effectivePriority = options.priority
   let effectiveContextJson: JsonObject | undefined = options.contextJson ? { ...options.contextJson } : undefined
-  let forceFullReview = false
   let outsideIssue = false
   let textLeftOut: string | undefined
   let leftOutNote: string | undefined
@@ -1641,7 +1641,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           return returnNeutralNoOp(`Control command @pulld ${command._tag.toLowerCase()} acknowledged without LLM spend.`)
 
         if (command._tag === 'Review') {
-          forceFullReview = command.full
           const reviewDefaultsInput: Omit<ZeroTouchEventInput, 'config'> = {
             eventName: 'issue_comment',
             commandKind: command.full ? 'review full' : 'review',
@@ -1689,7 +1688,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (checkDecision._tag === 'Ignore')
         return returnNeutralNoOp(checkDecision.reason)
 
-      forceFullReview = true
       if (effectivePrNumber === undefined && checkDecision.prNumber !== undefined)
         effectivePrNumber = checkDecision.prNumber
 
@@ -2323,6 +2321,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let basePolicyUnverifiedReason: string | undefined
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
+  /** The same decision about some of the files. */
+  let decideSecurityPass: ((paths: ReadonlySet<string>) => ReturnType<typeof shouldRunDedicatedSecurityPass>) | undefined
   let verifiedReviewInputs = false
   let effectiveModelTier: ModelTier | undefined = options.modelTier
   let allowedPrConformanceAuthors: readonly string[] | undefined
@@ -2618,12 +2618,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ))
       preFlightHasMergeConflicts = hasMergeConflicts
       preFlightHasBinaryFiles = collectedFiles.hasBinaryFiles
-      mergeRiskFloor = evaluateMergeRiskFloor(collectedFiles.files, repoConfig.policy.mergeRisk, {
+      const listed = collectedFiles.files
+      const floorOptions = {
         ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
         ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
         ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
-      })
+      }
+      mergeRiskFloor = evaluateMergeRiskFloor(listed, repoConfig.policy.mergeRisk, floorOptions)
 
       const classifierDecision = evaluateClassifierPolicy({
         floor: mergeRiskFloor,
@@ -2689,10 +2691,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       const comesFromFork = isExternalFork || githubObject(pull?.head)?.repo === null
         || extractEventMetadata({ pull_request: pull as JsonObject | null }, options.repository).isFork === true
       const isOurs = async () => pull ? await isKnownInsideAuthor(pull, authorSource) || await isOwnApp(pull.user, authorSource) : trustTier === 'trusted'
-      const securityDecision = shouldRunDedicatedSecurityPass({
+      const securityReasons = {
         reviewers: repoConfig.policy.reviewers,
-        files: collectedFiles.files,
-        floor: mergeRiskFloor,
         isAutoMergeCandidate: repoAllowsAutoMerge && (
           allowedOutputs.includes('enable_auto_merge')
           || repoConfig.autoMerge === true
@@ -2703,7 +2703,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         isOutsideAuthor: !comesFromFork && repoConfig.policy.reviewers.includes('security') && !await isOurs(),
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
-      })
+      }
+      const securityDecision = shouldRunDedicatedSecurityPass({ ...securityReasons, files: listed, floor: mergeRiskFloor })
+      decideSecurityPass = (paths) => {
+        const files = listed.filter(({ path, previousFilename }) => paths.has(path) || paths.has(previousFilename ?? ''))
+        return shouldRunDedicatedSecurityPass({ ...securityReasons, files, floor: evaluateMergeRiskFloor(files, repoConfig.policy.mergeRisk, floorOptions) })
+      }
 
       effectiveContextJson = {
         ...(effectiveContextJson ?? {}),
@@ -3046,7 +3051,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     closed = readClosed({ threads, comments, trustOptions })
     dismissedFingerprints = new Set(closed.map(({ id }) => id))
   }
-  let incrementalDiffText: string | undefined
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
   /** What the machine said when its run ended. */
@@ -3147,9 +3151,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const reusePreviousReview = async (sinceSha: string, code: Extract<ReviewReport, { status: 'reused' }>['reason'], reason: string, skippedFiles: readonly string[] = []): Promise<Result<ActionRunResult>> => {
-    const ending = await decideEnding({ reviewer: 'was not needed' }, { openBlocker: blocksMerge(previousReview) })
+    const ending = await decideEnding({ reviewer: 'was not needed' }, { openBlocker: blocksMerge(previousReview) || hasEarlierBlocker() })
+    // Nobody reviewed this commit, so "ready" goes. A question for a person stays.
     if (sinceSha !== options.headSha)
-      await reviewLabels?.set(ending.label ?? null)
+      await reviewLabels?.set(ending.label ?? (previousReview && isFinished(previousReview) && previousReview.result !== 'ready' ? 'pulld:needs-review' : null))
     const isBlocked = ending.hold === 'earlier_problem'
     const verdict = isBlocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
     const summary = [verdict, describeUnreadFiles(skippedFiles, 'ignored by this repository')].filter(Boolean).join(' ')
@@ -3157,6 +3162,36 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
+  const effectiveDiffBaseSha = verifiedPolicyBaseSha ?? verifiedPrBaseSha ?? verifiedPayloadBaseSha
+  const needsReviewDiff = trigger === 'pr_review' || allowedOutputs.includes('post_review')
+  const { ignorePaths } = repoConfig.policy.mergeRisk
+  let capturedDiff = preparedPatch
+  /** What a review of these commits reads. */
+  let captureDiff: ((commits: { base: string | undefined, head: string }) => Promise<CapturedPullRequestDiff | undefined>) | undefined
+  if (!capturedDiff && options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff) {
+    const { workspaceDir } = options
+    // The checkout can come from a fork, so only GitHub can say which commit is the newest one of our default branch.
+    const defaultTip = effectiveDiffBaseSha && hasGitHubAuth && payloadDefaultBranch && explicitPolicyBaseBranch && payloadDefaultBranch !== explicitPolicyBaseBranch
+      ? await githubRest('read', `${repoPath}/branches/${encodeURIComponent(payloadDefaultBranch)}`)
+      : undefined
+    const defaultSha = defaultTip?._tag === 'Ok' ? githubObject(githubObject(defaultTip.value.data)?.commit)?.sha : undefined
+    const captureAt: NonNullable<typeof captureDiff> = async ({ base, head }) => {
+      const merged = base && payloadDefaultBranch && typeof defaultSha === 'string' && /^[a-f\d]{40}$/i.test(defaultSha)
+        ? { branch: payloadDefaultBranch, files: await readMergedFiles(workspaceDir, { baseSha: base, headSha: head, defaultSha }) }
+        : undefined
+      const pinned = generated?.pinned
+      return !merged?.files.size && pinned && pinned.baseSha === base && pinned.headSha === head
+        ? pinned.patch
+        : capturePullRequestDiffText(workspaceDir, options.baseRef, { ...(base ? { baseSha: base } : {}), headSha: head, ...(ignorePaths ? { ignorePaths } : {}), merged })
+    }
+    capturedDiff = await captureAt({ base: effectiveDiffBaseSha, head: options.headSha })
+    // Without the default branch, nobody knows which files the last review only named.
+    if (!defaultTip || defaultSha)
+      captureDiff = captureAt
+  }
+  const reviewSettings = hashReviewSettings({ repoConfig, prompt: options.prompt, agent: effectiveAgent, model: options.model, modelTier: options.modelTier })
+  /** Set when this review reads only what is new since the last one. */
+  let newLines: { last: CoveredReview, change: ChangeSince } | undefined
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
     const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
     let existingOverview: { id: number, body: string } | null = null
@@ -3194,7 +3229,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
 
-    let priorOpenFindingsCount = 0
     previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
     if (existingOverview || (priorFindingsRes._tag === 'Ok' && priorFindingsRes.value.length > 0)) {
       const recalled = recallProblems({ review: previousReview, threads: threads ?? await readThreads(effectivePrNumber), trustOptions })
@@ -3205,7 +3239,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     for (const problem of openProblems(earlierProblems, dismissedFingerprints))
       priorFindings.set(problem.id, priorFindingContext(problem))
     if (priorFindingsRes._tag === 'Ok') {
-      priorOpenFindingsCount = priorFindingsRes.value.length
       for (const entry of priorFindingsRes.value) {
         priorFindings.set(entry.fingerprint, {
           fingerprint: entry.fingerprint,
@@ -3262,7 +3295,9 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       || isDedicatedSecurityPass
       || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
       || repoConfig.classifierMode === 'enforce'
-    const canReuse = !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence
+    // The label, a second start of the run, a comment and the button come from a person. They always get a review of the whole change.
+    const isAsked = !isAutomaticPrEvent || eventAction === 'labeled' || options.isRestarted === true
+    const canReuse = !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence
     // A label is a person who asks for a review now.
     const skip: SkipDecision = isAutomaticPrEvent && eventAction !== 'labeled' && allowedOutputs.includes('post_review')
       ? await decideSkip(liveReviewPr ?? payloadPr ?? {}, authorSource, verifiedReviewInputs && mergeRiskFloor && !priorOverviewLookupFailed
@@ -3276,7 +3311,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       && !priorOverviewLookupFailed && priorFindingsRes._tag === 'Ok' && priorFindings.size === 0 && !hasEarlierBlocker()
       && reviewFiles !== undefined && mergeRiskFloor !== undefined && changesOnlyDocs(reviewFiles, mergeRiskFloor)
     const skipsReview = skip._tag === 'Skip' || onlyDocs
-    if (lastReviewedSha && isAutomaticPrEvent && sameHead && (canReuse || skipsReview)) {
+    if (lastReviewedSha && isAutomaticPrEvent && sameHead && ((canReuse && !isAsked) || skipsReview)) {
       if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
         await reviewLabels?.settle(existingOverview.id)
       else
@@ -3318,66 +3353,41 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       skipRefused = skip.why
       log(`[pulld] system: ${skipRefused}`)
     }
-    if (lastReviewedSha && canReuse) {
-      if (options.workspaceDir) {
-        const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
-          headSha: options.headSha,
-          ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
-        })
-        if (
-          incrementalResult._tag === 'NoReviewableChanges'
-          && isAutomaticPrEvent
-          && !mergeRiskFloor?.hasProtectedPaths
-          && !mergeRiskFloor?.hasSensitivePaths
-        ) {
-          return reusePreviousReview(lastReviewedSha, 'ignored_changes', `Only ignored data files changed since ${lastReviewedSha.slice(0, 7)}.`, incrementalResult.skippedFiles)
+    const last = !isAsked && !prBaseTargetChanged && !basePolicyUnverifiedReason
+      && !isDedicatedSecurityPass && !priorOverviewLookupFailed && priorFindingsRes._tag === 'Ok'
+      ? findCoveredReview(previousReview, reviewSettings)
+      : undefined
+    const lastDiff = last && await captureDiff?.(last.covers)
+    const change = lastDiff && capturedDiff && options.workspaceDir && effectiveDiffBaseSha
+      ? await readChangeSince(options.workspaceDir, { last: { ...last.covers, diff: lastDiff }, now: { head: options.headSha, base: effectiveDiffBaseSha, diff: capturedDiff }, ignorePaths })
+      : undefined
+    if (last && change) {
+      // A check that did not run yet, or that has a new reason, is due now.
+      const securityDecision = last.covers.isSecurityChecked ? decideSecurityPass?.(new Set(change.files)) : pendingSecurityPass
+      const isSame = change.files.length === 0
+      const isOnlyIgnoredData = change.isOnlyIgnoredData && !mergeRiskFloor?.hasProtectedPaths && !mergeRiskFloor?.hasSensitivePaths
+      // Nobody looks at this commit, so nothing may merge it without a person. After a dismissal, the last result is old.
+      const live = liveReviewPr as Record<string, unknown> | null
+      const canMergeItself = allowedOutputs.includes('enable_auto_merge') || !live || live.auto_merge != null
+      // A comment that says "not reviewed" must not stay either.
+      const shown = readReviewResult(earlierComment)
+      const isResultOld = (dismissedFingerprints.size > 0 && blocksMerge(previousReview)) || !shown || !isFinished(shown)
+      const owesSecurityPass = securityDecision?._tag === 'Run' && options.dedicatedSecurityPass !== false && !blocksMerge(previousReview)
+      if (!canMergeItself && !isResultOld && !owesSecurityPass && ((isSame && repoConfig.reuseApprovalOnSameIntent !== false) || isOnlyIgnoredData)) {
+        const since = last.covers.head.slice(0, 7)
+        return isSame
+          ? reusePreviousReview(last.covers.head, 'same_change', `The change is the same as at ${since}, so that review still holds.`)
+          : reusePreviousReview(last.covers.head, 'ignored_changes', `Only ignored data files changed since ${since}.`, change.files)
+      }
+      if (last.full.since < MAX_SMALL_REVIEWS && willUploadSnapshot) {
+        newLines = { last, change }
+        pendingSecurityPass = securityDecision?._tag === 'Run' ? securityDecision : undefined
+        effectiveContextJson = {
+          ...effectiveContextJson,
+          ...newLinesContext(last, change),
+          ...(pendingSecurityPass ? {} : { securityPass: { status: 'skip', reason: 'Nothing new needs a separate security check.' } }),
         }
-        if (incrementalResult._tag === 'Diff') {
-          const candidateIncrementalDiff = incrementalResult.diff
-          const priorVerdictReady = previousReview?.result === 'ready'
-          const intentDecision = classifyDeterministicIntentDelta({
-            incrementalDiff: candidateIncrementalDiff,
-            diffTruncated: incrementalResult.truncated,
-            hasProtectedOrSensitivePaths: Boolean(mergeRiskFloor?.hasProtectedPaths || mergeRiskFloor?.hasSensitivePaths),
-            priorVerdictReady,
-            priorOpenFindingsCount,
-            hasHumanApprovalOrAutoMergeLabel: hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
-            ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
-          })
-          if (intentDecision._tag === 'ShortCircuitReview' && incrementalResult.builtFiles.length === 0 && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
-            return reusePreviousReview(lastReviewedSha, 'same_intent', `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`, incrementalResult.skippedFiles)
-          }
-          if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
-            effectiveContextJson = {
-              ...(effectiveContextJson ?? {}),
-              intentDelta: {
-                intentClass: intentDecision.intentClass,
-                decision: intentDecision._tag,
-                reason: intentDecision.reason,
-              },
-            }
-          }
-          else if (willUploadSnapshot) {
-            incrementalDiffText = candidateIncrementalDiff
-            effectiveContextJson = {
-              ...(effectiveContextJson ?? {}),
-              incrementalDiffFile: '.pulld-incremental.patch',
-              incrementalReview: {
-                sinceHeadSha: lastReviewedSha,
-                diffFile: '.pulld-incremental.patch',
-              },
-              intentDelta: {
-                intentClass: intentDecision.intentClass,
-                decision: intentDecision._tag,
-                reason: intentDecision.reason,
-              },
-            }
-            const carryForwardNote = intentDecision._tag === 'IncrementalWithCarryForward' && repoConfig.reuseApprovalOnSameIntent !== false
-              ? ' Verify whether this delta stays within prior review intent and scope so prior approval or auto-merge can carry forward without a new human round.'
-              : ''
-            effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\`. Read \`.pulld-incremental.patch\` first and re-verify prior findings.${carryForwardNote}`
-          }
-        }
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${explainNewLines(last, change)}`
       }
     }
 
@@ -3620,29 +3630,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const notSent: Stop = { why: 'unreachable', cause: 'The repository could not be sent to the review.' }
 
   const MAX_METADATA_PR_DIFF_CHARS = 64_000
-  const effectiveDiffBaseSha = verifiedPolicyBaseSha ?? verifiedPrBaseSha ?? verifiedPayloadBaseSha
-  const needsReviewDiff = trigger === 'pr_review' || allowedOutputs.includes('post_review')
-  const { ignorePaths } = repoConfig.policy.mergeRisk
-  let capturedDiff = preparedPatch
-  if (!capturedDiff && options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff) {
-    // The checkout can come from a fork, so only GitHub can say which commit is the newest one of our default branch.
-    const defaultTip = effectiveDiffBaseSha && hasGitHubAuth && payloadDefaultBranch && explicitPolicyBaseBranch && payloadDefaultBranch !== explicitPolicyBaseBranch
-      ? await githubRest('read', `${repoPath}/branches/${encodeURIComponent(payloadDefaultBranch)}`)
-      : undefined
-    const defaultSha = defaultTip?._tag === 'Ok' ? githubObject(githubObject(defaultTip.value.data)?.commit)?.sha : undefined
-    const merged = effectiveDiffBaseSha && payloadDefaultBranch && typeof defaultSha === 'string' && /^[a-f\d]{40}$/i.test(defaultSha)
-      ? { branch: payloadDefaultBranch, files: await readMergedFiles(options.workspaceDir, { baseSha: effectiveDiffBaseSha, headSha: options.headSha, defaultSha }) }
-      : undefined
-    const pinned = generated?.pinned
-    capturedDiff = !merged?.files.size && pinned && pinned.baseSha === effectiveDiffBaseSha && pinned.headSha === options.headSha
-      ? pinned.patch
-      : await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
-          ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
-          headSha: options.headSha,
-          ...(ignorePaths ? { ignorePaths } : {}),
-          merged,
-        })
-  }
   // A shallow checkout has no base commit, so ask GitHub for the diff.
   if (!capturedDiff && allowedOutputs.includes('post_review') && hasGitHubAuth) {
     capturedDiff = await fetchPullRequestDiffFromGitHub({
@@ -3763,8 +3750,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
   if (alreadyMerged)
     effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${ALREADY_MERGED_PROMPT}`
-  if (incrementalDiffText)
-    snapshotExtraFiles['.pulld-incremental.patch'] = incrementalDiffText
+  if (newLines)
+    snapshotExtraFiles[NEW_LINES_FILE] = newLines.change.patch || '# No line of this change is new.\n'
 
   // Nobody could publish this review, so nobody pays for it.
   if (requiresReviewVerdict(trigger, allowedOutputs) && effectivePrNumber === undefined && !options.dryRun)
@@ -3949,7 +3936,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   }
 
   const effectiveClassifierMode = jobClassifierMode()
-  const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
   const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
     ? {
         prNumber: effectivePrNumber,
@@ -3973,7 +3959,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(baseMetadata ?? {}),
     ...(trigger === 'pr_review' && !isDedicatedSecurityPass ? { reviewRunId: jobId, queuedAt } : {}),
     ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
-    ...(allowIncrementalCoverage ? { incremental: true } : {}),
+    ...(newLines ? { incremental: true } : {}),
     ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
     ...(effectivePrDiffTruncated ? { prDiffTruncated: true } : {}),
     ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
@@ -5425,8 +5411,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
     const renames = readRenames(reviewFiles, capturedDiff?.diff)
     const currentProblems = followRenames(earlierProblems, renames)
-    const addOpenProblems = async (review: PostReview) => withOpenProblems(review.findings ? { ...review, findings: await keepApart(githubHelper, repoPath, options.headSha, review.findings, closed) } : review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
-    const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
+    const addOpenProblems = async (review: PostReview) => withOpenProblems(review.findings ? { ...review, findings: await keepApart(githubHelper, repoPath, options.headSha, review.findings, closed) } : review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints, isSmall: newLines !== undefined })
+    const primaryReview = postReviewProposal && scrubActionPostReview(newLines ? keepJudgement(postReviewProposal, newLines.last, { allowLegacyProseClassification }) : postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
       const scrubbedPrimary = await addOpenProblems(primaryReview)
       const primaryIdx = finalProposals.indexOf(postReviewProposal)
@@ -5862,12 +5848,30 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(skipRefused ? { skipRefused } : {}),
       gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
       ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
-      ...(alreadyMerged ? { alreadyMerged } : {}),
+      ...(alreadyMerged ? { alreadyMerged: { branch: alreadyMerged.branch, files: alreadyMerged.files } } : {}),
+      ...(newLines ? { newLines: { since: newLines.last.covers.head, fullAt: newLines.last.full.commit } } : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
         ? describeCi(await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository, optionalChecks: repoConfig.optionalChecks }, explicitPolicyBaseBranch, undefined, checkRunId))
         : undefined,
     }
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
+    const coverage: SafePublisherOptions['coverage'] = trigger === 'pr_review' && postReviewProposal && capturedDiff && verifiedReviewInputs && completeFileList && verifiedPolicyBaseSha && !basePolicyUnverifiedReason
+      ? {
+          full: newLines ? { commit: newLines.last.full.commit, since: newLines.last.full.since + 1 } : { commit: options.headSha, since: 0 },
+          settings: reviewSettings,
+          covers: {
+            head: options.headSha,
+            base: verifiedPolicyBaseSha,
+            ...((securityPassRequired ? !securityCheckSkipped : newLines?.last.covers.isSecurityChecked) ? { isSecurityChecked: true as const } : {}),
+          },
+          judgement: {
+            ...(postReviewProposal.value !== undefined ? { value: postReviewProposal.value } : {}),
+            ...(postReviewProposal.visionFit ? { visionFit: postReviewProposal.visionFit } : {}),
+            ...(postReviewProposal.scopeFit ? { scopeFit: postReviewProposal.scopeFit } : {}),
+            ...(postReviewProposal.classification ? { classification: withShortReasons(postReviewProposal.classification) } : {}),
+          },
+        }
+      : undefined
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
       scoreBreakdown?: ReviewScoreBreakdown
@@ -5939,6 +5943,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(extra.hasBinaryFiles === true ? { hasBinaryFiles: true } : {}),
         ...(basePolicyUnverifiedReason ? { omitReviewedShaMarker: true } : {}),
         ...(partialReview ? { partial: partialReview } : {}),
+        ...(coverage ? { coverage } : {}),
         ...(checksEarlier ? {} : { outdatedReviewer: true }),
         ...(notRead ? { notRead } : {}),
         facts: reviewFacts,
@@ -6350,6 +6355,26 @@ function mergeReviewClassifications(
     },
     ...(breakGlass !== undefined ? { breakGlass: { ...breakGlass } } : {}),
   }
+}
+
+const MAX_STORED_REASON_CHARS = 160
+
+/** Our comment has little room, and the levels decide. */
+function withShortReasons({ risk, architecture, decisions, breakGlass: _breakGlass }: FourAxisClassification): FourAxisClassification {
+  const short = (text: string) => text.slice(0, MAX_STORED_REASON_CHARS)
+  return {
+    risk: { ...risk, reason: short(risk.reason) },
+    architecture: { ...architecture, reason: short(architecture.reason) },
+    decisions: { ...decisions, ...(decisions.question ? { question: short(decisions.question) } : {}) },
+  }
+}
+
+/** New lines say nothing about the rest of the change, so what the last review thought of the whole can only get stricter. */
+function keepJudgement(review: PostReview, { judgement }: CoveredReview, options: { allowLegacyProseClassification: boolean }): PostReview {
+  const whole: PostReview = { type: 'post_review', prNumber: review.prNumber, event: 'COMMENT', body: '', comments: [], ...judgement }
+  const { event: _event, body: _body, comments: _comments, findings: _findings, ...stricter } = consolidatePrPostReviews([{ ...review, findings: [] }, { ...whole, findings: [] }], options).proposal
+  const { valueSignals: _signals, ...answer } = review
+  return { ...answer, ...stricter }
 }
 
 function consolidatePrPostReviews(

@@ -135,8 +135,6 @@ export type {
   GitHubRequestOptions,
   PullRequestSnapshot,
 } from './github.ts'
-export { classifyDeterministicIntentDelta } from './intent-delta.ts'
-export type { DeterministicIntentDeltaInput, DiffIntentClass, IntentDeltaDecision } from './intent-delta.ts'
 export {
   DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM,
   generatePulldLicenseKeyPair,

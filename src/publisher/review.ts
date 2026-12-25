@@ -254,7 +254,7 @@ export async function publishPostReview(
         findings: settled.open,
         closedProblems,
         ...(lostBlockers > 0 ? { lostBlockers } : {}),
-        memory: rememberChecks(options.facts?.checks?.state),
+        memory: { ...rememberChecks(options.facts?.checks?.state), ...(partial ? {} : options.coverage) },
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
         ...(proposal.value !== undefined ? { value: proposal.value } : {}),
         ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),

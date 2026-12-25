@@ -1,18 +1,14 @@
 import type { Scenario } from './fixtures/pull-request.ts'
-import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { runAction } from '../src/action.ts'
 import { reviewForRevision } from '../src/action/review-status.ts'
 import { neutralizeGitHubMarkdown } from '../src/markdown-neutralize.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from '../src/repo-policy.ts'
-import { readFinishedReview, readReviewResult, renderCanonicalReviewComment, renderWorkingStatusComment } from '../src/review-format.ts'
+import { readFinishedReview, readReviewResult, renderWorkingStatusComment } from '../src/review-format.ts'
 import { cleanSkipReason, readSkipLine } from '../src/skip-review.ts'
 import { ok } from '../src/types.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
+import { createHistory } from './fixtures/history.ts'
 import { HEAD, reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
 
 const owner = { login: 'lead', type: 'User', association: 'OWNER' }
@@ -205,56 +201,18 @@ describe('coming back', () => {
   })
 
   it('never stops at "nothing new" while the comment still says that nobody reviewed the commit', async () => {
-    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-skip-'))
-    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: workspaceDir, encoding: 'utf8' }).trim()
-    const commit = async (path: string, text: string) => {
-      await mkdir(dirname(join(workspaceDir, path)), { recursive: true })
-      await writeFile(join(workspaceDir, path), text)
-      git('add', '-A')
-      git('commit', '-qm', path)
-      return git('rev-parse', 'HEAD')
-    }
-    git('init', '-q', '-b', 'main')
-    const base = await commit('.pulld.yaml', 'mergeRisk:\n  ignorePaths: [generated/**]\n')
-    const older = await commit('src/a.ts', 'a')
-    const headSha = await commit('generated/schema.json', '{}')
-    const review = { repository: 'acme/app', prNumber: 7, headSha: older, baseRef: 'main', reviewedBaseSha: base, findings: [] }
-    const ready = renderCanonicalReviewComment(review)
-    const skipped = renderWorkingStatusComment({ prNumber: 7, headSha, lastReviewedSha: older, previousReview: readFinishedReview(ready)!, status: { result: 'skipped', state: 'declined' } })
-    const pull = { number: 7, state: 'open', draft: false, body: 'Words.', user: { login: 'lead', type: 'User' }, author_association: 'OWNER', labels: [], auto_merge: null, head: { sha: headSha, ref: 'change', repo: { full_name: 'acme/app' } }, base: { sha: base, ref: 'main', repo: { full_name: 'acme/app' } } }
-    const countJobs = async (comment: string) => {
-      let jobs = 0
-      await runAction({
-        relayUrl: 'https://relay.example.com',
-        repository: 'acme/app',
-        headSha,
-        baseRef: 'main',
-        workspaceDir,
-        eventName: 'pull_request',
-        eventPayload: { action: 'synchronize', pull_request: pull, repository: { full_name: 'acme/app' } },
-        relayToken: 'static-client-token',
-        githubToken: 'ghs_test_token',
-        onLog: () => {},
-        fetch: async (input, init) => {
-          const { pathname } = new URL(String(input instanceof Request ? input.url : input))
-          if (pathname === '/v1/jobs') {
-            jobs++
-            return Response.json({}, { status: 503 })
-          }
-          if (pathname.endsWith('/pulls/7'))
-            return Response.json(pull)
-          if (pathname.endsWith('/pulls/7/files'))
-            return Response.json(['src/a.ts', 'generated/schema.json'].map(filename => ({ filename, status: 'added', additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+a' })))
-          if (pathname.endsWith('/issues/7/comments') && init?.method !== 'POST')
-            return Response.json([{ id: 91, body: comment, user: { login: 'github-actions[bot]', type: 'Bot' } }])
-          return Response.json(pathname.endsWith('/comments') ? [] : { id: 91, body: comment })
-        },
-      })
-      return jobs
-    }
-    expect(await countJobs(ready)).toBe(0)
-    expect(await countJobs(skipped)).toBe(1)
-    await rm(workspaceDir, { recursive: true })
+    const history = createHistory({ '.pulld.yaml': 'mergeRisk:\n  ignorePaths: [generated/**]\n' })
+    const baseSha = history.git('rev-parse', 'HEAD')
+    history.on('change')
+    const at = (headSha: string) => ({ history: { ...history, baseBranch: 'main', baseSha, headSha }, author: owner })
+    const older = history.commit({ 'src/a.ts': 'a\n' })
+    const ready = await reviewPullRequest({ ...at(older), jobs: [reviewed([])] })
+    const newer = history.commit({ 'generated/schema.json': '{}\n' })
+    const push = { ...at(newer), jobs: [reviewed([])], earlier: { commit: older, blocks: false } }
+    expect((await reviewPullRequest({ ...push, edit: () => ready.comment })).started).toBe(0)
+    const skipped = await reviewPullRequest({ ...push, edit: () => ready.comment, description: LINE })
+    expect(skipped).toMatchObject({ started: 0, comment: expect.stringContaining('asked') })
+    expect((await reviewPullRequest({ ...push, edit: () => skipped.comment, description: 'Bumps it.' })).started).toBe(1)
   })
 })
 

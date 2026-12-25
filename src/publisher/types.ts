@@ -1,5 +1,6 @@
 import type { ClosedFinding } from '../core/closing.ts'
 import type { Memory } from '../core/memory.ts'
+import type { ReviewResult } from '../core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { ReviewBranding } from '../license.ts'
@@ -117,6 +118,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   unreadFiles?: readonly string[]
   /** The change needs a separate security check, which did not run because of the problems in this review. */
   securityCheckSkipped?: boolean
+  /** What this review covers, for the next one. Missing when it did not cover the whole change. */
+  coverage?: Pick<ReviewResult, 'full' | 'settings' | 'covers' | 'judgement'>
   /** Everything apart from the findings of this review allows our auto-merge. */
   wantsAutoMerge?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */

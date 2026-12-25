@@ -1,6 +1,5 @@
 import type { PullRequestFile } from '../src/presets/index.ts'
 import { describe, expect, it } from 'vitest'
-import { classifyDeterministicIntentDelta } from '../src/intent-delta.ts'
 import {
   assessPullRequest,
   BUILTIN_REVIEW_POLICIES,
@@ -111,17 +110,6 @@ describe('a change to code with a license or changelog name', () => {
   it('counts a rename from code to text as code', () => {
     const files = [changed('LICENSE', { status: 'renamed', previousFilename: 'src/license.ts' })]
     expect(evaluateMergeRiskFloor(files, policy.mergeRisk).isProseOnly).toBe(false)
-  })
-
-  it('never reuses the last review after a small push', () => {
-    const push = (path: string) => classifyDeterministicIntentDelta({
-      incrementalDiff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-const price = 49\n+const price = 0\n`,
-      priorVerdictReady: true,
-      priorOpenFindingsCount: 0,
-      hasHumanApprovalOrAutoMergeLabel: true,
-    })._tag
-    expect(push('LICENSE')).toBe('ShortCircuitReview')
-    expect(push('relay/src/license-checkout.ts')).not.toBe('ShortCircuitReview')
   })
 
   it('still treats a license or changelog edit as text', () => {

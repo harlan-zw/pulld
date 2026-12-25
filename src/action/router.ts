@@ -350,7 +350,7 @@ export function renderDeterministicCommandReply(
     return [
       '⚪ **Pulldemon commands**',
       '',
-      '- `@pulld review`: run an incremental pull request review',
+      '- `@pulld review`: review the whole pull request again',
       '- `@pulld review full`: run a full pull request diff review',
       '- `@pulld repair <finding>`: propose a verified fix patch',
       '- `@pulld status`: check the current review and CI on a pull request, or show settings on an issue',

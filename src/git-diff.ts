@@ -64,7 +64,7 @@ export async function readGeneratedMarks(workspaceDir: string, baseRef: string, 
 }
 
 /** Reads what changed between two commits: for each file, its content before and after. */
-async function readChangedContent(workspaceDir: string, from: string, to: string): Promise<Map<string, string>> {
+export async function readChangedContent(workspaceDir: string, from: string, to: string): Promise<Map<string, string>> {
   const { stdout } = await execFileAsync('git', ['diff', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', '-z', from, to], { cwd: workspaceDir, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
   const fields = stdout.split('\0')
   return new Map(fields.flatMap((field, i) => field.startsWith(':') && fields[i + 1] ? [[fields[i + 1]!, field] as const] : []))

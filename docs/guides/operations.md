@@ -12,7 +12,7 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `reviewed-sha` | Commit targeted by this review. A reused review reports its original commit. |
 | `review-verdict` | Only completed reviews report `ready`, `review`, `delicate`, `blocked` or `dismiss`. |
 | `blocking-count` | Active blocking findings after dismissals. Empty unless completed. Explicit change requests can block with zero findings. |
-| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed`, `author_asked`, `only_docs` or `partial_review`. |
+| `review-reason` | For example, `same_head`, `same_change`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed`, `author_asked`, `only_docs` or `partial_review`. |
 | `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
@@ -50,9 +50,31 @@ The comment then says `Already on main, so not read here`. The risk rules still 
 Pulldemon asks GitHub for the newest commit of the default branch, and it leaves a file out only when the change is the one that `main` made. A backport of the same lines is read.
 When nothing else is left to read, as in a release from `main`, the review reads all of it.
 
-After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
-The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
+### After a new push
+
+The next review reads **only what is new** in the pull request. It compares each file with the last review, so a merge of the base branch does not count as new.
+The comment then says `Reviewed the new lines from abc1234 to def5678. The rest was reviewed at abc1234.`
+The reviewer also gets the whole patch, each open problem, the last result, and the names of the files that the base branch brought.
+Such a review never makes a result cleaner by silence. An open problem stays open, and the risk can only rise.
+
+Pulldemon reads the **whole change** again when:
+
+- a person asks, with a comment, the `pulld:review` label, the button on the check or a second start of the run;
+- the last review did not cover the whole change, or an older release wrote it;
+- the change was over 120,000 characters, and it is smaller now;
+- the target branch, `.pulld.yaml`, `REVIEW.md`, a file for agents such as `AGENTS.md`, or the workflow inputs for the agent changed;
+- somebody rebased or force-pushed;
+- more than 60% of the change is new, or four small reviews came before;
+- the last review doubted the change itself, or asked for changes and named no problem.
+
+Pulldemon starts **no review** when the change is the same, for example after a merge of the base branch. The check is then grey, and red while a problem is open.
+A change that can merge by itself still gets a small review. Set `reuseApprovalOnSameIntent: false` to always get one.
+
+The same happens when every new file is data that `ignorePaths` covers, such as images or JSON. The check names those files.
+A lockfile, a script or a file under `dist/` always gets a review.
 So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
+
+The separate security check follows the new files. It also runs when the last one did not run.
 
 With the `security` reviewer, a second pass looks only for security problems. It costs about a third of a review, so it needs a reason:
 
@@ -183,7 +205,7 @@ The action omits linked descriptions and comments. These references never grant 
 
 When both commits match, the action can reuse the verified file list and full patch for the security review.
 It checks the live commits again and builds each snapshot separately.
-Incremental reviews read `.pulld-incremental.patch` in the snapshot. The full patch stays available in `.pulld-diff.patch`.
+A review of only the new lines reads `.pulld-incremental.patch` in the snapshot. The full patch stays available in `.pulld-diff.patch`.
 Reviews without a snapshot use the full comparison and keep the existing size limits.
 
 ## Check live health
