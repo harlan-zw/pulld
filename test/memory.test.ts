@@ -45,12 +45,14 @@ describe.each(ROUTES)('a box under a remark (%s)', (route) => {
   }
 
   it('says what it does, for a small remark and for a serious one', async () => {
-    const { comment } = await threadGitHub(route).review({ findings: [names, finding('The loop never stops', { confidence: 70 }), small('The getter returns the password'), small('The author name is read twice'), small('An unauthorized call gets no log line')] })
+    const { comment } = await threadGitHub(route).review({ findings: [names, finding('The loop never stops', { confidence: 70 }), small('The getter returns the password'), small('The author name is read twice'), small('An unauthorized call gets no log line'), small('A comment has a typo', { severity: 'low' })] })
     expect(boxOf(comment, 'The getter has no')).toBe(BOX)
     // An author is not about security, and an unauthorized call is.
     expect(boxOf(comment, 'The author name')).toBe(BOX)
     expect(boxOf(comment, 'An unauthorized call')).toBe('Dismiss')
     expect(boxOf(comment, 'The loop never stops')).toBe('Dismiss')
+    // Our hidden result does not keep a remark as small as this, so nobody could remember it.
+    expect(boxOf(comment, 'A comment has a typo')).toBe('Dismiss')
     expect(boxOf(comment, 'The getter returns the password')).toBe('Dismiss')
   })
 

@@ -113,6 +113,7 @@ describe('a pull request that changes only documentation', () => {
     ['the settings cannot be read', { policy: 'preset: 7\ngate:\n  skipProseOnly: true\n' }],
     ['a rule file changes', { path: 'AGENTS.md' }],
     ['code changes', { path: 'src/a.ts' }],
+    ['it may merge by itself', { wantsAutoMerge: true }],
   ])('gets a review when %s', async (_name, scenario) => {
     expect((await run(scenario)).started).toBeGreaterThan(0)
   })
