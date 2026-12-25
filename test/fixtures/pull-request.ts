@@ -34,8 +34,11 @@ export function reviewed(findings: ReviewFindingProposal[], { unread, veto, auto
   ]
 }
 
-/** `busy`: a machine is there and takes nothing. `offline`: there is none. `no fit`: the one that is there may not take this job. */
-export type NoAnswer = 'busy' | 'offline' | 'no fit' | 'connection lost'
+/**
+ * `busy`: a machine is there and takes nothing. `offline`: there is none. `no fit`: the one that is there may not take this job.
+ * `paused`: a person paused it. `plan used up`: it waits for the end of a plan limit.
+ */
+export type NoAnswer = 'busy' | 'offline' | 'no fit' | 'paused' | 'plan used up' | 'connection lost'
 
 export interface Scenario {
   /** What the daemon sends in each job, in order. The last entry repeats. A function can read the job first. */
@@ -189,7 +192,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         started++
         readsPartialReview &&= body.readsPartialReview === true
         const answer = jobs[Math.min(started, jobs.length) - 1]
-        return service?.() ?? Response.json({ id: jobId, connectedWorkers: answer === 'offline' || answer === 'no fit' ? 0 : 1, ...(answer === 'no fit' ? { incompatibleWorkers: 1 } : {}) }, { status: 201 })
+        return service?.() ?? Response.json({ id: jobId, connectedWorkers: answer === 'offline' || answer === 'no fit' ? 0 : 1, ...(answer === 'no fit' ? { incompatibleWorkers: 1 } : {}), ...(answer === 'paused' || answer === 'plan used up' ? { pausedWorkers: 1 } : {}), ...(answer === 'plan used up' ? { pauseReason: 'All ready providers reached their usage limit. The plan limit resets at 2099-12-28T13:00:00.000Z.' } : {}) }, { status: 201 })
       }
       if (path === '/graphql') {
         if (body.query.includes('enablePullRequestAutoMerge')) {

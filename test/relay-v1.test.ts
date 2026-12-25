@@ -572,13 +572,20 @@ describe('cloudflare DO Relay v1', () => {
         body: JSON.stringify(makeJobSpec({ id })),
       })
       expect(res.status).toBe(201)
-      return await res.json() as { state: string, connectedWorkers: number, pausedWorkers?: number }
+      return await res.json() as { state: string, connectedWorkers: number, pausedWorkers?: number, pauseReason?: string }
     }
 
-    expect(await register('job_paused_01')).toMatchObject({ state: 'queued', connectedWorkers: 1, pausedWorkers: 1 })
+    const byPerson = await register('job_paused_01')
+    expect(byPerson).toMatchObject({ state: 'queued', connectedWorkers: 1, pausedWorkers: 1 })
+    expect(byPerson.pauseReason).toBeUndefined()
 
-    await paused.send({ _tag: 'DaemonLanes', pausedLanes: ['patch'] })
-    expect((await register('job_paused_02')).pausedWorkers).toBeUndefined()
+    await paused.send({ _tag: 'DaemonLanes', pausedLanes: ['review', 'patch'], pauseReason: 'All ready providers reached their usage limit.' })
+    expect(await register('job_paused_02')).toMatchObject({ pausedWorkers: 1, pauseReason: 'All ready providers reached their usage limit.' })
+
+    await paused.send({ _tag: 'DaemonLanes', pausedLanes: ['patch'], pauseReason: 'All ready providers reached their usage limit.' })
+    const ready = await register('job_paused_03')
+    expect(ready.pausedWorkers).toBeUndefined()
+    expect(ready.pauseReason).toBeUndefined()
   })
 
   it('reports connectedWorkers === 0 for auto jobs when connected daemons have no ready drivers', async () => {

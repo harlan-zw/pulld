@@ -15,6 +15,7 @@
 | wrote a remark, GitHub takes no comment | 🟡 Please read this review in the logs. GitHub did not take its comment. | red | red | pulld:needs-review | off | incomplete, error |
 | the security check stopped | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check found no free machine | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, daemon_busy, try again |
+| the security check found every machine paused | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, deferred, try again |
 | the security check met a plan limit | 🟡 Please run the review again. The security check did not finish. | grey | green | pulld:needs-review | off | incomplete, provider_capacity, try again |
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, partial_review |
@@ -24,6 +25,8 @@
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for that view, and GitHub lists no files | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | grey | green | none | off | skipped, daemon_busy, try again |
+| a person paused every machine | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
+| every machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
 | no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
 | the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | none | off | incomplete, failed |
@@ -60,6 +63,7 @@
 | wrote a remark, GitHub takes no comment | 🟡 Please read this review in the logs. GitHub did not take its comment. | no check | red | pulld:needs-review | off | incomplete, error |
 | the security check stopped | 🟡 Please run the review again. The security check did not finish. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check found no free machine | 🟡 Please run the review again. The security check did not finish. | no check | red | pulld:needs-review | off | incomplete, daemon_busy, try again |
+| the security check found every machine paused | 🟡 Please run the review again. The security check did not finish. | no check | red | pulld:needs-review | off | incomplete, deferred, try again |
 | the security check met a plan limit | 🟡 Please run the review again. The security check did not finish. | no check | green | pulld:needs-review | off | incomplete, provider_capacity, try again |
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please run the review again. The security check did not finish. | no check | red | pulld:needs-review | off | incomplete, partial_review |
@@ -69,6 +73,8 @@
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for that view, and GitHub lists no files | 🟡 Please read the rest yourself. No problems found in the part reviewed. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | no check | red | none | off | skipped, daemon_busy, try again |
+| a person paused every machine | ⚪ Not reviewed yet. Reviews are paused here. | no check | green | none | off | skipped, deferred, try again |
+| every machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | no check | green | none | off | skipped, deferred, try again |
 | no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | no check | red | none | off | skipped, daemon_offline, try again |
 | the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | no check | red | none | off | skipped, daemon_offline, try again |
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | no check | red | none | off | incomplete, failed |
@@ -105,6 +111,7 @@
 | wrote a remark, GitHub takes no comment | 🟡 Please read this review in the logs. GitHub did not take its comment. | red | red | pulld:blocked | off | incomplete, error |
 | the security check stopped | 🟡 Please check 1 earlier problem. The security check did not finish. | red | red | pulld:blocked | off | incomplete, partial_review |
 | the security check found no free machine | 🟡 Please check 1 earlier problem. The security check did not finish. | red | red | pulld:blocked | off | incomplete, daemon_busy, try again |
+| the security check found every machine paused | 🟡 Please check 1 earlier problem. The security check did not finish. | red | red | pulld:blocked | off | incomplete, deferred, try again |
 | the security check met a plan limit | 🟡 Please check 1 earlier problem. The security check did not finish. | red | red | pulld:blocked | off | incomplete, provider_capacity, try again |
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:blocked | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please check 1 earlier problem. The security check did not finish. | red | red | pulld:blocked | off | incomplete, partial_review |
@@ -114,6 +121,8 @@
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:blocked | off | incomplete, partial_review |
 | the settings ask for that view, and GitHub lists no files | 🟡 Please check 1 earlier problem. This review did not read everything. | red | red | pulld:blocked | off | incomplete, partial_review |
 | no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | pulld:blocked | off | skipped, daemon_busy, try again |
+| a person paused every machine | ⚪ Not reviewed yet. Reviews are paused here. | red | red | pulld:blocked | off | skipped, deferred, try again |
+| every machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | red | red | pulld:blocked | off | skipped, deferred, try again |
 | no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | red | red | pulld:blocked | off | skipped, daemon_offline, try again |
 | the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | red | red | pulld:blocked | off | skipped, daemon_offline, try again |
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | pulld:blocked | off | incomplete, failed |
@@ -150,6 +159,7 @@
 | wrote a remark, GitHub takes no comment | 🟡 Please read this review in the logs. GitHub did not take its comment. | red | red | pulld:needs-review | off | incomplete, error |
 | the security check stopped | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check found no free machine | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, daemon_busy, try again |
+| the security check found every machine paused | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, deferred, try again |
 | the security check met a plan limit | 🟡 Please run the review again. The security check did not finish. | grey | green | pulld:needs-review | off | incomplete, provider_capacity, try again |
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, partial_review |
@@ -159,6 +169,8 @@
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for that view, and GitHub lists no files | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | grey | green | none | off | skipped, daemon_busy, try again |
+| a person paused every machine | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
+| every machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
 | no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
 | the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | none | off | incomplete, failed |

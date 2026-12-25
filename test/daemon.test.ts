@@ -1492,7 +1492,7 @@ describe('startPulldDaemon', () => {
       expect(laneFrames.at(-1)).toEqual({
         _tag: 'DaemonLanes',
         pausedLanes: ['review', 'patch'],
-        pauseReason: 'All ready providers reached their usage limit.',
+        pauseReason: expect.stringMatching(/^All ready providers reached their usage limit\. The plan limit resets at \S+Z\.$/),
       })
       expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(true)
 

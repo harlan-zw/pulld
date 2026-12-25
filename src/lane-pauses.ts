@@ -81,7 +81,8 @@ export function createLanePauses(options: {
   return {
     read,
     list,
-    reason: (): string | undefined => limit ? LIMIT_PAUSE_REASON : undefined,
+    /** The relay hands this to the next review, so its comment can say when the limit ends. */
+    reason: (): string | undefined => limit && [LIMIT_PAUSE_REASON, limit.hasReset && `The plan limit resets at ${new Date(limit.until).toISOString()}.`].filter(Boolean).join(' '),
     pause(lanes: readonly ExecutionLane[]): void {
       lanes.forEach(lane => byPerson.add(lane))
     },

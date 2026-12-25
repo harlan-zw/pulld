@@ -3247,7 +3247,9 @@ export class BridgeRelay extends DurableObject<Env> {
     const matchingDaemons = dispatchableDaemons.filter(daemon => daemonMatchesSpecRouting(daemon.attachment, spec))
     const connectedWorkers = matchingDaemons.length
     const jobLane = resolveJobLane(spec)
-    const pausedWorkers = matchingDaemons.filter(daemon => daemon.attachment.pausedLanes?.includes(jobLane)).length
+    const pausedDaemons = matchingDaemons.filter(daemon => daemon.attachment.pausedLanes?.includes(jobLane))
+    // A machine that waits for its plan names the limit. It starts again by itself, so its reason wins over the pause of a person.
+    const pauseReason = pausedDaemons.find(daemon => daemon.attachment.pauseReason)?.attachment.pauseReason
     const incompatibleWorkers = connectedWorkers === 0
       ? dispatchableDaemons.filter(daemon =>
         daemonHasAnyReadyDriver(daemon.attachment.drivers),
@@ -3290,7 +3292,8 @@ export class BridgeRelay extends DurableObject<Env> {
       jobId: spec.id,
       state,
       connectedWorkers,
-      ...(pausedWorkers > 0 ? { pausedWorkers } : {}),
+      ...(pausedDaemons.length > 0 ? { pausedWorkers: pausedDaemons.length } : {}),
+      ...(pauseReason ? { pauseReason } : {}),
       ...(incompatibleWorkers > 0 ? { incompatibleWorkers } : {}),
       ...(fallbackUsed ? { fallback: true } : {}),
       trustTier: spec.trustTier,
