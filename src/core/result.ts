@@ -1,7 +1,8 @@
-import type { ReviewFindingSeverity } from '../protocol.ts'
+import type { ReviewFindingSeverity, SafeOutputProposal } from '../protocol.ts'
 import type { FollowedProblem } from './follow.ts'
 import { Buffer } from 'node:buffer'
 import { isBlockingFinding } from '../presets/scoring.ts'
+import { parseReviewClassification, VALID_SCOPE_FITS, VALID_VISION_FITS } from '../protocol.ts'
 
 /**
  * The result of a review, stored out of sight in our own comment.
@@ -35,6 +36,10 @@ export interface ReviewResult {
   full?: { commit: string, since: number }
   /** A hash of the rules, settings and model that reviewed. Another hash asks for a full review. */
   settings?: string
+  /** The commits that this review covers. `isSecurityChecked`: a separate security check read the change too. */
+  covers?: { head: string, base: string, isSecurityChecked?: true }
+  /** What the reviewer thinks of the change as a whole. A review of new lines can only make it stricter. */
+  judgement?: Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'visionFit' | 'scopeFit' | 'classification'>
   /** The run that writes this comment now. */
   runUrl?: string
   problems: StoredProblem[]
@@ -172,6 +177,25 @@ function parseFollowed(value: unknown): FollowedProblem | undefined {
   return { id, author, url, path, problem, state: 'gone', ...(typeof line === 'number' ? { line } : {}), ...(typeof commit === 'string' ? { commit } : {}) }
 }
 
+function isCommit(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f\d]{40}$/i.test(value)
+}
+
+function parseCoverage({ covers, judgement }: Record<string, unknown>): Pick<ReviewResult, 'covers' | 'judgement'> {
+  const { visionFit, scopeFit, classification: raw } = isRecord(judgement) ? judgement : {}
+  const classification = raw === undefined ? undefined : parseReviewClassification(raw)
+  return {
+    ...(isRecord(covers) && isCommit(covers.head) && isCommit(covers.base) ? { covers: { head: covers.head, base: covers.base, ...(covers.isSecurityChecked === true ? { isSecurityChecked: true } : {}) } } : {}),
+    ...(isRecord(judgement)
+      ? { judgement: {
+          ...(VALID_VISION_FITS.has(visionFit as never) ? { visionFit: visionFit as never } : {}),
+          ...(VALID_SCOPE_FITS.has(scopeFit as never) ? { scopeFit: scopeFit as never } : {}),
+          ...(classification?._tag === 'Ok' ? { classification: classification.value } : {}),
+        } }
+      : {}),
+  }
+}
+
 function isFullReview(value: unknown): value is { commit: string, since: number } {
   return isRecord(value) && typeof value.commit === 'string' && /^[a-f\d]{40}$/i.test(value.commit) && Number.isSafeInteger(value.since) && Number(value.since) >= 0
 }
@@ -194,6 +218,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(typeof value.about === 'string' ? { about: value.about } : {}),
     ...(isFullReview(value.full) ? { full: { commit: value.full.commit, since: value.full.since } } : {}),
     ...(typeof value.settings === 'string' && /^[a-f\d]{64}$/.test(value.settings) ? { settings: value.settings } : {}),
+    ...parseCoverage(value),
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),
     problems: Array.isArray(value.problems) ? value.problems.map(parseProblem).filter(problem => problem !== undefined) : [],
     ...(Array.isArray(value.followed) ? { followed: value.followed.map(parseFollowed).filter(problem => problem !== undefined) } : {}),

@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { runAction, runActionFromEnv } from '../../src/action.ts'
 import { reviewOutputs } from '../../src/action/review-outputs.ts'
 import { markPartialReview } from '../../src/partial-review.ts'
-import { renderCanonicalReviewComment } from '../../src/review-format.ts'
+import { formatDismissedMarker, renderCanonicalReviewComment } from '../../src/review-format.ts'
 import { ok } from '../../src/types.ts'
 import { diffResponse } from './diff.ts'
 import { changedFiles } from './history.ts'
@@ -28,7 +28,7 @@ export function finding(summary: string): ReviewFindingProposal {
 }
 
 /** What an agent sends when it finishes a review. `unread` says which part of its answer could not be read. */
-export function reviewed(findings: ReviewFindingProposal[], { unread, veto, autoMerge, ...more }: { unread?: string, veto?: boolean, autoMerge?: boolean } & Partial<Pick<PostReview, 'body' | 'priorChecks' | 'scopeFit'>> = {}): JobEventPayload[] {
+export function reviewed(findings: ReviewFindingProposal[], { unread, veto, autoMerge, ...more }: { unread?: string, veto?: boolean, autoMerge?: boolean } & Partial<Pick<PostReview, 'body' | 'priorChecks' | 'scopeFit' | 'classification'>> = {}): JobEventPayload[] {
   const review: PostReview = { type: 'post_review', prNumber: 7, event: veto ? 'REQUEST_CHANGES' : 'COMMENT', body: '', comments: [], findings, ...more }
   return [
     { type: 'job.proposal', round: 1, proposal: unread ? markPartialReview(review, unread) : review },
@@ -94,6 +94,8 @@ export interface Scenario {
   unlistedFiles?: boolean
   /** GitHub does not show `.pulld.yaml`. */
   unreadableSettings?: boolean
+  /** The id of a problem that a person dismissed. */
+  dismissed?: string
   /** GitHub takes no comment that shows a finished review. */
   refusesReview?: boolean
   /** A real repository in place of the made-up commits. */
@@ -124,7 +126,7 @@ function readSnapshot(archive: Uint8Array): SentFiles {
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier, withoutApp, service, unlistedFiles, unreadableSettings, refusesReview, history }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier, withoutApp, service, unlistedFiles, unreadableSettings, refusesReview, history, dismissed }: Scenario) {
   const { headSha, baseSha, baseBranch } = history ?? { headSha: HEAD, baseSha: BASE, baseBranch: 'main' }
   const hasCi = largeDiff !== undefined || checks !== undefined || history !== undefined
   const sent: SentFiles[] = []
@@ -278,7 +280,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       if (path === '/issues/7/comments' && method === 'GET' && commentsFail)
         return Response.json({}, { status: 403 })
       if (path === '/issues/7/comments' && method === 'GET')
-        return Response.json(seen.comment ? [{ id: 91, body: seen.comment, ...author }] : [])
+        return Response.json([...(seen.comment ? [{ id: 91, body: seen.comment, ...author }] : []), ...(dismissed ? [{ id: 92, body: formatDismissedMarker(dismissed), ...author }] : [])])
       if (path === '/issues/7/comments' || path === '/issues/comments/91')
         return Response.json({ id: 91, body: seen.comment, ...author }, { status: method === 'POST' ? 201 : 200 })
       if (path === '/issues/7/labels' && method === 'POST')

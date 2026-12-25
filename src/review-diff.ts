@@ -17,8 +17,8 @@ export interface ReviewDiff {
   files: string[]
   /** Files that the base commit marks as generated. */
   generatedFiles: string[]
-  /** `diff` leaves these files out, because they only came with a merge of this branch. */
-  alreadyMerged?: MergedFiles<readonly string[]>
+  /** `diff` leaves these files out, because they only came with a merge of this branch. `paths` holds old names too. */
+  alreadyMerged?: MergedFiles<readonly string[]> & { paths: ReadonlySet<string> }
 }
 
 /** Files that a pull request changes only because it merged the default branch. */
@@ -206,7 +206,7 @@ function leaveOutMergedFiles(diff: string, merged: MergedFiles<ReadonlySet<strin
   const files = splitDiffFiles(diff)
   const own = files.filter(file => !isMerged(file))
   return own.length < files.length && own.some(({ path }) => path === undefined || !(isMarked(path) || isGeneratedPath(path)))
-    ? { diff: own.map(file => file.section).join(''), alreadyMerged: { branch: merged.branch, files: files.filter(isMerged).map(file => file.path!) } }
+    ? { diff: own.map(file => file.section).join(''), alreadyMerged: { branch: merged.branch, files: files.filter(isMerged).map(file => file.path!), paths: merged.files } }
     : { diff }
 }
 

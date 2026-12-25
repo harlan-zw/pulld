@@ -33,6 +33,7 @@ export interface ReviewFacts {
   /** The checks on this commit when the review ended. */
   checks?: ReportedChecks | undefined
   alreadyMerged?: ReviewReport['alreadyMerged']
+  newLines?: ReviewReport['newLines']
 }
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
@@ -99,6 +100,7 @@ export function reportReview(options: SafePublisherOptions, proposal: Review, se
     ...(facts.title ? { title: facts.title } : {}),
     ...(options.unreadFiles?.length ? { built: options.unreadFiles } : {}),
     ...(facts.alreadyMerged ? { alreadyMerged: facts.alreadyMerged } : {}),
+    ...(facts.newLines ? { newLines: facts.newLines } : {}),
     ...(facts.linesOnly ? { linesOnly: true } : {}),
     ...(facts.checks ? { checks: facts.checks } : {}),
     ...(gap
