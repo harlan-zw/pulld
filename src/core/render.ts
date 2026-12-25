@@ -4,7 +4,7 @@ import type { ReviewResult, StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
 import { formatActionCheckbox } from '../interactive-controls.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
-import { commitLink, describeLostBlockers, describeSkippedSecurityCheck, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, MIXED_UP_LINE, NOT_CLEARED_LINE, plural, UPDATE_HINT } from '../review-format.ts'
+import { commitLink, describeLostBlockers, describeSkippedSecurityCheck, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, isListedFollowUpFinding, MIXED_UP_LINE, NOT_CLEARED_LINE, plural, UPDATE_HINT } from '../review-format.ts'
 import { isSmallRemark } from './memory.ts'
 import { blocksMerge } from './result.ts'
 
@@ -526,7 +526,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
   // Nobody will check these until that computer is updated, so a person needs a way out.
   const canDismiss = report.suggestUpdate && options.canDismiss
   const boxes = ({ id, ...finding }: ListedFinding, indent: string) => options.controls && id
-    ? [formatActionCheckbox({ kind: 'file-issue', fingerprint: id }, 'Open an issue for this'), options.remembers && isSmallRemark(finding) ? formatActionCheckbox({ kind: 'remember', fingerprint: id }, 'Leave out remarks like this in this repository') : formatActionCheckbox({ kind: 'dismiss', fingerprint: id }, 'Dismiss')].map(box => `\n${indent}${box}`).join('')
+    ? [formatActionCheckbox({ kind: 'file-issue', fingerprint: id }, 'Open an issue for this'), options.remembers && isListedFollowUpFinding(finding) && isSmallRemark(finding) ? formatActionCheckbox({ kind: 'remember', fingerprint: id }, 'Leave out remarks like this in this repository') : formatActionCheckbox({ kind: 'dismiss', fingerprint: id }, 'Dismiss')].map(box => `\n${indent}${box}`).join('')
     : ''
 
   const render = (problems: number, notes: number): string => {

@@ -116,6 +116,7 @@ describe('the App, when only documentation changes', () => {
     ['GitHub does not list every file', { files: 2 }],
     ['an earlier problem is open', { comment: older(true) }],
     ['a person pressed the button', { button: true }],
+    ['it may merge by itself', { policy: 'autoMerge: true\ngate:\n  skipProseOnly: true\n' }],
   ])('makes a job as before when %s', async (_name, given) => {
     const seen = await deliver(given)
     expect(seen.job).toMatchObject({ trigger: 'pr_review' })
