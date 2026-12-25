@@ -165,7 +165,7 @@ export function settleProblems(input: {
       closed.push({ ...gone, state: 'fixed', ...(input.headSha ? { commit: input.headSha } : {}) })
     }
     // Doubt keeps a blocking problem open. An optional note may rest, after somebody read the whole change.
-    else if (answer === 'still there' || input.isSmall || (answer !== undefined && isBlockingFinding(problem))) {
+    else if (answer === 'still there' || (input.isSmall && problem.state === 'open') || (answer !== undefined && isBlockingFinding(problem))) {
       open.push({ ...asFinding(problem, answer === 'gone' ? problem.line : line), ...(answer === 'still there' ? seenAgain(problem, true) : { unconfirmed: true }) })
     }
     else {

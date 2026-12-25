@@ -1,8 +1,9 @@
-import type { ReviewResult } from '../src/core/result.ts'
+import type { ReviewResult, StoredProblem } from '../src/core/result.ts'
 import type { FourAxisClassification } from '../src/types.ts'
 import type { Changes } from './fixtures/history.ts'
 import type { Scenario } from './fixtures/pull-request.ts'
 import { describe, expect, it } from 'vitest'
+import { settleProblems } from '../src/core/settle.ts'
 import { findCoveredReview } from '../src/new-lines.ts'
 import { readReviewResult } from '../src/review-format.ts'
 import { createHistory } from './fixtures/history.ts'
@@ -303,6 +304,14 @@ describe('a small review never makes a result cleaner', () => {
     expect(seen.labels).toEqual(['pulld:needs-review'])
     pr.commit({ 'src/b.ts': lines('b', 42) })
     expect(readReviewResult((await pr.review()).comment)?.flag).toBe(flag)
+  })
+
+  it('does not open a note again that rested after a review of the whole change', () => {
+    const problem: StoredProblem = { id: 'd'.repeat(64), severity: 'medium', confidence: 90, summary: 'Slow query', path: 'src/a.ts', line: 20, state: 'open' }
+    const small = (state: StoredProblem['state']) => settleProblems({ before: [{ ...problem, state }], raised: [], checks: undefined, isSmall: true })
+    expect(small('open').open).toHaveLength(1)
+    expect(small('not raised').open).toEqual([])
+    expect(small('not raised').closed).toHaveLength(1)
   })
 
   it('can raise the risk', async () => {
