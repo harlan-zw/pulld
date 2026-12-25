@@ -62,6 +62,7 @@ The first line says what to do.
 | `Please read what the reviewer wrote.` | Its words can say more than its list |
 | `Please run the review again.` | A part of it is missing, for example because time ran out. The review shows the rest |
 | `Please read the rest yourself.` | The change was too large, or a part was left out. The review names it |
+| `Please check that openapi.json matches the code.` | A tool wrote this file, and it was too large to read. The rest was reviewed |
 
 On one day we counted 27 findings that blocked nothing. 14 of them were real problems. A review can also miss a bug, and it does not run your tests.
 

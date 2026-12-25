@@ -81,7 +81,7 @@ import { publishReviewComment, readReviewComment } from './pull-request-comment.
 import { collectPullThreads } from './pull-request-threads.ts'
 import { describeUnknownSettings, loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { checkPatchReads, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
+import { checkPatchReads, isBuiltFile, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder, readReviewDiff, splitDiffFiles } from './review-diff.ts'
 import {
   canonicalReview,
   describePartialReview,
@@ -2061,7 +2061,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const linesToRead = splitDiffFiles(safeDiffText)
     .filter(({ path }) => path === undefined || !isGenerated(path))
     .reduce((total, { section }) => total + (section.match(/^(?:\+(?!\+\+ )|-(?!-- ))/gm)?.length ?? 0), 0)
-  const builtFilesLine = describeUnreadFiles(reviewDiff.skippedFiles, 'built file')
+  const builtFilesLine = describeUnreadFiles(reviewDiff.skippedFiles, reviewDiff.skippedFiles.every(isBuiltFile) ? 'built file' : 'generated file')
   const leftOutLine = reviewDiff.truncated || isCut
     ? describePartialReview({ reason: `The change is over ${MAX_PATCH_CHARS / 1024} KB`, omittedFiles })
     : omittedFiles.length > 0

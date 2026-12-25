@@ -35,6 +35,16 @@ Pulldemon leaves one built file, `dist/action.mjs`, out of the diff. The comment
 Such a review is never Ready and never merges by itself, because a built file runs code.
 Check in CI that the committed file matches a fresh build.
 
+A **generated file that does not fit** gets the same treatment, and the review is not partial because of it. No new run could read that file, so the comment asks a person to check it.
+Pulldemon knows lockfiles, `openapi*.json` and data files in a `generated/` folder by their names.
+A name alone never counts for a program. To mark one, or any other file, add it to `.gitattributes` on the base branch. GitHub then folds it away too:
+
+```gitattributes
+src/api/client.ts linguist-generated
+```
+
+A mark that the pull request itself adds does not count.
+
 After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
 The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
 So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.

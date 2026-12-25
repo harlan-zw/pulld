@@ -21,6 +21,7 @@
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the change is too large | 🟡 Please read the rest yourself. No new problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
+| only a generated file is too large | 🟡 Please check that docs/openapi.json matches the code. No problems found in the rest. | green | green | pulld:needs-review | off | completed, review |
 | the change is too large, and needs a security check | 🟡 Please read the rest yourself. No new problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings could not be read | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
@@ -70,6 +71,7 @@
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please run the review again. The security check did not finish. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | the change is too large | 🟡 Please read the rest yourself. No new problems found in the part reviewed. | no check | red | pulld:needs-review | off | incomplete, partial_review |
+| only a generated file is too large | 🟡 Please check that docs/openapi.json matches the code. No problems found in the rest. | no check | green | pulld:needs-review | off | completed, review |
 | the change is too large, and needs a security check | 🟡 Please read the rest yourself. No new problems found in the part reviewed. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings could not be read | 🟡 Please read the rest yourself. No problems found in the part reviewed. | no check | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | no check | red | pulld:needs-review | off | incomplete, partial_review |
@@ -119,6 +121,7 @@
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:blocked | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please check 1 earlier problem. The security check did not finish. | red | red | pulld:blocked | off | incomplete, partial_review |
 | the change is too large | 🟡 Please check 1 earlier problem. This review did not read everything. | red | red | pulld:blocked | off | incomplete, partial_review |
+| only a generated file is too large | 🟡 Please check 1 earlier problem. | grey | green | pulld:needs-review | off | completed, review |
 | the change is too large, and needs a security check | 🟡 Please check 1 earlier problem. This review did not read everything. | red | red | pulld:blocked | off | incomplete, partial_review |
 | the settings could not be read | 🟡 Please check 1 earlier problem. This review did not read everything. | red | red | pulld:blocked | off | incomplete, partial_review |
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:blocked | off | incomplete, partial_review |
@@ -168,6 +171,7 @@
 | the security check wrote text, and no list | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the security check is about another change | 🟡 Please run the review again. The security check did not finish. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the change is too large | 🟡 Please read the rest yourself. No new problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
+| only a generated file is too large | 🟡 Please check that docs/openapi.json matches the code. No problems found in the rest. | green | green | pulld:needs-review | off | completed, review |
 | the change is too large, and needs a security check | 🟡 Please read the rest yourself. No new problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings could not be read | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
