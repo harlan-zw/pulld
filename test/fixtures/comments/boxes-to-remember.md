@@ -1,18 +1,19 @@
-🟢 **No problems found. 2 optional notes.**
+🟢 **No blocking problems found. 2 smaller problems.**
+
+**Review comments are matched by display name, not by the App's login.**  
+Two Apps can have the same display name, so one could edit the comment of the other. See [`types.ts:172`](https://github.com/harlan-zw/pulld/blob/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9/src/publisher/types.ts#L172).  
+**Fix:** Compare the login of the App.
+- [ ] Open an issue for this <!-- pulld:action:file-issue:0000000000000000000000000000000000000000000000000000000000000000 -->
+- [ ] Dismiss <!-- pulld:action:dismiss:0000000000000000000000000000000000000000000000000000000000000000 -->
+
+**After you switch Apps, old reviews stay on open pull requests.**  
+The new App cannot edit the comments of the old one. See [`pulld-review.yml:39`](https://github.com/harlan-zw/pulld/blob/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9/.github/workflows/pulld-review.yml#L39).  
+**Fix:** Hide the old comments once.
+- [ ] Open an issue for this <!-- pulld:action:file-issue:1111111111111111111111111111111111111111111111111111111111111111 -->
+- [ ] Leave out remarks like this in this repository <!-- pulld:action:remember:1111111111111111111111111111111111111111111111111111111111111111 -->
 
 **This change:** Reviews now come from one GitHub App with the Pulld name and logo.  
 Reviewed [`96dd35d`](https://github.com/harlan-zw/pulld/commit/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9): all 27 changed files. Tests not run.
-
-<details><summary>2 optional notes</summary>
-
-- Review comments are matched by display name, not by the App's login. See [`types.ts:172`](https://github.com/harlan-zw/pulld/blob/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9/src/publisher/types.ts#L172).
-  - [ ] Open an issue for this <!-- pulld:action:file-issue:0000000000000000000000000000000000000000000000000000000000000000 -->
-  - [ ] Dismiss <!-- pulld:action:dismiss:0000000000000000000000000000000000000000000000000000000000000000 -->
-- After you switch Apps, old reviews stay on open pull requests. See [`pulld-review.yml:39`](https://github.com/harlan-zw/pulld/blob/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9/.github/workflows/pulld-review.yml#L39).
-  - [ ] Open an issue for this <!-- pulld:action:file-issue:1111111111111111111111111111111111111111111111111111111111111111 -->
-  - [ ] Leave out remarks like this in this repository <!-- pulld:action:remember:1111111111111111111111111111111111111111111111111111111111111111 -->
-
-</details>
 
 <details><summary>Left out 2 small remarks, because of earlier answers</summary>
 

@@ -7,7 +7,7 @@ A pull request can change the workflow that receives the key. The key also signs
 **This change:** Reviews now come from one GitHub App with the Pulld name and logo.  
 Reviewed [`96dd35d`](https://github.com/harlan-zw/pulld/commit/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9): all 27 changed files. Tests not run.
 
-<details><summary>4 optional notes</summary>
+<details><summary>4 smaller problems</summary>
 
 - A signed brand name is printed without a check for secrets. See [`review-format.ts:693`](https://github.com/harlan-zw/pulld/blob/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9/src/review-format.ts#L693).
 - Review comments are matched by display name, not by the App's login. See [`types.ts:172`](https://github.com/harlan-zw/pulld/blob/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9/src/publisher/types.ts#L172).

@@ -27,7 +27,8 @@ function parts(body: string | undefined) {
 describe('the checks after a review', () => {
   it.each([
     ['nothing found', {}],
-    ['optional notes', { notes: [note, note] }],
+    ['smaller problems', { notes: [note, note] }],
+    ['an optional note', { notes: [{ ...note, severity: 'low' as const }] }],
     ['only an older note', { notes: [{ ...note, scope: 'existing' as const }] }],
     ['smaller ones that Claude left out', { leftOutSmaller: true }],
     ['a fixed problem', { earlier: [fixed] }],

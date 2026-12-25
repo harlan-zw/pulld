@@ -18,8 +18,8 @@ const limited = [{ type: 'job.completed', status: 'failed', message: 'Limit.', f
 /** Each state of a finished review: the first line, the label and the conclusion of our check. */
 const states: [string, Scenario, string, string, string][] = [
   ['nothing found', { jobs: [reviewed([])] }, '🟢 No problems found.', 'pulld:ready', 'success'],
-  ['one note', { jobs: [reviewed([note('No test')])] }, '🟢 No problems found. 1 optional note.', 'pulld:ready', 'success'],
-  ['two notes that the reviewer is sure about', { jobs: [reviewed([note('No test', { confidence: 85 }), note('Slow query', { confidence: 85 })])] }, '🟡 Please look at the notes below. No problems found.', 'pulld:needs-review', 'success'],
+  ['one note', { jobs: [reviewed([note('No test')])] }, '🟢 No blocking problems found. 1 smaller problem.', 'pulld:ready', 'success'],
+  ['two notes that the reviewer is sure about', { jobs: [reviewed([note('No test', { confidence: 85 }), note('Slow query', { confidence: 85 })])] }, '🟡 Please look at the smaller problems below. No blocking problems found.', 'pulld:needs-review', 'success'],
   ['a problem that the reviewer could not confirm', { jobs: [reviewed([{ ...blocker, confidence: 70 }])] }, '🟡 Please check 1 possible problem.', 'pulld:needs-review', 'success'],
   ['a problem', { jobs: [reviewed([blocker])] }, '🔴 Fix 1 problem before you merge.', 'pulld:blocked', 'neutral'],
   ['a sensitive path', { policy: 'preset: balanced\nmergeRisk:\n  sensitivePaths: [src/a.ts]\n', jobs: [reviewed([])] }, '🟡 Please read a.ts yourself. No problems found.', 'pulld:needs-review', 'success'],

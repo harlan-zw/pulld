@@ -62,7 +62,7 @@ function limited(items,size,row){var ul=el('ul',''),wrap=el('div','');items.slic
 
 function pullRow(p){
   var a=go('','#/pull/'+p.number,'r-row'),more=el('div','r-more');
-  var open=[p.toFix&&many(p.toFix,'problem')+' to fix.',p.toCheck&&many(p.toCheck,'problem')+' to check.',p.optional&&many(p.optional,'optional note')+'.'].filter(Boolean);
+  var open=[p.toFix&&many(p.toFix,'problem')+' to fix.',p.toCheck&&many(p.toCheck,'problem')+' to check.',p.optional&&many(p.optional,'smaller problem')+'.'].filter(Boolean);
   // Without a finished review, the answer says it already, and nobody knows what is open.
   if(p.covers!=='none')add(more,el('span',p.covers==='newest'?'':'wn',COVERS[p.covers]),' '+(open.join(' ')||(p.tone==='problems'?'':'No open problems.'))+' ');
   add(more,(p.draft?'Draft. ':'')+(p.mergedAt?'Merged '+day(p.mergedAt):'Changed '+day(p.updatedAt))+'.');

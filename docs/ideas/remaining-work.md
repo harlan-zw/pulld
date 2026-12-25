@@ -104,7 +104,7 @@ Rules that stay:
 - With GitHub Actions, "Checks are still running" stays in the comment when the checks end later.
 - The same note can appear twice, once from the review and once from the security check.
 - While something blocks, a remark that you turned off shows again, with the same box below it.
-- "2 optional notes" can have more lines below it, because the fixed notes stand in the same list.
+- "2 more" and "2 optional notes" can have more lines below them, because the fixed notes stand in the same list.
 - A repository without checks gets a yellow line on every change. That can teach people to ignore yellow.
 - "Please check that you want this change." is a question with a red mark.
 - A pull request that you merge seconds after "ready" can get a red review job without words.

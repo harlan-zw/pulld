@@ -1,5 +1,5 @@
 import type { ReviewResult, ReviewResultName, StoredProblem } from '../core/result.ts'
-import { checksHeadline, notReviewedHeadline } from '../core/render.ts'
+import { checksHeadline, MAX_IN_SIGHT, notReviewedHeadline } from '../core/render.ts'
 import { MAX_MARKER_CHARS, readResultMarker } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { linkMergedChanges } from '../outcomes.ts'
@@ -48,7 +48,7 @@ export interface ReportProblem {
   group: ProblemGroup
   title: string
   /** What it means for the merge. Never a score. */
-  kind?: 'Fix before you merge' | 'Not confirmed' | 'Optional'
+  kind?: 'Fix before you merge' | 'Not confirmed' | 'Smaller problem'
   place?: TextLink
   why?: string
   fix?: string
@@ -225,9 +225,9 @@ function describeOlderResult({ result, problems, lostBlockers = 0 }: ReviewResul
   if (result === 'dismiss')
     return 'Please check that you want this change.'
   if (result === 'ready')
-    return checksHeadline({ kind: 'found', notes }, undefined)
+    return checksHeadline({ kind: 'found', notes, smaller: notes > 0 }, undefined)
   if (result === 'review' || result === 'delicate')
-    return `Please read this change yourself. ${notes > 0 ? `${plural(notes, 'optional note')}.` : 'No problems found.'}`
+    return `Please read this change yourself. ${checksHeadline({ kind: 'found', notes, smaller: notes > 0 }, undefined)}`
   if (result === 'waiting' || result === 'deferred')
     return 'Not reviewed.'
   return notReviewedHeadline({ state: result === 'reviewing' ? 'reviewing' : result === 'skipped' ? 'skipped' : 'failed' })
@@ -248,7 +248,7 @@ function groupOf(problem: StoredProblem, dismissed: ReadonlySet<string>): Proble
 }
 
 function kindOf(problem: StoredProblem): NonNullable<ReportProblem['kind']> {
-  return isBlockingFinding(problem) ? 'Fix before you merge' : problem.severity === 'critical' || problem.severity === 'high' ? 'Not confirmed' : 'Optional'
+  return isBlockingFinding(problem) ? 'Fix before you merge' : problem.severity === 'critical' || problem.severity === 'high' ? 'Not confirmed' : 'Smaller problem'
 }
 
 function pullLine(pull: PullRequestFacts, review: FoundReview | undefined, repository: string): PullLine {
@@ -305,7 +305,11 @@ function describeRead(body: string): string[] {
 function describeGaps({ body, finished, isStored }: FoundReview, problems: readonly ReportProblem[]): string[] {
   if (!isStored)
     return ['An older release wrote this comment. It does not say which problems were fixed.']
-  const smallNotes = Number(/<summary>(\d+) optional notes?<\/summary>/.exec(body)?.[1] ?? 0) - problems.filter(({ group, kind }) => group === 'open' && kind !== 'Fix before you merge').length
+  const stored = problems.filter(({ group, kind }) => group === 'open' && kind !== 'Fix before you merge').length
+  // The green first line counts all of them. A list with "more" leaves out the ones that stand above it.
+  const [, all] = /(\d+) (?:smaller problems?\.\*\*|(?:optional notes?|smaller problems?)<\/summary>)/.exec(body) ?? []
+  const [, more] = /<summary>(\d+) more<\/summary>/.exec(body) ?? []
+  const smallNotes = Number(all ?? (more ? Number(more) + Math.min(MAX_IN_SIGHT, stored) : 0)) - stored
   return [
     ...(finished?.omitted ? [`${plural(finished.omitted, 'more problem')} did not fit in the comment.`] : []),
     ...(finished?.lostBlockers ? [describeLostBlockers(finished.lostBlockers)] : []),
@@ -448,8 +452,8 @@ export function buildRepositoryReport(facts: RepositoryFacts, trust: ReportTrust
     return [{
       ...pullLine(pull, review, repository),
       toFix: count((group, kind) => group === 'open' && kind === 'Fix before you merge') + (review.isStored ? 0 : lost),
-      toCheck: count((group, kind) => (group === 'open' && kind === 'Not confirmed') || (group === 'not checked' && kind !== 'Optional')) + (review.isStored ? lost : 0),
-      optional: count((group, kind) => group === 'open' && kind === 'Optional'),
+      toCheck: count((group, kind) => (group === 'open' && kind === 'Not confirmed') || (group === 'not checked' && kind !== 'Smaller problem')) + (review.isStored ? lost : 0),
+      optional: count((group, kind) => group === 'open' && kind === 'Smaller problem'),
     }]
   })
   const otherApps = new Map<string, number>()

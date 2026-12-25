@@ -1,8 +1,8 @@
 import type { FollowedProblem } from './follow.ts'
 import type { ReportedFinding, ReviewReport } from './render.ts'
-import { describeLostBlockers, describeSkippedSecurityCheck, MIXED_UP_LINE, plural } from '../review-format.ts'
+import { describeLostBlockers, describeSkippedSecurityCheck, MIXED_UP_LINE } from '../review-format.ts'
 import { plainText } from '../terminal-text.ts'
-import { describeCoverage, describeEarlier, describeFailedCheck, describeLostAnswer, describeMissing, describeOptionalChecks, FOLLOW_FAILED, noteText, reviewColor, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
+import { countNotes, describeCoverage, describeEarlier, describeFailedCheck, describeLostAnswer, describeMissing, describeOptionalChecks, FOLLOW_FAILED, noteText, reviewColor, reviewHeadline, reviewOutcome, stillThere, whyPossible } from './render.ts'
 
 export interface TerminalReview {
   report: ReviewReport
@@ -126,7 +126,7 @@ export function renderTerminalReview({ report, target, noTest, updateHint, ownRe
     describeOptionalChecks(report.checks) && wrap(describeOptionalChecks(report.checks)),
     report.moved && wrap(sentence(report.moved)),
     earlier.length > 0 && earlier.map(problem => wrap(`${{ 'open': 'Still open', 'fixed': 'Fixed', 'not raised': 'Not raised again', 'not checked': 'Not checked on this commit' }[problem.state]}: ${sentence(problem.summary)}${problem.state === 'fixed' && problem.path && problem.proofLine ? ` See ${place({ ...problem, line: problem.proofLine })}.` : ''}`, '  ', '')).join('\n'),
-    optional.length > 0 && [`${plural(optional.length, 'optional note')}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${noteText(finding)}`, '    ', '  '))].join('\n'),
+    optional.length > 0 && [`${countNotes(report, optional)}:`, ...optional.map(finding => wrap(`${place(finding) ? `${place(finding)} ` : ''}${noteText(finding)}`, '    ', '  '))].join('\n'),
     [
       noTest && 'You changed code but no test file.',
       wrap(describeCoverage(report, what)),

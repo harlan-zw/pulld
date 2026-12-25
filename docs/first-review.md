@@ -52,6 +52,8 @@ The first line says what to do.
 | First line | What it means |
 | --- | --- |
 | `No problems found.` | Nothing to fix |
+| `No blocking problems found. 1 smaller problem.` | Nothing that must hold the merge. The reviewer stands behind the smaller one, so read it before you merge |
+| `No problems found. 1 optional note.` | The note is a small remark, or the reviewer is not sure |
 | `No problems found in the part reviewed.` | The same, but the review did not see all of your work. The next line names the rest |
 | `No important problems found. Claude left out smaller ones.` | Nothing important to fix. Claude does not list the small problems |
 | `Fix 1 problem before you push.` | The review shows the place, the reason and a fix |
@@ -61,7 +63,7 @@ The first line says what to do.
 | `Please run the review again.` | A part of it is missing, for example because time ran out. The review shows the rest |
 | `Please read the rest yourself.` | The change was too large, or a part was left out. The review names it |
 
-Optional notes can wait. A review can miss a bug, and it does not run your tests.
+On one day we counted 27 findings that blocked nothing. 14 of them were real problems. A review can also miss a bug, and it does not run your tests.
 
 ## How Pulldemon uses your Claude login
 

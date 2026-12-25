@@ -67,7 +67,7 @@ describe.each(ROUTES)('a box under a remark (%s)', (route) => {
     expect(job!.prompt).not.toContain('"memory"')
     expect(comment).toContain('<summary>Left out 1 small remark, because of earlier answers</summary>')
     expect(folded(comment)).toEqual([`- ${TITLE}. [Why](${note.html_url})`])
-    expect(comment).toContain('<summary>1 optional note</summary>\n\n- A loop reads one item too many.')
+    expect(comment).toContain('A loop reads one item too many.')
   })
 
   it('stays away on its own pull request too', async () => {
@@ -104,7 +104,7 @@ describe.each(ROUTES)('a box under a remark (%s)', (route) => {
     const { job, comment } = await next(names)
     expect(remembered(job)).toEqual([])
     expect(folded(comment)).toEqual([])
-    expect(comment).toContain(`- ${TITLE}.`)
+    expect(comment).toContain(`${TITLE}.`)
   })
 
   it('still reviews when GitHub does not show the memories', async () => {
@@ -112,7 +112,7 @@ describe.each(ROUTES)('a box under a remark (%s)', (route) => {
     await github.tick('The getter has no')
     github.state.refusesMemories = true
     const { comment } = await next(names)
-    expect(comment).toContain(`- ${TITLE}.`)
+    expect(comment).toContain(`${TITLE}.`)
     expect(firstLine(comment)).not.toMatch(/^⚪/u)
   })
 
