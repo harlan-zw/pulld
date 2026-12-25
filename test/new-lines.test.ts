@@ -254,7 +254,7 @@ describe('a push of data that the settings ignore', () => {
 
 describe('a small review never makes a result cleaner', () => {
   it.each([
-    ['is silent about it', undefined, 'pulld:needs-review'],
+    ['is silent about it', undefined, 'pulld:blocked'],
     ['cannot tell', 'cannot tell', 'pulld:blocked'],
     ['still sees it', 'still there', 'pulld:blocked'],
   ] as const)('keeps a problem open when the reviewer %s', async (_, answer, label) => {
@@ -269,6 +269,24 @@ describe('a small review never makes a result cleaner', () => {
     expect(seen.check).not.toBe('success')
     pr.commit({ 'src/b.ts': lines('b', 42) })
     expect((await pr.review()).sent?.context.priorFindings).toMatchObject([{ fingerprint: id }])
+  })
+
+  it.each([undefined, 'cannot tell'] as const)('keeps a smaller problem open, and auto-merge off, when the answer is %s', async (answer) => {
+    // Without a test, the risk alone holds auto-merge.
+    const pr = pullRequest({ 'test/a.test.ts': lines('test', 3) }, 'preset: balanced\n')
+    const smaller = { ...finding('Slow query'), severity: 'medium' as const, line: 20 }
+    const first = await pr.review(reviewed([smaller], { autoMerge: true }), { wantsAutoMerge: true })
+    expect(first.autoMerge).toBe(false)
+    const { id } = readReviewResult(first.comment)!.problems[0]!
+    pr.commit({ 'src/b.ts': lines('b', 41) })
+    const second = await pr.review(reviewed([], { autoMerge: true, ...(answer ? { priorChecks: [{ id, answer }] } : {}) }), { wantsAutoMerge: true })
+    expect(second.sent).toHaveProperty('newLines')
+    expect(readReviewResult(second.comment)?.problems).toMatchObject([{ id, state: 'open' }])
+    expect(second.autoMerge).toBe(false)
+    pr.commit({ 'src/b.ts': lines('b', 42) })
+    const third = await pr.review(reviewed([], { autoMerge: true, priorChecks: [{ id, answer: 'gone' }] }), { wantsAutoMerge: true })
+    expect(third.sent).toHaveProperty('newLines')
+    expect(third.autoMerge).toBe(true)
   })
 
   it.each<[string, FourAxisClassification, string]>([
