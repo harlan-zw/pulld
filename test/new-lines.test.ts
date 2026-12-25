@@ -41,7 +41,7 @@ function pullRequest(own: Changes = {}, settings = ENFORCE) {
       ...scenario,
     } as Scenario)
     last = { comment: seen.comment, commit: headSha, blocks: seen.labels.includes('pulld:blocked'), labels: seen.labels }
-    return { ...seen, sent: seen.sent[0], headSha, short: headSha.slice(0, 7) }
+    return { ...seen, sent: seen.sent[0], sentToSecurity: seen.sent[1], headSha, short: headSha.slice(0, 7) }
   }
   /** Commits on `main` and merges it. */
   const mergeMain = (changes: Changes, byHand?: Changes) => {
@@ -532,6 +532,19 @@ describe('the security check of a small review', () => {
     expect(second.sent).toHaveProperty('newLines')
     pr.commit(login)
     expect((await pr.review(reviewed([]), { author })).started).toBe(2)
+  })
+
+  it('gets the whole change, and hears nothing about the new lines', async () => {
+    const pr = pullRequest({}, SETTINGS)
+    await pr.review(reviewed([]), { author })
+    pr.mergeMain({ 'src/shared.ts': lines('shared', 41) })
+    pr.commit(login)
+    const { sent, sentToSecurity } = await pr.review(reviewed([]), { author })
+    const about = { incrementalDiffFile: '.pulld-incremental.patch', incrementalReview: {}, lastReview: {}, fromBase: { files: ['src/shared.ts'] } }
+    expect(sent).toMatchObject({ newLines: expect.any(String), context: about })
+    expect(read(sentToSecurity?.patch)).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(Object.keys(sentToSecurity!.context)).toEqual(expect.arrayContaining(['diffFile', 'securityPass']))
+    expect(Object.keys(sentToSecurity!.context).filter(key => key in about)).toEqual([])
   })
 
   it('runs for each new line of somebody from outside', async () => {
