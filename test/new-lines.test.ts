@@ -72,6 +72,16 @@ describe('a review after a small push', () => {
     expect(second).toMatchObject({ check: 'success', jobFails: false, labels: ['pulld:ready'] })
   })
 
+  it('says so in a large change too, which is never Ready', async () => {
+    const pr = pullRequest({ 'src/one.ts': lines('one', 5_000) })
+    const first = await pr.review()
+    pr.commit({ 'src/a.ts': lines('a', 41) })
+    const second = await pr.review()
+    expect(read(second.sent?.newLines)).toEqual(['src/a.ts'])
+    expect(second.comment).toMatch(new RegExp(`Reviewed the new lines from \\[\`${first.short}\`\\]\\S+ to \\[\`${second.short}\`\\]\\S+\\. The rest was reviewed at \\[\`${first.short}\`\\]\\S+\\. We could not confirm that all of it was read\\.`))
+    expect(second.labels).toEqual(['pulld:needs-review'])
+  })
+
   it('compares with the last commit that somebody reviewed', async () => {
     const pr = pullRequest()
     const first = await pr.review()
