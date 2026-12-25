@@ -5448,6 +5448,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
               patch: capturedDiff,
             }
           : undefined
+        // This check reads the whole change again, so it gets no word about the new lines and no file with them.
+        const notForSecurityPass = new Set(['closedRemarks', 'closedFindings', 'remembered', 'alreadyMerged', ...(newLines ? Object.keys(newLinesContext(newLines.last, newLines.change)) : [])])
         const securityRes = await runActionWithContext({
           relayUrl: options.relayUrl,
           ...(effectivePool ? { pool: effectivePool } : {}),
@@ -5464,7 +5466,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
-          ...(effectiveContextJson ? { contextJson: Object.fromEntries(Object.entries(effectiveContextJson).filter(([key]) => !['closedRemarks', 'closedFindings', 'remembered', 'alreadyMerged'].includes(key))) } : {}),
+          ...(effectiveContextJson ? { contextJson: Object.fromEntries(Object.entries(effectiveContextJson).filter(([key]) => !notForSecurityPass.has(key))) } : {}),
           metadata: {
             reviewRunId: jobId,
             ...(hasExplicitMetadataPrDiff ? { prDiff: baseMetadata!.prDiff! } : {}),
