@@ -2,14 +2,9 @@
 import { repositoryUrl } from '~/site'
 
 // Copied from the public comment. Change nothing here except to replace the whole comment.
-const comment = `${repositoryUrl}/pull/175#issuecomment-7739538920`
-const commit = `${repositoryUrl}/blob/96dd35df3fecc37aba412dc9cda4d8b4307b0fc9`
-const followUps = [
-  { score: 'medium · 99%', title: 'Scrub credentials from signed review branding', file: 'review-format.ts:693', href: `${commit}/src/review-format.ts#L693` },
-  { score: 'medium · 98%', title: 'Use the authenticated App login to match review comments', file: 'types.ts:172', href: `${commit}/src/publisher/types.ts#L172` },
-  { score: 'medium · 96%', title: 'Migrate existing review summaries when switching Apps', file: 'pulld-review.yml:39', href: `${commit}/.github/workflows/pulld-review.yml#L39` },
-  { score: 'medium · 95%', title: 'Route mentions using the dedicated review App settings', file: 'pulld-review.yml:37', href: `${commit}/.github/workflows/pulld-review.yml#L37` },
-]
+const comment = `${repositoryUrl}/pull/401#issuecomment-8053066399`
+const commit = 'd11cf6fe884cf52f1860a0206335607d590b2846'
+const source = `${repositoryUrl}/blob/${commit}/src`
 </script>
 
 <template>
@@ -20,7 +15,7 @@ const followUps = [
           This is what your team sees.
         </h2>
         <p class="text-lg text-ink-muted">
-          Pulldemon left this comment on one of our own pull requests. We fixed the problem before we merged.
+          This is a real comment on a small test shop. We put two bugs in the change on purpose, and Pulldemon found both.
         </p>
         <a :href="comment" class="inline-flex min-h-11 items-center gap-1.5 font-bold underline underline-offset-4 hover:text-vermilion-aa">
           Read it on GitHub
@@ -28,33 +23,31 @@ const followUps = [
         </a>
       </div>
 
-      <figure class="flex items-start gap-3" aria-label="A real Pulldemon comment on pull request 175">
-        <PulldemonMark variant="color" :size="40" class="mt-1 max-sm:hidden" />
+      <figure class="flex items-start gap-3" aria-label="A real Pulldemon comment on pull request 401">
+        <span class="mt-1 grid size-10 shrink-0 place-items-center rounded-md bg-black max-sm:hidden">
+          <UIcon name="i-simple-icons-github" class="size-8 text-white" aria-hidden="true" />
+        </span>
         <div class="github-comment min-w-0 grow">
           <div class="flex items-center gap-2 border-b border-[#d1d9e0] bg-[#f6f8fa] px-4 py-2.5 text-sm text-[#59636e]">
-            <strong class="whitespace-nowrap text-[#1f2328]">pulld-review</strong>
+            <strong class="whitespace-nowrap text-[#1f2328]">github-actions</strong>
             <span class="whitespace-nowrap rounded-full border border-[#d1d9e0] px-1.5 text-xs leading-5">Bot</span>
-            <span class="truncate">commented on 15 December</span>
+            <span class="truncate">commented on 25 Dec</span>
           </div>
           <div class="space-y-4 px-4 py-4 text-[15px] leading-relaxed">
-            <p>🟠 <strong>Blocked</strong> · 1 issue to fix before merge · V60</p>
-            <ol class="list-decimal pl-7">
+            <p>🔴 <strong>Fix 2 problems before you merge.</strong></p>
+            <ol class="list-decimal space-y-4 pl-7">
               <li>
-                <strong>Keep the App signing key out of PR-controlled workflows</strong> <code>high · 96%</code><br>
-                <a :href="`${commit}/.github/workflows/pulld-review.yml#L39`"><code>pulld-review.yml:39</code></a>
-                · Fix: Store the signing key only in the trusted publisher and give PR workflows short-lived, repository-scoped credentials.
+                <strong>SQL injection in order search.</strong><br>
+                <code>email</code> comes from the shop search form and goes into the SQL string by template interpolation. An input like <code>' OR '1'='1</code> returns every order, and other crafted inputs can run any SQL. See <a :href="`${source}/orders.ts#L5`"><code>orders.ts:5</code></a>.<br>
+                <strong>Fix:</strong> Use a parameterized query: <code>database.query('SELECT id, total FROM orders WHERE email = $1', [email])</code>.
+              </li>
+              <li>
+                <strong>Coupon percent never divided by 100, so totals go negative.</strong><br>
+                The docstring says <code>percentOff</code> is 1 to 100, but the code computes <code>total - total * percentOff</code>. A 10% coupon on 1000 cents returns -9000, and 100% returns -99000. The result is also not rounded to whole cents. See <a :href="`${source}/coupon.ts#L9`"><code>coupon.ts:9</code></a>.<br>
+                <strong>Fix:</strong> Divide by 100 and round, for example <code>Math.round(total * (100 - coupon.percentOff) / 100)</code>.
               </li>
             </ol>
-            <details>
-              <summary class="min-h-11 cursor-pointer content-center">
-                <strong>4 follow-ups</strong> · none block merge
-              </summary>
-              <ul class="mt-1 list-disc space-y-2 pl-7">
-                <li v-for="item in followUps" :key="item.title">
-                  <code>{{ item.score }}</code> {{ item.title }} · <a :href="item.href"><code>{{ item.file }}</code></a>
-                </li>
-              </ul>
-            </details>
+            <p>Reviewed <a :href="`${repositoryUrl}/commit/${commit}`"><code>d11cf6f</code></a>: both changed files. Checks passed.</p>
           </div>
         </div>
       </figure>
