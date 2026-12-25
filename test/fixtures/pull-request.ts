@@ -146,6 +146,8 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       : '',
     check: undefined as string | undefined,
     checkText: '',
+    /** The hidden mark of our check. */
+    checkMark: undefined as string | undefined,
     labels: new Set([...(earlier?.blocks ? ['pulld:blocked'] : label ? [label] : []), ...(wantsAutoMerge ? ['pulld:auto-merge'] : [])]),
     autoMerge: autoMergeBy !== undefined,
     newComments: 0,
@@ -289,6 +291,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         seen.labels.delete(decodeURIComponent(path.split('/').at(-1)!))
       if (path.startsWith('/check-runs')) {
         seen.check = body.conclusion ?? seen.check
+        seen.checkMark = body.external_id
         seen.checkText = [body.output?.title, body.output?.summary, body.output?.text].filter(Boolean).join('\n')
         return Response.json({ id: 5 }, { status: 201 })
       }
