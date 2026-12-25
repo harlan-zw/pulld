@@ -52,3 +52,8 @@ export function countByState(orders: readonly Order[]): Record<OrderState, numbe
     count[state]++
   return count
 }
+
+/** The orders that wait for a payment. */
+export function openOrders(orders: readonly Order[]): Order[] {
+  return orders.filter(({ state }) => state === 'open')
+}
