@@ -27,8 +27,17 @@ const STOPPED: Record<Stop['why'], Pick<WorkingStatus, 'result' | 'state'> & { r
 /** Why a machine put a review off, as it names the reason itself. */
 const PUT_OFF: Record<string, 'paused' | 'spent'> = { paused: 'paused', daily_budget: 'spent' }
 
+function waitForLimit(text: string): Extract<Stop, { why: 'waits for limit' }> {
+  return { why: 'waits for limit', retryAt: /\d{4}-\S+Z/.exec(text)?.[0] }
+}
+
 export function readPutOff({ reason, summary }: { reason: string, summary: string }): Stop {
-  return reason === 'plan_limit' ? { why: 'waits for limit', retryAt: /\d{4}-\S+Z/.exec(summary)?.[0] } : { why: PUT_OFF[reason] ?? 'put off' }
+  return reason === 'plan_limit' ? waitForLimit(summary) : { why: PUT_OFF[reason] ?? 'put off' }
+}
+
+/** Why no machine takes a review, when all of them are paused. A machine names its plan limit. The pause of a person has no reason. */
+export function readPause(reason: string | undefined): { why: 'paused' } | Extract<Stop, { why: 'waits for limit' }> {
+  return reason && /\blimit\b/i.test(reason) ? waitForLimit(reason) : { why: 'paused' }
 }
 
 /** Why there is no review, as the outputs of the Action name it. */

@@ -68,7 +68,7 @@ import {
   routeCheckRunEvent,
   ZERO_TOUCH_EVENTS,
 } from './action/router.ts'
-import { describeGap, describePartialCheck, describeReviewedCheck, describeStop, describeStoppedCheck, describeWarning, readPutOff, reportEnding, retryReason, stopReason } from './action/show-ending.ts'
+import { describeGap, describePartialCheck, describeReviewedCheck, describeStop, describeStoppedCheck, describeWarning, readPause, readPutOff, reportEnding, retryReason, stopReason } from './action/show-ending.ts'
 import {
   buildPatchPullRequestFiles,
   buildPullRequestDiffContext,
@@ -4042,19 +4042,22 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)
     return ok(result)
   }
-  const endWaiting = async (why: 'offline' | 'busy', more: Partial<ActionRunResult> = {}, waitSec?: number) => {
-    const isBusy = why === 'busy'
-    const retry = isBusy
-      ? 'Re-run the workflow on the latest commit when a slot opens.'
-      : 'Re-run the workflow on the latest commit when the daemon reconnects.'
+  const endWaiting = async (stop: { why: 'offline' | 'busy' } | ReturnType<typeof readPause>, more: Partial<ActionRunResult> = {}, waitSec?: number) => {
+    const { lead, when } = {
+      'offline': { lead: '', when: 'the daemon reconnects' },
+      'busy': { lead: 'Daemon busy. ', when: 'a slot opens' },
+      'paused': { lead: 'Reviews are paused. ', when: 'you resume them' },
+      'waits for limit': { lead: 'The plan limit is reached. ', when: 'the limit resets' },
+    }[stop.why]
+    const retry = `Re-run the workflow on the latest commit when ${when}.`
     const detail = waitSec === undefined
       ? 'No daemon is currently connected to the relay.'
       : `No daemon claimed the job within ${waitSec}s.`
-    return endWithoutAnswer({ why }, `${isBusy ? 'Daemon busy. ' : ''}${detail} ${retry}`, more)
+    return endWithoutAnswer(stop, `${lead}${detail} ${retry}`, more)
   }
 
   if (registerRes.value.status === 503)
-    return endWaiting('offline')
+    return endWaiting({ why: 'offline' })
 
   const registerJson = await registerRes.value.json().catch(() => null)
   const relayJob = isPlainObject(registerJson) && isPlainObject(registerJson.job) ? registerJson.job : registerJson
@@ -4097,6 +4100,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ? relayJob.incompatibleWorkers
       : 0
   const daemonOnlineAtQueue = relayConnectedWorkers !== undefined && relayConnectedWorkers > 0
+  // An older relay sends no count, so the job then ends as busy.
+  const relayPausedWorkers = isPlainObject(registerJson) && typeof registerJson.pausedWorkers === 'number' ? registerJson.pausedWorkers : 0
+  const pause = daemonOnlineAtQueue && relayPausedWorkers >= relayConnectedWorkers
+    ? readPause(isPlainObject(registerJson) && typeof registerJson.pauseReason === 'string' ? registerJson.pauseReason : undefined)
+    : undefined
   const offlineWaitSec = options.waitForDaemonSec ?? 30
   const effectiveClaimWaitSec = daemonOnlineAtQueue
     ? (options.queueWaitSec ?? Math.min(options.timeoutSec ?? 900, Math.max(offlineWaitSec, 300)))
@@ -4142,7 +4150,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       : jobId
   log(
     daemonOnlineAtQueue
-      ? `[pulld] system: Dispatched job ${effectiveJobId} (${trigger}, ${trustTier}; ${relayConnectedWorkers} daemon(s) online, waiting up to ${effectiveClaimWaitSec}s for a slot); streaming events...`
+      ? `[pulld] system: Dispatched job ${effectiveJobId} (${trigger}, ${trustTier}; ${relayConnectedWorkers} daemon(s) online${pause ? ', all paused' : ''}, waiting up to ${effectiveClaimWaitSec}s for ${pause ? 'one to resume' : 'a slot'}); streaming events...`
       : `[pulld] system: Dispatched job ${effectiveJobId} (${trigger}, ${trustTier}); streaming events...`,
   )
 
@@ -4997,7 +5005,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       // Serialize with incoming claims, including claims that race the GitHub read.
       eventQueue = eventQueue.then(() => verifyQueuedReview()).then(() => {
         if (!finished)
-          log(`[pulld] system: Daemon busy. Keeping the same review queued for up to ${retryWaitSec}s more.`)
+          log(`[pulld] system: ${pause ? 'Reviews are paused' : 'Daemon busy'}. Keeping the same review queued for up to ${retryWaitSec}s more.`)
       })
     }, waitForDaemonMs)
 
@@ -5189,7 +5197,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       return endWithoutAnswer({ why: 'failed', remedy }, incompatibleMessage, { jobId: effectiveJobId, verifyRounds })
     }
 
-    return endWaiting(daemonOnlineAtQueue ? 'busy' : 'offline', { jobId: effectiveJobId, verifyRounds }, effectiveClaimWaitSec + (retriedClaim ? retryWaitSec : 0))
+    return endWaiting(pause ?? { why: daemonOnlineAtQueue ? 'busy' : 'offline' }, { jobId: effectiveJobId, verifyRounds }, effectiveClaimWaitSec + (retriedClaim ? retryWaitSec : 0))
   }
 
   if (retriedClaim)

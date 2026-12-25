@@ -17,6 +17,7 @@ A successful job can skip review. Use the outputs from the [composite action](..
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
 If all matching daemons pause that lane, jobs wait until a lane resumes or the wait expires.
+If the wait expires, the comment says that a person paused the reviews, or that the plan reached its limit.
 If no daemon can run a required security pass, the check fails and reports `incomplete`.
 Check `review-retryable` before requesting a new review on the latest commit.
 

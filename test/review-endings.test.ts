@@ -49,6 +49,7 @@ const runs: [string, Scenario][] = [
   ['wrote a remark, GitHub takes no comment', { jobs: [reviewed([slow])], refusesReview: true }],
   ['the security check stopped', { policy: TWO_PASSES, jobs: [reviewed([slow]), stops({ status: 'failed', message: 'The agent stopped.' })] }],
   ['the security check found no free machine', { policy: TWO_PASSES, jobs: [reviewed([slow]), 'busy'] }],
+  ['the security check found every machine paused', { policy: TWO_PASSES, jobs: [reviewed([slow]), 'paused'] }],
   ['the security check met a plan limit', { policy: TWO_PASSES, jobs: [reviewed([slow]), limit(true)] }],
   ['the security check wrote text, and no list', { policy: TWO_PASSES, jobs: [reviewed([slow]), wroteText('The token is in the log.')] }],
   ['the security check is about another change', { policy: TWO_PASSES, jobs: [reviewed([slow]), [{ type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 8, event: 'COMMENT', body: '', comments: [], findings: [] } }, ...stops({ status: 'succeeded' })]] }],
@@ -59,6 +60,8 @@ const runs: [string, Scenario][] = [
   ['the settings ask for that view, and GitHub lists no files', { policy: ENFORCE, unlistedFiles: true, jobs: [[{ ...answer, proposal: { ...(answer as { proposal: PostReview }).proposal, classification } } as JobEventPayload, ...stops({ status: 'succeeded' })]] }],
 
   ['no machine is free', { jobs: ['busy'] }],
+  ['a person paused every machine', { jobs: ['paused'] }],
+  ['every machine waits for its plan', { jobs: ['plan used up'] }],
   ['no machine is online', { jobs: ['offline'] }],
   ['the service knows no machine', { jobs: [[]], service: () => new Response('{}', { status: 503 }) }],
   ['no machine may take this one', { jobs: ['no fit'] }],
@@ -163,6 +166,18 @@ describe('a review that finished', () => {
     // The reviewer must not give orders to GitHub Actions through the log.
     const words = await reviewPullRequest({ checks: passed, jobs: [wroteText('Words.\n::add-mask::a')], refusesReview: true })
     expect(words.logged.join('\n')).toContain('Words.\n: :add-mask::a')
+  })
+})
+
+describe('when every machine is paused', () => {
+  it('tells a person to turn reviews on only when a person turned them off', async () => {
+    const { comment: paused } = await reviewPullRequest({ checks: passed, jobs: ['paused'] })
+    expect(paused).toContain('Reviews are paused here.')
+    expect(paused).toContain('turn reviews on.')
+    const { comment: waits } = await reviewPullRequest({ checks: passed, jobs: ['plan used up'] })
+    expect(waits).toContain('The plan that runs reviews here reached its limit.')
+    expect(waits).toContain('The limit resets on 28 December at 13:00 UTC.')
+    expect(waits).not.toContain('turn reviews on')
   })
 })
 

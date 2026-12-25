@@ -1,6 +1,6 @@
 import type { ExecutionLane } from '../src/protocol.ts'
 import { expect, it } from 'vitest'
-import { createLanePauses, describePause } from '../src/lane-pauses.ts'
+import { createLanePauses, describePause, LIMIT_PAUSE_REASON } from '../src/lane-pauses.ts'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -89,6 +89,16 @@ it('does not turn a pause in the profile into a pause of a person', () => {
   later.now = START + 2 * HOUR
   next.endLimit()
   expect(next.list()).toEqual([])
+})
+
+it('says when a limit ends, but only when a provider said so', () => {
+  const { pauses } = lanes()
+  pauses.pauseForLimit([START + HOUR])
+  const { until } = pauses.read('review') as { until: number }
+  expect(pauses.reason()).toBe(`${LIMIT_PAUSE_REASON} The plan limit resets at ${new Date(until).toISOString()}.`)
+  const unknown = lanes().pauses
+  unknown.pauseForLimit([undefined])
+  expect(unknown.reason()).toBe(LIMIT_PAUSE_REASON)
 })
 
 it('lets a person start a lane before the reset', () => {
