@@ -17,7 +17,12 @@ export interface ReviewDiff {
   files: string[]
   /** Files that the base commit marks as generated. */
   generatedFiles: string[]
+  /** `diff` leaves these files out, because they only came with a merge of this branch. */
+  alreadyMerged?: MergedFiles<readonly string[]>
 }
+
+/** Files that a pull request changes only because it merged the default branch. */
+export interface MergedFiles<Files> { branch: string, files: Files }
 
 // A bundle costs a lot to read and says little. CI must check that it matches the source.
 const BUILT_FILES = new Set(['dist/action.mjs'])
@@ -193,19 +198,34 @@ export function checkPatchReads(diff: string, reads: readonly string[] = []): { 
   return { isWhole: got.size === lines.length, unreadFiles }
 }
 
+/** A release that only brings the default branch to another one has nothing else, so there the reviewer reads all of it. */
+function leaveOutMergedFiles(diff: string, merged: MergedFiles<ReadonlySet<string>> | undefined, isMarked: (path: string) => boolean): Pick<ReviewDiff, 'diff' | 'alreadyMerged'> {
+  if (!merged?.files.size)
+    return { diff }
+  const isMerged = ({ path, oldPath }: DiffFile): boolean => path !== undefined && merged.files.has(path) && merged.files.has(oldPath ?? path)
+  const files = splitDiffFiles(diff)
+  const own = files.filter(file => !isMerged(file))
+  return own.length < files.length && own.some(({ path }) => path === undefined || !(isMarked(path) || isGeneratedPath(path)))
+    ? { diff: own.map(file => file.section).join(''), alreadyMerged: { branch: merged.branch, files: files.filter(isMerged).map(file => file.path!) } }
+    : { diff }
+}
+
 /** Turns the full diff of a pull request into what the reviewer reads, and accounts for every file in it. */
-export function readReviewDiff(fullDiff: string, maxChars: number, options: { ignorePaths?: readonly string[] | undefined, generatedFiles?: string[] } = {}): ReviewDiff {
+export function readReviewDiff(fullDiff: string, maxChars: number, options: { ignorePaths?: readonly string[] | undefined, generatedFiles?: string[], merged?: MergedFiles<ReadonlySet<string>> | undefined } = {}): ReviewDiff {
   const generatedFiles = options.generatedFiles ?? []
-  const { diff, skippedFiles } = leaveOutBuiltFiles(fullDiff)
+  const isMarked = readOwnerMarks({ generatedFiles, ignorePaths: options.ignorePaths })
+  const { diff: readable, skippedFiles } = leaveOutBuiltFiles(fullDiff)
+  const { diff, ...left } = leaveOutMergedFiles(readable, options.merged, isMarked)
   const files = splitDiffFiles(fullDiff).flatMap(file => [
     ...(file.path === undefined ? [] : [file.path]),
     ...(file.oldPath === undefined ? [] : [file.oldPath]),
   ])
-  const fitted = fitReviewDiff(diff, maxChars, readOwnerMarks({ generatedFiles, ignorePaths: options.ignorePaths }))
+  const fitted = fitReviewDiff(diff, maxChars, isMarked)
   return {
     ...fitted,
     skippedFiles: [...skippedFiles, ...fitted.skippedFiles],
     files: [...new Set(files)],
     generatedFiles,
+    ...left,
   }
 }
