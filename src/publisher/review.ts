@@ -3,7 +3,7 @@ import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { OwnThread } from './earlier.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
-import { asksPerson } from '../core/render.ts'
+import { asksPerson, hasSmallerProblem } from '../core/render.ts'
 import { readProblemMarker, rememberChecks } from '../core/result.ts'
 import { isUncheckedBlocker, settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
@@ -361,6 +361,7 @@ export async function publishPostReview(
     title,
     ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : openBlockers > 0 ? { verdict: 'blocked' as const, blockingCount: openBlockers } : {}),
     ...(uncheckedBlocker ? { uncheckedBlocker: true as const } : {}),
+    ...(hasSmallerProblem(settled.open) ? { hasSmallerProblem: true as const } : {}),
     ...(overviewUrl ? { url: overviewUrl } : {}),
     updated: overviewUpdated,
   }

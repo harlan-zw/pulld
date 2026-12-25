@@ -64,6 +64,8 @@ export type ReviewerFacts
     leavesBlocker?: boolean | undefined
     /** A person closed a problem, or nothing proves that all of a large change was read. Then nobody may merge it alone. */
     needsPerson?: boolean | undefined
+    /** A smaller problem is open. The review is ready, but a person should see it before the change merges. */
+    hasSmallerProblem?: boolean | undefined
   }
   | { reviewer: 'gave no answer', stop: Stop }
   | { reviewer: 'was not asked', because: 'the author asked' | 'only docs' }
@@ -92,7 +94,7 @@ interface Unfinished { check: 'grey' | 'red', job: 'green' | 'red', label?: Labe
  */
 export type ReviewEnding
   /** Without a label, the comment and the checks on the commit decide it. */
-  = | { is: 'reviewed', check: 'green' | 'grey' | 'red', job: 'green' | 'red', label?: Label, hold?: 'auto_merge', mayMerge: boolean }
+  = | { is: 'reviewed', check: 'green' | 'grey' | 'red', job: 'green' | 'red', label?: Label, hold?: 'auto_merge', mayMerge: boolean, /** Green, and still not alone. */ waitsForPerson?: true }
     | Unfinished & { is: 'partly reviewed', missing: readonly [Missing, ...Missing[]], label: Label, mayMerge: false }
     | Unfinished & { is: 'not reviewed', stop: Stop, mayMerge: false }
     /** Somebody decided that this change needs no review. */
@@ -160,6 +162,7 @@ function endAnswered({ missing: [first, ...rest], verdict, ...review }: Extract<
     job: isRed ? 'red' : 'green',
     ...(isUnsafe ? { label, hold: 'auto_merge' } : {}),
     mayMerge: verdict === 'ready' && !isRed && !review.leavesBlocker,
+    ...(review.hasSmallerProblem ? { waitsForPerson: true } : {}),
   }
 }
 
@@ -179,6 +182,11 @@ function endStopped(stop: Stop, pull: PullRequestFacts): ReviewEnding {
     ...(hold === 'partial_review' ? { label: 'pulld:needs-review' } : {}),
     mayMerge: false,
   }
+}
+
+/** Our own auto-merge may start, or stay on. */
+export function allowsAutoMerge(ending: ReviewEnding): boolean {
+  return ending.mayMerge && !(ending.is === 'reviewed' && ending.waitsForPerson)
 }
 
 /** The only place that decides how a review ends. */

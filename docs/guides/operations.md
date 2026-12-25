@@ -83,7 +83,7 @@ To start the review again, use **Re-run failed jobs** in GitHub.
 While an earlier review holds a problem that nobody fixed or closed, every ending in this table is red and keeps the label `pulld:blocked`.
 Only a complete review or a person can clear it.
 
-Pulldemon also turns off the auto-merge that it turned on itself, unless the newest commit has a complete review that is ready.
+Pulldemon also turns off the auto-merge that it turned on itself, unless the newest commit has a complete review that is ready and names no smaller problem.
 It leaves auto-merge alone when a person turned it on.
 
 ### When the plan limit is reached

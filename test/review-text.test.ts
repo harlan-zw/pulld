@@ -76,6 +76,16 @@ describe('the review comment', () => {
     expect(text).toContain('<details><summary>1 smaller problem</summary>\n\n- The name is wrong.')
   })
 
+  it('says why auto-merge stays off, also when a memory folded the reason away', () => {
+    const smaller = { ...problem, summary: 'The name is wrong', severity: 'medium' as const, confidence: 70 }
+    const text = (extra: object) => renderReview({ ...empty, autoMergeWaits: true, ...extra }, '')
+    expect(text({ notes: [smaller] })).toContain('Auto-merge stays off because of the smaller problem. Fix it, or merge yourself.')
+    expect(text({ notes: [smaller, smaller] })).toContain('because of the smaller problems. Fix them, or merge yourself.')
+    expect(text({ folded: [{ summary: 'The name is wrong', url: 'https://github.com/acme/app/pull/1#issuecomment-1' }] })).toContain('Auto-merge stays off because of a small remark that we left out. You can merge yourself.')
+    // Then the first line gives the reason already.
+    expect(text({ problems: [problem], notes: [smaller] })).not.toContain('Auto-merge')
+  })
+
   it('counts the notes in the first line, because a person may read only that', () => {
     const note = { ...problem, summary: 'The helper has no test', severity: 'low' as const, confidence: 80 }
     const smaller = { ...note, severity: 'medium' as const }
