@@ -28,7 +28,7 @@ export function finding(summary: string): ReviewFindingProposal {
 }
 
 /** What an agent sends when it finishes a review. `unread` says which part of its answer could not be read. */
-export function reviewed(findings: ReviewFindingProposal[], { unread, veto, autoMerge, ...more }: { unread?: string, veto?: boolean, autoMerge?: boolean } & Partial<Pick<PostReview, 'body' | 'priorChecks' | 'scopeFit' | 'classification'>> = {}): JobEventPayload[] {
+export function reviewed(findings: ReviewFindingProposal[], { unread, veto, autoMerge, ...more }: { unread?: string, veto?: boolean, autoMerge?: boolean } & Partial<Pick<PostReview, 'body' | 'priorChecks' | 'scopeFit' | 'classification' | 'value'>> = {}): JobEventPayload[] {
   const review: PostReview = { type: 'post_review', prNumber: 7, event: veto ? 'REQUEST_CHANGES' : 'COMMENT', body: '', comments: [], findings, ...more }
   return [
     { type: 'job.proposal', round: 1, proposal: unread ? markPartialReview(review, unread) : review },

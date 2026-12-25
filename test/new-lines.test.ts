@@ -314,6 +314,17 @@ describe('a small review never makes a result cleaner', () => {
     expect(small('not raised').closed).toHaveLength(1)
   })
 
+  it('keeps a lower value, and gives back what only an open problem took', async () => {
+    const pr = pullRequest()
+    const first = await pr.review(reviewed([finding('Login check is skipped')], { classification: classification(), value: 80 }))
+    const problem = readReviewResult(first.comment)!
+    expect(problem.value).toBeLessThan(80)
+    pr.commit({ 'src/b.ts': lines('b', 41) })
+    const fixed = await pr.review(clean({ value: 90, priorChecks: [{ id: problem.problems[0]!.id, answer: 'gone' }] }))
+    expect(fixed.sent).toHaveProperty('newLines')
+    expect(readReviewResult(fixed.comment)?.value).toBe(80)
+  })
+
   it('can raise the risk', async () => {
     const pr = pullRequest()
     await pr.review()

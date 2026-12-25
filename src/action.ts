@@ -5851,6 +5851,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             ...((securityPassRequired ? !securityCheckSkipped : newLines?.last.covers.isSecurityChecked) ? { isSecurityChecked: true as const } : {}),
           },
           judgement: {
+            ...(postReviewProposal.value !== undefined ? { value: postReviewProposal.value } : {}),
             ...(postReviewProposal.visionFit ? { visionFit: postReviewProposal.visionFit } : {}),
             ...(postReviewProposal.scopeFit ? { scopeFit: postReviewProposal.scopeFit } : {}),
             ...(postReviewProposal.classification ? { classification: withShortReasons(postReviewProposal.classification) } : {}),
@@ -6355,8 +6356,8 @@ function withShortReasons({ risk, architecture, decisions, breakGlass: _breakGla
 }
 
 /** New lines say nothing about the rest of the change, so what the last review thought of the whole can only get stricter. */
-function keepJudgement(review: PostReview, { value, judgement }: CoveredReview, options: { allowLegacyProseClassification: boolean }): PostReview {
-  const whole: PostReview = { type: 'post_review', prNumber: review.prNumber, event: 'COMMENT', body: '', comments: [], ...(value !== undefined ? { value } : {}), ...judgement }
+function keepJudgement(review: PostReview, { judgement }: CoveredReview, options: { allowLegacyProseClassification: boolean }): PostReview {
+  const whole: PostReview = { type: 'post_review', prNumber: review.prNumber, event: 'COMMENT', body: '', comments: [], ...judgement }
   const { event: _event, body: _body, comments: _comments, findings: _findings, ...stricter } = consolidatePrPostReviews([{ ...review, findings: [] }, { ...whole, findings: [] }], options).proposal
   const { valueSignals: _signals, ...answer } = review
   return { ...answer, ...stricter }

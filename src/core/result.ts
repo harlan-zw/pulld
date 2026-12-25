@@ -38,8 +38,8 @@ export interface ReviewResult {
   settings?: string
   /** The commits that this review covers. `isSecurityChecked`: a separate security check read the change too. */
   covers?: { head: string, base: string, isSecurityChecked?: true }
-  /** What the reviewer thinks of the change as a whole. A review of new lines can only make it stricter. */
-  judgement?: Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'visionFit' | 'scopeFit' | 'classification'>
+  /** What the reviewer thinks of the change as a whole, before any problem counts. A review of new lines can only make it stricter. */
+  judgement?: Pick<Extract<SafeOutputProposal, { type: 'post_review' }>, 'value' | 'visionFit' | 'scopeFit' | 'classification'>
   /** The run that writes this comment now. */
   runUrl?: string
   problems: StoredProblem[]
@@ -182,12 +182,13 @@ function isCommit(value: unknown): value is string {
 }
 
 function parseCoverage({ covers, judgement }: Record<string, unknown>): Pick<ReviewResult, 'covers' | 'judgement'> {
-  const { visionFit, scopeFit, classification: raw } = isRecord(judgement) ? judgement : {}
+  const { value, visionFit, scopeFit, classification: raw } = isRecord(judgement) ? judgement : {}
   const classification = raw === undefined ? undefined : parseReviewClassification(raw)
   return {
     ...(isRecord(covers) && isCommit(covers.head) && isCommit(covers.base) ? { covers: { head: covers.head, base: covers.base, ...(covers.isSecurityChecked === true ? { isSecurityChecked: true } : {}) } } : {}),
     ...(isRecord(judgement)
       ? { judgement: {
+          ...(Number.isSafeInteger(value) ? { value: value as number } : {}),
           ...(VALID_VISION_FITS.has(visionFit as never) ? { visionFit: visionFit as never } : {}),
           ...(VALID_SCOPE_FITS.has(scopeFit as never) ? { scopeFit: scopeFit as never } : {}),
           ...(classification?._tag === 'Ok' ? { classification: classification.value } : {}),
