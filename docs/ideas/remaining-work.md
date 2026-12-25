@@ -1,6 +1,6 @@
 # Remaining work
 
-Written on 24 December 2026, after the release of 0.29.0. Updated on 25 December, after the release of 0.31.0.
+Written on 24 December 2026, after the release of 0.29.0. Updated on 25 December, after the release of 0.31.3.
 
 Steps 1 to 5 are done. 0.31.0 is the first release with step 5.
 Work from the top. Add a new idea to this page, and build it later.
@@ -25,6 +25,8 @@ GitHub shows the state of each pull request.
 | | [#385](https://github.com/harlan-zw/pulld/pull/385) | A third less cost on the same findings. `skipProseOnly` works. A setting that does nothing gives a warning. |
 | | [#386](https://github.com/harlan-zw/pulld/pull/386), [#378](https://github.com/harlan-zw/pulld/pull/378) | Each review has exactly one ending, and a clearer first line. |
 | | [#397](https://github.com/harlan-zw/pulld/pull/397), [#400](https://github.com/harlan-zw/pulld/pull/400), [#407](https://github.com/harlan-zw/pulld/pull/407) | Faults from the first live tests: a promise about a memory that it did not keep, and a docs change that could merge without a review. |
+| | [#399](https://github.com/harlan-zw/pulld/pull/399), [#412](https://github.com/harlan-zw/pulld/pull/412) | When everything is paused or the plan ran out, a pull request says so after 30 seconds. |
+| | [#415](https://github.com/harlan-zw/pulld/pull/415), [#416](https://github.com/harlan-zw/pulld/pull/416) | A green comment shows a smaller problem in the open, and our auto-merge waits for a person when there is one. |
 
 ## Before `v0` moves again
 
@@ -56,8 +58,10 @@ Build these only when people ask for them. The pull requests stay open.
 
 | Idea | Impact /100 | Effort | What a person gets |
 | --- | ---: | :---: | --- |
+| A better model for `preset: rapid` | 55 | S | `rapid` gives small changes to the smallest model. In a live test it saw a real bug and did not report it, and the flagship model found it twice. A review by `rapid` can also start a merge. |
 | One pass for bugs and security | 65 | M | The separate security pass read 96% of the same files again, and found one new minor problem in 56 runs. Compare both for a week first. |
 | Offer a line for `REVIEW.md` after three replies of the same kind | 45 | S | A memory becomes a rule for everybody. It needs real replies first. |
+| Say why auto-merge stays off, always | 35 | S | The comment says it only when the reviewer asked for auto-merge. It is told not to ask while a finding is open, so most people never see the reason. |
 | Count skipped reviews and closed findings in the stats | 40 | S | The stats show both as "not reviewed" or not at all. |
 | "Needs an approval by a member" as a setting | 35 | M | Two of six studied repositories work like that. |
 
