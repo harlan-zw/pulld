@@ -154,6 +154,20 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
   })
 })
 
+it('waits for the next review when a person says that the problem is fixed', async () => {
+  const github = threadGitHub('GitHub Actions')
+  github.state.changed = ['src/a.ts', 'src/b.ts', 'test/a.test.ts']
+  const { threads: [thread] } = await github.review({ findings: [fees] })
+  github.push({ 'src/a.ts': 'export const getUser = read\n' }, SECOND)
+  github.state.isOffline = true
+  await github.review({}, 7, { waitForDaemonSec: 0, queueWaitSec: 0, maxReconnects: 0 })
+  github.state.isOffline = false
+  const { text } = await github.reply(thread!, 'Fixed', { decision: 'claims fixed', check: { answer: 'gone', path: 'src/a.ts', line: 1, quote: 'export const getUser = read' } })
+  expect(text).toContain('Fixed as of')
+  // Nobody has read the rest of this commit.
+  expect(shown(github).color).toBe('red')
+})
+
 describe('without a GitHub App', () => {
   const RERUN = 'After you close the last problem, run the failed job again. It stays red until then.'
 

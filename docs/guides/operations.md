@@ -93,6 +93,7 @@ You do not have to push to get past a blocking problem. [Reply to the finding](w
 
 - When the last blocking problem is closed, the check turns grey. GitHub counts grey as passed. The label `pulld:blocked` stays until the next review.
 - When you reply that a closed problem must be fixed after all, the check is red again.
+- When you reply that a problem is fixed, the check stays red until a review of the new commit.
 - When you open the thread again in GitHub or delete our reply, only the next review makes the check red.
 - When the reviewer names no problem, there is nothing to close. Push a change, or start a new review.
 - A review-only workflow does not listen to comments, so nobody can close a problem there. Push a fix.
