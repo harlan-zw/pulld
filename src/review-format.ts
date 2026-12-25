@@ -201,7 +201,7 @@ const UNREAD_FILE_LABEL = 'file not read'
 export const UNCHECKED_PROBLEM_LABEL = 'earlier problem not checked'
 
 /** Names files that a rule left out, in one line. */
-export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'ignored by this repository' | 'may hold a secret'): string | undefined {
+export function describeUnreadFiles(files: readonly string[], reason: 'built file' | 'generated file' | 'ignored by this repository' | 'may hold a secret'): string | undefined {
   if (files.length === 0)
     return undefined
   return `Not read: ${listFiles(files)} (${files.length === 1 ? reason : reason.replace('file', 'files')}).`

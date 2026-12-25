@@ -11,7 +11,7 @@ export interface ReviewDiff {
   truncated: boolean
   /** Changed files that `diff` leaves out, or shows only in part. */
   omittedFiles: string[]
-  /** Built files that a rule leaves out of `diff`. The review must name them, because they run code. */
+  /** Built files, and generated files that do not fit. The review must name them, because only a person can check them. */
   skippedFiles: string[]
   /** Every file that the full diff names, with the old name of a rename. */
   files: string[]
@@ -21,6 +21,10 @@ export interface ReviewDiff {
 
 // A bundle costs a lot to read and says little. CI must check that it matches the source.
 const BUILT_FILES = new Set(['dist/action.mjs'])
+export function isBuiltFile(path: string): boolean {
+  return BUILT_FILES.has(path)
+}
+
 const DATA_FILE = /\.(?:arb|avif|csv|ftl|gif|ico|jpe?g|json5?|pdf|png|po|pot|strings|svg|tsv|webp|woff2?|xlf|xliff)$/i
 // Tools read JSON config from the root folder and from hidden folders. These names count in every folder.
 const CONFIG_JSON = /^[^/]+\.json5?$|(?:^|\/)(?:[^/]*\.config|(?:angular|app|biome|composer|deno|devcontainer|firebase|hooks|knip|lerna|manifest|mcp|nest-cli|nx|package|plugin|project|renovate|settings|tasks|tsconfig|turbo|vercel|workspace|wrangler)[^/]*)\.json5?$/i
@@ -50,11 +54,27 @@ export function leaveOutBuiltFiles(diff: string): Pick<ReviewDiff, 'diff' | 'ski
     : { diff: files.filter(file => !skippedFiles.includes(file.path ?? '')).map(file => file.section).join(''), skippedFiles }
 }
 
-const GENERATED_GLOBS = ['**/dist/**', '**/*.snap', '**/migrations/meta/*.json', '**/drizzle/meta/*.json']
+// Drizzle writes a snapshot of the whole database for each migration. Version 1 keeps it beside the SQL.
+const GENERATED_GLOBS = ['**/dist/**', '**/*.snap', '**/migrations/meta/*.json', '**/drizzle/meta/*.json', '**/migrations/*/snapshot.json', '**/drizzle/*/snapshot.json']
 const TRANSLATION_FILE = /(?:^|\/)(?:i18n|l10n|langs?|languages?|locales?|messages|translations?)\/(?:.+\/)?[^/]+\.(?:arb|ftl|json5?|po|pot|properties|resx|strings|toml|xlf|xliff|ya?ml)$/i
 
+const API_DESCRIPTION = /(?:^|\/)openapi[^/]*\.(?:json|ya?ml)$/i
+const GENERATED_FOLDER = /(?:^|\/)(?:generated|__generated__)\//i
+
+/** A file that a tool wrote and that holds only data. Its name is enough here, because nothing in it can run. */
+function isGeneratedData(path: string): boolean {
+  return isLockfilePath(path)
+    || (API_DESCRIPTION.test(path) && !HIDDEN_PATH.test(path))
+    || (isInertPath(path) && (GENERATED_FOLDER.test(path) || GENERATED_GLOBS.some(glob => matchesGlob(path, glob))))
+}
+
 export function isGeneratedPath(path: string, ignorePaths: readonly string[] = []): boolean {
-  return isLockfilePath(path) || [...GENERATED_GLOBS, ...ignorePaths].some(glob => matchesGlob(path, glob))
+  return isGeneratedData(path) || [...GENERATED_GLOBS, ...ignorePaths].some(glob => matchesGlob(path, glob))
+}
+
+/** What the base branch says about generated files, in `.gitattributes` and in our settings. The pull request cannot change that. */
+export function readOwnerMarks({ generatedFiles = [], ignorePaths = [] }: { generatedFiles?: readonly string[] | undefined, ignorePaths?: readonly string[] | undefined }): (path: string) => boolean {
+  return path => generatedFiles.includes(path) || ignorePaths.some(glob => matchesGlob(path, glob))
 }
 
 /** Git writes a name with special characters in quotes, with each other byte as an octal number. */
@@ -113,12 +133,14 @@ export function readingOrder(paths: readonly string[], isGenerated: (path: strin
 
 /**
  * Fits a diff into `maxChars`. Hand-written files come first, then translations, then generated files.
- * Generated files stay in the diff when they fit, because a lockfile can hold a real problem.
+ * Generated files stay in the diff when they fit, because a lockfile can hold a real problem. One that does not fit is
+ * left to a person, and nothing is missing from the review then: no new run could ever read it. A program that only
+ * looks generated counts as missing, unless the base branch marks it.
  */
-export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path: string) => boolean = isGeneratedPath): Pick<ReviewDiff, 'diff' | 'truncated' | 'omittedFiles'> {
+export function fitReviewDiff(diff: string, maxChars: number, isMarked: (path: string) => boolean = () => false): Pick<ReviewDiff, 'diff' | 'truncated' | 'omittedFiles' | 'skippedFiles'> {
   if (diff.length <= maxChars)
-    return { diff, truncated: false, omittedFiles: [] }
-  const files = splitDiffFiles(diff).map(file => ({ ...file, rank: readingRank(file.path, isGenerated) })).sort((a, b) => a.rank - b.rank)
+    return { diff, truncated: false, omittedFiles: [], skippedFiles: [] }
+  const files = splitDiffFiles(diff).map(file => ({ ...file, rank: readingRank(file.path, path => isMarked(path) || isGeneratedPath(path)) })).sort((a, b) => a.rank - b.rank)
 
   const kept: string[] = []
   const omitted: typeof files = []
@@ -136,10 +158,14 @@ export function fitReviewDiff(diff: string, maxChars: number, isGenerated: (path
     const clipped = files[0]!.section.slice(0, maxChars)
     kept.push(clipped.slice(0, clipped.lastIndexOf('\n') + 1) || clipped)
   }
+  // A rename can move code to such a name.
+  const isForPerson = ({ path, oldPath }: DiffFile): boolean => path !== undefined && oldPath === undefined && (isMarked(path) || isGeneratedData(path))
+  const missing = omitted.filter(file => !isForPerson(file))
   return {
     diff: kept.join(''),
-    truncated: true,
-    omittedFiles: omitted.flatMap(file => file.path ?? []),
+    truncated: missing.length > 0,
+    omittedFiles: missing.flatMap(file => file.path ?? []),
+    skippedFiles: omitted.filter(isForPerson).flatMap(file => file.path ?? []),
   }
 }
 
@@ -175,9 +201,10 @@ export function readReviewDiff(fullDiff: string, maxChars: number, options: { ig
     ...(file.path === undefined ? [] : [file.path]),
     ...(file.oldPath === undefined ? [] : [file.oldPath]),
   ])
+  const fitted = fitReviewDiff(diff, maxChars, readOwnerMarks({ generatedFiles, ignorePaths: options.ignorePaths }))
   return {
-    ...fitReviewDiff(diff, maxChars, path => generatedFiles.includes(path) || isGeneratedPath(path, options.ignorePaths)),
-    skippedFiles,
+    ...fitted,
+    skippedFiles: [...skippedFiles, ...fitted.skippedFiles],
     files: [...new Set(files)],
     generatedFiles,
   }

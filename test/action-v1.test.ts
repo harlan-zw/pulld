@@ -724,7 +724,7 @@ describe('pulld action v1', () => {
       }
       if (scenario.endsWith('built file')) {
         expect(writes).not.toContain('pulld:ready')
-        expect(overview).toContain('🟡 **Please check that `dist/action.mjs` matches the code. No problems found in the rest.**')
+        expect(overview).toContain(`🟡 **Please check that \`dist/action.mjs\` matches the code. ${scenario.startsWith('only') ? 'Nothing else changed.' : 'No problems found in the rest.'}**`)
         expect(overview).toContain('Not read: `dist/action.mjs`.')
         expect(resultOf(overview).result).not.toBe('ready')
         expect(await action).toMatchObject({ value: { shouldFail: false } })

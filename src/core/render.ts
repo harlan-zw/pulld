@@ -4,6 +4,7 @@ import type { ReviewResult, StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
 import { formatActionCheckbox } from '../interactive-controls.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
+import { isBuiltFile } from '../review-diff.ts'
 import { commitLink, describeLostBlockers, describeSkippedSecurityCheck, escapeBlockStart, findingLocation, FOLLOW_UP_CONFIDENCE_FLOOR, GITHUB_BODY_LIMIT, isListedFollowUpFinding, MIXED_UP_LINE, NOT_CLEARED_LINE, plural, UPDATE_HINT } from '../review-format.ts'
 import { isSmallRemark } from './memory.ts'
 import { blocksMerge } from './result.ts'
@@ -309,7 +310,7 @@ export function reviewHeadline(report: ReviewReport): string {
     return `Please check ${eyes.length === 1 ? `\`${eyes[0]!.replaceAll('`', '')}\`` : plural(eyes.length, 'file')} yourself. ${nothingElse ? 'There was no text to read.' : fixed ? 'The earlier problem is fixed.' : `${foundNothing(report, ' in the rest')}.`}`
   }
   if (report.built?.length)
-    return `Please check that ${report.built.length === 1 ? `\`${report.built[0]!.replaceAll('`', '')}\` matches` : `the ${report.built.length} built files match`} the code. ${fixed ? 'The earlier problem is fixed.' : `${foundNothing(report, ' in the rest')}.`}`
+    return `Please check that ${report.built.length === 1 ? `\`${report.built[0]!.replaceAll('`', '')}\` matches` : `the ${report.built.length} ${report.built.every(isBuiltFile) ? 'built' : 'generated'} files match`} the code. ${fixed ? 'The earlier problem is fixed.' : report.built.length >= report.files ? 'Nothing else changed.' : `${foundNothing(report, ' in the rest')}.`}`
   if (report.leftOut)
     return `${foundNothing(report)}.${report.leftOutSmaller ? ` ${SMALLER_LEFT_OUT}` : ''}`
   return checksHeadline(cleanResult(report), report.checks?.state)
@@ -472,7 +473,7 @@ function describeReading(report: ReviewReport, what: string): string {
   return [
     read,
     left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
-    built.length > 0 && 'Built files are not read.',
+    built.length > 0 && (built.every(isBuiltFile) ? 'Built files are not read.' : 'Generated files of this size are not read.'),
     report.leftOutSmaller && !reviewHeadline(report).includes(SMALLER_LEFT_OUT) && SMALLER_LEFT_OUT,
   ].filter(Boolean).join(' ')
 }

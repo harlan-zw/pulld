@@ -33,6 +33,9 @@ const answer = reviewed([slow])[0]!
 /** One file with more characters than one review can hold. */
 const tooLarge = `diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -0,0 +1 @@\n+${'x'.repeat(513 * 1024)}\n`
 
+const small = 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -0,0 +1 @@\n+export const a = 1\n'
+const generated = tooLarge.replaceAll('src/a.ts', 'docs/openapi.json')
+
 /** Each way in which a run of the review can end. */
 const runs: [string, Scenario][] = [
   ['nothing found', { jobs: [reviewed([])] }],
@@ -55,6 +58,7 @@ const runs: [string, Scenario][] = [
   ['the security check wrote text, and no list', { policy: TWO_PASSES, jobs: [reviewed([slow]), wroteText('The token is in the log.')] }],
   ['the security check is about another change', { policy: TWO_PASSES, jobs: [reviewed([slow]), [{ type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 8, event: 'COMMENT', body: '', comments: [], findings: [] } }, ...stops({ status: 'succeeded' })]] }],
   ['the change is too large', { diff: tooLarge, jobs: [reviewed([slow])] }],
+  ['only a generated file is too large', { diff: `${generated}${small}`, jobs: [reviewed([])] }],
   ['the change is too large, and needs a security check', { diff: tooLarge, policy: TWO_PASSES, jobs: [reviewed([slow])] }],
   ['the settings could not be read', { unreadableSettings: true, jobs: [reviewed([slow])] }],
   ['the settings ask for a view of the risk, and there is none', { policy: ENFORCE, jobs: [reviewed([slow])] }],

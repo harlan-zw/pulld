@@ -203,7 +203,7 @@ import {
   TRIAGE_TRIGGER_LABEL,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
-import { fitReviewDiff, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder } from './review-diff.ts'
+import { fitReviewDiff, isBuiltFile, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder, readOwnerMarks } from './review-diff.ts'
 import { quoteAnswer } from './review-findings.ts'
 import {
   describeUnprovenRead,
@@ -3645,7 +3645,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     : undefined
   const includeMetadataPrDiff = !willUploadSnapshot && allowedOutputs.includes('post_review') && capturedDiff !== undefined
   const isGenerated = (path: string): boolean => capturedDiff?.generatedFiles.includes(path) === true || isGeneratedPath(path, ignorePaths)
-  const fitDiff = (diff: string, maxChars: number) => fitReviewDiff(diff, maxChars, isGenerated)
+  const fitDiff = (diff: string, maxChars: number) => fitReviewDiff(diff, maxChars, readOwnerMarks({ generatedFiles: capturedDiff?.generatedFiles, ignorePaths }))
   const metadataFit = includeMetadataPrDiff ? fitDiff(capturedDiff!.diff, MAX_METADATA_PR_DIFF_CHARS) : undefined
   const metadataPrDiffTruncated = allowedOutputs.includes('post_review')
     && (capturedDiff?.truncated === true || metadataFit?.truncated === true)
@@ -3674,7 +3674,12 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(metadataFit?.omittedFiles ?? []),
     ...(usesContextFallbackDiff ? contextFit?.omittedFiles ?? [] : []),
   ], isGenerated)
-  const unreadFiles = describeUnreadFiles(capturedDiff?.skippedFiles ?? [], 'built file')
+  const skippedFiles = [...new Set([
+    ...(capturedDiff?.skippedFiles ?? []),
+    ...(metadataFit?.skippedFiles ?? []),
+    ...(usesContextFallbackDiff ? contextFit?.skippedFiles ?? [] : []),
+  ])]
+  const unreadFiles = describeUnreadFiles(skippedFiles, skippedFiles.every(isBuiltFile) ? 'built file' : 'generated file')
   const isLargeChange = (diffText ?? baseMetadata?.prDiff?.toString() ?? '').length > LARGE_DIFF_CHARS
   const notRead = [unreadFiles, isLargeChange ? describeUnprovenRead('reviewer', []) : undefined].filter(Boolean).join(' ') || undefined
   const securityDiffDelivered = willUploadSnapshot
@@ -5907,7 +5912,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(checksEarlier ? {} : { outdatedReviewer: true }),
         ...(notRead ? { notRead } : {}),
         facts: reviewFacts,
-        ...(capturedDiff?.skippedFiles?.length ? { unreadFiles: capturedDiff.skippedFiles } : {}),
+        ...(skippedFiles.length > 0 ? { unreadFiles: skippedFiles } : {}),
         renames,
         ...(securityCheckSkipped ? { securityCheckSkipped } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
