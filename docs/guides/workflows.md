@@ -264,9 +264,10 @@ Use one of four built-in presets in `.pulld.yaml` or programmatically through `p
 | `strict` | Maximum safety | `correctness`, `security`, `regression` | `flagship` |
 | `balanced` | Speed and safety | `correctness` | `flagship` (`standard` stage 1) |
 | `frugal` | Minimum token cost | `correctness` | `standard` (`fast` stage 1) |
-| `rapid` | Maximum ship speed | `correctness` | `fast` |
+| `rapid` | Maximum ship speed | `correctness` | `standard` (`fast` stage 1) |
 
 High-risk changes (sensitive paths, external forks, or low ease scores) always elevate to the `flagship` model tier.
+Stage 1 is a change without production code, such as documentation or tests alone.
 
 ```ts
 import { resolveReviewPolicy } from 'pulldemon/presets'

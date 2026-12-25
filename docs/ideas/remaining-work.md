@@ -58,7 +58,6 @@ Build these only when people ask for them. The pull requests stay open.
 
 | Idea | Impact /100 | Effort | What a person gets |
 | --- | ---: | :---: | --- |
-| A better model for `preset: rapid` | 55 | S | `rapid` gives small changes to the smallest model. In a live test it saw a real bug and did not report it, and the flagship model found it twice. A review by `rapid` can also start a merge. |
 | One pass for bugs and security | 65 | M | The separate security pass read 96% of the same files again, and found one new minor problem in 56 runs. Compare both for a week first. |
 | Offer a line for `REVIEW.md` after three replies of the same kind | 45 | S | A memory becomes a rule for everybody. It needs real replies first. |
 | Say why auto-merge stays off, always | 35 | S | The comment says it only when the reviewer asked for auto-merge. It is told not to ask while a finding is open, so most people never see the reason. |
@@ -69,7 +68,7 @@ Tested, and not worth building:
 
 - **Risky folders from history.** In 1,145 merged pull requests, folders that needed fixes before were hardly better than random folders.
 - **No review for version bumps.** It would have lost a real blocking problem.
-- **A small model for small changes.** Both of its findings were wrong.
+- **The smallest model for small changes.** Both of its findings were wrong. In a test with 18 planted bugs, twice each, it missed 2 of 36, and once asked to merge the bug. The standard model missed none and was as fast.
 
 Rules that stay:
 

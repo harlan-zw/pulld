@@ -220,7 +220,8 @@ describe('pulld/presets policy resolution and model tier selection', () => {
     expect(selectEffectiveModelTier(balanced, { ease: 4, worth: 3, hasProtectedPaths: false, stage: 2 })).toBe('flagship')
     expect(selectEffectiveModelTier(frugal, { ease: 5, worth: 2, hasProtectedPaths: false })).toBe('standard')
     expect(selectEffectiveModelTier(frugal, { ease: 5, worth: 2, hasProtectedPaths: false, stage: 1 })).toBe('fast')
-    expect(selectEffectiveModelTier(rapid, { ease: 4, worth: 3, hasProtectedPaths: false })).toBe('fast')
+    // A review by this preset can start a merge, so no preset gives code to the smallest model.
+    expect(selectEffectiveModelTier(rapid, { ease: 4, worth: 3, hasProtectedPaths: false })).toBe('standard')
   })
 })
 
