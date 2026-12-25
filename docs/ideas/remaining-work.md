@@ -1,8 +1,8 @@
 # Remaining work
 
-Written on 24 December 2026, after the release of 0.29.0. Updated on 25 December, after step 5.
+Written on 24 December 2026, after the release of 0.29.0. Updated on 25 December, after the release of 0.31.0.
 
-Steps 1 to 5 are done. Step 5 is on `main` and in no release yet.
+Steps 1 to 5 are done. 0.31.0 is the first release with step 5.
 Work from the top. Add a new idea to this page, and build it later.
 GitHub shows the state of each pull request.
 
@@ -24,22 +24,19 @@ GitHub shows the state of each pull request.
 | | [#381](https://github.com/harlan-zw/pulld/pull/381) | `[skip review]` in the description skips the review of one pull request. |
 | | [#385](https://github.com/harlan-zw/pulld/pull/385) | A third less cost on the same findings. `skipProseOnly` works. A setting that does nothing gives a warning. |
 | | [#386](https://github.com/harlan-zw/pulld/pull/386), [#378](https://github.com/harlan-zw/pulld/pull/378) | Each review has exactly one ending, and a clearer first line. |
+| | [#397](https://github.com/harlan-zw/pulld/pull/397), [#400](https://github.com/harlan-zw/pulld/pull/400), [#407](https://github.com/harlan-zw/pulld/pull/407) | Faults from the first live tests: a promise about a memory that it did not keep, and a docs change that could merge without a review. |
 
 ## Before `v0` moves again
 
 1. Run 20 replays of real pull requests through the new commit. Use today's `v0` and the new commit, each with the daemon that people run now and with the new daemon.
 2. Run one real review in another repository.
 3. Update your own daemon first.
-4. Write down the command that moves the tag back. Then move it.
+4. Test each new promise on a throwaway branch, with a reviewer in a pool of its own. Test the box or the reply, and also the next pull request after it.
+5. Write down the command that moves the tag back. Then move it.
 
-Step 5 has never run on GitHub with a real reviewer. So also try these on a test repository first:
+The newest part, "A reviewer that is yours", was tested like that on 25 December: replies, threads that open again, "Fixed in", `[skip review]`, `optionalChecks` and a run without a free machine. The box "Leave out remarks like this in this repository" got its test after the release, and it failed. The unit tests were green, because their reviewer always agrees. So a new instruction to the reviewer needs a try with a real one, several times.
 
-- A reply that closes a finding, a thread that somebody opens again, and "Fixed in" with a commit.
-- The box "Leave out remarks like this in this repository", and the next pull request after it.
-- `[skip review]`, and a review after the line is gone.
-- A check in `optionalChecks` that is red.
-- A run without a free machine, with and without a GitHub App. Without an App, the job is now red.
-- One day of reviews, to see what the shorter cache does to the plan limit.
+Not measured yet: what the shorter cache does to the plan limit in one day of reviews.
 
 Move `v0` before a release of the CLI. An older Action ignores `optionalChecks` and `allowSkipReview` without a word.
 
@@ -106,6 +103,7 @@ Rules that stay:
 - A review that starts some seconds after a push can fail, because GitHub still names the old commit. Run it again.
 - With GitHub Actions, "Checks are still running" stays in the comment when the checks end later.
 - The same note can appear twice, once from the review and once from the security check.
+- While something blocks, a remark that you turned off shows again, with the same box below it.
 - "2 optional notes" can have more lines below it, because the fixed notes stand in the same list.
 - A repository without checks gets a yellow line on every change. That can teach people to ignore yellow.
 - "Please check that you want this change." is a question with a red mark.
@@ -136,6 +134,7 @@ Rules that stay:
 
 **Background service**
 
+- `pulldemon ui` as a service starts outside a repository, so its report page stays empty. Add `--repo owner/name` to its command.
 - A computer that shuts down during a job loses that job.
 - On a Mac, `service install` does not check that the service stays up.
 - A restart of the example unit in the sandbox guide ends a running job.
