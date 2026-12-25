@@ -48,6 +48,8 @@ export interface ReviewReport {
   heedNotes?: boolean
   /** GitHub merges by itself when the checks pass. */
   autoMerge?: boolean
+  /** Auto-merge would be on without a smaller problem. */
+  autoMergeWaits?: boolean
   /** What the pull request does, in the words of the reviewer. */
   change?: string
   /** Words of the reviewer that say more than its list. Nothing may claim a clean result over them. */
@@ -246,6 +248,18 @@ function foundNothing(report: ReviewReport, where = report.leftOut ? ' in the pa
 export function countNotes(report: ReviewReport, notes: readonly ReviewFindingProposal[]): string {
   const isSmaller = reviewOutcome(report) === 'problems' ? notes.some(isListedFollowUpFinding) : cleanResult(report).smaller
   return plural(notes.length, isSmaller ? 'smaller problem' : 'optional note')
+}
+
+/** A memory can fold all of them away. They still count, because a memory never opens the way to a merge. */
+function describeWaitingMerge(smaller: number): string {
+  return smaller === 0
+    ? 'Auto-merge stays off because of a small remark that we left out. You can merge yourself.'
+    : `Auto-merge stays off because of the smaller ${smaller === 1 ? 'problem. Fix it' : 'problems. Fix them'}, or merge yourself.`
+}
+
+/** A person should see one of these before the change merges. An older bug is no reason to hold this change. */
+export function hasSmallerProblem(notes: readonly ReviewFindingProposal[]): boolean {
+  return notes.some(note => note.scope !== 'existing' && isListedFollowUpFinding(note))
 }
 
 export function reviewHeadline(report: ReviewReport): string {
@@ -584,6 +598,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
       describeFailedCheck(report.checks),
       report.checks?.optional?.length && `${describeOptionalChecks(report.checks)}${OPTIONAL_CHECKS_SPOT}`,
       report.autoMerge && 'Auto-merge is on. GitHub merges this when every required check passes.',
+      report.autoMergeWaits && (outcome === 'clear' || outcome === 'running') && describeWaitingMerge(report.notes.filter(isListedFollowUpFinding).length),
       [change && `**This change:** ${change}`, coverage, report.skipRefused, report.textLeftOut && sentence(report.textLeftOut)].filter(Boolean).join('  \n'),
       noteLines.length > 0 && [
         `<details><summary>${closed.length === 0 ? 'Earlier notes' : open.length > 0 ? `${closed.length} more` : countNotes(report, closed)}</summary>`,

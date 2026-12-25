@@ -37,6 +37,7 @@ const tooLarge = `diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.
 const runs: [string, Scenario][] = [
   ['nothing found', { jobs: [reviewed([])] }],
   ['a small remark', { jobs: [reviewed([slow])] }],
+  ['a smaller problem', { jobs: [reviewed([{ ...slow, severity: 'medium' }])] }],
   ['a problem', { jobs: [reviewed([finding('Fees are wrong')])] }],
   ['asks for changes, names no problem', { jobs: [reviewed([], { veto: true })] }],
   ['a file that a person must read', { path: 'src/login.ts', jobs: [reviewed([])] }],

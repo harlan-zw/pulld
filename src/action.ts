@@ -112,7 +112,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { closedBlockers } from './core/closing.ts'
-import { endReview } from './core/ending.ts'
+import { allowsAutoMerge, endReview } from './core/ending.ts'
 import { replyQuestion } from './core/reply.ts'
 import { blocksMerge } from './core/result.ts'
 import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
@@ -3104,7 +3104,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...known,
     }
     const ending = endReview(facts, pull)
-    return ending.mayMerge || known.autoMerge ? ending : endReview(facts, { ...pull, autoMerge: await stopAutoMerge() })
+    return allowsAutoMerge(ending) || known.autoMerge ? ending : endReview(facts, { ...pull, autoMerge: await stopAutoMerge() })
   }
 
   /** Shows an ending that needed no reviewer. Its comment is out already. */
@@ -5837,6 +5837,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       riskFlag?: ReviewRiskFlag
       scoreBreakdown?: ReviewScoreBreakdown
       autoMergeEnabled?: boolean
+      wantsAutoMerge?: boolean
       repairLineage?: RepairLineageState
       observeShadow?: ObserveShadowMarkerState
       classifierMode?: ClassifierMode
@@ -5893,6 +5894,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints, closed } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
+        ...(extra.wantsAutoMerge ? { wantsAutoMerge: true } : {}),
         ...(reviewOnly ? { showControls: false } : trigger === 'pr_review' ? { showControls: true, remembers: trustTier === 'trusted', memories, commands: ['@pulld review'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
@@ -5934,6 +5936,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         ...(reviewScoreBreakdown ? { scoreBreakdown: reviewScoreBreakdown } : {}),
         ...(hasRepairLineage(nextRepairLineage) ? { repairLineage: nextRepairLineage } : {}),
         ...(observeShadowMarker ? { observeShadow: observeShadowMarker } : {}),
+        ...(autoMergeProposals.length > 0 && governance.autoMergeAllowed ? { wantsAutoMerge: true } : {}),
       })
       // The review goes first, so nothing beside it can keep it from a person.
       const reviewRes = await mainPublisher.publishAll(mainProposals.filter(({ type }) => type === 'post_review'), options.signal)
@@ -5952,6 +5955,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       const shown = published.find(item => item.type === 'post_review')
       if (shown?.verdict && !isBlocked)
         reviewed.verdict = shown.verdict
+      reviewed.hasSmallerProblem = shown?.hasSmallerProblem
       if (shown && trigger === 'pr_review')
         ending ??= await decideEnding(reviewed)
 
@@ -5992,8 +5996,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       if (!governance.autoMergeAllowed) {
         log(`[pulld] system: Dropping enable_auto_merge proposal(s): ${governance.autoMergeDenyReason ?? 'safety gate not satisfied'}.`)
       }
-      else if (ending ? !ending.mayMerge : shown?.verdict !== undefined && shown.verdict !== 'ready') {
-        log('[pulld] system: Dropping enable_auto_merge proposal(s): the comment asks a person to look first.')
+      else if (ending ? !allowsAutoMerge(ending) : shown?.hasSmallerProblem || (shown?.verdict !== undefined && shown.verdict !== 'ready')) {
+        log(`[pulld] system: Dropping enable_auto_merge proposal(s): ${shown?.hasSmallerProblem ? 'a smaller problem is open' : 'the comment asks a person to look first'}.`)
       }
       else {
         const autoMergePublisher = buildPublisher({

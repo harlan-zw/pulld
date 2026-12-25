@@ -117,6 +117,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   unreadFiles?: readonly string[]
   /** The change needs a separate security check, which did not run because of the problems in this review. */
   securityCheckSkipped?: boolean
+  /** Everything apart from the findings of this review allows our auto-merge. */
+  wantsAutoMerge?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch
@@ -134,7 +136,7 @@ export interface SafePublisherOptions extends ReviewBranding {
 
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
-    | { type: 'post_review', id: number, /** The first line of the comment, for a check. */ title?: string, verdict?: ReviewVerdict, blockingCount?: number, uncheckedBlocker?: true, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
+    | { type: 'post_review', id: number, /** The first line of the comment, for a check. */ title?: string, verdict?: ReviewVerdict, blockingCount?: number, /** A person should see it before the change merges. */ hasSmallerProblem?: true, uncheckedBlocker?: true, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
     | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string, /** What we could not do. The reply itself is there. */ warning?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }

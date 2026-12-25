@@ -28,7 +28,7 @@ import {
 } from '../../src/advisory/index.ts'
 import { leaveOutOptional, reportChecks } from '../../src/core/checks.ts'
 import { closedBlockers } from '../../src/core/closing.ts'
-import { endReview } from '../../src/core/ending.ts'
+import { allowsAutoMerge, endReview } from '../../src/core/ending.ts'
 import { replyQuestion } from '../../src/core/reply.ts'
 import { blocksMerge } from '../../src/core/result.ts'
 import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, openProblems, priorFindingContext } from '../../src/core/settle.ts'
@@ -2741,6 +2741,9 @@ export async function publishWebhookJobOutputs(options: {
             ? { reason: PARTIAL_ANSWER_REASON, unreadParts, ...(options.record.headSha !== undefined ? { failedCommit: options.record.headSha } : {}) }
             : undefined
           const skip = livePull && effectivePolicy.valid ? await decideSkip(livePull, { owner: parsedRepo.value.owner, repoPath, github }, { allowed: effectivePolicy.allowSkipReview, floor }) : undefined
+          // The checks can still run now, so this asks what happens when they pass.
+          const passed = evaluateProposalAssessment(clampedReview, 'passing')
+          const wantsAutoMerge = deferredAutoMerge.length > 0 && !options.autoMergePaused && effectivePolicy.valid && effectivePolicy.autoMergeEnabled && passed.verdict === 'Fast' && passed.fastEligible
           const reviewCtx: PublisherContext = {
             ...ctx,
             options: {
@@ -2756,6 +2759,7 @@ export async function publishWebhookJobOutputs(options: {
                 ...(checkEvidence ? { checks: checks ?? { state: checkEvidence.readComplete ? 'none' as const : 'unread' as const, ...(checkEvidence.optional.length > 0 ? { optional: checkEvidence.optional } : {}) } } : {}),
               },
               ...(partial ? { partial, keepEarlierBlocker: true } : {}),
+              ...(wantsAutoMerge ? { wantsAutoMerge: true } : {}),
             },
           }
           const res = await publishPostReview(reviewCtx, clampedReview)
@@ -2839,12 +2843,13 @@ export async function publishWebhookJobOutputs(options: {
             verdict: hasBlockingFindings ? 'blocked' : shown?.verdict,
             leavesBlocker: uncheckedBlocker,
             needsPerson: isLargeChange || closedBlockers(closed).length > 0,
+            hasSmallerProblem: shown?.hasSmallerProblem,
           }
         : { reviewer: 'gave no answer', stop: options.status === 'cancelled' ? { why: 'cancelled' } : { why: 'failed' } }
     const pull: PullRequestFacts = { openBlocker, hasCheck: true, autoMerge: 'nobody' }
     const ending = endReview(facts, pull)
     const { prNumber } = options.record
-    if (ending.mayMerge || revisionMovedDuringPublish || prNumber === undefined || !expectsReview)
+    if (allowsAutoMerge(ending) || revisionMovedDuringPublish || prNumber === undefined || !expectsReview)
       return ending
     // A push keeps the auto-merge that we turned on for an earlier commit, and only a ready review may keep it on.
     return endReview(facts, { ...pull, autoMerge: await stopOwnAutoMerge({ github, repoPath, prNumber, headSha: options.record.headSha, readOwnLogin: async () => (await resolveTrustOptions()).actorLogin }) })
@@ -3049,7 +3054,7 @@ export async function publishWebhookJobOutputs(options: {
 
     if (
       deferredAutoMerge.length > 0
-      && ending.mayMerge
+      && allowsAutoMerge(ending)
       && !options.autoMergePaused
       && effectivePolicy.valid
       && effectivePolicy.autoMergeEnabled

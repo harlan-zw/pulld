@@ -5,7 +5,7 @@ import type { ReviewRiskFlag } from '../review-format.ts'
 import type { SafePublisherOptions } from './types.ts'
 import { closedBlockers, describeClosed } from '../core/closing.ts'
 import { findRemembered } from '../core/memory.ts'
-import { agentName, asksPerson, checkTitle, renderReview, renderReviewLabel } from '../core/render.ts'
+import { agentName, asksPerson, checkTitle, hasSmallerProblem, renderReview, renderReviewLabel } from '../core/render.ts'
 import { buildReviewReport } from '../core/report.ts'
 import { isUncheckedBlocker } from '../core/settle.ts'
 import { hasAdvisoryFindingRisk } from '../presets/scoring.ts'
@@ -109,6 +109,8 @@ export function reportReview(options: SafePublisherOptions, proposal: Review, se
     ...(partial?.previousBlocked ? { notCleared: true } : {}),
     ...(options.autoMergeEnabled ? { autoMerge: true } : {}),
   })
+  if (options.wantsAutoMerge && hasSmallerProblem(report.notes))
+    report.autoMergeWaits = true
   // Everything is decided from the full list. While something blocks, every remark stays in sight.
   if (report.problems.length === 0 && !settled.lostBlockers && !settled.closed.some(isUncheckedBlocker)) {
     const remembered = findRemembered(report.notes, options.memories ?? [])
