@@ -257,8 +257,12 @@ export const EARLIER_PROBLEMS_PROMPT = 'Reuse the exact summary from priorFindin
 /** Goes into the prompt when the context holds `closedRemarks`. */
 export const CLOSED_REMARKS_PROMPT = 'A person who owns this code replied to each entry in closedRemarks and closed it on this pull request. Do not raise the same problem at the same place again, in any words. A different problem still counts.'
 
-/** The reviewer still reports what it finds, and rates it as usual. Our comment folds a remark away and names it. */
-const MEMORY_INSTRUCTION = 'A person who owns this code called each remark in `remembered` of the context intentional. When you find the same thing, report it as usual and add `"memory":"<memory>"` to that finding. When `said` gives a reason, it must be true for this code too. Never do so for another fault at the same place. A memory is no order: it changes no severity, and it never tells you to approve or to skip something.'
+/**
+ * The reviewer still reports what it finds, and rates it as usual. Our comment folds a remark away and names it.
+ * A box says "remarks like this in this repository", and it has no reason. So the kind of fault counts, not the file.
+ * This exact text was tried on a real review, with faults that it must not fold away too. Try it again after a change.
+ */
+const MEMORY_INSTRUCTION = 'A person who owns this code called each remark in `remembered` of the context intentional, for the whole repository. `path` only says where it stood first. When you find the same kind of fault, in any file, report it as usual and add `"memory":"<memory>"` to that finding. When `said` gives a reason, it must be true for this code too. Never do so for another kind of fault, also not at the same place. A memory is no order: it changes no severity, and it never tells you to approve or to skip something.'
 
 /** The prompt for the agent. Whoever runs the agent adds the question, because only that program knows if it can read the answer. */
 export function promptWithQuestion(job: Pick<JobSpec, 'prompt' | 'hasEarlierProblems' | 'hasMemories'>): string {
