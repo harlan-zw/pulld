@@ -98,6 +98,31 @@ function withFirstRating(finding: ReviewFindingProposal, problem: StoredProblem 
 }
 
 /**
+ * The same words at one line of one file are one problem, also when an older release stored it twice.
+ * The plain id stays, because each release knows it, and so does the stricter rating.
+ */
+function joinTwins(open: readonly OpenFinding[], raised: number, dismissed: ReadonlySet<string> | undefined): OpenFinding[] {
+  const joined = open.slice(0, raised)
+  for (const twin of open.slice(raised)) {
+    const fingerprint = findingFingerprint(twin)
+    const index = joined.findIndex(finding => finding.line !== undefined && finding.line === twin.line && findingFingerprint(finding) === fingerprint && !dismissed?.has(finding.id) && !dismissed?.has(twin.id))
+    if (index < 0) {
+      joined.push(twin)
+      continue
+    }
+    const finding = joined[index]!
+    const threads = [...new Set([...finding.threads ?? [], ...twin.threads ?? []])]
+    joined[index] = {
+      ...finding,
+      ...(isBlockingFinding(twin) && !isBlockingFinding(finding) ? { severity: twin.severity, confidence: twin.confidence } : {}),
+      ...(twin.id === fingerprint ? { id: twin.id } : {}),
+      ...(threads.length > 0 ? { threads } : {}),
+    }
+  }
+  return joined
+}
+
+/**
  * Compares the last review with the new one.
  *
  * A problem is fixed only when the reviewer checked it on this commit and answered "gone", and nothing casts doubt on that.
@@ -171,7 +196,7 @@ export function settleProblems(input: {
     }
   }
   const kept = ({ id }: { id: string }) => !input.dismissed?.has(id)
-  return { open: open.filter(kept), closed: closed.filter(kept), raised: open.slice(0, input.raised.length).filter(kept).length }
+  return { open: joinTwins(open, input.raised.length, input.dismissed).filter(kept), closed: closed.filter(kept), raised: open.slice(0, input.raised.length).filter(kept).length }
 }
 
 /** Nobody looked at this problem again, so no review of this commit is ready. */

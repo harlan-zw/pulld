@@ -478,6 +478,37 @@ describe('an earlier problem after a new push', () => {
     expect(comment).not.toMatch(CLAIMS_FIXED)
   })
 
+  describe('one problem that an earlier release stored twice', () => {
+    const [other] = ['c'.repeat(64)]
+    const before = [{ ...storedProblem({ ...blocker, id }), line: 220, threads: [500] }, { ...storedProblem({ ...blocker, id: other! }), line: 292, threads: [501] }]
+    const both = (answer: PriorCheck['answer'], line = 286): PriorCheck[] => [{ id, answer, line }, { id: other!, answer, line }]
+
+    it('is open once when both are at the same line now', () => {
+      const { open, closed, raised } = settleProblems({ before, raised: [{ ...blocker, line: 286 }], checks: both('still there') })
+      expect(open.map(({ id, line, threads }) => ({ id, line, threads }))).toEqual([{ id, line: 286, threads: [500, 501] }])
+      expect({ closed, raised }).toEqual({ closed: [], raised: 1 })
+    })
+
+    it('is open once when the reviewer only answers', () => {
+      expect(settleProblems({ before, raised: [], checks: both('still there') }).open.map(({ id }) => id)).toEqual([id])
+    })
+
+    it('keeps the rating that blocks', () => {
+      const [low, high] = [{ ...before[0]!, severity: 'low' as const }, before[1]!]
+      expect(settleProblems({ before: [low, high], raised: [{ ...blocker, severity: 'low', line: 286 }], checks: both('still there') }).open).toMatchObject([{ severity: 'high', confidence: 95 }])
+    })
+
+    it('stays two when they are at two lines, or in two files', () => {
+      expect(settleProblems({ before, raised: [], checks: [both('still there')[0]!, { id: other!, answer: 'still there', line: 292 }] }).open).toHaveLength(2)
+      const moved = [before[0]!, { ...before[1]!, path: 'src/other.ts' }]
+      expect(settleProblems({ before: moved, raised: [], checks: both('still there') }).open).toHaveLength(2)
+    })
+
+    it('stays open when a person dismissed only the other one', () => {
+      expect(settleProblems({ before, raised: [], checks: both('still there'), dismissed: new Set([id]) }).open.map(({ id }) => id)).toEqual([other])
+    })
+  })
+
   describe('two blockers with one title in one file', () => {
     const first = { ...blocker, summary: 'The promise is not awaited', line: 42 }
     const second = { ...first, line: 300 }

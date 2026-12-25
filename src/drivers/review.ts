@@ -5,11 +5,11 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts
 import { isDeepStrictEqual } from 'node:util'
 import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
 import { hasAnswer } from '../partial-review.ts'
-import { containsNestedProposals } from '../proposal-payload.ts'
+import { containsNestedProposals, parseJsonSafely } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
 import { markLostText, readReviewAnswer } from '../review-answer.ts'
 import { scrubProposal } from '../scrubber.ts'
-import { err, ok } from '../types.ts'
+import { err, isPlainObject, ok } from '../types.ts'
 import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
 import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
@@ -136,24 +136,44 @@ async function readReviewPatches(context: DriverRunContext): Promise<DiffIndex[]
   return patches.flatMap(patch => patch === null ? [] : [indexDiffLines(patch)])
 }
 
-/** Points every finding at a real source line. The quote is not needed after this step. */
-async function locateFindings(review: Review, patches: readonly DiffIndex[], context: DriverRunContext): Promise<Review> {
+/** The file of each earlier problem that the reviewer was asked about. An answer names only the id. */
+async function readEarlierPaths(context: DriverRunContext): Promise<Map<string, string>> {
+  const known = parseJsonSafely(await readSafeWorkspaceTextFile(context.sandbox.workspaceDir, '.pulld-context.json') ?? '')
+  const problems = isPlainObject(known) && Array.isArray(known.priorFindings) ? known.priorFindings.filter(isPlainObject) : []
+  return new Map(problems.flatMap(({ fingerprint, path }) => typeof fingerprint === 'string' && typeof path === 'string' ? [[fingerprint, path] as const] : []))
+}
+
+/** Points every finding, and every answer about an earlier problem, at a real source line. The quote is not needed after this step. */
+async function locateFindings(review: Review, patches: readonly DiffIndex[], earlierPaths: ReadonlyMap<string, string>, context: DriverRunContext): Promise<Review> {
   // An empty list would claim that nothing was found.
   if (!review.findings)
     return review
+  const locate = async (cited: { path: string, line?: number, quote?: string, side?: 'LEFT' | 'RIGHT' }): Promise<number | undefined> => {
+    // The workspace can hold the base commit. A changed file has other line numbers there.
+    const isHeadFile = context.job.metadata?.snapshotHeadVerified !== false || !patches.some(patch => patch.has(cited.path))
+    const headFile = isHeadFile ? await readSafeWorkspaceTextFile(context.sandbox.workspaceDir, cited.path) : null
+    return resolveFindingLine(cited, patches, headFile ?? undefined)
+  }
   let unconfirmed = 0
   const findings = await Promise.all(review.findings.map(async (finding) => {
     const { quote: _quote, line: cited, ...rest } = finding
     let line = cited
     if (patches.length > 0 && finding.path !== undefined) {
-      const { path } = finding
-      // The workspace can hold the base commit. A changed file has other line numbers there.
-      const isHeadFile = context.job.metadata?.snapshotHeadVerified !== false || !patches.some(patch => patch.has(path))
-      const headFile = isHeadFile ? await readSafeWorkspaceTextFile(context.sandbox.workspaceDir, path) : null
-      line = resolveFindingLine(finding, patches, headFile ?? undefined)
+      line = await locate({ ...finding, path: finding.path })
       if (line === undefined && cited !== undefined)
         unconfirmed++
     }
+    return { ...rest, ...(line !== undefined ? { line } : {}) }
+  }))
+  // An answer has no quote. The reviewer cites the same line in the finding, and there the quote gave the right one.
+  const priorChecks = await Promise.all((review.priorChecks ?? []).map(async (check) => {
+    const { line: cited, ...rest } = check
+    const paths = [...earlierPaths].flatMap(([id, path]) => id.startsWith(check.id) ? [path] : [])
+    const [path] = paths
+    if (patches.length === 0 || cited === undefined || path === undefined || paths.length > 1)
+      return check
+    const twin = review.findings!.findIndex(finding => finding.path === path && finding.line === cited)
+    const line = findings[twin]?.line ?? await locate({ path, line: cited })
     return { ...rest, ...(line !== undefined ? { line } : {}) }
   }))
   if (unconfirmed > 0) {
@@ -163,7 +183,7 @@ async function locateFindings(review: Review, patches: readonly DiffIndex[], con
       summary: `Line not confirmed for ${unconfirmed} ${unconfirmed === 1 ? 'finding' : 'findings'}. Showing the file only.`,
     })
   }
-  return { ...review, findings }
+  return { ...review, findings, ...(review.priorChecks ? { priorChecks } : {}) }
 }
 
 /** Validate every review before publication. Only retry empty, read-only turns. */
@@ -183,7 +203,7 @@ export async function runReviewTurn(
   let usage: Usage | undefined
   let correction: string | undefined
   // Read the patch first. A trusted agent may edit its workspace.
-  const patches = await readReviewPatches(context)
+  const [patches, earlierPaths] = await Promise.all([readReviewPatches(context), readEarlierPaths(context)])
   while (true) {
     // Some drivers stream assistant messages that are absent from the final answer.
     let streamedFeedback = false
@@ -213,7 +233,7 @@ export async function runReviewTurn(
     const allowed = context.job.allowedOutputs
     const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback, context.allowPartialReview, options.allowText)
     if (response._tag === 'Complete') {
-      const review = await locateFindings(response.review, patches, context)
+      const review = await locateFindings(response.review, patches, earlierPaths, context)
       const proposals = response.proposals.map(p => p === response.review ? review : p)
       return ok({ ...turn, proposals, review, ...(usage ? { usage } : {}) })
     }

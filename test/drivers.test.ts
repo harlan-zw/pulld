@@ -1243,16 +1243,16 @@ describe('claude driver', () => {
 
 describe('review finding lines', () => {
   const finding = { summary: 'Bug', proof: 'It breaks.', severity: 'high', confidence: 90 }
-  const review = (findings: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings }] })
+  const review = (findings: unknown[], priorChecks?: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings, priorChecks }] })
 
-  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string) {
+  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string, priorChecks?: unknown[]) {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-lines-'))
     try {
       for (const [name, text] of Object.entries(files))
         await writeFile(join(workspaceDir, name), text)
       if (linkTo)
         await symlink(linkTo, join(workspaceDir, 'link'))
-      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings) })}\n`] }])
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings, priorChecks) })}\n`] }])
       const { ctx, events } = makeContext({
         job: makeJob({ allowedOutputs: ['post_review'], metadata }),
         sandbox: { workspaceDir, agentConfigDir: '/tmp/pulld-config', mcps: {} },
@@ -1332,6 +1332,30 @@ describe('review finding lines', () => {
   it('leaves lines alone when the workspace has no patch', async () => {
     const { result } = await reviewWith({}, [{ ...finding, path: 'a.ts', line: 7, quote: 'const last = 3' }])
     expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts', line: 7 }])
+  })
+
+  describe('in the answers about earlier problems', () => {
+    // The first file of a patch has six lines above its first line, when it is new.
+    const created = ['diff --git a/new.ts b/new.ts', 'new file mode 100644', 'index 0000000..1111111', '--- /dev/null', '+++ b/new.ts', '@@ -0,0 +1,20 @@', ...Array.from({ length: 20 }, (_, i) => `+const line${i + 1} = ${i + 1}`), ''].join('\n')
+    const [one, two] = ['1'.repeat(64), '2'.repeat(64)]
+    const context = JSON.stringify({ priorFindings: [{ fingerprint: one, path: 'new.ts', line: 3 }, { fingerprint: two, path: 'a.ts', line: 101 }] })
+    const files = { '.pulld-diff.patch': `${created}${patch}`, '.pulld-context.json': context }
+
+    it('follows the finding that the same answer places by its text', async () => {
+      const { result } = await reviewWith(files, [{ ...finding, path: 'new.ts', line: 16, quote: 'const line10 = 10' }], {}, undefined, [{ id: one, answer: 'still there', line: 16 }])
+      expect(result.review).toMatchObject({ findings: [{ line: 10 }], priorChecks: [{ id: one, answer: 'still there', line: 10 }] })
+    })
+
+    it('turns a patch row into the source line, and drops a line that the file does not have', async () => {
+      const row = `${created}${patch}`.split('\n').indexOf('+const last = 3') + 1
+      const { result } = await reviewWith(files, [], {}, undefined, [{ id: two.slice(0, 16), answer: 'cannot tell', line: row }, { id: one, answer: 'gone', line: 900 }])
+      expect(result.review.priorChecks).toEqual([{ id: two.slice(0, 16), answer: 'cannot tell', line: 103 }, { id: one, answer: 'gone' }])
+    })
+
+    it('leaves the line alone when nobody knows the file', async () => {
+      const { result } = await reviewWith(files, [], {}, undefined, [{ id: '3'.repeat(64), answer: 'gone', line: 900 }])
+      expect(result.review.priorChecks).toEqual([{ id: '3'.repeat(64), answer: 'gone', line: 900 }])
+    })
   })
 
   it('asks for the source line and its text', () => {
