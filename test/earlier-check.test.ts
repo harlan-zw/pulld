@@ -129,7 +129,7 @@ describe('earlier problems after Claude Code\'s own review', () => {
     // The second turn is not the security check, so it must not say so.
     expect(lines).toEqual([expect.stringMatching(/^Reading /), expect.stringMatching(/^Reviewing 2 changed files/), 'Checking the earlier problems. This can take up to 6 more minutes.'])
     expect(own!.model).toBeUndefined()
-    expect(check!.model).toBe('claude-sonnet-5-5')
+    expect(check!.model).toBe('sonnet')
     expect(check!.prompt).toContain('priorFindings')
     // A real agent mistyped two of 13 ids with 64 characters. It then counts as no answer.
     expect(check!.ids).toEqual([expect.stringMatching(/^[a-f\d]{8}$/)])

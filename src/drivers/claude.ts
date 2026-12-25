@@ -403,6 +403,8 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
       if (typeof parsed.claude_code_version === 'string')
         version = parsed.claude_code_version
+      if (parsed.type === 'system' && parsed.subtype === 'init' && typeof parsed.model === 'string')
+        ctx.onModel?.(parsed.model)
 
       const isAboutReview = ownReview && Boolean(parsed.parent_tool_use_id)
       // Its own review has a reviewer. What the main turn reads there does not count.

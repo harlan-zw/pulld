@@ -769,7 +769,7 @@ describe('startPulldDaemon', () => {
       profileModels: { claude: 'claude-profile-1' },
       env: {},
     })
-    expect(claudeFast).toEqual({ claimedModel: 'claude-haiku-5-5', driverModel: 'claude-haiku-5-5' })
+    expect(claudeFast).toEqual({ claimedModel: 'haiku', driverModel: 'haiku' })
 
     // 4. Multi-provider failover (backend: 'auto') does NOT leak global PULLD_MODEL into fallback codex driver.
     const failoverCodex = await runScenario({
@@ -800,7 +800,24 @@ describe('startPulldDaemon', () => {
       job: makeJob({ id: 'job-model-06', backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
       env: {},
     })
-    expect(defaultFlagship).toEqual({ claimedModel: 'claude-opus-5-5', driverModel: 'claude-opus-5-5' })
+    expect(defaultFlagship).toEqual({ claimedModel: 'opus', driverModel: 'opus' })
+
+    // We ask for the family, and only the agent knows which model that is today. The comment must name that one.
+    const naming = (...names: string[]): AgentDriver => ({
+      ...makeDriver('claude'),
+      run: async (ctx) => {
+        names.forEach(name => ctx.onModel?.(name))
+        return ok({ finalText: '', proposals: [] })
+      },
+    })
+    const claims = async (id: string, driver: AgentDriver) => {
+      const at = sockets.length
+      await runScenario({ job: makeJob({ id, backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }), drivers: [driver], env: {} })
+      return sockets[at]!.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === 'job.claimed' ? [f.event.model] : [])
+    }
+    expect(await claims('job-model-named-01', naming('claude-opus-5-6', 'claude-opus-5-6'))).toEqual(['opus', 'claude-opus-5-6'])
+    // A name that the relay would refuse stays out, because that would cost the job its event.
+    expect(await claims('job-model-named-02', naming('', 'x'.repeat(129)))).toEqual(['opus'])
 
     const invalidEnvTier = await runScenario({
       job: makeJob({ id: 'job-model-07', backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
@@ -1386,7 +1403,7 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(httpRun).toHaveBeenCalledTimes(1)
       expect(httpSawDirtyFile).toBe(false)
-      expect(claudeModels).toEqual(['claude-opus-5-5'])
+      expect(claudeModels).toEqual(['opus'])
       expect(httpModels).toEqual([undefined])
 
       const job1Events = eventsFor('job-failover-01')
@@ -1396,7 +1413,7 @@ describe('startPulldDaemon', () => {
         summary: 'Provider claude reached its usage limit; failing over to http.',
       })
       expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true, asksEarlier: true },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'opus', checksEarlier: true, asksEarlier: true },
         { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http', checksEarlier: true, asksEarlier: true },
       ])
       expect(job1Events).toContainEqual({
@@ -1554,7 +1571,7 @@ describe('startPulldDaemon', () => {
 
       expect(claudeRun).toHaveBeenCalledTimes(3)
       expect(eventsFor('job-after-resume').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true, asksEarlier: true },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'opus', checksEarlier: true, asksEarlier: true },
       ])
 
       // 6. Explicit provider-specific job.model with backend='auto' neither fails over nor gets cooldown-rerouted.
@@ -1954,7 +1971,7 @@ describe('startPulldDaemon', () => {
       })
       expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
         { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex', checksEarlier: true, asksEarlier: true },
-        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true, asksEarlier: true },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'claude', model: 'opus', checksEarlier: true, asksEarlier: true },
       ])
       expect(job1Events).toContainEqual({
         type: 'job.proposal',

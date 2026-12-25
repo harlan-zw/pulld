@@ -1970,14 +1970,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         incrementTodayLaneCount(lane)
       }
       claimedBackend = activeDriver.id
-      emitJobEvent(job.id, {
+      const claim = (backend: ConcreteAgentBackend) => emitJobEvent(job.id, {
         type: 'job.claimed',
         daemonId,
-        backend: activeDriver.id,
+        backend,
         ...(activeModel ? { model: activeModel } : {}),
         checksEarlier: true,
         asksEarlier: true,
       })
+      claim(activeDriver.id)
       const queuedAt = job.metadata?.queuedAt
       const liveCheckUntil = typeof queuedAt === 'number' && now() - queuedAt > LONG_WAIT_MS ? now() + LIVE_CHECK_MS : 0
 
@@ -2119,6 +2120,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         onProcess: (pid: number) => {
           if (Number.isInteger(pid) && pid > 0)
             entry.pids.add(pid)
+        },
+        // The comment names the model of the last claim. The relay refuses an event with a name over 128 characters.
+        onModel: (name: string) => {
+          if (!activeDriver || name === activeModel || !name.trim() || name.length > 128)
+            return
+          activeModel = name
+          claim(activeDriver.id)
         },
       })
 
@@ -2297,14 +2305,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   stream: 'system',
                   summary: failoverMessage,
                 })
-                emitJobEvent(job.id, {
-                  type: 'job.claimed',
-                  daemonId,
-                  backend: activeDriver.id,
-                  ...(activeModel ? { model: activeModel } : {}),
-                  checksEarlier: true,
-                  asksEarlier: true,
-                })
+                claim(activeDriver.id)
                 turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
                 continue
               }

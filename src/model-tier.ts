@@ -5,7 +5,7 @@ import { err, ok } from './types.ts'
 /**
  * Capacity tier for provider-agnostic model selection.
  *
- * Defaults to `flagship` (Opus 5.5 class) so workflows and env files never need
+ * Defaults to `flagship` (the newest Opus) so workflows and env files never need
  * to bake literal model IDs when using the default tier.
  */
 export type ModelTier = 'flagship' | 'standard' | 'fast'
@@ -23,10 +23,12 @@ export const PROVIDER_MODEL_ENV_KEYS: Record<ConcreteAgentBackend, string> = {
 }
 
 export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier, string | undefined>> = {
+  // Claude Code gives the newest model of a family for its name. A version here gets old, and nobody notices.
+  // The driver reports which one answered, through `onModel`.
   claude: {
-    flagship: 'claude-opus-5-5',
-    standard: 'claude-sonnet-5-5',
-    fast: 'claude-haiku-5-5',
+    flagship: 'opus',
+    standard: 'sonnet',
+    fast: 'haiku',
   },
   codex: {
     flagship: undefined,
