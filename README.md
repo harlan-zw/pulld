@@ -15,14 +15,14 @@
 **Open source AI code review for GitHub pull requests, on your own machine.**
 A self-hosted alternative to CodeRabbit and Greptile. MIT licensed, and free on private repos.
 
-<a href="https://github.com/harlan-zw/pulld/pull/175#issuecomment-7739538920">
+<a href="https://github.com/harlan-zw/pulld/pull/401#issuecomment-8053066399">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://pulld.dev/brand/review-comment-dark.png">
-    <img src="https://pulld.dev/brand/review-comment-light.png" alt="A Pulldemon comment on a pull request. It says Blocked, 1 issue to fix before merge: keep the App signing key out of PR-controlled workflows. It names the file, the line and the fix." width="793">
+    <img src="https://pulld.dev/brand/review-comment-light.png" alt="A Pulldemon comment on a pull request. It says: Fix 2 problems before you merge. SQL injection in order search, and a coupon percent that is never divided by 100. Each one names the file, the line and the fix." width="793">
   </picture>
 </a>
 
-This is a real comment from one of our own pull requests. [Read it on GitHub](https://github.com/harlan-zw/pulld/pull/175#issuecomment-7739538920).
+This is a real comment on a small test shop. We put two bugs in the change on purpose, and Pulldemon found both. [Read it on GitHub](https://github.com/harlan-zw/pulld/pull/401#issuecomment-8053066399).
 
 ## Try it
 

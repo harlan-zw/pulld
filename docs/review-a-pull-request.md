@@ -121,5 +121,6 @@ No AI model runs then. Our comment says that nobody reviewed the commit, and the
 
 - **What counts:** Markdown, licenses and changelogs. Every changed file must be one of them.
 - **What always gets a review:** files that an agent or a program reads, such as `AGENTS.md`, `REVIEW.md`, a `skills` folder, `.mdx` and `robots.txt`. So does a protected or sensitive file.
+- **When it may merge by itself**, because of `autoMerge: true` or the label for auto-merge, it still gets a review. Only a review can start the merge.
 - **After a review that found a problem:** the next push gets a review, until no problem is open.
 - **To get a review anyway:** run the workflow again. With the App, run the check `pulld / review` again. The review command in a comment works too.

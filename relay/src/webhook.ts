@@ -1558,9 +1558,9 @@ export async function preparePlane1WebhookJob(options: {
     // Without an author, a person asked for this review with a button.
     const skip = options.event.authored && await decideSkip(verifiedPr.pull, { owner: options.event.owner, repoPath, github }, rules)
     const openBlocker = hasOpenBlocker({ review: previousReview, problems: earlier.problems, lostBlockers: earlier.lostBlockers, dismissed: new Set(earlier.closed.map(({ id }) => id)) })
-    // Who takes the skip line away asks for a review. An open problem needs one too.
+    // Who takes the skip line away asks for a review. An open problem needs one too, and so does a change that may merge by itself.
     const onlyDocs = skip?._tag !== 'Skip' && options.event.authored !== undefined && !options.event.wantsReviewAgain
-      && effectivePolicy.skipProseOnly && rules !== undefined && earlier.problems.length === 0 && !openBlocker && changesOnlyDocs(compare.files, rules.floor)
+      && effectivePolicy.skipProseOnly && !effectivePolicy.autoMergeEnabled && rules !== undefined && earlier.problems.length === 0 && !openBlocker && changesOnlyDocs(compare.files, rules.floor)
     const skipsReview = skip?._tag === 'Skip' || onlyDocs
     if (earlier.comment && (options.event.wantsReviewAgain ? skippedCommit !== verifiedPr.headSha : skipsReview && lastReviewedSha === verifiedPr.headSha.toLowerCase()))
       return ok({ _tag: 'NothingToDo', reason: `Nobody skipped the newest commit of #${options.event.prNumber}, or it has a review already.` })

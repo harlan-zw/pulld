@@ -3256,9 +3256,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ? { allowed: repoConfig.allowSkipReview !== false, floor: mergeRiskFloor }
           : undefined)
       : { _tag: 'NotAsked' }
-    // A second start of the same run is a person who asks for a review now too. An open problem needs one.
+    // A second start of the same run is a person who asks for a review now too. An open problem needs one, and so does a
+    // change that may merge by itself, because only a review can start that.
     const onlyDocs = skip._tag !== 'Skip' && repoConfig.skipProseOnly === true && isAutomaticPrEvent && eventAction !== 'labeled' && !options.isRestarted
-      && allowedOutputs.includes('post_review') && !isDedicatedSecurityPass && verifiedReviewInputs
+      && allowedOutputs.includes('post_review') && !allowedOutputs.includes('enable_auto_merge') && !isDedicatedSecurityPass && verifiedReviewInputs
       && !priorOverviewLookupFailed && priorFindingsRes._tag === 'Ok' && priorFindings.size === 0 && !hasEarlierBlocker()
       && reviewFiles !== undefined && mergeRiskFloor !== undefined && changesOnlyDocs(reviewFiles, mergeRiskFloor)
     const skipsReview = skip._tag === 'Skip' || onlyDocs
