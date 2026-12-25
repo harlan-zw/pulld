@@ -269,6 +269,9 @@ Use one of four built-in presets in `.pulld.yaml` or programmatically through `p
 High-risk changes (sensitive paths, external forks, or low ease scores) always elevate to the `flagship` model tier.
 Stage 1 is a change without production code, such as documentation or tests alone.
 
+With Claude, `flagship` is the newest Opus, `standard` the newest Sonnet and `fast` the newest Haiku that your Claude Code knows. So update Claude Code to get a new one.
+The comment names the model that answered. To stay on one version, name it in the `model` input of the workflow.
+
 ```ts
 import { resolveReviewPolicy } from 'pulldemon/presets'
 

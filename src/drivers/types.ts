@@ -70,6 +70,8 @@ export interface DriverRunContext {
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void
+  /** The model that answers, as the agent names it. We can ask for "opus", and only the agent knows which one that is today. */
+  onModel?: (model: string) => void
   /** Set by a route that reads the mark of a partial review. Others refuse a review that we cannot read in full. */
   allowPartialReview?: boolean
 }

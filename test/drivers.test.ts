@@ -813,6 +813,17 @@ describe('claude driver', () => {
     })
   })
 
+  it('passes on the model that Claude names, because the family name alone says no version', async () => {
+    const { spawn } = createMockSpawn([{ pid: 1, stdoutChunks: [
+      `${JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', model: 'claude-opus-5-6' })}\n`,
+      `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 's', result: VALID_COMMENT_BLOCK })}\n`,
+    ] }])
+    const { ctx } = makeContext({ model: 'opus' })
+    const onModel = vi.fn()
+    await createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/test' } }).run({ ...ctx, onModel })
+    expect(onModel.mock.calls).toEqual([['claude-opus-5-6']])
+  })
+
   it('enforces untrusted tier flags, attaches PreToolUse guard, streams live agent.log, and resumes with --resume', async () => {
     const { spawn, calls } = createMockSpawn([
       {
