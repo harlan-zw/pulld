@@ -98,7 +98,7 @@ No AI model runs then. Our comment says that nobody reviewed the commit, and the
 
 - **Who can ask:** a person who can push to the repository, and a GitHub App of its owner. For everybody else, the line does nothing.
 - **What always gets a review:** a change to a protected or sensitive file, such as a workflow, `AGENTS.md` or `package.json`. A patch release that changes only version numbers can go without one.
-- **After a review that found a problem:** the check stays red until a new review finishes.
+- **After a review that found a problem:** the check stays red until a new review finishes, or until you [close the problem](guides/workflows.md#reply-to-a-finding).
 - **To get a review after all:** remove the line. In GitHub Actions, also run the workflow again. The review command in a comment works too.
 - **To turn this off:** set `allowSkipReview: false` in `.pulld.yaml` on the base branch.
 

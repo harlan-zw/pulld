@@ -143,6 +143,6 @@ export function renderReviewComment(options: SafePublisherOptions, report: Revie
     brand: labelBrand(options),
     footer: [disclosure, labelFooter(options)].filter(Boolean).join(' · '),
   })
-  const body = `${header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - header.length - 100, controls: options.showControls ?? true, canDismiss: options.showControls === true, ...(options.remembers ? { remembers: true } : {}), program: programName(options) })}`
+  const body = `${header}\n${renderReview(report, label, { room: GITHUB_BODY_LIMIT - header.length - 100, controls: options.showControls ?? true, canDismiss: options.showControls ?? true, ...(options.remembers ? { remembers: true } : {}), program: programName(options) })}`
   return { body, title: checkTitle(report) }
 }

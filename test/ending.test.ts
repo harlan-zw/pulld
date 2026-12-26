@@ -36,7 +36,9 @@ const answers: Extract<ReviewerFacts, { reviewer: 'answered' }>[] = [[], ...gaps
   both.flatMap(asksForChanges => both.flatMap(leavesBlocker => both.map(needsPerson => ({ reviewer: 'answered' as const, missing, verdict, asksForChanges, leavesBlocker, needsPerson }))))))
 const skips: ReviewerFacts[] = [{ reviewer: 'was not asked', because: 'the author asked' }, { reviewer: 'was not asked', because: 'only docs' }]
 const reused: ReviewerFacts = { reviewer: 'was not needed' }
-const everything: ReviewerFacts[] = [...answers, ...stops.map(stop => ({ reviewer: 'gave no answer' as const, stop })), ...skips, reused]
+/** A person closed or opened a problem after the review. */
+const followed: ReviewerFacts = { reviewer: 'was not needed', needsPerson: true }
+const everything: ReviewerFacts[] = [...answers, ...stops.map(stop => ({ reviewer: 'gave no answer' as const, stop })), ...skips, reused, followed]
 
 const doubts = both.flatMap(isPartial => both.flatMap(isHistoryUnread => both.flatMap(isPolicyUnread => both.map(requiresReview => ({ isPartial, isHistoryUnread, isPolicyUnread, requiresReview })))))
 const pulls: PullRequestFacts[] = both.flatMap(openBlocker => both.flatMap(hasCheck => (['nobody', 'a person', 'another bot', 'we', 'unknown'] satisfies AutoMergeOwner[]).flatMap(autoMerge =>
@@ -90,6 +92,31 @@ describe('the rules of every ending', () => {
     expect(endReview({ reviewer: 'answered', missing: [limited, gaps[2]!] }, calm)).toMatchObject({ check: 'red', job: 'red' })
   })
 
+  it('is red with a red job for a blocking verdict, whatever word the reviewer chose', () => {
+    expect(each(answers, (ending, facts) => facts.reviewer !== 'answered' || !['blocked', 'dismiss'].includes(String(facts.verdict)) || facts.missing.length > 0 || (ending.check === 'red' && ending.job === 'red'))).toEqual([])
+  })
+
+  it('stays grey when only an older daemon is silent about an earlier blocker', () => {
+    const calm: PullRequestFacts = { openBlocker: true, hasCheck: true, autoMerge: 'nobody' }
+    expect(endReview({ reviewer: 'answered', missing: [], verdict: 'review', leavesBlocker: true }, calm)).toMatchObject({ check: 'grey', job: 'green', mayMerge: false })
+  })
+
+  it('says that a person can end a red check only when nothing else keeps it red', () => {
+    expect(each(everything, (ending, facts, pull) => {
+      // A rejection of the whole change is no problem that a person can close.
+      const closed = facts.reviewer === 'answered' ? { ...facts, verdict: facts.verdict === 'blocked' ? 'review' as const : facts.verdict, asksForChanges: false } : facts
+      const isLeft = endReview(closed, { ...pull, openBlocker: false }).check === 'red'
+      return ending.untilClosed === true ? ending.check === 'red' && !isLeft : ending.check !== 'red' || isLeft
+    })).toEqual([])
+  })
+
+  it('needs a new review when something beside the named problems holds the merge', () => {
+    const calm: PullRequestFacts = { openBlocker: false, hasCheck: true, autoMerge: 'nobody' }
+    const review = { reviewer: 'answered', missing: [], verdict: 'blocked' } as const
+    expect(endReview(review, calm).untilClosed).toBe(true)
+    expect(endReview({ ...review, needsReview: true }, calm).untilClosed).toBeUndefined()
+  })
+
   it('has no red check over a green job', () => {
     expect(each(everything, ending => ending.check !== 'red' || ending.job === 'red')).toEqual([])
   })
@@ -124,5 +151,6 @@ it('lets a person clear a blocker, and not a request for changes that names none
   expect(hasOpenBlocker({ ...earlier, dismissed: new Set() })).toBe(true)
   expect(hasOpenBlocker({ ...earlier, dismissed: closed })).toBe(false)
   expect(hasOpenBlocker({ ...earlier, dismissed: closed, lostBlockers: 1 })).toBe(true)
+  expect(hasOpenBlocker({ ...earlier, review: { ...earlier.review, result: 'dismiss' }, dismissed: closed })).toBe(true)
   expect(hasOpenBlocker({ review: { result: 'blocked', problems: [] }, problems: [], lostBlockers: 0, dismissed: closed })).toBe(true)
 })

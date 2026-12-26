@@ -10,6 +10,7 @@ on:
     paths:
       - 'relay/**'
       - src/action/plan-limit.ts
+      - src/action/show-ending.ts
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/checks.ts
@@ -51,6 +52,7 @@ on:
       - src/proposal-payload.ts
       - src/protocol.ts
       - src/publisher/earlier.ts
+      - src/publisher/follow-check.ts
       - src/publisher/issue.ts
       - src/publisher/memory.ts
       - src/publisher/patch.ts
@@ -75,6 +77,7 @@ on:
     paths:
       - 'relay/**'
       - src/action/plan-limit.ts
+      - src/action/show-ending.ts
       - src/advisory/index.ts
       - src/agent-files.ts
       - src/core/checks.ts
@@ -116,6 +119,7 @@ on:
       - src/proposal-payload.ts
       - src/protocol.ts
       - src/publisher/earlier.ts
+      - src/publisher/follow-check.ts
       - src/publisher/issue.ts
       - src/publisher/memory.ts
       - src/publisher/patch.ts

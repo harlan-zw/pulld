@@ -319,7 +319,34 @@ export async function publishPostReview(
     ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
     ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
   })
-  const { body: overviewBody, title } = renderReviewComment(commentOptions, report, header)
+  const resolvedRootCommentIds = new Set<number>()
+  const resolvedIds = new Set<string>()
+  for (const rawThread of threads ?? []) {
+    const thread = githubObject(rawThread)
+    const comments = githubObject(thread?.comments)
+    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
+    if (thread?.isResolved !== true)
+      continue
+    if (githubId(comment?.databaseId))
+      resolvedRootCommentIds.add(comment.databaseId)
+    if (typeof comment?.body === 'string')
+      extractFindingFingerprints(comment.body).forEach(id => resolvedIds.add(id))
+  }
+  const isInDiffForInline = (path: string, line: number, side?: 'LEFT' | 'RIGHT'): boolean => {
+    if (addedLines === undefined || side === 'LEFT')
+      return true
+    const fileLines = addedLines.get(normalizeInlinePath(path))
+    return fileLines !== undefined && fileLines.has(line)
+  }
+  // The review check is red while a blocking problem is open, so a person must be able to close each one. A reply in its
+  // thread does that. A line outside the diff gets no thread, and on a fork no reply closes anything, so there it is a box.
+  const closesByReply = options.remembers !== false && isBotLogin(trustOptions.actorLogin ?? 'github-actions[bot]')
+  const threadIds = new Set([...ownThreads.map(({ problem }) => problem.id), ...resolvedIds])
+  const raisedIds = new Set(settled.open.slice(0, settled.raised).map(({ id }) => id))
+  const getsThread = ({ id, path, line, side }: ReviewFindingProposal & { id: string }) => threadIds.has(id)
+    || (raisedIds.has(id) && path !== undefined && line !== undefined && isInDiffForInline(path, line, side))
+  const withoutReply = settled.open.filter(finding => isBlockingFinding(finding) && !(closesByReply && getsThread(finding))).map(({ id }) => id)
+  const { body: overviewBody, title } = renderReviewComment(commentOptions, { ...report, withoutReply }, header)
   // The caller can still show the review somewhere else.
   if (overviewSearch._tag === 'Err')
     return err({ ...overviewSearch.error, review: { body: overviewBody } })
@@ -368,20 +395,6 @@ export async function publishPostReview(
   }
   const failBesideComment = (error: TaskFailure) => err({ ...error, review: { body: overviewBody, output } })
 
-  const resolvedRootCommentIds = new Set<number>()
-  const resolvedIds = new Set<string>()
-  for (const rawThread of threads ?? []) {
-    const thread = githubObject(rawThread)
-    const comments = githubObject(thread?.comments)
-    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
-    if (thread?.isResolved !== true)
-      continue
-    if (githubId(comment?.databaseId))
-      resolvedRootCommentIds.add(comment.databaseId)
-    if (typeof comment?.body === 'string')
-      extractFindingFingerprints(comment.body).forEach(id => resolvedIds.add(id))
-  }
-
   // 2. Post deduplicated inline finding threads with an empty review body (zero duplicate timeline boxes).
   interface CandidateInlineComment {
     fingerprint: string
@@ -392,12 +405,6 @@ export async function publishPostReview(
   }
   const candidates: CandidateInlineComment[] = []
   const seenBatchFingerprints = new Set<string>()
-  const isInDiffForInline = (path: string, line: number, side?: 'LEFT' | 'RIGHT'): boolean => {
-    if (addedLines === undefined || side === 'LEFT')
-      return true
-    const fileLines = addedLines.get(normalizeInlinePath(path))
-    return fileLines !== undefined && fileLines.has(line)
-  }
   if (scopedFindings !== undefined) {
     // The rest of the open list comes from earlier reviews, and those have a thread already.
     for (const finding of settled.open.slice(0, settled.raised)) {
@@ -493,13 +500,17 @@ export async function publishPostReview(
     if (commentsPageRes._tag === 'Err')
       return failBesideComment(commentsPageRes.error)
 
-    const toPost: Array<Omit<CandidateInlineComment, 'fingerprint'>> = []
-    for (const { fingerprint, ...comment } of candidates) {
-      if (existingFingerprints.has(fingerprint))
+    const toPost: CandidateInlineComment[] = []
+    const refused: string[] = []
+    const asComment = ({ fingerprint: _fingerprint, ...comment }: CandidateInlineComment) => comment
+    for (const comment of candidates) {
+      if (existingFingerprints.has(comment.fingerprint))
         continue
       const path = normalizeInlinePath(comment.path)
       // A nearby thread represents this finding even when the reviewer reworded it.
-      if (!existingBotLocations.some(existing => existing.path === path && Math.abs(existing.line - comment.line) <= 5))
+      if (existingBotLocations.some(existing => existing.path === path && Math.abs(existing.line - comment.line) <= 5))
+        refused.push(comment.fingerprint)
+      else
         toPost.push(comment)
     }
 
@@ -510,7 +521,7 @@ export async function publishPostReview(
           ...(options.headSha ? { commit_id: options.headSha } : {}),
           event: 'COMMENT',
           body: '',
-          comments: toPost,
+          comments: toPost.map(asComment),
         },
         signal,
       })
@@ -522,7 +533,10 @@ export async function publishPostReview(
       else if (reviewRes.error.message.includes('HTTP 422')) {
         // One or more lines sit outside the diff hunk. Try posting valid comments one by one
         // and skip out-of-diff items cleanly: every finding is already listed in the canonical overview.
-        if (toPost.length > 1) {
+        if (toPost.length === 1) {
+          refused.push(toPost[0]!.fingerprint)
+        }
+        else {
           for (const single of toPost) {
             const singleRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
               method: 'POST',
@@ -530,7 +544,7 @@ export async function publishPostReview(
                 ...(options.headSha ? { commit_id: options.headSha } : {}),
                 event: 'COMMENT',
                 body: '',
-                comments: [single],
+                comments: [asComment(single)],
               },
               signal,
             })
@@ -542,12 +556,26 @@ export async function publishPostReview(
             else if (!singleRes.error.message.includes('HTTP 422')) {
               return failBesideComment(singleRes.error)
             }
+            else {
+              refused.push(single.fingerprint)
+            }
           }
         }
       }
       else {
         return failBesideComment(reviewRes.error)
       }
+    }
+    // Our comment is out already, so these get their box with a second edit.
+    const boxed = settled.open.filter(finding => isBlockingFinding(finding) && refused.includes(finding.id) && !withoutReply.includes(finding.id)).map(({ id }) => id)
+    if (boxed.length > 0 && (options.showControls ?? true) && overviewId > 0) {
+      const edited = await github.request('comment', `${repoPath}/issues/comments/${overviewId}`, {
+        method: 'PATCH',
+        body: { body: renderReviewComment(commentOptions, { ...report, withoutReply: [...withoutReply, ...boxed] }, header).body },
+        signal,
+      })
+      if (edited._tag === 'Err')
+        return failBesideComment(edited.error)
     }
   }
 

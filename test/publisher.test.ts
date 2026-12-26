@@ -2100,6 +2100,10 @@ describe('createSafeOutputsPublisher', () => {
       }
       if (method === 'PATCH' && url.pathname.includes('/pulls/comments/'))
         patchedRoots.push(url.pathname)
+      if (method === 'PATCH' && url.pathname.endsWith('/issues/comments/880')) {
+        overviewBody = String(body?.body ?? '')
+        return new Response(JSON.stringify({ id: 880 }), { status: 200 })
+      }
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
 
@@ -2175,6 +2179,10 @@ describe('createSafeOutputsPublisher', () => {
     expect(overviewBody).not.toContain('pulld:action:fix:')
     expect(overviewBody).toContain(`  - [ ] Open an issue for this <!-- pulld:action:file-issue:${followUpFp} -->`)
     expect(overviewBody).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${followUpFp} -->`)
+    // A blocker beside the thread of another problem gets no thread, so only a box can close it.
+    expect(overviewBody.match(/^ {3}- \[ \] Dismiss/gm)).toHaveLength(2)
+    for (const summary of ['Slightly reworded finding 3 lines below existing bot thread', 'Boundary finding exactly 5 lines above existing bot thread'])
+      expect(overviewBody).toContain(`pulld:action:dismiss:${findingFingerprint({ path: 'src/handler.ts', summary })} -->`)
 
     expect(resolvedThreads).toEqual([])
     expect(patchedRoots).toEqual([])

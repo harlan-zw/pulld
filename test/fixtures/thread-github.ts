@@ -39,6 +39,16 @@ export interface ReviewComment {
   pull_request_url: string
 }
 
+interface OwnCheck {
+  id: number
+  name: string
+  head_sha: string
+  status: string
+  conclusion: string | null
+  output: { title: string, summary: string }
+  app: { id: number }
+}
+
 /** A comment in the conversation of a pull request, other than our review. */
 export interface Note {
   id: number
@@ -68,13 +78,22 @@ export function threadGitHub(route: Route, bot = APP) {
     /** What a push replaced, by commit. */
     older: {} as Record<string, Record<string, string>>,
     changed: ['src/a.ts'],
+    /** Files on which GitHub refuses a comment, because the line is not in the diff. */
+    outsideDiff: [] as string[],
     /** More proposals of the agent after its review. */
     extra: [] as SafeOutputProposal[],
     /** Runs before GitHub answers a call, and can answer instead. */
     before: undefined as undefined | ((call: string) => Promise<Response | void> | Response | void),
     after: undefined as undefined | ((call: string) => Promise<Response | void> | Response | void),
     autoMerge: false,
+    /** No machine takes a job of the Action. */
+    isOffline: false,
     check: undefined as string | undefined,
+    /** Our own checks, oldest first. GitHub keeps each one on its commit. */
+    checks: [] as OwnCheck[],
+    /** The job of the last run is red. The App has no job. */
+    jobFails: undefined as boolean | undefined,
+    body: '',
     headRepository: repository,
     permissions: { owner: 'admin', reader: 'read' } as Record<string, string>,
     comments: [] as ReviewComment[],
@@ -125,7 +144,7 @@ export function threadGitHub(route: Route, bot = APP) {
     state: 'open',
     draft: false,
     title: 'Change',
-    body: '',
+    body: state.body,
     node_id: 'PR_7',
     mergeable: true,
     mergeable_state: 'clean',
@@ -170,6 +189,8 @@ export function threadGitHub(route: Route, bot = APP) {
       return comment ? Response.json(comment) : Response.json({}, { status: 404 })
     }
     if (/^\/pulls\/\d+\/reviews$/.test(path)) {
+      if (sent.comments?.some((comment: { path: string }) => state.outsideDiff.includes(comment.path)))
+        return Response.json({ message: 'Unprocessable Entity' }, { status: 422 })
       sent.comments?.forEach((comment: { path: string, line: number, body: string }) => add({ ...comment, original_line: comment.line, user: bot, pull: number }))
       return Response.json({ id: 5 }, { status: 201 })
     }
@@ -198,6 +219,8 @@ export function threadGitHub(route: Route, bot = APP) {
     const login = /^\/collaborators\/([^/]+)\/permission$/.exec(path)?.[1]
     if (login)
       return Response.json({ permission: state.permissions[decodeURIComponent(login)] ?? 'none' })
+    if (path === '/contents/.pulld.yaml' && state.policy)
+      return Response.json({ type: 'file', encoding: 'base64', size: state.policy.length, content: Buffer.from(state.policy).toString('base64') })
     if (path.startsWith('/contents/')) {
       const ref = url.searchParams.get('ref')!
       const text = (ref === state.head ? state.files : state.older[ref])?.[path.replace('/contents/', '')]
@@ -251,14 +274,26 @@ export function threadGitHub(route: Route, bot = APP) {
     }
     if (path === '/branches/main')
       return Response.json({ protected: false })
-    if (path.startsWith('/check-runs'))
+    if (path.startsWith('/check-runs')) {
+      const known = state.checks.find(({ id }) => id === Number(path.split('/')[2]))
+      const check = Object.assign(known ?? { id: ++lastId, conclusion: null, app: { id: 42 } }, sent) as OwnCheck
+      if (!known)
+        state.checks.push(check)
       state.check = sent.conclusion ?? state.check
+      return Response.json(check, { status: known ? 200 : 201 })
+    }
+    const commit = /^\/commits\/(\w+)\/check-runs$/.exec(path)?.[1]
+    if (commit) {
+      const test = { id: 8, name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }
+      // GitHub shows only the newest check of each name.
+      const own = state.checks.filter(({ head_sha: sha }) => sha === commit).slice(-1)
+      const runs = [test, ...own].filter(({ name }) => name === (url.searchParams.get('check_name') ?? name))
+      return Response.json({ total_count: runs.length, check_runs: runs })
+    }
     if (/^\/issues\/\d+\/labels\/.+/.test(path) && method === 'DELETE') {
       state.labels.get(number)?.delete(decodeURIComponent(path.split('/').at(-1)!))
       return Response.json([])
     }
-    if (/\/check-runs$/.test(path))
-      return method === 'GET' ? Response.json({ total_count: 1, check_runs: [{ id: 8, name: 'test', status: 'completed', conclusion: 'success', app: { id: 15368 } }] }) : Response.json({ id: 5 }, { status: 201 })
     if (path.endsWith('/status'))
       return Response.json({ state: 'success', statuses: [], total_count: 0 })
     return Response.json(path.startsWith('/rules/') || path.endsWith('/labels') ? [] : {})
@@ -277,8 +312,11 @@ export function threadGitHub(route: Route, bot = APP) {
     const eventPayload = { repository: { full_name: repository, default_branch: 'main' }, installation: { id: 1 }, ...payload }
     if (route === 'GitHub App') {
       const event = classifyWebhookEvent({ eventName, payload: eventPayload, botHandle: 'pulld' } as never)
-      if (event._tag === 'InteractiveControl')
-        await answerBoxWebhook({ event, appAuth, fetch: answer })
+      if (event._tag === 'InteractiveControl') {
+        const answered = await answerBoxWebhook({ event, appAuth, fetch: answer })
+        if (answered._tag === 'Err')
+          throw new Error(answered.error.message)
+      }
       if (event._tag !== 'ReviewPr' && event._tag !== 'ReviewCommentReply')
         return
       const prepared = await preparePlane1WebhookJob({ event, deliveryId: `d${++lastId}`, origin: 'https://relay.example', pool: 'default', autoMergePaused: false, appAuth, fetch: answer })
@@ -327,18 +365,20 @@ export function threadGitHub(route: Route, bot = APP) {
         if (!String(input).endsWith('/v1/jobs'))
           return answer(input, init)
         job = JSON.parse(String(init?.body)) as JobSpec
-        return Response.json({ id: job.id, connectedWorkers: 1 }, { status: 201 })
+        return Response.json({ id: job.id, connectedWorkers: state.isOffline ? 0 : 1 }, { status: 201 })
       },
       createWebSocket: () => {
         const listeners = new Map<string, (event: unknown) => void>()
         const socket: ActionWebSocket = { readyState: 1, send: () => {}, close: () => listeners.get('close')?.({}), addEventListener: (type, listener) => listeners.set(type, listener) }
         queueMicrotask(() => {
           listeners.get('open')?.({})
-          const events: JobEventPayload[] = [
-            { type: 'job.claimed', daemonId: 'd1', backend: 'claude', checksEarlier: true, asksEarlier: true },
-            ...agent(job!).map(proposal => ({ type: 'job.proposal', round: 1, proposal }) as const),
-            { type: 'job.completed', status: 'succeeded' },
-          ]
+          const events: JobEventPayload[] = state.isOffline
+            ? []
+            : [
+                { type: 'job.claimed', daemonId: 'd1', backend: 'claude', checksEarlier: true, asksEarlier: true },
+                ...agent(job!).map(proposal => ({ type: 'job.proposal', round: 1, proposal }) as const),
+                { type: 'job.completed', status: 'succeeded' },
+              ]
           events.forEach((event, index) => listeners.get('message')?.({ data: JSON.stringify({ _tag: 'RelayEvent', event: { ...event, seq: index + 1, ts: index + 1, jobId: job!.id } }) }))
         })
         return socket
@@ -346,6 +386,7 @@ export function threadGitHub(route: Route, bot = APP) {
     })
     if (result._tag === 'Err')
       throw new Error(result.error.message)
+    state.jobFails = result.value.shouldFail
     return job
   }
 
