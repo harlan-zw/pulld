@@ -119,7 +119,7 @@ import { asksWithoutProblem, CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, has
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
-import { verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
+import { readMergedFiles, verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -569,6 +569,9 @@ const MAX_AGENT_TRACE_ENTRIES = 100
 const MAX_AGENT_TRACE_BYTES = 12 * 1024
 const MAX_AGENT_TRACE_LINE_CHARS = 400
 const MAX_CHECK_REVIEW_CHARS = 50_000
+/** A merge can bring thousands of files, and the reviewer pays for each name. */
+const MAX_NAMED_MERGED_FILES = 100
+const ALREADY_MERGED_PROMPT = 'This change also merged the default branch. `alreadyMerged` in `.pulld-context.json` names the files that came with it, and `.pulld-diff.patch` leaves them out. Do not review them.'
 
 function sanitizeHttpsRunUrl(rawUrl: string | undefined): string | undefined {
   if (!rawUrl)
@@ -3031,6 +3034,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let checksEarlier = false
   let hasEarlierProblems = false
   let earlierProblems: StoredProblem[] = []
+  const openProblemPaths = new Set<string>()
   let lostBlockers = 0
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
@@ -3221,6 +3225,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       effectiveContextJson = { ...(effectiveContextJson ?? {}), priorFindings: [...priorFindings.values()] }
       effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${EARLIER_PROBLEMS_PROMPT}`
       hasEarlierProblems = true
+      const knownRenames = readRenames(reviewFiles, undefined)
+      for (const entry of priorFindings.values()) {
+        if (typeof entry.path === 'string') {
+          openProblemPaths.add(entry.path)
+          const moved = knownRenames.get(entry.path)
+          if (moved)
+            openProblemPaths.add(moved)
+        }
+      }
     }
     if (priorFindingsRes._tag === 'Err') {
       log(`[pulld] system: Warning: failed to inspect prior inline review findings: ${priorFindingsRes.error.message}`)
@@ -3625,13 +3638,23 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const { ignorePaths } = repoConfig.policy.mergeRisk
   let capturedDiff = preparedPatch
   if (!capturedDiff && options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff) {
+    // The checkout can come from a fork, so only GitHub can say which commit is the newest one of our default branch.
+    const defaultTip = effectiveDiffBaseSha && hasGitHubAuth && payloadDefaultBranch && explicitPolicyBaseBranch && payloadDefaultBranch !== explicitPolicyBaseBranch
+      ? await githubRest('read', `${repoPath}/branches/${encodeURIComponent(payloadDefaultBranch)}`)
+      : undefined
+    const defaultSha = defaultTip?._tag === 'Ok' ? githubObject(githubObject(defaultTip.value.data)?.commit)?.sha : undefined
+    const merged = effectiveDiffBaseSha && payloadDefaultBranch && typeof defaultSha === 'string' && /^[a-f\d]{40}$/i.test(defaultSha)
+      ? { branch: payloadDefaultBranch, files: await readMergedFiles(options.workspaceDir, { baseSha: effectiveDiffBaseSha, headSha: options.headSha, defaultSha }) }
+      : undefined
     const pinned = generated?.pinned
-    capturedDiff = pinned && pinned.baseSha === effectiveDiffBaseSha && pinned.headSha === options.headSha
+    capturedDiff = !merged?.files.size && pinned && pinned.baseSha === effectiveDiffBaseSha && pinned.headSha === options.headSha
       ? pinned.patch
       : await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
           ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
           headSha: options.headSha,
           ...(ignorePaths ? { ignorePaths } : {}),
+          merged,
+          ...(openProblemPaths.size > 0 ? { keep: openProblemPaths } : {}),
         })
   }
   // A shallow checkout has no base commit, so ask GitHub for the diff.
@@ -3655,6 +3678,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   // The same list catches a file that the diff lacks for any reason.
   const unlistedFiles = capturedDiff && changedPaths ? changedPaths.filter(path => !capturedDiff!.files.includes(path)) : []
   const diffText = capturedDiff?.diff
+  const alreadyMerged = capturedDiff?.alreadyMerged
   const baseMetadata: JsonObject | undefined = options.metadata
     ? (isDedicatedSecurityPass && 'incremental' in options.metadata
         ? Object.fromEntries(Object.entries(options.metadata).filter(([key]) => key !== 'incremental'))
@@ -3748,8 +3772,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       diffFile: '.pulld-diff.patch',
       ...(capturedDiff!.omittedFiles.length > 0 ? { diffOmittedFiles: capturedDiff!.omittedFiles } : {}),
       ...(capturedDiff!.skippedFiles.length > 0 ? { diffSkippedFiles: capturedDiff!.skippedFiles } : {}),
+      ...(alreadyMerged ? { alreadyMerged: { branch: alreadyMerged.branch, files: alreadyMerged.files.slice(0, MAX_NAMED_MERGED_FILES), count: alreadyMerged.files.length } } : {}),
     }
   }
+  if (alreadyMerged)
+    effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${ALREADY_MERGED_PROMPT}`
   if (incrementalDiffText)
     snapshotExtraFiles['.pulld-incremental.patch'] = incrementalDiffText
 
@@ -3789,13 +3816,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const snapshotMaxBytes = encryptionPublicKey
       ? Math.floor((MAX_SNAPSHOT_BYTES - 4096) * 3 / 4)
       : undefined
-    // Git can clip the generated preview. Keep custom context and the repair input intact.
+    // The patch file holds the whole diff, so a review does not pay for the preview too. Keep custom context and the repair input intact.
     let snapshotContext = effectiveContextJson
     if (relatedWork.length)
       snapshotContext = { ...snapshotContext, relatedWork }
-    const generatedDiff = generated?.diff
-    if (trigger === 'pr_review' && generatedDiff && generatedDiff === snapshotContext?.diff
-      && capturedDiff && !capturedDiff.truncated && capturedDiff.diff.startsWith(generatedDiff)) {
+    if (trigger === 'pr_review' && diffText && generated?.diff && generated.diff === snapshotContext?.diff) {
       snapshotContext = { ...snapshotContext }
       delete snapshotContext.diff
     }
@@ -3952,6 +3977,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         // A review without a snapshot has no context file, as for a fork. The question needs its list.
         ...(Array.isArray(effectiveContextJson?.priorFindings) ? { priorFindings: effectiveContextJson.priorFindings.slice(0, 100) } : {}),
         ...(Array.isArray(effectiveContextJson?.closedRemarks) ? { closedRemarks: effectiveContextJson.closedRemarks } : {}),
+        ...(alreadyMerged ? { alreadyMerged: effectiveContextJson!.alreadyMerged! } : {}),
         ...(memories.length > 0 ? { remembered: memoryContext(memories) } : {}),
         ...(Array.isArray(effectiveContextJson?.closedFindings) ? { closedFindings: effectiveContextJson.closedFindings.slice(0, 100) } : {}),
       }
@@ -5418,7 +5444,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
     const renames = readRenames(reviewFiles, capturedDiff?.diff)
     const currentProblems = followRenames(earlierProblems, renames)
-    const addOpenProblems = async (review: PostReview) => withOpenProblems(review.findings ? { ...review, findings: await keepApart(githubHelper, repoPath, options.headSha, review.findings, closed) } : review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints })
+    const unreadForSettling = [...skippedFiles, ...(alreadyMerged?.files ?? [])]
+    const addOpenProblems = async (review: PostReview) => withOpenProblems(review.findings ? { ...review, findings: await keepApart(githubHelper, repoPath, options.headSha, review.findings, closed) } : review, currentProblems, { isOutdated: !checksEarlier, ...(unreadForSettling.length > 0 ? { unread: unreadForSettling } : {}), dismissed: dismissedFingerprints })
     const primaryReview = postReviewProposal && scrubActionPostReview(postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
       const scrubbedPrimary = await addOpenProblems(primaryReview)
@@ -5485,7 +5512,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
-          ...(effectiveContextJson ? { contextJson: Object.fromEntries(Object.entries(effectiveContextJson).filter(([key]) => !['closedRemarks', 'closedFindings', 'remembered'].includes(key))) } : {}),
+          ...(effectiveContextJson ? { contextJson: Object.fromEntries(Object.entries(effectiveContextJson).filter(([key]) => !['closedRemarks', 'closedFindings', 'remembered', 'alreadyMerged'].includes(key))) } : {}),
           metadata: {
             reviewRunId: jobId,
             ...(hasExplicitMetadataPrDiff ? { prDiff: baseMetadata!.prDiff! } : {}),
@@ -5856,6 +5883,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ...(skipRefused ? { skipRefused } : {}),
       gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
       ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
+      ...(alreadyMerged ? { alreadyMerged } : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
         ? describeCi(await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository, optionalChecks: repoConfig.optionalChecks }, explicitPolicyBaseBranch, undefined, checkRunId))
         : undefined,

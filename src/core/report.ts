@@ -33,6 +33,7 @@ export interface FinishedReview {
   /** The whole change, before any limit cut it. */
   diffText: string
   built?: readonly string[]
+  alreadyMerged?: ReviewReport['alreadyMerged']
   partial?: ReviewReport['partial']
   security?: ReviewReport['security']
   failsCheck?: boolean
@@ -97,6 +98,7 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
     ...(input.newLines ? { newLines: input.newLines } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
     ...(input.built?.length ? { built: input.built } : {}),
+    ...(input.alreadyMerged ? { alreadyMerged: input.alreadyMerged } : {}),
     ...(input.prose !== undefined ? { prose: input.prose } : {}),
     ...(input.textLeftOut ? { textLeftOut: input.textLeftOut } : {}),
     ...(input.skipRefused ? { skipRefused: input.skipRefused } : {}),

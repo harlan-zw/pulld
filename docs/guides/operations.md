@@ -45,6 +45,11 @@ src/api/client.ts linguist-generated
 
 A mark that the pull request itself adds does not count.
 
+Files that **came with a merge of the default branch** are named and not read. This happens when a pull request targets another branch, and that branch is behind `main`.
+The comment then says `Already on main, so not read here`. The risk rules still count these files.
+Pulldemon asks GitHub for the newest commit of the default branch, and it leaves a file out only when the change is the one that `main` made. A backport of the same lines is read.
+When nothing else is left to read, as in a release from `main`, the review reads all of it.
+
 After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
 The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
 So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
