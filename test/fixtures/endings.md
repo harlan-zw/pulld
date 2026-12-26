@@ -5,7 +5,7 @@
 | nothing found | 🟢 No problems found. | green | green | pulld:ready | off | completed, ready |
 | a small remark | 🟢 No problems found. 1 optional note. | green | green | pulld:ready | off | completed, ready |
 | a smaller problem | 🟢 No blocking problems found. 1 smaller problem. | green | green | pulld:ready | off | completed, ready |
-| a problem | 🔴 Fix 1 problem before you merge. | grey | green | pulld:blocked | off | completed, blocked |
+| a problem | 🔴 Fix 1 problem before you merge. | red | red | pulld:blocked | off | completed, blocked |
 | asks for changes, names no problem | 🔴 Please check that you want this change. | red | red | pulld:blocked | off | completed, blocked |
 | a file that a person must read | 🟡 Please read login.ts yourself. No problems found. | green | green | pulld:needs-review | off | completed, review |
 | both reviews found nothing | 🟡 Please read a.ts yourself. No problems found. | green | green | pulld:needs-review | off | completed, delicate |
@@ -55,7 +55,7 @@
 | nothing found | 🟢 No problems found. | no check | green | pulld:ready | off | completed, ready |
 | a small remark | 🟢 No problems found. 1 optional note. | no check | green | pulld:ready | off | completed, ready |
 | a smaller problem | 🟢 No blocking problems found. 1 smaller problem. | no check | green | pulld:ready | off | completed, ready |
-| a problem | 🔴 Fix 1 problem before you merge. | no check | green | pulld:blocked | off | completed, blocked |
+| a problem | 🔴 Fix 1 problem before you merge. | no check | red | pulld:blocked | off | completed, blocked |
 | asks for changes, names no problem | 🔴 Please check that you want this change. | no check | red | pulld:blocked | off | completed, blocked |
 | a file that a person must read | 🟡 Please read login.ts yourself. No problems found. | no check | green | pulld:needs-review | off | completed, review |
 | both reviews found nothing | 🟡 Please read a.ts yourself. No problems found. | no check | green | pulld:needs-review | off | completed, delicate |
@@ -105,7 +105,7 @@
 | nothing found | 🟡 Please check 1 earlier problem. | grey | green | pulld:needs-review | off | completed, review |
 | a small remark | 🟡 Please check 1 earlier problem. | grey | green | pulld:needs-review | off | completed, review |
 | a smaller problem | 🟡 Please check 1 earlier problem. | grey | green | pulld:needs-review | off | completed, review |
-| a problem | 🔴 Fix 1 problem before you merge. | grey | green | pulld:blocked | off | completed, blocked |
+| a problem | 🔴 Fix 1 problem before you merge. | red | red | pulld:blocked | off | completed, blocked |
 | asks for changes, names no problem | 🔴 Please check that you want this change. | red | red | pulld:blocked | off | completed, blocked |
 | a file that a person must read | 🟡 Please check 1 earlier problem. | grey | green | pulld:needs-review | off | completed, review |
 | both reviews found nothing | 🟡 Please check 1 earlier problem. | grey | green | pulld:needs-review | off | completed, delicate |
@@ -155,7 +155,7 @@
 | nothing found | 🟢 No problems found. | green | green | pulld:ready | on | completed, ready |
 | a small remark | 🟢 No problems found. 1 optional note. | green | green | pulld:ready | on | completed, ready |
 | a smaller problem | 🟢 No blocking problems found. 1 smaller problem. | green | green | pulld:ready | off | completed, ready |
-| a problem | 🔴 Fix 1 problem before you merge. | grey | green | pulld:blocked | off | completed, blocked |
+| a problem | 🔴 Fix 1 problem before you merge. | red | red | pulld:blocked | off | completed, blocked |
 | asks for changes, names no problem | 🔴 Please check that you want this change. | red | red | pulld:blocked | off | completed, blocked |
 | a file that a person must read | 🟡 Please read login.ts yourself. No problems found. | green | green | pulld:needs-review | off | completed, review |
 | both reviews found nothing | 🟡 Please read a.ts yourself. No problems found. | green | green | pulld:needs-review | off | completed, delicate |

@@ -147,6 +147,13 @@ describe('review --pr --post', () => {
       expect([outcome, stored]).toEqual(['clear', 'ready'])
     })
 
+    it('does not count our own red check and job', async () => {
+      const red = { status: 'completed', conclusion: 'failure' }
+      const { body, outcome } = await withChecks([{ name: 'CI / test', status: 'completed', conclusion: 'success' }, { name: 'pulld / review', ...red }, { name: 'review / pulld', ...red }])
+      expect(body).toContain('🟢 **No problems found.**')
+      expect(outcome).toBe('clear')
+    })
+
     it('names a failed check and links it', async () => {
       const { body, out, outcome, stored } = await withChecks([
         { name: 'lint', status: 'completed', conclusion: 'success' },
