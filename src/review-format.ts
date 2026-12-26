@@ -60,8 +60,8 @@ const REPOSITORY_PATTERN = /^[\w.-]+\/[\w.-]+$/
 const SHA_PATTERN = /^[a-f\d]{6,64}$/i
 const FINDING_MARKER_REGEX = /<!--\s*pulld:finding:([a-f\d]{64})\s*-->/gi
 const DISMISSED_MARKER_REGEX = /<!--\s*pulld:dismissed:([a-f\d]{64})\s*-->/gi
-const REVIEWED_SHA_MARKER_REGEX = /<!--\s*pulld:reviewed-sha:([0-9a-f]{7,40})\s*-->/i
-const REVIEWED_BASE_MARKER_REGEX = /<!--\s*pulld:reviewed-base:([^\s<>]+)\s*-->/i
+const REVIEWED_SHA_MARKER_REGEX = /^<!--\s*pulld:reviewed-sha:([0-9a-f]{7,40})\s*-->$/i
+const REVIEWED_BASE_MARKER_REGEX = /^<!--\s*pulld:reviewed-base:([^\s<>]+)\s*-->$/i
 const REPAIR_LINEAGE_MARKER_REGEX = /<!--\s*pulld:repair-round:(\d{1,4})(?::([a-f\d,]*))?\s*-->/i
 const OBSERVE_SHADOW_MARKER_REGEX = /<!--\s*pulld:observe-shadow:(\{[^>]+\})\s*-->/i
 const SHA256_HEX_REGEX = /^[a-f\d]{64}$/i
@@ -725,7 +725,12 @@ export function formatDismissedMarker(fingerprint: string): string {
   return `<!-- pulld:dismissed:${fingerprint.toLowerCase()} -->`
 }
 
-/** Extracts all dismissed finding fingerprints embedded across comment bodies. */
+/** The finding that our answer to a ticked box closes. That answer starts with the mark, so any other place is only text. */
+export function readDismissedMarker(body: string): string | undefined {
+  return /^<!-- pulld:dismissed:([a-f\d]{64}) -->\s*(?:\n|$)/i.exec(body.trimStart())?.[1]?.toLowerCase()
+}
+
+/** Extracts all dismissed finding fingerprints embedded across comment bodies. Good for a count, and never for a decision. */
 export function extractDismissedFingerprints(bodies: readonly string[]): Set<string> {
   const dismissed = new Set<string>()
   for (const body of bodies) {
@@ -846,16 +851,27 @@ function readVisibleFinding(lines: readonly string[], markerIdx: number): { summ
   return null
 }
 
+/** Reads one leading `pulld:` HTML comment marker above the visible text. */
+function readLeadingMarker(body: string, pattern: RegExp): RegExpExecArray | null {
+  for (const line of body.trimStart().split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!LEADING_PULLD_MARKER_REGEX.test(trimmed))
+      return null
+    const match = pattern.exec(trimmed)
+    if (match)
+      return match
+  }
+  return null
+}
+
 /** Extracts the reviewed commit SHA embedded in a canonical overview or thread comment. */
 export function extractReviewedSha(overviewBody: string): string | undefined {
-  const match = REVIEWED_SHA_MARKER_REGEX.exec(overviewBody)
-  return match?.[1]?.toLowerCase()
+  return readLeadingMarker(overviewBody, REVIEWED_SHA_MARKER_REGEX)?.[1]?.toLowerCase()
 }
 
 /** Extracts the reviewed base branch ref embedded in a canonical overview comment. */
 export function extractReviewedBaseRef(overviewBody: string): string | undefined {
-  const match = REVIEWED_BASE_MARKER_REGEX.exec(overviewBody)
-  return match?.[1]?.trim() || undefined
+  return readLeadingMarker(overviewBody, REVIEWED_BASE_MARKER_REGEX)?.[1]?.trim() || undefined
 }
 
 /** Reads the first visible canonical status line as plain concise text. */

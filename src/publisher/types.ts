@@ -204,6 +204,13 @@ export function isReviewAuthor(item: Record<string, unknown>, options: TrustedSt
   return options.appId === undefined && BUILTIN_TRUSTED_BOT_LOGINS.has(author)
 }
 
+/** A person, or the workflow of somebody else, can write in the same place. So a decision counts only from who we are now. */
+export function isOwnAuthor(item: Record<string, unknown>, { actorLogin, appId }: TrustedStateAuthorOptions): boolean {
+  // The settings can hold a display name, and that is nobody's login.
+  const isLogin = actorLogin !== undefined && /^[a-z\d][a-z\d-]*(?:\[bot\])?$/i.test(actorLogin.trim())
+  return isReviewAuthor(item, { ...(isLogin ? { actorLogin } : {}), ...(appId !== undefined ? { appId } : {}) })
+}
+
 export function isTrustedBotAuthor(
   item: Record<string, unknown>,
   options: TrustedStateAuthorOptions = {},
