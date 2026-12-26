@@ -303,7 +303,7 @@ export type CapturedPullRequestDiff = ReviewDiff
 export async function capturePullRequestDiffText(
   workspaceDir: string,
   baseRef: string | undefined,
-  options?: { baseSha?: string, headSha?: string, ignorePaths?: readonly string[], merged?: MergedFiles<ReadonlySet<string>> | undefined },
+  options?: { baseSha?: string, headSha?: string, ignorePaths?: readonly string[], merged?: MergedFiles<ReadonlySet<string>> | undefined, keep?: ReadonlySet<string> | undefined },
 ): Promise<CapturedPullRequestDiff | undefined> {
   const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
     ? options.baseSha.trim()
@@ -342,7 +342,7 @@ export async function capturePullRequestDiffText(
   return readPullRequestDiff(workspaceDir, ranges, 'review', options)
 }
 
-async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', { ignorePaths, merged }: { ignorePaths?: readonly string[], merged?: MergedFiles<ReadonlySet<string>> | undefined } = {}): Promise<CapturedPullRequestDiff | undefined> {
+async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', { ignorePaths, merged, keep }: { ignorePaths?: readonly string[], merged?: MergedFiles<ReadonlySet<string>> | undefined, keep?: ReadonlySet<string> | undefined } = {}): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
     const diffOutcome = await execFileAsync('git', [...GIT_DIFF_PATCH, range], {
       cwd: workspaceDir,
@@ -368,7 +368,7 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
       const marks = whole.length > MIN_DIFF_CHARS_FOR_GENERATED_MARKS
         ? await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), splitDiffFiles(whole).flatMap(file => file.path ?? []))
         : []
-      const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks, merged })
+      const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks, merged, keep })
       if (!diffOutcome.maxBufferExceeded)
         return review
       const names = await execFileAsync('git', [...GIT_DIFF_NAMES, '--name-only', '-z', range], {

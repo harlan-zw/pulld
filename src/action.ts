@@ -3027,6 +3027,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let checksEarlier = false
   let hasEarlierProblems = false
   let earlierProblems: StoredProblem[] = []
+  const openProblemPaths = new Set<string>()
   let lostBlockers = 0
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
@@ -3244,6 +3245,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       effectiveContextJson = { ...(effectiveContextJson ?? {}), priorFindings: [...priorFindings.values()] }
       effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${EARLIER_PROBLEMS_PROMPT}`
       hasEarlierProblems = true
+      const knownRenames = readRenames(reviewFiles, undefined)
+      for (const entry of priorFindings.values()) {
+        if (typeof entry.path === 'string') {
+          openProblemPaths.add(entry.path)
+          const moved = knownRenames.get(entry.path)
+          if (moved)
+            openProblemPaths.add(moved)
+        }
+      }
     }
     if (priorFindingsRes._tag === 'Err') {
       log(`[pulld] system: Warning: failed to inspect prior inline review findings: ${priorFindingsRes.error.message}`)
@@ -5397,7 +5407,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     // Every pass can answer about an earlier problem, so add the open ones again after the passes are joined.
     const renames = readRenames(reviewFiles, capturedDiff?.diff)
     const currentProblems = followRenames(earlierProblems, renames)
-    const addOpenProblems = async (review: PostReview) => withOpenProblems(review.findings ? { ...review, findings: await keepApart(githubHelper, repoPath, options.headSha, review.findings, closed) } : review, currentProblems, { isOutdated: !checksEarlier, unread: capturedDiff?.skippedFiles, dismissed: dismissedFingerprints, isSmall: newLines !== undefined })
+    const unreadForSettling = [...skippedFiles, ...(alreadyMerged?.files ?? [])]
+    const addOpenProblems = async (review: PostReview) => withOpenProblems(review.findings ? { ...review, findings: await keepApart(githubHelper, repoPath, options.headSha, review.findings, closed) } : review, currentProblems, { isOutdated: !checksEarlier, ...(unreadForSettling.length > 0 ? { unread: unreadForSettling } : {}), dismissed: dismissedFingerprints, isSmall: newLines !== undefined })
     const primaryReview = postReviewProposal && scrubActionPostReview(newLines ? keepJudgement(postReviewProposal, newLines.last, { allowLegacyProseClassification }) : postReviewProposal)
     if (postReviewProposal !== undefined && primaryReview !== undefined) {
       const scrubbedPrimary = await addOpenProblems(primaryReview)

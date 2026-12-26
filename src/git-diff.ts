@@ -72,8 +72,9 @@ export async function readChangedContent(workspaceDir: string, from: string, to:
 
 /**
  * Names the files that a pull request changes only because it merged the default branch, which its base branch does not have yet.
- * The change must be the one that the default branch made: the same content before, and the same content after. The same
- * content alone proves nothing, because a backport has it too. Any doubt returns no file, and then the review reads them all.
+ * The change must be the one that the default branch made: the same content before, and the same content after, and still the same
+ * at the newest commit of the default branch. The same content alone proves nothing, because a backport has it too. Any doubt
+ * returns no file, and then the review reads them all.
  */
 export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, defaultSha }: { baseSha: string, headSha: string, defaultSha: string }): Promise<Set<string>> {
   const git = (...args: string[]) => execFileAsync('git', args, { cwd: workspaceDir, encoding: 'utf8' }).then(({ stdout }) => stdout.trim())
@@ -83,8 +84,12 @@ export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, 
     // Without a merge there is nothing to find. Two histories that cross can also give an older commit as the end.
     if (before === after || await git('merge-base', before, after) !== before)
       return new Set<string>()
-    const [here, there] = await Promise.all([readChangedContent(workspaceDir, start, headSha), readChangedContent(workspaceDir, before, after)])
-    return new Set([...here].flatMap(([path, content]) => there.get(path) === content ? [path] : []))
+    const [here, there, later] = await Promise.all([
+      readChangedContent(workspaceDir, start, headSha),
+      readChangedContent(workspaceDir, before, after),
+      after === defaultSha ? new Map<string, string>() : readChangedContent(workspaceDir, after, defaultSha),
+    ])
+    return new Set([...here].flatMap(([path, content]) => there.get(path) === content && !later.has(path) ? [path] : []))
   })().catch(() => new Set<string>())
 }
 
