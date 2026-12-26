@@ -2,7 +2,7 @@ import type { OptionalCheck, ReportedChecks } from '../core/render.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { RequiredContextsRead } from './router.ts'
-import { leaveOutOptional, reportChecks } from '../core/checks.ts'
+import { isOwnCheck, isOwnFailure, leaveOutOptional, reportChecks } from '../core/checks.ts'
 import { blocksMerge } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
@@ -23,7 +23,7 @@ type CiStatus = 'passed' | 'failed' | 'pending' | 'unverified' | 'missing'
 type Evidence = Awaited<ReturnType<typeof fetchHeadCiEvidence>>
 
 function reviewJob(run: Evidence['checkRuns'][number]) {
-  return run.isActions && /(?:^| \/ )(?:pulld|fork-review|retarget-stack)$/i.test(run.name)
+  return run.isActions && isOwnCheck(run.name)
 }
 
 // The fleet digest, label poller and status command must count the same checks.
@@ -49,8 +49,9 @@ export async function readReviewCi(
     if (ownReview(run) && run.detailsUrl)
       reviewUrls.add(run.detailsUrl)
   }
+  // The red job of an earlier review stays on the commit, and GitHub no longer shows the check that names its run.
   const external = (run: Run) => !ownReview(run)
-    && !(reviewJob(run) && run.detailsUrl && reviewUrls.has(run.detailsUrl.split('/job/')[0]!))
+    && !(reviewJob(run) && (isOwnFailure(run) || (run.detailsUrl && reviewUrls.has(run.detailsUrl.split('/job/')[0]!))))
   // Select the test merge only when it has CI of its own. Preserve all required contexts.
   const counts = (run: Run) => external(run)
     || (requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(run.name.trim()))

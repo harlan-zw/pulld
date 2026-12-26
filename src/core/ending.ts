@@ -60,6 +60,8 @@ export type ReviewerFacts
     /** The result that our comment shows. */
     verdict?: ReviewVerdict | undefined
     asksForChanges?: boolean | undefined
+    /** Something beside the named problems holds the merge, so only a new review can end a red check. */
+    needsReview?: boolean | undefined
     /** The review was silent about a blocker of an earlier one. */
     leavesBlocker?: boolean | undefined
     /** A person closed a problem, or nothing proves that all of a large change was read. Then nobody may merge it alone. */
@@ -69,8 +71,8 @@ export type ReviewerFacts
   }
   | { reviewer: 'gave no answer', stop: Stop }
   | { reviewer: 'was not asked', because: 'the author asked' | 'only docs' }
-  /** The review of an earlier commit still holds. */
-  | { reviewer: 'was not needed' }
+  /** The earlier review still holds. `needsPerson` is as above. */
+  | { reviewer: 'was not needed', needsPerson?: boolean | undefined }
 
 /** What the pull request brings into every ending. */
 export interface PullRequestFacts {
@@ -85,8 +87,11 @@ export interface PullRequestFacts {
 
 type Label = 'pulld:blocked' | 'pulld:needs-review'
 
+/** Set when the check is red only for a problem that a person can close. */
+interface Closable { untilClosed?: true }
+
 /** Without a label, the pull request keeps none. */
-interface Unfinished { check: 'grey' | 'red', job: 'green' | 'red', label?: Label, hold?: Hold }
+interface Unfinished extends Closable { check: 'grey' | 'red', job: 'green' | 'red', label?: Label, hold?: Hold }
 
 /**
  * How one run of a review ended. A run has one ending, and the comment, the check, the label, auto-merge, the job and the
@@ -94,7 +99,7 @@ interface Unfinished { check: 'grey' | 'red', job: 'green' | 'red', label?: Labe
  */
 export type ReviewEnding
   /** Without a label, the comment and the checks on the commit decide it. */
-  = | { is: 'reviewed', check: 'green' | 'grey' | 'red', job: 'green' | 'red', label?: Label, hold?: 'auto_merge', mayMerge: boolean, /** Green, and still not alone. */ waitsForPerson?: true }
+  = | { is: 'reviewed', check: 'green' | 'grey' | 'red', job: 'green' | 'red', label?: Label, hold?: 'auto_merge', mayMerge: boolean, /** Green, and still not alone. */ waitsForPerson?: true } & Closable
     | Unfinished & { is: 'partly reviewed', missing: readonly [Missing, ...Missing[]], label: Label, mayMerge: false }
     | Unfinished & { is: 'not reviewed', stop: Stop, mayMerge: false }
     /** Somebody decided that this change needs no review. */
@@ -155,10 +160,13 @@ function endAnswered({ missing: [first, ...rest], verdict, ...review }: Extract<
   }
   // Another bot can have its own reasons to merge a reviewed change. What we turned on ourselves must end.
   const isUnsafe = pull.autoMerge === 'we' || (review.needsPerson === true && canMergeAlone(pull.autoMerge))
-  const isRed = isUnsafe || review.asksForChanges === true
+  // The finding decides, and not the word that the reviewer chose for its answer.
+  const isRed = isUnsafe || review.asksForChanges === true || isBlocking(verdict)
   return {
     is: 'reviewed',
-    check: isRed ? 'red' : isBlocking(verdict) || review.leavesBlocker ? 'grey' : 'green',
+    // This review read all of the newest commit. Only an older daemon says nothing about an earlier blocker, and that must
+    // not hold a change that somebody repaired.
+    check: isRed ? 'red' : review.leavesBlocker ? 'grey' : 'green',
     job: isRed ? 'red' : 'green',
     ...(isUnsafe ? { label, hold: 'auto_merge' } : {}),
     mayMerge: verdict === 'ready' && !isRed && !review.leavesBlocker,
@@ -189,8 +197,7 @@ export function allowsAutoMerge(ending: ReviewEnding): boolean {
   return ending.mayMerge && !(ending.is === 'reviewed' && ending.waitsForPerson)
 }
 
-/** The only place that decides how a review ends. */
-export function endReview(facts: ReviewerFacts, pull: PullRequestFacts): ReviewEnding {
+function decide(facts: ReviewerFacts, pull: PullRequestFacts): ReviewEnding {
   const { openBlocker } = pull
   const earlier = openBlocker ? 'earlier_problem' : undefined
   switch (facts.reviewer) {
@@ -201,6 +208,16 @@ export function endReview(facts: ReviewerFacts, pull: PullRequestFacts): ReviewE
     case 'was not asked':
       return { is: 'skipped', because: facts.because, ...unfinished(earlier ?? (canMergeAlone(pull.autoMerge) ? 'auto_merge' : undefined), openBlocker), mayMerge: false }
     case 'was not needed':
-      return { is: 'reused', ...unfinished(earlier, openBlocker), mayMerge: !openBlocker }
+      return { is: 'reused', ...unfinished(earlier ?? (facts.needsPerson && canMergeAlone(pull.autoMerge) ? 'auto_merge' : undefined), openBlocker), mayMerge: !openBlocker && !facts.needsPerson }
   }
+}
+
+/** The only place that decides how a review ends. */
+export function endReview(facts: ReviewerFacts, pull: PullRequestFacts): ReviewEnding {
+  const ending = decide(facts, pull)
+  if (ending.check !== 'red' || (facts.reviewer === 'answered' && facts.needsReview))
+    return ending
+  // `dismiss` is about the whole change, so it stays after a person closed each problem.
+  const closed = facts.reviewer === 'answered' ? { ...facts, asksForChanges: false, verdict: facts.verdict === 'blocked' ? 'review' as const : facts.verdict } : facts
+  return decide(closed, { ...pull, openBlocker: false }).check === 'red' ? ending : { ...ending, untilClosed: true }
 }
