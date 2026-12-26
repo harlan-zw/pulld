@@ -50,6 +50,8 @@ export interface FinishedReview {
   newLines?: ReviewReport['newLines']
   /** What an earlier full review said about the change. */
   about?: string
+  /** Words from an earlier review that asked a person to check something. */
+  words?: string
   /** The title of the pull request. A person has read it already. */
   title?: string
   moved?: string
@@ -76,7 +78,10 @@ export function buildReviewReport(input: FinishedReview): ReviewReport {
   const leftOutSmaller = review.body.trim() === LEFT_OUT_SENTENCE
   const said = leftOutSmaller ? '' : review.body.trim()
   const listsNothing = !open.some(finding => isBlockingFinding(finding) || serious(finding))
-  const words = (isUnconfirmed && said !== '') || SAYS_OTHERWISE.test(said) || (listsNothing && NAMES_RESULT.test(said) && !IS_CLEAN.test(said)) ? said : undefined
+  const ownWords = (isUnconfirmed && said !== '') || SAYS_OTHERWISE.test(said) || (listsNothing && NAMES_RESULT.test(said) && !IS_CLEAN.test(said)) ? said : undefined
+  const words = input.newLines && input.words
+    ? (ownWords && ownWords !== input.words ? `${ownWords} ${input.words}` : input.words)
+    : ownWords
   // A reviewer who saw only new lines can describe only those.
   const change = input.newLines ? input.about : said && !words && !NAMES_RESULT.test(said) && !repeatsTitle(said, input.title ?? '') ? said : undefined
   const read = fileToRead(diffText)

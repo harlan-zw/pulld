@@ -197,8 +197,9 @@ export async function publishPostReview(
   )
 
   const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
+  const previous = readFinishedReview(String(existingOverview?.body ?? ''))
   const { problems: before, threads: ownThreads, lostBlockers } = recallProblems({
-    review: readFinishedReview(String(existingOverview?.body ?? '')),
+    review: previous,
     threads,
     trustOptions,
     renames: options.renames ?? readRenames(undefined, options.diffText),
@@ -238,7 +239,14 @@ export async function publishPostReview(
 
   // With the login of a person, nobody can tell our words from theirs later, so the box promises nothing.
   const remembers = options.remembers === true && isBotLogin(trustOptions.actorLogin ?? 'github-actions[bot]')
-  const commentOptions = { ...options, remembers, ...(partial ? { partial } : {}) }
+  const about = options.facts?.about ?? previous?.about
+  const words = options.facts?.words ?? previous?.words
+  const commentOptions = {
+    ...options,
+    remembers,
+    ...(partial ? { partial } : {}),
+    ...(about || words ? { facts: { ...options.facts, ...(about ? { about } : {}), ...(words ? { words } : {}) } } : {}),
+  }
   // The words come first. The hidden result, the label and the check follow them.
   const report = reportReview(commentOptions, proposal, { open: settled.open, closed: closedProblems, lostBlockers }, {
     suggestUpdate: options.outdatedReviewer === true && closedProblems.some(isUncheckedBlocker),
@@ -255,7 +263,12 @@ export async function publishPostReview(
         findings: settled.open,
         closedProblems,
         ...(lostBlockers > 0 ? { lostBlockers } : {}),
-        memory: rememberChecks(options.facts?.checks?.state),
+        memory: {
+          ...rememberChecks(options.facts?.checks?.state),
+          ...(report.change ? { about: report.change } : {}),
+          ...(report.words ? { words: report.words.slice(0, 500) } : {}),
+          ...(partial ? {} : options.coverage),
+        },
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
         ...(proposal.value !== undefined ? { value: proposal.value } : {}),
         ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),

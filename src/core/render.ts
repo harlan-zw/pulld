@@ -459,12 +459,13 @@ function describeReading(report: ReviewReport, what: string): string {
   const unreadable = [...report.unreadable ?? [], ...built]
   const commit = (sha: string | undefined) => commitLink(report.repository, sha)
   const reviewed = `Reviewed ${what}`
+  const describeNewLines = ({ since, fullAt }: NonNullable<ReviewReport['newLines']>) => `Reviewed the new lines from ${commit(since)} to ${commit(report.headSha)}. The rest was reviewed at ${commit(fullAt)}.`
   const read = partial?.isUnproven
-    ? `${reviewed}. ${sentence(partial.reason)}`
+    ? `${newLines ? describeNewLines(newLines) : `${reviewed}.`} ${sentence(partial.reason)}`
     : partial
       ? `${reviewed}, but only a part of it. ${sentence(partial.reason)}`
       : newLines
-        ? `Reviewed the new lines from ${commit(newLines.since)} to ${commit(report.headSha)}. The rest was reviewed at ${commit(newLines.fullAt)}.`
+        ? describeNewLines(newLines)
         // Without a commit, these are a person's own edits, and they know which files.
         // The reviewer's own words can say that it did not open something, so "all files" would be a guess.
         : files === 0 || ((!report.headSha || report.words) && !linesOnly && unreadable.length + merged.length === 0)

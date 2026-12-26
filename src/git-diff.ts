@@ -64,7 +64,7 @@ export async function readGeneratedMarks(workspaceDir: string, baseRef: string, 
 }
 
 /** Reads what changed between two commits: for each file, its content before and after. */
-async function readChangedContent(workspaceDir: string, from: string, to: string): Promise<Map<string, string>> {
+export async function readChangedContent(workspaceDir: string, from: string, to: string): Promise<Map<string, string>> {
   const { stdout } = await execFileAsync('git', ['diff', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', '-z', from, to], { cwd: workspaceDir, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
   const fields = stdout.split('\0')
   return new Map(fields.flatMap((field, i) => field.startsWith(':') && fields[i + 1] ? [[fields[i + 1]!, field] as const] : []))
@@ -76,7 +76,7 @@ async function readChangedContent(workspaceDir: string, from: string, to: string
  * at the newest commit of the default branch. The same content alone proves nothing, because a backport has it too. Any doubt
  * returns no file, and then the review reads them all.
  */
-export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, defaultSha }: { baseSha: string, headSha: string, defaultSha: string }): Promise<Set<string>> {
+export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, defaultSha, includeSuperseded = false }: { baseSha: string, headSha: string, defaultSha: string, includeSuperseded?: boolean }): Promise<Set<string> | undefined> {
   const git = (...args: string[]) => execFileAsync('git', args, { cwd: workspaceDir, encoding: 'utf8' }).then(({ stdout }) => stdout.trim())
   return (async () => {
     const start = await git('merge-base', baseSha, headSha)
@@ -87,10 +87,10 @@ export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, 
     const [here, there, later] = await Promise.all([
       readChangedContent(workspaceDir, start, headSha),
       readChangedContent(workspaceDir, before, after),
-      after === defaultSha ? new Map<string, string>() : readChangedContent(workspaceDir, after, defaultSha),
+      includeSuperseded || after === defaultSha ? new Map<string, string>() : readChangedContent(workspaceDir, after, defaultSha),
     ])
     return new Set([...here].flatMap(([path, content]) => there.get(path) === content && !later.has(path) ? [path] : []))
-  })().catch(() => new Set<string>())
+  })().catch(() => undefined)
 }
 
 /** Keep subprocess execution outside the relay's review publisher. */

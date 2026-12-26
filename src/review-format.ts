@@ -331,7 +331,7 @@ export interface CanonicalReviewInput extends ReviewBranding {
   /** Problems of other reviewers. The marker keeps those that are gone. */
   followed?: readonly FollowedProblem[]
   /** What the next review needs to know. Nobody sees it. */
-  memory?: Pick<ReviewResult, 'about' | 'checks' | 'full' | 'settings'>
+  memory?: Pick<ReviewResult, 'about' | 'words' | 'checks' | 'full' | 'settings' | 'covers' | 'judgement'>
   /** Blocking problems of an earlier review that our comment lost, and that nobody found again. */
   lostBlockers?: number
   /** An older release reviewed, so nobody checked the earlier problems. Say so once. */
