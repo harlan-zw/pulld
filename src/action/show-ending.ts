@@ -128,8 +128,10 @@ export interface CheckText {
   summary: string
 }
 
-/** The hidden mark of a check that is red only for an open problem. A person can close that problem without a push. */
-export const OPEN_PROBLEM_MARK = 'pulld:open-problem'
+/** The hidden mark of a check that is red only for an open problem on this pull request. A person can close that problem without a push. */
+export function openProblemMark(prNumber: number): string {
+  return `pulld:open-problem:pr-${prNumber}`
+}
 const AUTO_MERGE_CHECK: CheckText = { title: 'Auto-merge may still be on.', summary: 'Could not confirm that auto-merge is off. Turn it off before you merge.' }
 
 /** The check after a person closed or opened a problem. No reviewer ran, so it is never green. */

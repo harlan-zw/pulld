@@ -3,7 +3,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
 import { stopOwnAutoMerge } from '../action/plan-limit.ts'
-import { describeFollowedCheck, OPEN_PROBLEM_MARK } from '../action/show-ending.ts'
+import { describeFollowedCheck, openProblemMark } from '../action/show-ending.ts'
 import { endReview } from '../core/ending.ts'
 import { hasOpenBlocker } from '../core/settle.ts'
 import { githubObject } from '../github-auth.ts'
@@ -38,9 +38,10 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
     return listed
   const runs = githubObject(listed.value.data)?.check_runs
   const [check] = (Array.isArray(runs) ? runs : []).map(githubObject).filter(run => run?.name === REVIEW_CHECK && githubObject(run.app)?.id === appAuth.appId).toSorted((a, b) => Number(b!.id) - Number(a!.id))
+  const mark = openProblemMark(prNumber)
   const passes = check?.conclusion === 'success' || check?.conclusion === 'neutral'
   // A running review reads the problems itself. A check that is red for another reason needs a review.
-  if (check?.status !== 'completed' || (isOpenedAgain ? !passes : check.external_id !== OPEN_PROBLEM_MARK || passes))
+  if (check?.status !== 'completed' || (isOpenedAgain ? !passes : check.external_id !== mark || passes))
     return ok(undefined)
 
   const [comment, threads] = await Promise.all([readEarlierComment(github, repoPath, prNumber, trustOptions), readReviewThreads(graphql, { owner, name, number: prNumber })])
@@ -50,7 +51,10 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
   // Only our comment knows each problem. Without it, a problem without a thread can still be open.
   if (!review && !isOpenedAgain)
     return ok(undefined)
+  // A check that is red with nothing closed is red for a reason that we do not see here.
   const dismissed = new Set(readClosed({ threads, comments: comment.own, trustOptions }).map(({ id }) => id))
+  if (dismissed.size === 0 && !isOpenedAgain)
+    return ok(undefined)
   const openBlocker = hasOpenBlocker({ review, ...recallProblems({ review, threads, trustOptions }), dismissed })
   if (openBlocker !== isOpenedAgain)
     return ok(undefined)
@@ -67,7 +71,7 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
       status: 'completed',
       conclusion: ending.check === 'red' ? 'failure' : 'neutral',
       completed_at: new Date().toISOString(),
-      external_id: OPEN_PROBLEM_MARK,
+      external_id: mark,
       output: describeFollowedCheck(ending),
     },
   })

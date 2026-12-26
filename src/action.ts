@@ -68,7 +68,7 @@ import {
   routeCheckRunEvent,
   ZERO_TOUCH_EVENTS,
 } from './action/router.ts'
-import { describeGap, describePartialCheck, describeReviewedCheck, describeStop, describeStoppedCheck, describeWarning, OPEN_PROBLEM_MARK, readPause, readPutOff, reportEnding, retryReason, stopReason } from './action/show-ending.ts'
+import { describeGap, describePartialCheck, describeReviewedCheck, describeStop, describeStoppedCheck, describeWarning, openProblemMark, readPause, readPutOff, reportEnding, retryReason, stopReason } from './action/show-ending.ts'
 import {
   buildPatchPullRequestFiles,
   buildPullRequestDiffContext,
@@ -3126,7 +3126,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           head_sha: options.headSha,
           status: 'completed',
           conclusion: CONCLUSIONS[ending.check],
-          ...(ending.untilClosed ? { external_id: OPEN_PROBLEM_MARK } : {}),
+          ...(ending.untilClosed && effectivePrNumber !== undefined ? { external_id: openProblemMark(effectivePrNumber) } : {}),
           completed_at: new Date().toISOString(),
           ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
           output: { title, summary },
@@ -3555,7 +3555,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       body: {
         status: 'completed',
         conclusion: CONCLUSIONS[ending.check],
-        ...(ending.untilClosed ? { external_id: OPEN_PROBLEM_MARK } : {}),
+        ...(ending.untilClosed && effectivePrNumber !== undefined ? { external_id: openProblemMark(effectivePrNumber) } : {}),
         completed_at: new Date().toISOString(),
         ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
         output: {

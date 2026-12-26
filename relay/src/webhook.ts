@@ -20,7 +20,7 @@ import type { PublishedOutput, PublisherContext, SafePublisherOptions, TrustedSt
 import type { PolicyFileReader } from '../../src/repo-policy.ts'
 import type { JsonObject, Result, TaskFailure } from '../../src/types.ts'
 import { stopOwnAutoMerge } from '../../src/action/plan-limit.ts'
-import { OPEN_PROBLEM_MARK } from '../../src/action/show-ending.ts'
+import { openProblemMark } from '../../src/action/show-ending.ts'
 import {
   evaluateHeadCiStatus,
   evaluatePrForkTrust,
@@ -355,8 +355,9 @@ export async function completeReviewCheckRun(options: {
   summary: string
   /** Shown under the summary. Our hidden lines stay out of it. */
   text?: string
-  /** The check is red only for a problem that a person can close. */
+  /** The check is red only for a problem that a person can close on this pull request. */
   untilClosed?: boolean | undefined
+  prNumber?: number | undefined
   appAuth: GitHubAppAuth
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
@@ -378,7 +379,7 @@ export async function completeReviewCheckRun(options: {
       body: {
         status: 'completed',
         conclusion: options.conclusion,
-        ...(options.untilClosed ? { external_id: OPEN_PROBLEM_MARK } : {}),
+        ...(options.untilClosed && options.prNumber !== undefined ? { external_id: openProblemMark(options.prNumber) } : {}),
         output: {
           title: options.title,
           summary: options.summary,
@@ -1599,7 +1600,7 @@ export async function preparePlane1WebhookJob(options: {
       const { ending, title, summary } = posted.value
       const check = { repo: options.event.repo, appAuth: options.appAuth, apiUrl, fetchFn }
       const checkRunId = await createReviewCheckRun({ ...check, headSha: verifiedPr.headSha })
-      const completed = checkRunId === undefined ? ok(undefined) : await completeReviewCheckRun({ ...check, checkRunId, conclusion: ending.check === 'red' ? 'failure' : 'neutral', untilClosed: ending.untilClosed, title, summary })
+      const completed = checkRunId === undefined ? ok(undefined) : await completeReviewCheckRun({ ...check, checkRunId, conclusion: ending.check === 'red' ? 'failure' : 'neutral', untilClosed: ending.untilClosed, prNumber: options.event.prNumber, title, summary })
       const cleared = completed._tag === 'Err' ? completed : await removeLabelIfPresent(repoPath, options.event.prNumber, 'pulld:working', github)
       if (cleared._tag === 'Err')
         return cleared
@@ -2430,7 +2431,7 @@ export async function publishWebhookJobOutputs(options: {
   /** A problem of an earlier review that nobody cleared. */
   let openBlocker = false
   let hasBlockingFindings = false
-  /** One answer asks for changes and names no problem, so nobody can close that. */
+  /** The review holds the merge for more than its problems, so nobody can close that. */
   let rejectsChange = false
   let publishedPostReview = false
   /** Nobody checked an earlier blocker on this commit, so nothing here may call it ready. */
@@ -2683,6 +2684,8 @@ export async function publishWebhookJobOutputs(options: {
         || assessment.verdict === 'Reject'
       if (blocksByFinding || blocksByDecision)
         hasBlockingFindings = true
+      // The scores can reject a change too. A named problem hides that, so this asks what is left without one.
+      rejectsChange ||= evaluateProposalAssessment({ ...combinedReview, findings: combinedReview.findings?.filter(finding => !isBlockingFinding(finding)) ?? [] }, 'passing').verdict === 'Reject'
 
       let reviewRiskFlag = computeReviewRiskFlag(combinedReview)
 
@@ -2939,6 +2942,7 @@ export async function publishWebhookJobOutputs(options: {
       summary,
       ...(unposted ? { text: unposted } : {}),
       untilClosed,
+      prNumber,
       appAuth: options.appAuth,
       apiUrl,
       fetchFn,

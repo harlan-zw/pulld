@@ -212,6 +212,26 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
     await github.reply(thread, 'on purpose', { decision: 'on purpose' })
     expect(shown(github).color).toBe('grey')
   })
+
+  it('stays red when a person closes a problem on another pull request with the same commit', async () => {
+    const { github, thread } = await start()
+    await github.review({ findings: [fees, loop] }, 8)
+    expect(shown(github).color).toBe('red')
+    await github.reply(thread, 'on purpose', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
+  })
+})
+
+it('stays red in the App for a change that is not worth its risk, whatever a person closed', async () => {
+  for (const findings of [[], [fees]]) {
+    const github = threadGitHub('GitHub App')
+    github.state.changed = ['package.json', 'src/a.ts']
+    await github.review({ findings, value: 10 })
+    expect(shown(github).color).toBe('red')
+    if (findings.length > 0)
+      await github.reply(github.state.comments[0]!, 'on purpose', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
+  }
 })
 
 it('waits for the next review when a person says that the problem is fixed', async () => {
