@@ -76,7 +76,7 @@ export async function readChangedContent(workspaceDir: string, from: string, to:
  * at the newest commit of the default branch. The same content alone proves nothing, because a backport has it too. Any doubt
  * returns no file, and then the review reads them all.
  */
-export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, defaultSha }: { baseSha: string, headSha: string, defaultSha: string }): Promise<Set<string>> {
+export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, defaultSha, includeSuperseded = false }: { baseSha: string, headSha: string, defaultSha: string, includeSuperseded?: boolean }): Promise<Set<string> | undefined> {
   const git = (...args: string[]) => execFileAsync('git', args, { cwd: workspaceDir, encoding: 'utf8' }).then(({ stdout }) => stdout.trim())
   return (async () => {
     const start = await git('merge-base', baseSha, headSha)
@@ -87,10 +87,10 @@ export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, 
     const [here, there, later] = await Promise.all([
       readChangedContent(workspaceDir, start, headSha),
       readChangedContent(workspaceDir, before, after),
-      after === defaultSha ? new Map<string, string>() : readChangedContent(workspaceDir, after, defaultSha),
+      includeSuperseded || after === defaultSha ? new Map<string, string>() : readChangedContent(workspaceDir, after, defaultSha),
     ])
     return new Set([...here].flatMap(([path, content]) => there.get(path) === content && !later.has(path) ? [path] : []))
-  })().catch(() => new Set<string>())
+  })().catch(() => undefined)
 }
 
 /** Keep subprocess execution outside the relay's review publisher. */

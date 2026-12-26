@@ -134,6 +134,104 @@ describe('a review after a small push', () => {
     expect(seen.comment).toContain('Not read: `docs/openapi.json`.')
     expect(seen.labels).toEqual(['pulld:needs-review'])
   })
+
+  it('keeps the "This change" summary line from the full review across small reviews', async () => {
+    const pr = pullRequest()
+    const first = await pr.review(clean({ body: 'Adds rate limiting to the relay.' }))
+    expect(first.comment).toContain('**This change:** Adds rate limiting to the relay.')
+    pr.commit({ 'src/a.ts': lines('a', 41) })
+    const second = await pr.review(clean({ body: 'Touches one counter.' }))
+    expect(second.sent).toHaveProperty('newLines')
+    expect(second.comment).toContain('**This change:** Adds rate limiting to the relay.')
+    pr.commit({ 'src/a.ts': lines('a', 42) })
+    const third = await pr.review(clean({ body: '' }))
+    expect(third.sent).toHaveProperty('newLines')
+    expect(third.comment).toContain('**This change:** Adds rate limiting to the relay.')
+  })
+
+  it.each([
+    ['low valueSignals', { valueSignals: { impact: 10, craft: 10, proof: 10 } }, 10],
+    ['low worth', { worth: 1 }, 20],
+  ])('preserves %s from the full review and never enables auto-merge', async (_, firstAnswer, expectedValue) => {
+    const pr = pullRequest({}, 'preset: balanced\n')
+    const first = await pr.review(reviewed([], { autoMerge: true, ...firstAnswer } as Parameters<typeof reviewed>[1]), { wantsAutoMerge: true })
+    expect(first.autoMerge).toBe(false)
+    expect(readReviewResult(first.comment)?.value).toBe(expectedValue)
+    pr.commit({ 'src/b.ts': lines('b', 41) })
+    const second = await pr.review(reviewed([], { autoMerge: true, value: 90 }), { wantsAutoMerge: true })
+    expect(second.sent).toHaveProperty('newLines')
+    expect(second.autoMerge).toBe(false)
+    expect(readReviewResult(second.comment)?.value).toBe(expectedValue)
+  })
+
+  it.each([
+    ['prose warning', { body: 'I could not check the database migration. A person must run it once before the merge.' }],
+    ['prose question', { body: 'No issues found. Please confirm that the tag is the official one.' }],
+    ['prose vulnerability note', { body: 'The search route is open to SQL injection through the sort parameter.' }],
+  ])('preserves %s from the full review and never enables auto-merge', async (_, firstAnswer) => {
+    const pr = pullRequest({}, 'preset: balanced\n')
+    const first = await pr.review(reviewed([], { autoMerge: true, ...firstAnswer }), { wantsAutoMerge: true })
+    expect(first.autoMerge).toBe(false)
+    expect(readReviewResult(first.comment)?.result).not.toBe('ready')
+    pr.commit({ 'src/b.ts': lines('b', 41) })
+    const second = await pr.review(reviewed([], { autoMerge: true }), { wantsAutoMerge: true })
+    expect(second.sent).toHaveProperty('newLines')
+    expect(second.autoMerge).toBe(false)
+    expect(readReviewResult(second.comment)?.result).not.toBe('ready')
+  })
+
+  it.each([
+    ['deletes', null],
+    ['rewrites', lines('rewritten', 20)],
+  ])('reads a renamed file in full when the base branch %s its old path', async (_, onMain) => {
+    const h = createHistory({ 'src/legacy.ts': lines('secret', 20), 'src/other.ts': lines('other', 40), '.pulld.yaml': 'preset: balanced\n' })
+    h.on('change')
+    h.commit({ 'src/legacy.ts': null, 'lib/moved.ts': lines('secret', 20), 'src/other.ts': lines('other', 41) })
+    const head1 = h.git('rev-parse', 'change')
+    const first = await reviewPullRequest({
+      history: { ...h, baseBranch: 'main', baseSha: h.git('rev-parse', 'main'), headSha: head1, defaultSha: h.git('rev-parse', 'main') },
+      claim: { asksEarlier: true },
+      jobs: [reviewed([])],
+    })
+    h.git('switch', '--quiet', 'main')
+    h.commit({ 'src/legacy.ts': onMain })
+    h.git('switch', '--quiet', 'change')
+    if (onMain === null) {
+      try {
+        h.git('merge', '--quiet', '--no-ff', 'main', '-m', 'merge main')
+      }
+      catch {
+        h.git('rm', '-qf', '--ignore-unmatch', 'src/legacy.ts')
+        h.git('add', 'lib/moved.ts')
+        h.git('commit', '--quiet', '--no-edit')
+      }
+    }
+    else {
+      h.merge('main', { 'lib/moved.ts': lines('secret', 20) })
+    }
+    h.commit({ 'src/other.ts': lines('other', 42) })
+    const head2 = h.git('rev-parse', 'change')
+    const base2 = h.git('rev-parse', 'main')
+    const second = await reviewPullRequest({
+      history: { ...h, baseBranch: 'main', baseSha: base2, headSha: head2, defaultSha: base2 },
+      earlier: { commit: head1, blocks: false },
+      edit: () => first.comment,
+      claim: { asksEarlier: true },
+      jobs: [reviewed([])],
+    })
+    const reviewedPatch = second.sent[0]?.newLines ?? second.sent[0]?.patch ?? ''
+    expect(reviewedPatch).toContain('lib/moved.ts')
+    expect(reviewedPatch).toContain('+export const secret1 = 1')
+  })
+
+  it('does not duplicate a pure rename section in the small review patch', async () => {
+    const pr = pullRequest({ 'src/big.ts': lines('big', 60) })
+    await pr.review()
+    pr.commit({ 'src/shared.ts': null, 'lib/shared.ts': start['src/shared.ts']! })
+    const second = await pr.review()
+    const occurrences = (second.sent?.newLines ?? '').match(/rename to lib\/shared\.ts/g)?.length ?? 0
+    expect(occurrences).toBe(1)
+  })
 })
 
 describe('a merge of the base branch', () => {
@@ -516,6 +614,18 @@ describe('a pull request into another branch than the default one', () => {
     expect(second.sent).not.toHaveProperty('newLines')
     expect(read(second.sent?.patch)).toEqual(['src/a.ts', 'src/main1.ts', 'src/main2.ts'])
   })
+
+  it('reads the whole change when the default branch commit from GitHub is missing locally', async () => {
+    const pr = behindMain({ 'src/a.ts': lines('a') })
+    expect((await pr.review()).comment).toContain('Already on `main`')
+    // Revert own edit so only the files from `main` remain, while GitHub reports a newer `main` commit not in this checkout.
+    pr.commit({ 'src/a.ts': start['src/a.ts']! })
+    const history = { ...pr, baseBranch: 'base', baseSha: pr.git('rev-parse', 'base'), headSha: pr.git('rev-parse', 'HEAD'), defaultSha: 'f'.repeat(40) }
+    const second = await pr.review({ history })
+    expect(second.started).toBe(1)
+    expect(second.sent).not.toHaveProperty('newLines')
+    expect(read(second.sent?.patch)).toEqual(['src/main1.ts', 'src/main2.ts'])
+  })
 })
 
 describe('the security check of a small review', () => {
@@ -523,15 +633,46 @@ describe('the security check of a small review', () => {
   const login = { 'src/b.ts': lines('b', 41) }
   const author = { login: 'lead', type: 'User', association: 'OWNER' }
 
-  it('does not run again for a file that it read', async () => {
+  it('does not run again when only docs change, and runs again when code changes', async () => {
     const pr = pullRequest({}, SETTINGS)
     expect((await pr.review(reviewed([]), { author })).started).toBe(2)
+    pr.commit({ 'docs/guide.md': 'Updated guide.\n' })
+    const docs = await pr.review(reviewed([]), { author })
+    expect(docs.started).toBe(1)
+    expect(docs.sent).toHaveProperty('newLines')
     pr.commit({ 'src/a.ts': lines('a', 41) })
-    const second = await pr.review(reviewed([]), { author })
-    expect(second.started).toBe(1)
-    expect(second.sent).toHaveProperty('newLines')
+    expect((await pr.review(reviewed([]), { author })).started).toBe(2)
     pr.commit(login)
     expect((await pr.review(reviewed([]), { author })).started).toBe(2)
+  })
+
+  it('runs again on a non-boundary code edit in a boundary pull request when autoMerge is false', async () => {
+    const pr = pullRequest({ 'src/auth.ts': lines('auth', 10) }, 'preset: balanced\nautoMerge: false\nreviewers: [security]\n')
+    expect((await pr.review(reviewed([]), { author })).started).toBe(2)
+    pr.commit({ 'src/b.ts': lines('b', 41) })
+    const second = await pr.review(reviewed([]), { author })
+    expect(second.sent).toHaveProperty('newLines')
+    expect(second.started).toBe(2)
+  })
+
+  it('runs again on a fork follow-up edit to a test file', async () => {
+    const pr = pullRequest({ 'test/a.test.ts': lines('t', 3) }, 'preset: balanced\nreviewers: [security]\n')
+    expect((await pr.review(reviewed([]), { fork: 'someone/app' })).started).toBe(2)
+    pr.commit({ 'test/a.test.ts': lines('t', 10) })
+    const second = await pr.review(reviewed([]), { fork: 'someone/app' })
+    expect(second.sent).toHaveProperty('newLines')
+    expect(second.started).toBe(2)
+  })
+
+  it('does not reuse a blocked review whose required security check was skipped', async () => {
+    const pr = pullRequest({ 'src/auth.ts': lines('auth', 10) }, 'preset: balanced\nautoMerge: false\nreviewers: [security]\n')
+    const blocked = await pr.review(reviewed([finding('Login check is skipped')]), { author })
+    expect(blocked.started).toBe(1)
+    expect(blocked.comment).toContain('security check did not run')
+    pr.mergeMain({ 'src/shared.ts': lines('shared', 41) })
+    const next = await pr.review(reviewed([finding('Login check is skipped')]), { author })
+    expect(next.started).toBeGreaterThan(0)
+    expect(next.comment).toContain('security check did not run')
   })
 
   it('gets the whole change, and hears nothing about the new lines', async () => {

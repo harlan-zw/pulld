@@ -151,7 +151,7 @@ import {
 import { BREAK_GLASS_INSTRUCTION, buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
-import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
+import { detectImplementationDrift, resolvePullRequestValue, worthToValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import { POOL_NAME_PATTERN } from './profile.ts'
@@ -2697,8 +2697,16 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
       const securityDecision = shouldRunDedicatedSecurityPass({ ...securityReasons, files: listed, floor: mergeRiskFloor })
       decideSecurityPass = (paths) => {
+        if (securityDecision._tag !== 'Run')
+          return securityDecision
+        if (paths.size === 0)
+          return { _tag: 'Skip', reason: 'Pull request changes no files since the last security check.' }
         const files = listed.filter(({ path, previousFilename }) => paths.has(path) || paths.has(previousFilename ?? ''))
-        return shouldRunDedicatedSecurityPass({ ...securityReasons, files, floor: evaluateMergeRiskFloor(files, repoConfig.policy.mergeRisk, floorOptions) })
+        const floor = evaluateMergeRiskFloor(files, repoConfig.policy.mergeRisk, floorOptions)
+        // Pure documentation edits cannot alter runtime behavior; any other change on a security-gated PR needs a fresh security pass.
+        if (files.length === paths.size && floor.isProseOnly && !floor.hasProtectedPaths && !floor.hasSensitivePaths)
+          return { _tag: 'Skip', reason: 'Only documentation changed since the last security check.' }
+        return securityDecision
       }
 
       effectiveContextJson = {
@@ -3159,6 +3167,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let capturedDiff = preparedPatch
   /** What a review of these commits reads. */
   let captureDiff: ((commits: { base: string | undefined, head: string }) => Promise<CapturedPullRequestDiff | undefined>) | undefined
+  let captureCurrentDiff: (() => Promise<void>) | undefined
   if (!capturedDiff && options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff) {
     const { workspaceDir } = options
     // The checkout can come from a fork, so only GitHub can say which commit is the newest one of our default branch.
@@ -3166,19 +3175,43 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       ? await githubRest('read', `${repoPath}/branches/${encodeURIComponent(payloadDefaultBranch)}`)
       : undefined
     const defaultSha = defaultTip?._tag === 'Ok' ? githubObject(githubObject(defaultTip.value.data)?.commit)?.sha : undefined
-    const captureAt: NonNullable<typeof captureDiff> = async ({ base, head }) => {
-      const merged = base && payloadDefaultBranch && typeof defaultSha === 'string' && /^[a-f\d]{40}$/i.test(defaultSha)
-        ? { branch: payloadDefaultBranch, files: await readMergedFiles(workspaceDir, { baseSha: base, headSha: head, defaultSha }) }
-        : undefined
+    const needsMerged = Boolean(defaultTip)
+    const captureAt = async ({ base, head, keep, includeSuperseded }: { base: string | undefined, head: string, keep?: ReadonlySet<string>, includeSuperseded?: boolean }): Promise<{ diff: CapturedPullRequestDiff | undefined, mergedFailed: boolean }> => {
+      let merged: { branch: string, files: Set<string> } | undefined
+      let mergedFailed = false
+      if (base && payloadDefaultBranch && typeof defaultSha === 'string' && /^[a-f\d]{40}$/i.test(defaultSha)) {
+        const files = await readMergedFiles(workspaceDir, { baseSha: base, headSha: head, defaultSha, ...(includeSuperseded ? { includeSuperseded: true } : {}) })
+        if (files === undefined)
+          mergedFailed = true
+        else
+          merged = { branch: payloadDefaultBranch, files }
+      }
+      else if (needsMerged) {
+        mergedFailed = true
+      }
       const pinned = generated?.pinned
-      return !merged?.files.size && pinned && pinned.baseSha === base && pinned.headSha === head
+      const diff = !merged?.files.size && pinned && pinned.baseSha === base && pinned.headSha === head
         ? pinned.patch
-        : capturePullRequestDiffText(workspaceDir, options.baseRef, { ...(base ? { baseSha: base } : {}), headSha: head, ...(ignorePaths ? { ignorePaths } : {}), merged })
+        : await capturePullRequestDiffText(workspaceDir, options.baseRef, {
+            ...(base ? { baseSha: base } : {}),
+            headSha: head,
+            ...(ignorePaths ? { ignorePaths } : {}),
+            merged,
+            ...(keep?.size ? { keep } : {}),
+          })
+      return { diff, mergedFailed }
     }
-    capturedDiff = await captureAt({ base: effectiveDiffBaseSha, head: options.headSha })
-    // Without the default branch, nobody knows which files the last review only named.
-    if (!defaultTip || defaultSha)
-      captureDiff = captureAt
+    captureCurrentDiff = async () => {
+      const current = await captureAt({ base: effectiveDiffBaseSha, head: options.headSha, keep: openProblemPaths })
+      capturedDiff = current.diff
+      // Without the default branch or a clean Git read, nobody knows which files the last review only named.
+      if (!current.mergedFailed) {
+        captureDiff = async (commits) => {
+          const prev = await captureAt({ ...commits, includeSuperseded: true })
+          return prev.mergedFailed ? undefined : prev.diff
+        }
+      }
+    }
   }
   const reviewSettings = hashReviewSettings({ repoConfig, prompt: options.prompt, agent: effectiveAgent, model: options.model, modelTier: options.modelTier })
   /** Set when this review reads only what is new since the last one. */
@@ -3353,6 +3386,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       skipRefused = skip.why
       log(`[pulld] system: ${skipRefused}`)
     }
+    if (!capturedDiff)
+      await captureCurrentDiff?.()
     const last = !isAsked && !prBaseTargetChanged && !basePolicyUnverifiedReason
       && !isDedicatedSecurityPass && !priorOverviewLookupFailed && priorFindingsRes._tag === 'Ok'
       ? findCoveredReview(previousReview, reviewSettings)
@@ -3372,7 +3407,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       // A comment that says "not reviewed" must not stay either.
       const shown = readReviewResult(earlierComment)
       const isResultOld = (dismissedFingerprints.size > 0 && blocksMerge(previousReview)) || !shown || !isFinished(shown)
-      const owesSecurityPass = securityDecision?._tag === 'Run' && options.dedicatedSecurityPass !== false && !blocksMerge(previousReview)
+      const owesSecurityPass = securityDecision?._tag === 'Run' && options.dedicatedSecurityPass !== false
       if (!canMergeItself && !isResultOld && !owesSecurityPass && ((isSame && repoConfig.reuseApprovalOnSameIntent !== false) || isOnlyIgnoredData)) {
         const since = last.covers.head.slice(0, 7)
         return isSame
@@ -3626,6 +3661,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   const notSent: Stop = { why: 'unreachable', cause: 'The repository could not be sent to the review.' }
 
   const MAX_METADATA_PR_DIFF_CHARS = 64_000
+  if (!capturedDiff)
+    await captureCurrentDiff?.()
   // A shallow checkout has no base commit, so ask GitHub for the diff.
   if (!capturedDiff && allowedOutputs.includes('post_review') && hasGitHubAuth) {
     capturedDiff = await fetchPullRequestDiffFromGitHub({
@@ -5848,12 +5885,24 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       gap: basePolicyUnverifiedReason ? 'Some settings in `.pulld.yaml` could not be read.' : (preFlightAmbiguousBinaryUnverified || (preFlightBinaryStatusUnknown && repoConfig.classifierMode === 'enforce') ? 'GitHub did not say which files are binary' : undefined),
       ...(isLargeChange ? { unproven: describeUnprovenRead('reviewer', []) } : {}),
       ...(alreadyMerged ? { alreadyMerged: { branch: alreadyMerged.branch, files: alreadyMerged.files } } : {}),
-      ...(newLines ? { newLines: { since: newLines.last.covers.head, fullAt: newLines.last.full.commit } } : {}),
+      ...(newLines
+        ? {
+            newLines: { since: newLines.last.covers.head, fullAt: newLines.last.full.commit },
+            ...(newLines.last.about ? { about: newLines.last.about } : {}),
+            ...(newLines.last.words ? { words: newLines.last.words } : {}),
+          }
+        : {}),
       checks: postReviewProposal && hasGitHubAuth && explicitPolicyBaseBranch
         ? describeCi(await readReviewCi({ github: githubHelper, repoPath, headSha: options.headSha, trust: trustOptions, runUrl: safeRunUrl, repository: options.repository, optionalChecks: repoConfig.optionalChecks }, explicitPolicyBaseBranch, undefined, checkRunId))
         : undefined,
     }
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
+    const judgedValue = postReviewProposal && (postReviewProposal.value !== undefined || postReviewProposal.valueSignals !== undefined)
+      ? resolvePullRequestValue({
+        ...(postReviewProposal.value !== undefined ? { value: postReviewProposal.value } : {}),
+        ...(postReviewProposal.valueSignals !== undefined ? { valueSignals: postReviewProposal.valueSignals } : {}),
+      }).rawValue
+      : undefined
     const coverage: SafePublisherOptions['coverage'] = trigger === 'pr_review' && postReviewProposal && capturedDiff && verifiedReviewInputs && completeFileList && verifiedPolicyBaseSha && !basePolicyUnverifiedReason
       ? {
           full: newLines ? { commit: newLines.last.full.commit, since: newLines.last.full.since + 1 } : { commit: options.headSha, since: 0 },
@@ -5864,10 +5913,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             ...((securityPassRequired ? !securityCheckSkipped : newLines?.last.covers.isSecurityChecked) ? { isSecurityChecked: true as const } : {}),
           },
           judgement: {
-            ...(postReviewProposal.value !== undefined ? { value: postReviewProposal.value } : {}),
+            ...(judgedValue !== undefined ? { value: judgedValue } : {}),
+            ...(postReviewProposal.worth !== undefined ? { worth: postReviewProposal.worth } : {}),
             ...(postReviewProposal.visionFit ? { visionFit: postReviewProposal.visionFit } : {}),
             ...(postReviewProposal.scopeFit ? { scopeFit: postReviewProposal.scopeFit } : {}),
-            ...(postReviewProposal.classification ? { classification: withShortReasons(postReviewProposal.classification) } : {}),
+            ...(postReviewClassification ? { classification: withShortReasons(postReviewClassification) } : {}),
           },
         }
       : undefined
@@ -6370,7 +6420,11 @@ function withShortReasons({ risk, architecture, decisions, breakGlass: _breakGla
 
 /** New lines say nothing about the rest of the change, so what the last review thought of the whole can only get stricter. */
 function keepJudgement(review: PostReview, { judgement }: CoveredReview, options: { allowLegacyProseClassification: boolean }): PostReview {
-  const whole: PostReview = { type: 'post_review', prNumber: review.prNumber, event: 'COMMENT', body: '', comments: [], ...judgement }
+  const isContinuous = review.value !== undefined || review.valueSignals !== undefined
+  const worthValue = isContinuous && judgement?.worth !== undefined && judgement.value === undefined
+    ? { value: worthToValue(judgement.worth, judgement.visionFit) }
+    : {}
+  const whole: PostReview = { type: 'post_review', prNumber: review.prNumber, event: 'COMMENT', body: '', comments: [], ...judgement, ...worthValue }
   const { event: _event, body: _body, comments: _comments, findings: _findings, ...stricter } = consolidatePrPostReviews([{ ...review, findings: [] }, { ...whole, findings: [] }], options).proposal
   const { valueSignals: _signals, ...answer } = review
   return { ...answer, ...stricter }

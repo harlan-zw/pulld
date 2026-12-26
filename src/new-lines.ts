@@ -93,21 +93,35 @@ export async function readChangeSince(workspaceDir: string, { last, now, ignoreP
     // The last review can have named a file that this one does not name. Then nobody has read it.
     const isUnread = (path: string) => after.has(path) && isOnlyNamed(last, path) && !isOnlyNamed(now, path)
     const isMerged = (path: string) => now.diff.alreadyMerged?.paths.has(path) === true
+    // A pure rename only showed a move on the last review. If the base deleted or rewrote its old path, the file is new now.
+    const renamedFrom = (diff: string) => new Map(
+      splitDiffFiles(diff).flatMap(({ path, oldPath }) => path !== undefined && oldPath !== undefined ? [[path, oldPath] as const] : []),
+    )
+    const lastRename = renamedFrom(last.diff.diff)
+    const nowRename = renamedFrom(now.diff.diff)
+    const lostRename = (path: string) => {
+      const from = lastRename.get(path)
+      return from !== undefined && after.has(path) && !isMerged(path) && (nowRename.get(path) !== from || base.has(from))
+    }
     const files = [...new Set([...before.keys(), ...after.keys()])]
       // A file that left the change with the same content is on the base branch now.
-      .filter(path => isUnread(path) || (before.get(path) !== after.get(path) && !isMerged(path) && (after.has(path) || since.has(path))))
+      .filter(path => isUnread(path) || lostRename(path) || (before.get(path) !== after.get(path) && !isMerged(path) && (after.has(path) || since.has(path))))
     const fromBase = [...since.keys()].filter(path => !before.has(path) && !after.has(path) && !isMerged(path))
     if (files.length === 0)
       return { files, patch: '', fromBase, isOnlyIgnoredData: false }
 
     // With another content on the base branch, the lines since the last review can hide what the merge dropped.
     const baseContent = (content: string | undefined) => content?.split(' ').filter((_, i) => i === 0 || i === 2).join(' ')
-    const isWhole = (path: string) => after.has(path) && (isUnread(path) || baseContent(before.get(path)) !== baseContent(after.get(path)))
+    const isWhole = (path: string) => after.has(path) && (isUnread(path) || lostRename(path) || baseContent(before.get(path)) !== baseContent(after.get(path)))
     const [wholePatch, sincePatch] = await Promise.all([git(...GIT_DIFF_PATCH, start, now.head), git(...GIT_DIFF_PATCH, last.head, now.head)])
     const skipped = new Set(now.diff.skippedFiles)
     const pick = (patch: string, isWanted: (path: string) => boolean) => splitDiffFiles(patch)
       .filter(({ path, oldPath }) => !skipped.has(path ?? '') && [path, oldPath].some(name => name !== undefined && files.includes(name) && isWanted(name)))
-    const sections = [...pick(wholePatch, isWhole), ...pick(sincePatch, path => !isWhole(path))]
+    const wholeSections = pick(wholePatch, isWhole)
+    const wholePaths = new Set(wholeSections.flatMap(({ path, oldPath }) => [path, oldPath].filter((name): name is string => name !== undefined)))
+    const sinceSections = pick(sincePatch, path => !isWhole(path))
+      .filter(({ path, oldPath }) => !wholePaths.has(path ?? '') && !wholePaths.has(oldPath ?? ''))
+    const sections = [...wholeSections, ...sinceSections]
     const shown = new Set(sections.flatMap(({ path, oldPath }) => [path, oldPath]))
     if (files.some(path => after.has(path) && !skipped.has(path) && !shown.has(path)))
       return
