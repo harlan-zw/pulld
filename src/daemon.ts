@@ -671,6 +671,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   let draining = false
   let stopped = false
   let stopPromise: Promise<void> | null = null
+  const probeAbortController = new AbortController()
   let forceAbortReason: string | undefined
   let forceAbortTrigger: ((reason: string) => void) | null = null
   let pendingFlushWaiter: (() => void) | null = null
@@ -1527,7 +1528,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const probeAllDrivers = async (): Promise<DaemonDriverStatus[]> => {
     const statuses = await Promise.all(
       options.drivers.map(async (driver): Promise<DaemonDriverStatus> => {
-        const probed = await driver.probe().catch((error: unknown): DaemonDriverStatus => {
+        const probed = await driver.probe(probeAbortController.signal).catch((error: unknown): DaemonDriverStatus => {
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
@@ -2777,6 +2778,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       relaySupportsRoundReady = false
       if (closeCode === DAEMON_SUPERSEDED_CLOSE_CODE) {
         stopped = true
+        probeAbortController.abort()
         clearDisconnectGraceTimer()
         if (reconnectTimer !== null) {
           clearTimeout(reconnectTimer)
@@ -2992,6 +2994,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
 
     draining = true
+    probeAbortController.abort()
     const effectiveDrainTimeoutMs = stopOpts?.force
       ? 0
       : Math.max(0, stopOpts?.timeoutMs ?? drainTimeoutMs)

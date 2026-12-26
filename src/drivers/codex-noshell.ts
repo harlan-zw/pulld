@@ -18,7 +18,7 @@ import { CODEX_TOO_OLD } from './codex-login.ts'
 export const CODEX_NO_SHELL_PROMPT_HINT = 'You have no shell in this review. Use the pulld MCP tools `read_file`, `list_files`, and `search` to inspect repository files, `.pulld-diff.patch`, and `.pulld-context.json`.'
 
 const EXPECTED_NO_ENV_PATCH_ERROR = 'No execution environment is selected for this turn.'
-const PROBE_TIMEOUT_MS = 20_000
+const PROBE_TIMEOUT_MS = 10_000
 const PROBE_MODEL = 'gpt-5.5'
 
 const NO_SHELL_DISABLED_FEATURES = [

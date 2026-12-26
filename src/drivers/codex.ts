@@ -37,6 +37,7 @@ export interface CodexDriverOptions {
   probeNoShell?: (command: CodexCommand, signal?: AbortSignal) => Promise<Result<void, string>>
   /** When true (e.g. local `--unsafe-no-sandbox` readiness), skip spawning `codex exec` during `probe()` and fail closed to `['trusted']`. */
   skipNoShellProbe?: boolean
+  probeTimeoutMs?: number
   networkPatienceMs?: number
 }
 
@@ -934,7 +935,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
         const timer = setTimeout(() => {
           killProcessGroup(child, 'SIGKILL')
           settle({ kind: 'codex', id: 'codex', ready: false, detail: 'Codex probe timed out.' })
-        }, PROBE_TIMEOUT_MS)
+        }, options.probeTimeoutMs ?? PROBE_TIMEOUT_MS)
         timer.unref()
         signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -973,6 +974,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
         }
 
         child.on('close', (exitCode) => {
+          clearTimeout(timer)
           if (sandboxed && exitCode === 0 && options.wrapProbe) {
             probeKey(options.wrapProbe, env, signal).then(settle, failProbe)
           }

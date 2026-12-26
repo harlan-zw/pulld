@@ -5,11 +5,14 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
+import { setTimeout as wait } from 'node:timers/promises'
 import { afterEach, describe, expect, it } from 'vitest'
+import { startPulldDaemon } from '../src/daemon.ts'
 import { CODEX_NO_SHELL_PROMPT_HINT, probeCodexNoShell } from '../src/drivers/codex-noshell.ts'
 import { createCodexDriver } from '../src/drivers/codex.ts'
 import { createDefaultDrivers } from '../src/drivers/index.ts'
 import { runReviewTurn } from '../src/drivers/review.ts'
+import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
 
 const realCodex = process.env.PULLD_TEST_CODEX ?? spawnSync('sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).stdout.trim()
@@ -368,6 +371,100 @@ main().catch(() => process.exit(1))
     expect(oracleRes._tag).toBe('Err')
     if (oracleRes._tag === 'Err')
       expect(oracleRes.error).toContain('apply_patch')
+  })
+
+  it('clears the initial CLI probe timer before running probeNoShell so a slow self-probe never flips ready to false', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-codex-probe-timer-'))
+    const bin = join(dir, 'codex')
+    await writeFile(bin, '#!/bin/sh\necho "codex-cli 0.180.0"\nexit 0\n', { mode: 0o755 })
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+
+    const driver = createCodexDriver({
+      binary: bin,
+      sandboxed: true,
+      env: { HOME: dir, PATH: '/usr/bin:/bin', OPENAI_API_KEY: 'sk-test' },
+      probeTimeoutMs: 50,
+      probeNoShell: async () => {
+        await wait(120)
+        return err('Codex no-shell self-probe timed out.')
+      },
+    })
+    const status = await driver.probe()
+    expect(status.ready).toBe(true)
+    expect(status.trustTiers).toEqual(['trusted'])
+    expect(status.detail).toContain('reviews disabled')
+  })
+
+  it('aborts an in-flight driver probe and kills its probe child group when the daemon stops', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-codex-probe-abort-'))
+    const pidFile = join(dir, 'child.pid')
+    const bin = join(dir, 'codex')
+    await writeFile(bin, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.180.0"; exit 0; fi
+echo $$ > ${JSON.stringify(pidFile)}
+exec sleep 30
+`, { mode: 0o755 })
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+
+    let probeAborted = false
+    const codex = createCodexDriver({
+      binary: bin,
+      sandboxed: true,
+      env: { HOME: dir, PATH: '/usr/bin:/bin', OPENAI_API_KEY: 'sk-test' },
+    })
+    const listeners = new Map<string, Array<() => void>>()
+    const fakeWs = {
+      readyState: 1,
+      addEventListener(event: string, fn: () => void) {
+        listeners.set(event, [...(listeners.get(event) ?? []), fn])
+      },
+      send() {},
+      close() {},
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://127.0.0.1:9',
+      token: 'tok',
+      daemonId: 'daemon-probe-abort',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [{
+        ...codex,
+        probe(signal?: AbortSignal) {
+          signal?.addEventListener('abort', () => {
+            probeAborted = true
+          }, { once: true })
+          return codex.probe(signal)
+        },
+      }],
+      createWebSocket: () => fakeWs as unknown as WebSocket,
+    })
+    // Trigger WS open so daemon starts probing drivers.
+    for (const fn of listeners.get('open') ?? [])
+      fn()
+    // Wait until the probe spawned the fake codex exec process.
+    let pid = 0
+    for (let i = 0; i < 40; i++) {
+      try {
+        pid = Number((await readFile(pidFile, 'utf8')).trim())
+        if (pid > 0)
+          break
+      }
+      catch {}
+      await wait(25)
+    }
+    expect(pid).toBeGreaterThan(0)
+
+    await handle.stop('SIGTERM')
+    expect(probeAborted).toBe(true)
+    await wait(100)
+    // Verify child process was killed cleanly (ESRCH).
+    let alive = true
+    try {
+      process.kill(pid, 0)
+    }
+    catch {
+      alive = false
+    }
+    expect(alive).toBe(false)
   })
 
   it.skipIf(!realCodex)('passes the live fail-closed no-shell self-probe against the installed codex binary', async () => {

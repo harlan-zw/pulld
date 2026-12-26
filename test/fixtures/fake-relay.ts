@@ -104,6 +104,7 @@ export function fakeCodex(seconds: number, says: string): string {
   const answer = JSON.stringify({ type: 'turn.completed', message: `\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ type: 'comment', target: 'pr', number: 1, body: 'ANSWER' }] })}\n\`\`\``, usage: { input_tokens: 1, output_tokens: 1 } })
   return `#!/bin/sh
 case "$1" in --version) echo "codex-cli 0.180.0"; exit 0 ;; login) echo "Logged in using an API key"; exit 0 ;; sandbox) exit 0 ;; esac
+case "$*" in *'model_provider="fake"'*) exit 1 ;; esac
 cat > /dev/null
 sleep ${seconds}
 cat <<'END_OF_ANSWER' | sed "s#ANSWER#${says}#"
