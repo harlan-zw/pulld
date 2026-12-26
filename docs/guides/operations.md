@@ -285,7 +285,7 @@ Provider and revision totals describe the same starts. Do not add the two sets o
 
 Pulldemon separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
 
-- **`lanes.review`**: Fast pull request reviews. The agent only reads. It gets no shell and no MCP server, and the daemon [does not use Codex here](sandbox.md#what-each-job-may-do).
+- **`lanes.review`**: Fast pull request reviews. The agent only reads. It gets no shell and no user MCP server. Codex runs [without a shell](sandbox.md#what-each-job-may-do) when its startup self-probe passes.
 - **`lanes.patch`**: Verified fixes, repairs, and monitor pull requests with concurrency limits, daily job caps, degraded-priority gates, and optional opt-in craft skills.
 
 ```yaml

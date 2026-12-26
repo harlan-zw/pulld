@@ -1629,6 +1629,7 @@ describe('codex driver', () => {
       id: 'codex',
       ready: true,
       detail: 'Logged in using ChatGPT',
+      trustTiers: ['trusted'],
     })
     expect(calls[0]!.args).toEqual(['login', 'status'])
 
@@ -1646,7 +1647,8 @@ describe('codex driver', () => {
     if (runResult._tag !== 'Ok')
       return
 
-    expect(runResult.value.sessionId).toBe('thread-abc')
+    // Untrusted no-shell runs are always --ephemeral and never persist a session id.
+    expect(runResult.value.sessionId).toBeUndefined()
     expect(runResult.value.usage).toEqual({ inputTokens: 210, cachedInputTokens: 50, outputTokens: 80, costUsd: null })
     expect(runResult.value.proposals).toHaveLength(1)
     expect(pids).toEqual([22001])
@@ -1654,7 +1656,7 @@ describe('codex driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    // test/start-folder.test.ts covers the settings.
+    // test/start-folder.test.ts and test/codex-noshell.test.ts cover the settings.
     const withoutSettings = (args: string[]): string[] => args.filter((arg, index) => arg !== '-c' && args[index - 1] !== '-c')
     expect(withoutSettings(untrustedCall.args)).toEqual([
       'exec',
@@ -1667,9 +1669,18 @@ describe('codex driver', () => {
       '/tmp/ws',
       '--ignore-user-config',
       '--ignore-rules',
+      '--strict-config',
+      '--web-search',
+      'disabled',
+      '--no-subagents',
       '-',
     ])
-    expect(untrustedCall.args.join(' ')).not.toContain('mcp')
+    // User-configured MCPs from ctx.sandbox.mcps are never passed to untrusted turns; only the internal read-only pulld MCP is configured.
+    expect(untrustedCall.args.join(' ')).not.toContain('mcp.js')
+    expect(untrustedCall.args.join(' ')).toContain('mcp_servers.pulld=')
+    expect(untrustedCall.options.env?.CODEX_EXEC_SERVER_URL).toBe('none')
+    expect(untrustedCall.options.env?.PULLD_CODEX_FILES_TOKEN).toMatch(/^[0-9a-f]{64}$/)
+    expect(untrustedCall.args.join(' ')).not.toContain(untrustedCall.options.env!.PULLD_CODEX_FILES_TOKEN!)
 
     const resumeResult = await driver.resume(ctx, 'thread-abc', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')

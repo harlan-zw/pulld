@@ -251,7 +251,7 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   const wrapProbe: WrapProbe | undefined = options.sandboxed && (options.platform ?? process.platform) === 'linux'
     ? (folder, ...command) => buildBwrapCommand({ workspaceDir: folder, agentConfigDir: folder, trustTier: 'untrusted' }, ...command)
     : undefined
-  return createDefaultDrivers({ ...options, codexPlanLogin, ...(wrapProbe ? { wrapProbe } : {}) }).map((driver) => {
+  return createDefaultDrivers({ ...options, codexPlanLogin, ...(wrapProbe ? { wrapProbe } : {}), ...(!options.sandboxed ? { skipCodexNoShellProbe: true } : {}) }).map((driver) => {
     const detail = providerRequirement(driver.id, options)
     const { claude } = options
     if (!detail && driver.id === 'claude' && claude) {

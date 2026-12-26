@@ -2030,11 +2030,6 @@ async function removeInstructionImports(workspaceDir: string, folder = ''): Prom
   }
 }
 
-/** Codex reads files with shell commands, so it cannot run without a shell. */
-export function alwaysHasShell(id: AgentBackend): boolean {
-  return id === 'codex'
-}
-
 /**
  * How far to trust the agent, which is not the same as the change. A review only reads, so its agent gets no shell,
  * no network tool and no MCP server, even in a trusted job. An answer to a comment only reads too.

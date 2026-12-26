@@ -242,7 +242,8 @@ export async function holdCodexLogin(
   const file = openSync(path, constants.O_RDONLY | constants.O_CREAT, 0o600)
   return new Promise((done) => {
     // `flock` locks the open file that it shares with us, so the lock stays when `flock` ends.
-    const locker = spawn('flock', ['--wait', String(LOCK_WAIT_SEC), '--conflict-exit-code', '75', '3'], { env, stdio: ['ignore', 'ignore', 'ignore', file] })
+    const flockEnv = env.PATH ? env : { ...env, PATH: '/usr/bin:/bin' }
+    const locker = spawn('flock', ['--wait', String(LOCK_WAIT_SEC), '--conflict-exit-code', '75', '3'], { env: flockEnv, stdio: ['ignore', 'ignore', 'ignore', file] })
     const notice = setTimeout(onWait, 200)
     const settle = (result: Result<CodexLock>): void => {
       clearTimeout(notice)

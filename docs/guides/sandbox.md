@@ -133,13 +133,16 @@ The new example keeps your own Claude and Codex folders out of the sandbox. If y
 Jobs in this setup share one home folder, and what a job leaves in the two login folders stays there after a restart.
 **Use repairs only for repositories that you trust equally.**
 
-- **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no MCP server. This is so for every review, also of your own pull requests.
+- **A review only reads.** The agent can only read the project files. It has no shell, no network tool and no user MCP server. This is so for every review, also of your own pull requests.
 - **An answer to a comment only reads too.**
 - **Other trusted jobs keep a shell.** Examples are a repair, a scheduled run and work on a failed CI run.
 
-Codex reads files with shell commands, so the daemon does not use it for reviews. The daemon still uses Codex for repairs, and `pulldemon review` can still use it.
+For daemon reviews, Codex runs without a shell (`CODEX_EXEC_SERVER_URL=none`, `--strict-config`, `--ignore-user-config`, `--ignore-rules`, `--web-search disabled`, `--no-subagents`, and a per-turn read-only loopback MCP file server scoped to the workspace).
+At startup, the daemon runs a fast offline self-probe against the installed Codex CLI. It enables Codex for reviews only when that self-probe proves no shell, no `apply_patch` file oracle, and strict workspace containment. Otherwise it fails closed to trusted repairs only.
+When Codex uses a ChatGPT OAuth login (`~/.codex/auth.json`), concurrent daemon turns serialize with `flock` so they never collide on the login file.
+With `--sandbox docker`, Codex stays trusted-only because loopback is container-local.
 The commands of Codex do not get your API key. They do not get your proxy address either, except in a trusted job with `PULLD_OUTER_SANDBOX=1`, where they can use the network.
-For reviews in the daemon, enable Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
+For reviews in the daemon, you can enable Codex, Claude Code, OpenCode or a local model. OpenCode needs a model for reviews: set `PULLD_OPENCODE_MODEL` to a `provider/model` name.
 With `PULLD_OUTER_SANDBOX=1`, the daemon does not use Antigravity for reviews, because all jobs share one home folder there.
 With `pulldemon service install`, `pulldemon status` shows which programs are not for reviews.
 

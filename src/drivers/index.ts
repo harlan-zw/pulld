@@ -63,6 +63,8 @@ export interface DefaultDriversOptions {
   codexPlanLogin?: boolean
   /** Puts a Codex command into the sandbox that a review would get, for its probe. */
   wrapProbe?: WrapProbe
+  /** Skip the no-shell `codex exec` self-probe during `probe()` and fail closed to trusted-only. */
+  skipCodexNoShellProbe?: boolean
   /** When set (--sandbox docker), probe CLI drivers inside this Docker image instead of host PATH. */
   dockerImage?: string
   /** Optional probe override for testing Docker-backed driver probes. */
@@ -117,6 +119,8 @@ function withDockerImageProbe(
         id: driver.id,
         ready: checked.ready,
         detail: checked.detail,
+        // Container-local loopback cannot reach the host read-only files MCP server.
+        ...(driver.id === 'codex' && checked.ready ? { trustTiers: ['trusted'] } : {}),
       }
     },
   }
@@ -144,6 +148,7 @@ export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriv
     createCodexDriver({
       ...driverOptions,
       ...(options?.wrapProbe ? { wrapProbe: options.wrapProbe } : {}),
+      ...(options?.skipCodexNoShellProbe ? { skipNoShellProbe: true } : {}),
       ...(options?.codexPlanLogin ? { planLogin: true } : options?.sandboxed || dockerImage ? { sandboxed: true } : {}),
     }),
     createAgyDriver(driverOptions),

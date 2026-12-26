@@ -24,7 +24,7 @@ flowchart LR
 Pulldemon requires Node.js 24 or newer on your daemon host.
 
 1. Authenticate your local CLI (`claude auth login`, `codex login`, `agy`, or `opencode`) and check driver readiness.
-   The daemon [uses Codex for repairs, not for reviews](sandbox.md#what-each-job-may-do), so set up another one too.
+   For daemon reviews, Codex runs [without a shell](sandbox.md#what-each-job-may-do) when its startup self-probe passes; otherwise it runs repairs only.
    In its default sandbox, the daemon cannot use these logins. It needs an API key or a local model there. The [sandbox guide](sandbox.md) shows a setup that can use them.
 
 ```bash

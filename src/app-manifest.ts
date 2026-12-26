@@ -20,7 +20,6 @@ import { detectLocalSandbox, localProfilePath, ownEditsAccess, probeLocalReview 
 import { describeOwnCopy } from './own-release.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { describeUnknownSettings, loadRepoPulldConfig } from './repo-policy.ts'
-import { alwaysHasShell } from './sandbox.ts'
 import { findServiceProblem, resolveDefaultPulldBin } from './service.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -1125,8 +1124,8 @@ export function formatDoctorReport(report: DoctorReport): string {
     for (const driver of report.drivers) {
       const state = driver.ready ? 'ready' : 'unavailable'
       lines.push(`  ${driver.kind.padEnd(9)}  ${state.padEnd(7)}  ${driver.detail ?? ''}`.trimEnd())
-      if (driver.ready && alwaysHasShell(driver.kind))
-        lines.push(`${' '.repeat(22)}The background service does not use it for reviews, because it always has a shell.`)
+      if (driver.ready && driver.trustTiers !== undefined && !driver.trustTiers.includes('untrusted'))
+        lines.push(`${' '.repeat(22)}The background service uses it for repairs only, not for reviews.`)
     }
   }
   return `${lines.join('\n')}\n`

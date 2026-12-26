@@ -38,7 +38,7 @@ export function createRefusals(job: Job, agentTier: TrustTier): {
   const next = chooseAnotherProgram(job)
   const work = agentTier === 'trusted' ? 'trusted jobs' : isReview ? 'reviews' : 'answers'
   return {
-    codex: () => `This daemon cannot use Codex for ${work}, because Codex always has a shell. ${next} ${ENABLE}`,
+    codex: () => `This daemon cannot use Codex for ${work}, because Codex could not run without a shell. ${next} ${ENABLE}`,
     program: (name, inOuterSandbox) => `This daemon cannot use ${name} for ${work}${inOuterSandbox ? ' with PULLD_OUTER_SANDBOX=1' : ''}. ${next}`,
     model: program => `This daemon cannot use this model for ${work}, because it runs in ${program}. ${next}`,
     all: () => `This daemon cannot do ${work} with the programs that are ready. ${ENABLE}`,

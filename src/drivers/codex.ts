@@ -5,15 +5,18 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { CodexCommand, CodexLock } from './codex-login.ts'
 import type { AgentDriver, DriverRunContext, DriverSandboxPaths, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { execFile, spawn } from 'node:child_process'
+import { statSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { claudeStartFolder as startFolder } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
-import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
+import { findProgram, installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { CODEX_TOO_OLD, endWithParent, holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
+import { startCodexFilesMcpServer } from './codex-files-mcp.ts'
+import { CODEX_TOO_OLD, codexHome, endWithParent, holdCodexLogin, prepareCodexLogin, readCodexRetryTime } from './codex-login.ts'
 import { isOffline } from './codex-network.ts'
+import { applyCodexNoShellEnv, buildCodexNoShellArgs, CODEX_NO_SHELL_PROMPT_HINT, probeCodexNoShell } from './codex-noshell.ts'
 import { isContentPolicyRefusal, isRequestLimit } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 import { finishAssistantTurn } from './review.ts'
@@ -30,6 +33,10 @@ export interface CodexDriverOptions {
   planLogin?: boolean
   /** Puts a command into the sandbox that a review would get, with this folder, so the probe tests what the review needs. */
   wrapProbe?: WrapProbe
+  /** Optional override for the fail-closed no-shell self-probe used to decide `'untrusted'` eligibility. */
+  probeNoShell?: (command: CodexCommand, signal?: AbortSignal) => Promise<Result<void, string>>
+  /** When true (e.g. local `--unsafe-no-sandbox` readiness), skip spawning `codex exec` during `probe()` and fail closed to `['trusted']`. */
+  skipNoShellProbe?: boolean
   networkPatienceMs?: number
 }
 
@@ -197,7 +204,7 @@ function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyN
     return limited()
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Codex refused the request under its content policy.', ...withUsage })
-  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
+  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|refresh_token|invalid_grant|token.?refresh|session.?expired|re-?authenticate|sign in again|\b401\b|\b403\b/i.test(diagnostic)) {
     const message = keyName
       ? `Codex authentication failed. Check ${keyName} and model access, then retry.`
       : 'Codex authentication failed. Run codex login, then retry.'
@@ -321,12 +328,93 @@ function explainNoLogin(output: string): string {
   return lines.length === 0 || lines.some(line => /not logged in/i.test(line)) ? CODEX_SIGNED_OUT : `Codex cannot start. ${lines[0]!.slice(0, 300)}`
 }
 
+/** In-process FIFO mutex fallback per CODEX_HOME on platforms without `flock`. */
+const inProcessOAuthQueues = new Map<string, Promise<void>>()
+
+async function acquireInProcessOAuthLock(
+  homeKey: string,
+  signal: AbortSignal,
+  onWait: () => void,
+): Promise<Result<{ file?: number, release: () => void }>> {
+  if (signal.aborted)
+    return err({ _tag: 'Permanent', message: 'Codex turn was cancelled before starting.' })
+  const previous = inProcessOAuthQueues.get(homeKey)
+  let releaseCurrent = (): void => {}
+  const current = new Promise<void>((resolve) => {
+    releaseCurrent = resolve
+  })
+  const tail = (previous ?? Promise.resolve()).then(() => current)
+  inProcessOAuthQueues.set(homeKey, tail)
+
+  const release = (): void => {
+    releaseCurrent()
+    if (inProcessOAuthQueues.get(homeKey) === tail)
+      inProcessOAuthQueues.delete(homeKey)
+  }
+
+  if (previous) {
+    const notice = setTimeout(onWait, 200)
+    const waited = await new Promise<'ready' | 'aborted'>((resolve) => {
+      const onAbort = (): void => resolve('aborted')
+      signal.addEventListener('abort', onAbort, { once: true })
+      previous.then(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve('ready')
+      })
+    })
+    clearTimeout(notice)
+    if (waited === 'aborted' || signal.aborted) {
+      release()
+      return err({ _tag: 'Permanent', message: 'Codex turn was cancelled before starting.' })
+    }
+  }
+  return ok({ release })
+}
+
+async function acquireOAuthTurnLock(
+  env: Record<string, string>,
+  signal: AbortSignal,
+  onWait: () => void,
+): Promise<Result<{ file?: number, release: () => void }>> {
+  if (findProgram('flock', env.PATH ?? '/usr/bin:/bin'))
+    return holdCodexLogin(env, signal, onWait)
+  return acquireInProcessOAuthLock(codexHome(env), signal, onWait)
+}
+
+function binaryCacheKey(binary: string, pathVar: string | undefined): string {
+  const resolved = findProgram(binary, pathVar) ?? binary
+  try {
+    const st = statSync(resolved)
+    return `${resolved}\0${st.mtimeMs}\0${st.size}`
+  }
+  catch {
+    return resolved
+  }
+}
+
 export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver {
   const binary = options.binary ?? 'codex'
   const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawn ?? spawn
   const sandboxed = options.sandboxed === true
   const planLogin = options.planLogin === true
+  const hasCustomSpawn = options.spawn !== undefined
+  let cachedNoShellProbe: { key: string, promise: Promise<Result<void, string>> } | undefined
+
+  const runCachedNoShellProbe = (command: CodexCommand, signal?: AbortSignal): Promise<Result<void, string>> => {
+    const probeFn = options.probeNoShell ?? probeCodexNoShell
+    const key = binaryCacheKey(command.binary, command.env.PATH)
+    if (cachedNoShellProbe?.key === key)
+      return cachedNoShellProbe.promise
+    const promise = probeFn(command, signal).then((result) => {
+      // Do not cache transient cancellation so a later probe can succeed.
+      if (signal?.aborted && cachedNoShellProbe?.promise === promise)
+        cachedNoShellProbe = undefined
+      return result
+    })
+    cachedNoShellProbe = { key, promise }
+    return promise
+  }
 
   const executeTurn = async (
     ctx: DriverRunContext,
@@ -348,13 +436,20 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       ? (inOuterSandbox ? 'danger-full-access' : 'workspace-write')
       : 'read-only'
 
+    const isResume = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
+    const noShell = !login && ctx.trustTier === 'untrusted' && !isResume
+
     // Codex keeps the login on the host, so our own sandbox does not wrap it.
     const wrapCommand = login ? undefined : ctx.sandbox.wrapCommand
     const sanitizedEnv = sanitizeCodexEnv(baseEnv)
-    const keyName = sanitizedEnv.CODEX_API_KEY?.trim() ? 'CODEX_API_KEY' : 'OPENAI_API_KEY'
-    const apiKey = sanitizedEnv[keyName]?.trim()
-    // codex exec reads CODEX_API_KEY when the sandbox has no host login.
-    if (wrapCommand && apiKey) {
+    const keyName = sanitizedEnv.CODEX_API_KEY?.trim()
+      ? 'CODEX_API_KEY'
+      : sanitizedEnv.OPENAI_API_KEY?.trim()
+        ? 'OPENAI_API_KEY'
+        : undefined
+    const apiKey = keyName ? sanitizedEnv[keyName]?.trim() : undefined
+    // codex exec reads CODEX_API_KEY when the sandbox or isolated CODEX_HOME has no host login.
+    if ((wrapCommand || noShell) && apiKey) {
       sanitizedEnv.CODEX_API_KEY = apiKey
       delete sanitizedEnv.OPENAI_API_KEY
     }
@@ -362,351 +457,388 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       delete sanitizedEnv.CODEX_API_KEY
       delete sanitizedEnv.OPENAI_API_KEY
     }
-    // Never copy operator ~/.codex/auth.json into agent-writable job sandboxes.
-    // Multi-round sandboxed session persistence is enabled only for trusted jobs using
-    // job-scoped API-key auth (OPENAI_API_KEY / CODEX_API_KEY); untrusted jobs and OAuth
-    // logins without an API key stay --ephemeral.
-    const useSandboxedSessionDir = Boolean(wrapCommand)
-      && ctx.trustTier === 'trusted'
-      && Boolean(ctx.sandbox.sessionDir)
-      && Boolean(apiKey)
-    const canPersistSession = !login && (!wrapCommand || useSandboxedSessionDir)
-    const canResumeVerify = canPersistSession
-      && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
-      && ctx.job.allowedOutputs.includes('propose_patch')
-    const args: string[] = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
-      ? ['exec', 'resume', resumeSessionId.trim(), '--json', '--skip-git-repo-check']
-      : [
-          'exec',
-          ...(login?.flags ?? ['-s', sandboxMode]),
-          ...(canResumeVerify ? [] : ['--ephemeral']),
-          '--json',
-          '--skip-git-repo-check',
-          '-C',
-          ctx.sandbox.workspaceDir,
-        ]
 
-    // The settings of a review on the person's own login already leave only the basic variables.
-    if (!login) {
-      const hidden = sandboxMode === 'danger-full-access' ? PRIVATE_VARIABLES : [...PRIVATE_VARIABLES, PROXY_VARIABLES]
-      args.push('-c', `shell_environment_policy.exclude=${JSON.stringify(hidden)}`)
-    }
+    let oauthLock: { file?: number, release: () => void } | undefined
+    let ephemeralCodexHome: string | undefined
+    let filesServer: Awaited<ReturnType<typeof startCodexFilesMcpServer>> | undefined
 
-    // A saved rule of the person can let a command out of the Codex sandbox. Codex accepts each of these flags once.
-    if (login || ctx.trustTier !== 'trusted') {
-      args.push('--ignore-user-config', '--ignore-rules')
-      for (const setting of [...UNTRUSTED_SETTINGS, `projects.${JSON.stringify(ctx.sandbox.workspaceDir)}.trust_level="untrusted"`])
-        args.push('-c', setting)
-    }
-    // An older version ignores a safety setting that it does not know. With this flag it stops.
-    if (login)
-      args.push('--strict-config')
-
-    if (model && model.trim().length > 0)
-      args.push('--model', model.trim())
-
-    const effort = modelTierToEffort(ctx.job.modelTier)
-    if (effort)
-      args.push('-c', `model_reasoning_effort="${effort}"`)
-
-    // Write per-job MCP servers once with O_CREAT | O_EXCL | O_NOFOLLOW inside daemon-owned
-    // read-only agentConfigDir so no MCP URLs, args, or env secrets appear on CLI argv and
-    // resume turns never overwrite or follow symlinks planted by earlier turns.
-    let codexHomeDir: string | undefined = useSandboxedSessionDir ? ctx.sandbox.sessionDir : undefined
-    if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
-      const codexConfigPath = join(ctx.sandbox.agentConfigDir, 'codex-config.toml')
-      const configToml = renderCodexMcpConfigToml(ctx.sandbox.mcps)
-      const mkdirAgentRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 }).then(
-        () => ok(undefined),
-        (error: unknown) => err<TaskFailure>({
-          _tag: 'Transient',
-          message: `Failed to prepare Codex MCP config directory: ${error instanceof Error ? error.message : String(error)}`,
-        }),
-      )
-      if (mkdirAgentRes._tag === 'Err')
-        return mkdirAgentRes
-      const writeAgentConfigRes = installReadOnlyConfigOnceSync(codexConfigPath, configToml, 0o600)
-      if (writeAgentConfigRes._tag === 'Err')
-        return writeAgentConfigRes
-
-      if (wrapCommand && ctx.sandbox.sessionDir) {
-        codexHomeDir = ctx.sandbox.sessionDir
+    try {
+      // Serialize concurrent daemon turns that share a host ChatGPT OAuth login (`~/.codex/auth.json`).
+      if (!login && !apiKey && !wrapCommand) {
+        const held = await acquireOAuthTurnLock(sanitizedEnv, ctx.signal, () => {
+          ctx.onEvent({ type: 'agent.log', stream: 'system', summary: 'Another review is using your Codex login. This one starts when that one ends.' })
+        })
+        if (held._tag === 'Err')
+          return held
+        oauthLock = held.value
       }
-      else {
-        const targetCodexHome = ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home')
-        const directConfigPath = join(targetCodexHome, 'config.toml')
-        const mkdirHomeRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 }).then(
+
+      if (noShell) {
+        filesServer = await startCodexFilesMcpServer(ctx.sandbox.workspaceDir)
+        // If an API key is present without per-job bwrap, isolate CODEX_HOME so host auth.json is untouched.
+        if (apiKey && !wrapCommand)
+          ephemeralCodexHome = await mkdtemp(join(tmpdir(), 'pulld-codex-home-'))
+      }
+
+      // Never copy operator ~/.codex/auth.json into agent-writable job sandboxes.
+      // Multi-round sandboxed session persistence is enabled only for trusted jobs using
+      // job-scoped API-key auth (OPENAI_API_KEY / CODEX_API_KEY); untrusted jobs and OAuth
+      // logins without an API key stay --ephemeral.
+      const useSandboxedSessionDir = Boolean(wrapCommand)
+        && ctx.trustTier === 'trusted'
+        && Boolean(ctx.sandbox.sessionDir)
+        && Boolean(apiKey)
+      const canPersistSession = !login && !noShell && (!wrapCommand || useSandboxedSessionDir)
+      const canResumeVerify = canPersistSession
+        && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
+        && ctx.job.allowedOutputs.includes('propose_patch')
+      const hiddenEnv = sandboxMode === 'danger-full-access' ? PRIVATE_VARIABLES : [...PRIVATE_VARIABLES, PROXY_VARIABLES]
+      const args: string[] = isResume
+        ? ['exec', 'resume', resumeSessionId!.trim(), '--json', '--skip-git-repo-check']
+        : noShell
+          ? ['exec', ...buildCodexNoShellArgs(ctx.sandbox.workspaceDir, filesServer!.url, hiddenEnv)]
+          : [
+              'exec',
+              ...(login?.flags ?? ['-s', sandboxMode]),
+              ...(canResumeVerify ? [] : ['--ephemeral']),
+              '--json',
+              '--skip-git-repo-check',
+              '-C',
+              ctx.sandbox.workspaceDir,
+            ]
+
+      // The settings of a review on the person's own login already leave only the basic variables.
+      if (!login && !noShell)
+        args.push('-c', `shell_environment_policy.exclude=${JSON.stringify(hiddenEnv)}`)
+
+      // A saved rule of the person can let a command out of the Codex sandbox. Codex accepts each of these flags once.
+      if (!noShell && (login || ctx.trustTier !== 'trusted')) {
+        args.push('--ignore-user-config', '--ignore-rules')
+        for (const setting of [...UNTRUSTED_SETTINGS, `projects.${JSON.stringify(ctx.sandbox.workspaceDir)}.trust_level="untrusted"`])
+          args.push('-c', setting)
+      }
+      // An older version ignores a safety setting that it does not know. With this flag it stops.
+      if (login)
+        args.push('--strict-config')
+
+      if (model && model.trim().length > 0)
+        args.push('--model', model.trim())
+
+      const effort = modelTierToEffort(ctx.job.modelTier)
+      if (effort)
+        args.push('-c', `model_reasoning_effort="${effort}"`)
+
+      // Write per-job MCP servers once with O_CREAT | O_EXCL | O_NOFOLLOW inside daemon-owned
+      // read-only agentConfigDir so no MCP URLs, args, or env secrets appear on CLI argv and
+      // resume turns never overwrite or follow symlinks planted by earlier turns.
+      let codexHomeDir: string | undefined = ephemeralCodexHome ?? (useSandboxedSessionDir ? ctx.sandbox.sessionDir : undefined)
+      if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
+        const codexConfigPath = join(ctx.sandbox.agentConfigDir, 'codex-config.toml')
+        const configToml = renderCodexMcpConfigToml(ctx.sandbox.mcps)
+        const mkdirAgentRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 }).then(
           () => ok(undefined),
           (error: unknown) => err<TaskFailure>({
             _tag: 'Transient',
-            message: `Failed to prepare Codex home directory: ${error instanceof Error ? error.message : String(error)}`,
+            message: `Failed to prepare Codex MCP config directory: ${error instanceof Error ? error.message : String(error)}`,
           }),
         )
-        if (mkdirHomeRes._tag === 'Err')
-          return mkdirHomeRes
-        const writeDirectRes = installReadOnlyConfigOnceSync(directConfigPath, configToml, 0o400)
-        if (writeDirectRes._tag === 'Err')
-          return writeDirectRes
-        codexHomeDir = targetCodexHome
-      }
-    }
+        if (mkdirAgentRes._tag === 'Err')
+          return mkdirAgentRes
+        const writeAgentConfigRes = installReadOnlyConfigOnceSync(codexConfigPath, configToml, 0o600)
+        if (writeAgentConfigRes._tag === 'Err')
+          return writeAgentConfigRes
 
-    args.push('-')
-
-    const env = withExplicitGitFolders({
-      ...sanitizedEnv,
-      ...toolBrokerEnv(ctx),
-      ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
-    })
-    const wrapped = wrapCommand
-      ? wrapCommand(binary, args, env)
-      : { ...(login ? endWithParent(binary, args, env.PATH) : { command: binary, args }), env }
-
-    if (wrapCommand && sandboxMode !== 'danger-full-access') {
-      const test = wrapCommand(binary, COMMAND_TEST, env)
-      const refusal = await findCommandRefusal({ binary: test.command, args: test.args, env: test.env }, ctx.sandbox.workspaceDir, ctx.signal)
-      if (refusal) {
-        ctx.onEvent({ type: 'agent.log', stream: 'system', summary: truncateSummary(refusal) })
-        return err({
-          _tag: 'Configuration',
-          message: `Codex could not read any files, so nothing was reviewed. ${CODEX_KEY_READS_NOTHING} Use Claude Code or a local model.`,
-        })
-      }
-    }
-
-    let sessionId: string | undefined = resumeSessionId
-    let turnMessage: string | undefined
-    const assistantMessages: string[] = []
-    let usage: Usage | undefined
-    let failure: CodexError | undefined
-    let lastError: CodexError | undefined
-    let turnCompleted = false
-    let sawProgress = false
-    const answered = new AbortController()
-    let lostConnection = false
-    const itemErrors: string[] = []
-
-    const handleJsonlLine = (rawLine: string): void => {
-      const trimmed = rawLine.trim()
-      if (!trimmed)
-        return
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(trimmed) as unknown
-      }
-      catch {
-        // Ignore non-JSON diagnostic lines on stdout.
-        return
-      }
-      if (!isPlainObject(parsed))
-        return
-
-      if (parsed.type === 'thread.started') {
-        const tid = typeof parsed.thread_id === 'string'
-          ? parsed.thread_id
-          : typeof parsed.session_id === 'string'
-            ? parsed.session_id
-            : undefined
-        if (tid && tid.trim().length > 0)
-          sessionId = tid.trim()
-        return
-      }
-
-      if ((parsed.type === 'item.started' || parsed.type === 'item.completed') && isPlainObject(parsed.item)) {
-        const item = parsed.item
-        if (item.type !== 'error') {
-          sawProgress = true
-          answered.abort()
-        }
-        const described = describeCodexItem(item)
-        if (described)
-          ctx.onEvent({ type: 'agent.log', stream: described.stream, summary: described.summary })
-        if (parsed.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string')
-          assistantMessages.push(item.text)
-        else if (parsed.type === 'item.completed' && item.type === 'error' && typeof item.message === 'string' && item.message.trim().length > 0)
-          itemErrors.push(item.message.trim())
-        return
-      }
-
-      if (parsed.type === 'turn.completed') {
-        turnCompleted = true
-        const parsedUsage = parseCodexUsage(parsed)
-        if (parsedUsage)
-          usage = parsedUsage
-        const finalCandidate = typeof parsed.message === 'string'
-          ? parsed.message
-          : typeof parsed.result === 'string'
-            ? parsed.result
-            : typeof parsed.response === 'string'
-              ? parsed.response
-              : undefined
-        if (finalCandidate !== undefined && finalCandidate.trim().length > 0) {
-          if (turnMessage)
-            assistantMessages.push(turnMessage)
-          turnMessage = finalCandidate
-        }
-        return
-      }
-
-      if (parsed.type === 'turn.failed') {
-        failure = readCodexError(parsed)
-      }
-      else if (parsed.type === 'error') {
-        // Codex also reports each new attempt as an error, and the review can still finish after that.
-        const error = readCodexError(parsed)
-        if (/^Reconnecting\b/.test(error.message))
-          lostConnection = true
-        else
-          lastError = error
-      }
-    }
-
-    type StreamOutcome
-      = | { _tag: 'Completed', exitCode: number | null, stderr: string }
-        | { _tag: 'Stopped', reason: 'cancelled' | 'timeout' | 'offline' }
-        | { _tag: 'Unavailable', message: string }
-
-    const outcome = await new Promise<StreamOutcome>((resolveOutcome) => {
-      let child: ChildProcess
-      try {
-        child = spawnProcess(wrapped.command, wrapped.args, {
-          cwd: ctx.sandbox.workspaceDir,
-          env: wrapped.env,
-          detached: true,
-          stdio: ['pipe', 'pipe', 'pipe', ...(login ? [login.lock.file] : [])],
-        })
-      }
-      catch {
-        resolveOutcome({ _tag: 'Unavailable', message: `Cannot start Codex binary "${wrapped.command}".` })
-        return
-      }
-
-      if (typeof child.pid === 'number')
-        ctx.onProcess?.(child.pid)
-
-      const decoder = new TextDecoder('utf-8')
-      let lineBuffer = ''
-      let stderrText = ''
-      let stopped: 'cancelled' | 'timeout' | 'offline' | null = null
-      let settled = false
-      let killTimer: ReturnType<typeof setTimeout> | undefined
-      let finishTimer: ReturnType<typeof setTimeout> | undefined
-
-      const settle = (result: StreamOutcome): void => {
-        if (settled)
-          return
-        settled = true
-        clearTimeout(timeoutTimer)
-        clearTimeout(quietTimer)
-        answered.abort()
-        clearTimeout(killTimer)
-        clearTimeout(finishTimer)
-        ctx.signal.removeEventListener('abort', onAbort)
-        resolveOutcome(result)
-      }
-
-      const stop = (reason: 'cancelled' | 'timeout' | 'offline'): void => {
-        if (stopped || settled)
-          return
-        stopped = reason
-        killProcessGroup(child, 'SIGTERM')
-        killTimer = setTimeout(killProcessGroup, 100, child, 'SIGKILL')
-        killTimer.unref()
-        finishTimer = setTimeout(() => {
-          killProcessGroup(child, 'SIGKILL')
-          settle({ _tag: 'Stopped', reason })
-        }, 1500)
-        finishTimer.unref()
-      }
-
-      const onAbort = (): void => stop('cancelled')
-      const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
-      const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
-      timeoutTimer.unref()
-      // Codex answers in a few seconds on most networks, so ask only when it is silent for longer.
-      const patience = options.networkPatienceMs ?? NETWORK_PATIENCE_MS
-      const quietTimer = setTimeout(() => {
-        if (login && !sawProgress)
-          isOffline(env, patience * 0.8, answered.signal).then(offline => offline && stop('offline'))
-      }, patience * 0.2)
-      quietTimer.unref()
-      ctx.signal.addEventListener('abort', onAbort, { once: true })
-
-      child.stdout?.on('data', (chunk: Buffer | string) => {
-        if (stopped)
-          return
-        const decoded = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
-        lineBuffer += decoded
-        const lines = lineBuffer.split('\n')
-        lineBuffer = lines.pop() ?? ''
-        for (const line of lines)
-          handleJsonlLine(line)
-      })
-
-      child.stderr?.on('data', (chunk: Buffer | string) => {
-        if (stderrText.length >= MAX_STDERR_BYTES)
-          return
-        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-        stderrText += text.slice(0, MAX_STDERR_BYTES - stderrText.length)
-      })
-
-      child.stdin?.on('error', () => {
-        // Child may exit before consuming stdin.
-      })
-
-      child.on('error', (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT' || error.code === 'EACCES')
-          settle({ _tag: 'Unavailable', message: `Cannot start Codex binary "${wrapped.command}".` })
-        else
-          settle({ _tag: 'Completed', exitCode: 1, stderr: error.message })
-      })
-
-      child.once('close', (exitCode) => {
-        if (settled)
-          return
-        lineBuffer += decoder.decode()
-        if (lineBuffer.trim().length > 0)
-          handleJsonlLine(lineBuffer)
-        if (stopped) {
-          killProcessGroup(child, 'SIGKILL', false)
-          settle({ _tag: 'Stopped', reason: stopped })
+        if (wrapCommand && ctx.sandbox.sessionDir) {
+          codexHomeDir = ctx.sandbox.sessionDir
         }
         else {
-          settle({ _tag: 'Completed', exitCode, stderr: stderrText })
+          const targetCodexHome = ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home')
+          const directConfigPath = join(targetCodexHome, 'config.toml')
+          const mkdirHomeRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 }).then(
+            () => ok(undefined),
+            (error: unknown) => err<TaskFailure>({
+              _tag: 'Transient',
+              message: `Failed to prepare Codex home directory: ${error instanceof Error ? error.message : String(error)}`,
+            }),
+          )
+          if (mkdirHomeRes._tag === 'Err')
+            return mkdirHomeRes
+          const writeDirectRes = installReadOnlyConfigOnceSync(directConfigPath, configToml, 0o400)
+          if (writeDirectRes._tag === 'Err')
+            return writeDirectRes
+          codexHomeDir = targetCodexHome
         }
+      }
+
+      args.push('-')
+
+      const baseTurnEnv = withExplicitGitFolders({
+        ...sanitizedEnv,
+        ...toolBrokerEnv(ctx),
+        ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
+      })
+      const env = noShell
+        ? applyCodexNoShellEnv(baseTurnEnv, filesServer!.token)
+        : baseTurnEnv
+      const wrapped = wrapCommand
+        ? wrapCommand(binary, args, env)
+        : { ...(login ? endWithParent(binary, args, env.PATH) : { command: binary, args }), env }
+
+      if (!noShell && wrapCommand && sandboxMode !== 'danger-full-access') {
+        const test = wrapCommand(binary, COMMAND_TEST, env)
+        const refusal = await findCommandRefusal({ binary: test.command, args: test.args, env: test.env }, ctx.sandbox.workspaceDir, ctx.signal)
+        if (refusal) {
+          ctx.onEvent({ type: 'agent.log', stream: 'system', summary: truncateSummary(refusal) })
+          return err({
+            _tag: 'Configuration',
+            message: `Codex could not read any files, so nothing was reviewed. ${CODEX_KEY_READS_NOTHING} Use Claude Code or a local model.`,
+          })
+        }
+      }
+
+      const inheritedLockFd = login?.lock.file ?? oauthLock?.file
+
+      let sessionId: string | undefined = resumeSessionId
+      let turnMessage: string | undefined
+      const assistantMessages: string[] = []
+      let usage: Usage | undefined
+      let failure: CodexError | undefined
+      let lastError: CodexError | undefined
+      let turnCompleted = false
+      let sawProgress = false
+      const answered = new AbortController()
+      let lostConnection = false
+      const itemErrors: string[] = []
+
+      const handleJsonlLine = (rawLine: string): void => {
+        const trimmed = rawLine.trim()
+        if (!trimmed)
+          return
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(trimmed) as unknown
+        }
+        catch {
+          // Ignore non-JSON diagnostic lines on stdout.
+          return
+        }
+        if (!isPlainObject(parsed))
+          return
+
+        if (parsed.type === 'thread.started') {
+          const tid = typeof parsed.thread_id === 'string'
+            ? parsed.thread_id
+            : typeof parsed.session_id === 'string'
+              ? parsed.session_id
+              : undefined
+          if (tid && tid.trim().length > 0)
+            sessionId = tid.trim()
+          return
+        }
+
+        if ((parsed.type === 'item.started' || parsed.type === 'item.completed') && isPlainObject(parsed.item)) {
+          const item = parsed.item
+          if (item.type !== 'error') {
+            sawProgress = true
+            answered.abort()
+          }
+          const described = describeCodexItem(item)
+          if (described)
+            ctx.onEvent({ type: 'agent.log', stream: described.stream, summary: described.summary })
+          if (parsed.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string')
+            assistantMessages.push(item.text)
+          else if (parsed.type === 'item.completed' && item.type === 'error' && typeof item.message === 'string' && item.message.trim().length > 0)
+            itemErrors.push(item.message.trim())
+          return
+        }
+
+        if (parsed.type === 'turn.completed') {
+          turnCompleted = true
+          const parsedUsage = parseCodexUsage(parsed)
+          if (parsedUsage)
+            usage = parsedUsage
+          const finalCandidate = typeof parsed.message === 'string'
+            ? parsed.message
+            : typeof parsed.result === 'string'
+              ? parsed.result
+              : typeof parsed.response === 'string'
+                ? parsed.response
+                : undefined
+          if (finalCandidate !== undefined && finalCandidate.trim().length > 0) {
+            if (turnMessage)
+              assistantMessages.push(turnMessage)
+            turnMessage = finalCandidate
+          }
+          return
+        }
+
+        if (parsed.type === 'turn.failed') {
+          failure = readCodexError(parsed)
+        }
+        else if (parsed.type === 'error') {
+          // Codex also reports each new attempt as an error, and the review can still finish after that.
+          const error = readCodexError(parsed)
+          if (/^Reconnecting\b/.test(error.message))
+            lostConnection = true
+          else
+            lastError = error
+        }
+      }
+
+      type StreamOutcome
+        = | { _tag: 'Completed', exitCode: number | null, stderr: string }
+          | { _tag: 'Stopped', reason: 'cancelled' | 'timeout' | 'offline' }
+          | { _tag: 'Unavailable', message: string }
+
+      const outcome = await new Promise<StreamOutcome>((resolveOutcome) => {
+        let child: ChildProcess
+        try {
+          child = spawnProcess(wrapped.command, wrapped.args, {
+            cwd: ctx.sandbox.workspaceDir,
+            env: wrapped.env,
+            detached: true,
+            stdio: ['pipe', 'pipe', 'pipe', ...(inheritedLockFd !== undefined ? [inheritedLockFd] : [])],
+          })
+        }
+        catch {
+          resolveOutcome({ _tag: 'Unavailable', message: `Cannot start Codex binary "${wrapped.command}".` })
+          return
+        }
+
+        if (typeof child.pid === 'number')
+          ctx.onProcess?.(child.pid)
+
+        const decoder = new TextDecoder('utf-8')
+        let lineBuffer = ''
+        let stderrText = ''
+        let stopped: 'cancelled' | 'timeout' | 'offline' | null = null
+        let settled = false
+        let killTimer: ReturnType<typeof setTimeout> | undefined
+        let finishTimer: ReturnType<typeof setTimeout> | undefined
+
+        const settle = (result: StreamOutcome): void => {
+          if (settled)
+            return
+          settled = true
+          clearTimeout(timeoutTimer)
+          clearTimeout(quietTimer)
+          answered.abort()
+          clearTimeout(killTimer)
+          clearTimeout(finishTimer)
+          ctx.signal.removeEventListener('abort', onAbort)
+          resolveOutcome(result)
+        }
+
+        const stop = (reason: 'cancelled' | 'timeout' | 'offline'): void => {
+          if (stopped || settled)
+            return
+          stopped = reason
+          killProcessGroup(child, 'SIGTERM')
+          killTimer = setTimeout(killProcessGroup, 100, child, 'SIGKILL')
+          killTimer.unref()
+          finishTimer = setTimeout(() => {
+            killProcessGroup(child, 'SIGKILL')
+            settle({ _tag: 'Stopped', reason })
+          }, 1500)
+          finishTimer.unref()
+        }
+
+        const onAbort = (): void => stop('cancelled')
+        const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
+        const timeoutTimer = setTimeout(stop, timeoutMs, 'timeout')
+        timeoutTimer.unref()
+        // Codex answers in a few seconds on most networks, so ask only when it is silent for longer.
+        const patience = options.networkPatienceMs ?? NETWORK_PATIENCE_MS
+        const quietTimer = setTimeout(() => {
+          if (login && !sawProgress)
+            isOffline(env, patience * 0.8, answered.signal).then(offline => offline && stop('offline'))
+        }, patience * 0.2)
+        quietTimer.unref()
+        ctx.signal.addEventListener('abort', onAbort, { once: true })
+
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          if (stopped)
+            return
+          const decoded = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+          lineBuffer += decoded
+          const lines = lineBuffer.split('\n')
+          lineBuffer = lines.pop() ?? ''
+          for (const line of lines)
+            handleJsonlLine(line)
+        })
+
+        child.stderr?.on('data', (chunk: Buffer | string) => {
+          if (stderrText.length >= MAX_STDERR_BYTES)
+            return
+          const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+          stderrText += text.slice(0, MAX_STDERR_BYTES - stderrText.length)
+        })
+
+        child.stdin?.on('error', () => {
+          // Child may exit before consuming stdin.
+        })
+
+        child.on('error', (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT' || error.code === 'EACCES')
+            settle({ _tag: 'Unavailable', message: `Cannot start Codex binary "${wrapped.command}".` })
+          else
+            settle({ _tag: 'Completed', exitCode: 1, stderr: error.message })
+        })
+
+        child.once('close', (exitCode) => {
+          if (settled)
+            return
+          lineBuffer += decoder.decode()
+          if (lineBuffer.trim().length > 0)
+            handleJsonlLine(lineBuffer)
+          if (stopped) {
+            killProcessGroup(child, 'SIGKILL', false)
+            settle({ _tag: 'Stopped', reason: stopped })
+          }
+          else {
+            settle({ _tag: 'Completed', exitCode, stderr: stderrText })
+          }
+        })
+
+        if (ctx.signal.aborted)
+          stop('cancelled')
+        else
+          child.stdin?.end(prompt)
       })
 
-      if (ctx.signal.aborted)
-        stop('cancelled')
-      else
-        child.stdin?.end(prompt)
-    })
+      if (outcome._tag === 'Unavailable')
+        return err({ _tag: 'Configuration', message: outcome.message })
+      const cannotConnect: TaskFailure = { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' }
+      if (outcome._tag === 'Stopped') {
+        if (outcome.reason === 'cancelled')
+          return err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
+        return err(outcome.reason === 'offline' || (lostConnection && !sawProgress) ? cannotConnect : { _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
+      }
 
-    if (outcome._tag === 'Unavailable')
-      return err({ _tag: 'Configuration', message: outcome.message })
-    const cannotConnect: TaskFailure = { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' }
-    if (outcome._tag === 'Stopped') {
-      if (outcome.reason === 'cancelled')
-        return err({ _tag: 'Permanent', message: 'Codex turn was cancelled.' })
-      return err(outcome.reason === 'offline' || (lostConnection && !sawProgress) ? cannotConnect : { _tag: 'Transient', outOfTime: true, message: 'Codex turn timed out.' })
+      const brokeOff = lastError !== undefined && !turnCompleted && assistantMessages.length === 0
+      if (outcome.exitCode !== 0 || failure || brokeOff) {
+        if ((login || noShell) && /unknown configuration field|unexpected argument/i.test(outcome.stderr))
+          return err({ _tag: 'Configuration', message: CODEX_TOO_OLD })
+        const errors = [failure, lastError].filter(error => error !== undefined)
+        const diagnostic = [...new Set([...errors.flatMap(({ message, code }) => [message, code]), ...itemErrors, outcome.stderr])].filter(Boolean).join('\n')
+        const failed = classifyCodexFailure(diagnostic, usage, apiKey ? keyName : undefined, errors.some(({ message, code }) => isCodexLimit(message, code)))
+        const knowsWhy = failed._tag === 'Err' && !['Transient', 'Permanent'].includes(failed.error._tag)
+        return lostConnection && !sawProgress && !knowsWhy ? err({ ...cannotConnect, ...(usage ? { usage } : {}) }) : failed
+      }
+
+      return finishAssistantTurn(ctx, {
+        ...(canPersistSession && sessionId !== undefined ? { sessionId } : {}),
+        finalText: (turnMessage ?? assistantMessages.at(-1) ?? '').trim(),
+        ...(usage !== undefined ? { usage } : {}),
+      }, assistantMessages)
     }
-
-    const brokeOff = lastError !== undefined && !turnCompleted && assistantMessages.length === 0
-    if (outcome.exitCode !== 0 || failure || brokeOff) {
-      if (login && /unknown configuration field|unexpected argument/i.test(outcome.stderr))
-        return err({ _tag: 'Configuration', message: CODEX_TOO_OLD })
-      const errors = [failure, lastError].filter(error => error !== undefined)
-      const diagnostic = [...new Set([...errors.flatMap(({ message, code }) => [message, code]), ...itemErrors, outcome.stderr])].filter(Boolean).join('\n')
-      const failed = classifyCodexFailure(diagnostic, usage, wrapCommand ? keyName : undefined, errors.some(({ message, code }) => isCodexLimit(message, code)))
-      const knowsWhy = failed._tag === 'Err' && !['Transient', 'Permanent'].includes(failed.error._tag)
-      return lostConnection && !sawProgress && !knowsWhy ? err({ ...cannotConnect, ...(usage ? { usage } : {}) }) : failed
+    finally {
+      oauthLock?.release()
+      if (filesServer)
+        await filesServer.close()
+      if (ephemeralCodexHome)
+        await rm(ephemeralCodexHome, { recursive: true, force: true })
     }
-
-    return finishAssistantTurn(ctx, {
-      ...(canPersistSession && sessionId !== undefined ? { sessionId } : {}),
-      finalText: (turnMessage ?? assistantMessages.at(-1) ?? '').trim(),
-      ...(usage !== undefined ? { usage } : {}),
-    }, assistantMessages)
   }
 
   const loginCommand = (): CodexCommand => ({ binary, env: sanitizeCodexEnv(baseEnv) })
@@ -818,17 +950,37 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
             : `Codex probe failed: ${error.message}`
           settle({ kind: 'codex', id: 'codex', ready: false, detail })
         })
+        const finalizeReadyWithNoShellProbe = (detail: string): void => {
+          // Fail closed to trusted-only when the self-probe is skipped or a custom spawn mock is injected without probeNoShell.
+          if (options.skipNoShellProbe || (hasCustomSpawn && !options.probeNoShell)) {
+            settle({ kind: 'codex', id: 'codex', ready: true, detail, trustTiers: ['trusted'] })
+            return
+          }
+          runCachedNoShellProbe({ binary, env }, signal).then((probeRes) => {
+            if (probeRes._tag === 'Ok') {
+              settle({ kind: 'codex', id: 'codex', ready: true, detail, trustTiers: ['trusted', 'untrusted'] })
+            }
+            else {
+              settle({
+                kind: 'codex',
+                id: 'codex',
+                ready: true,
+                detail: `${detail} (reviews disabled: ${probeRes.error})`.slice(0, 256),
+                trustTiers: ['trusted'],
+              })
+            }
+          }, failProbe)
+        }
+
         child.on('close', (exitCode) => {
           if (sandboxed && exitCode === 0 && options.wrapProbe) {
             probeKey(options.wrapProbe, env, signal).then(settle, failProbe)
           }
           else if (sandboxed) {
-            settle({
-              kind: 'codex',
-              id: 'codex',
-              ready: exitCode === 0,
-              detail: exitCode === 0 ? 'Codex CLI and API key configured. Review verifies access.' : 'Codex version check failed.',
-            })
+            if (exitCode === 0)
+              finalizeReadyWithNoShellProbe('Codex CLI and API key configured. Review verifies access.')
+            else
+              settle({ kind: 'codex', id: 'codex', ready: false, detail: 'Codex version check failed.' })
           }
           else if (planLogin) {
             if (exitCode === 0)
@@ -837,7 +989,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
               settle({ kind: 'codex', id: 'codex', ready: false, detail: explainNoLogin(stderr || stdout) })
           }
           else if (exitCode === 0) {
-            settle({ kind: 'codex', id: 'codex', ready: true, detail: stdout.trim().slice(0, 256) || 'Authenticated.' })
+            finalizeReadyWithNoShellProbe(stdout.trim().slice(0, 256) || 'Authenticated.')
           }
           else {
             const detail = (stderr.trim() || stdout.trim() || 'Codex is not authenticated. Run codex login.').slice(0, 256)
@@ -847,7 +999,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       })
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      const combined = buildCombinedPrompt(ctx.systemPrompt, ctx.userPrompt)
+      const noShellHint = !planLogin && ctx.trustTier === 'untrusted'
+      const systemPrompt = noShellHint
+        ? (ctx.systemPrompt.trim() ? `${ctx.systemPrompt.trim()}\n\n${CODEX_NO_SHELL_PROMPT_HINT}` : CODEX_NO_SHELL_PROMPT_HINT)
+        : ctx.systemPrompt
+      const combined = buildCombinedPrompt(systemPrompt, ctx.userPrompt)
       const prompt = ctx.trustTier === 'trusted' ? combined : hideSkillNames(combined)
       return planLogin ? executeLoginTurn(ctx, prompt) : executeTurn(ctx, prompt)
     },
