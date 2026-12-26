@@ -190,6 +190,7 @@ import {
 import { closedContext, followRenames, keepApart, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
 import { answerBox, memoryContext, readMemories } from './publisher/memory.ts'
 import { readReplyThread } from './publisher/reply.ts'
+import { isOwnAuthor } from './publisher/types.ts'
 import {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
@@ -1367,6 +1368,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         return returnNeutralNoOp('Ignoring interactive control check from non-maintainer actor. Exiting neutrally.')
 
       const control = checkedControls[0]!
+      if ((control.kind === 'dismiss' || control.kind === 'remember') && !isOwnAuthor(payloadComment, getTrustOptions()))
+        return returnNeutralNoOp('Ignoring a decision in a comment that this bot did not write. Exiting neutrally.')
       if (control.kind === 'fix') {
         const parts = [
           `Fix the review finding matching fingerprint \`${control.fingerprint}\` with the smallest clean change and targeted tests.`,

@@ -6,7 +6,7 @@ import { linkMergedChanges } from '../outcomes.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { isTrustedStateAuthor } from '../publisher/types.ts'
 import { formatCliReviewMarker } from '../pull-request-comment.ts'
-import { describeLostBlockers, extractDismissedFingerprints, extractReviewedSha, findingLocation, formatOverviewMarker, plural, readFinishedReview, readReviewResult, sanitizeHttpsUrl } from '../review-format.ts'
+import { describeLostBlockers, extractReviewedSha, findingLocation, formatOverviewMarker, plural, readDismissedMarker, readFinishedReview, readReviewResult, sanitizeHttpsUrl } from '../review-format.ts'
 
 /** One pull request, as GitHub describes it. */
 export interface PullRequestFacts {
@@ -176,7 +176,7 @@ interface FoundReview {
 
 function findReview(pull: PullRequestFacts, trust: ReportTrust): FoundReview | undefined {
   const ours = pull.comments.filter(comment => isOurComment(comment, trust))
-  const dismissed = extractDismissedFingerprints(ours.flatMap(({ body }) => typeof body === 'string' ? [body] : []))
+  const dismissed = new Set(ours.flatMap(({ body }) => (typeof body === 'string' && readDismissedMarker(body)) || []))
   const reviews = ours.flatMap((comment) => {
     const { body } = comment
     if (!isReviewOf(body, pull.number))

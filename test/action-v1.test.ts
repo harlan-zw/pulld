@@ -7136,7 +7136,7 @@ describe('pulld action v1', () => {
               : `${verdict.startsWith('Ready') ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : builtFile ? 'Ready' : verdict}** · V65`,
             '<sub>pulld automated review</sub>',
           ].join('\n'),
-        }, ...(dismissed ? [{ id: 9102, user: { login: 'github-actions[bot]' }, body: formatDismissedMarker('f'.repeat(64)) }] : [])]), { status: 200 })
+        }, ...(dismissed ? [{ id: 9102, user: { login: 'pulld-bot[bot]' }, body: formatDismissedMarker('f'.repeat(64)) }] : [])]), { status: 200 })
       }
       if (method === 'GET' && url.includes('/pulls/91/comments'))
         return new Response(JSON.stringify([]), { status: 200 })
