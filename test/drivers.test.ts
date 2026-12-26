@@ -1346,10 +1346,11 @@ describe('review finding lines', () => {
       expect(result.review).toMatchObject({ findings: [{ line: 10 }], priorChecks: [{ id: one, answer: 'still there', line: 10 }] })
     })
 
-    it('turns a patch row into the source line, and drops a line that the file does not have', async () => {
+    it('leaves the line alone without such a finding, because it can be right', async () => {
       const row = `${created}${patch}`.split('\n').indexOf('+const last = 3') + 1
-      const { result } = await reviewWith(files, [], {}, undefined, [{ id: two.slice(0, 16), answer: 'cannot tell', line: row }, { id: one, answer: 'gone', line: 900 }])
-      expect(result.review.priorChecks).toEqual([{ id: two.slice(0, 16), answer: 'cannot tell', line: 103 }, { id: one, answer: 'gone' }])
+      const checks = [{ id: two.slice(0, 16), answer: 'still there', line: row }]
+      const { result } = await reviewWith(files, [{ ...finding, path: 'new.ts', line: row }], {}, undefined, checks)
+      expect(result.review.priorChecks).toEqual(checks)
     })
 
     it('leaves the line alone when nobody knows the file', async () => {
