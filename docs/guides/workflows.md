@@ -63,6 +63,7 @@ Reply in the thread in your own words. Pulldemon answers in one or two short sen
 The newest decision counts.
 
 - **A closed problem never merges by itself.** It stops blocking, and that is all. Auto-merge stays off, the label asks a person to look, and the comment keeps a line such as "Closed by octocat, not now: SQL injection in login."
+- **The check follows.** With a GitHub App, the check `pulld / review` turns grey when you close the last blocking problem. Without one, run the failed job again. See [After a complete review](operations.md#after-a-complete-review).
 - **A worse one still counts.** The finding is raised again when it is rated higher, or when a serious one with the same title stands somewhere else in the file.
 - **Only a person who can push can close a finding.** GitHub must confirm that at that moment. On a pull request from a fork, Pulldemon answers and closes nothing. It always says why.
 - **Our reply holds the decision.** Delete it, and the finding counts again. An edited reply counts for nothing.
@@ -75,6 +76,8 @@ A small remark is a smaller problem or an optional note. Each one has a box unde
 
 - **Leave out remarks like this in this repository:** Tick it under "The getter has no `get` in its name", for example. Pulldemon answers with one comment that says what it will leave out.
 - **Dismiss:** This box stands under serious remarks, remarks about security, and remarks on a pull request from a fork. It counts on that pull request only.
+
+A blocking problem has the box **Dismiss** only when no reply can close it. That is so for a line outside the diff, and on a pull request from a fork.
 
 A reply in a review thread does the same when the thread is about a small remark. The Action opens such threads only with `inlineFollowUps: true` in `.pulld.yaml`. The App does not open them.
 

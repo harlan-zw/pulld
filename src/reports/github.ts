@@ -1,6 +1,7 @@
 import type { OnboardExecFn } from '../onboard.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PullRequestFacts, PullRequestReport, ReportTrust, RepositoryReport, TextLink } from './report.ts'
+import { isOwnCheck } from '../core/checks.ts'
 import { githubObject } from '../github-auth.ts'
 import { readOriginRepository } from '../local-review.ts'
 import { plural } from '../review-format.ts'
@@ -83,8 +84,8 @@ const OWN_CHECKS = /^(?:pulld|pulldemon)\b/i
 
 function describeChecks(pages: readonly Result<Page, TaskFailure>[]): ReportChecks {
   const read = pages.flatMap(page => page._tag === 'Ok' ? [page.value] : [])
-  // Our own check only repeats the answer.
-  const checks = read.flatMap(({ items }) => items).filter(({ name }) => !OWN_CHECKS.test(String(name)))
+  // Our own check and job only repeat the answer.
+  const checks = read.flatMap(({ items }) => items).filter(({ name }) => !OWN_CHECKS.test(String(name)) && !isOwnCheck(String(name)))
   const failed = checks.filter(({ result }) => !/^(?:success|neutral|skipped|pending|queued|in_progress|waiting|requested)$/.test(String(result)))
     .map(({ name, url }) => ({ text: String(name), ...(githubUrl(url) ? { url: githubUrl(url)! } : {}) }))
   const has = (...results: string[]) => checks.some(({ result }) => results.includes(String(result)))

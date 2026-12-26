@@ -128,6 +128,21 @@ export interface CheckText {
   summary: string
 }
 
+/** The hidden mark of a check that is red only for an open problem on this pull request. A person can close that problem without a push. */
+export function openProblemMark(prNumber: number): string {
+  return `pulld:open-problem:pr-${prNumber}`
+}
+const AUTO_MERGE_CHECK: CheckText = { title: 'Auto-merge may still be on.', summary: 'Could not confirm that auto-merge is off. Turn it off before you merge.' }
+
+/** The check after a person closed or opened a problem. No reviewer ran, so it is never green. */
+export function describeFollowedCheck({ check, hold }: ReviewEnding): CheckText {
+  if (hold === 'auto_merge')
+    return AUTO_MERGE_CHECK
+  return check === 'red'
+    ? { title: 'Fix the problems of the last review.', summary: 'A closed problem is open again. This check fails while a blocking problem is open.' }
+    : { title: 'Please run the review again.', summary: 'A person closed the last problem of this review. Look at the change before you merge it.' }
+}
+
 /** GitHub Actions shows this beside a green job. The job has no grey, and a plan limit may not block a merge. */
 export function describeWarning(ending: EndedAs<'not reviewed'>): string {
   return `::warning title=Not reviewed::${notReviewedHeadline(describeStop(ending))}`
@@ -149,22 +164,26 @@ export function describeStoppedCheck(ending: EndedAs<'not reviewed'>, detail: st
 interface ReviewedFacts {
   /** The first line of our comment. */
   title: string | undefined
-  isBlocked: boolean
+  /** The review names a problem that blocks the merge. */
+  namesBlocker: boolean
   /** Why GitHub kept auto-merge on. */
   unsafeMerge: string | undefined
   /** What happens to the problems next. */
   repair: string
+  /** Why the check stays red after a person closed each problem. Undefined when it does not. */
+  needsReview?: string | undefined
   /** Why the rules ask a person to look. Undefined when they do not ask. */
   risk: string | undefined
 }
 
-export function describeReviewedCheck({ check, hold }: ReviewEnding, { title, isBlocked, unsafeMerge, repair, risk }: ReviewedFacts): CheckText {
+export function describeReviewedCheck({ check, hold }: ReviewEnding, { title, namesBlocker, unsafeMerge, repair, needsReview, risk }: ReviewedFacts): CheckText {
   if (hold)
-    return { title: 'Auto-merge may still be on.', summary: unsafeMerge ?? 'Could not confirm that auto-merge is off. Turn it off before you merge.' }
+    return { ...AUTO_MERGE_CHECK, ...(unsafeMerge ? { summary: unsafeMerge } : {}) }
+  // A red check alone stops nothing, so the text says who decides that.
+  if (namesBlocker)
+    return { title: title ?? 'Fix the problems before you merge.', summary: `This check fails while a blocking problem is open. GitHub stops the merge only when the repository requires this check. ${repair}${needsReview ? ` A closed problem is not enough here, because ${needsReview}. Start a new review then.` : ''}` }
   if (check === 'red')
-    return { title: title ?? 'Please check that you want this change.', summary: 'The reviewer asked for changes before the merge.' }
-  if (isBlocked)
-    return { title: title ?? 'Fix the problems before you merge.', summary: `This check does not block the merge. ${repair}` }
+    return { title: title ?? 'Please check that you want this change.', summary: 'The reviewer does not want this change as it is. It names no problem that you can close, so push a change or start a new review.' }
   if (check === 'grey')
     return { title: title ?? 'Please check the earlier problem.', summary: 'This review found no new blocking problem. It did not check an earlier one that blocks the merge. A person must look, or start a new review.' }
   return { title: title ?? (risk === undefined ? 'No problems found.' : 'Please read this change yourself.'), summary: ['No problem blocks the merge.', risk].filter(Boolean).join(' ') }

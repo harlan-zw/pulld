@@ -2,12 +2,13 @@ import type { ClosedFinding, FindingState, FindingStep } from '../core/closing.t
 import type { ReviewResult, StoredProblem } from '../core/result.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { PullRequestFile } from '../presets/merge-risk.ts'
-import type { ReviewFindingProposal } from '../protocol.ts'
+import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { TrustedStateAuthorOptions } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { findingState, isStillClosed, separateFromClosed } from '../core/closing.ts'
 import { blocksMerge, readDecisionMarker, readProblemMarker } from '../core/result.ts'
+import { endRequest } from '../core/settle.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { cleanFindingSummary, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, problemId, readDismissedMarker, readVisibleFindingStatus } from '../review-format.ts'
@@ -244,6 +245,14 @@ export async function keepApart(github: Pick<GitHubRestHelper, 'request'>, repoP
       files.set(finding.path, await readFileLines(github, repoPath, finding.path, headSha!))
   }
   return separateFromClosed(findings, closed, ({ path, line }) => files.get(path ?? '')?.[(line ?? 0) - 1])
+}
+
+/** One answer of a reviewer without what a person closed. Its request for changes can end with that. */
+export async function leaveOutClosed(github: Pick<GitHubRestHelper, 'request'>, repoPath: string, headSha: string | undefined, review: Extract<SafeOutputProposal, { type: 'post_review' }>, closed: readonly ClosedFinding[]): Promise<Extract<SafeOutputProposal, { type: 'post_review' }>> {
+  if (!review.findings || closed.length === 0)
+    return review
+  const findings = (await keepApart(github, repoPath, headSha, review.findings, closed)).filter(finding => !closed.some(({ id }) => id === problemId(finding)))
+  return { ...endRequest(review, findings), findings }
 }
 
 /** What the reviewer gets to know about them. The id alone says nothing to it. */
