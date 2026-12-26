@@ -98,7 +98,7 @@ import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createReportsBackend } from './reports/github.ts'
 import { createProgressPrinter } from './review-progress.ts'
 import { explainMissingSandbox } from './sandbox-help.ts'
-import { alwaysHasShell, detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
+import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   checkServiceCopy,
   describeOutcome,
@@ -480,8 +480,8 @@ function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
     const detail = driver.detail ?? ''
     lines.push(`${driver.kind.padEnd(9)}  ${status.padEnd(7)}  ${detail}`)
   }
-  if (statuses.some(({ kind, ready }) => ready && alwaysHasShell(kind)))
-    lines.push('', 'The background service uses Codex for repairs, not for reviews.')
+  if (statuses.some(({ kind, ready, trustTiers }) => ready && kind === 'codex' && trustTiers !== undefined && !trustTiers.includes('untrusted')))
+    lines.push('', 'The background service uses Codex for repairs, not for reviews, because this Codex CLI could not run without a shell.')
   return lines.join('\n')
 }
 

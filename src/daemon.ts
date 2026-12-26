@@ -70,7 +70,7 @@ import {
   requiresReviewVerdict,
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
-import { alwaysHasShell, captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
+import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
 import { proxyLogins, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -671,6 +671,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   let draining = false
   let stopped = false
   let stopPromise: Promise<void> | null = null
+  const probeAbortController = new AbortController()
   let forceAbortReason: string | undefined
   let forceAbortTrigger: ((reason: string) => void) | null = null
   let pendingFlushWaiter: (() => void) | null = null
@@ -1483,8 +1484,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
   const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
   // A job that only reads gets no shell. Antigravity needs a home folder for each of these jobs, which an outer
-  // sandbox does not give. Also honor any trustTiers declared by drivers.
-  const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean => alwaysHasShell(id) || (id === 'agy' && inOuterSandbox)
+  // sandbox does not give. Docker-sandbox Codex stays trusted-only because loopback is container-local.
+  // Also honor any trustTiers declared by drivers (such as Codex's fail-closed no-shell self-probe).
+  const isForTrustedJobsOnly = (id: ConcreteAgentBackend): boolean =>
+    (id === 'agy' && inOuterSandbox)
+    || (id === 'codex' && options.sandboxBackend === 'docker')
   const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
     const agentTier = resolveAgentTrustTier(job)
     if (agentTier === 'untrusted' && isForTrustedJobsOnly(id))
@@ -1524,7 +1528,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const probeAllDrivers = async (): Promise<DaemonDriverStatus[]> => {
     const statuses = await Promise.all(
       options.drivers.map(async (driver): Promise<DaemonDriverStatus> => {
-        const probed = await driver.probe().catch((error: unknown): DaemonDriverStatus => {
+        const probed = await driver.probe(probeAbortController.signal).catch((error: unknown): DaemonDriverStatus => {
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
@@ -1913,7 +1917,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
           }
         }
-        else if (job.backend === 'auto' && agentTrustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && isForTrustedJobsOnly(status.kind))) {
+        else if (job.backend === 'auto' && agentTrustTier === 'untrusted' && [...driverStatuses.values()].some(status => status.ready && isDriverBlockedForJob(status.kind, job))) {
           finishWithStatus('failed', refusals.all())
         }
         else {
@@ -2712,7 +2716,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         const canReview = statuses.some(status => status.ready && (status.trustTiers?.includes('untrusted') ?? true))
         if (!canReview && !toldNoReviews && statuses.some(status => status.ready)) {
           toldNoReviews = true
-          log('Reviews need Claude Code, OpenCode or a local model. The programs that are ready can only do repairs.')
+          log('Reviews need Claude Code, OpenCode, a local model, or Codex without a shell. The programs that are ready can only do repairs.')
         }
         sendFrame({
           _tag: 'DaemonHello',
@@ -2774,6 +2778,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       relaySupportsRoundReady = false
       if (closeCode === DAEMON_SUPERSEDED_CLOSE_CODE) {
         stopped = true
+        probeAbortController.abort()
         clearDisconnectGraceTimer()
         if (reconnectTimer !== null) {
           clearTimeout(reconnectTimer)
@@ -2989,6 +2994,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
 
     draining = true
+    probeAbortController.abort()
     const effectiveDrainTimeoutMs = stopOpts?.force
       ? 0
       : Math.max(0, stopOpts?.timeoutMs ?? drainTimeoutMs)
