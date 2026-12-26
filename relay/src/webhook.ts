@@ -32,7 +32,7 @@ import { closedBlockers } from '../../src/core/closing.ts'
 import { allowsAutoMerge, endReview } from '../../src/core/ending.ts'
 import { replyQuestion } from '../../src/core/reply.ts'
 import { blocksMerge } from '../../src/core/result.ts'
-import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, endRequest, hasOpenBlocker, openProblems, priorFindingContext } from '../../src/core/settle.ts'
+import { asksWithoutProblem, CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, openProblems, priorFindingContext } from '../../src/core/settle.ts'
 import { updateChecks, waitsForChecks } from '../../src/core/update-checks.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper, packagePatchVersion } from '../../src/github.ts'
@@ -45,7 +45,7 @@ import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, resolvePu
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
-import { closedContext, keepApart, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from '../../src/publisher/earlier.ts'
+import { closedContext, leaveOutClosed, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from '../../src/publisher/earlier.ts'
 import { followOpenProblems } from '../../src/publisher/follow-check.ts'
 import {
   publishComment,
@@ -72,7 +72,6 @@ import {
   extractReviewedSha,
   formatOverviewMarker,
   formatReviewFooter,
-  problemId,
   readFinishedReview,
   readReviewResult,
 } from '../../src/review-format.ts'
@@ -2431,6 +2430,8 @@ export async function publishWebhookJobOutputs(options: {
   /** A problem of an earlier review that nobody cleared. */
   let openBlocker = false
   let hasBlockingFindings = false
+  /** One answer asks for changes and names no problem, so nobody can close that. */
+  let rejectsChange = false
   let publishedPostReview = false
   /** Nobody checked an earlier blocker on this commit, so nothing here may call it ready. */
   let uncheckedBlocker = false
@@ -2665,12 +2666,8 @@ export async function publishWebhookJobOutputs(options: {
       const dismissed = new Set(closed.map(({ id }) => id))
       if (dismissed.size > 0)
         Object.assign(publisherOptions, { dismissedFingerprints: dismissed, closed })
-      const reviews = await Promise.all(validReviewProposals.map(async (review) => {
-        if (!review.findings || dismissed.size === 0)
-          return review
-        const findings = (await keepApart(github, repoPath, options.record.headSha, review.findings, closed)).filter(finding => !dismissed.has(problemId(finding)))
-        return { ...endRequest(review, findings), findings }
-      }))
+      const reviews = await Promise.all(validReviewProposals.map(review => leaveOutClosed(github, repoPath, options.record.headSha, review, closed)))
+      rejectsChange = reviews.some(asksWithoutProblem)
       const combinedReview = combineReviewProposals(reviews)
       for (const review of reviews.filter(review => !review.findings))
         missAnswer(combinedReview.findings ? `A part of the answer has no list of problems. ${quoteAnswer(review)}` : 'The reviewer gave no list of problems.')
@@ -2848,7 +2845,8 @@ export async function publishWebhookJobOutputs(options: {
         ? {
             reviewer: 'answered',
             missing: [...missing, ...unreadParts.map(why => ({ part: 'answer' as const, why })), ...(unposted ? [{ part: 'comment' as const, why: 'GitHub did not take the comment of this review.' }] : [])],
-            verdict: hasBlockingFindings ? 'blocked' : shown?.verdict,
+            verdict: hasBlockingFindings && shown?.verdict !== 'dismiss' ? 'blocked' : shown?.verdict,
+            needsReview: rejectsChange,
             leavesBlocker: uncheckedBlocker,
             needsPerson: isLargeChange || closedBlockers(closed).length > 0,
             hasSmallerProblem: shown?.hasSmallerProblem,
@@ -2948,9 +2946,12 @@ export async function publishWebhookJobOutputs(options: {
     // A person can close the problem after the comment is out, and before the check is done.
     const followed = checkRes._tag === 'Ok' && untilClosed && prNumber !== undefined
       ? await followOpenProblems({ ...ctx, graphql: askWith(github), appAuth: options.appAuth, prNumber, trustOptions: await resolveTrustOptions() })
-      : checkRes
-    if (followed._tag === 'Err')
-      writeFailure ??= followed.error
+      : undefined
+    if (checkRes._tag === 'Err')
+      writeFailure ??= checkRes.error
+    // The review is out and its check is right, so this must not start it again.
+    else if (followed?._tag === 'Err')
+      console.warn(`[pulld] Job ${options.record.jobId}: the review check stays red, because we could not see if a person closed a problem. ${followed.error.message}`)
   }
 
   // Re-evaluate required CI AFTER Check Run completion to drive both gated `pulld:*` PR labels

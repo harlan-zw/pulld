@@ -47,6 +47,9 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
   if (!comment || !threads)
     return err({ _tag: 'Transient', message: 'GitHub did not show the last review, so the review check stays as it is.' })
   const review = readFinishedReview(comment.body ?? '')
+  // Only our comment knows each problem. Without it, a problem without a thread can still be open.
+  if (!review && !isOpenedAgain)
+    return ok(undefined)
   const dismissed = new Set(readClosed({ threads, comments: comment.own, trustOptions }).map(({ id }) => id))
   const openBlocker = hasOpenBlocker({ review, ...recallProblems({ review, threads, trustOptions }), dismissed })
   if (openBlocker !== isOpenedAgain)

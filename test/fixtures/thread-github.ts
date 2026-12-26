@@ -219,6 +219,8 @@ export function threadGitHub(route: Route, bot = APP) {
     const login = /^\/collaborators\/([^/]+)\/permission$/.exec(path)?.[1]
     if (login)
       return Response.json({ permission: state.permissions[decodeURIComponent(login)] ?? 'none' })
+    if (path === '/contents/.pulld.yaml' && state.policy)
+      return Response.json({ type: 'file', encoding: 'base64', size: state.policy.length, content: Buffer.from(state.policy).toString('base64') })
     if (path.startsWith('/contents/')) {
       const ref = url.searchParams.get('ref')!
       const text = (ref === state.head ? state.files : state.older[ref])?.[path.replace('/contents/', '')]

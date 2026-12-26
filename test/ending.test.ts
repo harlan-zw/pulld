@@ -103,10 +103,18 @@ describe('the rules of every ending', () => {
 
   it('says that a person can end a red check only when nothing else keeps it red', () => {
     expect(each(everything, (ending, facts, pull) => {
-      const closed = facts.reviewer === 'answered' && ['blocked', 'dismiss'].includes(String(facts.verdict)) ? { ...facts, verdict: 'review' as const, asksForChanges: false } : facts.reviewer === 'answered' ? { ...facts, asksForChanges: false } : facts
+      // A rejection of the whole change is no problem that a person can close.
+      const closed = facts.reviewer === 'answered' ? { ...facts, verdict: facts.verdict === 'blocked' ? 'review' as const : facts.verdict, asksForChanges: false } : facts
       const isLeft = endReview(closed, { ...pull, openBlocker: false }).check === 'red'
       return ending.untilClosed === true ? ending.check === 'red' && !isLeft : ending.check !== 'red' || isLeft
     })).toEqual([])
+  })
+
+  it('needs a new review when something beside the named problems holds the merge', () => {
+    const calm: PullRequestFacts = { openBlocker: false, hasCheck: true, autoMerge: 'nobody' }
+    const review = { reviewer: 'answered', missing: [], verdict: 'blocked' } as const
+    expect(endReview(review, calm).untilClosed).toBe(true)
+    expect(endReview({ ...review, needsReview: true }, calm).untilClosed).toBeUndefined()
   })
 
   it('has no red check over a green job', () => {
@@ -143,5 +151,6 @@ it('lets a person clear a blocker, and not a request for changes that names none
   expect(hasOpenBlocker({ ...earlier, dismissed: new Set() })).toBe(true)
   expect(hasOpenBlocker({ ...earlier, dismissed: closed })).toBe(false)
   expect(hasOpenBlocker({ ...earlier, dismissed: closed, lostBlockers: 1 })).toBe(true)
+  expect(hasOpenBlocker({ ...earlier, review: { ...earlier.review, result: 'dismiss' }, dismissed: closed })).toBe(true)
   expect(hasOpenBlocker({ review: { result: 'blocked', problems: [] }, problems: [], lostBlockers: 0, dismissed: closed })).toBe(true)
 })

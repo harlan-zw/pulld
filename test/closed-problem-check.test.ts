@@ -1,6 +1,10 @@
 import type { ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
 import type { ReviewComment, Route } from './fixtures/thread-github.ts'
-import { describe, expect, it } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { TWO_PASSES } from './fixtures/pull-request.ts'
 import { finding, JOB_TOKEN, ROUTES, SECOND, threadGitHub } from './fixtures/thread-github.ts'
 
 const fees = finding('Fees are wrong')
@@ -125,6 +129,62 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
     expect(shown(github)).toMatchObject({ color: 'red', title: 'Auto-merge may still be on.' })
   })
 
+  it('stays red when the reviewer also rejects the whole change', async () => {
+    const rejected = { findings: [fees], visionFit: 'Misaligned' as const }
+    const { github, thread } = await start(rejected)
+    await github.reply(thread, 'on purpose', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
+    // A person closed one problem, and that says nothing about the change as a whole. Only a new review does.
+    await github.review(rejected)
+    expect(shown(github).color).toBe('red')
+    await github.review({ findings: [fees] })
+    expect(shown(github).color).not.toBe('red')
+  })
+
+  it('keeps a request for changes that another answer of the same review makes', async () => {
+    const { github, thread } = await start()
+    await github.reply(thread, 'on purpose', { decision: 'on purpose' })
+    github.state.extra = [{ type: 'post_review', prNumber: 7, event: 'REQUEST_CHANGES', body: '', comments: [], findings: [] }]
+    await github.review({ findings: [fees] })
+    expect(shown(github).color).toBe('red')
+  })
+
+  it('stays red when one answer names a problem, and another one asks for changes without a problem', async () => {
+    const { github } = await start({ findings: [] })
+    github.push({}, SECOND)
+    github.state.extra = [{ type: 'post_review', prNumber: 7, event: 'REQUEST_CHANGES', body: '', comments: [], findings: [] }]
+    await github.review({ findings: [fees] })
+    await github.reply(github.state.comments[0]!, 'on purpose', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
+  })
+
+  it('stays red when our comment is gone, because nobody knows what else is open', async () => {
+    const { github, thread } = await start({ findings: [] })
+    expect(thread).toBeUndefined()
+    github.push({}, SECOND)
+    github.state.outsideDiff = ['src/b.ts']
+    await github.review({ findings: [fees, loop] })
+    github.state.overviews.clear()
+    await github.reply(github.state.comments[0]!, 'on purpose', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
+  })
+
+  it('publishes a review, and stays red, when GitHub does not show the threads', async () => {
+    const { github } = await start({ findings: [] })
+    github.push({}, SECOND)
+    github.state.labels.set(7, new Set())
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    onTestFinished(() => warned.mockRestore())
+    github.state.after = call => call === 'POST /graphql' && github.state.queries.at(-1)!.includes('reviewThreads(first: 100)') ? Response.json({ data: null, errors: [{ message: 'Something went wrong.' }] }) : undefined
+    const { comment } = await github.review({ findings: [fees] })
+    expect(comment).toContain('Fix 1 problem before you merge.')
+    expect(shown(github).color).toBe('red')
+    if (route === 'GitHub App') {
+      expect(warned).toHaveBeenCalledWith(expect.stringContaining('the review check stays red'))
+      expect([...github.state.labels.get(7)!]).toEqual(['pulld:blocked'])
+    }
+  })
+
   it('counts a problem that a person closes before the check is done', async () => {
     const { github } = await start({ findings: [] })
     github.push({}, SECOND)
@@ -166,6 +226,44 @@ it('waits for the next review when a person says that the problem is fixed', asy
   expect(text).toContain('Fixed as of')
   // Nobody has read the rest of this commit.
   expect(shown(github).color).toBe('red')
+})
+
+describe('a change that needs the separate security check', () => {
+  const VETO = { findings: [], event: 'REQUEST_CHANGES' as const, body: 'The session token is written to the log.' }
+  async function start() {
+    const github = threadGitHub('GitHub Actions')
+    github.state.policy = TWO_PASSES
+    const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-follow-'))
+    onTestFinished(() => rm(workspaceDir, { recursive: true, force: true }))
+    /** Gives one answer to each job, in order. */
+    const review = async (...answers: object[]) => {
+      let jobs = 0
+      const seen = await github.review(() => answers[jobs++]!, 7, { workspaceDir })
+      return { ...seen, jobs }
+    }
+    return { github, review, first: await review({ findings: [fees] }) }
+  }
+
+  it('stays red until a new review runs that check, because the first one left it out', async () => {
+    const { github, review, first } = await start()
+    expect(first.jobs).toBe(1)
+    expect(shown(github)).toMatchObject({ color: 'red', summary: expect.stringContaining('A closed problem is not enough here, because the separate security check did not run. Start a new review then.') })
+    await github.reply(first.threads[0]!, 'on purpose', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
+    expect((await review({ findings: [fees] }, { findings: [] })).jobs).toBe(2)
+    expect(shown(github).color).not.toBe('red')
+  })
+
+  it('is red for a request of the security check, also when the review repeats a closed problem', async () => {
+    const { github, review, first } = await start()
+    await github.reply(first.threads[0]!, 'on purpose', { decision: 'on purpose' })
+    expect((await review({ findings: [fees] }, VETO)).jobs).toBe(2)
+    expect(shown(github).color).toBe('red')
+    expect(github.state.jobFails).toBe(true)
+    // It names the closed problem only, so there is nothing left to do.
+    await review({ findings: [fees] }, { findings: [fees], event: 'REQUEST_CHANGES' })
+    expect(shown(github).color).not.toBe('red')
+  })
 })
 
 describe('without a GitHub App', () => {

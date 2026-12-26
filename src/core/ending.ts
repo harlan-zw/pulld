@@ -60,6 +60,8 @@ export type ReviewerFacts
     /** The result that our comment shows. */
     verdict?: ReviewVerdict | undefined
     asksForChanges?: boolean | undefined
+    /** Something beside the named problems holds the merge, so only a new review can end a red check. */
+    needsReview?: boolean | undefined
     /** The review was silent about a blocker of an earlier one. */
     leavesBlocker?: boolean | undefined
     /** A person closed a problem, or nothing proves that all of a large change was read. Then nobody may merge it alone. */
@@ -213,8 +215,9 @@ function decide(facts: ReviewerFacts, pull: PullRequestFacts): ReviewEnding {
 /** The only place that decides how a review ends. */
 export function endReview(facts: ReviewerFacts, pull: PullRequestFacts): ReviewEnding {
   const ending = decide(facts, pull)
-  if (ending.check !== 'red')
+  if (ending.check !== 'red' || (facts.reviewer === 'answered' && facts.needsReview))
     return ending
-  const closed = facts.reviewer === 'answered' ? { ...facts, asksForChanges: false, verdict: isBlocking(facts.verdict) ? 'review' as const : facts.verdict } : facts
+  // `dismiss` is about the whole change, so it stays after a person closed each problem.
+  const closed = facts.reviewer === 'answered' ? { ...facts, asksForChanges: false, verdict: facts.verdict === 'blocked' ? 'review' as const : facts.verdict } : facts
   return decide(closed, { ...pull, openBlocker: false }).check === 'red' ? ending : { ...ending, untilClosed: true }
 }

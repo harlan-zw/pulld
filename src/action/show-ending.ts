@@ -168,16 +168,18 @@ interface ReviewedFacts {
   unsafeMerge: string | undefined
   /** What happens to the problems next. */
   repair: string
+  /** Why the check stays red after a person closed each problem. Undefined when it does not. */
+  needsReview?: string | undefined
   /** Why the rules ask a person to look. Undefined when they do not ask. */
   risk: string | undefined
 }
 
-export function describeReviewedCheck({ check, hold }: ReviewEnding, { title, namesBlocker, unsafeMerge, repair, risk }: ReviewedFacts): CheckText {
+export function describeReviewedCheck({ check, hold }: ReviewEnding, { title, namesBlocker, unsafeMerge, repair, needsReview, risk }: ReviewedFacts): CheckText {
   if (hold)
     return { ...AUTO_MERGE_CHECK, ...(unsafeMerge ? { summary: unsafeMerge } : {}) }
   // A red check alone stops nothing, so the text says who decides that.
   if (namesBlocker)
-    return { title: title ?? 'Fix the problems before you merge.', summary: `This check fails while a blocking problem is open. GitHub stops the merge only when the repository requires this check. ${repair}` }
+    return { title: title ?? 'Fix the problems before you merge.', summary: `This check fails while a blocking problem is open. GitHub stops the merge only when the repository requires this check. ${repair}${needsReview ? ` A closed problem is not enough here, because ${needsReview}. Start a new review then.` : ''}` }
   if (check === 'red')
     return { title: title ?? 'Please check that you want this change.', summary: 'The reviewer does not want this change as it is. It names no problem that you can close, so push a change or start a new review.' }
   if (check === 'grey')

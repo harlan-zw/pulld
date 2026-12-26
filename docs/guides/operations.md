@@ -95,7 +95,8 @@ You do not have to push to get past a blocking problem. [Reply to the finding](w
 - When you reply that a closed problem must be fixed after all, the check is red again.
 - When you reply that a problem is fixed, the check stays red until a review of the new commit.
 - When you open the thread again in GitHub or delete our reply, only the next review makes the check red.
-- When the reviewer names no problem, there is nothing to close. Push a change, or start a new review.
+- When the reviewer names no problem, or rejects the change as a whole, no closed problem is enough. Push a change, or start a new review.
+- When a change needs the separate security check, a blocking problem keeps that check from running. After you close the problem, start a new review.
 - A review-only workflow does not listen to comments, so nobody can close a problem there. Push a fix.
 
 ### When nobody reviews the change

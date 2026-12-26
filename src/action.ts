@@ -115,7 +115,7 @@ import { closedBlockers } from './core/closing.ts'
 import { allowsAutoMerge, endReview } from './core/ending.ts'
 import { replyQuestion } from './core/reply.ts'
 import { blocksMerge } from './core/result.ts'
-import { CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
+import { asksWithoutProblem, CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
@@ -187,7 +187,7 @@ import {
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
-import { closedContext, followRenames, keepApart, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
+import { closedContext, followRenames, keepApart, leaveOutClosed, readClosed, readEarlierComment, readRenames, readReviewThreads, recallProblems } from './publisher/earlier.ts'
 import { followOpenProblems } from './publisher/follow-check.ts'
 import { answerBox, memoryContext, readMemories } from './publisher/memory.ts'
 import { readReplyThread } from './publisher/reply.ts'
@@ -5378,14 +5378,19 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
     // Take each mark before two reviews become one. A mark also sets the event, and nothing may read that as a request for changes.
     finalProposals = finalProposals.map(proposal => proposal.type === 'post_review' ? takeUnreadParts(proposal) : proposal)
+    const scrubActionPostReview = (proposal: PostReview): PostReview => scrubProposal(proposal, currentScrubOpts()) as PostReview
+    // The findings stay, because a closed one still tells which other finding is new.
+    const endClosedRequest = async (review: PostReview): Promise<PostReview> => ({ ...review, event: (await leaveOutClosed(githubHelper, repoPath, options.headSha, scrubActionPostReview(review), closed)).event })
+    finalProposals = await Promise.all(finalProposals.map(proposal => proposal.type === 'post_review' ? endClosedRequest(proposal) : proposal))
     const postReviewProposals = finalProposals.filter((proposal): proposal is PostReview => proposal.type === 'post_review')
     const targetReviewPrNumber = effectivePrNumber ?? postReviewProposals[0]?.prNumber
     const samePrReviews = targetReviewPrNumber !== undefined
       ? postReviewProposals.filter(proposal => proposal.prNumber === targetReviewPrNumber)
       : []
     const allowLegacyProseClassification = repoConfig.classifierMode !== 'enforce'
-    const scrubActionPostReview = (proposal: PostReview): PostReview => scrubProposal(proposal, currentScrubOpts()) as PostReview
 
+    // After the answers are one, nobody can tell a request without a problem from the problem of another answer.
+    let rejectsChange = samePrReviews.some(asksWithoutProblem)
     let postReviewProposal: PostReview | undefined = samePrReviews[0]
     let primaryHasUnstructuredReview = postReviewProposal !== undefined && postReviewProposal.findings === undefined
     if (trigger === 'pr_review' && samePrReviews.length > 1) {
@@ -5546,7 +5551,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         for (const review of found.filter(review => review.findings === undefined))
           missAnswer(`The security check gave no list of problems. ${quoteAnswer(review)}`)
         // What it found counts, also when a part of it is missing.
-        const lists = found.filter(review => review.findings !== undefined).map(takeUnreadParts)
+        const lists = await Promise.all(found.filter(review => review.findings !== undefined).map(takeUnreadParts).map(endClosedRequest))
+        rejectsChange ||= lists.some(asksWithoutProblem)
         if (lists.length > 0) {
           const merged = await addOpenProblems(scrubActionPostReview(
             consolidatePrPostReviews([primaryReview ?? postReviewProposal, ...lists], { allowLegacyProseClassification }).proposal,
@@ -5942,6 +5948,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       missing,
       verdict: isBlocked ? 'blocked' : 'review',
       asksForChanges: governance.changesRequested,
+      needsReview: securityCheckSkipped || rejectsChange,
       leavesBlocker,
       needsPerson: isLargeChange || hasClosedBlocker,
     }
@@ -5972,7 +5979,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         published.push(review.output)
       }
       const shown = published.find(item => item.type === 'post_review')
-      if (shown?.verdict && !isBlocked)
+      if (shown?.verdict && (!isBlocked || shown.verdict === 'dismiss'))
         reviewed.verdict = shown.verdict
       reviewed.hasSmallerProblem = shown?.hasSmallerProblem
       if (shown && trigger === 'pr_review')
@@ -6204,6 +6211,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             repair: autoRepairSummary?.pushedToPrBranch
               ? `${repair} pushed a verified fix to PR #${effectivePrNumber}. Look at the newest commit before you merge.`
               : [autoRepairSummary ? `${repair} finished with status "${autoRepairSummary.status}".` : skippedRepairReason, reviewOnly ? 'Push a fix.' : 'Push a fix, or say why the problem is fine.'].filter(Boolean).join(' '),
+            needsReview: reviewOnly ? undefined : securityCheckSkipped ? 'the separate security check did not run' : rejectsChange || shown?.verdict === 'dismiss' ? 'the reviewer does not want this change as it is' : undefined,
             risk: governance.riskFlag && [governance.riskFlag.reason && redactSecrets(governance.riskFlag.reason, currentScrubOpts()), notRead].filter(Boolean).join(' '),
           }))
       if (ending.label || !shown?.id || !verifiedReviewInputs)
