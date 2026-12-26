@@ -16,6 +16,8 @@ export interface ReviewReport {
   headSha?: string
   /** Problems to fix before a merge. */
   problems: readonly ReportedFinding[]
+  /** The ids of those that no reply can close. Each of them gets a box. */
+  withoutReply?: readonly string[]
   /** Serious, but the reviewer could not confirm them. */
   possible: readonly ListedFinding[]
   notes: readonly ListedFinding[]
@@ -579,7 +581,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
     const left = report.problems.length - Math.min(problems, report.problems.length)
     const body = [
       `${DOTS[reviewColor(report)]} **${reviewHeadline(report)}**${outcome === 'running' || (outcome === 'look' && !needsLook(report)) ? checksHeadlineSpot(cleanResult(report)) : ''}`,
-      ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1)),
+      ...report.problems.slice(0, problems).map((finding, index) => problemBlock(report, finding, index, report.problems.length > 1) + (options.controls && finding.id && report.withoutReply?.includes(finding.id) ? `\n${report.problems.length > 1 ? '   ' : ''}${formatActionCheckbox({ kind: 'dismiss', fingerprint: finding.id }, 'Dismiss')}` : '')),
       left > 0 && `${plural(left, 'more problem')} did not fit here. The log has ${left === 1 ? 'it' : 'them'}.`,
       report.mixedUp && MIXED_UP_LINE,
       report.securityCheckSkipped && describeSkippedSecurityCheck(outcome === 'problems' ? 'blocked' : 'review'),

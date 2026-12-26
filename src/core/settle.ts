@@ -212,7 +212,8 @@ export function hasOpenBlocker({ review, problems, lostBlockers, dismissed }: {
   lostBlockers: number
   dismissed: ReadonlySet<string>
 }): boolean {
-  if (lostBlockers > 0 || openProblems(problems, dismissed).some(isBlockingFinding))
+  // `dismiss` rejects the change as a whole, and no closed problem takes that back.
+  if (review?.result === 'dismiss' || lostBlockers > 0 || openProblems(problems, dismissed).some(isBlockingFinding))
     return true
   // A request for changes can come without a problem. Then there is nothing that a person could have closed.
   const blockers = (review?.problems ?? []).filter(problem => problem.state !== 'fixed' && isBlockingFinding(problem))
@@ -228,6 +229,22 @@ export function priorFindingContext(problem: StoredProblem) {
     summary: problem.summary,
     ...(problem.why ? { proof: problem.why } : {}),
   }
+}
+
+/**
+ * A request for changes ends when a person closed each blocking problem that it named. The security check never hears what
+ * is closed, so it can ask for the same change in every review. A request that named no problem still counts, so this looks
+ * at one answer. Two answers that are one already hide who asked for what.
+ */
+export function endRequest(review: Review, open: readonly ReviewFindingProposal[]): Review {
+  return review.event === 'REQUEST_CHANGES' && review.findings?.some(isBlockingFinding) && !open.some(isBlockingFinding)
+    ? { ...review, event: 'COMMENT' }
+    : review
+}
+
+/** A request for changes that names no blocking problem. There is nothing that a person could close. */
+export function asksWithoutProblem({ event, findings }: Pick<Review, 'event' | 'findings'>): boolean {
+  return event === 'REQUEST_CHANGES' && !findings?.some(isBlockingFinding)
 }
 
 /** Adds the earlier problems that are still open, so the merge rules see them too. */

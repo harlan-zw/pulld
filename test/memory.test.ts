@@ -217,10 +217,10 @@ describe.each(ROUTES)('a box under a remark (%s)', (route) => {
     }
   })
 
-  it('remembers nothing from a comment of another bot', async () => {
+  it('does nothing for a box in a comment of another bot', async () => {
     const { github } = await start()
     github.state.overviewBy = { login: 'github-actions[bot]', type: 'Bot' }
-    expect(words(await github.tick('The getter has no'))).toEqual(route === 'GitHub Actions' ? [DISMISSED] : undefined)
+    expect(await github.tick('The getter has no')).toBeUndefined()
     expect(isMarked(github)).toBe(false)
   })
 

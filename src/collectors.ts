@@ -4,6 +4,7 @@ import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { isOwnCheck } from './core/checks.ts'
 import {
   extractAuthorLogin,
   runBoundedProcess,
@@ -367,8 +368,12 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
     nowMs,
   })
 
-  const zeroJobIds = new Set<number>()
-  for (const run of filtered.slice(0, CI_REVIEW_MAX_LOG_RUNS)) {
+  /** Runs without a job, and runs where only our own job is red. */
+  const leftOutIds = new Set<number>()
+  let inspected = 0
+  for (const run of filtered) {
+    if (inspected >= CI_REVIEW_MAX_LOG_RUNS)
+      break
     const jobsRes = await execGhJson([
       'run',
       'view',
@@ -379,11 +384,13 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
       'jobs',
     ], deps, sourceEnv)
     if (jobsRes._tag === 'Ok' && isPlainObject(jobsRes.value) && Array.isArray(jobsRes.value.jobs)) {
-      if (jobsRes.value.jobs.length === 0) {
-        zeroJobIds.add(run.databaseId)
+      const failedJobs = jobsRes.value.jobs.filter(job => isPlainObject(job) && ['failure', 'timed_out', 'startup_failure'].includes(String(job.conclusion)))
+      if (jobsRes.value.jobs.length === 0 || (failedJobs.length > 0 && failedJobs.every(job => isOwnCheck(String(job.name))))) {
+        leftOutIds.add(run.databaseId)
         continue
       }
     }
+    inspected++
 
     const logRes = await exec({
       command: 'gh',
@@ -403,9 +410,7 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
     }
   }
 
-  const finalRuns = zeroJobIds.size > 0
-    ? filtered.filter(run => !zeroJobIds.has(run.databaseId))
-    : filtered
+  const finalRuns = filtered.filter(run => !leftOutIds.has(run.databaseId))
 
   return ok({
     routine: 'ci-review',

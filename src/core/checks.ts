@@ -9,11 +9,22 @@ export interface CheckEvidence {
 interface CheckRun { name: string, status: string, conclusion: string | null, url?: string, detailsUrl?: string }
 interface CommitStatus { context: string, state: string, url?: string }
 
+const OWN_CHECK = /^pulld \/ (?:review|repair|verify)$|(?:^| \/ )(?:pulld|fork-review|retarget-stack)$/i
+
+export function isOwnCheck(name: string): boolean {
+  return OWN_CHECK.test(name.trim())
+}
+
 /** The result of one check, as GitHub counts it for a merge. */
 function readResult(conclusion: string): 'passed' | OptionalCheck['state'] {
   if (['success', 'neutral', 'skipped'].includes(conclusion))
     return 'passed'
   return ['', 'pending'].includes(conclusion) ? 'running' : 'failed'
+}
+
+/** Our own check or job is red after a review with a problem. That says nothing about the tests of the change. */
+export function isOwnFailure({ name, status, conclusion }: Pick<CheckRun, 'name' | 'status' | 'conclusion'>): boolean {
+  return isOwnCheck(name) && status === 'completed' && readResult(conclusion ?? '') === 'failed'
 }
 
 /**

@@ -159,7 +159,8 @@ describe('the report of one pull request', () => {
         problem('e', { state: 'fixed', commit: HEAD, proofLine: 40 }),
         problem('f'),
       ] }) }),
-      comment({ body: `${formatDismissedMarker('f'.repeat(64))}\n${formatDismissedMarker('0'.repeat(64))}` }),
+      comment({ body: formatDismissedMarker('f'.repeat(64)) }),
+      comment({ body: formatDismissedMarker('0'.repeat(64)) }),
     ] })
     expect(titles(built, 'open')).toEqual(['Problem a', 'Problem b'])
     expect(titles(built, 'not checked')).toEqual(['Problem c', 'Problem d'])
