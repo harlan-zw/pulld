@@ -1,5 +1,6 @@
 import type { ClosedFinding } from '../core/closing.ts'
 import type { Memory } from '../core/memory.ts'
+import type { ReviewResult } from '../core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { ReviewBranding } from '../license.ts'
@@ -117,6 +118,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   unreadFiles?: readonly string[]
   /** The change needs a separate security check, which did not run because of the problems in this review. */
   securityCheckSkipped?: boolean
+  /** What this review covers, for the next one. Missing when it did not cover the whole change. */
+  coverage?: Pick<ReviewResult, 'full' | 'settings' | 'covers' | 'judgement'>
   /** Everything apart from the findings of this review allows our auto-merge. */
   wantsAutoMerge?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
@@ -202,6 +205,13 @@ export function isReviewAuthor(item: Record<string, unknown>, options: TrustedSt
   if (actor)
     return author === actor
   return options.appId === undefined && BUILTIN_TRUSTED_BOT_LOGINS.has(author)
+}
+
+/** A person, or the workflow of somebody else, can write in the same place. So a decision counts only from who we are now. */
+export function isOwnAuthor(item: Record<string, unknown>, { actorLogin, appId }: TrustedStateAuthorOptions): boolean {
+  // The settings can hold a display name, and that is nobody's login.
+  const isLogin = actorLogin !== undefined && /^[a-z\d][a-z\d-]*(?:\[bot\])?$/i.test(actorLogin.trim())
+  return isReviewAuthor(item, { ...(isLogin ? { actorLogin } : {}), ...(appId !== undefined ? { appId } : {}) })
 }
 
 export function isTrustedBotAuthor(

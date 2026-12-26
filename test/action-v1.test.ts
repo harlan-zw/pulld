@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseDeferredCompletionMessage, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { reviewOutputs } from '../src/action/review-outputs.ts'
-import { buildPullRequestDiffContext, capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
+import { buildPullRequestDiffContext, capturePullRequestDiffText } from '../src/action/state.ts'
 import { runCli } from '../src/cli.ts'
 import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
 import { formatStateMarker } from '../src/publisher.ts'
@@ -2555,7 +2555,7 @@ describe('pulld action v1', () => {
     expect(String(captured.submittedJob?.prompt)).toContain('abc123')
   })
 
-  it('upserts Reviewing placeholder, injects incremental diff context from lastReviewedSha, and restores Waiting comment when daemon is offline', async () => {
+  it('upserts Reviewing placeholder, and restores Waiting comment when daemon is offline', async () => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-action-inc-'))
     tempDirs.push(repoDir)
 
@@ -2669,9 +2669,9 @@ describe('pulld action v1', () => {
     expect(patchedBodies[1]).toContain(`<!-- pulld:reviewed-sha:${reviewedSha} -->`)
     expect(patchedBodies[1]).toContain('The review check fails until a review finishes. The last review found a problem to fix.')
 
-    // 2. Prompt and .pulld-context.json received incremental review diff since reviewedSha
-    expect(submittedMetadata?.incremental).toBe(true)
-    expect(submittedPrompt).toContain(`Incremental review: focus on changes since \`${reviewedSha.slice(0, 7)}\``)
+    // 2. A comment from an older release does not say what it covered, so the whole change is read.
+    expect(submittedMetadata?.incremental).toBeUndefined()
+    expect(submittedPrompt).not.toContain('.pulld-incremental.patch')
     expect(uploadedArchive).not.toBeNull()
 
     const extractDir = await mkdtemp(join(tmpdir(), 'pulld-inc-extract-'))
@@ -2681,19 +2681,11 @@ describe('pulld action v1', () => {
     await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
     const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as {
       diffFile?: string
-      incrementalDiffFile?: string
-      incrementalReview?: { sinceHeadSha: string, diffFile?: string }
     }
     expect(contextJson.diffFile).toBe('.pulld-diff.patch')
-    expect(contextJson.incrementalDiffFile).toBe('.pulld-incremental.patch')
-    expect(contextJson.incrementalReview?.sinceHeadSha).toBe(reviewedSha)
-    expect(contextJson.incrementalReview?.diffFile).toBe('.pulld-incremental.patch')
     expect(JSON.stringify(contextJson)).not.toContain('-export const version = 2')
     const rawDiffPatch = await readFile(join(extractDir, '.pulld-diff.patch'), 'utf8')
     expect(rawDiffPatch).toContain('+export const version = 3')
-    const rawIncrementalPatch = await readFile(join(extractDir, '.pulld-incremental.patch'), 'utf8')
-    expect(rawIncrementalPatch).toContain('-export const version = 2')
-    expect(rawIncrementalPatch).toContain('+export const version = 3')
 
     await runAction({
       relayUrl: 'https://relay.pulld.dev',
@@ -2713,105 +2705,6 @@ describe('pulld action v1', () => {
     expect(submittedMetadata?.prDiff).toContain('-export const version = 1')
     expect(submittedMetadata?.incremental).toBeUndefined()
     expect(submittedPrompt).not.toContain('.pulld-incremental.patch')
-  })
-
-  it('omits metadata.incremental and .pulld-incremental.patch when FullReviewRequired triggers', async () => {
-    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-full-req-repo-'))
-    tempDirs.push(repoDir)
-
-    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
-    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
-    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
-    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
-    await execFileAsync('git', ['add', 'app.ts'], { cwd: repoDir })
-    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
-
-    await execFileAsync('git', ['checkout', '-b', 'feat/full-req'], { cwd: repoDir })
-    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
-    await execFileAsync('git', ['commit', '-am', 'first pr commit'], { cwd: repoDir })
-    const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
-
-    // Touching a workflow file forces FullReviewRequired even when a prior reviewedSha exists.
-    await mkdir(join(repoDir, '.github', 'workflows'), { recursive: true })
-    await writeFile(join(repoDir, '.github', 'workflows', 'ci.yml'), 'name: CI\n', 'utf8')
-    await execFileAsync('git', ['add', '.github/workflows/ci.yml'], { cwd: repoDir })
-    await execFileAsync('git', ['commit', '-m', 'add workflow'], { cwd: repoDir })
-    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
-    const mainBaseSha = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
-
-    let uploadedArchive: Uint8Array | null = null
-    let submittedMetadata: Record<string, unknown> | undefined
-
-    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-      const method = init?.method ?? 'GET'
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
-      if (method === 'GET' && url.endsWith('/pulls/78')) {
-        return new Response(JSON.stringify({
-          number: 78,
-          state: 'open',
-          base: { ref: 'main', sha: mainBaseSha },
-          head: { ref: 'feat/full-req', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
-        }), { status: 200 })
-      }
-      if (method === 'GET' && url.includes('/pulls/78/files')) {
-        return new Response(JSON.stringify([
-          { filename: 'app.ts', status: 'modified', additions: 1, deletions: 1 },
-          { filename: '.github/workflows/ci.yml', status: 'added', additions: 1, deletions: 0 },
-        ]), { status: 200 })
-      }
-      if (method === 'GET' && url.includes('/issues/78/comments')) {
-        return new Response(JSON.stringify([
-          {
-            id: 7801,
-            user: { login: 'github-actions[bot]' },
-            body: [
-              '<!-- pulld:overview:pr-78 -->',
-              `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
-              '🟢 **Ready** · no blocking issues',
-            ].join('\n'),
-          },
-        ]), { status: 200 })
-      }
-      if (method === 'PATCH' && url.includes('/issues/comments/7801'))
-        return new Response(JSON.stringify({ id: 7801 }), { status: 200 })
-      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
-        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
-        return new Response(JSON.stringify({ url }), { status: 200 })
-      }
-      if (method === 'POST' && url.endsWith('/v1/jobs')) {
-        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
-        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
-      }
-      return new Response('{}', { status: 404 })
-    }) as unknown as typeof globalThis.fetch
-
-    const res = await runAction({
-      relayUrl: 'https://relay.pulld.dev',
-      repository: 'harlan-zw/pulld',
-      headSha,
-      baseRef: 'main',
-      prNumber: 78,
-      trigger: 'pr_review',
-      eventName: 'pull_request',
-      workspaceDir: repoDir,
-      relayToken: 'static-client-token',
-      githubToken: 'ghs_test_token',
-      fetch: fetchFn,
-      onLog: () => {},
-    })
-
-    expect(res._tag).toBe('Ok')
-    expect(submittedMetadata?.incremental).toBeUndefined()
-    expect(uploadedArchive).not.toBeNull()
-
-    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-full-req-extract-'))
-    tempDirs.push(extractDir)
-    const archivePath = join(extractDir, 'snap.tar.gz')
-    await writeFile(archivePath, Buffer.from(uploadedArchive!))
-    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
-    expect(existsSync(join(extractDir, '.pulld-diff.patch'))).toBe(true)
-    expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
   })
 
   it('forces full PR diff and strips incremental metadata on dedicated security passes', async () => {
@@ -3022,16 +2915,6 @@ describe('pulld action v1', () => {
     const pinnedContext = await buildPullRequestDiffContext(repoDir, 'main', { baseSha, headSha })
     expect(pinnedContext.diff).toContain('VERIFIED_PR_CHANGE')
     expect(pinnedContext.diff).not.toContain('STALE_CHECKOUT_CHANGE')
-
-    // computeIncrementalReviewDiff pins headSha (ignoring stale checkout HEAD) and fails closed if headSha is absent
-    const pinnedInc = await computeIncrementalReviewDiff(repoDir, baseSha, { headSha })
-    expect(pinnedInc._tag).toBe('Diff')
-    if (pinnedInc._tag === 'Diff') {
-      expect(pinnedInc.diff).toContain('VERIFIED_PR_CHANGE')
-      expect(pinnedInc.diff).not.toContain('STALE_CHECKOUT_CHANGE')
-    }
-    const missingInc = await computeIncrementalReviewDiff(repoDir, baseSha, { headSha: 'f'.repeat(40) })
-    expect(missingInc).toEqual({ _tag: 'Unavailable' })
 
     // Missing verified headSha must fail closed rather than falling back to mutable HEAD.
     const missingHeadDiff = await capturePullRequestDiffText(repoDir, 'main', {
@@ -7058,133 +6941,6 @@ describe('pulld action v1', () => {
       expect(secretErrRes.error.message).toContain('[REDACTED_PRIVATE]')
       expect(secretErrRes.error.message.length).toBeLessThanOrEqual('Relay job registration failed with HTTP 401: '.length + 300)
     }
-  })
-
-  it.each(['Ready', 'Ready with a built file', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base', 'Blocked before dismissal'])('checks the base before reusing %s on ignored files', async (verdict) => {
-    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
-    tempDirs.push(repoDir)
-
-    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
-    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
-    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
-    await mkdir(join(repoDir, 'dist'), { recursive: true })
-    await mkdir(join(repoDir, 'generated'), { recursive: true })
-    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nignorePaths:\n  - "generated/**"\n', 'utf8')
-    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
-    await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v1\n', 'utf8')
-    await writeFile(join(repoDir, 'generated', 'schema.json'), '{"v":1}\n', 'utf8')
-    await execFileAsync('git', ['add', '.'], { cwd: repoDir })
-    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
-
-    await execFileAsync('git', ['checkout', '-b', 'feat/rebuild-only'], { cwd: repoDir })
-    const oldBase = verdict === 'Blocked on old base'
-    const dismissed = verdict === 'Blocked before dismissal'
-    const reviewedBase = oldBase ? 'c'.repeat(40) : (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
-    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
-    await execFileAsync('git', ['commit', '-am', 'feat: bump version'], { cwd: repoDir })
-    const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
-
-    // A built file runs code, so only the ignored data file can reuse the earlier result.
-    const builtFile = verdict === 'Ready with a built file'
-    if (builtFile)
-      await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v2\n', 'utf8')
-    await writeFile(join(repoDir, 'generated', 'schema.json'), '{"v":2}\n', 'utf8')
-    await execFileAsync('git', ['commit', '-am', 'chore: rebuild dist/action.mjs'], { cwd: repoDir })
-    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
-
-    let relayCalled = false
-    const checkRunBodies: Array<Record<string, unknown>> = []
-    let overviewPatched = false
-
-    const mockAppAuth = {
-      appId: 91,
-      token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
-      identity: vi.fn(async () => ok({ id: 91, slug: 'pulld-bot' })),
-      invalidate: vi.fn(),
-    }
-
-    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-      const method = init?.method ?? 'GET'
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
-
-      if (url.includes('/v1/jobs') || url.includes('/v1/snapshots/')) {
-        relayCalled = true
-        return new Response('{}', { status: 500 })
-      }
-      if (method === 'GET' && url.endsWith('/pulls/91')) {
-        const mainBaseSha91 = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
-        return new Response(JSON.stringify({
-          number: 91,
-          state: 'open',
-          base: { ref: 'main', sha: mainBaseSha91 },
-          head: { ref: 'feat/pr', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
-        }), { status: 200 })
-      }
-      if (method === 'GET' && url.includes('/pulls/91/files'))
-        return new Response(JSON.stringify([{ filename: 'dist/action.mjs', status: 'modified', additions: 1, deletions: 1 }]), { status: 200 })
-      if (method === 'GET' && url.includes('/issues/91/comments')) {
-        return new Response(JSON.stringify([{
-          id: 9101,
-          user: { login: 'pulld-bot[bot]' },
-          body: [
-            '<!-- pulld:overview:pr-91 -->',
-            `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
-            `<!-- pulld:reviewed-base-sha:${reviewedBase} -->`,
-            verdict === 'Review incomplete'
-              ? '🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · changes requested</sub>'
-              : `${verdict.startsWith('Ready') ? '🟢' : '🟠'} **${oldBase || dismissed ? 'Blocked' : builtFile ? 'Ready' : verdict}** · V65`,
-            '<sub>pulld automated review</sub>',
-          ].join('\n'),
-        }, ...(dismissed ? [{ id: 9102, user: { login: 'github-actions[bot]' }, body: formatDismissedMarker('f'.repeat(64)) }] : [])]), { status: 200 })
-      }
-      if (method === 'GET' && url.includes('/pulls/91/comments'))
-        return new Response(JSON.stringify([]), { status: 200 })
-      if (method === 'PATCH' && url.includes('/issues/comments/9101')) {
-        overviewPatched = true
-        return new Response(JSON.stringify({ id: 9101 }), { status: 200 })
-      }
-      if (method === 'POST' && url.includes('/check-runs')) {
-        checkRunBodies.push(body)
-        return new Response(JSON.stringify({ id: 9199 }), { status: 201 })
-      }
-      return new Response('{}', { status: 404 })
-    }) as unknown as typeof globalThis.fetch
-
-    const res = await runAction({
-      relayUrl: 'https://relay.pulld.dev',
-      repository: 'harlan-zw/pulld',
-      headSha,
-      baseRef: 'main',
-      prNumber: 91,
-      eventName: 'pull_request',
-      eventPayload: { action: 'synchronize', pull_request: { number: 91, draft: false, head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } }, base: { ref: 'main' } } },
-      workspaceDir: repoDir,
-      relayToken: 'static-client-token',
-      appAuth: mockAppAuth,
-      fetch: fetchFn,
-      onLog: () => {},
-    })
-
-    if (oldBase || dismissed || builtFile) {
-      expect(relayCalled).toBe(true)
-      expect(checkRunBodies).not.toContainEqual(expect.objectContaining({ conclusion: 'failure' }))
-      return
-    }
-    expect(res).toMatchObject({ _tag: 'Ok', value: { shouldFail: verdict !== 'Ready' } })
-    expect(relayCalled).toBe(false)
-    expect(overviewPatched).toBe(false)
-    expect(checkRunBodies).toHaveLength(1)
-    expect(checkRunBodies[0]).toMatchObject({
-      name: 'pulld / review',
-      head_sha: headSha,
-      status: 'completed',
-      conclusion: verdict === 'Ready' ? 'neutral' : 'failure',
-      output: {
-        title: verdict === 'Ready' ? 'Nothing new to review.' : 'Fix the problems of the last review.',
-        summary: expect.stringContaining('Not read: `generated/schema.json` (ignored by this repository).'),
-      },
-    })
   })
 
   it('fails incomplete reviews, reflects the risk flag and includes usage in checks', async () => {

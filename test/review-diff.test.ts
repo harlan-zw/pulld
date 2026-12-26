@@ -3,7 +3,8 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
+import { capturePullRequestDiffText } from '../src/action/state.ts'
+import { readChangeSince } from '../src/new-lines.ts'
 import { fitReviewDiff, leaveOutBuiltFiles, readingOrder } from '../src/review-diff.ts'
 
 const tempDirs: string[] = []
@@ -138,10 +139,16 @@ describe('capturing the diff of a pull request', () => {
     await change?.(repo, git)
     const headSha = await commit(head)
     const options = (ignorePaths?: string[]) => ({ headSha, ...(ignorePaths ? { ignorePaths } : {}) })
-    return Object.assign(
-      (ignorePaths?: string[]) => capturePullRequestDiffText(repo, 'main', { baseSha, ...options(ignorePaths) }),
-      { sinceBase: (ignorePaths?: string[]) => computeIncrementalReviewDiff(repo, baseSha, options(ignorePaths)) },
-    )
+    const capture = (ignorePaths?: string[]) => capturePullRequestDiffText(repo, 'main', { baseSha, ...options(ignorePaths) })
+    return Object.assign(capture, {
+      /** What a push of all these files brings, after a review of the commit before it. */
+      push: async (ignorePaths?: string[]) => {
+        const now = (await capture(ignorePaths))!
+        const nothing = { ...now, diff: '', files: [], skippedFiles: [] }
+        // The rest of the change is much longer than this push.
+        return readChangeSince(repo, { last: { head: baseSha, base: baseSha, diff: nothing }, now: { head: headSha, base: baseSha, diff: { ...now, diff: 'x'.repeat(1_000_000) } }, ignorePaths })
+      },
+    })
   }
 
   it('names a built file that it leaves out, also when nothing else changed', async () => {
@@ -162,27 +169,26 @@ describe('capturing the diff of a pull request', () => {
   })
 
   it('reuses a result only after a push of ignored data files, and names them', async () => {
-    const push = await pullRequest({}, { 'generated/schema.json': '{}\n' })
-    expect(await push.sinceBase(['generated/**'])).toEqual({ _tag: 'NoReviewableChanges', skippedFiles: ['generated/schema.json'] })
-    expect(await push.sinceBase()).toMatchObject({ _tag: 'Diff', skippedFiles: [] })
+    const { push } = await pullRequest({}, { 'generated/schema.json': '{}\n' })
+    expect(await push(['generated/**'])).toMatchObject({ isOnlyIgnoredData: true, files: ['generated/schema.json'] })
+    expect(await push()).toMatchObject({ isOnlyIgnoredData: false, files: ['generated/schema.json'] })
   })
 
   it.each(['dist/index.js', 'dist/data.json', 'pnpm-lock.yaml', 'generated/package-lock.json', 'generated/client.ts', 'generated/run', 'generated/package.json', 'generated/tsconfig.build.json', 'generated/.eslintrc.json', 'generated/a.test.ts.snap', 'generated/deploy.yml', 'renovate.json', '.claude/settings.json', '.vscode/tasks.json', 'devcontainer.json', 'generated/.devcontainer/devcontainer.json', 'generated/hooks/hooks.json', 'generated/gradle-wrapper.properties'])('reviews a push of %s, because it can run code', async (path) => {
-    const push = await pullRequest({}, { [path]: 'CHANGED\n' })
-    const since = await push.sinceBase(['**'])
-    expect(since).toMatchObject({ _tag: 'Diff', diff: expect.stringContaining('CHANGED') })
+    const { push } = await pullRequest({}, { [path]: 'CHANGED\n' })
+    expect(await push(['**'])).toMatchObject({ isOnlyIgnoredData: false, patch: expect.stringContaining('CHANGED') })
   })
 
   it.each([
-    ['code is renamed to a data file', 'src/guard.ts', 'data/guard.json', 'Diff'],
-    ['a built file is renamed to a data file', 'dist/action.mjs', 'data/action.json', 'Diff'],
-    ['one data file is renamed to another', 'data/a.json', 'data/b.json', 'NoReviewableChanges'],
+    ['code is renamed to a data file', 'src/guard.ts', 'data/guard.json', false],
+    ['a built file is renamed to a data file', 'dist/action.mjs', 'data/action.json', false],
+    ['one data file is renamed to another', 'data/a.json', 'data/b.json', true],
   ] as const)('checks both names when %s', async (_case, from, to, expected) => {
-    const push = await pullRequest({ [from]: 'verify(token)\n' }, {}, async (repo, git) => {
+    const { push } = await pullRequest({ [from]: 'verify(token)\n' }, {}, async (repo, git) => {
       await mkdir(dirname(join(repo, to)), { recursive: true })
       git('mv', from, to)
     })
-    expect((await push.sinceBase(['data/**', 'dist/**']))._tag).toBe(expected)
+    expect((await push(['data/**', 'dist/**']))?.isOnlyIgnoredData).toBe(expected)
   })
 
   it.each([
@@ -192,8 +198,8 @@ describe('capturing the diff of a pull request', () => {
       await symlink('../src/app.ts', join(repo, 'data/a.json'))
     }],
   ])('reviews a data file that turns into %s', async (_case, change) => {
-    const push = await pullRequest({ 'data/a.json': '{}\n' }, {}, change)
-    expect((await push.sinceBase(['data/**']))._tag).toBe('Diff')
+    const { push } = await pullRequest({ 'data/a.json': '{}\n' }, {}, change)
+    expect((await push(['data/**']))?.isOnlyIgnoredData).toBe(false)
   })
 
   it('reads the same diff whatever Git settings the machine has', async () => {
@@ -205,14 +211,14 @@ describe('capturing the diff of a pull request', () => {
     })
     expect(await odd()).toEqual(plain)
     expect(plain?.files).toEqual(['src/app.ts'])
-    expect(await odd.sinceBase()).toMatchObject({ _tag: 'Diff', diff: plain?.diff })
+    expect((await odd.push())?.patch).toBe(plain?.diff)
   })
 
   it('never reuses a result after a push of a built file', async () => {
     const only = await pullRequest({}, { 'dist/action.mjs': 'CHANGED\n' })
-    expect(await only.sinceBase(['dist/**'])).toEqual({ _tag: 'Unavailable' })
+    expect(await only.push(['dist/**'])).toMatchObject({ files: ['dist/action.mjs'], isOnlyIgnoredData: false, patch: '' })
     const mixed = await pullRequest({}, { 'dist/action.mjs': 'CHANGED\n', 'README.md': 'hi\n' })
-    expect(await mixed.sinceBase(['dist/**'])).toMatchObject({ _tag: 'Diff', builtFiles: ['dist/action.mjs'], diff: expect.not.stringContaining('CHANGED') })
+    expect(await mixed.push(['dist/**'])).toMatchObject({ files: ['README.md', 'dist/action.mjs'], isOnlyIgnoredData: false, patch: expect.not.stringContaining('CHANGED') })
   })
 
   it('gives the reviewer a small change beside a 540 KB lockfile, and names the lockfile', async () => {

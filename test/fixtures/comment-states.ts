@@ -87,6 +87,7 @@ const reviews: Record<string, [ReviewReport, Partial<ReviewLabel>?, { labelFirst
   'program': [{ ...app, change: 'The App now ships its own runner.', files: 3, unreadable: ['tools/run.exe'] }],
   'built-file': [{ ...app, change: 'The Action now waits for a busy machine.', files: 3, built: ['dist/action.mjs'] }],
   'generated-file': [{ ...app, change: 'The Action now waits for a busy machine.', files: 3, built: ['docs/api/openapi.json'] }],
+  'already-merged': [{ ...app, change: 'The Action now waits for a busy machine.', files: 31, alreadyMerged: { branch: 'main', files: ['src/cli.ts', 'src/daemon.ts', ...Array.from({ length: 26 }, (_, i) => `src/file-${i}.ts`)] } }],
   'look': [release, { agent: 'Codex', runUrl: 'https://github.com/harlan-zw/harlan-nuxt/actions/runs/48479500883' }],
   'paid-key': [release, { agent: 'Codex', brand: '' }],
   'one-problem': [{ ...heading, problems: [deploy] }],

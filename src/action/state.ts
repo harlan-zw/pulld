@@ -3,7 +3,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
-import type { ReviewDiff } from '../review-diff.ts'
+import type { MergedFiles, ReviewDiff } from '../review-diff.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
 import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './router.ts'
 import { execFile } from 'node:child_process'
@@ -32,7 +32,7 @@ import {
   MAX_STATE_ISSUE_PAGES,
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
-import { isGeneratedPath, isIgnoredDataChange, leaveOutBuiltFiles, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
+import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
 import {
   extractFindingFingerprints,
   extractStatusHeadline,
@@ -92,11 +92,6 @@ export interface PriorFindingEntry {
   line?: number
   summary?: string
 }
-
-export type IncrementalReviewDiffResult
-  = | { _tag: 'Diff', diff: string, truncated: boolean, skippedFiles: string[], builtFiles: string[] }
-    | { _tag: 'NoReviewableChanges', skippedFiles: string[] }
-    | { _tag: 'Unavailable' }
 
 export function toStateIssueJson(stateIssue: StateIssueContext): JsonObject {
   return {
@@ -308,7 +303,7 @@ export type CapturedPullRequestDiff = ReviewDiff
 export async function capturePullRequestDiffText(
   workspaceDir: string,
   baseRef: string | undefined,
-  options?: { baseSha?: string, headSha?: string, ignorePaths?: readonly string[] },
+  options?: { baseSha?: string, headSha?: string, ignorePaths?: readonly string[], merged?: MergedFiles<ReadonlySet<string>> | undefined, keep?: ReadonlySet<string> | undefined },
 ): Promise<CapturedPullRequestDiff | undefined> {
   const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
     ? options.baseSha.trim()
@@ -344,10 +339,10 @@ export async function capturePullRequestDiffText(
     }
   }
 
-  return readPullRequestDiff(workspaceDir, ranges, 'review', options?.ignorePaths)
+  return readPullRequestDiff(workspaceDir, ranges, 'review', options)
 }
 
-async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', ignorePaths?: readonly string[]): Promise<CapturedPullRequestDiff | undefined> {
+async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpose: 'review' | 'preview', { ignorePaths, merged, keep }: { ignorePaths?: readonly string[], merged?: MergedFiles<ReadonlySet<string>> | undefined, keep?: ReadonlySet<string> | undefined } = {}): Promise<CapturedPullRequestDiff | undefined> {
   for (const range of ranges) {
     const diffOutcome = await execFileAsync('git', [...GIT_DIFF_PATCH, range], {
       cwd: workspaceDir,
@@ -373,7 +368,7 @@ async function readPullRequestDiff(workspaceDir: string, ranges: string[], purpo
       const marks = whole.length > MIN_DIFF_CHARS_FOR_GENERATED_MARKS
         ? await readGeneratedMarks(workspaceDir, range.slice(0, range.indexOf('...')), splitDiffFiles(whole).flatMap(file => file.path ?? []))
         : []
-      const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks })
+      const review = readReviewDiff(whole, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths, generatedFiles: marks, merged, keep })
       if (!diffOutcome.maxBufferExceeded)
         return review
       const names = await execFileAsync('git', [...GIT_DIFF_NAMES, '--name-only', '-z', range], {
@@ -447,43 +442,6 @@ export async function fetchPullRequestDiffFromGitHub(options: {
   if (text === null)
     return undefined
   return readReviewDiff(text, MAX_CAPTURED_PR_DIFF_CHARS, { ignorePaths: options.ignorePaths })
-}
-
-export async function computeIncrementalReviewDiff(
-  workspaceDir: string,
-  sinceHeadSha: string,
-  options?: { headSha?: string, ignorePaths?: readonly string[] },
-): Promise<IncrementalReviewDiffResult> {
-  if (!GIT_SHA_PATTERN.test(sinceHeadSha))
-    return { _tag: 'Unavailable' }
-  const targetRef = options?.headSha !== undefined ? options.headSha.trim() : 'HEAD'
-  if (options?.headSha !== undefined && !GIT_SHA_PATTERN.test(targetRef))
-    return { _tag: 'Unavailable' }
-  const isAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', sinceHeadSha, targetRef], {
-    cwd: workspaceDir,
-    maxBuffer: 64 * 1024,
-  }).then(() => true, () => false)
-  if (!isAncestor)
-    return { _tag: 'Unavailable' }
-  const ignorePaths = options?.ignorePaths ?? []
-  return execFileAsync('git', [...GIT_DIFF_PATCH, `${sinceHeadSha}..${targetRef}`], {
-    cwd: workspaceDir,
-    encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024,
-  }).then(
-    (r): IncrementalReviewDiffResult => {
-      const { diff: readable, skippedFiles: builtFiles } = leaveOutBuiltFiles(r.stdout)
-      const files = splitDiffFiles(readable)
-      const ignored = files.filter(file => isIgnoredDataChange(file, ignorePaths))
-      const skippedFiles = ignored.flatMap(file => file.path ?? [])
-      const diff = files.filter(file => !ignored.includes(file)).map(file => file.section).join('')
-      if (diff.trim().length > 0)
-        return { _tag: 'Diff', diff: diff.slice(0, 80_000), truncated: diff.length > 80_000, skippedFiles, builtFiles }
-      // A built file runs code, so it needs a full review, which names it.
-      return builtFiles.length > 0 ? { _tag: 'Unavailable' } : { _tag: 'NoReviewableChanges', skippedFiles }
-    },
-    (): IncrementalReviewDiffResult => ({ _tag: 'Unavailable' }),
-  )
 }
 
 export interface PullRequestDiffContext {

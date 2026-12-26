@@ -11,8 +11,8 @@ import { blocksMerge, readDecisionMarker, readProblemMarker } from '../core/resu
 import { endRequest } from '../core/settle.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
-import { cleanFindingSummary, extractDismissedFingerprints, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, problemId, readVisibleFindingStatus } from '../review-format.ts'
-import { isReviewAuthor, isTrustedBotAuthor, isUnsafeRawDiffPath, MAX_STATE_ISSUE_PAGES } from './types.ts'
+import { cleanFindingSummary, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, problemId, readDismissedMarker, readVisibleFindingStatus } from '../review-format.ts'
+import { isOwnAuthor, isReviewAuthor, isTrustedBotAuthor, isUnsafeRawDiffPath, MAX_STATE_ISSUE_PAGES } from './types.ts'
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -213,12 +213,13 @@ export function readClosed({ threads, comments, trustOptions }: {
     const body = String(comment.body)
     const isUntouched = Date.parse(String(comment.updated_at)) - Date.parse(String(comment.created_at)) <= SAME_MOMENT_MS
     const decision = isUntouched && isOwnBot(comment, trustOptions) ? readDecisionMarker(body) : undefined
-    for (const id of extractDismissedFingerprints([body])) {
-      const entry = entryOf(id)
-      const known = decision?.id === id ? decision : undefined
-      entry.problem ??= known?.problem
-      entry.steps.push({ at: String(comment.created_at ?? ''), decision: 'dismissed', by: known?.by, url: typeof comment.html_url === 'string' ? comment.html_url : undefined })
-    }
+    const id = isOwnAuthor(comment, trustOptions) ? readDismissedMarker(body) : undefined
+    if (id === undefined)
+      continue
+    const entry = entryOf(id)
+    const known = decision?.id === id ? decision : undefined
+    entry.problem ??= known?.problem
+    entry.steps.push({ at: String(comment.created_at ?? ''), decision: 'dismissed', by: known?.by, url: typeof comment.html_url === 'string' ? comment.html_url : undefined })
   }
   return [...found].flatMap(([id, { steps, problem, code }]) => {
     const { is, ...state } = findingState(steps) as Extract<FindingState, { is: 'closed' }>

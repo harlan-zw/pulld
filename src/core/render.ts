@@ -1,4 +1,5 @@
 import type { ReviewFindingProposal } from '../protocol.ts'
+import type { MergedFiles } from '../review-diff.ts'
 import type { FollowedProblem } from './follow.ts'
 import type { ReviewResult, StoredProblem } from './result.ts'
 import type { FileToRead } from './warn.ts'
@@ -66,6 +67,8 @@ export interface ReviewReport {
   unreadable?: readonly string[]
   /** Changed files that a tool wrote. The reviewer does not read them. */
   built?: readonly string[]
+  /** Changed files that only came with a merge of the default branch. The reviewer does not read them. */
+  alreadyMerged?: MergedFiles<readonly string[]>
   /** The reviewer saw the changed lines and not the files around them. */
   linesOnly?: boolean
   /** Set when the reviewer did not see the whole change. */
@@ -451,31 +454,34 @@ export function describeOptionalChecks(checks: ReportedChecks | undefined): stri
 
 /** Who looked at what. "Read" alone would sound like an order to the person. */
 function describeReading(report: ReviewReport, what: string): string {
-  const { files, partial, linesOnly, newLines, built = [] } = report
+  const { files, partial, linesOnly, newLines, built = [], alreadyMerged } = report
+  const merged = alreadyMerged?.files ?? []
   const unreadable = [...report.unreadable ?? [], ...built]
   const commit = (sha: string | undefined) => commitLink(report.repository, sha)
   const reviewed = `Reviewed ${what}`
+  const describeNewLines = ({ since, fullAt }: NonNullable<ReviewReport['newLines']>) => `Reviewed the new lines from ${commit(since)} to ${commit(report.headSha)}. The rest was reviewed at ${commit(fullAt)}.`
   const read = partial?.isUnproven
-    ? `${reviewed}. ${sentence(partial.reason)}`
+    ? `${newLines ? describeNewLines(newLines) : `${reviewed}.`} ${sentence(partial.reason)}`
     : partial
       ? `${reviewed}, but only a part of it. ${sentence(partial.reason)}`
       : newLines
-        ? `Reviewed the new lines from ${commit(newLines.since)} to ${commit(report.headSha)}. The rest was reviewed at ${commit(newLines.fullAt)}.`
+        ? describeNewLines(newLines)
         // Without a commit, these are a person's own edits, and they know which files.
         // The reviewer's own words can say that it did not open something, so "all files" would be a guess.
-        : files === 0 || ((!report.headSha || report.words) && !linesOnly && unreadable.length === 0)
+        : files === 0 || ((!report.headSha || report.words) && !linesOnly && unreadable.length + merged.length === 0)
           ? `${reviewed}.`
           : `${reviewed}: ${linesOnly
             ? `only the changed lines of ${plural(files, 'file')}`
-            : unreadable.length > 0
-              ? `${files - unreadable.length} of ${plural(files, 'changed file')}`
+            : unreadable.length + merged.length > 0
+              ? `${files - unreadable.length - merged.length} of ${plural(files, 'changed file')}`
               : files === 1 ? 'the changed file' : files === 2 ? 'both changed files' : `all ${files} changed files`}.`
   const left = [...partial?.omittedFiles ?? [], ...unreadable]
-  const named = left.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')
+  const named = (paths: readonly string[]) => `${paths.slice(0, MAX_NAMED_FILES).map(file => `\`${file.replaceAll('`', '')}\``).join(', ')}${paths.length > MAX_NAMED_FILES ? ` and ${paths.length - MAX_NAMED_FILES} more` : ''}`
   return [
     read,
-    left.length > 0 && `Not read: ${named}${left.length > MAX_NAMED_FILES ? ` and ${left.length - MAX_NAMED_FILES} more` : ''}.`,
+    left.length > 0 && `Not read: ${named(left)}.`,
     built.length > 0 && (built.every(isBuiltFile) ? 'Built files are not read.' : 'Generated files of this size are not read.'),
+    alreadyMerged && `Already on \`${alreadyMerged.branch.replaceAll('`', '')}\`, so not read here: ${named(merged)}.`,
     report.leftOutSmaller && !reviewHeadline(report).includes(SMALLER_LEFT_OUT) && SMALLER_LEFT_OUT,
   ].filter(Boolean).join(' ')
 }

@@ -75,7 +75,7 @@ export interface RepoPulldConfig {
   nested?: NestedPolicyMode
   /** Labels that activate Break glass mode (in addition to verified reverts). */
   breakGlassLabels?: string[]
-  /** When true, carries forward human approval / auto-merge across `same_intent` follow-up pushes. */
+  /** `false`: a push that leaves the change the same still gets a small review. */
   reuseApprovalOnSameIntent?: boolean
   /** False takes away the `[skip review]` line, so every pull request gets a review. */
   allowSkipReview?: boolean

@@ -112,6 +112,8 @@ export function settleProblems(input: {
   isOutdated?: boolean
   /** The reviewer did not read the whole change, so it cannot know that something is gone. */
   partial?: boolean
+  /** The reviewer read only what is new, so its silence says nothing about the rest. */
+  isSmall?: boolean
   /** Ids that a person dismissed. They still take part in the matching, because another problem can have the same title. */
   dismissed?: ReadonlySet<string> | undefined
   /** Files that nobody read in this review. */
@@ -162,8 +164,8 @@ export function settleProblems(input: {
       const { unsure: _unsure, ...gone } = problem
       closed.push({ ...gone, state: 'fixed', ...(input.headSha ? { commit: input.headSha } : {}) })
     }
-    // Doubt keeps a blocking problem open. An optional note may rest.
-    else if (answer === 'still there' || (answer !== undefined && isBlockingFinding(problem))) {
+    // Doubt keeps a blocking problem open. An optional note may rest, after somebody read the whole change.
+    else if (answer === 'still there' || (input.isSmall && problem.state === 'open') || (answer !== undefined && isBlockingFinding(problem))) {
       open.push({ ...asFinding(problem, answer === 'gone' ? problem.line : line), ...(answer === 'still there' ? seenAgain(problem, true) : { unconfirmed: true }) })
     }
     else {
@@ -246,10 +248,10 @@ export function asksWithoutProblem({ event, findings }: Pick<Review, 'event' | '
 }
 
 /** Adds the earlier problems that are still open, so the merge rules see them too. */
-export function withOpenProblems(review: Review, before: readonly StoredProblem[], options: { unread?: readonly string[] | undefined, dismissed?: ReadonlySet<string>, isOutdated?: boolean } = {}): Review {
+export function withOpenProblems(review: Review, before: readonly StoredProblem[], options: { unread?: readonly string[] | undefined, dismissed?: ReadonlySet<string>, isOutdated?: boolean, isSmall?: boolean } = {}): Review {
   if (!review.findings)
     return review
-  const { open, raised } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed, ...(options.isOutdated ? { isOutdated: true } : {}) })
+  const { open, raised } = settleProblems({ before, raised: review.findings, checks: review.priorChecks, partial: isPartialReview(review.findings), ...(options.unread ? { unread: options.unread } : {}), dismissed: options.dismissed, ...(options.isOutdated ? { isOutdated: true } : {}), ...(options.isSmall ? { isSmall: true } : {}) })
   return { ...review, findings: open.map((finding, index) => index < raised ? finding : { ...finding, carried: true as const }) }
 }
 

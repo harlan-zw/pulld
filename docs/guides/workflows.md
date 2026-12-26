@@ -67,6 +67,7 @@ The newest decision counts.
 - **A worse one still counts.** The finding is raised again when it is rated higher, or when a serious one with the same title stands somewhere else in the file.
 - **Only a person who can push can close a finding.** GitHub must confirm that at that moment. On a pull request from a fork, Pulldemon answers and closes nothing. It always says why.
 - **Our reply holds the decision.** Delete it, and the finding counts again. An edited reply counts for nothing.
+- **Only our own answers count.** A decision counts when the bot that reviews now wrote it. After you change that bot, for example from the job token to a GitHub App, close the finding again.
 - **"Fixed" needs a proof.** The file of the finding must hold a line that the last reviewed commit did not have. A repair that only deletes lines waits for the next review.
 
 ### Leave out small remarks
